@@ -28,9 +28,12 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use unbrowse_core::{KeyStore, RootKey, Sealer};
 
+use crate::keystore;
 use crate::sync::Locked;
 use crate::store::{self, Activity};
 use zeroize::Zeroizing;
+
+pub(crate) mod owner;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Login {
@@ -1426,6 +1429,25 @@ pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported
         note: (done.known + done.restored > 0).then(|| format!("{} already in the vault, {} of them given back the password they had lost", done.known + done.restored, done.restored)),
     });
     Ok(done)
+}
+
+
+/// Where the vault keeps logins' secrets: sealed under the root key (`vault::Keep`, `vault.unlock-once`). Until the
+/// node has its key the vault is locked: what needs it is told so, and nothing asks the owner from here.
+pub(crate) fn keep(keys: Result<&dyn KeyStore, String>) -> Result<Keep, String> {
+    let keys = keys.map_err(|why| format!("the vault opens once the node has its key: {why}"))?;
+    if keystore::in_file() {
+        return Keep::sealed(keys, &store::home());
+    }
+    Keep::sealed_beside_keystore(keys, &store::home())
+}
+
+/// The vault's store for a command run from a shell: the root key read as the node reads it, made if this is the
+/// node's first run, so a headless machine can import before the node has ever started.
+pub(crate) fn cli_keep() -> Result<Keep, String> {
+    let keys = keystore::root()?;
+    crate::open_identity(keys.as_ref())?;
+    keep(Ok(keys.as_ref()))
 }
 
 #[cfg(test)]

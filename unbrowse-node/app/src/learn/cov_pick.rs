@@ -214,7 +214,7 @@ fn a_walk_sent_to_the_sign_in_the_node_knows_is_told_so() {
     let site = "signin.example";
     let keys = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&keys).unwrap();
-    crate::vault::add(&crate::vault_keep(Ok(&keys)).unwrap(), site, "me", "stored", Some("hunter2-pass"), "You").unwrap();
+    crate::vault::add(&crate::vault::keep(Ok(&keys)).unwrap(), site, "me", "stored", Some("hunter2-pass"), "You").unwrap();
     let t = store::now() as f64 + 10.0;
     let log = [
         action_line(t + 1.0, "navigate", None, Some(&format!("https://{site}/login"))),

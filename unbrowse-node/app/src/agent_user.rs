@@ -16,6 +16,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub(crate) mod cli;
+
 /// The agents' OS user.
 pub const NAME: &str = "unbrowse-agent";
 

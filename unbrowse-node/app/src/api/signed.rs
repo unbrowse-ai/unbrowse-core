@@ -247,9 +247,8 @@ fn token_for(node: &Node, owner: &str, key: &str) -> Result<Option<String>, (Sta
     // A remote key opens the node only through its gateway (`gateway.remote-key`), never at this door; over the peer
     // network (`api::Direct`) only a key made for it does, never an agent's key for this machine.
     let via = crate::remote::arrived_via();
-    Ok(agents::list()
+    Ok(agents::live_through(via.as_deref())
         .into_iter()
-        .filter(|a| !a.revoked && a.expires > store::now() && a.gateway == via)
         .map(|a| agents::token_of(&root, &a))
         .find(|t| agents::constant_time_eq(&hex::encode(unbrowse_core::token_key(t)), &key)))
 }

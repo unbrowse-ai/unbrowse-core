@@ -17,6 +17,8 @@
 //! same store or file is dropped before anything is written. This is not a sweep of every cookie from every browser.
 //! No cookie value is printed, logged or returned: callers get counts.
 
+pub(crate) mod cli;
+
 mod other;
 
 use std::collections::BTreeMap;

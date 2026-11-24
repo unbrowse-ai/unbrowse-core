@@ -42,7 +42,9 @@ use serde::Serialize;
 use unbrowse_core::owner_pass::Record;
 use unbrowse_core::{KeyStore, RootKey};
 
-use crate::store;
+use crate::{keystore, store, tty};
+
+pub(crate) mod cli;
 
 /// How long the owner has to answer, in a dialog or on a terminal, before it counts as no.
 #[cfg(not(test))]
@@ -845,6 +847,93 @@ fn screen() -> Result<(), String> {
         }
         Ok(())
     }
+}
+
+
+/// The owner's yes for something a shell's command does with the node's key from its store, with no node and no token
+/// (a backup written, the key replaced, a new agent key made): asked when the OS keystore keeps the key from other
+/// programs, as the node asks for the same commands sent with its token. A key kept in a file (`key_in_file`) is open
+/// to this user's programs already, and asking would guard nothing.
+pub(crate) fn yes_from_shell(keys: &dyn KeyStore, key_in_file: bool, question: &str) -> Result<(), String> {
+    if key_in_file {
+        return Ok(());
+    }
+    ask_blocking(keys, question)
+}
+
+
+/// The owner passphrase set or changed on this process's terminal, sealed with the key in `keys`.
+pub(crate) fn set_passphrase(keys: &dyn KeyStore) -> Result<String, String> {
+    if keystore::in_file() {
+        crate::open_identity(keys)?;
+    }
+    let root = unbrowse_core::RootKey::load(keys).map_err(|e| e.to_string())?;
+    let had = passphrase(keys);
+    match &had {
+        // Changing it takes the one set now, typed on this terminal.
+        Ok(Some(record)) => {
+            let now = tty::read_secret("The owner passphrase set now: ")?;
+            if !check(record, &now)? {
+                return Err("that isn't the owner passphrase set now: nothing was changed".into());
+            }
+        }
+        // Setting the first one (or one in place of a record the node refuses) is the owner's to do as well: a program
+        // running as this user that set one would answer every question the node asks on a terminal. It takes the
+        // owner's yes in the dialog, or with no screen a code shown on this terminal and typed back.
+        _ => ask_present(
+            "Something on this computer is asking to set the owner passphrase of this Unbrowse node, which answers for you whenever the node can't show a dialog. Allow it only if you ran `unbrowse-node passphrase` yourself just now.",
+        )
+        .map_err(|e| format!("{e}: no passphrase was set"))?,
+    }
+    let min = unbrowse_core::owner_pass::MIN_CHARS;
+    let new = tty::read_secret(&format!("A new owner passphrase ({min} characters or more; keep it in your head, never in a file an agent reads): "))?;
+    let again = tty::read_secret("The same again: ")?;
+    if *new != *again {
+        return Err("the two didn't match: nothing was changed".into());
+    }
+    let record = unbrowse_core::owner_pass::Record::new(&root, &new).map_err(|e| e.to_string())?;
+    keep_passphrase(&record)?;
+    Ok(match had {
+        Ok(Some(_)) => "changed the owner passphrase".into(),
+        _ => "set the owner passphrase: on a node with no screen, answer its questions with `unbrowse-node confirm` on this machine's terminal".into(),
+    })
+}
+
+/// The questions waiting on the node, answered on this terminal, through `call` (the node's owner door).
+pub(crate) fn confirm_on_terminal(wait_secs: u64, call: &dyn Fn(&str, serde_json::Value) -> Result<serde_json::Value, String>) -> Result<String, String> {
+    tty::say("")?;
+    let started = std::time::Instant::now();
+    let waiting: Vec<Confirmation> = loop {
+        let v = call("confirmations", serde_json::json!({}))?;
+        let list: Vec<Confirmation> = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        if !list.is_empty() {
+            break list;
+        }
+        if started.elapsed().as_secs() >= wait_secs {
+            return Ok("nothing is waiting on the owner's yes".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    let mut said = Vec::new();
+    for q in waiting {
+        tty::say(&format!("\n{}\n({} seconds left)\n", q.question, q.seconds_left))?;
+        loop {
+            let typed = tty::read_secret("Type the owner passphrase to allow it, or press Enter to refuse: ")?;
+            let passphrase = if typed.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(typed.to_string()) };
+            match call("confirm", serde_json::json!({ "id": q.id, "passphrase": passphrase })) {
+                Ok(v) => {
+                    said.push(v.as_str().unwrap_or("answered").to_string());
+                    break;
+                }
+                Err(e) if e.contains("more tries") => tty::say(&format!("{e}\n"))?,
+                Err(e) => {
+                    said.push(e);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(said.join("\n"))
 }
 
 #[cfg(test)]

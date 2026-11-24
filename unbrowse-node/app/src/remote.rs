@@ -225,13 +225,6 @@ pub fn host_of(gateway: &str) -> Option<String> {
     })
 }
 
-/// Only the field of `peer-key.json` this reads: the node's key on the peer network.
-#[derive(Default, Deserialize)]
-struct NetKey {
-    #[serde(default)]
-    key: String,
-}
-
 /// Turns the remote on at `gateway`. The first time, the node takes the key it has on the peer network, when it has
 /// one, so its URL names the same peer ID; otherwise a new key.
 pub fn turn_on(gateway: &str) -> Result<Remote, String> {
@@ -244,8 +237,7 @@ pub fn turn_on_as(gateway: &str, public: bool) -> Result<Remote, String> {
     let mut r = Remote::load();
     r.public = public;
     if r.keypair().is_none() {
-        let net: NetKey = store::read_json(&store::home().join("peer-key.json"), &unbrowse_files::PEER_KEY);
-        let taken = hex::decode(&net.key).ok().and_then(|b| Keypair::from_protobuf_encoding(&b).ok()).filter(|k| k.public().try_into_ed25519().is_ok());
+        let taken = crate::peers::saved_keypair().filter(|k| k.public().try_into_ed25519().is_ok());
         let k = taken.unwrap_or_else(Keypair::generate_ed25519);
         r.key = hex::encode(k.to_protobuf_encoding().map_err(|e| e.to_string())?);
     }
@@ -289,7 +281,7 @@ pub(crate) fn over_peer_network<F: Future>(f: F) -> impl Future<Output = F::Outp
 
 /// The live keys made for the peer network: none until the owner makes one, so the door is shut by default.
 pub(crate) fn peer_keys() -> Vec<agents::Agent> {
-    live_keys(PEER_NETWORK)
+    agents::live_through(Some(PEER_NETWORK))
 }
 
 /// The gateway the message being answered came through, if it came through one.
@@ -645,7 +637,7 @@ async fn sign_in(node: Arc<Node>, host: String, client: String, from: String) ->
 /// The token of this public peer's own key for `arrival` (`public@<host>`), made when it was turned on.
 fn public_token(node: &Node, arrival: &str) -> Option<String> {
     let root = unbrowse_core::RootKey::load(node.keys.as_ref()).ok()?;
-    live_keys(arrival).first().map(|a| agents::token_of(&root, a))
+    agents::live_through(Some(arrival)).first().map(|a| agents::token_of(&root, a))
 }
 
 /// Whether the message being answered came to a public peer: only the calling tools, and no browser.
@@ -657,7 +649,7 @@ pub(crate) fn arrived_public() -> bool {
 /// URL there, and the remote keys made for it, live ones only.
 pub fn status() -> Value {
     let r = Remote::load();
-    let keys = r.arrival().map(|a| live_keys(&a)).unwrap_or_default();
+    let keys = r.arrival().map(|a| agents::live_through(Some(&a))).unwrap_or_default();
     json!({
         "on": r.on,
         "public": r.public,
@@ -714,7 +706,7 @@ pub fn new_key(keys: &dyn unbrowse_core::KeyStore, name: &str) -> Result<Value, 
 /// Revokes every remote key for the gateway; answers the remote as it stands then.
 pub fn revoke_all() -> Result<Value, String> {
     let arrival = Remote::load().arrival().unwrap_or_default();
-    for a in live_keys(&arrival) {
+    for a in agents::live_through(Some(&arrival)) {
         agents::revoke(a.index)?;
     }
     Ok(status())
@@ -862,8 +854,8 @@ fn public_cli(gateway: &str) -> i32 {
         }
     };
     let arrival = r.arrival().unwrap_or_default();
-    if live_keys(&arrival).is_empty() {
-        let keys = match crate::root_store() {
+    if agents::live_through(Some(&arrival)).is_empty() {
+        let keys = match crate::keystore::root() {
             Ok(k) => k,
             Err(e) => {
                 eprintln!("couldn't read the node's root key: {e}");
@@ -887,16 +879,11 @@ fn public_cli(gateway: &str) -> i32 {
     0
 }
 
-fn live_keys(host: &str) -> Vec<agents::Agent> {
-    let now = store::now();
-    agents::list().into_iter().filter(|a| !a.revoked && a.expires > now && a.gateway.as_deref() == Some(host)).collect()
-}
-
 /// Makes a remote key for the gateway, asking the owner first as any key that leaves the keystore is asked about, and
 /// prints it once with how an agent uses it.
 fn make_key(r: &Remote, name: &str) -> i32 {
     let (host, url) = (r.host().unwrap_or_default(), r.url().unwrap_or_default());
-    let keys = match crate::root_store() {
+    let keys = match crate::keystore::root() {
         Ok(k) => k,
         Err(e) => {
             eprintln!("couldn't read the node's root key: {e}");
@@ -910,7 +897,7 @@ fn make_key(r: &Remote, name: &str) -> i32 {
         eprintln!("couldn't make the node's root key: {e}");
         return 1;
     }
-    if let Err(e) = crate::shell_owner_yes(keys.as_ref(), crate::root_in_file(), &question) {
+    if let Err(e) = crate::owner_dialog::yes_from_shell(keys.as_ref(), crate::keystore::in_file(), &question) {
         eprintln!("{e}");
         return 1;
     }
@@ -958,7 +945,7 @@ fn sign_in_cli(url: &str) -> i32 {
 /// Makes a key that opens this node over the peer network, asking the owner first as any key that leaves the keystore
 /// is asked about, and prints it once with how `unb mcp --peer` on another machine uses it: never on a command line.
 fn make_peer_key(name: &str) -> i32 {
-    let keys = match crate::root_store() {
+    let keys = match crate::keystore::root() {
         Ok(k) => k,
         Err(e) => {
             eprintln!("couldn't read the node's root key: {e}");
@@ -972,7 +959,7 @@ fn make_peer_key(name: &str) -> i32 {
         eprintln!("couldn't make the node's root key: {e}");
         return 1;
     }
-    if let Err(e) = crate::shell_owner_yes(keys.as_ref(), crate::root_in_file(), &question) {
+    if let Err(e) = crate::owner_dialog::yes_from_shell(keys.as_ref(), crate::keystore::in_file(), &question) {
         eprintln!("{e}");
         return 1;
     }

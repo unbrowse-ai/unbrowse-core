@@ -474,7 +474,7 @@ pub fn know_vault(site: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<(), 
         return Ok(());
     }
     let unread = |e: String| format!("the vault's passwords for {site} can't be read ({e}), so the node can't hide them in what it shows of the site: it shows nothing of it until they can be");
-    let keep = crate::vault_keep(Ok(keys)).map_err(unread)?;
+    let keep = crate::vault::keep(Ok(keys)).map_err(unread)?;
     for r in logins {
         if let Some(password) = crate::vault::held_secret(&keep, keys, &r).map_err(unread)? {
             know(site, &password, &r.name());
@@ -1998,7 +1998,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
             r.site
         ));
     }
-    let keep = crate::vault_keep(Ok(keys))?;
+    let keep = crate::vault::keep(Ok(keys))?;
     let password = crate::vault::secret_for(&keep, keys, &r)?;
     // The page's address is on the login's site, and the browser checks the field's own frame too: a frame from
     // another site inside a page of the right one gets nothing.
@@ -2610,7 +2610,7 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
     let target = &args[1];
     let (on, page, before) = checkout_of(&site, session)?;
     let document = before.document.clone();
-    let keep = crate::vault_keep(Ok(keys))?;
+    let keep = crate::vault::keep(Ok(keys))?;
     let value = crate::vault::card_value(&keep, &r, settings.keep_card_codes)?;
     // The number, code and expiry go in under their reference, so the walk record and every request after say it
     // instead. A month, a year or a name goes in as itself: naming it would rename every "12" the record holds.

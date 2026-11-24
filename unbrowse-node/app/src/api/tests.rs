@@ -2800,7 +2800,7 @@ fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
     store::use_home(&home);
     let keys = unbrowse_core::MemoryStore::default();
     let id = unbrowse_core::load_or_create(&keys).unwrap();
-    let keep = crate::vault_keep(Ok(&keys as &dyn unbrowse_core::KeyStore)).unwrap();
+    let keep = crate::vault::keep(Ok(&keys as &dyn unbrowse_core::KeyStore)).unwrap();
     assert!(keep.is_sealed(), "a test build seals the vault in its scratch home, never the system's keystore");
     let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", None, "Ada Lovelace").unwrap();
     vault::add_card(&keep, "visa", &card, false, "You").unwrap();
@@ -3060,7 +3060,7 @@ fn a_route_another_node_listed_signs_in_only_as_this_nodes_own_owner() {
         let keys = unbrowse_core::MemoryStore::default();
         let id = unbrowse_core::load_or_create(&keys).unwrap();
         if let Some(account) = login {
-            crate::vault::add(&crate::vault_keep(Ok(&keys)).unwrap(), site, account, "stored", Some("bobs-own-pass"), "You").unwrap();
+            crate::vault::add(&crate::vault::keep(Ok(&keys)).unwrap(), site, account, "stored", Some("bobs-own-pass"), "You").unwrap();
         }
         let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7790).unwrap();
         let node = Arc::new(Node {
@@ -3094,7 +3094,7 @@ fn a_route_another_node_listed_signs_in_only_as_this_nodes_own_owner() {
     // The site didn't take it (it isn't there): the sign-in taken for it is let go whole, so the next call asks again,
     // and nothing of it is left in the vault.
     assert!(kept().is_empty(), "{:?}", kept());
-    let keep = crate::vault_keep(Ok(node.keys.as_ref())).unwrap();
+    let keep = crate::vault::keep(Ok(node.keys.as_ref())).unwrap();
     assert!(crate::vault::sign_in(&keep, &crate::vault::Ref::parse(&format!("vault:{site}:bob@mail.example")).unwrap()).unwrap().is_none());
     let _ = std::fs::remove_dir_all(&home);
 }

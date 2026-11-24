@@ -24,8 +24,10 @@ use std::time::{Duration, Instant};
 use alloy::signers::local::PrivateKeySigner;
 use serde_json::{json, Value};
 
+pub(crate) mod cli;
+
 /// The node's owner commands, however this process reaches them: the running node's port from a shell
-/// (`owner_call_within`), or the node itself in a test.
+/// (`owner_client::call_within`), or the node itself in a test.
 pub trait Owner {
     /// `cmd` with `args`, waiting up to `wait` for the answer.
     fn call(&self, cmd: &str, args: Value, wait: Duration) -> Result<Value, String>;
@@ -206,7 +208,7 @@ mod tests {
     }
 
     /// A node of the test's own with no window, in a scratch home, and a way to its owner commands as the shell's
-    /// `owner_call` reaches the running node's: every command through the same `owner` door, its dialog included.
+    /// `owner_client::call` reaches the running node's: every command through the same `owner` door, its dialog included.
     fn headless(name: &str) -> (tokio::runtime::Runtime, Arc<crate::Node>) {
         store::scratch_home(name);
         let node = crate::testchain::node(name);
@@ -218,9 +220,9 @@ mod tests {
     fn door<'a>(rt: &'a tokio::runtime::Runtime, node: &'a Arc<crate::Node>, sent: &'a RefCell<Vec<String>>) -> impl Fn(&str, Value, Duration) -> Result<Value, String> + 'a {
         move |cmd, args, _| {
             sent.borrow_mut().push(cmd.to_string());
-            rt.block_on(crate::owner(node, cmd, args)).map_err(|e| match e {
-                crate::OwnerError::Failed(m) => m,
-                crate::OwnerError::Unknown => format!("{cmd} is unknown"),
+            rt.block_on(crate::commands::owner(node, cmd, args)).map_err(|e| match e {
+                crate::commands::OwnerError::Failed(m) => m,
+                crate::commands::OwnerError::Unknown => format!("{cmd} is unknown"),
             })
         }
     }
@@ -242,7 +244,7 @@ mod tests {
         assert_eq!(kept.owner, wallet);
         assert!(link::is_sealed(node.key().unwrap(), &kept), "sealed by the node, as a link from the window is");
         assert!(owner_dialog::asked_in_test().iter().any(|q| q.contains(&wallet)), "the owner was asked about this wallet");
-        let st = rt.block_on(crate::owner(&node, "link_status", json!({}))).ok().unwrap();
+        let st = rt.block_on(crate::commands::owner(&node, "link_status", json!({}))).ok().unwrap();
         assert_eq!(st["owner"], json!(wallet), "the window's own status reads the same link");
     }
 
@@ -288,7 +290,7 @@ mod tests {
         let right = format!("0x{}", hex::encode(named.sign_message_sync(message.as_bytes()).unwrap().as_bytes()));
         assert!(sign_in(&door, Way::Signed { owner, nonce: "00".into(), signature: right }, &quick(), &mut |_| {}).is_err(), "a nonce the node never drew");
         assert!(link::signed_in(&node).is_none(), "no wallet was linked");
-        assert!(rt.block_on(crate::owner(&node, "link_status", json!({}))).ok().unwrap()["owner"].is_null());
+        assert!(rt.block_on(crate::commands::owner(&node, "link_status", json!({}))).ok().unwrap()["owner"].is_null());
     }
 
     /// A node that stands in for the running one, answering `link_message` with `message` and recording what it's sent.

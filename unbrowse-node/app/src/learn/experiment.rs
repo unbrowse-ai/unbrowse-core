@@ -6,17 +6,9 @@
 //! it is named and whatever it carries; one whose answer changes does. Nothing here asks a site: both walks are read.
 
 use super::*;
-
-/// What a second walk says of one call of the first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Told {
-    /// The page made the call both times and its answer changed with the value.
-    Hears,
-    /// The page made the call both times and it answered the same.
-    Deaf,
-    /// The second walk has no such call, or its answers say too little to tell apart: nothing is learned of it.
-    Unseen,
-}
+pub(super) use unbrowse_learn::lab::answer::{answer_of, Told};
+use unbrowse_learn::lab::answer::says_back;
+use unbrowse_learn::lab::sighting::place;
 
 /// What two addresses of one page were each asked: the values they differ by, in the query (and a fragment written as
 /// one) under the same key, and in the path at the same place, as the engine's one reader of two addresses says them
@@ -73,23 +65,6 @@ pub(super) fn for_another_word(url: &str, values: &[String], word: &str) -> Opti
     replaced.then(|| u.to_string())
 }
 
-/// A call's address with the value the page was asked struck out of its path, so the same call made for another
-/// value (`/search/chicken-`, `/search/pasta-`) is found again.
-fn place(e: &Exchange, asked: &[String]) -> String {
-    let path = percent_encoding::percent_decode_str(e.url.path()).decode_utf8_lossy().to_lowercase();
-    let path = asked.iter().filter(|v| v.chars().count() >= 2).fold(path, |p, v| p.replace(&v.to_lowercase(), "\u{a7}"));
-    format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), path)
-}
-
-/// What a call answered, as something two answers are compared by: its data, or the page it rendered.
-pub(super) fn answer_of(e: &Exchange) -> Option<serde_json::Value> {
-    if let Some(v) = e.own_json() {
-        return Some(v);
-    }
-    let body = e.response_body.as_deref().filter(|b| unbrowse_learn::page::is_markup(&e.response_mime, b))?;
-    Some(unbrowse_learn::page::read(body, &e.url))
-}
-
 /// What `second`, a walk of the same page asked for `other`, says of call `i` of `first`, which was asked for `asked`.
 /// Where the page made the call more than once, the answer nearest the first's is the one it is held against.
 pub(super) fn told(first: &Trace, i: usize, asked: &[String], second: &Trace, other: &[String]) -> Told {
@@ -102,28 +77,19 @@ pub(super) fn told(first: &Trace, i: usize, asked: &[String], second: &Trace, ot
     if was.len() < TOO_LITTLE_TO_TELL {
         return Told::Unseen;
     }
-    let at = place(e, asked);
+    let (at, other) = (place(e, &words(asked)), words(other));
     let nearest = second
         .exchanges
         .iter()
-        .filter(|o| (200..300).contains(&o.status) && place(o, other) == at)
+        .filter(|o| (200..300).contains(&o.status) && place(o, &other) == at)
         .filter_map(answer_of)
-        .map(|v| said_lines(&v, &words(other)))
+        .map(|v| said_lines(&v, &other))
         .max_by_key(|now| was.intersection(now).count());
     match nearest {
         None => Told::Unseen,
         Some(now) if nothing_of_its_own(&was, &now) => Told::Deaf,
         Some(_) => Told::Hears,
     }
-}
-
-/// How many lines of what call `i` answered say back what the page was asked.
-fn says_back(trace: &Trace, i: usize, asked: &[String]) -> usize {
-    let Some(answer) = answer_of(&trace.exchanges[i]) else { return 0 };
-    let lines = said_lines(&answer, &[]);
-    // One character is a word in a script that writes words so (`傘`); one Latin letter is not.
-    let a_word = |a: &&String| a.chars().count() >= 2 || a.chars().any(|c| !c.is_ascii() && c.is_alphabetic());
-    asked.iter().filter(a_word).map(|a| a.to_lowercase()).map(|a| lines.iter().filter(|l| l.contains(&a)).count()).max().unwrap_or(0)
 }
 
 /// Whether two walks speak against call `i` of the first as an answer: the second walk made it too, and either it

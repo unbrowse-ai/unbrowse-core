@@ -40,6 +40,8 @@ use zeroize::Zeroize;
 use crate::store::{self, Activity};
 use crate::sync::Locked;
 
+pub(crate) mod cli;
+
 /// What an owner is told when passkeys are off.
 pub const OFF: &str = "passkeys are off: `unbrowse-node passkey on` turns them back on, unless UNBROWSE_PASSKEYS=0 is set, which wins";
 

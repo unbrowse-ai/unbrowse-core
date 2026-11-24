@@ -236,3 +236,15 @@ mod checks {
         }
     }
 }
+
+/// A file's text, or stdin's for `-`. Held in memory that is wiped when it is dropped: an export is every password.
+pub(crate) fn read_input(path: &str) -> Result<zeroize::Zeroizing<String>, String> {
+    let mut t = zeroize::Zeroizing::new(String::new());
+    if path == "-" {
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut t).map_err(|e| format!("couldn't read stdin: {e}"))?;
+    } else {
+        let mut f = std::fs::File::open(path).map_err(|e| format!("couldn't read {path}: {e}"))?;
+        std::io::Read::read_to_string(&mut f, &mut t).map_err(|e| format!("couldn't read {path}: {e}"))?;
+    }
+    Ok(t)
+}

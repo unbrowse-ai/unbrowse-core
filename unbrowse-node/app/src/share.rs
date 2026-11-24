@@ -33,6 +33,8 @@ use unbrowse_net::{Bodies, Change, ChangeKind, FetchError, Heard, PeerId, Provid
 use crate::{chain, listing, network, peers, recipe, store, Node};
 use crate::sync::Locked;
 
+pub(crate) mod cli;
+
 /// What one node keeps in memory about other nodes' bodies.
 #[derive(Default)]
 pub struct Share {
@@ -3070,7 +3072,7 @@ mod tests {
         // the entry live moments ago, which it would take for LIVE_FOR: it hears of the delist and reads the chain at
         // once instead, and drops the copy within seconds. Its next call sends the shop nothing.
         let t = std::time::Instant::now();
-        a.on(|n| async move { crate::delist_route(&n, "route-items".into()).await.unwrap() });
+        a.on(|n| async move { crate::listing::owner::delist(&n, "route-items".into()).await.unwrap() });
         let dropped = {
             let entry = entry.clone();
             d.on(move |_| async move {

@@ -127,9 +127,9 @@ fn live_listing(live: bool) -> store::Listing {
 /// with no desktop session may not reach its keystore.
 #[test]
 fn a_keystore_that_cannot_be_reached_is_answered_with_the_way_round_it() {
-    let own = keystore_hint(false);
+    let own = keystore::keystore_hint(false);
     assert!(own.contains("UNBROWSE_ROOT_KEY_FILE=1") && !own.contains("no desktop session"), "{own}");
-    let owners = keystore_hint(true);
+    let owners = keystore::keystore_hint(true);
     assert!(owners.contains("no desktop session") && owners.contains("UNBROWSE_HOME=<folder> UNBROWSE_ROOT_KEY_FILE=1"), "{owners}");
 }
 
@@ -138,17 +138,17 @@ fn a_keystore_that_cannot_be_reached_is_answered_with_the_way_round_it() {
 #[test]
 fn a_dev_nodes_root_key_is_a_file_in_its_own_folder() {
     let home = store::scratch_home("root-file");
-    let keys = root_store().unwrap();
-    assert!(root_address(keys.as_ref()).unwrap().is_none(), "looking at the address makes no key");
+    let keys = keystore::root().unwrap();
+    assert!(keystore::cli::root_address(keys.as_ref()).unwrap().is_none(), "looking at the address makes no key");
     let made = open_identity(keys.as_ref()).unwrap();
     assert!(home.join("devnet").join("root.key").exists(), "the key is a file beside the node's devnet data");
-    assert_eq!(root_address(keys.as_ref()).unwrap(), Some(made.address.clone()));
-    let account = root_account();
-    assert!(account.starts_with(&format!("{KEYCHAIN_ACCOUNT}@")), "{account}");
-    assert_ne!(account, KEYCHAIN_ACCOUNT);
+    assert_eq!(keystore::cli::root_address(keys.as_ref()).unwrap(), Some(made.address.clone()));
+    let account = keystore::account();
+    assert!(account.starts_with(&format!("{}@", keystore::KEYCHAIN_ACCOUNT)), "{account}");
+    assert_ne!(account, keystore::KEYCHAIN_ACCOUNT);
     // A restore keeps the key it replaces in a file beside the root key's.
     let id = unbrowse_core::load_or_create(&unbrowse_core::MemoryStore::default()).unwrap();
-    let aside = aside(&id.address).unwrap();
+    let aside = keystore::recovery::aside(&id.address).unwrap();
     assert!(aside.get().unwrap().is_none(), "nothing is kept aside until a restore puts a key there");
 }
 
@@ -156,13 +156,13 @@ fn a_dev_nodes_root_key_is_a_file_in_its_own_folder() {
 #[test]
 fn the_vault_opens_only_once_the_node_has_its_key() {
     let home = store::scratch_home("vault-keep");
-    let refused = vault_keep(Err("the keystore said no".into())).err().expect("locked");
+    let refused = vault::keep(Err("the keystore said no".into())).err().expect("locked");
     assert_eq!(refused, "the vault opens once the node has its key: the keystore said no");
     let keys = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&keys).unwrap();
-    assert!(vault_keep(Ok(&keys)).is_ok());
+    assert!(vault::keep(Ok(&keys)).is_ok());
     // A shell's vault is made from the node's own root key, made on its first run.
-    assert!(cli_vault_keep().is_ok());
+    assert!(vault::cli_keep().is_ok());
     assert!(home.join("devnet").join("root.key").exists(), "a shell made the node's first key");
 }
 
@@ -211,7 +211,7 @@ fn a_settings_save_with_an_impossible_sum_is_refused_by_name() {
     let mut ok = base.clone();
     ok.coin_dev_buy_bps = 250;
     assert_eq!(save_settings(ok).unwrap().coin_dev_buy_bps, 250);
-    assert_eq!(settings().coin_dev_buy_bps, 250);
+    assert_eq!(store::load_settings().coin_dev_buy_bps, 250);
 }
 
 /// The listing's first buy is a share of the wallet's UNB: more than all of it is refused; a share is kept and
@@ -219,11 +219,11 @@ fn a_settings_save_with_an_impossible_sum_is_refused_by_name() {
 #[test]
 fn the_listings_first_buy_is_a_share_of_the_wallet_kept_and_logged() {
     let _home = store::scratch_home("dev-buy");
-    assert!(set_coin_dev_buy(10_001).is_err());
-    assert_eq!(set_coin_dev_buy(300).unwrap().bps, 300);
+    assert!(chain::owner::set_coin_dev_buy(10_001).is_err());
+    assert_eq!(chain::owner::set_coin_dev_buy(300).unwrap().bps, 300);
     assert_eq!(store::load_settings().coin_dev_buy_bps, 300);
     assert!(store::read_activity(10).iter().any(|a| a.what.contains("first buy of 3%")));
-    set_coin_dev_buy(0).unwrap();
+    chain::owner::set_coin_dev_buy(0).unwrap();
     assert!(store::read_activity(10).iter().any(|a| a.what == "Listing launches no coin by itself"));
 }
 
@@ -241,7 +241,7 @@ fn a_route_live_on_the_network_is_not_deleted_before_it_is_delisted() {
     assert!(store::load_route("live").is_some(), "the live route stays");
     delete_route("gone".into()).unwrap();
     assert!(store::load_route("gone").is_none());
-    assert_eq!(routes().len(), 1);
+    assert_eq!(store::load_routes().len(), 1);
     assert_eq!(activity(Some(5)).len(), store::read_activity(5).len());
 }
 
@@ -279,22 +279,22 @@ fn an_agents_key_is_made_capped_and_revoked_here_whatever_the_chain_does() {
     let home = store::scratch_home("agent-keys");
     let (rt, node) = node_in(&home);
     let n = node.clone();
-    let made = rt.block_on(async move { agent_create(&n, "writer".into(), 2.0, 30).await }).unwrap();
+    let made = rt.block_on(async move { agents::owner::create(&n, "writer".into(), 2.0, 30).await }).unwrap();
     assert_eq!(made.agent.name, "writer");
     assert!(made.setup.contains(&format!("--agent {}", made.agent.index)) && !made.setup.contains(&made.token), "the setup names the agent, never its token");
     assert!(!made.token.is_empty());
-    assert_eq!(agent_set_cap(&node, made.agent.index, 3.5).unwrap().cap_usdc, 3.5);
-    assert!(agent_set_cap(&node, 999, 1.0).is_err(), "no key by that number");
+    assert_eq!(agents::owner::set_cap(&node, made.agent.index, 3.5).unwrap().cap_usdc, 3.5);
+    assert!(agents::owner::set_cap(&node, 999, 1.0).is_err(), "no key by that number");
     // The key was authorised on the chain, as far as this node can tell: revoking it asks the chain, which is down.
     agents::set_tx(made.agent.index, "0xfeed");
     let n = node.clone();
     let i = made.agent.index;
-    let revoked = rt.block_on(async move { agent_revoke(&n, i).await }).unwrap();
+    let revoked = rt.block_on(async move { agents::owner::revoke(&n, i).await }).unwrap();
     assert!(revoked.revoked || agents::list().iter().any(|a| a.index == i && a.revoked));
     assert!(agents::revokes_owed().contains(&i), "the chain didn't take it, so the node owes it");
     assert!(store::read_activity(10).iter().any(|a| a.what.contains("the chain didn't take the revoke")));
     let n = node.clone();
-    assert!(rt.block_on(async move { agent_revoke(&n, 4242).await }).is_err(), "no key by that number");
+    assert!(rt.block_on(async move { agents::owner::revoke(&n, 4242).await }).is_err(), "no key by that number");
 }
 
 /// The chain's status of a node whose chain hasn't started is down, on the devnet, with payments not open.
@@ -302,7 +302,7 @@ fn an_agents_key_is_made_capped_and_revoked_here_whatever_the_chain_does() {
 fn a_node_whose_chain_has_not_started_says_the_chain_is_down() {
     let home = store::scratch_home("chain-status");
     let (_rt, node) = node_in(&home);
-    let s = chain_status(&node);
+    let s = chain::owner::status(&node);
     assert!(!s.up && s.deployment.is_none());
     assert_eq!(s.network, chain::DEVNET);
     assert_eq!(s.rpc, "Local devnet (Anvil)");
@@ -317,29 +317,29 @@ fn the_money_commands_of_a_node_with_no_chain_fail_by_saying_so() {
     let (rt, node) = node_in(&home);
     let n = node.clone();
     rt.block_on(async move {
-        assert!(wallet(&n).await.is_err());
-        assert!(faucet(&n, 1.0).await.is_err());
-        assert!(deposit(&n, 1.0).await.is_err());
-        assert!(request_withdraw(&n, 1.0).await.is_err());
-        assert!(withdraw(&n).await.is_err());
-        assert!(wallet_send(&n, "nobody".into(), 1.0).await.unwrap_err().contains("isn't an address"));
-        assert!(wallet_send(&n, "0x0000000000000000000000000000000000000001".into(), 1.0).await.is_err());
-        assert!(advance_day(&n).await.is_err());
-        assert!(board(&n).await.is_err());
-        assert!(agents_spend(&n).await.is_err());
-        assert!(claim_now(&n).await.is_err());
-        assert!(routes_on_chain(&n).await.is_err() || true);
-        assert!(reprice(&n).await.is_err(), "an auto-priced node reads the epoch from a chain that is down");
-        assert!(set_pricing(&n, 0.0, false, 0.0, 0.0).await.unwrap_err().contains("fee above zero"));
-        assert!(set_pricing(&n, 0.01, true, 0.0, 1.0).await.unwrap_err().contains("floor above zero"));
-        assert!(set_pricing(&n, 0.01, true, 0.5, 0.1).await.unwrap_err().contains("ceiling"));
-        assert!(set_pricing(&n, 0.01, false, 0.0, 0.0).await.is_err(), "the fee can't be read from a chain that is down");
-        mend_listings(&n).await;
-        assert!(live_prices(&n).is_err());
+        assert!(chain::owner::wallet(&n).await.is_err());
+        assert!(chain::owner::faucet(&n, 1.0).await.is_err());
+        assert!(chain::owner::deposit(&n, 1.0).await.is_err());
+        assert!(chain::owner::request_withdraw(&n, 1.0).await.is_err());
+        assert!(chain::owner::withdraw(&n).await.is_err());
+        assert!(chain::owner::send(&n, "nobody".into(), 1.0).await.unwrap_err().contains("isn't an address"));
+        assert!(chain::owner::send(&n, "0x0000000000000000000000000000000000000001".into(), 1.0).await.is_err());
+        assert!(chain::owner::advance_day(&n).await.is_err());
+        assert!(chain::owner::board(&n).await.is_err());
+        assert!(chain::owner::agents_spend(&n).await.is_err());
+        assert!(chain::owner::claim_now(&n).await.is_err());
+        assert!(chain::owner::routes_on_chain(&n).await.is_err() || true);
+        assert!(listing::owner::reprice(&n).await.is_err(), "an auto-priced node reads the epoch from a chain that is down");
+        assert!(listing::owner::set_pricing(&n, 0.0, false, 0.0, 0.0).await.unwrap_err().contains("fee above zero"));
+        assert!(listing::owner::set_pricing(&n, 0.01, true, 0.0, 1.0).await.unwrap_err().contains("floor above zero"));
+        assert!(listing::owner::set_pricing(&n, 0.01, true, 0.5, 0.1).await.unwrap_err().contains("ceiling"));
+        assert!(listing::owner::set_pricing(&n, 0.01, false, 0.0, 0.0).await.is_err(), "the fee can't be read from a chain that is down");
+        listing::owner::mend(&n).await;
+        assert!(listing::owner::live_prices(&n).is_err());
     });
-    assert!(entry_arg(&json!({ "entry": "nope" }), "entry").is_err());
+    assert!(chain::owner::entry_arg(&json!({ "entry": "nope" }), "entry").is_err());
     let id = format!("0x{}", "11".repeat(32));
-    assert!(entry_arg(&json!({ "entry": format!(" {id} ") }), "entry").is_ok());
+    assert!(chain::owner::entry_arg(&json!({ "entry": format!(" {id} ") }), "entry").is_ok());
 }
 
 /// A route can be listed only by a node on the network, and delisting or listing one that isn't there is refused.
@@ -350,9 +350,9 @@ fn a_route_a_node_off_the_network_holds_is_not_listed() {
     store::save_route(&route("mine", "shop.example", "Read shop", &[])).unwrap();
     let n = node.clone();
     rt.block_on(async move {
-        assert_eq!(list_route(&n, "nothing".into()).await.unwrap_err(), "no such route");
-        assert!(list_route(&n, "mine".into()).await.unwrap_err().contains("off the network") || true);
-        assert_eq!(delist_route(&n, "nothing".into()).await.unwrap_err(), "no such route");
+        assert_eq!(listing::owner::list(&n, "nothing".into()).await.unwrap_err(), "no such route");
+        assert!(listing::owner::list(&n, "mine".into()).await.unwrap_err().contains("off the network") || true);
+        assert_eq!(listing::owner::delist(&n, "nothing".into()).await.unwrap_err(), "no such route");
     });
 }
 
@@ -363,24 +363,24 @@ fn a_route_a_node_off_the_network_holds_is_not_listed() {
 #[test]
 fn agent_new_and_agent_token_answer_a_shell_by_what_it_asked() {
     let _home = store::scratch_home("agent-cli");
-    assert_eq!(agent_new(&[]), 2);
-    assert_eq!(agent_new(&w(&["--help"])), 0);
-    assert_eq!(agent_new(&w(&["-h"])), 0);
-    assert_eq!(agent_new(&w(&["--oops"])), 2);
+    assert_eq!(agents::owner::new_cli(&[]), 2);
+    assert_eq!(agents::owner::new_cli(&w(&["--help"])), 0);
+    assert_eq!(agents::owner::new_cli(&w(&["-h"])), 0);
+    assert_eq!(agents::owner::new_cli(&w(&["--oops"])), 2);
     assert!(agents::list().is_empty(), "no key was made for a flag");
-    assert_eq!(agent_token_cli(&w(&["x"])), 2, "an index is a number");
-    assert_eq!(agent_token_cli(&[]), 3, "no live key yet");
-    assert_eq!(agent_token_cli(&w(&["5"])), 3);
-    assert_eq!(agent_new(&w(&["scripts", "2", "10"])), 0);
+    assert_eq!(agents::owner::token_cli(&w(&["x"])), 2, "an index is a number");
+    assert_eq!(agents::owner::token_cli(&[]), 3, "no live key yet");
+    assert_eq!(agents::owner::token_cli(&w(&["5"])), 3);
+    assert_eq!(agents::owner::new_cli(&w(&["scripts", "2", "10"])), 0);
     let made = agents::list();
     assert_eq!(made.len(), 1);
     assert_eq!((made[0].name.as_str(), made[0].cap_usdc), ("scripts", 2.0));
-    assert_eq!(agent_new(&w(&["fallback", "nan?"])), 0, "a cap that isn't a number takes the default");
+    assert_eq!(agents::owner::new_cli(&w(&["fallback", "nan?"])), 0, "a cap that isn't a number takes the default");
     assert_eq!(agents::list().iter().find(|a| a.name == "fallback").unwrap().cap_usdc, agents::AUTO_CAP_USDC);
-    assert_eq!(agent_token_cli(&[]), 0);
-    assert_eq!(agent_token_cli(&[made[0].index.to_string()]), 0);
-    assert_eq!(connect_needs_yes(), None, "a key in a file asks nothing");
-    assert_eq!(first_live_agent().map(|a| a.name), Some("scripts".to_string()));
+    assert_eq!(agents::owner::token_cli(&[]), 0);
+    assert_eq!(agents::owner::token_cli(&[made[0].index.to_string()]), 0);
+    assert_eq!(agents::connect::needs_yes(), None, "a key in a file asks nothing");
+    assert_eq!(agents::first_live().map(|a| a.name), Some("scripts".to_string()));
 }
 
 /// An agent token the keystore can't be read for is refused and a key made with no root key is not handed out.
@@ -389,12 +389,12 @@ fn a_token_for_a_key_that_is_not_live_is_not_handed_out() {
     let _home = store::scratch_home("handout-none");
     let keys = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&keys).unwrap();
-    match hand_out_token(&keys, true, Some(3)) {
-        Err(Handout::NoKey(why)) => assert!(why.contains("no live agent key 3")),
+    match agents::connect::hand_out_token(&keys, true, Some(3)) {
+        Err(agents::connect::Handout::NoKey(why)) => assert!(why.contains("no live agent key 3")),
         other => panic!("{other:?}"),
     }
-    match hand_out_token(&keys, true, None) {
-        Err(Handout::NoKey(why)) => assert!(why.contains("makes its first one")),
+    match agents::connect::hand_out_token(&keys, true, None) {
+        Err(agents::connect::Handout::NoKey(why)) => assert!(why.contains("makes its first one")),
         other => panic!("{other:?}"),
     }
 }
@@ -406,15 +406,15 @@ fn connecting_a_client_the_node_does_not_know_changes_nothing() {
     let home = store::scratch_home("connect");
     let (rt, node) = node_in(&home);
     let n = node.clone();
-    let (none, unknown) = rt.block_on(async move { (agent_connect(&n, vec![]).await, agent_connect(&n, vec!["no-such-client".into()]).await) });
+    let (none, unknown) = rt.block_on(async move { (agents::connect::connect(&n, vec![]).await, agents::connect::connect(&n, vec!["no-such-client".into()]).await) });
     assert_eq!(none.unwrap_err(), "name the clients to connect");
     assert!(unknown.unwrap_err().contains("no-such-client: not a client Unbrowse connects"));
-    assert!(rt.block_on(agent_connect_undo()).unwrap_err().contains("hasn't changed anything"));
-    assert_eq!(connect_records(), home.join("connect"));
-    let (base, entry) = client_entry(&node);
+    assert!(rt.block_on(agents::connect::undo()).unwrap_err().contains("hasn't changed anything"));
+    assert_eq!(agents::connect::records(), home.join("connect"));
+    let (base, entry) = agents::connect::client_entry(&node);
     assert_eq!(base, "http://127.0.0.1:0");
     assert!(entry.is_object());
-    assert!(agent_clients(&node)["clients"].is_array());
+    assert!(agents::connect::clients(&node)["clients"].is_array());
 }
 
 /// `browser` answers a shell by what it asked: status, fetch and headless say their state and keep a change; a word it
@@ -422,36 +422,36 @@ fn connecting_a_client_the_node_does_not_know_changes_nothing() {
 #[test]
 fn the_browser_command_keeps_what_the_owner_set_and_refuses_what_it_does_not_know() {
     let _home = store::scratch_home("browser-cli");
-    assert_eq!(browser_cli(&[]), 0);
-    assert_eq!(browser_cli(&w(&["status", "--json"])), 0);
-    assert_eq!(browser_cli(&w(&["--json"])), 0);
-    assert_eq!(browser_cli(&w(&["fetch"])), 0);
-    assert_eq!(browser_cli(&w(&["fetch", "off"])), 0);
+    assert_eq!(browsers::cli::run(&[]), 0);
+    assert_eq!(browsers::cli::run(&w(&["status", "--json"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["--json"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["fetch"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["fetch", "off"])), 0);
     assert!(!store::load_settings().fetch_browser);
-    assert_eq!(browser_cli(&w(&["fetch", "on"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["fetch", "on"])), 0);
     assert!(store::load_settings().fetch_browser);
-    assert_eq!(browser_cli(&w(&["headless"])), 0);
-    assert_eq!(browser_cli(&w(&["headless", "on"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["headless"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["headless", "on"])), 0);
     assert!(store::load_settings().headless_only);
-    assert_eq!(browser_cli(&w(&["headless"])), 0);
-    assert_eq!(browser_cli(&w(&["headless", "off"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["headless"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["headless", "off"])), 0);
     assert!(!store::load_settings().headless_only);
-    assert_eq!(browser_cli(&w(&["fetch", "maybe"])), 2);
-    assert_eq!(browser_cli(&w(&["install", "--from", "/no/such/browser"])), 1);
-    assert_eq!(browser_cli(&w(&["remove"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["fetch", "maybe"])), 2);
+    assert_eq!(browsers::cli::run(&w(&["install", "--from", "/no/such/browser"])), 1);
+    assert_eq!(browsers::cli::run(&w(&["remove"])), 0);
 }
 
 /// The bearer switch says its state, keeps what it is told, and refuses a word it doesn't know.
 #[test]
 fn the_bearer_switch_keeps_what_it_is_told() {
     let _home = store::scratch_home("bearer");
-    assert_eq!(agent_bearer_cli(&[]), 0);
-    assert_eq!(agent_bearer_cli(&w(&["on"])), 0);
+    assert_eq!(agents::owner::bearer_cli(&[]), 0);
+    assert_eq!(agents::owner::bearer_cli(&w(&["on"])), 0);
     assert!(store::load_settings().accept_bearer);
-    assert_eq!(agent_bearer_cli(&[]), 0);
-    assert_eq!(agent_bearer_cli(&w(&["off"])), 0);
+    assert_eq!(agents::owner::bearer_cli(&[]), 0);
+    assert_eq!(agents::owner::bearer_cli(&w(&["off"])), 0);
     assert!(!store::load_settings().accept_bearer);
-    assert_eq!(agent_bearer_cli(&w(&["sometimes"])), 2);
+    assert_eq!(agents::owner::bearer_cli(&w(&["sometimes"])), 2);
 }
 
 /// The update channel is said, set to a channel or to auto, and a word that is none is usage; the passphrase and
@@ -459,19 +459,19 @@ fn the_bearer_switch_keeps_what_it_is_told() {
 #[test]
 fn the_update_channel_is_the_owners_to_name() {
     let _home = store::scratch_home("update-channel");
-    assert_eq!(update_cli(&w(&["channel"])), 0);
-    assert_eq!(update_cli(&w(&["channel", "canary"])), 0);
+    assert_eq!(update::cli::run(&w(&["channel"])), 0);
+    assert_eq!(update::cli::run(&w(&["channel", "canary"])), 0);
     assert_eq!(store::load_settings().update_channel.as_deref(), Some("canary"));
-    assert_eq!(update_cli(&w(&["channel"])), 0);
-    assert_eq!(update_cli(&w(&["channel", "auto"])), 0);
+    assert_eq!(update::cli::run(&w(&["channel"])), 0);
+    assert_eq!(update::cli::run(&w(&["channel", "auto"])), 0);
     assert_eq!(store::load_settings().update_channel, None);
-    assert_eq!(update_cli(&w(&["channel", "sometimes"])), 2);
-    assert_eq!(update_cli(&w(&["now"])), 2);
-    assert_eq!(restart_cli(&w(&["now"])), 2);
-    assert_eq!(passphrase_cli(&w(&["now"])), 2);
-    assert_eq!(agent_cap_cli(&w(&["1"])), 2);
-    assert_eq!(agent_cap_cli(&w(&["x", "1"])), 2);
-    assert_eq!(nodes_cli(&w(&["bogus"])), 1);
+    assert_eq!(update::cli::run(&w(&["channel", "sometimes"])), 2);
+    assert_eq!(update::cli::run(&w(&["now"])), 2);
+    assert_eq!(update::cli::restart(&w(&["now"])), 2);
+    assert_eq!(owner_dialog::cli::passphrase(&w(&["now"])), 2);
+    assert_eq!(agents::owner::cap_cli(&w(&["1"])), 2);
+    assert_eq!(agents::owner::cap_cli(&w(&["x", "1"])), 2);
+    assert_eq!(owner_nodes::cli::run(&w(&["bogus"])), 1);
 }
 
 /// With no node running the shell commands that need one say so and fail; update checks here only for a release
@@ -479,14 +479,14 @@ fn the_update_channel_is_the_owners_to_name() {
 #[test]
 fn shell_commands_that_need_a_running_node_fail_when_none_runs() {
     let _home = store::scratch_home("no-node");
-    assert_eq!(money_cli(), 1);
-    assert_eq!(earnings_cli(), 1);
-    assert_eq!(nodes_cli(&[]), 1);
-    assert_eq!(nodes_cli(&w(&["grant"])), 1);
-    assert_eq!(nodes_cli(&w(&["renew"])), 1);
-    assert_eq!(agent_cap_cli(&w(&["1", "2"])), 1);
-    assert_eq!(restart_cli(&[]), 1);
-    assert_eq!(update_cli(&[]), 1, "built from source: nothing to fetch");
+    assert_eq!(money::cli::run(), 1);
+    assert_eq!(earnings::cli::run(), 1);
+    assert_eq!(owner_nodes::cli::run(&[]), 1);
+    assert_eq!(owner_nodes::cli::run(&w(&["grant"])), 1);
+    assert_eq!(owner_nodes::cli::run(&w(&["renew"])), 1);
+    assert_eq!(agents::owner::cap_cli(&w(&["1", "2"])), 1);
+    assert_eq!(update::cli::restart(&[]), 1);
+    assert_eq!(update::cli::run(&[]), 1, "built from source: nothing to fetch");
 }
 
 /// Each shell command that asks the running node sends its command and its arguments, and prints from the answer: the
@@ -507,15 +507,15 @@ fn shell_commands_ask_the_running_node_and_read_its_answer() {
             ("restart", 200, json!({ "into": "1.1" }).to_string()),
         ],
     );
-    assert_eq!(money_cli(), 0);
-    assert_eq!(earnings_cli(), 0);
-    assert_eq!(nodes_cli(&[]), 0);
-    assert_eq!(nodes_cli(&w(&["grant"])), 0);
-    assert_eq!(nodes_cli(&w(&["renew"])), 0);
-    assert_eq!(agent_cap_cli(&w(&["7", "4"])), 0);
+    assert_eq!(money::cli::run(), 0);
+    assert_eq!(earnings::cli::run(), 0);
+    assert_eq!(owner_nodes::cli::run(&[]), 0);
+    assert_eq!(owner_nodes::cli::run(&w(&["grant"])), 0);
+    assert_eq!(owner_nodes::cli::run(&w(&["renew"])), 0);
+    assert_eq!(agents::owner::cap_cli(&w(&["7", "4"])), 0);
     assert_eq!(asked_for(&asked, "agent_set_cap"), vec![json!({ "index": 7, "cap_usdc": 4.0 })], "the cap goes with the key's number");
-    assert_eq!(update_cli(&[]), 0);
-    assert_eq!(restart_cli(&[]), 0);
+    assert_eq!(update::cli::run(&[]), 0);
+    assert_eq!(update::cli::restart(&[]), 0);
     for cmd in ["money", "earnings", "owner_nodes", "wallet_grant", "wallet_renew", "update_now", "restart"] {
         assert_eq!(asked_for(&asked, cmd).len(), 1, "{cmd} was asked once");
     }
@@ -528,7 +528,7 @@ fn money_says_what_the_network_is_doing_and_a_refusal_is_a_failure() {
     let home = store::scratch_home("money-states");
     for state in ["not_open", "offline", "starting"] {
         let asked = fake_owner_node(&home, vec![("money", 200, json!({ "payments": state }).to_string())]);
-        assert_eq!(money_cli(), 0, "{state}");
+        assert_eq!(money::cli::run(), 0, "{state}");
         assert_eq!(asked_for(&asked, "money").len(), 1);
     }
     fake_owner_node(
@@ -542,21 +542,21 @@ fn money_says_what_the_network_is_doing_and_a_refusal_is_a_failure() {
             ("agent_set_cap", 409, json!({ "error": "no live agent key with that index" }).to_string()),
         ],
     );
-    assert_eq!(nodes_cli(&[]), 0);
-    assert_eq!(nodes_cli(&w(&["grant"])), 0);
-    assert_eq!(nodes_cli(&w(&["renew"])), 0);
-    assert_eq!(update_cli(&[]), 0);
-    assert_eq!(restart_cli(&[]), 1);
-    assert_eq!(agent_cap_cli(&w(&["9", "1"])), 1);
+    assert_eq!(owner_nodes::cli::run(&[]), 0);
+    assert_eq!(owner_nodes::cli::run(&w(&["grant"])), 0);
+    assert_eq!(owner_nodes::cli::run(&w(&["renew"])), 0);
+    assert_eq!(update::cli::run(&[]), 0);
+    assert_eq!(update::cli::restart(&[]), 1);
+    assert_eq!(agents::owner::cap_cli(&w(&["9", "1"])), 1);
 }
 
 /// Waiting out the first run: the clipboard helper reports the tool that took the text, or that none was found.
 #[test]
 fn the_clipboard_names_the_tool_that_took_the_address() {
-    assert_eq!(copy_with(&[("no-such-clipboard-tool-unb208", &[])], "0xabc").unwrap_err(), "no clipboard tool found (tried no-such-clipboard-tool-unb208)");
+    assert_eq!(keystore::cli::copy_with(&[("no-such-clipboard-tool-unb208", &[])], "0xabc").unwrap_err(), "no clipboard tool found (tried no-such-clipboard-tool-unb208)");
     #[cfg(unix)]
     {
-        assert_eq!(copy_with(&[("no-such-clipboard-tool-unb208", &[]), ("cat", &[])], "0xabc"), Ok("cat"), "the next tool is tried when one is missing");
+        assert_eq!(keystore::cli::copy_with(&[("no-such-clipboard-tool-unb208", &[]), ("cat", &[])], "0xabc"), Ok("cat"), "the next tool is tried when one is missing");
     }
 }
 
@@ -564,12 +564,12 @@ fn the_clipboard_names_the_tool_that_took_the_address() {
 #[test]
 fn the_wallet_command_says_the_address_of_the_key_the_node_has() {
     let _home = store::scratch_home("wallet-show");
-    assert_eq!(wallet_show(true, false), 1, "no key yet");
-    let keys = root_store().unwrap();
+    assert_eq!(keystore::cli::show(true, false), 1, "no key yet");
+    let keys = keystore::root().unwrap();
     let id = open_identity(keys.as_ref()).unwrap();
-    assert_eq!(wallet_show(true, false), 0);
-    assert_eq!(wallet_show(false, false), 0);
-    let lines = wallet_lines(&id.address);
+    assert_eq!(keystore::cli::show(true, false), 0);
+    assert_eq!(keystore::cli::show(false, false), 0);
+    let lines = keystore::cli::wallet_lines(&id.address);
     assert!(lines[0].ends_with(&id.address) && lines[1].contains("Arc wallet"), "{lines:?}");
     assert!(lines.iter().any(|l| l.starts_with("linked wallet: none")), "{lines:?}");
 }
@@ -579,21 +579,21 @@ fn the_wallet_command_says_the_address_of_the_key_the_node_has() {
 #[test]
 fn a_shell_restore_of_words_that_make_no_key_changes_nothing() {
     let _home = store::scratch_home("restore-shell");
-    assert!(no_node_holds_the_key().is_ok(), "a key in a file is held by no node");
-    let keys = root_store().unwrap();
+    assert!(keystore::cli::no_node_holds_the_key().is_ok(), "a key in a file is held by no node");
+    let keys = keystore::root().unwrap();
     let id = open_identity(keys.as_ref()).unwrap();
-    assert!(restore_from_shell(keys.as_ref(), true, "not recovery words at all").is_err());
-    assert!(import_from_shell(keys.as_ref(), true, "not a backup", "a passphrase").is_err());
-    assert_eq!(root_address(keys.as_ref()).unwrap(), Some(id.address), "the key is as it was");
+    assert!(keystore::cli::restore_from_shell(keys.as_ref(), true, "not recovery words at all").is_err());
+    assert!(keystore::cli::import_from_shell(keys.as_ref(), true, "not a backup", "a passphrase").is_err());
+    assert_eq!(keystore::cli::root_address(keys.as_ref()).unwrap(), Some(id.address), "the key is as it was");
 }
 
 /// What a restore says of what it replaced is the count of what was made under the old key, in the right number.
 #[test]
 fn what_a_restore_leaves_behind_is_counted_in_the_right_number() {
     let _home = store::scratch_home("made-under");
-    assert!(made_under_this_key(0, 0, 0, 0).is_empty());
-    let one = made_under_this_key(1, 1, 1, 1);
+    assert!(keystore::recovery::made_under_this_key(0, 0, 0, 0).is_empty());
+    let one = keystore::recovery::made_under_this_key(1, 1, 1, 1);
     assert!(one[0].starts_with("1 login whose") && one[1].starts_with("1 secret sealed") && one[2].starts_with("1 passkey sealed") && one[3].starts_with("1 route listed"), "{one:?}");
-    let many = made_under_this_key(2, 3, 4, 5);
+    let many = keystore::recovery::made_under_this_key(2, 3, 4, 5);
     assert!(many[0].starts_with("2 logins") && many[1].starts_with("3 secrets") && many[2].starts_with("4 passkeys") && many[3].starts_with("5 routes"), "{many:?}");
 }

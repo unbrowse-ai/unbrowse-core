@@ -11,6 +11,8 @@ use serde::Serialize;
 
 use crate::{agents, chain, link, store, St};
 
+pub(crate) mod cli;
+
 #[derive(Serialize, Debug)]
 pub struct Money {
     /// The one figure: USDC at the node's address, plus its deposit, plus the owner's account deposit while it pays for
@@ -117,9 +119,12 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
     let me = chain::owner_address(keys)?;
     let settings = store::load_settings();
     let live = node.chain.network();
-    let payments = crate::chain_status(node).payments;
+    let payments = crate::chain::owner::status(node).payments;
     let all = agents::list();
-    let live_keys: Vec<&agents::Agent> = all.iter().filter(|a| !a.revoked && a.expires > store::now()).collect();
+    let live_keys: Vec<&agents::Agent> = {
+        let now = store::now();
+        all.iter().filter(|a| a.is_live(now)).collect()
+    };
     if !matches!(payments, "test" | "open") {
         let agents = live_keys.iter().map(|a| AgentMoney { index: a.index, name: a.name.clone(), daily_limit: usdc(a.cap_usdc), spent_today: usdc(0.0), pays_from: "node" }).collect();
         return Ok(Money {

@@ -155,14 +155,14 @@ pub fn cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    match crate::owner_call_within(cmd, body, std::time::Duration::from_secs(300)) {
+    match crate::owner_client::call_within(cmd, body, std::time::Duration::from_secs(300)) {
         Ok(v) if json_out => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             0
         }
         Ok(v) => {
             if cmd == "bounty_list" {
-                if let Ok(a) = crate::owner_call_within("bounty_auto", json!({ "on": null }), std::time::Duration::from_secs(30)) {
+                if let Ok(a) = crate::owner_client::call_within("bounty_auto", json!({ "on": null }), std::time::Duration::from_secs(30)) {
                     println!("{}\n", auto_line(a["on"] != false));
                 }
             }

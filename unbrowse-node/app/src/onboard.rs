@@ -170,17 +170,17 @@ fn say(text: &str) -> Result<(), String> {
 
 fn node_step() -> Result<(), String> {
     let port = store::api_port();
-    match crate::owner_ask("identity", json!({}), Duration::from_secs(20)) {
+    match crate::owner_client::ask("identity", json!({}), Duration::from_secs(20)) {
         Ok(_) => {
             println!("1/6 node: running on 127.0.0.1:{port}");
             Ok(())
         }
-        Err(crate::Unanswered::NoNode(_)) => {
+        Err(crate::owner_client::Unanswered::NoNode(_)) => {
             let (pid, log) = start_node()?;
             println!("1/6 node: started on 127.0.0.1:{port} (pid {pid}), in the background; what it says goes to {}", log.display());
             Ok(())
         }
-        Err(crate::Unanswered::Node(e)) => Err(format!("the node on 127.0.0.1:{port} didn't answer as its owner expects: {e}")),
+        Err(crate::owner_client::Unanswered::Node(e)) => Err(format!("the node on 127.0.0.1:{port} didn't answer as its owner expects: {e}")),
     }
 }
 
@@ -222,7 +222,7 @@ fn start_node() -> Result<(u32, PathBuf), String> {
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("the node stopped as it started ({status}): what it said is in {}", log.display()));
         }
-        if crate::owner_ask("identity", json!({}), Duration::from_secs(5)).is_ok() {
+        if crate::owner_client::ask("identity", json!({}), Duration::from_secs(5)).is_ok() {
             return Ok((pid, log));
         }
         if Instant::now() > until {
@@ -262,7 +262,7 @@ fn passphrase_step() -> Result<(), String> {
         println!("2/6 owner passphrase: not set (`unbrowse-node passphrase` sets one later)");
         return Ok(());
     }
-    let said = crate::root_store().and_then(|keys| crate::set_passphrase(keys.as_ref()))?;
+    let said = crate::keystore::root().and_then(|keys| crate::owner_dialog::set_passphrase(keys.as_ref()))?;
     println!("2/6 owner passphrase: {said}");
     Ok(())
 }
@@ -318,7 +318,7 @@ fn terms_step(keep_off: bool, accepted_on_the_command_line: bool) -> Result<(), 
 /// Connects the agent apps named on the command line (`--connect`), `all` meaning every one found here and not
 /// connected yet; with none named, says which are found and connected.
 fn apps_step(named: Option<&[String]>) -> Result<(), String> {
-    let clients = crate::owner_call("agent_clients", json!({}))?;
+    let clients = crate::owner_client::call("agent_clients", json!({}))?;
     let found: Vec<(String, String, bool)> = clients["clients"]
         .as_array()
         .into_iter()
@@ -341,7 +341,7 @@ fn apps_step(named: Option<&[String]>) -> Result<(), String> {
         println!("5/6 agent apps: none waiting to be connected");
         return Ok(());
     }
-    let done = crate::owner_call("agent_connect", json!({ "clients": ids }))?;
+    let done = crate::owner_client::call("agent_connect", json!({ "clients": ids }))?;
     for r in done["results"].as_array().into_iter().flatten() {
         let name = r["name"].as_str().unwrap_or("?");
         match (r["ok"] == true, r["restart_needed"] == true) {
@@ -355,7 +355,7 @@ fn apps_step(named: Option<&[String]>) -> Result<(), String> {
 
 /// Turns on the node's address for ChatGPT and Claude on the web (`--web`), and says how an app adds it.
 fn web_step(on: bool) -> Result<(), String> {
-    let r = if on { crate::owner_call("remote_set", json!({ "on": true }))? } else { crate::remote::status() };
+    let r = if on { crate::owner_client::call("remote_set", json!({ "on": true }))? } else { crate::remote::status() };
     match (r["on"] == true, r["url"].as_str()) {
         (true, Some(url)) => println!("6/6 web address: {url}: add it in ChatGPT or Claude as a custom connector named Unbrowse, and allow its sign-in when this node asks"),
         _ => println!("6/6 web address: off (--web turns it on, for ChatGPT and Claude on the web)"),
@@ -366,7 +366,7 @@ fn web_step(on: bool) -> Result<(), String> {
 // ---- 4. signing in ----
 
 fn sign_in_step(chosen: Option<Chosen>) -> Result<(), String> {
-    let st = crate::owner_call("link_status", json!({}))?;
+    let st = crate::owner_client::call("link_status", json!({}))?;
     if let Some(owner) = st["owner"].as_str() {
         println!("4/6 signed in already as {owner}");
         return Ok(());
@@ -430,12 +430,12 @@ fn signed_in(way: login::Way) -> Result<login::Done, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let steps = tx.clone();
-        let ended = login::sign_in(&crate::owner_call_within, way, &login::Waits::default(), &mut |s| {
+        let ended = login::sign_in(&crate::owner_client::call_within, way, &login::Waits::default(), &mut |s| {
             let _ = steps.send(Heard::Step(s));
         });
         let _ = tx.send(Heard::Ended(ended));
     });
-    let answer = |cmd: &str, body: serde_json::Value| crate::owner_call_within(cmd, body, Duration::from_secs(owner_dialog::WAIT_SECS + 30));
+    let answer = |cmd: &str, body: serde_json::Value| crate::owner_client::call_within(cmd, body, Duration::from_secs(owner_dialog::WAIT_SECS + 30));
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(Heard::Step(login::Step::Page { url, opened })) => {
@@ -449,7 +449,7 @@ fn signed_in(way: login::Way) -> Result<login::Done, String> {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 let waiting = answer("confirmations", json!({}))?;
                 if waiting.as_array().is_some_and(|l| !l.is_empty()) {
-                    let said = crate::confirm_on_terminal(1, &answer)?;
+                    let said = crate::owner_dialog::confirm_on_terminal(1, &answer)?;
                     println!("{said}");
                 }
             }
@@ -465,11 +465,11 @@ fn status() -> (Vec<String>, bool) {
     let s = store::load_settings();
     let port = store::api_port();
     let mut lines = Vec::new();
-    let node = crate::owner_ask("identity", json!({}), Duration::from_secs(20));
+    let node = crate::owner_client::ask("identity", json!({}), Duration::from_secs(20));
     lines.push(match &node {
         Ok(id) => format!("node: running on 127.0.0.1:{port}, its own wallet {}", id["address"].as_str().unwrap_or("?")),
-        Err(crate::Unanswered::NoNode(_)) => "node: not running (`unbrowse-node onboard` starts it)".into(),
-        Err(crate::Unanswered::Node(e)) => format!("node: on 127.0.0.1:{port}, but not answering: {e}"),
+        Err(crate::owner_client::Unanswered::NoNode(_)) => "node: not running (`unbrowse-node onboard` starts it)".into(),
+        Err(crate::owner_client::Unanswered::Node(e)) => format!("node: on 127.0.0.1:{port}, but not answering: {e}"),
     });
     lines.push(match s.terms_accepted.as_deref() == Some(terms::TERMS_VERSION) {
         true => format!("terms {}: acknowledged", terms::TERMS_VERSION),
@@ -477,13 +477,13 @@ fn status() -> (Vec<String>, bool) {
     });
     lines.push(format!("network: {}", terms::joining(&s)));
     lines.push(format!("owner passphrase: {}", if owner_dialog::passphrase_file().exists() { "set" } else { "not set" }));
-    let owner = node.ok().and_then(|_| crate::owner_call("link_status", json!({})).ok()).and_then(|st| st["owner"].as_str().map(str::to_string));
+    let owner = node.ok().and_then(|_| crate::owner_client::call("link_status", json!({})).ok()).and_then(|st| st["owner"].as_str().map(str::to_string));
     lines.push(match &owner {
         Some(o) => format!("signed in: yes, as {o}"),
         None => "signed in: no (`unbrowse-node onboard` signs you in)".into(),
     });
     // The node's own setup list (`setup_status`), the one the window draws and an agent reads with unbrowse_setup.
-    if let Ok(setup) = crate::owner_call("setup_status", json!({})) {
+    if let Ok(setup) = crate::owner_client::call("setup_status", json!({})) {
         lines.push("setup:".into());
         for s in setup["steps"].as_array().into_iter().flatten() {
             let mark = if s["done"] == true { "done" } else if s["optional"] == true { "optional" } else { "to do" };
