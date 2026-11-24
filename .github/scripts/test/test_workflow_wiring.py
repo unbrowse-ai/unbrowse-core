@@ -122,6 +122,19 @@ def summaries_that_fail_on_nothing_to_say(doc: dict) -> list[str]:
     return problems
 
 
+def a_schedule_cancels_a_push(doc: dict) -> bool:
+    """Whether a workflow's scheduled run and a push's run share one group that cancels in progress: the nightly run
+    then kills the push's run of the same commit (QA 45328263663, cancelled at 05:01 by the schedule started at 05:00),
+    and the push's verdict is never written."""
+    on = doc.get("on") or {}
+    if not ("push" in on and "schedule" in on):
+        return False
+    c = doc.get("concurrency")
+    if not isinstance(c, dict) or not c.get("cancel-in-progress"):
+        return False
+    return "github.event_name" not in str(c.get("group", ""))
+
+
 class WhatAJobIsHandedIsWhatItUses(unittest.TestCase):
     def docs(self) -> dict[str, dict]:
         return {p.name: load(p) for p in sorted(WORKFLOWS.glob("*.y*ml"))}
@@ -143,6 +156,13 @@ class WhatAJobIsHandedIsWhatItUses(unittest.TestCase):
                 self.assertEqual(summaries_that_fail_on_nothing_to_say(doc), [])
         broken = {"jobs": {"fix": {"steps": [{"name": "Summary", "run": '{\n  echo "Asked: $ACT"\n  [ -f .autofix/summary.md ] && { echo; cat .autofix/summary.md; }\n} >> "$GITHUB_STEP_SUMMARY"\n'}]}}}
         self.assertEqual(len(summaries_that_fail_on_nothing_to_say(broken)), 1, "the reader sees the shape that broke")
+
+    def test_a_scheduled_run_never_cancels_a_pushs(self):
+        for file, doc in self.docs().items():
+            with self.subTest(workflow=file):
+                self.assertFalse(a_schedule_cancels_a_push(doc), "the schedule's run would cancel the push's")
+        shared = {"on": {"push": {}, "schedule": [{}]}, "concurrency": {"group": "qa-${{ github.ref }}", "cancel-in-progress": True}}
+        self.assertTrue(a_schedule_cancels_a_push(shared), "the reader sees the shape that broke")
 
     def test_the_readers_catch_what_broke(self):
         """Both readers, on the two workflows as they were when each failed."""
