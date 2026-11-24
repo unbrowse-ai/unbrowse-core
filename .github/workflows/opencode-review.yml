@@ -95,11 +95,13 @@ jobs:
             echo "::warning::Code review didn't run: add OPENCODE_API_KEY as a repository secret (an OpenCode Console key)"
           fi
       # The script that answers it, from staging: a job starts with an empty work tree (run 45318046756: "can't open
-      # file .github/scripts/review_plan.py").
+      # file .github/scripts/review_plan.py"). In a folder of its own: a sparse checkout at the root stays sparse when
+      # staging's full tree is checked out over it, and the install then finds no lockfile (run 45382763749).
       - if: steps.auth.outputs.ok == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: staging
+          path: plan
           persist-credentials: false
           sparse-checkout: .github/scripts/review_plan.py
           sparse-checkout-cone-mode: false
@@ -115,9 +117,9 @@ jobs:
           PR: ${{ inputs.pr }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            python3 -I .github/scripts/review_plan.py --repo "$REPO" --mode "$MODE" --dispatch --pr "$PR"
+            python3 -I plan/.github/scripts/review_plan.py --repo "$REPO" --mode "$MODE" --dispatch --pr "$PR"
           else
-            python3 -I .github/scripts/review_plan.py --repo "$REPO" --mode "$MODE" --run "$RUN_ID"
+            python3 -I plan/.github/scripts/review_plan.py --repo "$REPO" --mode "$MODE" --run "$RUN_ID"
           fi
       # staging's tree: the rules, the scripts, and the base the change is read against. The only code that runs.
       - if: steps.plan.outputs.act == 'true'
@@ -159,7 +161,7 @@ jobs:
       - name: Install the pinned opencode CLI
         if: steps.plan.outputs.act == 'true'
         run: |
-          npm ci --silent --ignore-scripts --prefix .github/tools/opencode
+          npm ci --no-audit --no-fund --loglevel=error --ignore-scripts --prefix .github/tools/opencode
           node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs
           .github/tools/opencode/node_modules/.bin/opencode --version
       # The agent's own config and prompt, from staging, into a home of its own: the pull request configures nothing.
@@ -173,12 +175,15 @@ jobs:
         if: steps.plan.outputs.act == 'true'
         env:
           HOME: ${{ runner.temp }}/opencode-home
+          # The runner sets its own XDG_CONFIG_HOME, which wins over HOME: opencode then read /home/runner/.config and
+          # had no `review` agent (run 45385630392).
+          XDG_CONFIG_HOME: ${{ runner.temp }}/opencode-home/.config
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ASKED: ${{ vars.OPENCODE_MODEL || vars.AGENT_MODEL }}
         run: |
           # The model is checked the way every CI agent's is: a Claude model is refused, a fallback is said.
           MODEL=$(python3 -I .github/scripts/agent_cli.py --which-model "$ASKED")
-          timeout 30m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived \
+          timeout 30m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived --print-logs --log-level warn \
             --agent review --format json --model "$MODEL" \
             "Review the change in review.diff. Answer as your instructions say." \
             > "$RUNNER_TEMP/review/events.jsonl" < /dev/null
@@ -189,9 +194,10 @@ jobs:
       - name: Read the answer
         id: render
         if: steps.plan.outputs.act == 'true'
-        run: python3 -I .github/scripts/code_review.py --events "$RUNNER_TEMP/review/events.jsonl" \
-          --diff review.diff --pr "${{ steps.plan.outputs.pr }}" --head "${{ steps.plan.outputs.head }}" \
-          --tree pr --out "$RUNNER_TEMP/review"
+        run: |
+          python3 -I .github/scripts/code_review.py --events "$RUNNER_TEMP/review/events.jsonl" \
+            --diff review.diff --pr "${{ steps.plan.outputs.pr }}" --head "${{ steps.plan.outputs.head }}" \
+            --tree pr --out "$RUNNER_TEMP/review"
       - name: Post the review
         if: steps.plan.outputs.act == 'true'
         env:

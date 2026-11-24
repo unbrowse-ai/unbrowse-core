@@ -191,7 +191,7 @@ jobs:
       - name: Install the pinned opencode CLI
         if: steps.plan.outputs.act == 'true'
         run: |
-          npm ci --silent --ignore-scripts --prefix .github/tools/opencode
+          npm ci --no-audit --no-fund --loglevel=error --ignore-scripts --prefix .github/tools/opencode
           node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs
           .github/tools/opencode/node_modules/.bin/opencode --version
       - name: Place the agent's config
@@ -204,12 +204,15 @@ jobs:
         if: steps.plan.outputs.act == 'true'
         env:
           HOME: ${{ runner.temp }}/opencode-home
+          # The runner sets its own XDG_CONFIG_HOME, which wins over HOME: opencode then read /home/runner/.config and
+          # had no agent of ours (run 45385630392).
+          XDG_CONFIG_HOME: ${{ runner.temp }}/opencode-home/.config
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ASKED: ${{ vars.OPENCODE_MODEL || vars.AGENT_MODEL }}
         run: |
           # The model is checked the way every CI agent's is: a Claude model is refused, a fallback is said.
           MODEL=$(python3 -I .github/scripts/agent_cli.py --which-model "$ASKED")
-          timeout 35m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived \
+          timeout 35m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived --print-logs --log-level warn \
             --agent steward --format json --model "$MODEL" \
             "Read pr/.autofix/run.md and do what it asks, as your instructions say." \
             > "$RUNNER_TEMP/steward-events.jsonl" < /dev/null
