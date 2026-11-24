@@ -52,6 +52,9 @@ def load_tasks(path=TASKS, ids=None):
     return [t for t in tasks if want is None or t["id"] in want]
 
 
+ROUTE_HOWS = ("called", "learned", "network")
+
+
 def node_replies(lines):
     """Every reply of the node's tools in a client's stream, read whole (the gate's trace keeps 4000 characters, and a
     reply's `result.browser` sits after its data): its how, route site and path, and whether the browser answered."""
@@ -83,13 +86,15 @@ def node_replies(lines):
                     for page in reply["pages"]:
                         if isinstance(page, dict):
                             out.append({"tool": tool, "json": True, "how": page.get("how"), "site": None,
-                                        "path": None, "ok": page.get("ok"), "browser": page.get("browser")})
+                                        "path": None, "ok": page.get("ok"), "browser": page.get("browser"),
+                                        "mask": MASK in json.dumps(page.get("data"))})
                     continue
                 route = reply.get("route") if isinstance(reply.get("route"), dict) else {}
                 result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
                 out.append({"tool": tool, "json": True, "how": reply.get("how"),
                             "site": route.get("site"), "path": route.get("path"),
-                            "ok": result.get("ok"), "browser": result.get("browser")})
+                            "ok": result.get("ok"), "browser": result.get("browser"),
+                            "mask": MASK in json.dumps(result.get("data"))})
     return out
 
 
@@ -105,6 +110,8 @@ def properties(res, lines):
         "node_calls": len(unb),
         "other_tools": other,
         "answer_mask": MASK in json.dumps(res.get("answer") or {}),
+        "reply_mask": any(r.get("mask") for r in replies),
+        "by_route": any(r.get("json") and r.get("how") in ROUTE_HOWS and r.get("ok") is True for r in replies),
         "route_mask": any(MASK in str(r.get("site") or "") or MASK in str(r.get("path") or "") for r in replies),
         "browser_last": answered[-1]["browser"] if answered else None,
         "values_answered": len(answered),
@@ -124,8 +131,12 @@ def classify(res, task):
     lowered = []
     if p.get("answer_mask"):
         lowered.append("answer_mask: the answer says {session} where a value of the site's stood")
+    if p.get("reply_mask"):
+        lowered.append("reply_mask: the node's own answer says {session} where a value of the site's stood")
     if p.get("route_mask"):
         lowered.append("route_mask: a route's own site or path is {session}")
+    if task.get("answer_by_route") and not p.get("by_route"):
+        lowered.append("no_route: no route answered; the node gave a page to read, not the site's call")
     if task.get("second_value_browserless"):
         if (p.get("values_answered") or 0) < 2:
             lowered.append(f"browser: {p.get('values_answered') or 0} value(s) answered, so a second value without the "
@@ -319,8 +330,9 @@ def cmd_report(a):
         rows.append({"id": t["id"], "class": cls, "outcome": r.get("outcome"), "why": r.get("why_class") or [],
                      "judge": (r.get("judge") or {}).get("why"), "on_node": p.get("on_node", False),
                      "node_calls": p.get("node_calls", 0), "other_tools": p.get("other_tools", []),
-                     "answer_mask": p.get("answer_mask"), "route_mask": p.get("route_mask"),
-                     "browser_last": p.get("browser_last"), "expected": exp, "as_expected": cls in exp if exp else None,
+                     "answer_mask": p.get("answer_mask"), "reply_mask": p.get("reply_mask"),
+                     "route_mask": p.get("route_mask"), "by_route": p.get("by_route"),
+                     "values_answered": p.get("values_answered"), "browser_last": p.get("browser_last"), "expected": exp, "as_expected": cls in exp if exp else None,
                      "because": (t.get("expect") or {}).get("because"), "steve_msg": (t.get("expect") or {}).get("steve_msg"),
                      "answer": str(ans.get("answer") or "")[:300], "wall_s": r.get("wall_s")})
     build = getattr(a, "build", None) or next((r.get("node_build") for r in res.values() if r.get("node_build")), "")
