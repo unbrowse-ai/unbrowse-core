@@ -46,6 +46,7 @@ A flag that cannot be honoured exactly is refused by name, never quietly dropped
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shutil
@@ -310,13 +311,18 @@ def run_opencode(args: dict, workspace: str) -> int:
 
     if args["stream"]:
         emit({"type": "system", "subtype": "init", "tools": init_tools(args, servers, said)})
+    lock = None
     try:
         # The child's own words are kept: a run that dies before it says anything — a missing provider, a flag this
         # version doesn't know, a config it rejects — is exactly the run someone has to diagnose. Anything that isn't
         # one of its JSON events goes to our stderr, which the workflow's log keeps.
+        lock = first_start_lock(env)
         child = subprocess.Popen(argv, cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                  env=env)
         for line in child.stdout:
+            # Its first word means the store is built (or the start failed): the next start may go.
+            release(lock)
+            lock = None
             try:
                 event = json.loads(line)
             except ValueError:
@@ -381,6 +387,7 @@ def run_opencode(args: dict, workspace: str) -> int:
         if stopped is None and last_error and not any(t.strip() for t in texts):
             stopped = f"the model CLI answered an error: {last_error}"
     finally:
+        release(lock)
         if written:
             try:
                 os.remove(written)
@@ -403,6 +410,35 @@ def run_opencode(args: dict, workspace: str) -> int:
     }
     print(json.dumps(result), flush=True)
     return 0 if stopped is None else 1
+
+
+def first_start_lock(env: dict):
+    """Held by the one start that sets up a cold opencode data store, until that child says its first line.
+
+    opencode 2.4.1 builds its store (`<data>/opencode/opencode.db`) on its first start, and a second start on the same
+    cold store meanwhile dies with "Standalone server exited before reporting readiness": four at once on a fresh home,
+    three died; on the warm home all four ran. CI runs these side by side on fresh runners (the skill trials four at a
+    time, the bank's judges three), so the starts on a cold store take turns and a warm one takes no lock at all.
+    Returns the open lock file, or None when the store is already there.
+    """
+    data = env.get("XDG_DATA_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".local", "share")
+    store = os.path.join(data, "opencode", "opencode.db")
+    if os.path.exists(store):
+        return None
+    os.makedirs(data, exist_ok=True)
+    lock = open(os.path.join(data, ".agent-cli-first-start.lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if os.path.exists(store):
+        # Another start set it up while this one waited.
+        release(lock)
+        return None
+    return lock
+
+
+def release(lock) -> None:
+    if lock is not None:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
 
 
 def main(argv: list[str]) -> int:

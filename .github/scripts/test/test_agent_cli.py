@@ -337,6 +337,36 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
 
+    def test_runs_side_by_side_on_a_cold_store_all_start(self):
+        """opencode 2.4.1 sets up its data store on its first start; a second start on the same cold store meanwhile
+        dies with "Standalone server exited before reporting readiness" (measured: four at once on a fresh home, three
+        died; on the warm home all four ran). The skill trials run four at a time on a fresh runner, and three of their
+        sixteen died that way in 3.7 s with no turn (QA 45316072080). The fake does what the real one did."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            home = d / "home"
+            home.mkdir()
+            fake(d, "opencode", (
+                'store="$HOME/.local/share/opencode"\n'
+                'if [ ! -f "$store/opencode.db" ]; then\n'
+                '  mkdir -p "$store"\n'
+                '  if ! mkdir "$store/.setting-up" 2>/dev/null; then\n'
+                '    printf \'{"type":"error","error":{"message":"Standalone server exited before reporting readiness"}}\\n\'\n'
+                '    exit 1\n'
+                '  fi\n'
+                '  sleep 1; : > "$store/opencode.db"; rmdir "$store/.setting-up"\n'
+                'fi\n'
+                'printf \'{"type":"text","part":{"text":"ok"}}\\n\'\n'))
+            full = dict(os.environ, **self.env(d), HOME=str(home))
+            full.pop("XDG_DATA_HOME", None)
+            argv = [sys.executable, str(SCRIPT), "-p", "x", "--output-format", "json"]
+            runs = [subprocess.Popen(argv, env=full, cwd=str(d), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     text=True) for _ in range(4)]
+            answers = [(r.wait(timeout=60), *r.communicate()) for r in runs]
+            for code, out, err in answers:
+                self.assertEqual(code, 0, f"{out}\n{err}")
+                self.assertEqual(json.loads(out.strip().splitlines()[-1])["result"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()
