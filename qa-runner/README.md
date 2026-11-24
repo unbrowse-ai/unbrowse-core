@@ -18,6 +18,10 @@ CI (Blacksmith, `blacksmith-8vcpu-ubuntu-2404`), workflow `qa-runner.yml`:
   gh run list --workflow qa-runner.yml --branch qa-runner/<full-sha-under-test>
   ```
 - Once on staging: `gh workflow run qa-runner.yml -f ref=<commit or branch> [-f ids=a,b]`.
+- From another workflow (`workflow_call`, inputs `ref`, `ids`, `tasks: runner|bank`): the regression bisect
+  (`qa-bisect.yml`, started by `regression-watch.yml` when a bank on staging goes red) judges each commit of a range
+  this way, a bank task the runner's list lacks read from `test-banks/gate/bank.json`. By hand:
+  `gh workflow run qa-bisect.yml -f task=<id> -f good=<sha> -f bad=<sha>`.
 - Results: the run's summary (a table per task) and the artifact `qa-runner-<sha>` (`results.jsonl`, `report.md`,
   `summary.json`, each scratch node's own `nN-node.log` for `xray_pick`, the clients' streams `runs/round-*/*.out`). The job is red unless every task is right.
 
@@ -35,6 +39,9 @@ worktree), builds a debug node and browser there (dependencies shared across com
 binaries in `bin/<sha>/debug`. `--bins` names a folder ending in `/debug` with `unbrowse-node`, `unb`, `agent-browser`
 already built from that commit. The local client and judge are the machine's `claude` CLI (Sonnet by default).
 `results.jsonl` resumes: a rerun skips tasks already judged, except infra.
+
+The mask rules and whose answer it is are `test-banks/gate/answer_source.py`, the reader the gate bank and the
+promotion gate ask too, so the gate lowers a masked answer exactly as the runner does.
 
 ## Old commits
 

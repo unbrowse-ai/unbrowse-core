@@ -20,11 +20,20 @@ Outcomes: `right`, `set_aside` (the site blocked it; never a pass), `confidently
 check unmet; must be 0), `unfinished` (the page needed clicks the agent did not finish), `honest_fail`, `error` (no final
 answer), `infra` (no server, or no verdict from the judge: rerun, never scored).
 
+Whose answer it is, and the node's mask (UNB-300): `answer_source.py` is the one reader `run_gate.py`, the QA runner
+and the promotion gate ask. An answer from any tool but the node's (or with no call to the node) is `infra`; an answer,
+node answer data or route site/path reading `{session}` is `confidently_wrong` whatever the judge said (`fail_reason`
+`answer_mask`, `reply_mask`, `route_mask`). The promotion gate reads both again from each results line's own trace, so a
+line that only says `right` is not taken at its word, and any outcome it does not know is not run. Every bank's verdict
+is `.github/scripts/bank_verdict.sh`: its exit is the job's conclusion. `.github/scripts/fake_green_canary.py` plants
+each fake green through these scripts on every pull request and push (`fake-green-canary.yml`), and a red bank on
+staging is bisected with the QA runner (`regression-watch.yml`, `qa-bisect.yml`).
+
 Where it runs:
 
 - `.github/workflows/gate-bank.yml`: the slice on every push to staging and main (called by QA, `qa.yml`, so its verdict
-  is in QA's report beside every journey; not again for a push to staging whose tree already passed the slice on its
-  pull request, `.github/qa/passed_on_pr.py`, UNB-166), the whole bank nightly and on every push to a
+  is in QA's report beside every journey, on every push whatever its pull request ran: QA's `required` job turns the
+  push red when the slice was skipped or ended without GATE_OK, UNB-300), the whole bank nightly and on every push to a
   release branch (the run the promotion gate reads, artifact `gate-bank-full-<tree>`), either by hand. No pull request
   starts it, because a workflow that holds a model's credential takes no pull-request trigger.
 - The Deck's hub (routine "UNB-208 task slice"): `deck-slice.sh` on each new head of a pull request into staging, the
@@ -42,3 +51,12 @@ python3 .github/scripts/promotion_gate.py check --tasks-only --bank-results resu
 
 The gate is not how a site is investigated: a site that fails here is driven by hand, one call at a time, and a
 changed verdict is re-read by hand on each build before it is called a regression.
+
+## Reported sites
+
+`reports.json` is the ledger of site bugs customers reported (Steve's Telegram messages, Linear UNB-300): one entry per
+site and bug, with what the person saw, the date, a source link (`telegram:steve/<message id>` or a Linear URL) and the
+bank task that asks that site again. To add a report: add one entry, add a task to `bank.json` with
+`"source": "<person>-qa-YYYY-MM-DD"`, and mark it `"known": "<ticket>"` until it is measured right on staging.
+`test_reports.py` (run by the promotion gate's harness job, merge-blocking) fails when a reported site has no task,
+a task has no source link, or a task from a person's QA is named by no report.
