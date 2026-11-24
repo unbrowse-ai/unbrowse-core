@@ -20,6 +20,8 @@ use serde::Serialize;
 use crate::chain::{self, Chain, CoinFetch, CoinStakes, LeanSettlement};
 use crate::rpc::ProviderBuilder;
 
+pub(crate) mod cli;
+
 /// One source's earnings, in USDC.
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct Line {

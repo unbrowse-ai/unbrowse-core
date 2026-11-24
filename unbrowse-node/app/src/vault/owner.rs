@@ -1,7 +1,7 @@
 //! What the owner does to the vault: the window's Vault commands (`commands::OWNER_COMMANDS`) and `unbrowse-node
 //! vault …` from a shell, beside the vault they change.
 
-use crate::{applinks, cli_vault_keep, commands, hands, keychain_logins, owner_dialog, passkey, read_input, root_in_file, root_store, say_passkeys, shell_owner_yes, store, vault, vault_keep, St};
+use crate::{applinks, cli_vault_keep, commands, hands, keychain_logins, owner_dialog, passkey, read_input, root_in_file, root_store, shell_owner_yes, store, vault, vault_keep, St};
 use unbrowse_core::KeyStore;
 
 /// The vault's store for the window's commands, with the node's key once the Keychain has handed it over.
@@ -261,7 +261,7 @@ pub(crate) fn import_cli(text: &str, path: &str) -> Result<(), String> {
     if passkeys > 0 {
         if passkey::enabled() {
             let keys = root_store()?;
-            say_passkeys(&passkey::import(text, keys.as_ref(), "You")?);
+            passkey::cli::say_imported(&passkey::import(text, keys.as_ref(), "You")?);
         } else {
             println!("left out {passkeys} passkeys: {}", passkey::OFF);
         }

@@ -27,6 +27,8 @@ use serde_json::Value;
 use crate::store;
 use crate::sync::Locked;
 
+pub(crate) mod cli;
+
 /// A browser the node can drive.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Found {

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use serde::Serialize;
 use unbrowse_core::KeyStore;
 
-use crate::{agents, chain, hand_out_token, link, money, open_identity, owner_call, root_in_file, root_store, shell_owner_yes, store, Handout, Node, St};
+use crate::{agents, chain, link, money, open_identity, owner_call, root_in_file, root_store, shell_owner_yes, store, Node, St};
+use crate::agents::connect::{hand_out_token, Handout};
 
 #[derive(Serialize)]
 pub(crate) struct NewAgent {

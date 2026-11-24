@@ -47,6 +47,8 @@ use sha2::{Digest, Sha256, Sha512};
 use crate::store;
 use crate::sync::Locked;
 
+pub(crate) mod cli;
+
 /// The public half of Unbrowse's online release key (Ed25519): targets and timestamp, and root 1 until offline keys
 /// exist. Never use it as a successor root key.
 const RELEASE_KEY: &str = "45e1a25e4ea96bb07b65176cb2d4a2eb754ce8b8eeb4b1b2164ceaf5fce4b0c6";

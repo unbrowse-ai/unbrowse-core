@@ -76,7 +76,7 @@ fn tx() -> Value {
     s()
 }
 
-/// One MCP client as `agent_clients` answers it (`connect::Status`).
+/// One MCP client as `agents::connect::clients` answers it (`connect::Status`).
 fn client_status() -> Value {
     json!({ "type": "object", "properties": { "id": s(), "name": s(), "found": yes(), "connected": yes(), "path": s(), "note": s(), "manual": yes(), "heard": num() }, "required": ["id", "name", "found", "connected", "path"] })
 }
@@ -148,8 +148,8 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         "agent_set_cap" => Some(format!("Something on this computer is asking Unbrowse to let agent key {} spend up to {} USDC an epoch. {only}", number("index"), number("cap_usdc"))),
         // Connecting a client hands it the node's first agent: its token goes into the owner-only grant that
         // `unb mcp --agent first` reads. Asked only when that grant isn't there yet, and not while the root key sits in a
-        // plain file this user can read anyway (as `hand_out_token` does).
-        "agent_connect" => connect_needs_yes().map(|agent| {
+        // plain file this user can read anyway (as `agents::connect::hand_out_token` does).
+        "agent_connect" => agents::connect::needs_yes().map(|agent| {
             let names: Vec<String> = a.get("clients").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(|id| crate::connect::Client::from_id(id).map(|c| c.name().to_string()).unwrap_or_else(|| id.chars().take(40).collect())).collect();
             format!(
                 "Something on this computer is asking Unbrowse to connect {} to this node as the agent \"{agent}\", so it can browse and spend within that agent's limit. {only}",
@@ -630,7 +630,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || json!({ "type": "object", "properties": { "clients": { "type": "array", "items": client_status() } }, "required": ["clients"] }),
         sdk_ts: "agentClients",
         sdk_py: "agent_clients",
-        run: |node, _| Box::pin(async move { out(agent_clients(node)) }),
+        run: |node, _| Box::pin(async move { out(agents::connect::clients(node)) }),
     },
     OwnerCommand {
         name: "agent_connect",
@@ -643,7 +643,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         },
         sdk_ts: "connectAgents",
         sdk_py: "agent_connect",
-        run: |node, a| Box::pin(async move { out(agent_connect(node, arg(a, "clients")?).await?) }),
+        run: |node, a| Box::pin(async move { out(agents::connect::connect(node, arg(a, "clients")?).await?) }),
     },
     OwnerCommand {
         name: "agent_connect_undo",
@@ -655,7 +655,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         },
         sdk_ts: "undoConnectAgents",
         sdk_py: "agent_connect_undo",
-        run: |_, _| Box::pin(async move { out(agent_connect_undo().await?) }),
+        run: |_, _| Box::pin(async move { out(agents::connect::undo().await?) }),
     },
     OwnerCommand {
         name: "agent_revoke",
@@ -1746,7 +1746,7 @@ mod tests {
         assert_eq!(crate::vault::limit_site("checkout.pay.shop.co.uk").unwrap(), "shop.co.uk");
     }
 
-    /// Audit 1118 M11: a coin bought, sold or launched spends or parts with the wallet's own value, as `chain::owner::send`
+    /// Audit 1118 M11: a coin bought, sold or launched spends or parts with the wallet's own value, as `wallet_send`
     /// does, so it goes only on the owner's yes, and the question says what and how much.
     #[test]
     fn a_coin_buy_sell_or_launch_goes_only_on_the_owners_yes() {

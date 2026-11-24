@@ -30,6 +30,8 @@ use serde::Serialize;
 
 use crate::{agents, chain, link, store, St};
 
+pub(crate) mod cli;
+
 /// A call the owner's wallet sends, as any wallet takes one: where to, and the calldata.
 #[derive(Serialize)]
 pub struct Call {

@@ -262,7 +262,7 @@ fn passphrase_step() -> Result<(), String> {
         println!("2/6 owner passphrase: not set (`unbrowse-node passphrase` sets one later)");
         return Ok(());
     }
-    let said = crate::root_store().and_then(|keys| crate::set_passphrase(keys.as_ref()))?;
+    let said = crate::root_store().and_then(|keys| crate::owner_dialog::cli::set_passphrase(keys.as_ref()))?;
     println!("2/6 owner passphrase: {said}");
     Ok(())
 }
@@ -449,7 +449,7 @@ fn signed_in(way: login::Way) -> Result<login::Done, String> {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 let waiting = answer("confirmations", json!({}))?;
                 if waiting.as_array().is_some_and(|l| !l.is_empty()) {
-                    let said = crate::confirm_on_terminal(1, &answer)?;
+                    let said = crate::owner_dialog::cli::confirm_on_terminal(1, &answer)?;
                     println!("{said}");
                 }
             }

@@ -379,8 +379,8 @@ fn agent_new_and_agent_token_answer_a_shell_by_what_it_asked() {
     assert_eq!(agents::list().iter().find(|a| a.name == "fallback").unwrap().cap_usdc, agents::AUTO_CAP_USDC);
     assert_eq!(agents::owner::token_cli(&[]), 0);
     assert_eq!(agents::owner::token_cli(&[made[0].index.to_string()]), 0);
-    assert_eq!(connect_needs_yes(), None, "a key in a file asks nothing");
-    assert_eq!(first_live_agent().map(|a| a.name), Some("scripts".to_string()));
+    assert_eq!(agents::connect::needs_yes(), None, "a key in a file asks nothing");
+    assert_eq!(agents::connect::first_live_agent().map(|a| a.name), Some("scripts".to_string()));
 }
 
 /// An agent token the keystore can't be read for is refused and a key made with no root key is not handed out.
@@ -389,12 +389,12 @@ fn a_token_for_a_key_that_is_not_live_is_not_handed_out() {
     let _home = store::scratch_home("handout-none");
     let keys = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&keys).unwrap();
-    match hand_out_token(&keys, true, Some(3)) {
-        Err(Handout::NoKey(why)) => assert!(why.contains("no live agent key 3")),
+    match agents::connect::hand_out_token(&keys, true, Some(3)) {
+        Err(agents::connect::Handout::NoKey(why)) => assert!(why.contains("no live agent key 3")),
         other => panic!("{other:?}"),
     }
-    match hand_out_token(&keys, true, None) {
-        Err(Handout::NoKey(why)) => assert!(why.contains("makes its first one")),
+    match agents::connect::hand_out_token(&keys, true, None) {
+        Err(agents::connect::Handout::NoKey(why)) => assert!(why.contains("makes its first one")),
         other => panic!("{other:?}"),
     }
 }
@@ -406,15 +406,15 @@ fn connecting_a_client_the_node_does_not_know_changes_nothing() {
     let home = store::scratch_home("connect");
     let (rt, node) = node_in(&home);
     let n = node.clone();
-    let (none, unknown) = rt.block_on(async move { (agent_connect(&n, vec![]).await, agent_connect(&n, vec!["no-such-client".into()]).await) });
+    let (none, unknown) = rt.block_on(async move { (agents::connect::connect(&n, vec![]).await, agents::connect::connect(&n, vec!["no-such-client".into()]).await) });
     assert_eq!(none.unwrap_err(), "name the clients to connect");
     assert!(unknown.unwrap_err().contains("no-such-client: not a client Unbrowse connects"));
-    assert!(rt.block_on(agent_connect_undo()).unwrap_err().contains("hasn't changed anything"));
-    assert_eq!(connect_records(), home.join("connect"));
-    let (base, entry) = client_entry(&node);
+    assert!(rt.block_on(agents::connect::undo()).unwrap_err().contains("hasn't changed anything"));
+    assert_eq!(agents::connect::records(), home.join("connect"));
+    let (base, entry) = agents::connect::client_entry(&node);
     assert_eq!(base, "http://127.0.0.1:0");
     assert!(entry.is_object());
-    assert!(agent_clients(&node)["clients"].is_array());
+    assert!(agents::connect::clients(&node)["clients"].is_array());
 }
 
 /// `browser` answers a shell by what it asked: status, fetch and headless say their state and keep a change; a word it
@@ -422,23 +422,23 @@ fn connecting_a_client_the_node_does_not_know_changes_nothing() {
 #[test]
 fn the_browser_command_keeps_what_the_owner_set_and_refuses_what_it_does_not_know() {
     let _home = store::scratch_home("browser-cli");
-    assert_eq!(browser_cli(&[]), 0);
-    assert_eq!(browser_cli(&w(&["status", "--json"])), 0);
-    assert_eq!(browser_cli(&w(&["--json"])), 0);
-    assert_eq!(browser_cli(&w(&["fetch"])), 0);
-    assert_eq!(browser_cli(&w(&["fetch", "off"])), 0);
+    assert_eq!(browsers::cli::run(&[]), 0);
+    assert_eq!(browsers::cli::run(&w(&["status", "--json"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["--json"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["fetch"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["fetch", "off"])), 0);
     assert!(!store::load_settings().fetch_browser);
-    assert_eq!(browser_cli(&w(&["fetch", "on"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["fetch", "on"])), 0);
     assert!(store::load_settings().fetch_browser);
-    assert_eq!(browser_cli(&w(&["headless"])), 0);
-    assert_eq!(browser_cli(&w(&["headless", "on"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["headless"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["headless", "on"])), 0);
     assert!(store::load_settings().headless_only);
-    assert_eq!(browser_cli(&w(&["headless"])), 0);
-    assert_eq!(browser_cli(&w(&["headless", "off"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["headless"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["headless", "off"])), 0);
     assert!(!store::load_settings().headless_only);
-    assert_eq!(browser_cli(&w(&["fetch", "maybe"])), 2);
-    assert_eq!(browser_cli(&w(&["install", "--from", "/no/such/browser"])), 1);
-    assert_eq!(browser_cli(&w(&["remove"])), 0);
+    assert_eq!(browsers::cli::run(&w(&["fetch", "maybe"])), 2);
+    assert_eq!(browsers::cli::run(&w(&["install", "--from", "/no/such/browser"])), 1);
+    assert_eq!(browsers::cli::run(&w(&["remove"])), 0);
 }
 
 /// The bearer switch says its state, keeps what it is told, and refuses a word it doesn't know.
@@ -459,19 +459,19 @@ fn the_bearer_switch_keeps_what_it_is_told() {
 #[test]
 fn the_update_channel_is_the_owners_to_name() {
     let _home = store::scratch_home("update-channel");
-    assert_eq!(update_cli(&w(&["channel"])), 0);
-    assert_eq!(update_cli(&w(&["channel", "canary"])), 0);
+    assert_eq!(update::cli::run(&w(&["channel"])), 0);
+    assert_eq!(update::cli::run(&w(&["channel", "canary"])), 0);
     assert_eq!(store::load_settings().update_channel.as_deref(), Some("canary"));
-    assert_eq!(update_cli(&w(&["channel"])), 0);
-    assert_eq!(update_cli(&w(&["channel", "auto"])), 0);
+    assert_eq!(update::cli::run(&w(&["channel"])), 0);
+    assert_eq!(update::cli::run(&w(&["channel", "auto"])), 0);
     assert_eq!(store::load_settings().update_channel, None);
-    assert_eq!(update_cli(&w(&["channel", "sometimes"])), 2);
-    assert_eq!(update_cli(&w(&["now"])), 2);
-    assert_eq!(restart_cli(&w(&["now"])), 2);
-    assert_eq!(passphrase_cli(&w(&["now"])), 2);
+    assert_eq!(update::cli::run(&w(&["channel", "sometimes"])), 2);
+    assert_eq!(update::cli::run(&w(&["now"])), 2);
+    assert_eq!(update::cli::restart(&w(&["now"])), 2);
+    assert_eq!(owner_dialog::cli::passphrase(&w(&["now"])), 2);
     assert_eq!(agents::owner::cap_cli(&w(&["1"])), 2);
     assert_eq!(agents::owner::cap_cli(&w(&["x", "1"])), 2);
-    assert_eq!(nodes_cli(&w(&["bogus"])), 1);
+    assert_eq!(owner_nodes::cli::run(&w(&["bogus"])), 1);
 }
 
 /// With no node running the shell commands that need one say so and fail; update checks here only for a release
@@ -479,14 +479,14 @@ fn the_update_channel_is_the_owners_to_name() {
 #[test]
 fn shell_commands_that_need_a_running_node_fail_when_none_runs() {
     let _home = store::scratch_home("no-node");
-    assert_eq!(money_cli(), 1);
-    assert_eq!(earnings_cli(), 1);
-    assert_eq!(nodes_cli(&[]), 1);
-    assert_eq!(nodes_cli(&w(&["grant"])), 1);
-    assert_eq!(nodes_cli(&w(&["renew"])), 1);
+    assert_eq!(money::cli::run(), 1);
+    assert_eq!(earnings::cli::run(), 1);
+    assert_eq!(owner_nodes::cli::run(&[]), 1);
+    assert_eq!(owner_nodes::cli::run(&w(&["grant"])), 1);
+    assert_eq!(owner_nodes::cli::run(&w(&["renew"])), 1);
     assert_eq!(agents::owner::cap_cli(&w(&["1", "2"])), 1);
-    assert_eq!(restart_cli(&[]), 1);
-    assert_eq!(update_cli(&[]), 1, "built from source: nothing to fetch");
+    assert_eq!(update::cli::restart(&[]), 1);
+    assert_eq!(update::cli::run(&[]), 1, "built from source: nothing to fetch");
 }
 
 /// Each shell command that asks the running node sends its command and its arguments, and prints from the answer: the
@@ -507,15 +507,15 @@ fn shell_commands_ask_the_running_node_and_read_its_answer() {
             ("restart", 200, json!({ "into": "1.1" }).to_string()),
         ],
     );
-    assert_eq!(money_cli(), 0);
-    assert_eq!(earnings_cli(), 0);
-    assert_eq!(nodes_cli(&[]), 0);
-    assert_eq!(nodes_cli(&w(&["grant"])), 0);
-    assert_eq!(nodes_cli(&w(&["renew"])), 0);
+    assert_eq!(money::cli::run(), 0);
+    assert_eq!(earnings::cli::run(), 0);
+    assert_eq!(owner_nodes::cli::run(&[]), 0);
+    assert_eq!(owner_nodes::cli::run(&w(&["grant"])), 0);
+    assert_eq!(owner_nodes::cli::run(&w(&["renew"])), 0);
     assert_eq!(agents::owner::cap_cli(&w(&["7", "4"])), 0);
     assert_eq!(asked_for(&asked, "agent_set_cap"), vec![json!({ "index": 7, "cap_usdc": 4.0 })], "the cap goes with the key's number");
-    assert_eq!(update_cli(&[]), 0);
-    assert_eq!(restart_cli(&[]), 0);
+    assert_eq!(update::cli::run(&[]), 0);
+    assert_eq!(update::cli::restart(&[]), 0);
     for cmd in ["money", "earnings", "owner_nodes", "wallet_grant", "wallet_renew", "update_now", "restart"] {
         assert_eq!(asked_for(&asked, cmd).len(), 1, "{cmd} was asked once");
     }
@@ -528,7 +528,7 @@ fn money_says_what_the_network_is_doing_and_a_refusal_is_a_failure() {
     let home = store::scratch_home("money-states");
     for state in ["not_open", "offline", "starting"] {
         let asked = fake_owner_node(&home, vec![("money", 200, json!({ "payments": state }).to_string())]);
-        assert_eq!(money_cli(), 0, "{state}");
+        assert_eq!(money::cli::run(), 0, "{state}");
         assert_eq!(asked_for(&asked, "money").len(), 1);
     }
     fake_owner_node(
@@ -542,11 +542,11 @@ fn money_says_what_the_network_is_doing_and_a_refusal_is_a_failure() {
             ("agent_set_cap", 409, json!({ "error": "no live agent key with that index" }).to_string()),
         ],
     );
-    assert_eq!(nodes_cli(&[]), 0);
-    assert_eq!(nodes_cli(&w(&["grant"])), 0);
-    assert_eq!(nodes_cli(&w(&["renew"])), 0);
-    assert_eq!(update_cli(&[]), 0);
-    assert_eq!(restart_cli(&[]), 1);
+    assert_eq!(owner_nodes::cli::run(&[]), 0);
+    assert_eq!(owner_nodes::cli::run(&w(&["grant"])), 0);
+    assert_eq!(owner_nodes::cli::run(&w(&["renew"])), 0);
+    assert_eq!(update::cli::run(&[]), 0);
+    assert_eq!(update::cli::restart(&[]), 1);
     assert_eq!(agents::owner::cap_cli(&w(&["9", "1"])), 1);
 }
 
@@ -560,7 +560,7 @@ fn the_clipboard_names_the_tool_that_took_the_address() {
     }
 }
 
-/// `chain::owner::wallet` with a key says the address and the wallet's lines; with no key it says there is none.
+/// `wallet` with a key says the address and the wallet's lines; with no key it says there is none.
 #[test]
 fn the_wallet_command_says_the_address_of_the_key_the_node_has() {
     let _home = store::scratch_home("wallet-show");

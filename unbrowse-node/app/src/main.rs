@@ -226,8 +226,6 @@ fn root_account() -> String {
     keychain_account(&home, &account_home())
 }
 
-const HEADLESS_ON: &str = "on: nothing opens a window; a walk that would need one answers how: browse or says why it can't";
-const HEADLESS_OFF: &str = "off: a walk a site refused may open a window, which passes doors a headless browser can't";
 
 /// This user's home as the system has it, not as `$HOME` says: anything can set `$HOME`, and a process that points it at a
 /// scratch folder is not the owner's node.
@@ -555,7 +553,7 @@ fn routes() -> Vec<store::Route> {
 /// peers pay for it, and with the record gone nothing here could delist it, so the entry would stay on the chain for good.
 fn delete_route(id: String) -> Result<(), String> {
     if store::load_route(&id).is_some_and(|r| r.listing.is_some_and(|l| l.live)) {
-        return Err("this route is live on the network: delist it first (Manage in My routes, the `listing::owner::delist` command, or `unbrowse-node share delist` for every route), then delete it".into());
+        return Err("this route is live on the network: delist it first (Manage in My routes, the `delist_route` command, or `unbrowse-node share delist` for every route), then delete it".into());
     }
     store::delete_route(&id)
 }
@@ -788,7 +786,7 @@ const WALLET_USAGE: &str = "usage: unbrowse-node wallet [--copy]           this 
 
 /// `unbrowse-node wallet`: this node's own address, the key that signs its writes and pays their gas, read from the
 /// root key store with no node running, and never anything secret. `wallet address` prints the address alone, so it
-/// pipes; plain `chain::owner::wallet` adds the linked owner wallet, the network and the gas the address holds there (read with a
+/// pipes; plain `wallet` adds the linked owner wallet, the network and the gas the address holds there (read with a
 /// short bound, best effort), and where to get gas when it's short. `--copy` puts the address on the clipboard.
 /// `wallet restore`: the root key from its 12 seed words or an older node's 24 words, read from stdin, for a machine
 /// where no one opens the window.
@@ -973,7 +971,7 @@ fn root_address(keys: &dyn KeyStore) -> Result<Option<String>, String> {
     Ok(Some(id.address.to_checksum()))
 }
 
-/// `chain::owner::wallet` and `wallet address` (`wallet_cli`).
+/// `wallet` and `wallet address` (`wallet_cli`).
 fn wallet_show(bare: bool, copy: bool) -> i32 {
     let me = match root_store().and_then(|k| root_address(k.as_ref())) {
         Ok(Some(a)) => a,
@@ -1002,7 +1000,7 @@ fn wallet_show(bare: bool, copy: bool) -> i32 {
     0
 }
 
-/// What plain `chain::owner::wallet` says, after the address: the linked owner, the network, and the address's gas there.
+/// What plain `wallet` says, after the address: the linked owner, the network, and the address's gas there.
 fn wallet_lines(me: &str) -> Vec<String> {
     let mut out = vec![
         format!("this node's wallet: {me}"),
@@ -1086,584 +1084,12 @@ fn copy_with(tools: &[(&'static str, &[&str])], text: &str) -> Result<&'static s
 
 // ---- MCP clients: the window's Connect (`connect.rs`) ----
 
-/// The node's address and the entry its Connect writes: `unb` beside this node, this node's own port.
-fn client_entry(node: St<'_>) -> (String, serde_json::Value) {
-    let base = format!("http://127.0.0.1:{}", node.info.api_port);
-    let entry = connect::entry(std::path::Path::new(&agents::unb_program()), &base);
-    (base, entry)
-}
-
-/// Where each connect run keeps what it changed, for `agent_connect_undo`.
-fn connect_records() -> std::path::PathBuf {
-    store::home().join("connect")
-}
-
-fn agent_clients(node: St<'_>) -> serde_json::Value {
-    let (base, entry) = client_entry(node);
-    let mut clients = connect::clients(&legacy::Machine::here(&base), &entry);
-    heard::stamp(&mut clients);
-    serde_json::json!({ "clients": clients })
-}
-
-/// The agent `unb mcp --agent first` speaks for, as `hand_out_token` picks it: the key the node made itself, else the
-/// first live one.
-fn first_live_agent() -> Option<agents::Agent> {
-    let live = agents::live_through(None);
-    live.iter().find(|a| a.auto).or_else(|| live.first()).cloned()
-}
-
-/// The first agent's name when connecting a client would hand out its token for the first time, which the owner is asked
-/// about (`commands::asks_the_owner`); `None` when its grant is already there or the root key is in a plain file.
-fn connect_needs_yes() -> Option<String> {
-    if root_in_file() {
-        return None;
-    }
-    match first_live_agent() {
-        Some(a) if agents::read_grant(a.index).is_some() && std::fs::read_to_string(agents::first_path()).ok().and_then(|f| f.trim().parse::<u32>().ok()) == Some(a.index) => None,
-        Some(a) => Some(a.name),
-        None => Some(agents::FIRST.to_string()),
-    }
-}
-
-/// Connects the named clients: the first agent's grant is written (the owner's yes was asked for before this ran), then
-/// `connect::connect` checks the entry answers and writes each client's config.
-async fn agent_connect(node: St<'_>, ids: Vec<String>) -> Result<serde_json::Value, String> {
-    let chosen = ids.iter().map(|i| connect::Client::from_id(i).ok_or_else(|| format!("{}: not a client Unbrowse connects", i.chars().take(40).collect::<String>()))).collect::<Result<Vec<_>, _>>()?;
-    if chosen.is_empty() {
-        return Err("name the clients to connect".into());
-    }
-    let keys = node.key()?;
-    let agent = match first_live_agent() {
-        Some(a) => a,
-        None => agents::ensure_first(keys, node.info.api_port)?.ok_or("this node has no live agent key: add one in Money, Agents, then connect")?,
-    };
-    let root = unbrowse_core::RootKey::load(keys).map_err(|e| format!("couldn't read the node's root key: {e}"))?;
-    agents::write_grant(agent.index, &agents::token_of(&root, &agent), true)?;
-    let (base, entry) = client_entry(node);
-    let outcomes = tokio::task::spawn_blocking(move || {
-        let m = legacy::Machine::here(&base);
-        connect::connect(&m, &chosen, &entry, &connect_records(), &connect::stamp(store::now()), connect::find_claude(&m).as_deref(), &mut connect::verify)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    let done: Vec<&str> = outcomes.iter().filter(|o| o.ok).map(|o| o.name).collect();
-    if !done.is_empty() {
-        store::log_activity(&store::Activity {
-            at: store::now(),
-            who: "You".into(),
-            site: "This node".into(),
-            what: format!("Connected {} as {}", done.join(", "), agent.name),
-            kind: "key".into(),
-            result: "done".into(),
-            ms: None,
-            unb: None,
-            tx: None,
-            note: None,
-        });
-    }
-    Ok(serde_json::json!({ "results": outcomes }))
-}
-
-async fn agent_connect_undo() -> Result<serde_json::Value, String> {
-    let restored = tokio::task::spawn_blocking(|| connect::undo(&connect_records())).await.map_err(|e| e.to_string())??;
-    Ok(serde_json::json!({ "restored": restored.into_iter().map(|(c, p)| serde_json::json!({ "id": c.id(), "name": c.name(), "path": p.display().to_string() })).collect::<Vec<_>>() }))
-}
-
-/// Why an agent's token wasn't handed out.
-#[derive(Debug)]
-enum Handout {
-    /// No live key by that number (or none yet): exit 3, which `unb connect` waits on while a node makes its first.
-    NoKey(String),
-    /// The owner said no, or the root key couldn't be read.
-    Refused(String),
-}
-
-/// Agent `index`'s token (else the node's first key's), for a client of the owner's: the one way it leaves the node's
-/// keystore outside the node. While the root key is in the OS keystore, which other programs of this user can't read,
-/// the owner is asked the first time, in the node's dialog, naming the agent; the yes is kept as that agent's grant
-/// (`agents::write_grant`, owner-only), which `unb mcp --agent <n>` reads and this returns from then on without asking,
-/// until the key is revoked. Any other agent, the node's first key included, is asked about apart, so a process that
-/// holds one agent's grant gets no other agent's token without the owner. A root key kept in a plain file is this
-/// user's to read already: nothing is asked then, as for every command that uses it (`shell_owner_yes`).
-fn hand_out_token(keys: &dyn unbrowse_core::KeyStore, key_in_file: bool, index: Option<u32>) -> Result<String, Handout> {
-    // A remote key is handed out by `remote`, never here: it opens the node only through its gateway.
-    let live = agents::live_through(None);
-    let Some(agent) = (match index {
-        Some(i) => live.iter().find(|a| a.index == i),
-        None => live.iter().find(|a| a.auto).or_else(|| live.first()),
-    }) else {
-        return Err(Handout::NoKey(match index {
-            Some(i) => format!("no live agent key {i}: add an agent in the Unbrowse app (Agents, Add agent)"),
-            None => "no live agent key yet: the node makes its first one once it has started".into(),
-        }));
-    };
-    if let Some(token) = agents::read_grant(agent.index) {
-        return Ok(token);
-    }
-    let question = format!(
-        "Something on this computer is asking for the key of the agent \"{}\" (number {}), to act as that agent on this node and spend within its limit. Allow it only if you are setting that agent up just now (`unbrowse connect`, `unbrowse grant`, or its setup line).",
-        agent.name, agent.index
-    );
-    shell_owner_yes(keys, key_in_file, &question).map_err(Handout::Refused)?;
-    let root = unbrowse_core::RootKey::load(keys).map_err(|e| Handout::Refused(format!("couldn't read the node's root key: {e}")))?;
-    let token = agents::token_of(&root, agent);
-    agents::write_grant(agent.index, &token, index.is_none() || agent.auto).map_err(|e| Handout::Refused(format!("couldn't keep the grant: {e}")))?;
-    Ok(token)
-}
-
-/// `unbrowse-node browser …`: the browser add-on, from a shell. The node needs it only to learn a page or to browse
-/// one by hand; everything else runs without it.
-///
-///   unbrowse-node browser [status] [--json]          whether the node has its browser, and which parts it lacks
-///   unbrowse-node browser install [--from <path>]    the browser program for this machine (from its release, or the
-///                                                    program or package at <path>) and, when there's no Chromium,
-///                                                    Chrome for Testing
-///   unbrowse-node browser remove [--chromium]        the browser program the node installed (and the Chrome for
-///                                                    Testing it downloaded)
-///   unbrowse-node browser fetch [on|off]             whether the node fetches the browser itself when something needs it
-///   unbrowse-node browser headless [on|off]          whether the node's browser stays headless whatever a site does
-fn browser_cli(args: &[String]) -> i32 {
-    let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let said = |r: Result<Vec<String>, String>| match r {
-        Ok(lines) => {
-            lines.iter().for_each(|l| println!("{l}"));
-            0
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    };
-    match words.as_slice() {
-        [] | ["status"] | ["status", "--json"] | ["--json"] => {
-            let v = browsers::view();
-            if words.contains(&"--json") {
-                println!("{}", serde_json::json!({ "state": v.state, "program": v.program, "chromium": v.using, "fetch": v.fetch, "missing": browsers::lacking(browsers::Need::Hands) }));
-                return 0;
-            }
-            println!("browser: {}", v.state);
-            println!("  program: {}", v.program.as_deref().unwrap_or("none"));
-            println!("  chromium: {}", v.using.as_deref().unwrap_or("none"));
-            println!("  fetches it when needed: {}", if v.fetch { "yes" } else { "no (unbrowse browser fetch on)" });
-            if v.state == "missing" {
-                println!("The node runs without it: search, call and the owner's commands work. Learning a page needs a Chromium, and browsing one by hand needs both: `{}` gets them.", browsers::INSTALL);
-            }
-            0
-        }
-        ["install"] => said(browsers::install(None)),
-        ["install", "--from", from] => said(browsers::install(Some(std::path::Path::new(from)))),
-        ["remove"] => said(browsers::remove(false)),
-        ["remove", "--chromium"] => said(browsers::remove(true)),
-        ["fetch"] => {
-            println!("{}", if browsers::fetch_allowed() { "on: the node fetches its browser the first time something needs it" } else { "off: a goal that needs the browser answers browser_missing until it's installed" });
-            0
-        }
-        ["fetch", on @ ("on" | "off")] => {
-            let _held = store::settings_held();
-            let mut s = store::load_settings();
-            s.fetch_browser = *on == "on";
-            match store::save_settings(&s) {
-                Ok(()) => {
-                    println!("{}", if s.fetch_browser { "on: the node fetches its browser the first time something needs it" } else { "off: the node never fetches its browser by itself" });
-                    0
-                }
-                Err(e) => {
-                    eprintln!("saving the setting: {e}");
-                    1
-                }
-            }
-        }
-        ["headless"] => {
-            println!("{}", if browsers::headless_only() { HEADLESS_ON } else { HEADLESS_OFF });
-            0
-        }
-        ["headless", on @ ("on" | "off")] => {
-            let _held = store::settings_held();
-            let mut s = store::load_settings();
-            s.headless_only = *on == "on";
-            match store::save_settings(&s) {
-                Ok(()) => {
-                    println!("{}", if s.headless_only { HEADLESS_ON } else { HEADLESS_OFF });
-                    0
-                }
-                Err(e) => {
-                    eprintln!("saving the setting: {e}");
-                    1
-                }
-            }
-        }
-        _ => {
-            eprintln!("usage: unbrowse-node browser [status [--json] | install [--from <path>] | remove [--chromium] | fetch [on|off] | headless [on|off]]");
-            2
-        }
-    }
-}
-
-/// `unbrowse-node money`: the balance in dollars, what agents can spend, what starts the node, each agent's daily
-/// limit, earnings, and where to add funds (`money`).
-fn money_cli() -> i32 {
-    match owner_call("money", serde_json::json!({})) {
-        Ok(v) => {
-            let s = |k: &serde_json::Value| k.as_str().unwrap_or("0.00").to_string();
-            match v["payments"].as_str() {
-                Some("not_open") => println!("Payments aren't open on this network yet."),
-                Some("offline") => println!("Payments offline: the node can't reach the network now; it tries again by itself."),
-                Some("starting") => println!("Starting: the node is still connecting to the network."),
-                _ => {
-                    let test = if v["payments"] == "test" { " (test mode)" } else { "" };
-                    println!("Balance: ${}{test}", s(&v["balance"]));
-                    println!("Available to spend: ${}", s(&v["available_to_spend"]));
-                    if s(&v["needed_to_start"]) != "0.00" {
-                        println!("Add ${} to start.", s(&v["needed_to_start"]));
-                    }
-                }
-            }
-            for a in v["agents"].as_array().into_iter().flatten() {
-                println!("  {}: ${} of a ${} daily limit spent today", a["name"].as_str().unwrap_or_default(), s(&a["spent_today"]), s(&a["daily_limit"]));
-            }
-            let e = &v["earnings"];
-            println!("Earnings: ${} ready to take (`unbrowse-node coin` lists your route coins and what their stake earned)", s(&e["available"]));
-            if let Some(url) = v["add_funds_url"].as_str() {
-                println!("Add funds: {url}");
-            }
-            0
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
-/// `unbrowse-node earnings`: what the wallet earned, by where it came from (`earnings::of`): its coin stakes, the fetch's
-/// fallback as a contributor, and the route share its entries sent to their coins; each claimed and still to take.
-fn earnings_cli() -> i32 {
-    match owner_call("earnings", serde_json::json!({})) {
-        Ok(v) => {
-            let row = |name: &str, l: &serde_json::Value| {
-                let n = |k: &str| l[k].as_f64().unwrap_or(0.0);
-                println!("{name:<18} earned {:>10.6}  taken {:>10.6}  to take {:>10.6}", n("earned"), n("claimed"), n("to_claim"));
-            };
-            row("from staking", &v["staking"]);
-            row("as contributor", &v["contributor"]);
-            let n = |k: &str| v[k].as_f64().unwrap_or(0.0);
-            println!("your entries' lines sent {} USDC to their coins, which pays whoever stakes them", money::usdc(n("routes_paid")));
-            println!("in all: ${} to take to your account (collect_earnings, or the Money screen's Cash out)", money::usdc(n("to_claim")));
-            0
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
-/// `unbrowse-node nodes [grant]`: one wallet owning several nodes (spec §76.1 item 1.7).
-/// - `nodes`: the owner's wallet, its deposit, and every key it granted, this node's marked;
-/// - `nodes grant`: the calls the owner's wallet sends so this node's agents pay from its deposit, each as a `cast send`
-///   line for a wallet of one's own. The node can't send them: a grant is the wallet's own.
-fn nodes_cli(args: &[String]) -> i32 {
-    let done = (|| -> Result<(), String> {
-        match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-            [] => {
-                let n = owner_call("owner_nodes", serde_json::json!({}))?;
-                println!("your wallet {}: {} USDC in its deposit", n["wallet"].as_str().unwrap_or_default(), n["deposit_usdc"]);
-                if let Some(by) = n["renew_by"].as_u64() {
-                    println!("its grant to this node's agents runs out at {by} (unix time): `unbrowse-node nodes renew` renews it in one step");
-                }
-                let keys = n["keys"].as_array().cloned().unwrap_or_default();
-                if keys.is_empty() {
-                    println!("it has granted no node's key yet: `unbrowse-node nodes grant` says what to send");
-                }
-                println!("a key the wallet grants only pays, up to its cap: each node signs its listings with its own wallet's key");
-                for k in keys {
-                    let whose = if k["this_node"] == true { format!("this node, {}", k["name"].as_str().unwrap_or_default()) } else { "another node".into() };
-                    let state = if k["revoked"] == true { "revoked".to_string() } else { format!("{} of {} USDC this epoch", k["spent_usdc"], k["cap_usdc"]) };
-                    println!("  {} ({whose}): {state}", k["agent"].as_str().unwrap_or_default());
-                }
-            }
-            ["grant"] => {
-                let g = owner_call("wallet_grant", serde_json::json!({}))?;
-                let calls = g["calls"].as_array().cloned().unwrap_or_default();
-                if calls.is_empty() {
-                    println!("your wallet {} grants every key on this node; they pay from its deposit ({} USDC)", g["wallet"].as_str().unwrap_or_default(), g["deposit_usdc"]);
-                    return Ok(());
-                }
-                println!("send these from your wallet {} (the node can't: a grant is the wallet's own):", g["wallet"].as_str().unwrap_or_default());
-                for c in calls {
-                    println!("\n# {}\ncast send {} {} --rpc-url {}", c["what"].as_str().unwrap_or_default(), c["to"].as_str().unwrap_or_default(), c["data"].as_str().unwrap_or_default(), chain::url());
-                }
-                println!("\nthen fund the wallet's deposit (Settlement's deposit, from the wallet). The node takes the grants at its next pass, within the hour, or at once when you run `unbrowse-node nodes`; a key already paying this epoch moves at the next.");
-            }
-            ["renew"] => {
-                let r = owner_call("wallet_renew", serde_json::json!({}))?;
-                match r["url"].as_str() {
-                    None => println!("your wallet's grants to this node's keys are current: nothing to renew"),
-                    Some(url) => {
-                        println!("renew in one step at {url}{}", if r["opened"] == true { " (opened in your browser)" } else { "" });
-                        println!("or, from a wallet of your own:");
-                        for c in r["calls"].as_array().cloned().unwrap_or_default() {
-                            println!("cast send {} {} --rpc-url {}", c["to"].as_str().unwrap_or_default(), c["data"].as_str().unwrap_or_default(), chain::url());
-                        }
-                    }
-                }
-            }
-            _ => return Err("usage: unbrowse-node nodes [grant | renew]".into()),
-        }
-        Ok(())
-    })();
-    match done {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
 
 /// Whether the node joins the peer network: the current terms acknowledged, and the owner not keeping it off. What
 /// joins, announces, lists, grants or reports goes by it; the chain pass (`claim_loop`) never does, by the owner's
 /// rule (`chain_pass_runs`): off the network the node still claims, stakes and tops up.
 pub fn network_on() -> bool {
     terms::standing(&store::load_settings()) == terms::Standing::Joins
-}
-
-/// `unbrowse-node update [channel [stable|canary|auto]]`: checks for a newer release now and, when there is one for the
-/// node's channel, the running node restarts into it once no call is under way. With no node running, the release is
-/// fetched and checked here, and the node runs it when it next starts. `channel` says or sets the channel the node
-/// updates on; `auto` lets a hash of its identity place it (`update::choose`).
-fn update_cli(args: &[String]) -> i32 {
-    match args {
-        [] => {}
-        [c] if c == "channel" => {
-            match store::load_settings().update_channel {
-                Some(c) => println!("{c}: the owner picked it"),
-                None => println!("auto: the node's identity places it on stable or, for a share of releases, canary"),
-            }
-            return 0;
-        }
-        [c, which] if c == "channel" && (which == "auto" || update::Channel::parse(which).is_some()) => {
-            let _held = store::settings_held();
-            let mut s = store::load_settings();
-            s.update_channel = update::Channel::parse(which).map(|c| c.name().to_string());
-            return match store::save_settings(&s) {
-                Ok(()) => {
-                    println!("{which}: the node's next check updates on it (`unbrowse update` checks now)");
-                    0
-                }
-                Err(e) => {
-                    eprintln!("saving the setting: {e}");
-                    1
-                }
-            };
-        }
-        _ => {
-            eprintln!("usage: unbrowse-node update [channel [stable|canary|auto]]");
-            return 2;
-        }
-    }
-    let said = |s: &update::Status| {
-        if let Some(why) = &s.halted {
-            println!("the rollout is halted ({why}): the node stays at {}", s.running);
-        } else if let Some(v) = &s.ready {
-            println!("{v} is ready: the node restarts into it once no call is under way");
-        } else {
-            println!("up to date: {} on {}", s.running, s.channel.as_deref().unwrap_or("stable"));
-        }
-    };
-    match owner_ask("update_now", serde_json::json!({}), std::time::Duration::from_secs(600)) {
-        Ok(v) => match serde_json::from_value::<serde_json::Value>(v) {
-            Ok(v) => {
-                let s = update::Status {
-                    running: v["running"].as_str().unwrap_or_default().into(),
-                    ready: v["ready"].as_str().map(String::from),
-                    channel: v["channel"].as_str().map(String::from),
-                    halted: v["halted"].as_str().map(String::from),
-                    ..Default::default()
-                };
-                said(&s);
-                0
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                1
-            }
-        },
-        // No node to ask: check here, and the node runs what this fetched when it starts. A node that refused, or is
-        // still checking past the wait, is running, and a second check beside it would fetch the release twice.
-        Err(Unanswered::NoNode(_)) => {
-            if !update::released() {
-                eprintln!("this node was built from source, so it doesn't update itself");
-                return 1;
-            }
-            match update::check_now(None) {
-                Ok(_) => {
-                    said(&update::status());
-                    if update::status().ready.is_some() {
-                        println!("the node isn't running: it runs the new release when it starts (`unbrowse start`)");
-                    }
-                    0
-                }
-                Err(e) => {
-                    eprintln!("update: {e}");
-                    1
-                }
-            }
-        }
-        Err(Unanswered::Node(e)) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
-/// `unbrowse-node restart`: the running node restarts once no call is under way, into the newest release unpacked
-/// here, else the same one, so a setting read at start (the chain, the peer network) takes effect.
-fn restart_cli(args: &[String]) -> i32 {
-    if !args.is_empty() {
-        eprintln!("usage: unbrowse-node restart");
-        return 2;
-    }
-    match owner_ask("restart", serde_json::json!({}), std::time::Duration::from_secs(60)) {
-        Ok(v) => {
-            println!("restarting into {} once no call is under way", v["into"].as_str().unwrap_or(update::RUNNING));
-            0
-        }
-        Err(Unanswered::NoNode(_)) => {
-            eprintln!("the node isn't running: `unbrowse start` starts it");
-            1
-        }
-        Err(Unanswered::Node(e)) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
-/// `unbrowse-node passphrase`: sets the owner passphrase, or changes it, typed on this terminal. A node with no screen
-/// to show a dialog on takes it, typed on a terminal (`unbrowse-node confirm`), as the owner's yes for a command that
-/// hands out a secret (`owner_dialog`). Changing it takes the one set now. The node keeps only its slow hash, sealed
-/// with the root key, so this reads the key from its store (and makes it on a node that has never started).
-fn passphrase_cli(args: &[String]) -> i32 {
-    if !args.is_empty() {
-        eprintln!("usage: unbrowse-node passphrase   set or change the owner passphrase, typed on this terminal");
-        return 2;
-    }
-    match root_store().and_then(|keys| set_passphrase(keys.as_ref())) {
-        Ok(said) => {
-            println!("{said}");
-            0
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
-/// The owner passphrase set or changed on this process's terminal, sealed with the key in `keys`.
-fn set_passphrase(keys: &dyn KeyStore) -> Result<String, String> {
-    if root_in_file() {
-        open_identity(keys)?;
-    }
-    let root = unbrowse_core::RootKey::load(keys).map_err(|e| e.to_string())?;
-    let had = owner_dialog::passphrase(keys);
-    match &had {
-        // Changing it takes the one set now, typed on this terminal.
-        Ok(Some(record)) => {
-            let now = tty::read_secret("The owner passphrase set now: ")?;
-            if !owner_dialog::check(record, &now)? {
-                return Err("that isn't the owner passphrase set now: nothing was changed".into());
-            }
-        }
-        // Setting the first one (or one in place of a record the node refuses) is the owner's to do as well: a program
-        // running as this user that set one would answer every question the node asks on a terminal. It takes the
-        // owner's yes in the dialog, or with no screen a code shown on this terminal and typed back.
-        _ => owner_dialog::ask_present(
-            "Something on this computer is asking to set the owner passphrase of this Unbrowse node, which answers for you whenever the node can't show a dialog. Allow it only if you ran `unbrowse-node passphrase` yourself just now.",
-        )
-        .map_err(|e| format!("{e}: no passphrase was set"))?,
-    }
-    let min = unbrowse_core::owner_pass::MIN_CHARS;
-    let new = tty::read_secret(&format!("A new owner passphrase ({min} characters or more; keep it in your head, never in a file an agent reads): "))?;
-    let again = tty::read_secret("The same again: ")?;
-    if *new != *again {
-        return Err("the two didn't match: nothing was changed".into());
-    }
-    let record = unbrowse_core::owner_pass::Record::new(&root, &new).map_err(|e| e.to_string())?;
-    owner_dialog::keep_passphrase(&record)?;
-    Ok(match had {
-        Ok(Some(_)) => "changed the owner passphrase".into(),
-        _ => "set the owner passphrase: on a node with no screen, answer its questions with `unbrowse-node confirm` on this machine's terminal".into(),
-    })
-}
-
-/// `unbrowse-node confirm [--wait <seconds>]`: answers, on this terminal, the questions a node with no screen waits on
-/// the owner's yes for: each is shown, and the owner passphrase typed here allows it; Enter alone refuses it. With
-/// nothing waiting, it waits for a question (two minutes, or `--wait`).
-fn confirm_cli(args: &[String]) -> i32 {
-    let wait = match args {
-        [] => owner_dialog::WAIT_SECS,
-        [flag, secs] if flag == "--wait" => match secs.parse::<u64>() {
-            Ok(s) => s,
-            Err(_) => {
-                eprintln!("usage: unbrowse-node confirm [--wait <seconds>]");
-                return 2;
-            }
-        },
-        _ => {
-            eprintln!("usage: unbrowse-node confirm [--wait <seconds>]");
-            return 2;
-        }
-    };
-    match confirm_on_terminal(wait, &|cmd, body| owner_call_within(cmd, body, std::time::Duration::from_secs(owner_dialog::WAIT_SECS + 30))) {
-        Ok(said) => {
-            println!("{said}");
-            0
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
-/// The questions waiting on the node, answered on this terminal, through `call` (the node's owner door).
-fn confirm_on_terminal(wait_secs: u64, call: &dyn Fn(&str, serde_json::Value) -> Result<serde_json::Value, String>) -> Result<String, String> {
-    tty::say("")?;
-    let started = std::time::Instant::now();
-    let waiting: Vec<owner_dialog::Confirmation> = loop {
-        let v = call("confirmations", serde_json::json!({}))?;
-        let list: Vec<owner_dialog::Confirmation> = serde_json::from_value(v).map_err(|e| e.to_string())?;
-        if !list.is_empty() {
-            break list;
-        }
-        if started.elapsed().as_secs() >= wait_secs {
-            return Ok("nothing is waiting on the owner's yes".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    };
-    let mut said = Vec::new();
-    for q in waiting {
-        tty::say(&format!("\n{}\n({} seconds left)\n", q.question, q.seconds_left))?;
-        loop {
-            let typed = tty::read_secret("Type the owner passphrase to allow it, or press Enter to refuse: ")?;
-            let passphrase = if typed.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(typed.to_string()) };
-            match call("confirm", serde_json::json!({ "id": q.id, "passphrase": passphrase })) {
-                Ok(v) => {
-                    said.push(v.as_str().unwrap_or("answered").to_string());
-                    break;
-                }
-                Err(e) if e.contains("more tries") => tty::say(&format!("{e}\n"))?,
-                Err(e) => {
-                    said.push(e);
-                    break;
-                }
-            }
-        }
-    }
-    Ok(said.join("\n"))
 }
 
 
@@ -1704,343 +1130,6 @@ fn learn_walk_cli(args: &[String]) -> i32 {
 }
 
 
-/// `unbrowse-node network [on|off|light|full]`: whether the node joins the peer network, or turning that on or off, or
-/// light mode on (`light`) or off (`full`). Turning it off, and either mode, take effect when the node next starts;
-/// turning it on, as soon as the running node sees it.
-/// `checkout list | done <site> | dismiss <site|all>`: the card checkouts held for the owner, and the owner's say that
-/// one is finished or dismissed. A release was asked in the node's own dialog before this runs (`shell_write`).
-fn checkout_cli(args: &[String]) -> i32 {
-    // The record is the node's sealed one: read and written with the seal its key makes.
-    payhold::seal_from(|| root_store().ok().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).ok()));
-    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        [] | ["list"] => match payhold::list() {
-            Ok(holds) if holds.is_empty() => {
-                println!("no checkout is held");
-                0
-            }
-            Ok(holds) => {
-                for h in holds {
-                    let hosts = if h.hosts.is_empty() { String::new() } else { format!(" (and {})", h.hosts.join(", ")) };
-                    println!("{}{hosts}: held since {} until you say it is finished or dismissed", h.site, h.since);
-                    for w in &h.warnings {
-                        println!("  warning: {w}");
-                    }
-                }
-                0
-            }
-            Err(e) => {
-                eprintln!("the record of checkouts doesn't read ({e}): every site is held until `unbrowse-node checkout dismiss all`");
-                1
-            }
-        },
-        ["done", site] | ["dismiss", site] => match payhold::release(if *site == "all" { "*" } else { site }) {
-            Ok(0) => {
-                println!("{site} wasn't held");
-                0
-            }
-            Ok(_) => {
-                println!("{site}: the checkout is over, and agents may act on the site again");
-                0
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                1
-            }
-        },
-        _ => {
-            eprintln!("usage: unbrowse-node checkout [list] | done <site> | dismiss <site|all>");
-            2
-        }
-    }
-}
-
-fn network_cli(args: &[String]) -> i32 {
-    let _held = store::settings_held();
-    let mut s = store::load_settings();
-    let said = match args.first().map(String::as_str) {
-        None => {
-            let how = match terms::standing(&s) {
-                terms::Standing::KeptOff => "off: the node stays off the peer network".into(),
-                terms::Standing::TermsDue => format!("waiting: {}", terms::due()),
-                terms::Standing::Joins if s.light => "on, light: the node asks the peer network, answers no lookups and seeds no body it fetched".into(),
-                terms::Standing::Joins if s.serve_kept => "on: the node joins the peer network and seeds the route bodies it fetched".to_string(),
-                terms::Standing::Joins => "on: the node joins the peer network and announces only the routes you list".to_string(),
-            };
-            println!("{how}");
-            return 0;
-        }
-        Some("on") => {
-            s.peer_network = true;
-            if terms::standing(&s) == terms::Standing::TermsDue {
-                "on, once the terms are acknowledged (`unbrowse-node terms show`, then `unbrowse-node terms accept`)"
-            } else {
-                "on: the node joins the peer network"
-            }
-        }
-        Some("off") => {
-            s.peer_network = false;
-            "off: the node leaves the peer network once no call is under way"
-        }
-        // Light mode: the node still finds and fetches other nodes' routes, and serves its own listed routes' bodies.
-        Some("light") => {
-            s.light = true;
-            "light: once no call is under way the node restarts, then only asks the peer network and seeds no body it fetched"
-        }
-        // Serving kept routes: whether the node tells the network which sites' routes it used, by announcing and serving
-        // the copies it keeps for others. Off by default.
-        Some("kept") if args.len() == 2 && matches!(args[1].as_str(), "on" | "off") => {
-            s.serve_kept = args[1] == "on";
-            if s.serve_kept {
-                "kept on: the node announces and serves the routes it keeps for others, so they are found while their contributors are offline; peers can then see which sites' routes it used"
-            } else {
-                "kept off: the node announces only the routes you list; using a route says nothing to the network"
-            }
-        }
-        // Where another machine reaches this node: for `unb mcp --peer` (graph `gateway.direct`).
-        Some("addrs") => {
-            let (peer, addrs) = peers::dial_addresses();
-            let Some(peer) = peer else {
-                println!("the node hasn't published where it is yet: it does once it has joined the peer network");
-                return 0;
-            };
-            println!("peer {peer}");
-            for a in &addrs {
-                println!("{a}");
-            }
-            println!("From another machine: unb mcp --peer {peer}{}", addrs.iter().map(|a| format!(" --addr {a}")).collect::<String>());
-            println!("with a key made for the peer network (`unbrowse-node remote peer key`): until there is one, the node takes no MCP over it");
-            return 0;
-        }
-        Some("full") => {
-            s.light = false;
-            "full: once no call is under way the node restarts, then answers lookups (and seeds the route bodies it fetched, if you serve kept routes)"
-        }
-        _ => {
-            eprintln!("usage: unbrowse-node network [on|off|light|full|kept on|kept off|addrs]");
-            return 2;
-        }
-    };
-    match store::save_settings(&s) {
-        Ok(()) => {
-            println!("{said}");
-            0
-        }
-        Err(e) => {
-            eprintln!("saving the setting: {e}");
-            1
-        }
-    }
-}
-
-
-/// `unbrowse-node max-fetch [usdc]`: the most the node pays to fetch one route another contributor lists, or setting
-/// it. Agents spend up to it on their own, with nothing to approve; an entry over it is passed over. The running node
-/// reads it at every call, so a change holds at once.
-fn max_fetch_cli(args: &[String]) -> i32 {
-    let _held = store::settings_held();
-    let mut s = store::load_settings();
-    let said = match args {
-        [] => {
-            let max = s.max_fetch();
-            if max == 0.0 {
-                println!("$0: the node pays for no fetch, and uses only free routes and its own");
-            } else {
-                println!("${}: the most the node pays to fetch one route; a route that costs more is passed over", money::usdc(max));
-            }
-            return 0;
-        }
-        [usdc] => match usdc.trim().parse::<f64>().map_err(|_| String::new()).and_then(store::check_max_fetch) {
-            Ok(max) => {
-                s.max_fetch_usdc = max;
-                if max == 0.0 {
-                    "$0: from now the node pays for no fetch, and uses only free routes and its own".to_string()
-                } else {
-                    format!("${}: from now the node pays at most this to fetch one route", money::usdc(max))
-                }
-            }
-            Err(_) => {
-                eprintln!("the most the node pays to fetch one route is a sum of dollars, zero or more (e.g. 0.05)");
-                return 2;
-            }
-        },
-        _ => {
-            eprintln!("usage: unbrowse-node max-fetch [dollars]");
-            return 2;
-        }
-    };
-    match store::save_settings(&s) {
-        Ok(()) => {
-            println!("{said}");
-            0
-        }
-        Err(e) => {
-            eprintln!("saving the setting: {e}");
-            1
-        }
-    }
-}
-
-/// `unbrowse-node share …`: which routes the node lists on the network by itself, from a shell.
-///
-///   unbrowse-node share [status]            the mode, today's listings against the cap, and where each route stands
-///   unbrowse-node share used|all|off        list the routes agents keep using (the default), every route, or none
-///   unbrowse-node share route <id> on|off   share one route, or keep it off the network (what is listed stays listed)
-///   unbrowse-node share per-day <n>         the most routes the node lists by itself in a day
-///   unbrowse-node share delist              delist every route this node lists, and keep each off until shared again
-///
-/// The running node reads the mode on every pass, so a change holds at once. Turning sharing off delists nothing.
-fn share_cli(args: &[String]) -> i32 {
-    let a: Vec<&str> = args.iter().map(String::as_str).collect();
-    let done = match a.as_slice() {
-        [] | ["status"] => share_show(),
-        [mode] if build_config::share_mode(Some(mode)).is_some() => {
-            let mode = build_config::share_mode(Some(mode)).expect("checked");
-            let _held = store::settings_held();
-            let mut s = store::load_settings();
-            s.share_routes = mode;
-            // Choosing a mode is the notice's point made: it needn't be shown again.
-            s.share_notice_seen = true;
-            store::save_settings(&s).map(|_| match mode {
-                store::ShareMode::Used => println!(
-                    "used: the node lists a route once your agents keep using it (passed on {} days or {} times), the most used first, at most {} a day",
-                    autolist::DAYS_EARNED, autolist::RUNS_EARNED, s.list_per_day()
-                ),
-                store::ShareMode::All => println!("all: the node lists every route it learns once it has run successfully, at most {} a day", s.list_per_day()),
-                store::ShareMode::Off => println!("off: the node lists nothing by itself; what is listed stays listed (`unbrowse-node share delist` delists it all)"),
-            })
-        }
-        ["route", id, on @ ("on" | "off")] => share_route_cli(id, *on == "on"),
-        ["per-day", n] => match n.trim().parse::<u32>() {
-            Ok(n) => {
-                let _held = store::settings_held();
-                let mut s = store::load_settings();
-                s.list_per_day = Some(n);
-                store::save_settings(&s).map(|_| println!("from now the node lists at most {n} route{} a day by itself", if n == 1 { "" } else { "s" }))
-            }
-            Err(_) => Err("the most routes listed a day is a whole number, zero or more".into()),
-        },
-        ["delist"] => owner_call("delist_all", serde_json::json!({})).map(|v| {
-            let n = v.as_array().map(Vec::len).unwrap_or(0);
-            println!("delisted {n} route{}; each stays off the network until you share it again", if n == 1 { "" } else { "s" });
-        }),
-        _ => {
-            eprintln!("usage: unbrowse-node share [status | used | all | off | route <id> on|off | per-day <n> | delist]");
-            return 2;
-        }
-    };
-    match done {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
-/// What `share` says with no argument: the running node's view, with what stops it listing now, or the files' when
-/// it isn't running.
-fn share_show() -> Result<(), String> {
-    let v = owner_call("share_status", serde_json::json!({})).or_else(|_| serde_json::to_value(autolist::view()).map_err(|e| e.to_string()))?;
-    let mode = v["mode"].as_str().unwrap_or("used");
-    let how = match mode {
-        "used" => format!("the routes your agents keep using (passed on {} days or {} times), the most used first", autolist::DAYS_EARNED, autolist::RUNS_EARNED),
-        "all" => "every route the node learns, once it has run successfully".into(),
-        _ => "nothing by itself".into(),
-    };
-    println!("{mode}: the node lists {how}; {} of {} listings today", v["listed_today"], v["per_day"]);
-    if let Some(b) = v["blocked"].as_object() {
-        println!("waiting: {}", b.get("message").or(b.get("error")).and_then(|m| m.as_str()).unwrap_or_else(|| b.get("kind").and_then(|k| k.as_str()).unwrap_or("")));
-    }
-    for r in v["routes"].as_array().into_iter().flatten() {
-        let why = match r["why"].as_str().unwrap_or_default() {
-            "listed" => "shared".to_string(),
-            "below_threshold" => format!("not yet: used on {} of {} days, {} of {} runs", r["days"], r["days_needed"], r["runs"], r["runs_needed"]),
-            "cap_reached" => format!("waiting: today's {} listings are made", r["per_day"]),
-            "blocked" => "waiting: the node can't list now".into(),
-            "queued" => "next to be listed".into(),
-            "opted_out" => "kept off by you".into(),
-            "off" => "not shared: sharing is off".into(),
-            "not_run_yet" => "not yet: it hasn't run successfully".into(),
-            "excluded" => format!("not shared: {} is excluded", r["host"].as_str().unwrap_or_default()),
-            "not_shareable" => format!("can't be shared: {}", r["reason"].as_str().unwrap_or_default()),
-            "failed" => format!("listing failed, tried again later: {}", r["error"].as_str().unwrap_or_default()),
-            other => other.to_string(),
-        };
-        println!("  {}  {} ({})  {why}", r["id"].as_str().unwrap_or_default(), r["what"].as_str().unwrap_or_default(), r["site"].as_str().unwrap_or_default());
-    }
-    Ok(())
-}
-
-/// One route's sharing: the route's record, which the running node changes, or a stopped node keeps until it starts.
-/// Turning a route off delists nothing (R2.14a): a listing already made stays listed until the owner delists it (R2.16).
-fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
-    let route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;
-    let live = route.listing.as_ref().is_some_and(|l| l.live);
-    if owner_call("share_route", serde_json::json!({ "id": id, "on": on })).is_err() {
-        store::update_route(id, |r| r.share = Some(on))?;
-    }
-    println!(
-        "{id}: {}",
-        match (on, live) {
-            (true, _) => "shared: the node lists it by itself, even before it has earned it",
-            (false, true) => "kept off the network from now on; it stays listed until you delist it (`unbrowse-node share delist`)",
-            (false, false) => "kept off the network",
-        }
-    );
-    Ok(())
-}
-
-/// `sign-in`: links another wallet to this node, on the website with Privy, or with a wallet of their own, through the
-/// headless sign-in (`login`), which needs no window. Never needed to join: the node is on the network with its own
-/// wallet (spec §86). A linked wallet receives withdrawals, and its deposit can pay for several nodes.
-/// - `sign-in` opens the website's sign-in (or, with no browser here, says its address) and waits for it;
-/// - `sign-in --wallet <address>` prints the message that wallet signs, and its nonce;
-/// - `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` links it with what it signed;
-/// - `sign-in --key-file <path>` signs with the wallet key in that file (the owner's alone), here: nothing else needed.
-///
-/// Then it says what linking does and shows which routes the node will share, which the first listing waits for.
-fn sign_in_cli(args: &[String]) -> i32 {
-    let a: Vec<&str> = args.iter().map(String::as_str).collect();
-    let done = (|| -> Result<(), String> {
-        let way = match a.as_slice() {
-            [] => login::Way::Website,
-            ["--wallet", owner] => login::Way::Message { owner: owner.to_string() },
-            ["--wallet", owner, "--nonce", nonce, "--signature", sig] => login::Way::Signed { owner: owner.to_string(), nonce: nonce.to_string(), signature: sig.to_string() },
-            ["--key-file", path] => login::Way::Key(login::key_from_file(std::path::Path::new(path))?),
-            _ => return Err("usage: unbrowse-node sign-in [--wallet <address> [--nonce <nonce> --signature <0x…>] | --key-file <path>]".into()),
-        };
-        let said = &mut |step: login::Step| match step {
-            login::Step::Page { url, opened } => {
-                println!("sign in with email or Google at {url}");
-                if opened {
-                    println!("(opened in your browser)");
-                }
-            }
-            login::Step::Waiting => println!("waiting for you to sign in…"),
-            login::Step::Asking { owner } => println!("linking {owner}: allow it in the dialog the node opens, or, on a machine with no screen, with `unbrowse-node confirm` on its terminal"),
-        };
-        match login::sign_in(&owner_call_within, way, &login::Waits::default(), said)? {
-            login::Done::ToSign { owner, message, nonce } => {
-                println!("sign this message with {owner} (as a plain message, personal_sign):\n\n{message}\n");
-                println!("then: unbrowse-node sign-in --wallet {owner} --nonce {nonce} --signature <0x…>");
-                return Ok(());
-            }
-            login::Done::Linked { owner } => println!("linked {owner} to this node"),
-        }
-        println!("{}", link::signed_in_note(store::load_settings().share_routes));
-        println!();
-        share_show()
-    })();
-    match done {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
-
 /// Whether something takes connections on this machine's `port`: the node, when it is the node's API port.
 fn listening_here(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), std::time::Duration::from_secs(1)).is_ok()
@@ -2058,164 +1147,6 @@ fn read_input(path: &str) -> Result<zeroize::Zeroizing<String>, String> {
     Ok(t)
 }
 
-fn say_passkeys(done: &passkey::Imported) {
-    println!("imported {} passkeys, sealed in the vault; {} already in the vault", done.added.len(), done.known);
-    for p in &done.added {
-        println!("  passkey {} on {}{}", p.id, p.site, if p.account.is_empty() { String::new() } else { format!(" for {}", p.account) });
-    }
-    for (why, n) in &done.skipped {
-        println!("left out {n}: {why}");
-    }
-}
-
-fn say_session(k: &import::Kept) {
-    let host = &k.host;
-    match &k.profile_error {
-        None => println!("kept {} cookies for {host}: calls send them, and the node's browser opens the site signed in ({} profile{})", k.cookies, k.profiles, if k.profiles == 1 { "" } else { "s" }),
-        Some(e) => println!("kept {} cookies for {host}: calls send them. The node's browser didn't take them ({e}); it signs in from the session the first time a call needs it", k.cookies),
-    }
-}
-
-/// The node's browser sessions from a shell: the same one-site import the window offers, for scripts and headless
-/// machines. Only the one host's cookies are kept, from the owner's browser (opened headless, so it decrypts them) or
-/// from a cookie file, as the session calls send and in the node's browser profile for the host (`import.rs`).
-///
-///   unbrowse-node session list                  the sites the node holds a session for, and how many cookies each
-///   unbrowse-node session import <host>         keep this browser's session for <host> as the node's
-///   unbrowse-node session import <host> --from <file | ->
-///                                               the same from a cookie file you exported (a cookie extension's JSON,
-///                                               cookies.txt, a Playwright storage state, a Cookie header)
-///   unbrowse-node session forget <host>         drop the node's session for <host>; the next call walks it again
-fn session_cli(args: &[String]) -> i32 {
-    let a = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
-    let done = match (a(0), args.len()) {
-        ("list", 1) => {
-            for s in sessions() {
-                println!("{}\t{} cookies", s.host, s.cookies);
-            }
-            Ok(())
-        }
-        ("import", 2) => import::session(a(1)).map(|k| say_session(&k)),
-        ("import", 4) if a(2) == "--from" => read_input(a(3)).and_then(|text| import::session_from(a(1), &text)).map(|k| {
-            say_session(&k);
-            if a(3) != "-" {
-                println!("the cookie file signs in as you: delete {} now", a(3));
-            }
-        }),
-        ("forget", 2) => forget_session(a(1).to_string()).map(|_| println!("dropped the node's session for {}", a(1))),
-        _ => {
-            eprintln!("usage: unbrowse-node session list | import <host> [--from <cookie file | ->] | forget <host>");
-            return 2;
-        }
-    };
-    match done {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
-/// `unbrowse-node passkey …`: website passkeys in the vault (`passkey.rs`), on until the owner turns them off: a site
-/// the node signs in to may get one. Enrolling and using one need the running node, whose browser holds the
-/// authenticator; the rest reads the vault directly.
-///
-///   unbrowse-node passkey on | off
-///   unbrowse-node passkey never <site> | allow <site>                no passkey on that site, or again
-///   unbrowse-node passkey list                                       no credential, key or counter is shown
-///   unbrowse-node passkey import <export | ->                        passkeys a password manager exported
-///   unbrowse-node passkey remove <id>
-///   unbrowse-node passkey enrol <site> [--cdp <address>] [--wait <seconds>]
-///   unbrowse-node passkey use <site> --cdp <address>                 a browser the node doesn't run
-fn passkey_cli(args: &[String]) -> i32 {
-    let a = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
-    let opt = |name: &str| args.iter().position(|x| x == name).and_then(|i| args.get(i + 1)).cloned();
-    let done = match a(0) {
-        "on" | "off" => passkey::set_enabled(a(0) == "on").map(|_| {
-            if a(0) == "on" {
-                println!("passkeys are on: a site this node signs in to with a vault login may get a passkey, which the node keeps and signs in with. Whoever controls this node can sign in as you on those sites. `passkey never <site>` keeps one site out");
-            } else {
-                println!("passkeys are off: the node no longer enrols or signs in with them (kept ones stay sealed in the vault; `passkey remove <id>` deletes one)");
-            }
-        }),
-        "never" | "allow" if args.len() == 2 => passkey::set_never(a(1), a(0) == "never").map(|site| {
-            if a(0) == "never" {
-                println!("{site}: the node never enrols a passkey there, nor signs in with one it holds (`passkey list` shows any to remove)");
-            } else {
-                println!("{site}: passkeys allowed again");
-            }
-        }),
-        "list" if args.len() == 1 => {
-            for p in passkey::list() {
-                let used = p.used.map(|u| format!("last used {u}")).unwrap_or_else(|| "never used".into());
-                println!("{}\t{}\t{}\t{}\t{used}", p.id, p.site, if p.account.is_empty() { "-" } else { &p.account }, p.how.name());
-            }
-            if !passkey::enabled() {
-                println!("({})", passkey::OFF);
-            }
-            let never = passkey::never();
-            if !never.is_empty() {
-                println!("(never on: {})", never.join(", "));
-            }
-            Ok(())
-        }
-        "remove" if args.len() == 2 => passkey::remove(a(1), "You").map(|m| println!("{m}")),
-        "import" if args.len() == 2 => read_input(a(1)).and_then(|text| {
-            if !passkey::enabled() {
-                return Err(passkey::OFF.into());
-            }
-            let keys = root_store()?;
-            open_identity(keys.as_ref())?;
-            say_passkeys(&passkey::import(&text, keys.as_ref(), "You")?);
-            if a(1) != "-" {
-                println!("the export holds each passkey's private key in plain text: delete {} now", a(1));
-            }
-            Ok(())
-        }),
-        "enrol" | "enroll" if args.len() >= 2 => {
-            let (minutes, wait) = enrol_span(opt("--wait").and_then(|w| w.parse().ok()).unwrap_or(600));
-            let before: Vec<String> = passkey::list().into_iter().map(|p| p.id).collect();
-            let body = serde_json::json!({ "site": a(1), "cdp": opt("--cdp"), "minutes": minutes });
-            owner_call("passkey_enrol", body).and_then(|armed| {
-                println!("waiting up to {wait}s: {}", armed["how"].as_str().unwrap_or_default());
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(wait);
-                while std::time::Instant::now() < until {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                    if let Some(p) = passkey::list().into_iter().find(|p| !before.contains(&p.id)) {
-                        println!("enrolled passkey {} on {}{}", p.id, p.site, if p.account.is_empty() { String::new() } else { format!(" for {}", p.account) });
-                        return Ok(());
-                    }
-                }
-                Err("no passkey was made in time: nothing was kept".into())
-            })
-        }
-        "use" if args.len() >= 2 => match opt("--cdp") {
-            Some(cdp) => owner_call("passkey_use", serde_json::json!({ "site": a(1), "cdp": cdp })).map(|r| {
-                println!("holding {} passkey(s) for {} in that browser while it runs; anything else driving it over DevTools can use them too", r["held"], a(1));
-            }),
-            None => Err("the node's own browser signs in by itself as it browses; `use` is for another browser: --cdp <address>".into()),
-        },
-        _ => {
-            eprintln!("usage: unbrowse-node passkey on | off | never <site> | allow <site> | list | remove <id> | import <export | -> | enrol <site> [--cdp <address>] [--wait <seconds>] | use <site> --cdp <address>");
-            return 2;
-        }
-    };
-    match done {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
-/// How long `passkey enrol` arms the site, in whole minutes as the node takes it (1 to 30, `passkey::arm`), and how long
-/// the command waits, in seconds: the same span. A shorter wait would say nothing was kept while a passkey could still be.
-fn enrol_span(asked: u64) -> (u64, u64) {
-    let minutes = passkey::enrol_wait_secs(asked).div_ceil(60).max(1);
-    (minutes, minutes * 60)
-}
 
 /// One owner command on the running node, as the window sends it.
 fn owner_call(cmd: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
@@ -2788,19 +1719,19 @@ fn main() {
         std::process::exit(agents::owner::new_cli(&args[3..]));
     }
     if args.get(1).map(String::as_str) == Some("money") {
-        std::process::exit(money_cli());
+        std::process::exit(money::cli::run());
     }
     if args.get(1).map(String::as_str) == Some("earnings") {
-        std::process::exit(earnings_cli());
+        std::process::exit(earnings::cli::run());
     }
     if args.get(1).map(String::as_str) == Some("nodes") {
-        std::process::exit(nodes_cli(&args[2..]));
+        std::process::exit(owner_nodes::cli::run(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("token") {
         std::process::exit(agents::owner::token_cli(&args[3..]));
     }
     if args.get(1).map(String::as_str) == Some("browser") {
-        std::process::exit(browser_cli(&args[2..]));
+        std::process::exit(browsers::cli::run(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("bearer") {
         std::process::exit(agents::owner::bearer_cli(&args[3..]));
@@ -2815,10 +1746,10 @@ fn main() {
         std::process::exit(terms::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("checkout") {
-        std::process::exit(checkout_cli(&args[2..]));
+        std::process::exit(payhold::cli::run(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("network") {
-        std::process::exit(network_cli(&args[2..]));
+        std::process::exit(peers::cli::run(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("remote") {
         std::process::exit(remote::cli(&args[2..]));
@@ -2827,7 +1758,7 @@ fn main() {
         std::process::exit(chain::owner::coin_cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("max-fetch") {
-        std::process::exit(max_fetch_cli(&args[2..]));
+        std::process::exit(money::cli::max_fetch(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("chain") {
         std::process::exit(chain::owner::cli(&args[2..]));
@@ -2839,19 +1770,19 @@ fn main() {
         std::process::exit(domains::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("passkey") {
-        std::process::exit(passkey_cli(&args[2..]));
+        std::process::exit(passkey::cli::run(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("session") {
-        std::process::exit(session_cli(&args[2..]));
+        std::process::exit(import::cli::session(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("wallet") {
         std::process::exit(wallet_cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("share") {
-        std::process::exit(share_cli(&args[2..]));
+        std::process::exit(share::cli::run(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("sign-in") {
-        std::process::exit(sign_in_cli(&args[2..]));
+        std::process::exit(login::cli::sign_in(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("onboard") {
         std::process::exit(onboard::cli(&args[2..]));
@@ -2860,19 +1791,19 @@ fn main() {
         std::process::exit(telemetry::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("update") {
-        std::process::exit(update_cli(&args[2..]));
+        std::process::exit(update::cli::run(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("restart") {
-        std::process::exit(restart_cli(&args[2..]));
+        std::process::exit(update::cli::restart(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("reports") {
         std::process::exit(report::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("passphrase") {
-        std::process::exit(passphrase_cli(&args[2..]));
+        std::process::exit(owner_dialog::cli::passphrase(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("confirm") {
-        std::process::exit(confirm_cli(&args[2..]));
+        std::process::exit(owner_dialog::cli::confirm(&args[2..]));
     }
     if let Some(code) = lab_cli(&args) {
         std::process::exit(code);
@@ -3195,21 +2126,21 @@ mod tests {
         let (other, _) = agents::create(&keys, "other", 1.0, 30, 7788).unwrap();
 
         owner_dialog::answer_in_test(Some(false));
-        assert!(matches!(hand_out_token(&keys, false, Some(other.index)), Err(Handout::Refused(_))));
+        assert!(matches!(agents::connect::hand_out_token(&keys, false, Some(other.index)), Err(agents::connect::Handout::Refused(_))));
         assert!(agents::read_grant(other.index).is_none(), "a no keeps nothing");
         assert!(owner_dialog::asked_in_test().last().unwrap().contains("\"other\""), "the question names the agent");
 
         owner_dialog::answer_in_test(Some(true));
-        let token = hand_out_token(&keys, false, Some(other.index)).unwrap();
+        let token = agents::connect::hand_out_token(&keys, false, Some(other.index)).unwrap();
         assert_eq!(agents::read_grant(other.index).as_deref(), Some(token.as_str()), "a yes is kept as the agent's grant");
         let asked = owner_dialog::asked_in_test().len();
-        assert_eq!(hand_out_token(&keys, false, Some(other.index)).unwrap(), token);
+        assert_eq!(agents::connect::hand_out_token(&keys, false, Some(other.index)).unwrap(), token);
         assert_eq!(owner_dialog::asked_in_test().len(), asked, "a granted agent isn't asked about again");
 
         // Holding one agent's grant gets no other: the node's first key, by number or as the first, is asked about apart.
         owner_dialog::answer_in_test(Some(false));
-        assert!(hand_out_token(&keys, false, Some(first.index)).is_err());
-        assert!(hand_out_token(&keys, false, None).is_err());
+        assert!(agents::connect::hand_out_token(&keys, false, Some(first.index)).is_err());
+        assert!(agents::connect::hand_out_token(&keys, false, None).is_err());
         assert!(agents::read_grant(first.index).is_none() && !agents::first_path().exists());
 
         agents::revoke(other.index).unwrap();
@@ -3217,7 +2148,7 @@ mod tests {
 
         // A root key in a plain file: this user's programs read it already, and the answer doesn't change that.
         owner_dialog::answer_in_test(Some(false));
-        assert!(hand_out_token(&keys, true, None).is_ok());
+        assert!(agents::connect::hand_out_token(&keys, true, None).is_ok());
         assert!(agents::first_path().exists(), "the first key's grant says which key it is");
     }
 
@@ -3293,13 +2224,13 @@ mod tests {
         let before = serde_json::to_value(store::load_settings()).unwrap();
         let other_chain = chain::names().into_iter().find(|n| *n != chain::names()[0]).unwrap();
         let refused = [
-            ("share per-day 50", share_cli(&args(&["per-day", "50"]))),
-            ("share all", share_cli(&args(&["all"]))),
-            ("max-fetch 1000", max_fetch_cli(&args(&["1000"]))),
+            ("share per-day 50", share::cli::run(&args(&["per-day", "50"]))),
+            ("share all", share::cli::run(&args(&["all"]))),
+            ("max-fetch 1000", money::cli::max_fetch(&args(&["1000"]))),
             ("agent bearer on", agents::owner::bearer_cli(&args(&["on"]))),
-            ("network kept on", network_cli(&args(&["kept", "on"]))),
-            ("passkey on", passkey_cli(&args(&["on"]))),
-            ("update channel canary", update_cli(&args(&["channel", "canary"]))),
+            ("network kept on", peers::cli::run(&args(&["kept", "on"]))),
+            ("passkey on", passkey::cli::run(&args(&["on"]))),
+            ("update channel canary", update::cli::run(&args(&["channel", "canary"]))),
             ("chain <another>", chain::owner::cli(&args(&[other_chain]))),
         ];
         for (cmd, code) in refused {
@@ -3308,11 +2239,11 @@ mod tests {
         assert_eq!(serde_json::to_value(store::load_settings()).unwrap(), before, "nothing was written");
         assert_eq!(owner_dialog::asked_in_test().len(), refused.len(), "each asked once");
         // Taking away asks nothing.
-        assert_eq!(share_cli(&args(&["off"])), 0);
-        assert_eq!(max_fetch_cli(&args(&["0"])), 0);
+        assert_eq!(share::cli::run(&args(&["off"])), 0);
+        assert_eq!(money::cli::max_fetch(&args(&["0"])), 0);
         assert_eq!(owner_dialog::asked_in_test().len(), refused.len());
         owner_dialog::answer_in_test(Some(true));
-        assert_eq!(share_cli(&args(&["per-day", "50"])), 0);
+        assert_eq!(share::cli::run(&args(&["per-day", "50"])), 0);
         assert_eq!(store::load_settings().list_per_day, Some(50), "written on the owner's yes");
         store::ask_before_shell_writes_in_test(None);
         owner_dialog::answer_in_test(None);
@@ -3419,11 +2350,11 @@ mod tests {
     /// kept with a passkey still to come, or waits on past a window that closed.
     #[test]
     fn enrolling_waits_exactly_as_long_as_the_site_is_armed() {
-        assert_eq!(enrol_span(30), (1, 60));
-        assert_eq!(enrol_span(61), (2, 120));
-        assert_eq!(enrol_span(600), (10, 600));
-        assert_eq!(enrol_span(7200), (30, 1800));
-        assert_eq!(enrol_span(0), (1, 60));
+        assert_eq!(passkey::cli::enrol_span(30), (1, 60));
+        assert_eq!(passkey::cli::enrol_span(61), (2, 120));
+        assert_eq!(passkey::cli::enrol_span(600), (10, 600));
+        assert_eq!(passkey::cli::enrol_span(7200), (30, 1800));
+        assert_eq!(passkey::cli::enrol_span(0), (1, 60));
     }
 
     fn opened() -> IdentityView {
@@ -3716,18 +2647,18 @@ mod tests {
         let words = "an agent's own words";
         owner_dialog::answer_in_test(Some(false));
         tty::test::type_in(&[words, words]);
-        assert!(set_passphrase(&keys).is_err(), "the owner said no in the dialog");
+        assert!(owner_dialog::cli::set_passphrase(&keys).is_err(), "the owner said no in the dialog");
         assert!(owner_dialog::passphrase(&keys).unwrap().is_none(), "and none is set");
         owner_dialog::answer_in_test(None);
         tty::test::type_in(&["a guess", words, words]);
-        assert!(set_passphrase(&keys).is_err(), "no screen, and not the code the terminal showed");
+        assert!(owner_dialog::cli::set_passphrase(&keys).is_err(), "no screen, and not the code the terminal showed");
         tty::test::type_in(&[]);
-        assert!(set_passphrase(&keys).is_err(), "no screen and no terminal");
+        assert!(owner_dialog::cli::set_passphrase(&keys).is_err(), "no screen and no terminal");
         assert!(owner_dialog::passphrase(&keys).unwrap().is_none(), "still none set");
         assert!(owner_dialog::asked_in_test().iter().all(|q| q.contains("set the owner passphrase")), "{:?}", owner_dialog::asked_in_test());
         owner_dialog::answer_in_test(Some(true));
         tty::test::type_in(&["the owner's own words", "the owner's own words"]);
-        assert!(set_passphrase(&keys).unwrap().starts_with("set"), "the owner's yes in the dialog");
+        assert!(owner_dialog::cli::set_passphrase(&keys).unwrap().starts_with("set"), "the owner's yes in the dialog");
         let _ = std::fs::remove_dir_all(home);
     }
 
@@ -3795,15 +2726,15 @@ mod tests {
         load_or_create(&keys).unwrap();
         // Setting the first one takes the owner's yes: with no screen, the code the terminal shows, typed back.
         tty::test::type_in(&["TESTCODE", "the owner's own words", "the owner's own wordz"]);
-        assert!(set_passphrase(&keys).unwrap_err().contains("didn't match"));
+        assert!(owner_dialog::cli::set_passphrase(&keys).unwrap_err().contains("didn't match"));
         tty::test::type_in(&["TESTCODE", "short", "short"]);
-        assert!(set_passphrase(&keys).is_err(), "too short");
+        assert!(owner_dialog::cli::set_passphrase(&keys).is_err(), "too short");
         tty::test::type_in(&["TESTCODE", "the owner's own words", "the owner's own words"]);
-        assert!(set_passphrase(&keys).unwrap().starts_with("set"));
+        assert!(owner_dialog::cli::set_passphrase(&keys).unwrap().starts_with("set"));
         let record = owner_dialog::passphrase(&keys).unwrap().expect("kept");
         assert_eq!(record.log_n, unbrowse_core::owner_pass::LOG_N, "at the real cost");
         tty::test::type_in(&["a guess at them"]);
-        assert!(set_passphrase(&keys).unwrap_err().contains("isn't the owner passphrase"), "changing it takes the one set now");
+        assert!(owner_dialog::cli::set_passphrase(&keys).unwrap_err().contains("isn't the owner passphrase"), "changing it takes the one set now");
         // confirm: what the node lists, answered with what is typed.
         let sent = std::cell::RefCell::new(Vec::new());
         let node = |cmd: &str, body: serde_json::Value| -> Result<serde_json::Value, String> {
@@ -3816,7 +2747,7 @@ mod tests {
             }
         };
         tty::test::type_in(&["typo", "the owner's own words", ""]);
-        assert_eq!(confirm_on_terminal(0, &node).unwrap(), "allowed\nrefused");
+        assert_eq!(owner_dialog::cli::confirm_on_terminal(0, &node).unwrap(), "allowed\nrefused");
         let sent = sent.into_inner();
         assert_eq!(sent.iter().filter(|(c, _)| c == "confirm").map(|(_, b)| b["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["q1", "q1", "q2"]);
         assert!(tty::test::said().iter().any(|t| t.contains("Export the key?")));

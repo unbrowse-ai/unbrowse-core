@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 use alloy::signers::local::PrivateKeySigner;
 use serde_json::{json, Value};
 
+pub(crate) mod cli;
+
 /// The node's owner commands, however this process reaches them: the running node's port from a shell
 /// (`owner_call_within`), or the node itself in a test.
 pub trait Owner {
