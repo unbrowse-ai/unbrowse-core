@@ -220,6 +220,18 @@ class Runner(Fixture):
         r = self.run_bank({"tool_text": json.dumps(reply), "answer": ANSWERED})["u6:t1"]
         self.assertEqual(r["outcome"], "right")
 
+    def test_a_query_value_the_jar_supplies_is_not_a_masked_address(self):
+        path = ("/1/indexes/Item_dev/query?x-algolia-agent=Algolia+for+JavaScript&x-algolia-api-key={session}"
+                "&x-algolia-application-id=UJ5WYC0L7X")
+        reply = {"how": "called", "route": {"site": "uj5wyc0l7x-dsn.algolia.net", "path": path},
+                 "result": {"ok": True, "data": {"hits": [{"title": "Postgres WASM", "points": 887}]}}}
+        r = self.run_bank({"tool_text": json.dumps(reply), "answer": ANSWERED})["u6:t1"]
+        self.assertEqual(r["outcome"], "right", r.get("fail_reason"))
+        self.out.unlink(missing_ok=True)
+        reply["route"]["path"] = "/1/indexes/{session}/query?x-algolia-api-key=abc"
+        r = self.run_bank({"tool_text": json.dumps(reply), "answer": ANSWERED})["u6:t1"]
+        self.assertIn("route_mask", r["fail_reason"])
+
     def test_another_server_s_tool_whose_name_starts_like_the_node_s_is_not_the_node(self):
         trace = [{"tool": "mcp__unbrowse-brain__brain_route", "result": "{}"}]
         self.assertEqual(answer_source.off_node(trace), "mcp__unbrowse-brain__brain_route")
