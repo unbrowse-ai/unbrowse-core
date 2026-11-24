@@ -8,7 +8,10 @@ Two ways a job runs with something missing and fails on it, both read from the w
   with no error (QA 45316072080, the gate bank's slice: OPENCODE_API_KEY empty, nine tasks "error" in 0.7 s each);
 - a full checkout lands in a folder a sparse checkout already made: the repository is reused and stays sparse, so the
   tree holds only the sparse paths (Code review 45382763749: `.github/tools/opencode` absent, `npm ci` "can only
-  install with an existing package-lock.json").
+  install with an existing package-lock.json");
+- a `run:` written as a plain scalar over several lines ending in `\`: YAML folds the lines into one, the shell reads
+  `\ ` as an escaped space glued to the next word, and the script never gets that option (Code review 45383859947:
+  "code_review.py: error: the following arguments are required: --diff").
 """
 from __future__ import annotations
 
@@ -98,6 +101,18 @@ def full_checkouts_over_a_sparse_one(doc: dict) -> list[str]:
                 sparse_at.add(where)
             elif where in sparse_at:
                 problems.append(f"job {name}: a full checkout into {where!r} lands over a sparse one, and stays sparse")
+    return problems
+
+
+def runs_whose_continuations_were_folded(doc: dict) -> list[str]:
+    """A `run:` that reaches the shell as one line still holding a `\` before a space: its line breaks were folded
+    away, so each continuation became an escaped space inside an argument. A block (`run: |`) keeps the breaks."""
+    problems = []
+    for name, job in (doc.get("jobs") or {}).items():
+        for step in job.get("steps") or []:
+            run = step.get("run") if isinstance(step, dict) else None
+            if isinstance(run, str) and "\n" not in run.strip() and re.search(r"\\ +\S", run):
+                problems.append(f"job {name}: step {step.get('name') or step.get('id') or '?'} folds its `\\` lines into one")
     return problems
 
 
@@ -205,6 +220,17 @@ class WhatAJobIsHandedIsWhatItUses(unittest.TestCase):
         self.assertEqual(len(full_checkouts_over_a_sparse_one(broke)), 1, "the reader sees the shape that broke")
         broke["jobs"]["review"]["steps"][0]["with"]["path"] = "plan"
         self.assertEqual(full_checkouts_over_a_sparse_one(broke), [], "a sparse checkout in its own folder is fine")
+
+    def test_a_run_keeps_its_line_breaks(self):
+        for file, doc in self.docs().items():
+            with self.subTest(workflow=file):
+                self.assertEqual(runs_whose_continuations_were_folded(doc), [])
+        broke = yaml.safe_load('jobs:\n  review:\n    steps:\n      - name: Read the answer\n'
+                               '        run: python3 x.py --events e \\\n          --diff review.diff\n')
+        self.assertEqual(len(runs_whose_continuations_were_folded(broke)), 1, "the reader sees the shape that broke")
+        fixed = yaml.safe_load('jobs:\n  review:\n    steps:\n      - name: Read the answer\n'
+                               '        run: |\n          python3 x.py --events e \\\n            --diff review.diff\n')
+        self.assertEqual(runs_whose_continuations_were_folded(fixed), [], "a block keeps its breaks")
 
     def test_the_readers_catch_what_broke(self):
         """Both readers, on the two workflows as they were when each failed."""
