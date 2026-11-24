@@ -1002,6 +1002,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What the site set on an answer travels with it: `responseReceived` leaves out `Set-Cookie` (cookies are read at
+    /// the network layer), and the same request's extra info carries it, one line per cookie joined by newlines. The
+    /// walk keeps it on the answer of that status, so the learner sees which answer issued which cookie: the page's
+    /// own answer re-issuing a pass, a sign-in's answer setting the session.
+    #[test]
+    fn the_cookies_an_answer_set_are_kept_with_it() {
+        let dir = std::env::temp_dir().join(format!("core-set-cookie-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let walk = [
+            serde_json::json!({"type": "request", "requestId": "1", "method": "POST", "url": "https://shop.example/session", "headers": {}, "resourceType": "Fetch", "frameId": "MAIN"}),
+            serde_json::json!({"type": "response_extra", "requestId": "1", "status": 200, "headers": {"set-cookie": "sid=fresh; Path=/; HttpOnly\npass=p1; Max-Age=7200", "content-type": "application/json"}}),
+            serde_json::json!({"type": "response", "requestId": "1", "url": "https://shop.example/session", "status": 200, "mimeType": "application/json", "headers": {"content-type": "application/json"}, "body": "{}"}),
+            serde_json::json!({"type": "request", "requestId": "2", "method": "GET", "url": "https://shop.example/next", "headers": {}, "resourceType": "Fetch", "frameId": "MAIN"}),
+            serde_json::json!({"type": "response", "requestId": "2", "url": "https://shop.example/next", "status": 200, "mimeType": "application/json", "headers": {}, "body": "{}"}),
+        ];
+        let text: String = walk.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(capture_path(&dir, "w"), text).unwrap();
+        let har = walk_har(&dir, "w");
+        let set = |i: usize| -> Vec<String> {
+            har["log"]["entries"][i]["response"]["headers"].as_array().unwrap().iter().filter(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("set-cookie"))).map(|h| h["value"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(set(0), ["sid=fresh; Path=/; HttpOnly", "pass=p1; Max-Age=7200"], "one line per cookie the answer set");
+        assert!(set(1).is_empty(), "an answer that set nothing carries nothing of another's");
+        let types = har["log"]["entries"][0]["response"]["headers"].as_array().unwrap().iter().filter(|h| h["name"] == "content-type").count();
+        assert_eq!(types, 1, "the answer's own headers are not doubled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A walk the site refused is tried again in another browser, whose page is a new frame. That page is still the
     /// walk's, so the door closes on it and what the site answered after it is the site's data, not the door's; a
     /// frame inside the second browser is still a frame, and so is the browser's own new-tab page, which can load before
@@ -2748,6 +2776,23 @@ async fn walk_tab(
                                 "headers": headers,
                             }));
                         }
+                        // What the site set on an answer: `responseReceived` leaves `Set-Cookie` out (cookies are
+                        // read at the network layer), and the same request's extra info reports it, with the status
+                        // of the answer it came on. The walk keeps it, so an answer is seen issuing its cookies.
+                        if method == "Network.responseReceivedExtraInfo" {
+                            let headers: serde_json::Map<String, serde_json::Value> = v
+                                .pointer("/params/headers")
+                                .and_then(|h| h.as_object())
+                                .cloned()
+                                .unwrap_or_default();
+                            log.write(serde_json::json!({
+                                "type": "response_extra",
+                                "t": now_secs(),
+                                "requestId": log_id,
+                                "status": v.pointer("/params/statusCode").cloned().unwrap_or_default(),
+                                "headers": headers,
+                            }));
+                        }
                         if v.get("method").and_then(|m| m.as_str()) == Some("Network.requestWillBeSent") {
                             let req = v.pointer("/params/request").cloned().unwrap_or_default();
                             let headers: serde_json::Map<String, serde_json::Value> = req
@@ -3705,10 +3750,18 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
     // What Chrome sent on the wire, per request: `requestWillBeSent` omits the session's `Cookie`, which arrives in
     // the same request's extra info. Merged into the request it belongs to, the walk shows the request as sent.
     let mut extras: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+    // What the site set on each answer, per request and status: the cookie lines `responseReceived` left out.
+    let mut set: std::collections::HashMap<(String, u64), Vec<String>> = std::collections::HashMap::new();
     for v in &lines {
         if v.get("type").and_then(|t| t.as_str()) == Some("request_extra") {
             if let Some(id) = v.get("requestId").and_then(|r| r.as_str()) {
                 extras.insert(id.to_string(), v.get("headers").cloned().unwrap_or_default());
+            }
+        }
+        if v.get("type").and_then(|t| t.as_str()) == Some("response_extra") {
+            if let (Some(id), Some(headers)) = (v.get("requestId").and_then(|r| r.as_str()), v.get("headers").and_then(|h| h.as_object())) {
+                let lines = set_cookie_lines(headers);
+                set.insert((id.to_string(), v.get("status").and_then(|s| s.as_u64()).unwrap_or_default()), lines);
             }
         }
     }
@@ -3769,6 +3822,13 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                         sent.insert(lower, val.clone());
                     }
                 }
+                // The answer's headers, and the cookies it set where its own headers left them out (`set`).
+                let mut answered = pairs(v.get("headers"));
+                let has = answered.iter().any(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("set-cookie")));
+                let status = v.get("status").and_then(|s| s.as_u64()).unwrap_or(200);
+                if let (false, Some(lines)) = (has, set.get(&(key.clone(), status))) {
+                    answered.extend(lines.iter().map(|line| serde_json::json!({ "name": "set-cookie", "value": line })));
+                }
                 entries.push(serde_json::json!({
                     "_resourceType": resource_type,
                     "_mainFrame": in_main_frame(&req, &main),
@@ -3793,7 +3853,7 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                     },
                     "response": {
                         "status": v.get("status").cloned().unwrap_or(serde_json::json!(200)),
-                        "headers": pairs(v.get("headers")),
+                        "headers": answered,
                         // A body kept as bytes is base64 in the recording, and says so as HAR does; a line from before
                         // carries no encoding, and reads as it always did.
                         "content": match v.get("encoding").and_then(|e| e.as_str()) {
@@ -3807,6 +3867,17 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
         }
     }
     serde_json::json!({ "log": { "entries": entries } })
+}
+
+/// The `Set-Cookie` lines of a `Network.responseReceivedExtraInfo` headers object, one per cookie: Chrome joins a
+/// repeated header's lines with newlines.
+fn set_cookie_lines(headers: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .filter_map(|(_, v)| v.as_str())
+        .flat_map(|v| v.split('\n').map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>())
+        .collect()
 }
 
 /// The walk's main frames: the frame of each browser's first document, the navigation the walk made in it. A walk
