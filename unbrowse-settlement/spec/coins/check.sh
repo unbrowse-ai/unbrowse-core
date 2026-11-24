@@ -25,6 +25,12 @@ SAMPLES=${SAMPLES:-10000}
 SECTIONS=${SECTIONS:-1 2 3 4 5}
 want() { case " $SECTIONS " in *" $1 "*) return 0 ;; esac; return 1; }
 for s in $SECTIONS; do case $s in 1|2|3|4|5) ;; *) echo "SECTIONS names no section $s"; exit 2 ;; esac; done
+# Section 2's rows split over SHARD=k/n jobs (row r runs in shard ((r - 1) % n) + 1): its 60 runs were one job's 20
+# minutes, the longest in CI (UNB-235). Every row still runs in exactly one shard; the default is all of them.
+SHARD=${SHARD:-1/1}
+shard_k=${SHARD%/*} shard_n=${SHARD#*/}
+case "$shard_k/$shard_n" in *[!0-9/]* | /* | */) echo "SHARD is k/n, got $SHARD"; exit 2 ;; esac
+[ "$shard_k" -ge 1 ] && [ "$shard_k" -le "$shard_n" ] || { echo "SHARD is k/n with 1 <= k <= n, got $SHARD"; exit 2; }
 STEPS=${STEPS:-25}
 bad=0
 
@@ -85,7 +91,10 @@ echo "== 2. each invariant that isn't in all_invariants, under each switch"
 # bounty_dev_buy (o = ok, v = violation). A violation is found well inside the sample, so those run at a fixed
 # up to five seeds of 10,000 x 30 (see find). splitting_stake_never_raises_rank isn't sampled: its path is long, and
 # section 4's scenario shows it. The two broken-route rows are accepted since 10 Nov (no payout factor, no clock).
+row=0
 while read -r inv e1 e2 e3 e4 e5 e6; do
+  row=$((row + 1))
+  [ $(( (row - 1) % shard_n + 1 )) -eq "$shard_k" ] || continue
   i=0
   for m in $MODULES; do
     i=$((i + 1))

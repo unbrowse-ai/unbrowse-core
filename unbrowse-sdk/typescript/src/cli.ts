@@ -33,8 +33,8 @@ import { OLD_SKILL_FILES } from "./old-skills.js";
 const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
 const NODE_COMMANDS = new Set([
-  "agent", "browser", "chain", "bounty", "coin", "domain", "earnings", "max-fetch", "money", "nodes", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "telemetry", "terms", "update",
-  "vault", "wallet",
+  "agent", "browser", "chain", "bounty", "coin", "domain", "earnings", "max-fetch", "money", "nodes", "onboard", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "telemetry", "terms", "update",
+  "vault", "wallet", "agent-user", "checkout", "confirm", "passphrase", "remote",
 ]);
 
 /** A program's file name here: Windows' end in .exe. */

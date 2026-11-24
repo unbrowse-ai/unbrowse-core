@@ -451,6 +451,8 @@ export type Login = {
   site: string;
   /** `vault:code:<site>:<account>`, when the vault makes this login's two-step codes. */
   code?: string;
+  /** `"login keychain"` for a login saved in the owner's macOS login keychain that the vault keeps on its first use. */
+  from?: string;
 };
 
 /** A payment card in the node's vault: what tells it apart, and a reference for each field a checkout asks for. */

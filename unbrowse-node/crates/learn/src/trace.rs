@@ -104,51 +104,82 @@ pub struct Exchange {
 thread_local! {
     /// A learn's decoders for replies no standard reader reads: the programs cut from the scripts that read them
     /// (`app::learn` fills them from the walk's recording). The last resort of [`Exchange::own_json`] runs them over a
-    /// reply nothing else reads, so a ciphered or obfuscated answer reads as what the page showed — one reading, asked
-    /// by every place that judges a reply. Empty by default: a reply a standard reader reads, and every reply at call
-    /// time, never runs a decoder, so it changes nothing there.
+    /// reply nothing else reads that could be an answer the page's code unpacked
+    /// ([`Exchange::could_be_unpacked_by_the_page`]), so a ciphered or obfuscated answer reads as what the page showed —
+    /// one reading, asked by every place that judges a reply. Empty by default: a reply a standard reader reads, and
+    /// every reply at call time, never runs a decoder, so it changes nothing there.
     static DECODERS: std::cell::RefCell<std::rc::Rc<Vec<String>>> = std::cell::RefCell::new(std::rc::Rc::new(Vec::new()));
-    /// What a decoder made of each reply body it was run over, so a reply read many times in one learn is decoded once.
-    static DECODED_CACHE: std::cell::RefCell<std::collections::HashMap<String, Option<serde_json::Value>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    /// What each decoder made of each reply body it was run over, by the decoder and the body: a decoder that failed on
+    /// a body is never run on it again in the learn, and a reply read many times is decoded once. Kept across nested
+    /// scopes (a decoder's reading of a body is a pure function of the two) and emptied when the outermost scope ends.
+    static DECODED_CACHE: std::cell::RefCell<std::collections::HashMap<(u64, u64, usize), Option<serde_json::Value>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    /// How deep the nested `DecodedGuard` scopes are on this thread.
+    static DECODED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times a decoder was run on this thread (each run is one sandbox child): what a learn's log reports, and
+    /// what a test counts.
+    static DECODER_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// `DECODER_RUNS` when the outermost scope began, so its end can say how many runs the learn made.
+    static DECODER_RUNS_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The decoders this thread's learn has set (`DecodedGuard`): what `own_json` reads a reply no standard reader reads
+/// through, so part of what any reading built on it depends on.
+pub fn decoders_in_force() -> std::rc::Rc<Vec<String>> {
+    DECODERS.with(|d| d.borrow().clone())
+}
+
+/// How many times a decoder has been run over a reply on this thread ([`decoded_overlay`]): each is one child process
+/// started in the sandbox (`generated::decode`).
+pub fn decoder_runs() -> usize {
+    DECODER_RUNS.with(|n| n.get())
+}
+
+fn hash_of(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 /// What the page's own code turns `body` into, when a learn set its decoders (`DecodedGuard`): the first decoder whose
-/// output is JSON, cached by body. None when no decoder is set (call time, and every learn with no such reply) or none
-/// reads it. Only reached when every standard reader of `own_json` returned nothing, so a normal reply never runs one.
+/// output is JSON, cached by decoder and body. None when no decoder is set (call time, and every learn with no such
+/// reply) or none reads it. Only reached when every standard reader of `own_json` returned nothing, and only for a reply
+/// that could be an answer the page's code unpacked, so a normal reply or a resource never runs one.
 fn decoded_overlay(body: &str) -> Option<serde_json::Value> {
     let decoders = DECODERS.with(|d| d.borrow().clone());
     if decoders.is_empty() {
         return None;
     }
-    if let Some(hit) = DECODED_CACHE.with(|c| c.borrow().get(body).cloned()) {
-        return hit;
-    }
+    let (of_body, len) = (hash_of(body), body.len());
     let env = crate::generated::Environment::default();
-    let out = decoders.iter().find_map(|prog| {
-        let text = crate::generated::decode(prog, body, &env)?;
-        serde_json::from_str::<serde_json::Value>(&text).ok()
-    });
-    DECODED_CACHE.with(|c| c.borrow_mut().insert(body.to_string(), out.clone()));
-    out
+    decoders.iter().find_map(|prog| {
+        let key = (hash_of(prog), of_body, len);
+        if let Some(hit) = DECODED_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+            return hit;
+        }
+        DECODER_RUNS.with(|n| n.set(n.get() + 1));
+        let out = crate::generated::decode(prog, body, &env).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        DECODED_CACHE.with(|c| c.borrow_mut().insert(key, out.clone()));
+        out
+    })
 }
 
 /// Sets `decoders` as the reading of replies no standard reader reads for its lifetime, restoring the previous reading
-/// on drop (and emptying the per-reply cache for the scope). A learn holds it over recognising and building a route,
-/// so every place that asks `own_json` reads a ciphered reply as what the page showed. Nested scopes restore. Empty at
-/// call time and for every normal reply, so it changes nothing there.
+/// on drop. A learn holds it over recognising and building a route, so every place that asks `own_json` reads a
+/// ciphered reply as what the page showed. Nested scopes restore the decoders and share what each decoder already made
+/// of a body; the outermost scope empties that on drop. Empty at call time and for every normal reply, so it changes
+/// nothing there.
 #[must_use]
 pub struct DecodedGuard {
     decoders: std::rc::Rc<Vec<String>>,
-    cache: std::collections::HashMap<String, Option<serde_json::Value>>,
 }
 
 impl DecodedGuard {
     pub fn set(decoders: Vec<String>) -> Self {
-        let was = DecodedGuard {
-            decoders: DECODERS.with(|d| d.replace(std::rc::Rc::new(decoders))),
-            cache: DECODED_CACHE.with(|c| std::mem::take(&mut *c.borrow_mut())),
-        };
-        was
+        if DECODED_DEPTH.with(|d| d.replace(d.get() + 1)) == 0 {
+            DECODER_RUNS_AT.with(|at| at.set(decoder_runs()));
+        }
+        DecodedGuard { decoders: DECODERS.with(|d| d.replace(std::rc::Rc::new(decoders))) }
     }
 
     /// Whether no decoder was set: no reply of the walk needed the page's own code to read it.
@@ -160,7 +191,22 @@ impl DecodedGuard {
 impl Drop for DecodedGuard {
     fn drop(&mut self) {
         DECODERS.with(|d| *d.borrow_mut() = std::mem::take(&mut self.decoders));
-        DECODED_CACHE.with(|c| *c.borrow_mut() = std::mem::take(&mut self.cache));
+        let outermost = DECODED_DEPTH.with(|d| {
+            d.set(d.get().saturating_sub(1));
+            d.get() == 0
+        });
+        if outermost {
+            let replies = DECODED_CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                let replies = c.keys().map(|k| (k.1, k.2)).collect::<std::collections::HashSet<_>>().len();
+                c.clear();
+                replies
+            });
+            let runs = decoder_runs() - DECODER_RUNS_AT.with(|at| at.get());
+            if runs > 0 {
+                eprintln!("   [decode] the page's decoders ran {runs} times over {replies} replies a script was handed (one sandbox run each)");
+            }
+        }
     }
 }
 
@@ -196,7 +242,33 @@ impl Exchange {
         if let Some(padded) = self.padded_json() {
             return serde_json::from_str(padded).ok();
         }
-        guarded_json(body).or_else(|| event_stream_json(body)).or_else(|| encoded_json(body)).or_else(|| decoded_overlay(body))
+        guarded_json(body)
+            .or_else(|| event_stream_json(body))
+            .or_else(|| encoded_json(body))
+            .or_else(|| self.could_be_unpacked_by_the_page().then(|| decoded_overlay(body)).flatten())
+    }
+
+    /// Whether this reply could be an answer the page's own code unpacked, and so one a learn's decoder may be run over
+    /// (`DecodedGuard`). Read from the walk: a decoder is the code of a script that fetched a reply and read its body,
+    /// so the only reply it can stand for is one handed to a script as data. Not a resource the browser loaded and
+    /// consumed itself: a document or frame it rendered, a script it ran, a stylesheet it applied, an image, a font or
+    /// media it drew, by the recorded resource type ([`Exchange::is_asset`]). Not a reply that declares itself one of
+    /// those kinds whatever loaded it ([`Exchange::declares_an_asset`]: a script a worker imported is recorded as
+    /// `Other`, and is still a script): it is read as the text of the kind it declares, not undecodable. Nor a reply
+    /// that reads as markup (`page::is_markup`), read as the page it is.
+    ///
+    /// Why this hides no ciphered answer: a page's code can only unpack a reply its script was handed as data, and the
+    /// browser hands a script the body of what it fetched (`fetch`, `XMLHttpRequest`, an event stream), never the body
+    /// of a document, script, stylesheet, image or font it loaded as a resource. A ciphered answer declared as a script
+    /// or a stylesheet would say it is code to run rather than data to read. The ciphered answers the engine knows are
+    /// fetched and read as text or bytes, and declare a data type (`text/plain`, `application/x-msgpack`, the matrix's
+    /// `cipher-answer`, `msgpack-answer` and `protobuf-*` rows).
+    pub fn could_be_unpacked_by_the_page(&self) -> bool {
+        if self.is_asset() || self.declares_an_asset() || self.resource_type.as_deref() == Some("Document") {
+            return false;
+        }
+        let body = self.response_body.as_deref().unwrap_or_default();
+        !crate::page::is_markup(self.response_header("content-type").unwrap_or(&self.response_mime), body)
     }
 
     /// Every JSON document the body holds: the body itself when it is JSON, a padded or event-stream answer, or each
@@ -358,6 +430,12 @@ impl Exchange {
                 "Stylesheet" | "Script" | "Font" | "Image" | "Media" | "Manifest" | "Prefetch" | "Ping"
             );
         }
+        self.declares_an_asset()
+    }
+
+    /// Whether the reply declares itself a resource's kind: a stylesheet, a script, an image, a font or media, by the
+    /// type it was served as. What [`Exchange::is_asset`] reads where the walk recorded no resource type.
+    pub fn declares_an_asset(&self) -> bool {
         matches!(
             self.response_mime.split(';').next().unwrap_or_default().trim(),
             "text/css" | "application/javascript" | "text/javascript" | "image/svg+xml"
@@ -513,16 +591,22 @@ pub fn body_json(body: &str) -> Option<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(body).ok().or_else(|| guarded_json(body)).or_else(|| event_stream_json(body))
 }
 
-/// The JSON behind a guard: a site may open a JSON answer with a few characters that stop it running as a script on
-/// another site's page (`)]}'` and a line break, `for(;;);`, `while(1);`), and its own code reads past them. The guard
-/// is short, ends where a statement or a line does, and everything after it is one JSON document; text that merely
-/// holds a bracket further in is not that.
+/// The JSON behind a guard: a site may open a JSON answer with characters that stop it running as a script on another
+/// site's page (`)]}'` and a line break, `for(;;);`, `while(1);`, a script-closing `</x>//`), and its own code reads
+/// past them. What makes a guard a guard, read from the text alone: it ends where a statement, a line or a comment
+/// ends, it carries no line of its own, and everything after it is one JSON document. Text that merely holds a bracket
+/// further in is not that.
 pub fn guarded_json(body: &str) -> Option<serde_json::Value> {
     let body = body.trim_start();
     let at = body.find(['{', '['])?;
     let (guard, rest) = body.split_at(at);
-    let ends = guard.ends_with('\n') || guard.trim_end().ends_with([';', '\'']);
-    if guard.is_empty() || guard.chars().count() > 16 || !ends {
+    // Where the site's own code stops reading the guard: the end of a line (a break, or the quote `)]}'` puts there),
+    // the end of a statement (`;`), or the end of a comment (`//` to the line's end, `*/`). The answer begins on the
+    // line the guard ends on, so a guard never spans a line and then carries on.
+    let bare = guard.trim_end();
+    let a_line_end = guard.ends_with('\n') && guard.matches('\n').count() == 1;
+    let an_ending = !guard.contains('\n') && (bare.ends_with([';', '\'']) || bare.ends_with("//") || bare.ends_with("*/"));
+    if guard.is_empty() || !(a_line_end || an_ending) {
         return None;
     }
     serde_json::from_str::<serde_json::Value>(rest.trim()).ok().filter(|v| v.is_object() || v.is_array())
@@ -644,17 +728,32 @@ pub fn carries_text(text: &str, value: &str) -> bool {
 /// Whether `text` holds `value` whole, read the same way as [`carries_text`]: not as part of a longer word or number
 /// (`1234` isn't said back by `12345`), so a short value doesn't turn up in a big answer by chance.
 pub fn carries_whole(text: &str, value: &str) -> bool {
-    let value = value.to_lowercase();
-    if value.trim().is_empty() {
-        return false;
+    Readings::of(text).carries_whole(value)
+}
+
+/// A text's layers ([`readings`]), read once to be searched many times: a learn asks whether one page's text holds
+/// each of hundreds of words, and reading a megabyte's layers afresh for every word took minutes.
+pub struct Readings(Vec<String>);
+
+impl Readings {
+    pub fn of(text: &str) -> Self {
+        Readings(readings(text))
     }
-    readings(text).iter().any(|r| {
-        r.match_indices(value.as_str()).any(|(at, _)| {
-            let before = r[..at].chars().next_back();
-            let after = r[at + value.len()..].chars().next();
-            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+
+    /// [`carries_whole`] of the text these are the readings of.
+    pub fn carries_whole(&self, value: &str) -> bool {
+        let value = value.to_lowercase();
+        if value.trim().is_empty() {
+            return false;
+        }
+        self.0.iter().any(|r| {
+            r.match_indices(value.as_str()).any(|(at, _)| {
+                let before = r[..at].chars().next_back();
+                let after = r[at + value.len()..].chars().next();
+                !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+            })
         })
-    })
+    }
 }
 
 /// One layer of the ways a value may be written as text (each with whether it sits inside longer text by nature): as
@@ -996,16 +1095,57 @@ impl Exchange {
 /// The statuses a door answers a page with while it decides: forbidden, too many requests, unavailable.
 pub const REFUSED: [u16; 3] = [403, 429, 503];
 
+/// Why a main document opened the walk's door ([`Trace::door_why`]): each is something the walk shows, never a page's
+/// looks alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoorWhy {
+    /// The site refused the page ([`REFUSED`]).
+    Refused,
+    /// The main frame was served another site's page: a waiting room.
+    AnotherSite,
+    /// A page that only runs its own code, which the walk went on past to the site's page.
+    WentPast,
+}
+
+impl DoorWhy {
+    /// The name a log line and the x-ray carry.
+    pub fn name(self) -> &'static str {
+        match self {
+            DoorWhy::Refused => "refused",
+            DoorWhy::AnotherSite => "another_site",
+            DoorWhy::WentPast => "went_past",
+        }
+    }
+}
+
+/// One exchange inside the walk's door: its index, the main document that holds it there, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InDoor {
+    pub index: usize,
+    pub by: usize,
+    pub why: DoorWhy,
+}
+
 impl Trace {
     /// The site's front door, read from the walk itself: from the first page the main frame was refused (or
     /// served by another site, as a waiting room is) to the page of the site's own that it was finally let
     /// through to. Everything in between is the door: the challenge, its scripts and probes, the vendor's
     /// frames. The browser passed it at mint time; a route never replays it, and its cookies come from the jar.
     pub fn door(&self, site: &str) -> Vec<usize> {
+        self.door_why(site).into_iter().map(|d| d.index).collect()
+    }
+
+    /// The door's stretch as [`Trace::door`] reads it, each exchange with the main document that holds it there and
+    /// why that document is the door's: what a reader of a learn (the node's log, the x-ray) is shown for every call
+    /// the door took away. One pass, so the door and its reasons never disagree.
+    pub fn door_why(&self, site: &str) -> Vec<InDoor> {
         // The page the walk was finally let through to: the last on-site main document that is a page rather than a
         // gate — one that says something, or is more than a script-only stub. A gate-like document before it is part of
         // the door even when its status is not a refusal and no vendor's name is on it: a site may answer a navigation
         // `202` with a page that runs code and says nothing, the way Booking.com does, and the browser passes it.
+        // A walk that ended on such a page was not shown to be stopped: an app's shell looks the same as a check that
+        // serves itself (a script, no words, no link), and its calls may be answered from any host. Its calls stay
+        // candidates, and replay judges them; a check is told by `graph::Door::met` and by what the site answers.
         let gate = |e: &Exchange| crate::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url);
         let real = self
             .exchanges
@@ -1020,18 +1160,26 @@ impl Trace {
             })
             .map(|(i, _)| i);
         let mut out = Vec::new();
-        let mut inside = false;
+        let mut held: Option<(usize, DoorWhy)> = None;
         for (i, e) in self.exchanges.iter().enumerate() {
             if e.is_main_document() {
                 let own = e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site));
                 // Another site's document is a waiting room only when it is known to be the main frame's: in a log
                 // without frames it may be an ad's or a widget's frame.
                 if own || e.main_frame == Some(true) {
-                    inside = !own || e.is_refused() || (real.is_some_and(|r| i < r) && gate(e));
+                    held = if !own {
+                        Some((i, DoorWhy::AnotherSite))
+                    } else if e.is_refused() {
+                        Some((i, DoorWhy::Refused))
+                    } else if gate(e) && real.is_some_and(|r| i < r) {
+                        Some((i, DoorWhy::WentPast))
+                    } else {
+                        None
+                    };
                 }
             }
-            if inside {
-                out.push(i);
+            if let Some((by, why)) = held {
+                out.push(InDoor { index: i, by, why });
             }
         }
         out
@@ -1071,11 +1219,19 @@ impl Trace {
 impl HarEntry {
     pub(crate) fn into_exchange(self) -> Option<Exchange> {
         let url = Url::parse(&self.request.url).ok()?;
+        let request_headers: Vec<(String, String)> = self.request.headers.into_iter().map(|h| (h.name, h.value)).collect();
+        // A body the page compressed, as its `content-encoding` says, is read as what it compresses: what the page's code
+        // wrote, typed values and all. The transport compresses it again on the way out (`wire::as_sent`).
+        let encoding = request_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-encoding")).map(|(_, v)| v.clone());
+        let request_body = self.request.post_data.and_then(HarPostData::body).map(|body| match &encoding {
+            Some(enc) => unbrowse_route::wire::uncompressed(enc, &unbrowse_route::wire::bytes_of(&body)).map(|b| unbrowse_route::wire::carried(&b)).unwrap_or(body),
+            None => body,
+        });
         Some(Exchange {
             method: self.request.method,
             url,
-            request_headers: self.request.headers.into_iter().map(|h| (h.name, h.value)).collect(),
-            request_body: self.request.post_data.and_then(HarPostData::body),
+            request_headers,
+            request_body,
             status: self.response.status,
             response_headers: self.response.headers.into_iter().map(|h| (h.name, h.value)).collect(),
             // The body stays exactly as recorded: text markers in a page need
@@ -1239,6 +1395,31 @@ mod tests {
         assert_eq!(Trace::from_har(&as_text, Vec::new()).unwrap().exchanges[0].request_body.as_deref(), Some(r#"{"q":1}"#));
     }
 
+    /// A page that compresses its call's body says so in the request's `content-encoding`, and the walk keeps the bytes
+    /// it sent. The body reads as what it compresses, so the value typed into the page is found where the page put it;
+    /// bytes that say an encoding and aren't in it stay the bytes they are.
+    #[test]
+    fn a_compressed_request_body_reads_as_what_it_compresses() {
+        use base64::Engine;
+        let json = r#"{"context":{"client":{"hl":"en","clientName":"WEB"}},"query":"desk lamp"}"#;
+        let gzipped = unbrowse_route::wire::as_sent(Some("gzip"), json.as_bytes());
+        let har = |headers: &str, bytes: &[u8]| {
+            format!(
+                r#"{{"log":{{"entries":[{{"request":{{"method":"POST","url":"https://video.example/api/v1/search","headers":{headers},"postData":{{"mimeType":"application/json","text":"{}","_encoding":"base64"}}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"application/json","text":"{{}}"}}}}}}]}}}}"#,
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        };
+        let said = r#"[{"name":"Content-Type","value":"application/json"},{"name":"Content-Encoding","value":"gzip"}]"#;
+        let e = Trace::from_har(&har(said, &gzipped), Vec::new()).unwrap().exchanges[0].clone();
+        assert_eq!(e.request_body.as_deref(), Some(json));
+        assert!(crate::slots::slots(&e).iter().any(|s| s.value == "desk lamp"), "the typed value is a place of the call: {:?}", crate::slots::slots(&e));
+        let unsaid = Trace::from_har(&har("[]", &gzipped), Vec::new()).unwrap().exchanges[0].clone();
+        assert_eq!(unbrowse_route::wire::bytes_of(unsaid.request_body.as_deref().unwrap()), gzipped, "with no encoding said, the bytes are the bytes");
+        let not_in_it = [0x0a, 0x80, 0x01];
+        let wrong = Trace::from_har(&har(said, &not_in_it), Vec::new()).unwrap().exchanges[0].clone();
+        assert_eq!(unbrowse_route::wire::bytes_of(wrong.request_body.as_deref().unwrap()), not_in_it);
+    }
+
     /// A reply recorded in base64 whose type names a codec the engine reads is the JSON it holds; one of any other
     /// type, or that does not open exactly, is no body at all, as before.
     #[test]
@@ -1313,6 +1494,69 @@ mod tests {
         assert_eq!(out.2, Some(serde_json::json!({"decoded": true})), "only a reply no standard reader reads reaches the decoder");
     }
 
+    /// An ordinary page walked with a learn's decoder set (one that would turn any text into a fixed object): its
+    /// document, its three scripts and its two stylesheets are resources the browser loaded and consumed, never a reply
+    /// a script was handed, so no decoder is run over any of them, however often recognition asks; its one data call
+    /// answers JSON and reads as itself. No decoder run is no sandbox child: the walk starts none.
+    #[test]
+    fn a_resource_the_browser_loaded_is_never_run_through_a_decoder() {
+        let ex = |url: &str, kind: &str, mime: &str, body: &str| Exchange {
+            method: "GET".into(), url: url.parse().unwrap(), request_headers: vec![], request_body: None, status: 200,
+            response_headers: vec![("content-type".into(), mime.into())], response_body: Some(body.into()), response_mime: mime.into(),
+            resource_type: Some(kind.into()), main_frame: Some(true),
+        };
+        let walk = [
+            ex("https://store.example/blogs/read/a-day-out", "Document", "text/html", "<!doctype html><html><head><title>A day out</title></head><body><article>A day out</article></body></html>"),
+            ex("https://store.example/s/theme.js", "Script", "application/javascript", "(function(){ window.theme = { cart: function () { return fetch('/cart.js'); } }; })();"),
+            ex("https://store.example/s/vendor.js", "Script", "text/javascript", "var a=1;function b(c){return c*2}window.vendor={b:b};"),
+            // A script a worker imported: recorded as `Other`, declared a script.
+            ex("https://store.example/s/pixel.js", "Other", "text/javascript", "!function(){var q=[];self.track=function(e){q.push(e)}}();"),
+            ex("https://store.example/s/theme.css", "Stylesheet", "text/css", "body{margin:0}article{font:16px/1.5 serif}"),
+            ex("https://store.example/s/fonts.css", "Stylesheet", "text/css", "@font-face{font-family:Body;src:url(/f/body.woff2)}"),
+            ex("https://store.example/api/articles/a-day-out", "Fetch", "application/json", r#"{"title":"A day out","body":"..."}"#),
+        ];
+        let _guard = super::DecodedGuard::set(vec!["function sign(ctx){ return JSON.stringify({ decoded: true }); }".to_string()]);
+        let before = super::decoder_runs();
+        for _ in 0..3 {
+            for e in &walk[..6] {
+                assert_eq!(e.own_json(), None, "{} is a resource, not an answer the page unpacked", e.url);
+                assert!(!e.could_be_unpacked_by_the_page(), "{}", e.url);
+            }
+            assert_eq!(walk[6].own_json(), Some(serde_json::json!({"title": "A day out", "body": "..."})));
+        }
+        assert_eq!(super::decoder_runs() - before, 0, "no decoder was run, so no sandbox child was started");
+    }
+
+    /// The data call whose answer only the page's own function unpacks is the one reply a decoder is run over: once,
+    /// however often it is read, and a decoder that made nothing of a body is not run on it again in the learn, nested
+    /// scopes included.
+    #[test]
+    fn a_decoder_runs_once_on_the_one_reply_a_script_was_handed() {
+        let ex = |kind: &str, body: &str| Exchange {
+            method: "GET".into(), url: "https://shop.example/api/search?q=lamp".parse().unwrap(), request_headers: vec![], request_body: None,
+            status: 200, response_headers: vec![], response_body: Some(body.into()), response_mime: "text/plain".into(), resource_type: Some(kind.into()), main_frame: None,
+        };
+        let ciphered = ex("Fetch", "@@not-json-not-base64-%%");
+        let unread = ex("XHR", "##another-reply-nothing-reads##");
+        assert!(ciphered.could_be_unpacked_by_the_page() && unread.could_be_unpacked_by_the_page());
+        let decoder = "function sign(ctx){ return ctx.body.indexOf('@@') === 0 ? JSON.stringify({ decoded: true }) : ''; }".to_string();
+        let _guard = super::DecodedGuard::set(vec![decoder.clone()]);
+        let before = super::decoder_runs();
+        let first = ciphered.own_json();
+        let _ = unread.own_json();
+        assert_eq!(super::decoder_runs() - before, 2, "one run for each reply a script was handed");
+        {
+            let _inner = super::DecodedGuard::set(vec![decoder]);
+            assert_eq!(ciphered.own_json(), first);
+            assert_eq!(unread.own_json(), None);
+        }
+        assert_eq!(ciphered.own_json(), first);
+        assert_eq!(super::decoder_runs() - before, 2, "a body a decoder was run on is not run again, in a nested scope or after it");
+        if crate::sandbox::available() {
+            assert_eq!(first, Some(serde_json::json!({"decoded": true})), "the ciphered reply reads as what the page's code unpacks");
+        }
+    }
+
     /// An answer behind a guard is its JSON: the guard is read past as the site's own code reads past it. Text that
     /// holds a bracket is still text.
     #[test]
@@ -1324,6 +1568,19 @@ mod tests {
         assert!(guarded_json("Hello [1,2]").is_none(), "a word before a bracket is no guard");
         assert!(guarded_json("{\"ok\":true}").is_none(), "nothing to read past");
         assert!(guarded_json(")]}'\n[1,2] and more").is_none(), "what follows is one document");
+    }
+
+    /// A guard is read past by where it ends, not by how short it is: a site's guard may close the script it would
+    /// have run in and comment the rest of the line out (`'")}while(1);</x>//`), or close a block comment. Both stop
+    /// the answer running as a script, which is what a guard is for; neither is data, and the JSON behind it is the
+    /// answer. What a guard still cannot be is text that carries on onto another line.
+    #[test]
+    fn a_guard_is_read_past_by_where_it_ends_not_by_how_long_it_is() {
+        assert!(guarded_json("'\" )}while(1);</x>//{\"ok\":true}").is_some(), "a guard that closes a script and comments the line out");
+        assert!(guarded_json("/* an anti-hijacking guard */{\"ok\":true}").is_some(), "a guard that ends a comment");
+        assert!(guarded_json("for(;;);\n[1,2]").is_some(), "a guard that ends a line");
+        assert!(guarded_json("first line\nsecond line [1,2]").is_none(), "a guard carries no line of its own");
+        assert!(guarded_json("see the note above\nand the table;{\"ok\":true}").is_none(), "text that spans lines is text");
     }
 
     /// A page asked through its fragment is asked as much as one asked through its query; a fragment that names a
@@ -1400,6 +1657,101 @@ mod tests {
         };
         let trace = Trace { exchanges: vec![stub, real], inputs: vec![] };
         assert_eq!(trace.door("hotels.example"), vec![0], "the stub is the door, the real page is not");
+    }
+
+    /// A walk that ended on a page that only runs its code was not shown to be stopped there: an app's shell and a check
+    /// that serves itself look the same, and the shell's answer may come from another host. hn.algolia.com's shell draws
+    /// its stories from `POST …-dsn.algolia.net/1/indexes/…/query`, a domain of its own, and the only on-site JSON is a
+    /// settings call (QA 45316072080, checks 14–16: the whole walk was the door, no candidate was left, and the agent was
+    /// told a check asks a person). Its calls stay: whether one answers is replay's to judge, and a check is told by
+    /// `graph::Door::met`. A page that only runs its code is the door only when the walk went on past it to a page.
+    #[test]
+    fn a_walk_that_ended_on_a_shell_keeps_its_calls_wherever_they_were_answered() {
+        let page = |url: &str, body: &str| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(body.into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let call = |url: &str, body: Option<&str>, answer: &str| Exchange {
+            method: if body.is_some() { "POST" } else { "GET" }.into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![("content-type".into(), "application/json".into())],
+            request_body: body.map(String::from),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(answer.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        };
+        let shell = r#"<html><head><title>HN Search</title><script src="/public/main.js"></script></head><body><main id="root"></main></body></html>"#;
+        assert!(crate::page::a_door(200, shell, &"https://hn.search.example/?q=rust".parse().unwrap()), "the fixture has the shape this test is about");
+        let settings = call("https://telemetry.search.example/1/settings", None, r#"{"enabled":false,"sampleRate":0.1}"#);
+        let search = call(
+            "https://abc123-dsn.search-api.example/1/indexes/Item/query",
+            Some(r#"{"query":"rust","page":0,"hitsPerPage":20}"#),
+            r#"{"hits":[{"title":"Rust 2.0"},{"title":"Why Rust"}],"nbHits":36249}"#,
+        );
+        for asked in ["https://hn.search.example/?q=rust", "https://hn.search.example/"] {
+            let walk = Trace { exchanges: vec![page(asked, shell), settings.clone(), search.clone()], inputs: vec![] };
+            assert!(walk.door("search.example").is_empty(), "{asked}: the walk ended on the shell, and showed no door");
+            assert_eq!(walk.without_door("search.example").exchanges.len(), 3, "{asked}: the search is still a candidate");
+        }
+        // The same looks with a check's bookkeeping: still no door read from looks. Nothing it answers is the ask, which
+        // the learner and replay say; the door itself is `Door::met`'s.
+        let bookkeeping = call("https://www.lib.example/.within/api/make-challenge", None, r#"{"challenge":"9f8e7d","rules":{"algorithm":"fast"}}"#);
+        let check = page("https://www.lib.example/search?query=lamps", r#"<html><head><title>One moment</title><script src="/hold.js"></script></head><body><p>Please wait.</p></body></html>"#);
+        let held = Trace { exchanges: vec![check.clone(), bookkeeping], inputs: vec![] };
+        assert!(held.door("lib.example").is_empty());
+        assert!(crate::graph::Door::met(&held, "lib.example").is_some(), "the check is still a door the route can pass");
+        // A page that only runs its code, which the walk went on past to the site's page, is the door it passed.
+        let through = page("https://www.lib.example/search?query=lamps", r#"<html><body><h1>Lamps</h1><a href="/lamps/1">Brass lamp</a></body></html>"#);
+        assert_eq!(Trace { exchanges: vec![check, through], inputs: vec![] }.door("lib.example"), vec![0]);
+    }
+
+    /// Every call the door takes away carries the page that holds it there and why, so a reader of the learn (the
+    /// node's log, the x-ray) can tell what the walk showed: a refusal, another site's waiting room, or a page of script
+    /// the walk went past. The reasons are the door's own reading, so the two never disagree.
+    #[test]
+    fn each_call_the_door_takes_says_why() {
+        let doc = |url: &str, status: u16, body: &str| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers: vec![],
+            response_body: Some(body.into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let call = |url: &str| Exchange { resource_type: Some("XHR".into()), response_mime: "application/json".into(), response_body: Some("{}".into()), ..doc(url, 200, "") };
+        let stub = r#"<html><head><script src="/hold.js"></script></head><body><div id="app"></div></body></html>"#;
+        let page = r#"<html><body><h1>Lamps</h1><a href="/lamps/1">Brass lamp</a></body></html>"#;
+        let walk = Trace {
+            exchanges: vec![
+                doc("https://www.shop.example/lamps", 403, "<html><body>Forbidden</body></html>"),
+                call("https://www.shop.example/.check/ping"),
+                doc("https://wait.vendor.example/queue", 200, "<html><body>You are in line</body></html>"),
+                doc("https://www.shop.example/lamps", 202, stub),
+                call("https://www.shop.example/.check/solve"),
+                doc("https://www.shop.example/lamps", 200, page),
+                call("https://www.shop.example/api/lamps"),
+            ],
+            inputs: vec![],
+        };
+        let why = walk.door_why("shop.example");
+        let named: Vec<(usize, usize, &str)> = why.iter().map(|d| (d.index, d.by, d.why.name())).collect();
+        assert_eq!(named, vec![(0, 0, "refused"), (1, 0, "refused"), (2, 2, "another_site"), (3, 3, "went_past"), (4, 3, "went_past")]);
+        assert_eq!(walk.door("shop.example"), vec![0, 1, 2, 3, 4], "the door is the same stretch its reasons name");
     }
 
     fn script(url: &str, body: &str) -> Exchange {

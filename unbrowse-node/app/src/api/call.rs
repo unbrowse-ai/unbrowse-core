@@ -7,7 +7,9 @@ use super::*;
 /// is called and nothing is paid; no value is revealed, only its class and where it came from.
 pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
     use unbrowse_learn::graph::Class;
-    let kept = store::load_route(&route_id).ok_or((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()))?;
+    let mut kept = store::load_route(&route_id).ok_or((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()))?;
+    // What the route carries for its signing bridge is shown too: its page's code, read back from its file.
+    kept.graph.rejoined();
     // Shown as an agent is shown a kept route: nothing the owner's own session gave the page, whole or in an address.
     let route = kept.shown_to_an_agent();
     let class = |c: &Class| -> &'static str {
@@ -24,6 +26,7 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
             Class::Unconfirmed { .. } => "unconfirmed",
             Class::Fresh { .. } => "fresh",
             Class::File { .. } => "file",
+            Class::CookieIn { .. } => "cookie_in",
         }
     };
     let mut steps = Vec::new();
@@ -79,6 +82,21 @@ pub(crate) const VERDICT_WAIT: std::time::Duration = std::time::Duration::from_s
 /// it, or a step of it is the browser's to make.
 pub(super) fn waits_for_the_browser(route: &store::Route) -> bool {
     route.browser_assisted || route.graph.steps.iter().any(|s| s.is_page_signed() || s.needs_browser)
+}
+
+tokio::task_local! {
+    /// Whether the ask this task answers said `browser: never` ([`with_the_browser_shut`]).
+    static BROWSER_SHUT: bool;
+}
+
+/// `work`, every route call it makes holding to `shut`: an ask that said `browser: never` opens no browser for any
+/// call it makes (`run::with_the_browser_shut`), whichever path reaches the call.
+pub(crate) async fn with_the_browser_shut<F: std::future::Future>(shut: bool, work: F) -> F::Output {
+    BROWSER_SHUT.scope(shut, work).await
+}
+
+fn browser_shut() -> bool {
+    BROWSER_SHUT.try_with(|s| *s).unwrap_or(false)
 }
 
 /// A route called by an agent straight after it was learned: the node is still holding that route to a second walk,
@@ -586,6 +604,10 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
         node.events.emit("activity", ());
         return Err((StatusCode::FORBIDDEN, why));
     }
+    // A route reads on over a secret never: its next page is worked out from the value sent, so a count over a code,
+    // a PIN or a card number the vault fills would hand back the secret plus one. Refused before the vault is opened
+    // or the owner is asked, with nothing sent.
+    pages_over_no_secret(&route, &inputs)?;
     let keys = node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let keep = crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let cards = vault::cards_in(&route, &inputs);
@@ -607,7 +629,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     let opener = node.clone();
     // A call that heals by walking its page again ends that walk on its ask's stop flag.
     let stop = super::mcp::ask_stop();
-    let r = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener))))
+    // An ask that said `browser: never` holds every call it makes to that, on the thread the call runs on.
+    let shut = browser_shut();
+    let r = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || run::with_the_browser_shut(shut, || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener)))))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)));
@@ -804,6 +828,19 @@ pub fn heal_frames(node: &Arc<Node>, route: &str) -> unbrowse_learn::screencast:
     node.walks.1.follow(&walk, move |note| events.emit("frame", note))
 }
 
+/// Refuses a call of a route that reads on to its next page with a secret: an input the route says is one, or one
+/// this call fills from the vault (a value naming a login, a code or a card), or whose default does. The next page is
+/// worked out from the value sent (`Paging::next`), so a count over it hands the secret back plus one.
+fn pages_over_no_secret(route: &store::Route, inputs: &HashMap<String, String>) -> Result<(), Fail> {
+    let Some(p) = &route.paging else { return Ok(()) };
+    let input = p.input();
+    let filled = inputs.get(input).or_else(|| route.inputs.iter().find(|i| i.name == input).and_then(|i| i.default.as_ref())).is_some_and(|v| vault::is_ref(v));
+    if p.over_secret(&route.graph) || filled {
+        return Err((StatusCode::FORBIDDEN, format!("this route reads on to its next page with {input}, a secret the vault fills: the next page would say it, so the call wasn't made and nothing reached the site. Give {input} a plain value, or use a route that reads on with a page number or a token the site hands over")));
+    }
+    Ok(())
+}
+
 /// A route's generic graph does not bind a charge amount and currency to the request it will send. Therefore every card
 /// route call asks the owner; a separate caller-supplied amount can never authorize it through a limit.
 async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route, inputs: &HashMap<String, String>, cards: &[vault::CardRef]) -> Result<(), Fail> {
@@ -822,6 +859,33 @@ async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit 1118 H4 (16 Nov H8): a call whose route reads on with a secret is refused before the vault is opened: an
+    /// input the route marks secret, or one the caller names a vault login, code or card for. A plain page number still
+    /// pages.
+    #[test]
+    fn a_call_never_reads_on_over_a_secret() {
+        let route = |secret: bool| {
+            let mut r = store::Route::from_graph("r".into(), "codes".into(), "https://bank.example/".into(), serde_json::from_value(serde_json::json!({
+                "provisional": false,
+                "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://bank.example/api/codes", "needs_browser": false, "sets_cookie": false, "fields": [
+                    { "loc": { "in": "query", "key": "pin" }, "class": "input", "name": "pin", "secret": secret },
+                ] }],
+            })).unwrap()).unwrap();
+            r.paging = Some(unbrowse_learn::paging::Paging::Count { input: "pin".into(), step: 1 });
+            r
+        };
+        let given = |v: &str| HashMap::from([("pin".to_string(), v.to_string())]);
+        let e = pages_over_no_secret(&route(true), &HashMap::new()).unwrap_err();
+        assert_eq!(e.0, StatusCode::FORBIDDEN);
+        assert!(e.1.contains("next page") && e.1.contains("nothing reached the site"), "{}", e.1);
+        assert!(pages_over_no_secret(&route(false), &given("vault:code:bank.example:me")).is_err(), "a vault code in a plain input");
+        assert!(pages_over_no_secret(&route(false), &given("vault:bank.example:me")).is_err(), "a vault login");
+        pages_over_no_secret(&route(false), &given("3")).unwrap();
+        let mut unpaged = route(true);
+        unpaged.paging = None;
+        pages_over_no_secret(&unpaged, &HashMap::new()).unwrap();
+    }
 
     /// A site that opts out for Unbrowse in its own /robots.txt is never called (R4.32): the call is refused before
     /// anything reaches the site, no line is written, the place the fetch took is given back, and nothing counts it a
@@ -1092,3 +1156,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 }
+
+#[cfg(test)]
+#[path = "call_cov_tests.rs"]
+mod call_cov_tests;
