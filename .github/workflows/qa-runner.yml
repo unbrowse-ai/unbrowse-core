@@ -148,11 +148,22 @@ jobs:
             dir="$RUNNER_TEMP/n$r"
             port=$((17810 + 2 * r))
             NODE="$bins/unbrowse-node" BROWSER_PROGRAM="$GITHUB_WORKSPACE/sut/unbrowse-browser/cli/target/debug/agent-browser" PORT=$port \
-              sh "$script" "$dir" > "$GATE/node-$r.log" 2>&1 || { cat "$GATE/node-$r.log"; exit 1; }
-            token=$(cat "$dir/token")
-            echo "::add-mask::$token"
-            jq -n --arg unb "$bins/unb" --arg token "$token" --arg node "http://127.0.0.1:$port" \
-              '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: $node, UNBROWSE_AGENT_TOKEN: $token}}}}' > "$dir/mcp.json"
+              sh "$script" "$dir" > "$GATE/node-$r.log" 2>&1 || {
+              # A commit's own script can be broken at that commit (40c12c79e's grepped for a key its node no longer
+              # printed, run 45430286912): the runner's is tried once, and the summary says so.
+              cat "$GATE/node-$r.log"
+              [ "$script" = test-banks/popular-sites/scratch-node.sh ] && exit 1
+              echo "::warning::the commit's scratch-node.sh failed: the runner's is used" | tee -a "$GITHUB_STEP_SUMMARY"
+              script=test-banks/popular-sites/scratch-node.sh
+              { [ -f "$dir/node.pid" ] && kill "$(cat "$dir/node.pid")" 2>/dev/null; } || true; sleep 3
+              rm -rf "$dir"
+              NODE="$bins/unbrowse-node" BROWSER_PROGRAM="$GITHUB_WORKSPACE/sut/unbrowse-browser/cli/target/debug/agent-browser" PORT=$port \
+                sh "$script" "$dir" > "$GATE/node-$r.log" 2>&1 || { cat "$GATE/node-$r.log"; exit 1; }
+            }
+            echo "::add-mask::$(cat "$dir/token")"
+            how=$(python3 -I qa-runner/qa_runner.py mcp-json --unb "$bins/unb" --unb-source sut/unbrowse-node/app/src/bin/unb.rs \
+              --node "http://127.0.0.1:$port" --token-file "$dir/token" --out "$dir/mcp.json")
+            echo "MCP: $how" | tee -a "$GITHUB_STEP_SUMMARY"
             rm -f "$dir/token"
             mcps="$mcps --mcp $dir/mcp.json"
             r=$((r + 1))
