@@ -318,13 +318,10 @@ weird deterministic code".
   difference is checked again by hand before it is called a regression: a site's door moves between two asks.
 - **A wait is for one thing.** Waiting for one learn's background check is fine. Parking a turn on a run over many
   sites is not.
-- **A route is never fixed by hand.** Lewis, 13 November 2026: "fixing the route by hand or fixing the general engine
-  by hand to solve the route??", and of the second: "keep that as your deterministic rule". When a site fails, change
-  the engine so every learn does what was missing, naming no site. Never edit a route, and never use a tool that
-  changes one route on one node (`unbrowse_judge` with links or fields) to make a site pass: those are for a caller
-  to say what it knows. The proof is a fresh learn on a fresh node where the agent types only the ask and the calls
-  that read the result, and then the same build on a site that did not expose the gap. Driving by hand finds a gap
-  and judges a result; it never closes one.
+- **SUPERSEDED: "a route is never fixed by hand" (removed 23 November 2026).** Lewis removed this rule in session: a
+  route may be fixed by hand, and a tool that changes one route on one node (`unbrowse_judge` with links or fields) may
+  be used, to make a site pass. What still stands is "Fixes are general, never hard-coded" above, on its own terms: a
+  fix you make general is the one that holds; the engine carries no site's names.
 
 ## Push, then watch the run
 
