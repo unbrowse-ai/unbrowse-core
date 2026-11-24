@@ -59,6 +59,8 @@ pub struct CaptureLog {
     redacts: PathBuf,
     /// A line failed to reach the file: the log is no longer a whole record of what it was given.
     failed: bool,
+    /// What `say_open` last wrote beside the log.
+    said_open: String,
 }
 
 impl CaptureLog {
@@ -149,7 +151,7 @@ impl CaptureLog {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
-        let log = Self { file, pending: Vec::new(), secrets, named, count, path, kept, sealer, redacts, failed: false };
+        let log = Self { file, pending: Vec::new(), secrets, named, count, path, kept, sealer, redacts, failed: false, said_open: String::new() };
         // What an older log settled as it opened is named in the file from now on: marked as any secret named here is.
         // One the rewrite couldn't take out is still in the file, and the next open finds it there again.
         if replaced_now {
@@ -179,6 +181,23 @@ impl CaptureLog {
     /// the site. This handle goes on naming what it knows, in memory only.
     pub fn end(&mut self) {
         self.sealer = None;
+        self.say_open(&[]);
+    }
+
+    /// Says which requests have gone out and are not in the log yet (sent, their answer not settled), beside the log
+    /// as `<session>.open`: a line `<sent at> <host>` each, none when nothing is. The log holds a request only once it
+    /// is answered, so a large answer still on its way is in no line of it; a reader waiting for what a step set off
+    /// (the node's `browse::settle`) reads here that it is still coming. Written whole, through a file moved into
+    /// place, and only when it changed.
+    pub fn say_open(&mut self, open: &[(f64, &str)]) {
+        let text: String = open.iter().map(|(t, host)| format!("{t} {host}\n")).collect();
+        if text == self.said_open {
+            return;
+        }
+        let (at, tmp) = (self.path.with_extension("open"), self.path.with_extension("open.saying"));
+        if std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &at)).is_ok() {
+            self.said_open = text;
+        }
     }
 
     /// Seals the secrets this log is naming beside it, together with any another handle on the log sealed there.
@@ -879,6 +898,22 @@ pub fn held_back_body(answer: &Value) -> Option<(String, bool)> {
 
 #[cfg(test)]
 mod tests {
+    /// What has gone out and isn't in the log yet is said beside it, a line each, and nothing once nothing is; a log
+    /// that ends says nothing is coming.
+    #[test]
+    fn what_is_still_coming_is_said_beside_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = super::CaptureLog::open_in(dir.path(), "browse_shop_example").unwrap();
+        let beside = dir.path().join("browse_shop_example.open");
+        log.say_open(&[(1795496439.5, "www.shop.example"), (1795496439.75, "api.shop.example")]);
+        assert_eq!(std::fs::read_to_string(&beside).unwrap(), "1795496439.5 www.shop.example\n1795496439.75 api.shop.example\n");
+        log.say_open(&[]);
+        assert_eq!(std::fs::read_to_string(&beside).unwrap(), "");
+        log.say_open(&[(1795496440.0, "www.shop.example")]);
+        log.end();
+        assert_eq!(std::fs::read_to_string(&beside).unwrap(), "", "an ended log has nothing coming");
+    }
+
     /// A site that answers a failed sign-in with the page again, the password in its field, says the name there too;
     /// a short value is left alone in an answer, where it could be any word of the site's.
     #[test]

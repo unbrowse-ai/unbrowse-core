@@ -403,6 +403,40 @@ fn as_the_browser_sends(mut headers: Vec<(String, String)>, ua: Option<String>) 
     headers
 }
 
+/// The answer a `data:` address holds (RFC 2397): its media type, and its bytes in base64 or percent-encoded after the
+/// comma, read as every reply's bytes are (`wire::reply_text`). A page's script reads one with `fetch` as it reads any
+/// call, and a route that kept the step reads it the same way, without sending anything.
+fn data_answer(req: &Request) -> Result<Exchange, ReplayError> {
+    use base64::Engine;
+    let rest = req.url.as_str().strip_prefix("data:").unwrap_or_default();
+    let (meta, data) = rest.split_once(',').ok_or_else(|| ReplayError::BadUrl("a data: address with no comma holds no answer".into()))?;
+    let (kind, base64) = match meta.strip_suffix(";base64") {
+        Some(kind) => (kind, true),
+        None => (meta, false),
+    };
+    let bytes = if base64 {
+        let text: String = percent_encoding::percent_decode_str(data).decode_utf8_lossy().chars().filter(|c| !c.is_whitespace()).collect();
+        let engines = [base64::engine::general_purpose::STANDARD, base64::engine::general_purpose::STANDARD_NO_PAD, base64::engine::general_purpose::URL_SAFE, base64::engine::general_purpose::URL_SAFE_NO_PAD];
+        engines.iter().find_map(|e| e.decode(&text).ok()).ok_or_else(|| ReplayError::BadUrl("a data: address whose base64 doesn't decode".into()))?
+    } else {
+        percent_encoding::percent_decode_str(data).collect()
+    };
+    let mime = kind.split(';').next().unwrap_or_default().trim();
+    let mime = if mime.is_empty() { "text/plain" } else { mime }.to_string();
+    Ok(Exchange {
+        method: req.method.clone(),
+        url: req.url.clone(),
+        request_headers: req.headers.clone(),
+        request_body: None,
+        status: 200,
+        response_headers: vec![("content-type".into(), mime.clone())],
+        response_body: unbrowse_route::wire::reply_text(&mime, &bytes),
+        response_mime: mime,
+        resource_type: None,
+        main_frame: None,
+    })
+}
+
 impl Fetch for ChromeFetch {
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
         self.send(req, true, None)
@@ -483,6 +517,10 @@ impl ChromeFetch {
     /// `within`, when the call is held to a route's own origins: every hop is checked against it before it is sent, and
     /// a redirect whose answer swaps the owner's session is not followed.
     fn send(&mut self, req: &Request, follow: bool, within: Option<&crate::replay::Within>) -> Result<Exchange, ReplayError> {
+        // A `data:` address holds its own answer, as a page's fetch of one reads it: nothing goes out.
+        if req.url.scheme() == "data" {
+            return data_answer(req);
+        }
         let began = req.url.host_str().unwrap_or_default().to_string();
         let mut at = req.clone();
         // The cookies the site set on the hops so far: a browser keeps them before it follows the redirect.
@@ -1445,6 +1483,22 @@ mod tests {
         let plain = req("POST", &format!("http://{at}/api/v1/search"), Some(json));
         assert_eq!(Fetch::fetch(&mut ChromeFetch::new().unwrap(), &plain).unwrap().status, 200);
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().1, json.as_bytes(), "with no encoding said, as it is");
+    }
+
+    /// The walk that exposed it (a video site's search): the page's script fetched a `data:` address, the JSON in it the
+    /// values its search sends, and the route kept that step. A `data:` address holds its answer: it is read from the
+    /// address, in base64 or percent-encoded, and nothing is sent anywhere.
+    #[test]
+    fn a_data_address_answers_from_itself() {
+        use base64::Engine;
+        let json = r#"{"responseContext":{"visitorData":"Cgt2aXNpdG9y"}}"#;
+        let mut chrome = ChromeFetch::new().unwrap();
+        let packed = format!("data:/json;base64,{}", base64::engine::general_purpose::STANDARD.encode(json));
+        let ex = Fetch::fetch(&mut chrome, &req("GET", &packed, None)).unwrap();
+        assert_eq!((ex.status, ex.response_body.as_deref()), (200, Some(json)));
+        let ex = Fetch::fetch(&mut chrome, &req("GET", "data:application/json,%7B%22q%22%3A%22lamp%22%7D", None)).unwrap();
+        assert_eq!((ex.response_body.as_deref(), ex.response_mime.as_str()), (Some(r#"{"q":"lamp"}"#), "application/json"));
+        assert!(Fetch::fetch(&mut chrome, &req("GET", "data:text/plain;base64", None)).is_err(), "no comma, no answer");
     }
 
     /// Calls to one site, each through a transport of its own as the node makes them, go over the connection the first
