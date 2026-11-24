@@ -1762,8 +1762,9 @@ impl Mint for BrowserMint {
 }
 
 impl BrowserMint {
-    /// The mint through the browser program, for a machine where the engine can't launch Chrome.
-    fn mint_by_program(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
+    /// The mint through the browser program, for a machine where the engine can't launch Chrome. Public so a test can
+    /// walk it on a real browser (`tests/fallback_walk_stopped.rs`); the node reaches it only through [`Mint::mint`].
+    pub fn mint_by_program(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
         if asked_to_stop() {
             return Err(MintError::Browser(agent_browser_core::session::STOPPED.to_string()));
         }
