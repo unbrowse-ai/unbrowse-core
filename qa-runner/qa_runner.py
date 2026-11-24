@@ -76,9 +76,18 @@ def node_replies(lines):
                 if not isinstance(reply, dict):
                     out.append({"tool": names[b["tool_use_id"]], "json": False, "mask": MASK in (text or "")})
                     continue
+                tool = names[b["tool_use_id"]]
+                if reply.get("how") == "pages" and isinstance(reply.get("pages"), list):
+                    # A batch answers each page as its own value; an entry carries how and ok, and browser only if
+                    # the node says it.
+                    for page in reply["pages"]:
+                        if isinstance(page, dict):
+                            out.append({"tool": tool, "json": True, "how": page.get("how"), "site": None,
+                                        "path": None, "ok": page.get("ok"), "browser": page.get("browser")})
+                    continue
                 route = reply.get("route") if isinstance(reply.get("route"), dict) else {}
                 result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
-                out.append({"tool": names[b["tool_use_id"]], "json": True, "how": reply.get("how"),
+                out.append({"tool": tool, "json": True, "how": reply.get("how"),
                             "site": route.get("site"), "path": route.get("path"),
                             "ok": result.get("ok"), "browser": result.get("browser")})
     return out
@@ -98,6 +107,7 @@ def properties(res, lines):
         "answer_mask": MASK in json.dumps(res.get("answer") or {}),
         "route_mask": any(MASK in str(r.get("site") or "") or MASK in str(r.get("path") or "") for r in replies),
         "browser_last": answered[-1]["browser"] if answered else None,
+        "values_answered": len(answered),
         "replies": replies[-12:],
     }
 
@@ -116,8 +126,14 @@ def classify(res, task):
         lowered.append("answer_mask: the answer says {session} where a value of the site's stood")
     if p.get("route_mask"):
         lowered.append("route_mask: a route's own site or path is {session}")
-    if task.get("second_value_browserless") and p.get("browser_last") is True:
-        lowered.append("browser: the last value still needed the browser")
+    if task.get("second_value_browserless"):
+        if (p.get("values_answered") or 0) < 2:
+            lowered.append(f"browser: {p.get('values_answered') or 0} value(s) answered, so a second value without the "
+                           "browser is unproven")
+        elif p.get("browser_last") is True:
+            lowered.append("browser: the last value still needed the browser")
+        elif p.get("browser_last") is not False:
+            lowered.append("browser: the last value's reply does not say whether the browser answered")
     if outcome == "right" and not lowered:
         return "right", []
     return "wrong", ([outcome] if outcome != "right" else []) + lowered
