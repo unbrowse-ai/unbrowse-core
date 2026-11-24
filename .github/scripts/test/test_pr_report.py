@@ -101,6 +101,71 @@ class WhatTheReportSays(unittest.TestCase):
         self.assertIn("[QA](https://github.com/o/r/actions/runs/3) | after the merge, on staging, `5ea2a27de` | ✅ success", b)
 
 
+class WhyARunIsRed(unittest.TestCase):
+    """A run red for a reason none of its tables shows says that reason above the fold. On PR #921 the PR check was red
+    because the attack bank held 5 of 10 checks, while the MCP check beside it passed 45 of 45: the comment showed only
+    the pass and a failed "Verdict" step."""
+
+    def test_a_failed_attack_bank_is_shown_open_with_its_verdict(self):
+        a = Artifacts()
+        try:
+            a.write("qa-mcp-check/mcp-check.json", {"pass": True, "steps": [{"part": "contract", "id": "initialize", "pass": True}]})
+            a.write("qa-mcp-check/attack/attack.md", "## Attack bank\n\n**FAILED:** 5 of 10 checks held.\n\n| Check | Held |\n| --- | --- |\n"
+                    "| the import signed A in as alice | **no**: The page didn't load |\n")
+            b = R.run_section(run(1, "PR check (no credential)", "failure"), [], a.root, lambda p: None)
+            self.assertIn("**FAILED:** 5 of 10 checks held.", b)
+            head = b[: b.index("**FAILED:**")]
+            self.assertEqual(head.count("<details>"), head.count("</details>"), "the failed bank is not folded away")
+            self.assertIn("the import signed A in as alice", b)
+            a.write("qa-mcp-check/attack/attack.md", "## Attack bank\n\n**PASSED:** 10 of 10 checks held.\n")
+            ok = R.run_section(run(1, "PR check (no credential)"), [], a.root, lambda p: None)
+            self.assertIn("<details><summary>Attack bank", ok, "a bank that held is folded")
+        finally:
+            a.tmp.cleanup()
+
+
+class TheLatestArtifact(unittest.TestCase):
+    """A rerun leaves two artifacts of one name (one per attempt). Asking gh for the name took both and failed on the
+    second ("Not read: qa-mcp-check" on PR #921's report); the newest is the one read."""
+
+    def setUp(self):
+        self._gh, self._api = R.gh, R.api
+
+    def tearDown(self):
+        R.gh, R.api = self._gh, self._api
+
+    def test_of_two_artifacts_with_one_name_only_the_newest_is_read(self):
+        import io, zipfile
+        def zipped(text):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                z.writestr("mcp-check.md", text)
+            return buf.getvalue()
+        arts = {"artifacts": [{"id": 1, "name": "qa-mcp-check", "expired": False, "created_at": "2026-11-24T15:10:00Z"},
+                              {"id": 2, "name": "qa-mcp-check", "expired": False, "created_at": "2026-11-24T15:30:00Z"},
+                              {"id": 3, "name": "pr-node-build", "expired": False, "created_at": "2026-11-24T15:00:00Z"}]}
+        R.api = lambda path, **kw: arts
+        fetched = []
+        R.fetch_zip = lambda repo, artifact_id: fetched.append(artifact_id) or zipped(f"attempt {artifact_id}")
+        with tempfile.TemporaryDirectory() as d:
+            skipped = R.download("o/r", 7, pathlib.Path(d))
+            self.assertEqual((skipped, fetched), ([], [2]))
+            self.assertEqual((pathlib.Path(d) / "qa-mcp-check" / "mcp-check.md").read_text(), "attempt 2")
+
+    def test_an_entry_that_climbs_out_of_its_folder_is_not_written(self):
+        import io, zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("../escaped.md", "x")
+            z.writestr("ok.md", "y")
+        R.api = lambda path, **kw: {"artifacts": [{"id": 5, "name": "bank", "expired": False, "created_at": "2026-11-24T15:00:00Z"}]}
+        R.fetch_zip = lambda repo, artifact_id: buf.getvalue()
+        with tempfile.TemporaryDirectory() as d:
+            R.download("o/r", 7, pathlib.Path(d) / "run")
+            self.assertFalse((pathlib.Path(d) / "escaped.md").exists())
+            self.assertEqual((pathlib.Path(d) / "run" / "bank" / "ok.md").read_text(), "y")
+
+
 class Worker(http.server.BaseHTTPRequestHandler):
     """The pictures worker's door, standing in: HEAD finds what was put, PUT needs the key."""
     kept: dict = {}
