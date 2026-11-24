@@ -45,6 +45,11 @@ const BIN: &str = ".local/bin";
 /// The file name of the skill's one file.
 const SKILL_FILE: &str = "SKILL.md";
 
+/// What the node itself keeps inside an installed copy of the skill (`tools.skill-sites`): the site files it writes
+/// from its routes, and the `.gitignore` that keeps them out of a skills folder that is a git checkout. An install
+/// counts them as its own and leaves them where they are.
+pub const NODE_WRITES: &[&str] = &["sites", ".gitignore"];
+
 /// SHA-256 of the skill this program carries, as hex: what `settings.tools_skill` holds, so a newer skill is put in
 /// place once and not on every start.
 pub fn skill_hash() -> String {
@@ -160,14 +165,23 @@ pub fn found(m: &Machine) -> (Vec<String>, Vec<String>) {
     (holds, missing)
 }
 
+/// The copies of the skill an Unbrowse install put in an agent's skills folder on this machine and nobody changed
+/// since: the only ones the node writes its site files into.
+pub fn copies(m: &Machine) -> Vec<PathBuf> {
+    readers(m).into_iter().map(|(_, skills)| skills.join("unbrowse")).filter(|d| exists(d) && !is_link(d) && d.join(RECORD).is_file() && ours(d)).collect()
+}
+
 /// Puts the skill in `to`, the skill's own folder, and leaves the record of what it wrote. A copy an Unbrowse install
 /// wrote and nobody changed since is replaced whole; anything else is moved to `unbrowse-kept` beside the folder it was
 /// in first, and the result says where it went.
 pub fn install_into(to: &Path, dry: bool) -> Result<Placed, String> {
-    let kept = if ours(to) { None } else { kept_beside(to, dry)? };
+    let mine = ours(to);
+    let kept = if mine { None } else { kept_beside(to, dry)? };
     let changed = kept.is_some() || read(&to.join(SKILL_FILE)).as_deref() != Some(SKILL);
     if !dry {
-        if exists(to) || is_link(to) {
+        // A copy this wrote is written over in place, so what the node keeps in it (`NODE_WRITES`) stays; a link (a
+        // checkout's own folder) is taken away, never written through.
+        if is_link(to) || (exists(to) && !mine) {
             remove(to)?;
         }
         fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
@@ -195,7 +209,7 @@ fn ours(dir: &Path) -> bool {
     let mut seen = 0;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name == RECORD {
+        if name == RECORD || NODE_WRITES.contains(&name.as_str()) {
             continue;
         }
         let Some(want) = written.get(&name).and_then(|v| v.as_str()) else { return false };

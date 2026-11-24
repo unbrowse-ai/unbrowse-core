@@ -326,3 +326,24 @@ fn a_path_line_that_cant_be_written_is_said() {
     assert!(done.path_file.is_none(), "{done:?}");
     assert!(done.skipped.is_some(), "{done:?}");
 }
+
+/// What the node keeps inside a copy an install wrote (its site files and their `.gitignore`, `NODE_WRITES`) is the
+/// install's own: a second install leaves them in place and keeps nothing aside, the copy still counts among the ones
+/// the node writes into, and a copy the owner edited never does.
+#[test]
+fn the_nodes_site_files_in_the_skill_are_ours_and_survive_an_install() {
+    let (_s, m) = machine("sites", &["claude", "codex"]);
+    run(&m, &m.programs[0], Parts { skill: true, commands: false }, false);
+    let claude = m.home.join(".claude/skills/unbrowse");
+    let codex = m.home.join(".codex/skills/unbrowse");
+    std::fs::create_dir_all(claude.join("sites")).unwrap();
+    std::fs::write(claude.join("sites/INDEX.md"), "# Sites this node has tools for\n").unwrap();
+    std::fs::write(claude.join(".gitignore"), "sites/\n").unwrap();
+    assert_eq!(copies(&m), vec![claude.clone(), codex.clone()]);
+    let again = run(&m, &m.programs[0], Parts { skill: true, commands: false }, false);
+    assert!(again.skill.iter().all(|p| p.kept.is_none()), "nothing is the owner's: {again:?}");
+    assert_eq!(read_at(&claude.join("sites/INDEX.md")), "# Sites this node has tools for\n");
+    assert_eq!(read_at(&claude.join(".gitignore")), "sites/\n");
+    std::fs::write(codex.join("SKILL.md"), "the owner's edit").unwrap();
+    assert_eq!(copies(&m), vec![claude], "an edited copy is the owner's: the node writes nothing into it");
+}

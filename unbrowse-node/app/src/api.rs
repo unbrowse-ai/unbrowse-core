@@ -235,6 +235,11 @@ fn route_json(kept: &store::Route) -> Value {
     said_to_an_agent(kept, route)
 }
 
+/// The node's route tools as code reads them (`route_tools::entry`), for the site files the skill carries.
+pub(crate) fn route_tool_entries() -> Vec<Value> {
+    route_tools::kept().iter().map(route_tools::entry).collect()
+}
+
 /// What the node tells whoever watches it: the window, over `GET /owner/events`. Nobody listening costs nothing.
 #[derive(Clone)]
 pub struct Events(tokio::sync::broadcast::Sender<(String, Value)>);

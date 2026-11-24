@@ -1095,6 +1095,7 @@ fn routes_held() -> std::sync::MutexGuard<'static, ()> {
 
 fn write_route(route: &Route) -> Result<(), String> {
     rejoin_from_files();
+    crate::skill_sites::changed();
     let path = routes_dir().join(format!("{}.json", route.id));
     // A route read without its page's code is written with it: the file is the only place the code is kept.
     let mut whole = None;
@@ -1220,6 +1221,7 @@ pub fn retire_route(id: &str) -> Result<bool, String> {
             let file = format!("{id}.json");
             fs::rename(routes_dir().join(&file), aside.join(&file)).map_err(|e| e.to_string())?;
             trim_retired(&aside);
+            crate::skill_sites::changed();
             Ok(true)
         }
         _ => Ok(false),
@@ -1288,7 +1290,10 @@ fn trim_retired(aside: &Path) {
 pub fn drop_learned(id: &str) -> Result<bool, String> {
     let _held = routes_held();
     match load_route(id) {
-        Some(r) if !r.stands() => fs::remove_file(routes_dir().join(format!("{id}.json"))).map(|_| true).map_err(|e| e.to_string()),
+        Some(r) if !r.stands() => {
+            crate::skill_sites::changed();
+            fs::remove_file(routes_dir().join(format!("{id}.json"))).map(|_| true).map_err(|e| e.to_string())
+        }
         _ => Ok(false),
     }
 }
@@ -1319,6 +1324,7 @@ pub fn delete_route(id: &str) -> Result<(), String> {
     if load_route(id).is_none() {
         return Err(format!("no route {id}"));
     }
+    crate::skill_sites::changed();
     fs::remove_file(routes_dir().join(format!("{id}.json"))).map_err(|e| e.to_string())
 }
 
