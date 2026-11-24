@@ -126,13 +126,15 @@ class Workflows(unittest.TestCase):
         broken = [s.replace(" && " + MISS, "") if "name: Verdict" in s else s for s in steps]
         self.assertEqual(unguarded(broken), ["- name: Verdict"])
 
-    def test_the_nightly_run_asks_the_model_whatever_was_kept(self):
+    # UNB-300 (a): a push, like the nightly run, asks the model; only a run by hand may take a pass another run kept.
+    def test_the_nightly_run_and_a_push_ask_the_model_whatever_was_kept(self):
         steps = jobs(self.qa)["skills"]["steps"]
         look = condition(next(s for s in steps if "id: passed" in s))
-        self.assertEqual(look, "steps.auth.outputs.ok == 'true' && github.event_name != 'schedule'")
+        self.assertEqual(look, "steps.auth.outputs.ok == 'true' && github.event_name == 'workflow_dispatch'")
         ok = {"steps": {"auth": {"outputs": {"ok": "true"}}}}
         self.assertFalse(evaluate(look, {**NIGHTLY, **ok}))
-        self.assertTrue(evaluate(look, {**PUSH, **ok}))
+        self.assertFalse(evaluate(look, {**PUSH, **ok}))
+        self.assertTrue(evaluate(look, {"github": {"event_name": "workflow_dispatch", "ref": "refs/heads/staging"}, **ok}))
         # A lookup that did not run left no hit: every session step runs.
         run = condition(next(s for s in steps if "name: Run skill trigger sessions" in s))
         self.assertTrue(evaluate(run, {**NIGHTLY, **ok}))
