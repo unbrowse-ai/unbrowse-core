@@ -46,6 +46,13 @@ concurrency:
 
 permissions: {}
 
+# The switch between the CLIs that ask the model, carried to every step: agent_cli.py reads it, so the CLI this
+# repository's variables name is the one that runs. Without it the wrapper falls back to claude — which is how the
+# switch was flipped in the variables but never reached a single job (24 Nov 2026).
+env:
+  AGENT_CLI: ${{ vars.AGENT_CLI }}
+  AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+
 jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
   # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
@@ -226,7 +233,7 @@ jobs:
       - name: The model CLI (opencode)
         if: vars.AGENT_CLI == 'opencode'
         run: |
-          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" opencode-ai@1.19.6
+          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         id: credential
@@ -477,7 +484,7 @@ jobs:
       - name: The model CLI (opencode)
         if: vars.AGENT_CLI == 'opencode'
         run: |
-          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" opencode-ai@1.19.6
+          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         if: steps.passed.outputs.cache-hit != 'true'
@@ -573,7 +580,7 @@ jobs:
       - name: The model CLI (opencode)
         if: vars.AGENT_CLI == 'opencode'
         run: |
-          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" opencode-ai@1.19.6
+          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         id: credential

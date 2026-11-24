@@ -3,7 +3,8 @@
 
 CI calls this exactly as it used to call Claude Code — `-p "<prompt>" --output-format stream-json …` — and this
 answers in the same shape either way (a `result` object with `result`, `total_cost_usd`, `num_turns`, `usage`, or the
-same lines streaming), so every reader of it (`qa/costs.py`, the workflows' `jq`, the dashboards) is unchanged.
+same lines streaming, tool calls included), so every reader of it (`qa/costs.py`, `qa/tool_choice.py`,
+`qa/skill_trigger.py`, `test-banks/gate/run_gate.py`, the workflows' `jq`, the dashboards) is unchanged.
 
     AGENT_CLI=claude    (default) exec the pinned Claude CLI with the argv untouched: nothing changes.
     AGENT_CLI=opencode  run the same job through `opencode run`, with the things the Claude CLI takes as flags but
@@ -17,11 +18,29 @@ same lines streaming), so every reader of it (`qa/costs.py`, the workflows' `jq`
                                              answer on opencode measured 89,050 input tokens: it loads the repo's
                                              agent guide and the tool schemas on every run, so a session of twenty
                                              turns is past that. Lewis raised it to 2M on 24 Nov 2026.
-                        --tools/--allowedTools/--disallowedTools   written into `opencode.json`'s `permission`, so the
-                                             autofix keeps its "no shell, no web"
-                        --strict-mcp-config/--mcp-config           written into `opencode.json`'s `mcp`
-                        --no-session-persistence                   `--archived`, so a CI run stays out of the list
-                        --setting-sources project                   the project config is read anyway
+                        --tools/--allowedTools/--disallowedTools   written as opencode 2.x's ordered permission
+                                             rules. --allowedTools is a closed set in Claude, and opencode's base
+                                             policy allows everything, so a closed set is a deny-all rule first and
+                                             the allowed ones after it. A name with a pattern (`Read(/tmp/**)`) is
+                                             that action with the pattern for its resource. MCP tools are
+                                             `<server>_<tool>` in 2.x, `<server>_*` for a whole server. `write` and
+                                             `edit`/`patch` share 2.x's `edit` action.
+                        --mcp-config         `mcp.servers`, the shape 2.x reads; each server's tools are queried
+                                             (tools/list) for the init event, so a run whose server never answered
+                                             says so instead of claiming the tools.
+                        --strict-mcp-config  a home of its own for the child, so a global config's servers, skills
+                                             and plugins cannot leak into a run that asked for only these ones.
+                        --system-prompt      like --append-system-prompt: comes before the prompt.
+                        --no-session-persistence   `--archived`, so a CI run stays out of the list.
+                        --setting-sources project   the project config is read anyway.
+                        --model              a name with a provider (`provider/model`) is carried over; a bare Claude
+                                             alias (`sonnet`) is Claude's vocabulary and becomes AGENT_MODEL.
+
+                        The stream is the readers' shape: `system/init` with the tools in hand, `assistant` with
+                        `text` and `tool_use` blocks, `user` with `tool_result` blocks, then `result`. An event this
+                        script doesn't know is not silently swallowed: an opencode `error` (a provider with no
+                        route, a credential refused) reaches the log and the answer, and a stop it decided itself
+                        is named on stderr as well as in the answer, because stdout is a file in CI.
 
 A flag that cannot be honoured exactly is refused by name, never quietly dropped.
 """
@@ -32,20 +51,39 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 BILLED_TOKENS_DEFAULT = 2_000_000
+DEFAULT_MODEL = "opencode-go/deepseek-v4.1-flash"
 
-# What each CLI's tool name is in the other's vocabulary, for the permission it becomes.
-TOOL = {
-    "read": "read", "grep": "grep", "glob": "glob", "edit": "edit", "write": "write", "bash": "bash",
-    "webfetch": "webfetch", "websearch": "websearch", "notebookedit": "notebook", "task": "task",
+# Claude's tool name to opencode 2.x's permission action. 2.x folds write and patch into `edit`, calls bash `shell`
+# and task `subagent`; a name it doesn't know is carried as its own action.
+ACTION = {
+    "read": "read", "grep": "grep", "glob": "glob",
+    "edit": "edit", "write": "edit", "notebookedit": "edit", "patch": "edit",
+    "bash": "shell", "shell": "shell",
+    "webfetch": "webfetch", "websearch": "websearch",
+    "task": "subagent", "agent": "subagent", "subagent": "subagent",
+    "skill": "skill", "todowrite": "todowrite",
 }
+
+# opencode's tool name to Claude's, for the stream every reader was written against.
+CLAUDE_NAME = {
+    "read": "Read", "grep": "Grep", "glob": "Glob", "edit": "Edit", "write": "Write", "patch": "Edit",
+    "shell": "Bash", "bash": "Bash", "webfetch": "WebFetch", "websearch": "WebSearch",
+    "task": "Task", "subagent": "Task", "skill": "Skill", "todowrite": "TodoWrite", "notebook": "NotebookEdit",
+}
+
+# What a Claude session has when no allow list narrows it, for the init event a disallow list leaves open.
+DEFAULT_TOOLS = ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "WebFetch", "WebSearch", "Task", "Skill",
+                 "TodoWrite", "NotebookEdit"]
 
 # Flags this script understands; anything else Claude-specific and unhonourable is refused.
 FLAGS_WITH_VALUE = {
     "-p", "--print", "--output-format", "--mcp-config", "--tools", "--allowedTools", "--disallowedTools",
-    "--max-turns", "--max-budget-usd", "--append-system-prompt", "--model", "--setting-sources", "--agents",
+    "--max-turns", "--max-budget-usd", "--append-system-prompt", "--system-prompt", "--model", "--setting-sources",
+    "--agents",
 }
 FLAGS_BARE = {"--verbose", "--strict-mcp-config", "--no-session-persistence"}
 
@@ -87,8 +125,8 @@ def parse(argv: list[str]) -> dict:
                 out["max_turns"] = int(value)
             elif key == "--max-budget-usd":
                 out["tokens"] = int(os.environ.get("AGENT_MAX_TOKENS") or BILLED_TOKENS_DEFAULT)
-            elif key == "--append-system-prompt":
-                out["system"] = value
+            elif key in ("--append-system-prompt", "--system-prompt"):
+                out["system"] = f"{out['system']}\n\n{value}" if out["system"] else value
             elif key == "--model":
                 out["model"] = value
             elif key == "--setting-sources":
@@ -108,51 +146,154 @@ def parse(argv: list[str]) -> dict:
     return out
 
 
-def opened(args: dict, workspace: str) -> list[str]:
-    """The permission map opencode reads, from the tool lists Claude's CLI takes."""
-    deny = {TOOL.get(t.lower(), t.lower()): "deny" for t in (args["disallowed"] or [])}
+def target(tool: str) -> tuple[str, str]:
+    """One Claude tool name as opencode 2.x's (action, resource): `Bash` is shell on *, `Read(/tmp/**)` is read on
+    `/tmp/*`, `mcp__unbrowse__do` is the `unbrowse_do` action and `mcp__unbrowse` its server's tools."""
+    t = tool.strip()
+    resource = "*"
+    if "(" in t and t.endswith(")"):
+        name, _, pattern = t[:-1].partition("(")
+        resource = pattern.replace("**", "*")
+    else:
+        name = t
+    low = name.strip().lower()
+    if low.startswith("mcp__"):
+        parts = low.split("__")
+        if len(parts) >= 3:
+            return f"{parts[1]}_{'__'.join(parts[2:])}", resource
+        return f"{parts[1]}_*", resource
+    return ACTION.get(low, low), resource
+
+
+def rules(args: dict) -> list[dict]:
+    """The permission rules opencode 2.x reads, in its order: last match wins, so a deny list comes after an allow."""
+    def bare(tool: str) -> str:
+        return tool.partition("(")[0].strip().lower()
+
+    allowed = []
+    for t in args["allowed"] or []:
+        action, resource = target(t)
+        allowed.append((action, resource, bare(t)))
+    out: list[dict] = []
     if args["allowed"] is not None:
-        allow = {TOOL.get(t.lower(), t.lower()) for t in args["allowed"]}
-        # An allow list is a closed set: everything it does not name is denied.
-        for name in set(TOOL.values()) | {"bash", "webfetch", "websearch"}:
-            if name not in allow:
-                deny.setdefault(name, "deny")
-    return deny
+        # Claude's allow list is a closed set and 2.x's base policy allows everything: deny first, then allow.
+        out.append({"action": "*", "resource": "*", "effect": "deny"})
+        seen = set()
+        for action, resource, _ in allowed:
+            if (action, resource) not in seen:
+                out.append({"action": action, "resource": resource, "effect": "allow"})
+                seen.add((action, resource))
+    for t in args["disallowed"] or []:
+        action, resource = target(t)
+        # 2.x folds edit/write/patch into one `edit` action, where Claude has three tools: QA and the autofix allow
+        # Write and deny Edit, and denying the shared action wholesale would make the allow meaningless. A sibling's
+        # allow governs the action; a deny of a path still applies to that path.
+        if resource == "*" and any(a == action and name != bare(t) for a, _, name in allowed):
+            continue
+        out.append({"action": action, "resource": resource, "effect": "deny"})
+    return out
 
 
-def opencode_config(args: dict, workspace: str) -> str | None:
-    """The `opencode.json` this run needs, written outside the checkout unless the checkout already has one."""
-    cfg: dict = {}
-    if args["mcp"]:
-        try:
-            servers = json.load(open(args["mcp"]))["mcpServers"]
-        except (OSError, ValueError, KeyError) as e:
-            raise SystemExit(f"agent_cli: --mcp-config {args['mcp']} is not an MCP config ({e})")
-        cfg["mcp"] = {
-            name: {"type": "local", "command": [d["command"], *d.get("args", [])], "environment": d.get("env", {}), "enabled": True}
-            for name, d in servers.items()
-        }
-    permission = opened(args, workspace)
-    if permission:
-        cfg["permission"] = permission
-    if not cfg:
-        return None
+def mcp_servers(args: dict) -> dict:
+    if not args["mcp"]:
+        return {}
+    try:
+        return json.load(open(args["mcp"]))["mcpServers"]
+    except (OSError, ValueError, KeyError) as e:
+        raise SystemExit(f"agent_cli: --mcp-config {args['mcp']} is not an MCP config ({e})")
+
+
+def opencode_config(args: dict, workspace: str, servers: dict) -> str | None:
+    """The `opencode.json` this run needs, in the checkout unless the checkout has one of its own."""
     path = os.path.join(workspace, "opencode.json")
     if os.path.exists(path):
         return None  # the repository's own config is the repository's business
+    cfg: dict = {"update": "disable", "snapshots": False, "formatter": False}
+    cfg["mcp"] = {"servers": {
+        name: {"type": "local", "command": [d["command"], *d.get("args", [])],
+               "environment": d.get("env", {}), "enabled": True}
+        for name, d in servers.items()
+    }}
+    permission = rules(args)
+    if permission:
+        cfg["permissions"] = permission
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
         f.write("\n")
     return path
 
 
+def mcp_tools(servers: dict, said: list[str]) -> list[str]:
+    """Each configured server's tools, asked of the server itself (tools/list), as Claude's `mcp__<server>__<tool>`."""
+    names: list[str] = []
+    ask = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                               "clientInfo": {"name": "agent_cli", "version": "1"}}}),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    ]) + "\n"
+    for name, d in servers.items():
+        try:
+            p = subprocess.run([d["command"], *d.get("args", [])], input=ask, capture_output=True, text=True,
+                               timeout=20, env=dict(os.environ, **d.get("env", {})))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            line = f"agent_cli: MCP server {name} did not answer tools/list ({e})"
+            said.append(line)
+            print(line, file=sys.stderr, flush=True)
+            continue
+        for line in p.stdout.splitlines():
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("id") == 2:
+                for tool in (msg.get("result") or {}).get("tools") or []:
+                    names.append(f"mcp__{name}__{tool['name']}")
+    return names
+
+
+def init_tools(args: dict, servers: dict, said: list[str]) -> list[str]:
+    """The tools in hand, in Claude's vocabulary, for the `system/init` every stream reader expects."""
+    if args["allowed"] is not None:
+        base = []
+        for t in args["allowed"]:
+            bare = t.partition("(")[0].strip()
+            if bare and not bare.lower().startswith("mcp__") and bare not in base:
+                base.append(bare)
+    else:
+        base = list(DEFAULT_TOOLS)
+    denied = {t.partition("(")[0].strip().lower() for t in args["disallowed"] or []}
+    return [t for t in base if t.lower() not in denied] + mcp_tools(servers, said)
+
+
+def claude_name(tool: str, servers: dict) -> str:
+    """opencode's tool name in Claude's: its own names, and an MCP server's `<server>_<tool>` as `mcp__<server>__<tool>`."""
+    for server in servers:
+        if tool.startswith(f"{server}_"):
+            return f"mcp__{server}__{tool[len(server) + 1:]}"
+    return CLAUDE_NAME.get(tool, tool)
+
+
 def run_opencode(args: dict, workspace: str) -> int:
-    model = args["model"] or os.environ.get("AGENT_MODEL") or "opencode-go/deepseek-v4.1-flash"
+    model = args["model"] or os.environ.get("AGENT_MODEL") or DEFAULT_MODEL
+    if "/" not in model:
+        # A bare alias (`sonnet`, `opus`) is Claude's vocabulary; the model on opencode is the one the switch names.
+        model = os.environ.get("AGENT_MODEL") or DEFAULT_MODEL
     prompt = args["prompt"] if not args["system"] else f"{args['system']}\n\n{args['prompt']}"
-    written = opencode_config(args, workspace)
+    servers = mcp_servers(args)
+    written = opencode_config(args, workspace, servers)
     argv = ["opencode", "run", "--format", "json", "-m", model, "--archived", prompt]
-    if not opened(args, workspace):
+    permission = rules(args)
+    if not permission:
         argv.insert(-1, "--auto")
+    env = dict(os.environ)
+    home = None
+    if "--strict-mcp-config" in args["passive"]:
+        # Only the MCP servers given: a global config's servers, skills and plugins don't leak in. The model's key
+        # comes from OPENCODE_API_KEY, so there is nothing else this home is needed for.
+        home = tempfile.mkdtemp(prefix="agent-cli-home-")
+        env["HOME"] = home
     tokens_cap = args["tokens"]
     turns_cap = args["max_turns"]
     started = time.time()
@@ -160,13 +301,21 @@ def run_opencode(args: dict, workspace: str) -> int:
     usage = {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
     turns = 0
     stopped = None
+    last_error = None
+    said: list[str] = []
+
+    def emit(event: dict) -> None:
+        if args["stream"]:
+            print(json.dumps(event), flush=True)
+
+    if args["stream"]:
+        emit({"type": "system", "subtype": "init", "tools": init_tools(args, servers, said)})
     try:
-        # The child's own words are kept: a run that dies before it says anything in JSON — a missing provider, a
-        # flag this version doesn't know, a config it rejects — is exactly the run someone has to diagnose, and
-        # throwing its stderr away is how a switch like this fails silently. Anything that isn't one of its events
-        # goes to our stderr, which the workflow's log keeps.
-        child = subprocess.Popen(argv, cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        said = []
+        # The child's own words are kept: a run that dies before it says anything — a missing provider, a flag this
+        # version doesn't know, a config it rejects — is exactly the run someone has to diagnose. Anything that isn't
+        # one of its JSON events goes to our stderr, which the workflow's log keeps.
+        child = subprocess.Popen(argv, cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 env=env)
         for line in child.stdout:
             try:
                 event = json.loads(line)
@@ -175,14 +324,37 @@ def run_opencode(args: dict, workspace: str) -> int:
                     said.append(line.rstrip())
                     print(line.rstrip(), file=sys.stderr, flush=True)
                 continue
-            if event.get("type") == "text":
-                texts.append(event.get("part", {}).get("text", ""))
-            elif event.get("type") == "step_start":
+            kind = event.get("type")
+            if kind == "text":
+                text = event.get("part", {}).get("text", "")
+                texts.append(text)
+                emit({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+            elif kind == "tool_use":
+                part = event.get("part", {})
+                state = part.get("state") or {}
+                name = claude_name(part.get("tool", ""), servers)
+                call = part.get("id", "")
+                emit({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": call, "name": name, "input": state.get("input") or {}}]}})
+                output = state.get("output")
+                if output is None:
+                    output = state.get("error") or ""
+                emit({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": call,
+                     "content": output if isinstance(output, str) else json.dumps(output),
+                     "is_error": state.get("status") == "error"}]}})
+            elif kind == "error":
+                error = event.get("error") or {}
+                message = error.get("message") or json.dumps(error)
+                last_error = message
+                said.append(f"opencode: {message}")
+                print(f"opencode: {message}", file=sys.stderr, flush=True)
+            elif kind == "step_start":
                 turns += 1
                 if turns_cap is not None and turns > turns_cap:
                     stopped = f"the turn cap ({turns_cap})"
                     break
-            elif event.get("type") == "step_finish":
+            elif kind == "step_finish":
                 part = event.get("part", {})
                 t = part.get("tokens") or {}
                 cache = t.get("cache") or {}
@@ -200,40 +372,45 @@ def run_opencode(args: dict, workspace: str) -> int:
         # A child that died without saying anything is not a run that succeeded: whatever it said goes with the answer.
         if stopped is None and code != 0:
             stopped = f"the model CLI exited {code}" + (f": {said[-1]}" if said else "")
+        # An error event with no answer at all is not a success the workflows can post either.
+        if stopped is None and last_error and not any(t.strip() for t in texts):
+            stopped = f"the model CLI answered an error: {last_error}"
     finally:
         if written:
             try:
                 os.remove(written)
             except OSError:
                 pass
-    text = "".join(texts)
+        if home:
+            shutil.rmtree(home, ignore_errors=True)
+    if stopped:
+        print(f"agent_cli: stopped at {stopped}", file=sys.stderr, flush=True)
     result = {
         "type": "result",
         "subtype": "success" if stopped is None else "error_max_turns",
         "is_error": stopped is not None,
-        "result": text if stopped is None else f"{text}\n\nagent_cli: stopped at {stopped}",
+        "result": "".join(texts) if stopped is None else f"{''.join(texts)}\n\nagent_cli: stopped at {stopped}",
         "total_cost_usd": 0.0,
         "num_turns": turns,
         "duration_ms": int((time.time() - started) * 1000),
         "usage": usage,
         "agent_cli": {"cli": "opencode", "model": model, "said": said[-6:]},
     }
-    if args["stream"]:
-        for t in texts:
-            print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}}), flush=True)
     print(json.dumps(result), flush=True)
     return 0 if stopped is None else 1
 
 
 def main(argv: list[str]) -> int:
-    if os.environ.get("AGENT_CLI", "claude") == "claude":
+    if (os.environ.get("AGENT_CLI") or "claude") == "claude":
         real = claude_bin()
         if not os.access(real, os.X_OK):
             print(f"agent_cli: {real} is not there (set CLAUDE_BIN, or AGENT_CLI=opencode)", file=sys.stderr)
             return 127
         os.execv(real, [real, *argv])
     args = parse(argv)
-    workspace = os.environ.get("GITHUB_WORKSPACE") or os.getcwd()
+    # The caller's directory, not GITHUB_WORKSPACE: the skill sessions cd into a project of their own before asking,
+    # and the config and the child belong where the caller stands.
+    workspace = os.getcwd()
     if not shutil.which("opencode"):
         print("agent_cli: AGENT_CLI=opencode but no `opencode` on PATH", file=sys.stderr)
         return 127
