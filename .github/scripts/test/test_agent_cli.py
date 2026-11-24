@@ -168,6 +168,23 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertLess(rules.index({"action": "shell", "resource": "*", "effect": "deny"}), len(rules))
             self.assertNotIn("--auto", self.argv(d), "a restricted run is not auto-approved")
 
+    def test_the_skill_tool_speaks_the_readers_vocabulary(self):
+        """skill_trigger.py reads the skill a session opened from Claude's Skill input (`skill`, `command` or
+        `name`); opencode's tool is handed `{id: …}`. The stream is the readers' shape either way."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [
+                {"type": "tool_use", "part": {"id": "c1", "tool": "skill", "state": {"status": "completed", "input": {"id": "test-skill"}, "output": "ok"}}},
+                {"type": "text", "part": {"text": "done"}},
+            ])
+            got = run(self.env(d), ["-p", "x", "--output-format", "stream-json", "--allowedTools", "Skill"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            events = [json.loads(line) for line in got.stdout.splitlines()]
+            use = next(b for e in events if e.get("type") == "assistant"
+                       for b in e["message"]["content"] if b.get("type") == "tool_use")
+            self.assertEqual(use["name"], "Skill")
+            self.assertEqual(use["input"].get("skill"), "test-skill")
+
     def test_a_tool_that_shares_an_action_does_not_take_the_allowed_sibling_with_it(self):
         """2.x folds write/edit/patch into one `edit` action, and QA and the autofix allow Write while denying Edit
         (in Claude they are two tools). Denying the shared action wholesale would make the allow meaningless, so a

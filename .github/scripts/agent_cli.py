@@ -334,8 +334,13 @@ def run_opencode(args: dict, workspace: str) -> int:
                 state = part.get("state") or {}
                 name = claude_name(part.get("tool", ""), servers)
                 call = part.get("id", "")
+                given = dict(state.get("input") or {})
+                if name == "Skill" and not ({"skill", "command", "name"} & set(given)):
+                    # opencode hands the skill tool `{id: …}`; skill_trigger.py reads Claude's key for it.
+                    if given.get("id"):
+                        given["skill"] = given["id"]
                 emit({"type": "assistant", "message": {"content": [
-                    {"type": "tool_use", "id": call, "name": name, "input": state.get("input") or {}}]}})
+                    {"type": "tool_use", "id": call, "name": name, "input": given}]}})
                 output = state.get("output")
                 if output is None:
                     output = state.get("error") or ""
