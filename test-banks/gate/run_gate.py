@@ -71,6 +71,7 @@ JSON_BLOCK = re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
 SECRET = re.compile(r"(unb_[A-Za-z0-9_.-]{8,}|sk-ant-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9]{20,})")
 HANDS = re.compile(r'(?i)"how"\s*:\s*"browse"|needs (clicks|hands)|needs clicks or typing')
 NO_SERVER = re.compile(r"(?i)not (available|connected)|failed to connect|no .*tool")
+LOADS_TOOLS = {"ToolSearch"}
 LOCK = threading.Lock()
 RSS_CAP_MB = 2560
 CHECK_KINDS = {
@@ -179,7 +180,9 @@ def first_outcome(res):
     # An answer the node did not give is not the node's to score. Steve QA 2026-11-24, UNB-300: the nightly bank
     # 45323992199 ran under a client that had a shell and the web and never the node's tools, and scored seven answers
     # "right" from Bash and WebFetch alone.
-    other = sorted({c["tool"] for c in calls if not c["tool"].startswith("mcp__unbrowse")})
+    # ToolSearch only loads the node's own tools' schemas (the CLI defers an MCP server's tools behind it): it reads no
+    # site, so it is not answering from elsewhere.
+    other = sorted({c["tool"] for c in calls if not c["tool"].startswith("mcp__unbrowse") and c["tool"] not in LOADS_TOOLS})
     if other or (not unb and isinstance(ans, dict) and ans.get("status") in ("answered", "gate", "failed")):
         res["fail_reason"] = "off_node: " + (", ".join(other) if other else "an answer with no call to the node")
         return "infra"

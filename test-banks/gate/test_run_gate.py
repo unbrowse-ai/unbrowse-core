@@ -144,6 +144,16 @@ class Runner(Fixture):
         r = self.run_bank({"tool_text": None, "answer": ANSWERED})["u6:t1"]
         self.assertEqual((r["outcome"], r["fail_reason"]), ("infra", "off_node: an answer with no call to the node"))
 
+    # UNB-300, the QA runner's first local run (24 Nov 2026, Claude Code 2.1.331): the CLI loads an MCP server's tools
+    # through its own ToolSearch before the first call, so every answer the node gave was set down as off_node.
+    def test_loading_the_nodes_own_tools_is_not_answering_from_elsewhere(self):
+        res = {"answer": ANSWERED, "final_text": "", "trace": [
+            {"tool": "ToolSearch", "result": "mcp__unbrowse__unbrowse_do"},
+            {"tool": "mcp__unbrowse__unbrowse_do", "result": "{\"how\": \"called\"}"}]}
+        self.assertIsNone(run_gate.first_outcome(res), res.get("fail_reason"))
+        res["trace"].append({"tool": "WebFetch", "result": "<html>"})
+        self.assertEqual((run_gate.first_outcome(res), res["fail_reason"]), ("infra", "off_node: WebFetch"))
+
     def test_keys_in_a_tool_reply_never_reach_the_results(self):
         self.run_bank({"tool_text": "token unb_abcdefghijklmnop here", "answer": ANSWERED})
         self.assertNotIn("unb_abcdefghijklmnop", self.out.read_text())
