@@ -80,6 +80,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The check reads its own code from the default branch, never from the pull request: a pull request cannot
+          # rewrite the thing that judges it. Before this lands, or if the script is ever removed, there is nothing to
+          # run and the check says so instead of failing.
+          if [ ! -f .github/scripts/approvals.py ]; then
+            echo "::notice::Claude Approvals is not on the default branch yet: nothing to check."
+            exit 0
+          fi
           python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet --break-system-packages pyyaml
           python3 -I .github/scripts/approvals.py --repo "$GITHUB_REPOSITORY" --pr "${{ steps.who.outputs.pr }}" \
             --policy .claude/approvals.yml --out "$RUNNER_TEMP/approvals"

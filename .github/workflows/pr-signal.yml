@@ -21,4 +21,4 @@ jobs:
     timeout-minutes: 2
     steps:
       - name: Pass
-        run: echo "PR_SIGNAL_OK #${{ github.event.pull_request.number }} ${{ github.event.action }}"
+        run: echo "PR_SIGNAL_OK ${{ github.event.pull_request.number }} ${{ github.event.action }}"
