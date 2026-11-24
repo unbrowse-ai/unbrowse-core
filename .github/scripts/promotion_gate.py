@@ -502,7 +502,17 @@ def load_results(path):
     return out
 
 
+def said_nothing(res):
+    """A run that gave no answer at all (a timeout, a crash): there is nothing in it a person could have re-read."""
+    a = res.get("answer")
+    return a in (None, "", {}, []) or (isinstance(a, dict) and a.get("answer") in (None, "", {}, []))
+
+
 def _reread(rereads, res):
+    # A re-read is of one answer someone read. Every empty answer has the same sha, so one keyed on it would clear
+    # every later timeout of that task unread (rereads.json held one, UNB-300 red team of 25 Nov 2026).
+    if said_nothing(res):
+        return None
     sha = answer_sha(res)
     for r in rereads:
         if r.get("id") == res["id"] and r.get("answer_sha") == sha:

@@ -567,6 +567,25 @@ class TaskGate(unittest.TestCase):
         problems, _ = self.check([result("a", "right"), other, result("c", "right")], rereads=[reread])
         self.assertTrue(any("b" in p for p in problems), problems)
 
+    def test_a_re_read_of_no_answer_waives_nothing(self):
+        # rereads.json held {u6:r2-hard-singapore-government-wa-26, answer_sha 74234e98afe7498f, not_a_regression}:
+        # the sha of a null answer, so every timeout or crash of a task right on v13.18.1 was cleared without anyone
+        # reading anything (UNB-300 red team, 25 Nov 2026).
+        for empty in (None, "", {}, {"status": "timeout", "answer": None}, {"status": "error", "answer": ""}):
+            with self.subTest(answer=empty):
+                timed_out = dict(result("b", "error"), answer=empty)
+                reread = {"id": "b", "answer_sha": gate.answer_sha(timed_out), "finding": "not_a_regression"}
+                problems, _ = self.check([result("a", "right"), timed_out, result("c", "right")], rereads=[reread])
+                self.assertTrue(any("b" in p for p in problems), problems)
+
+    def test_the_bank_s_re_reads_each_name_an_answer_someone_read(self):
+        rereads = json.loads((ROOT / "test-banks/gate/rereads.json").read_text())
+        empty = {gate.answer_sha({"answer": a}) for a in (None, "", {}, [])}
+        for r in rereads:
+            with self.subTest(task=r["id"]):
+                self.assertNotIn(r["answer_sha"], empty, "a re-read of no answer")
+                self.assertTrue(r.get("by") and r.get("date") and r.get("note"), "who read it, when, and what")
+
     def test_a_confident_wrong_answer_refuses_even_on_a_task_never_right(self):
         problems, stats = self.check([result("a", "right"), result("b", "right"), result("c", "confidently_wrong")])
         self.assertEqual(stats["confidently_wrong"], 1)

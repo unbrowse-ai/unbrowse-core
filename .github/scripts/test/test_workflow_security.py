@@ -921,14 +921,14 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertTrue(doc["concurrency"]["cancel-in-progress"])
         self.assertIn("github.event.pull_request.number", doc["concurrency"]["group"])
         jobs = doc["jobs"]
-        self.assertEqual(set(jobs), {"check", "coverage", "verdict"})
+        self.assertEqual(set(jobs), {"check", "coverage", "gate-data", "verdict"})
         # A draft is the point: no job waits for ready, so nothing is held back for want of a credential.
-        for name in ("check", "coverage"):
+        for name in ("check", "coverage", "gate-data"):
             self.assertNotIn("if", jobs[name], f"job {name} is skipped for some pull requests")
         self.assertEqual(jobs["verdict"]["if"], "always()")
-        self.assertEqual(jobs["verdict"]["needs"], ["check", "coverage"])
+        self.assertEqual(jobs["verdict"]["needs"], ["check", "coverage", "gate-data"])
         run = jobs["verdict"]["steps"][-1]["run"]
-        self.assertIn("length == 2", run)
+        self.assertIn("length == 3", run)
         self.assertIn('all(.value.result == "success")', run)
         self.assertIn("PR_CHECK_OK", run.splitlines()[-1], "the marker prints last, after both results were read")
 
