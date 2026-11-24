@@ -51,6 +51,7 @@ mod open;
 mod peers;
 mod mcp;
 mod mcp_app;
+mod route_tools;
 mod signed;
 mod direct;
 pub(crate) use direct::Direct;
@@ -1045,7 +1046,7 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .route("/v1/remote/receipt", post(serve_remote_receipt))
         .route("/v1/remote/reserve/leaf", post(reserve_leaf))
         .route("/v1/remote/reserve/roots", get(reserve_roots))
-        .route("/mcp", post(mcp))
+        .route("/mcp", post(mcp_at))
         .layer(axum::middleware::from_fn(counted))
         // A probe, asked often: never a call a restart waits for.
         .route("/v1/health", get(health))
