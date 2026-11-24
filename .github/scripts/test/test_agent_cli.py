@@ -338,5 +338,26 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
 
 
+    def test_a_closed_allow_list_closes_code_mode(self):
+        """2.x's wildcard deny does not take the execute tool away: a session allowed only Skill still had Code Mode
+        (measured on 2.4.1: it ran JS and called search()). A closed set names it, so the only tools are the named
+        ones."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--allowedTools", "Skill"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            rules = json.loads((d / "config.json").read_text())["permissions"]
+            self.assertIn({"action": "execute", "resource": "*", "effect": "deny"}, rules)
+
+    def test_the_wrapper_is_not_the_claude_cli_it_should_exec(self):
+        """The gate bank execs its CLAUDE_BIN for every run, and that may now be this wrapper. In claude mode it must
+        fall back to the pinned CLI rather than exec itself forever."""
+        got = run({"CLAUDE_BIN": str(SCRIPT)}, ["-p", "x", "--output-format", "json"])
+        self.assertEqual(got.returncode, 127, got.stderr)
+        self.assertIn("tools/claude-cli", got.stderr, "the pinned CLI is named, not the wrapper")
+        self.assertNotIn("RecursionError", got.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
