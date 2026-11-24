@@ -11,15 +11,15 @@
 # without it.
 #
 # Knobs, all repository settings, no org:
-#   secret OPENCODE_API_KEY      an OpenCode Console key (opencode.ai/console); absent, the job warns and passes
-#   var    OPENCODE_MODEL        default AGENT_MODEL, then agent_cli.py's DEFAULT_MODEL; never a
-#                                Claude model (agent_cli.py --which-model refuses one: Claude runs through Claude Code
-#                                only, UNB-248)
+#   var    AGENT_CLI             which CLI asks the model, as for every model step (agent_cli.py): claude (default) runs
+#                                the pinned Claude Code CLI on CLAUDE_CODE_OAUTH_TOKEN(_2); opencode asks through OpenCode on
+#                                OPENCODE_API_KEY with AGENT_MODEL (never a Claude model, UNB-248). Without the key the
+#                                switch names, the job warns and passes.
 #   var    OPENCODE_REVIEW       push (default) | manual (dispatch or the `review` label) | off
 #   label  no-review             leave this pull request alone; label `review` asks for one in manual mode
 # A draft and a fork's pull request get no automatic review; dispatch one for a draft with `gh workflow run`.
 #
-# Cost is in the run: `opencode run --format json` reports each step's cost and the summary adds it up.
+# Cost is in the run: the stream's result event reports it, and the summary says it.
 name: Code review
 
 on:
@@ -38,6 +38,13 @@ concurrency:
   cancel-in-progress: true
 
 permissions: {}
+
+# The switch between the CLIs that ask the model, as every other model step reads it (agent_cli.py): `claude` (the
+# default) runs the pinned Claude Code CLI, `opencode` runs OpenCode. Lewis, 25 Nov 2026: "lets switch back to claude
+# code then instead of opencode".
+env:
+  AGENT_CLI: ${{ vars.AGENT_CLI }}
+  AGENT_MODEL: ${{ vars.AGENT_MODEL }}
 
 jobs:
   place:
@@ -87,12 +94,15 @@ jobs:
     steps:
       - id: auth
         env:
+          SWITCH: ${{ vars.AGENT_CLI }}
+          CLAUDE: ${{ secrets.ANTHROPIC_API_KEY || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
-          if [ -n "$KEY" ]; then
+          if [ "${SWITCH:-claude}" = opencode ]; then held=$KEY; need="OPENCODE_API_KEY (an OpenCode Console key)"; else held=$CLAUDE; need="CLAUDE_CODE_OAUTH_TOKEN"; fi
+          if [ -n "$held" ]; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::Code review didn't run: add OPENCODE_API_KEY as a repository secret (an OpenCode Console key)"
+            echo "::warning::Code review didn't run: add $need as a repository secret"
           fi
       # The script that answers it, from staging: a job starts with an empty work tree (run 45318046756: "can't open
       # file .github/scripts/review_plan.py").
@@ -156,13 +166,30 @@ jobs:
           node-version: 26
       # The pinned CLI, from the lockfile, its own install script linking the platform binary (the same rule as the
       # Claude CLI in qa.yml), and `--version` proving it runs before any key is in reach.
+      # The CLI the switch names, installed from its lockfile with its lifecycle scripts off, in a step with no secret,
+      # and proven with --version before any key is in reach.
+      - name: Install the pinned Claude CLI
+        if: steps.plan.outputs.act == 'true' && vars.AGENT_CLI != 'opencode'
+        run: |
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
+          .github/tools/claude-cli/node_modules/.bin/claude --version
       - name: Install the pinned opencode CLI
-        if: steps.plan.outputs.act == 'true'
+        if: steps.plan.outputs.act == 'true' && vars.AGENT_CLI == 'opencode'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/opencode
           node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs
           .github/tools/opencode/node_modules/.bin/opencode --version
-      # The agent's own config and prompt, from staging, into a home of its own: the pull request configures nothing.
+          echo "$GITHUB_WORKSPACE/.github/tools/opencode/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Pick the Claude credential that answers
+        id: credential
+        if: steps.plan.outputs.act == 'true' && vars.AGENT_CLI != 'opencode'
+        env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
       - name: Place the agent's config
         if: steps.plan.outputs.act == 'true'
         run: |
@@ -174,13 +201,19 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/opencode-home
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          ASKED: ${{ vars.OPENCODE_MODEL || vars.AGENT_MODEL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
-          # The model is checked the way every CI agent's is: a Claude model is refused, a fallback is said.
-          MODEL=$(python3 -I .github/scripts/agent_cli.py --which-model "$ASKED")
-          timeout 30m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived \
-            --agent review --format json --model "$MODEL" \
-            "Review the change in review.diff. Answer as your instructions say." \
+          # The CLI the switch names, through agent_cli.py, as every model step asks: on claude the pinned Claude Code CLI
+          # with these flags as they are; on opencode the same flags carried over. The agent reads anywhere in the
+          # checkout and changes nothing, runs no shell, fetches nothing and reads no .env.
+          timeout 30m python3 -I .github/scripts/agent_cli.py \
+            -p "Review the change in review.diff. Answer as your instructions say." \
+            --append-system-prompt "$(awk 'NR==1 && /^---$/ {f=1; next} f && /^---$/ {f=0; next} !f' .github/opencode/agents/review.md)" \
+            --output-format stream-json --verbose --strict-mcp-config --setting-sources project --no-session-persistence \
+            --tools Read,Grep,Glob --allowedTools "Read,Grep,Glob" \
+            --disallowedTools "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Read(**/.env),Read(**/.env.*)" \
+            --max-turns 60 \
             > "$RUNNER_TEMP/review/events.jsonl" < /dev/null
         # A non-zero exit (a refused key, a model that is gone) still leaves an answer file to read, and the check says
         # what happened rather than the run hanging.
