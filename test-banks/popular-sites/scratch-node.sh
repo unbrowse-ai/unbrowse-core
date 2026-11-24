@@ -132,9 +132,11 @@ in_scratch() {
 
 # Written at the settings format's current version (`SETTINGS` in unbrowse-node/crates/files): a file without one is
 # migrated from the first, and version 4 turns `accept_bearer` off, so the bank's bearer token would be refused.
+# SETTINGS_V empty writes no format version, for a node from before settings had one (v13.17 and earlier: the QA runner
+# judges those with this script, as they have none of their own).
 settings() {
   cat > "$home/settings.json" <<JSON
-{"v":5,"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":$port,"storage_gb":1.0,
+{$([ -n "${SETTINGS_V-5}" ] && printf '"v":%s,' "${SETTINGS_V-5}")"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":$port,"storage_gb":1.0,
  "excluded":[],"share_routes":"off","share_notice_seen":true,"private_network":${PRIVATE_NETWORK:-false},"terms_accepted":"2026-10-29",
  "peer_network":false,"light":true,"auto_update":false,"fetch_browser":$1,"headless_only":$([ "$headed" = 1 ] && echo false || echo true),"passkeys":false,"passkeys_never":[],"max_fetch_usdc":0,"accept_bearer":true}
 JSON

@@ -315,6 +315,8 @@ def cmd_local(a):
     a.build = f"{sha} debug ({'given: ' + bins if a.bins else 'built by the runner'})"
     a.out_results = os.path.join(a.out, "results.jsonl")
     script, whose = scratch_script(sha, a.out)
+    if "has none" in whose:
+        os.environ["SETTINGS_V"] = ""  # a node from before its own script read settings with no format version
     stdio = has_stdio_mcp(git("show", f"{sha}:unbrowse-node/app/src/bin/unb.rs"))
     with open(os.path.join(a.out, "run.json"), "w") as f:
         json.dump({"ref": a.ref, "sha": sha, "bins": bins, "scratch_node": whose, "runner": git("rev-parse", "HEAD"),
