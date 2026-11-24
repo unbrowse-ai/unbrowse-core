@@ -266,14 +266,22 @@ weird deterministic code".
   counting words is the bank's reader by another name: it misreads right answers and cannot follow up.
 - **Judge by reading.** Open the data: the names, the prices, the picture. "ok: true" and a byte count are not a
   verdict. Say what you read.
-- **Read the route against the engine before naming a cause.** After a learn, run `UB_DIR=<scratch node>
-  scripts/xray/xray.sh`: the live x-ray of that node (README beside it). Each hole is strung to where its value comes
-  from, with the findings on it; a click on a hole or a finding lists the engine's functions that write its kind and
-  branch on it, read from your checkout as it stands, and `WHY`'s line for it. The pick panel shows each walk's
-  candidates and why each was dropped, including a learn that kept no route. Read those functions before saying why a
-  site failed. Without a browser: `xray.sh state` (the same state as JSON) or `xray.sh --text`. In a handback, paste
-  `xray.sh diff <home before> <home after>`, not prose; it exits 1 on a new break. A fresh learn's x-ray must not show
-  the finding. Its pages and snapshots name sites and stay outside the repository.
+- **Read the route against the engine before naming a cause, through the x-ray's MCP tools.** The repository's
+  `.mcp.json` attaches `xray` (`scripts/xray/xray_mcp.py`, the x-ray itself behind five tools); approve it once. Codex:
+  `codex mcp add xray -- python3 -I scripts/xray/xray_mcp.py`; opencode: an `mcp.xray` entry in your own config with
+  that command (not a committed `opencode.json`: CI's `agent_cli.py` writes and removes one in the working folder).
+  After a learn on a scratch node, ask in this order, one call at a time, and read each answer before the next:
+  1. `xray_pick` (`ub_dir`): each learn of the node's log, kept or not: the calls the walk's door took and why (a
+     refusal, another site's page, a page of script the walk went past), every candidate with its score and why it
+     was held back, the pick and its reasons, and the findings. A learn that kept nothing starts here.
+  2. `xray_why` (`finding`): what a finding means and the engine functions that decide it, at `file:line` in your
+     checkout as it stands. Read those functions before saying why a site failed.
+  3. `xray_routes` (`ub_dir`): each kept route's holes, findings and the code they point at.
+  4. `xray_diff` (`before`, `after`): in a handback, paste its text, not prose; `new_break` is a new break. A fresh
+     learn's x-ray must not show the finding.
+  `xray_live` starts the live page (`scripts/xray/xray.sh`, README beside it) for a person to open. Without MCP the
+  same readings are `xray.sh state`, `xray.sh --text` and `xray.sh diff`. Its pages and snapshots name sites and stay
+  outside the repository.
 - **A helper sends one call.** A small script that sends one tool call, or prints one route or one stretch of the
   node's log, is fine. One that decides what to ask next, or whether an answer is right, is not.
 - **The release task gate is the one exception, and only for the release.** It is not a way to investigate a site; see
