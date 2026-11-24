@@ -2500,7 +2500,9 @@ fn every_primitive_answers_alike_over_http_and_mcp() {
         rt.block_on(async move { answer_http(p, node, headers, path, query, body.as_bytes()).await })
     };
     let names: Vec<Value> = tools().as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
-    assert_eq!(names, PRIMITIVES.iter().map(|p| json!(p.tool)).collect::<Vec<_>>(), "MCP lists exactly the primitives");
+    assert_eq!(names, PRIMITIVES.iter().filter(|p| !WITH_ROUTE_TOOLS.contains(&p.tool)).map(|p| json!(p.tool)).collect::<Vec<_>>(), "MCP lists the primitives, but those it lists only with route tools");
+    let with: Vec<Value> = tools_with_route_tools().as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
+    assert_eq!(with, PRIMITIVES.iter().map(|p| json!(p.tool)).collect::<Vec<_>>(), "and every primitive to a client that asked for route tools");
     for (n, p) in PRIMITIVES.iter().enumerate() {
         assert!(PRIMITIVES[..n].iter().all(|q| q.tool != p.tool && (q.path, q.method) != (p.path, p.method) && q.cli != p.cli), "{} is one entry", p.tool);
         assert!(p.path.starts_with("/v1/") && matches!(p.method, "GET" | "POST") && !p.sdk.is_empty(), "{}", p.tool);
@@ -5810,7 +5812,7 @@ fn a_route_tool_answers_as_unbrowse_call_and_is_listed_only_to_the_session_that_
     let (by_id, _) = call(&headers, 2, "unbrowse_call", json!({ "route_id": route.id, "inputs": { "q": "lamp" } }));
     assert_eq!(by_id["ok"], json!(true), "{by_id}");
     assert!(by_id.get("tools_added").is_none(), "a client that didn't ask hears of no tools: {by_id}");
-    assert_eq!(names(&headers).len(), primitives, "and sees the primitives alone");
+    assert_eq!(names(&headers).len(), primitives - WITH_ROUTE_TOOLS.len(), "and sees the primitives alone, without the ones that act on route tools");
     assert_eq!(names(&one).len(), primitives, "a session that reached nothing sees the primitives alone");
     let (reached, raw) = call(&one, 3, "unbrowse_call", json!({ "route_id": route.id, "inputs": { "q": "desk" } }));
     let tool = reached["tools_added"][0].as_str().unwrap_or_else(|| panic!("the call names the tool it brought: {reached}")).to_string();
