@@ -28,10 +28,8 @@ MARK = {"normal": "🔴 Important", "nit": "🟡 Nit", "pre_existing": "🟣 Pre
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
-def answer(events):
-    """The agent's last message: the text parts that share the last text part's messageID, in order."""
-    parts = []
-    for line in events:
+def _events(lines):
+    for line in lines:
         line = line.strip()
         if not line:
             continue
@@ -39,6 +37,30 @@ def answer(events):
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if isinstance(event, dict):
+            yield event
+
+
+def answer(events):
+    """The agent's last message. Claude Code's stream (what agent_cli.py writes on either CLI): the last result event's
+    text, or failing that the last assistant message's; a refused run (is_error) answers nothing. OpenCode's own
+    events, from a run made before the switch: the text parts that share the last text part's messageID, in order."""
+    events = list(events)
+    results = [e for e in _events(events) if e.get("type") == "result"]
+    if results:
+        last = results[-1]
+        return "" if last.get("is_error") else str(last.get("result") or "")
+    said = []
+    for e in _events(events):
+        if e.get("type") == "assistant":
+            text = "".join(c.get("text", "") for c in (e.get("message") or {}).get("content") or []
+                           if isinstance(c, dict) and c.get("type") == "text")
+            if text:
+                said.append(text)
+    if said:
+        return said[-1]
+    parts = []
+    for event in _events(events):
         part = event.get("part") or {}
         if event.get("type") == "text" and part.get("text"):
             parts.append((part.get("messageID"), part["text"]))
@@ -48,14 +70,22 @@ def answer(events):
     return "".join(text for message, text in parts if message == last)
 
 
+def refusal(events):
+    """What a run that ended in an error said: the reason a check shows instead of "the agent answered nothing"."""
+    for e in reversed([e for e in _events(events) if e.get("type") == "result"]):
+        if e.get("is_error"):
+            return str(e.get("result") or e.get("subtype") or "the run ended in an error")
+    return ""
+
+
 def cost(events):
-    """What the run was reported to cost, in dollars: the last step that says."""
+    """What the run was reported to cost, in dollars: Claude Code's result total, else OpenCode's steps added up."""
+    events = list(events)
+    for e in reversed([e for e in _events(events) if e.get("type") == "result"]):
+        if isinstance(e.get("total_cost_usd"), (int, float)):
+            return round(e["total_cost_usd"], 4)
     total = 0.0
-    for line in events:
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    for event in _events(events):
         spent = (event.get("part") or {}).get("cost")
         if isinstance(spent, (int, float)):
             total += spent
@@ -182,7 +212,7 @@ def main(argv=None):
     result = {"ok": False, "why": "", "counts": {"normal": 0, "nit": 0, "pre_existing": 0}}
     text = answer(events)
     if not text.strip():
-        result["why"] = "the agent answered nothing"
+        result["why"] = f"the model refused: {refusal(events)}" if refusal(events) else "the agent answered nothing"
     else:
         try:
             said = object_in(text)
