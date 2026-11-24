@@ -12,7 +12,9 @@
 #
 # Knobs, all repository settings, no org:
 #   secret OPENCODE_API_KEY      an OpenCode Console key (opencode.ai/console); absent, the job warns and passes
-#   var    OPENCODE_MODEL        default opencode/claude-sonnet-5-5
+#   var    OPENCODE_MODEL        default AGENT_MODEL, then agent_cli.py's DEFAULT_MODEL; never a
+#                                Claude model (agent_cli.py --which-model refuses one: Claude runs through Claude Code
+#                                only, UNB-248)
 #   var    OPENCODE_REVIEW       push (default) | manual (dispatch or the `review` label) | off
 #   label  no-review             leave this pull request alone; label `review` asks for one in manual mode
 # A draft and a fork's pull request get no automatic review; dispatch one for a draft with `gh workflow run`.
@@ -172,8 +174,10 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/opencode-home
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          MODEL: ${{ vars.OPENCODE_MODEL || 'opencode/claude-sonnet-5-5' }}
+          ASKED: ${{ vars.OPENCODE_MODEL || vars.AGENT_MODEL }}
         run: |
+          # The model is checked the way every CI agent's is: a Claude model is refused, a fallback is said.
+          MODEL=$(python3 -I .github/scripts/agent_cli.py --which-model "$ASKED")
           timeout 30m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived \
             --agent review --format json --model "$MODEL" \
             "Review the change in review.diff. Answer as your instructions say." \
