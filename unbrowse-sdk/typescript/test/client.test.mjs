@@ -577,6 +577,8 @@ test("every primitive the node has is reachable from the SDK", async () => {
     setup: () => node.setup({ do: "connect_site", host: "github.com" }),
     report: () => node.report({ kind: "wrong_data", summary: "x", expected: "x", got: "y" }),
     judge: () => node.judge({ routeId: "hn-search", verdict: "right" }),
+    tools: () => node.tools({ query: "x" }),
+    run: () => node.run("async () => 1"),
   };
   for (const p of manifest.primitives) {
     for (const m of p.sdk) {

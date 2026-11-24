@@ -27,6 +27,8 @@ TOOL_NAMES = (
     "unbrowse_call",
     "unbrowse_inspect",
     "unbrowse_judge",
+    "unbrowse_tools",
+    "unbrowse_run",
     "unbrowse_whoami",
     "unbrowse_setup",
     "unbrowse_report",
