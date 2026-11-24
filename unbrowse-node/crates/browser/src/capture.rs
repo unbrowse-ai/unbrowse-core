@@ -898,6 +898,29 @@ pub fn held_back_body(answer: &Value) -> Option<(String, bool)> {
 
 #[cfg(test)]
 mod tests {
+    /// A request's body is kept as the bytes the page sent: from the parts Chrome gives, as text where they are text and
+    /// in base64 where they are not (a body the page compressed, bytes with a NUL in them); from `postData` where Chrome
+    /// gives no parts; and none where the request said none. A body Chrome held back is kept the same way, from what
+    /// `getRequestPostData` answers, in base64 where it says so.
+    #[test]
+    fn a_request_body_is_kept_as_the_bytes_the_page_sent() {
+        use base64::Engine;
+        use serde_json::json;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let gzip = [0x1f, 0x8b, 0x08, 0x00, 0x98, 0xcc];
+        let lossy: String = gzip.iter().map(|b| *b as char).collect();
+        assert_eq!(super::request_body(&json!({ "postData": lossy, "postDataEntries": [{ "bytes": b64.encode(gzip) }] })), Some((b64.encode(gzip), true)));
+        assert_eq!(super::request_body(&json!({ "postDataEntries": [{ "bytes": b64.encode("q=") }, { "bytes": b64.encode("lamp") }] })), Some(("q=lamp".to_string(), false)), "parts join");
+        assert_eq!(super::request_body(&json!({ "postDataEntries": [{ "bytes": b64.encode(b"a\0b") }] })), Some((b64.encode(b"a\0b"), true)), "a NUL is no text");
+        assert_eq!(super::request_body(&json!({ "postData": "q=lamp", "postDataEntries": [] })), Some(("q=lamp".to_string(), false)), "no parts: postData");
+        assert_eq!(super::request_body(&json!({ "method": "GET" })), None);
+        assert_eq!(super::held_back_body(&json!({ "postData": b64.encode(gzip), "base64Encoded": true })), Some((b64.encode(gzip), true)));
+        assert_eq!(super::held_back_body(&json!({ "postData": b64.encode("q=lamp"), "base64Encoded": true })), Some(("q=lamp".to_string(), false)));
+        assert_eq!(super::held_back_body(&json!({ "postData": "q=lamp", "base64Encoded": false })), Some(("q=lamp".to_string(), false)));
+        assert_eq!(super::held_back_body(&json!({ "postData": "%%", "base64Encoded": true })), None, "base64 that doesn't decode is no body");
+        assert_eq!(super::held_back_body(&json!({})), None);
+    }
+
     /// What has gone out and isn't in the log yet is said beside it, a line each, and nothing once nothing is; a log
     /// that ends says nothing is coming.
     #[test]
