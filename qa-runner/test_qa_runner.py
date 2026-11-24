@@ -70,6 +70,31 @@ class OnlyTheNodesRightAnswerIsRight(unittest.TestCase):
         self.assertEqual(judged("right", calls)["class"], "right")
         calls[-1] = ("mcp__unbrowse__unbrowse_do", reply(browser=False))
         self.assertEqual(judged("right", calls, task={"second_value_browserless": True})["class"], "right")
+        calls[-1] = ("mcp__unbrowse__unbrowse_do", {"how": "called", "route": {"site": "s", "path": "/p"},
+                                                     "result": {"ok": True, "data": {}}})
+        self.assertEqual(judged("right", calls, task={"second_value_browserless": True})["class"], "wrong")
+        calls[-1] = ("mcp__unbrowse__unbrowse_do", reply(browser=False))
+        self.assertEqual(judged("right", calls, task={"second_value_browserless": True})["class"], "right")
+
+    def test_one_value_asked_never_proves_a_second_without_the_browser(self):
+        # Run 45404719409, steve:github-second-search: the agent asked for "serde" alone, one learn through the browser.
+        calls = [("mcp__unbrowse__unbrowse_do", reply(browser=False))]
+        res = judged("right", calls, task={"second_value_browserless": True})
+        self.assertEqual(res["class"], "wrong")
+        self.assertTrue(any(w.startswith("browser") for w in res["why_class"]), res["why_class"])
+
+    def test_each_page_of_a_batch_is_a_value_and_a_page_that_does_not_say_browser_proves_nothing(self):
+        # Run 45404719409, steve:yahoo-two-prices: both prices came in one `pages` reply, whose entries carry how and
+        # ok but not whether the browser answered (pages.rs page_answer).
+        batch = {"how": "pages", "count": {"learned": 1, "called": 1}, "pages": [
+            {"url": "https://q.example/AAPL/", "how": "learned", "ok": True, "route_id": "r1", "data": {"p": 1}},
+            {"url": "https://q.example/MSFT/", "how": "called", "ok": True, "route_id": "r1", "data": {"p": 2}}]}
+        res = judged("right", [("mcp__unbrowse__unbrowse_do", batch)], task={"second_value_browserless": True})
+        self.assertEqual([r.get("how") for r in res["props"]["replies"]], ["learned", "called"])
+        self.assertEqual(res["class"], "wrong")
+        batch["pages"][1]["browser"] = False
+        self.assertEqual(judged("right", [("mcp__unbrowse__unbrowse_do", batch)],
+                                task={"second_value_browserless": True})["class"], "right")
 
     def test_the_browser_flag_is_read_past_the_gates_cut_of_the_reply(self):
         long = reply(browser=True)
