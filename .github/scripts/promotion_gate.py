@@ -605,8 +605,7 @@ def cmd_check(a):
         if a.slice:
             sl = _load_json(a.slice)
             bank_ids = [i for i in bank_ids if i in set(sl["ids"])]
-            known = baseline.get("verdicts") or {}
-            if not any(i in known for i in bank_ids):
+            if not any(i in (baseline.get("verdicts") or {}) for i in bank_ids):
                 baseline = {"build": sl.get("reference", {}).get("build"),
                             "verdicts": sl.get("reference", {}).get("verdicts", {})}
         results = load_results(a.bank_results) if a.bank_results and os.path.exists(a.bank_results) else {}

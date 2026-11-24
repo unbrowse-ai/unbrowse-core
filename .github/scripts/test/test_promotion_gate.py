@@ -647,6 +647,29 @@ class KnownFailing(unittest.TestCase):
         for t in marked:
             self.assertRegex(t["known"], r"^UNB-\d+$", t["id"])
 
+    def slice_verdict(self, outcome):
+        """The slice's verdict, through the gate's own command line, on the real bank, slice and baseline."""
+        ids = json.loads((ROOT / "test-banks/gate/slice.json").read_text())["ids"]
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "results.jsonl"
+            path.write_text("".join(json.dumps(result(i, outcome)) + "\n" for i in ids))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = gate.main(["check", "--tasks-only", "--slice", str(ROOT / "test-banks/gate/slice.json"),
+                                  "--bank", str(ROOT / "test-banks/gate/bank.json"), "--bank-results", str(path),
+                                  "--baseline", str(ROOT / "test-banks/gate/promoted.json"),
+                                  "--rereads", str(ROOT / "test-banks/gate/rereads.json")])
+        return code, out.getvalue()
+
+    def test_the_slice_marks_no_task_known_that_the_bank_does_not(self):
+        # UNB-300: the slice once took the baseline's verdicts for the bank's `known` marks, so six slice tasks right on
+        # the baseline read as expected to fail: all nine right refused, and their wrong answers refused nothing.
+        code, text = self.slice_verdict("right")
+        self.assertEqual(code, 0, text)
+        code, text = self.slice_verdict("confidently_wrong")
+        self.assertEqual(code, 1, text)
+        self.assertNotIn("known failing", text.replace("known failing 0", ""), text)
+
 
 class TheBaselineDryRun(unittest.TestCase):
     """Staging e1bb35c6 as measured on 17 Nov 2026 (programme 887958 step 1): the gate refuses, naming every part."""
