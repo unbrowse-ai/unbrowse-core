@@ -295,8 +295,10 @@ pub fn registry(node: &Node) -> Result<Registries, String> {
     })
 }
 
-/// The node's key in the peer network, kept with the identity and slot it was placed for.
+/// The node's key in the peer network, kept with the identity and slot it was placed for. Every field defaults, so a
+/// file that holds only the key still gives it (`saved_keypair`); `key_for` takes it only for the slot it names.
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct PeerKey {
     identity: String,
     #[serde(default)]
