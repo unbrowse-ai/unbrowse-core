@@ -43,6 +43,14 @@ def carries_mask(value):
     return MASK in text
 
 
+def address(path):
+    """A route's path as an address: its pieces, without the query. A query's values are the call's parameters, and
+    the route's account of one the jar supplies (a search key the site hands every visitor, `x-algolia-api-key`) is
+    rightly `{session}`, as a header's is; a piece of the path standing as `{session}` means the node cannot say what it
+    calls (combined slice 45487804941: Hacker News answered right through `…/query?x-algolia-api-key={session}`)."""
+    return str(path or "").split("?", 1)[0].split("#", 1)[0]
+
+
 def _beyond_route(reply):
     return {k: v for k, v in reply.items() if k not in NOT_THE_SITES}
 
@@ -119,6 +127,6 @@ def masks(answer, replies=()):
         found.append("answer_mask: the answer says {session} where a value of the site's stood")
     if any(r.get("mask") for r in replies):
         found.append("reply_mask: the node's own answer says {session} where a value of the site's stood")
-    if any(carries_mask(str(r.get("site") or "")) or carries_mask(str(r.get("path") or "")) for r in replies):
+    if any(carries_mask(str(r.get("site") or "")) or carries_mask(address(r.get("path"))) for r in replies):
         found.append("route_mask: a route's own site or path is {session}")
     return found
