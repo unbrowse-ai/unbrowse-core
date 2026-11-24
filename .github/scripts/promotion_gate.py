@@ -495,18 +495,22 @@ def _reread(rereads, res):
     return None
 
 
-def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False):
+def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=None):
     """Returns (problems, stats). results: id -> result (or a list, the last per id winning); baseline: promoted.json's
-    shape."""
+    shape. known: id -> ticket, the tasks bank.json marks expected to fail (`known`): a bug someone saw and nobody has
+    fixed yet. Such a task must still run; its wrong answer is counted apart and refuses nothing, and a right answer
+    refuses until the mark is taken off, so a fix is seen and the task joins the bank's ordinary rules."""
     if isinstance(results, list):
         results = {r["id"]: r for r in results}
+    known = known or {}
     problems, stats = [], {"right": 0, "set_aside": 0, "confidently_wrong": 0, "honest_fail": 0, "error": 0,
-                           "unfinished": 0, "not_run": 0, "changed": 0, "regressed": 0, "check_fault": 0}
+                           "unfinished": 0, "not_run": 0, "changed": 0, "regressed": 0, "check_fault": 0,
+                           "known_failing": 0}
     verdicts = baseline.get("verdicts") or {}
     if not verdicts and not slice_mode:
         problems.append("task baseline: none recorded (test-banks/gate/promoted.json). Run the full bank on the last "
                         "promoted build and record it (promotion_gate.py record) before the first promotion")
-    not_run, wrong, changed, regressed = [], [], [], []
+    not_run, wrong, changed, regressed, known_right = [], [], [], [], []
     # A task right on the baseline that the site now blocks, or that left the bank, answers nothing it answered before:
     # a regression, named, not a gap only the floor might notice. A slice reads a few tasks, so the rest are not dropped.
     blocked = []
@@ -517,6 +521,12 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False):
             not_run.append(tid)
             continue
         out = res["outcome"]
+        if tid in known:
+            if out == "right":
+                known_right.append(tid)
+            else:
+                stats["known_failing"] += 1
+            continue
         finding = _reread(rereads, res)
         if out == "confidently_wrong" and finding == "check_fault":
             stats["check_fault"] += 1
@@ -551,6 +561,10 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False):
         problems.append(f"task bank: {len(changed)} task(s) right on {baseline.get('build') or 'the reference'} are not "
                         f"right now: changed, to be re-read by hand one site at a time (rereads.json): "
                         f"{', '.join(changed)}")
+    if known_right:
+        problems.append(f"task bank: {len(known_right)} task(s) marked expected to fail are right now: take the "
+                        f"`known` mark off in bank.json, so the task counts: "
+                        f"{', '.join(f'{t} ({known[t]})' for t in known_right)}")
     floor = baseline.get("pass_count")
     if not slice_mode and floor is not None and stats["right"] < floor:
         problems.append(f"task bank: {stats['right']} right is below the floor of {floor} "
@@ -583,7 +597,9 @@ def cmd_check(a):
                     lines.append(f"  {name:20} {p['pct']:6.2f}%  {p['covered']}/{p['total']}  (reported apart)")
             problems += check_coverage(summary)
     if not a.coverage_only:
-        bank_ids = [t["id"] for t in _load_json(a.bank)["tasks"]]
+        bank_tasks = _load_json(a.bank)["tasks"]
+        bank_ids = [t["id"] for t in bank_tasks]
+        known = {t["id"]: t["known"] for t in bank_tasks if t.get("known")}
         baseline = _load_json(a.baseline, {}) or {}
         rereads = _load_json(a.rereads, []) or []
         if a.slice:
@@ -594,7 +610,7 @@ def cmd_check(a):
                 baseline = {"build": sl.get("reference", {}).get("build"),
                             "verdicts": sl.get("reference", {}).get("verdicts", {})}
         results = load_results(a.bank_results) if a.bank_results and os.path.exists(a.bank_results) else {}
-        tp, stats = check_tasks(bank_ids, results, baseline, rereads, slice_mode=bool(a.slice))
+        tp, stats = check_tasks(bank_ids, results, baseline, rereads, slice_mode=bool(a.slice), known=known)
         problems += tp
         lines.append(f"task bank ({'slice of ' if a.slice else ''}{len(bank_ids)} tasks, baseline "
                      f"{baseline.get('build') or 'none'}, floor {baseline.get('pass_count')}):")

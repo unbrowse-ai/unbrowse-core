@@ -616,6 +616,38 @@ class TaskGate(unittest.TestCase):
             self.assertEqual(gate.load_results(str(path))["a"]["outcome"], "right")
 
 
+class KnownFailing(unittest.TestCase):
+    """Steve QA 2026-11-24, UNB-300: a bug someone saw on a site and nobody has fixed yet is a bank task marked expected
+    to fail (`known`: its ticket). It runs like any task; its wrong answer refuses nothing, and a right one refuses until
+    the mark is taken off, so the fix is seen."""
+
+    BANK = ["a", "steve:x"]
+    BASELINE = {"build": "v13.18.1", "pass_count": 1, "verdicts": {"a": "right"}}
+
+    def check(self, outcome):
+        results = [result("a", "right")] + ([result("steve:x", outcome)] if outcome else [])
+        return gate.check_tasks(self.BANK, results, self.BASELINE, [], known={"steve:x": "UNB-300"})
+
+    def test_a_known_bugs_wrong_answer_is_counted_apart_and_refuses_nothing(self):
+        problems, stats = self.check("confidently_wrong")
+        self.assertEqual((problems, stats["known_failing"], stats["confidently_wrong"]), ([], 1, 0))
+
+    def test_a_known_bug_answered_right_refuses_until_its_mark_is_off(self):
+        problems, _ = self.check("right")
+        self.assertTrue(any("steve:x (UNB-300)" in p and "known" in p for p in problems), problems)
+
+    def test_a_known_bug_that_did_not_run_is_still_not_run(self):
+        problems, _ = self.check(None)
+        self.assertTrue(any("not run" in p and "steve:x" in p for p in problems), problems)
+
+    def test_the_banks_marks_name_a_ticket(self):
+        tasks = json.loads((ROOT / "test-banks/gate/bank.json").read_text())["tasks"]
+        marked = [t for t in tasks if "known" in t]
+        self.assertTrue(marked)
+        for t in marked:
+            self.assertRegex(t["known"], r"^UNB-\d+$", t["id"])
+
+
 class TheBaselineDryRun(unittest.TestCase):
     """Staging e1bb35c6 as measured on 17 Nov 2026 (programme 887958 step 1): the gate refuses, naming every part."""
 
