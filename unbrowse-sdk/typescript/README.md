@@ -374,6 +374,7 @@ from before fees were USDC (it is USDC).
 | Browser | `browsers()`: the one in use and the Chromium browsers on this Mac; `chooseBrowser(path \| null)`; `downloadBrowser()`: Chrome for Testing, ending with a `browser` event |
 | Routes and sites | `routes()`, `deleteRoute(id)`, `callRoute(id, inputs)`, `sites()`, `sessions()`, `forgetSession(host)`, `importSession(host)`: the site's cookies from the owner's browsers on this machine (Chromium browsers first, then Firefox and Safari) |
 | Agents | `agents()`, `createAgent({ name, capUsdc, days })`, `revokeAgent(index)`, `agentsSpend()` |
+| Setup and the account | `setupStatus()`: the same steps an agent reads with `setup()` (`steps`, each `done`, `optional`, `said` and `next`; `left` names what setup still needs); `linkAccount()`: links the node to the owner's Unbrowse account so ChatGPT and Claude signed in to Unbrowse reach it with no address to paste (opens the link page, answers `{ url, opened }`; the node asks the owner first) |
 | Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)`, `vaultImport(csv)`: a browser's or password manager's CSV export |
 | Passkeys | `passkeys()`, `passkeyNever(site, never?)`, `passkeyRemove(id)`, `passkeyEnrol(site, { cdp?, minutes? })`, `passkeyUse(site, cdp)` |
 | Money | `money()`: one balance in dollars (`balance`, `available_to_spend`, `needed_to_start`, each agent's `daily_limit` and `spent_today`, earnings, `add_funds_url`), every sum a decimal string of USDC; `addFunds()` opens the page that adds funds |
@@ -434,6 +435,7 @@ bodies use the API's snake case; results come back camel-cased.
 | Method | Route |
 |---|---|
 | `whoami()` | `GET /v1/whoami` |
+| `setup({ do?, host? })` | `POST /v1/setup` (the node's setup as steps, each done or not with the call that does it; `do` acts on one after the owner says yes on their screen; `person` is what to hand them, never a command) |
 | `search(query)` | `GET /v1/routes?q=` |
 | `do(goal, { url?, inputs? })` | `POST /v1/do` (`goal`, `url`, `inputs`) |
 | `call(id, inputs)` | `POST /v1/routes/:id/call` (`inputs`) |
