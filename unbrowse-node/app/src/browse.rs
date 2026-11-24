@@ -1313,8 +1313,10 @@ pub fn learned(site: &str, session: &str) -> Vec<String> {
 
 /// Waits for what a command set off to land. A request carrying something typed on the site ends the wait as soon
 /// as it is logged (it was sent and answered); else the wait ends once the site's own hosts have been quiet for
-/// `quiet`. Other hosts' calls (a page's ads and beacons, which never stop) keep nothing waiting. `most` at the
-/// longest.
+/// `quiet`. Either only once nothing the step sent the site is still on its way (`still_coming`): the log holds a
+/// request once its answer is in, so a small call sent after a large one is logged first, and a wait that ended on it
+/// learned the flow without the call it was waiting for. Other hosts' calls (a page's ads and beacons, which never
+/// stop) keep nothing waiting. `most` at the longest.
 pub fn settle(site: &str, quiet: std::time::Duration, most: std::time::Duration) {
     use std::io::{Read, Seek, SeekFrom};
     let log = capture_dir().join(format!("{}.jsonl", session_of(site)));
@@ -1322,6 +1324,7 @@ pub fn settle(site: &str, quiet: std::time::Duration, most: std::time::Duration)
     let typed: Vec<String> = TYPED.locked().iter().filter(|(s, _)| *s == site).map(|(_, v)| v.clone()).collect();
     let mut at = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
     let mut partial = Vec::new();
+    let mut carried = false;
     let (start, mut still) = (std::time::Instant::now(), std::time::Instant::now());
     while start.elapsed() < most {
         std::thread::sleep(std::time::Duration::from_millis(150));
@@ -1336,11 +1339,16 @@ pub fn settle(site: &str, quiet: std::time::Duration, most: std::time::Duration)
         if let Some(end) = partial.iter().rposition(|&b| b == b'\n') {
             let lines: Vec<u8> = partial.drain(..=end).collect();
             for line in String::from_utf8_lossy(&lines).lines() {
-                if carries_typed(line, &typed) {
-                    return;
-                }
+                carried |= carries_typed(line, &typed);
                 own |= own_exchange(line, &suffix);
             }
+        }
+        if still_coming(&log, &suffix) {
+            still = std::time::Instant::now();
+            continue;
+        }
+        if carried {
+            return;
         }
         if own {
             still = std::time::Instant::now();
@@ -1348,6 +1356,17 @@ pub fn settle(site: &str, quiet: std::time::Duration, most: std::time::Duration)
             return;
         }
     }
+}
+
+/// Whether something the latest step sent the site's own hosts is still on its way: gone out, and not in the log yet,
+/// as the browser says beside the log (`CaptureLog::say_open`, a line `<sent at> <host>` each). A browser that says
+/// nothing of it keeps nothing waiting.
+fn still_coming(log: &Path, suffix: &str) -> bool {
+    std::fs::read_to_string(log.with_extension("open"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once(' ').map(|(_, host)| host.trim()))
+        .any(|host| on_site(host, suffix))
 }
 
 /// Whether a browsing log line is a request that sent one of the typed values, as typed or as a URL carries it.

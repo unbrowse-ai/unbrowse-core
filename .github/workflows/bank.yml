@@ -55,6 +55,13 @@ concurrency:
 
 permissions: {}
 
+# The switch between the CLIs that ask the model, carried to every step (as in qa.yml): agent_cli.py reads it. The
+# model step here called anthropics/claude-code-action directly, so it ran Claude whatever the switch said, and died on
+# a Claude credential with no use left (Bank 45325366642, Writes: is_error after 427 ms, one turn).
+env:
+  AGENT_CLI: ${{ vars.AGENT_CLI }}
+  AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+
 jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
   # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
@@ -584,6 +591,12 @@ jobs:
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
           .github/tools/claude-cli/node_modules/.bin/claude --version
       # A token that is set can still refuse (a weekly limit): the Writes use the first one that answers.
+      # The model CLI, when the switch is on opencode: same runner, installed locally, on this job's path.
+      - name: The model CLI (opencode)
+        if: vars.AGENT_CLI == 'opencode'
+        run: |
+          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
+          echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         id: credential
         env:
@@ -596,18 +609,19 @@ jobs:
       - name: Writes
         id: writes
         continue-on-error: true
-        uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed # v1.0.271
-        with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude_code_oauth_token: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ github.token }}
-          prompt: |
-            Read .github/qa/writes.md and do what it says. RUN: ${{ github.run_id }}.
-          claude_args: >-
-            --mcp-config ${{ runner.temp }}/mcp.json
-            --allowedTools "mcp__unbrowse__unbrowse_do,mcp__unbrowse__unbrowse_browse,mcp__unbrowse__unbrowse_search,mcp__unbrowse__unbrowse_call,mcp__unbrowse__unbrowse_judge,mcp__unbrowse__unbrowse_report,Read,Write"
-            --disallowedTools "Bash,WebFetch,WebSearch,Edit,NotebookEdit,Glob,Grep,Read(/${{ runner.temp }}/**)"
-            --max-turns 80
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          PROMPT: 'Read .github/qa/writes.md and do what it says. RUN: ${{ github.run_id }}.'
+        run: |
+          "$GITHUB_WORKSPACE/.github/scripts/agent_cli.py" -p "$PROMPT" --output-format stream-json --verbose \
+            --strict-mcp-config --mcp-config "$RUNNER_TEMP/mcp.json" --setting-sources project \
+            --tools Read,Write \
+            --allowedTools "mcp__unbrowse__unbrowse_do,mcp__unbrowse__unbrowse_browse,mcp__unbrowse__unbrowse_search,mcp__unbrowse__unbrowse_call,mcp__unbrowse__unbrowse_judge,mcp__unbrowse__unbrowse_report,Read,Write" \
+            --disallowedTools "Bash,WebFetch,WebSearch,Edit,NotebookEdit,Glob,Grep,Read(/$RUNNER_TEMP/**),Write(/$RUNNER_TEMP/**)" \
+            --max-turns 80 --no-session-persistence \
+            > "$RUNNER_TEMP/writes-execution.jsonl" < /dev/null
 
       - name: Scrub the report
         if: always()
