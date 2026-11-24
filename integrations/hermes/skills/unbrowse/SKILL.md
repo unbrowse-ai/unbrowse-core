@@ -101,7 +101,9 @@ You set the node up with your own tools.
    the next), send one `unbrowse_run` instead of one turn each: an async function that calls
    `await unbrowse.<tool name>({ ...inputs })` (or `unbrowse.do`, `unbrowse.call`, `unbrowse.search`), filters and
    joins, and returns only what you need. It runs in the node's sandbox (no network, file or process; at most 100
-   calls); the reply is `value`, with `logs` and the `calls` it made.
+   calls); the reply is `value`, with `logs` and the `calls` it made. Beside this file, `sites/INDEX.md` (when the
+   node has written it) lists the sites this node has tools for, a line each; read `sites/<site>.md` for a site's
+   tools, their inputs and the line that calls each, only when a task needs that site.
 
 The same goal words find the same route, so keep using the words you started with. If routes on two sites do the
 goal, the node asks for `url` to say which.
