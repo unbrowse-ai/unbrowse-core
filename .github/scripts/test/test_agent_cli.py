@@ -79,8 +79,8 @@ class OpencodeCarriesTheSameJob(unittest.TestCase):
             )
             self.assertEqual(got.returncode, 0, got.stderr)
             argv = (d / "argv.txt").read_text().split("\n")
-            self.assertEqual(argv[:4], ["run", "--format", "json", "-m"])
-            self.assertEqual(argv[4], "opencode-go/deepseek-v4.1-flash")
+            self.assertEqual(argv[:5], ["--standalone", "run", "--format", "json", "-m"])
+            self.assertEqual(argv[5], "opencode-go/deepseek-v4.1-flash")
             self.assertIn("--archived", argv)
             self.assertIn("review it", argv)
             self.assertNotIn("--auto", argv, "a permission map is given, so nothing is auto-approved")
@@ -88,7 +88,7 @@ class OpencodeCarriesTheSameJob(unittest.TestCase):
             self.assertEqual((result["is_error"], result["result"]), (False, "no bugs found"))
             self.assertEqual(result["usage"]["input_tokens"], 100)
             self.assertEqual(result["usage"]["cache_creation_input_tokens"], 7)
-            self.assertFalse((d / "opencode.json").exists(), "the config this run wrote is taken away again")
+            self.assertFalse((d / "opencode.json").exists(), "nothing of the run is written into the folder it runs in")
 
     def test_the_caps_are_enforced_here_because_opencode_has_no_flag_for_them(self):
         """`--max-budget-usd` becomes a cap on billed tokens: past it the child is stopped, and the answer says so."""
@@ -136,7 +136,7 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
         lines = "\\n".join(json.dumps(e).replace('"', '\\"') for e in events)
         body = (f'python3 -c \'import json, sys; json.dump(sys.argv[1:], open("{argv}", "w"))\' "$@"\n'
                 f'pwd > "{cwd}"\nprintf "%s" "$HOME" > "{home}"\n'
-                f'[ -f opencode.json ] && cp opencode.json "{config}"\n'
+                f'cfg="${{OPENCODE_CONFIG:-opencode.json}}"; [ -f "$cfg" ] && cp "$cfg" "{config}"\n'
                 f'printf "{lines}\\n"\nexit {exit_code}\n')
         return fake(d, "opencode", body)
 
@@ -320,7 +320,7 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             got = run(self.env(d), ["-p", "x", "--output-format", "json", "--allowedTools", "Skill"], cwd=d)
             self.assertEqual(got.returncode, 0, got.stderr)
             self.assertEqual(os.path.realpath((d / "cwd.txt").read_text().strip()), os.path.realpath(d))
-            self.assertTrue((d / "config.json").exists(), "the config was written where the child runs")
+            self.assertTrue((d / "config.json").exists(), "the child was handed the run's config")
 
     def test_strict_mcp_config_gives_the_child_a_home_of_its_own(self):
         """--strict-mcp-config means only the servers given: the global config's servers, skills and plugins must not
@@ -367,6 +367,42 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
                 self.assertEqual(code, 0, f"{out}\n{err}")
                 self.assertEqual(json.loads(out.strip().splitlines()[-1])["result"], "ok")
 
+
+    def test_runs_side_by_side_in_one_folder_each_get_their_own_servers(self):
+        """The gate's slice runs three clients at once from one checkout, each with its own node's MCP server. A config
+        written into that shared folder is another run's (or gone, once the run that wrote it ends): the gate's agents
+        came up with no MCP tool at all and every task was set down as infrastructure (PR agent checks 45328727914,
+        "No fetch/browser/MCP browsing tool is present in the tool set at all"). Each run carries its own config, and
+        nothing of a run is written into the folder it shares."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            fake(d, "opencode", (
+                'sleep 1\n'
+                'cfg="${OPENCODE_CONFIG:-opencode.json}"\n'
+                'seen=$(python3 -c \'import json,sys; print(",".join(sorted(json.load(open(sys.argv[1])).get("mcp",{}).get("servers",{}))))\' "$cfg" 2>/dev/null)\n'
+                'printf \'{"type":"text","part":{"text":"%s"}}\\n\' "$seen"\n'))
+            runs = []
+            for name in ("first", "second", "third"):
+                mcp = d / f"{name}.mcp.json"
+                mcp.write_text(json.dumps({"mcpServers": {name: {"command": "/x/unb", "args": ["mcp"]}}}))
+                full = dict(os.environ, **self.env(d))
+                argv = [sys.executable, str(SCRIPT), "-p", "x", "--output-format", "json", "--strict-mcp-config", "--mcp-config", str(mcp)]
+                runs.append((name, subprocess.Popen(argv, env=full, cwd=str(d), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)))
+            for name, r in runs:
+                out, err = r.communicate(timeout=60)
+                self.assertEqual(r.returncode, 0, err)
+                self.assertEqual(json.loads(out.strip().splitlines()[-1])["result"], name, f"the {name} run saw another's servers")
+            self.assertFalse((d / "opencode.json").exists(), "nothing of a run is left in the shared folder")
+
+    def test_each_run_asks_through_a_server_of_its_own(self):
+        """opencode 2.x serves every run on the machine from one background service unless told otherwise, and a run
+        then gets what that service holds. Each run asks through a private server (`--standalone`)."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertIn("--standalone", self.argv(d))
 
     def test_a_closed_allow_list_closes_code_mode(self):
         """2.x's wildcard deny does not take the execute tool away: a session allowed only Skill still had Code Mode

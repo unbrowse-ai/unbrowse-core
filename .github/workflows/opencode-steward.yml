@@ -284,5 +284,5 @@ jobs:
             [ -f pr/.autofix/run.md ] && cat pr/.autofix/run.md
             echo
             echo "Asked: $ACT; guard: $GUARD"
-            [ -f pr/.autofix/summary.md ] && { echo; cat pr/.autofix/summary.md; }
+            if [ -f pr/.autofix/summary.md ]; then echo; cat pr/.autofix/summary.md; fi
           } >> "$GITHUB_STEP_SUMMARY"

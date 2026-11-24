@@ -59,6 +59,8 @@ pub struct CaptureLog {
     redacts: PathBuf,
     /// A line failed to reach the file: the log is no longer a whole record of what it was given.
     failed: bool,
+    /// What `say_open` last wrote beside the log.
+    said_open: String,
 }
 
 impl CaptureLog {
@@ -149,7 +151,7 @@ impl CaptureLog {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
-        let log = Self { file, pending: Vec::new(), secrets, named, count, path, kept, sealer, redacts, failed: false };
+        let log = Self { file, pending: Vec::new(), secrets, named, count, path, kept, sealer, redacts, failed: false, said_open: String::new() };
         // What an older log settled as it opened is named in the file from now on: marked as any secret named here is.
         // One the rewrite couldn't take out is still in the file, and the next open finds it there again.
         if replaced_now {
@@ -179,6 +181,23 @@ impl CaptureLog {
     /// the site. This handle goes on naming what it knows, in memory only.
     pub fn end(&mut self) {
         self.sealer = None;
+        self.say_open(&[]);
+    }
+
+    /// Says which requests have gone out and are not in the log yet (sent, their answer not settled), beside the log
+    /// as `<session>.open`: a line `<sent at> <host>` each, none when nothing is. The log holds a request only once it
+    /// is answered, so a large answer still on its way is in no line of it; a reader waiting for what a step set off
+    /// (the node's `browse::settle`) reads here that it is still coming. Written whole, through a file moved into
+    /// place, and only when it changed.
+    pub fn say_open(&mut self, open: &[(f64, &str)]) {
+        let text: String = open.iter().map(|(t, host)| format!("{t} {host}\n")).collect();
+        if text == self.said_open {
+            return;
+        }
+        let (at, tmp) = (self.path.with_extension("open"), self.path.with_extension("open.saying"));
+        if std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &at)).is_ok() {
+            self.said_open = text;
+        }
     }
 
     /// Seals the secrets this log is naming beside it, together with any another handle on the log sealed there.
@@ -839,8 +858,85 @@ pub fn now_secs() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
+/// A body of bytes as a walk keeps it: its text where the bytes are text (UTF-8, no NUL), else the bytes in base64,
+/// with `true` for base64.
+fn kept_as(bytes: Vec<u8>) -> (String, bool) {
+    use base64::Engine;
+    match String::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => (text, false),
+        Err(e) => (base64::engine::general_purpose::STANDARD.encode(e.into_bytes()), true),
+        Ok(text) => (base64::engine::general_purpose::STANDARD.encode(text.into_bytes()), true),
+    }
+}
+
+/// What a request sent, as every capture keeps it, from the `request` Chrome reports in `Network.requestWillBeSent`:
+/// the bytes of each part in `postDataEntries` where Chrome gives them, else its `postData`. Chrome's `postData` of bytes
+/// that are no text is not those bytes (a body the page compressed reads there as one character a byte), so the parts
+/// are read first. Its text, or its bytes in base64 with `true`; None for a request that said no body.
+pub fn request_body(req: &Value) -> Option<(String, bool)> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let parts: Option<Vec<u8>> = req.get("postDataEntries").and_then(Value::as_array).filter(|e| !e.is_empty()).map(|entries| {
+        entries.iter().filter_map(|e| e.get("bytes").and_then(Value::as_str)).filter_map(|b| b64.decode(b).ok()).flatten().collect()
+    });
+    match parts {
+        Some(bytes) if !bytes.is_empty() => Some(kept_as(bytes)),
+        _ => req.get("postData").and_then(Value::as_str).map(|text| (text.to_string(), false)),
+    }
+}
+
+/// A body Chrome held back from the event, as `Network.getRequestPostData` answers with it: kept as [`request_body`]
+/// keeps one. Its bytes come in base64 when `base64Encoded` says so, and are kept as text where they are text.
+pub fn held_back_body(answer: &Value) -> Option<(String, bool)> {
+    use base64::Engine;
+    let said = answer.get("postData").and_then(Value::as_str)?;
+    if answer.get("base64Encoded").and_then(Value::as_bool) == Some(true) {
+        return base64::engine::general_purpose::STANDARD.decode(said.trim()).ok().map(kept_as);
+    }
+    Some((said.to_string(), false))
+}
+
 #[cfg(test)]
 mod tests {
+    /// A request's body is kept as the bytes the page sent: from the parts Chrome gives, as text where they are text and
+    /// in base64 where they are not (a body the page compressed, bytes with a NUL in them); from `postData` where Chrome
+    /// gives no parts; and none where the request said none. A body Chrome held back is kept the same way, from what
+    /// `getRequestPostData` answers, in base64 where it says so.
+    #[test]
+    fn a_request_body_is_kept_as_the_bytes_the_page_sent() {
+        use base64::Engine;
+        use serde_json::json;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let gzip = [0x1f, 0x8b, 0x08, 0x00, 0x98, 0xcc];
+        let lossy: String = gzip.iter().map(|b| *b as char).collect();
+        assert_eq!(super::request_body(&json!({ "postData": lossy, "postDataEntries": [{ "bytes": b64.encode(gzip) }] })), Some((b64.encode(gzip), true)));
+        assert_eq!(super::request_body(&json!({ "postDataEntries": [{ "bytes": b64.encode("q=") }, { "bytes": b64.encode("lamp") }] })), Some(("q=lamp".to_string(), false)), "parts join");
+        assert_eq!(super::request_body(&json!({ "postDataEntries": [{ "bytes": b64.encode(b"a\0b") }] })), Some((b64.encode(b"a\0b"), true)), "a NUL is no text");
+        assert_eq!(super::request_body(&json!({ "postData": "q=lamp", "postDataEntries": [] })), Some(("q=lamp".to_string(), false)), "no parts: postData");
+        assert_eq!(super::request_body(&json!({ "method": "GET" })), None);
+        assert_eq!(super::held_back_body(&json!({ "postData": b64.encode(gzip), "base64Encoded": true })), Some((b64.encode(gzip), true)));
+        assert_eq!(super::held_back_body(&json!({ "postData": b64.encode("q=lamp"), "base64Encoded": true })), Some(("q=lamp".to_string(), false)));
+        assert_eq!(super::held_back_body(&json!({ "postData": "q=lamp", "base64Encoded": false })), Some(("q=lamp".to_string(), false)));
+        assert_eq!(super::held_back_body(&json!({ "postData": "%%", "base64Encoded": true })), None, "base64 that doesn't decode is no body");
+        assert_eq!(super::held_back_body(&json!({})), None);
+    }
+
+    /// What has gone out and isn't in the log yet is said beside it, a line each, and nothing once nothing is; a log
+    /// that ends says nothing is coming.
+    #[test]
+    fn what_is_still_coming_is_said_beside_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = super::CaptureLog::open_in(dir.path(), "browse_shop_example").unwrap();
+        let beside = dir.path().join("browse_shop_example.open");
+        log.say_open(&[(1795496439.5, "www.shop.example"), (1795496439.75, "api.shop.example")]);
+        assert_eq!(std::fs::read_to_string(&beside).unwrap(), "1795496439.5 www.shop.example\n1795496439.75 api.shop.example\n");
+        log.say_open(&[]);
+        assert_eq!(std::fs::read_to_string(&beside).unwrap(), "");
+        log.say_open(&[(1795496440.0, "www.shop.example")]);
+        log.end();
+        assert_eq!(std::fs::read_to_string(&beside).unwrap(), "", "an ended log has nothing coming");
+    }
+
     /// A site that answers a failed sign-in with the page again, the password in its field, says the name there too;
     /// a short value is left alone in an answer, where it could be any word of the site's.
     #[test]
