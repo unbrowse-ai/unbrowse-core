@@ -173,6 +173,9 @@ jobs:
         if: steps.plan.outputs.act == 'true'
         env:
           HOME: ${{ runner.temp }}/opencode-home
+          # The runner sets its own XDG_CONFIG_HOME, which wins over HOME: opencode then read /home/runner/.config and
+          # had no `review` agent (run 45385630392).
+          XDG_CONFIG_HOME: ${{ runner.temp }}/opencode-home/.config
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           MODEL: ${{ vars.OPENCODE_MODEL || 'opencode/claude-sonnet-5-5' }}
         run: |

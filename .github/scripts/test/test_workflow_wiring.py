@@ -11,7 +11,10 @@ Two ways a job runs with something missing and fails on it, both read from the w
   install with an existing package-lock.json");
 - a `run:` written as a plain scalar over several lines ending in `\`: YAML folds the lines into one, the shell reads
   `\ ` as an escaped space glued to the next word, and the script never gets that option (Code review 45383859947:
-  "code_review.py: error: the following arguments are required: --diff").
+  "code_review.py: error: the following arguments are required: --diff");
+- a step that gives a tool a home of its own (`HOME:`) but not its config folder: a runner that sets
+  `XDG_CONFIG_HOME` wins, the tool reads the runner's config and not the one placed for it (Code review
+  45385630392: opencode watched /home/runner/.config/opencode, `Agent not found: "review"`).
 """
 from __future__ import annotations
 
@@ -113,6 +116,18 @@ def runs_whose_continuations_were_folded(doc: dict) -> list[str]:
             run = step.get("run") if isinstance(step, dict) else None
             if isinstance(run, str) and "\n" not in run.strip() and re.search(r"\\ +\S", run):
                 problems.append(f"job {name}: step {step.get('name') or step.get('id') or '?'} folds its `\\` lines into one")
+    return problems
+
+
+def homes_the_runner_overrides(doc: dict) -> list[str]:
+    """A step that sets `HOME` for a tool and leaves `XDG_CONFIG_HOME` to the runner: where the runner sets it, the
+    tool's config is read from there and the config placed under the new home is never seen."""
+    problems = []
+    for name, job in (doc.get("jobs") or {}).items():
+        for step in job.get("steps") or []:
+            env = (step.get("env") or {}) if isinstance(step, dict) else {}
+            if "HOME" in env and "XDG_CONFIG_HOME" not in env:
+                problems.append(f"job {name}: step {step.get('name') or step.get('id') or '?'} sets HOME, not XDG_CONFIG_HOME")
     return problems
 
 
@@ -231,6 +246,15 @@ class WhatAJobIsHandedIsWhatItUses(unittest.TestCase):
         fixed = yaml.safe_load('jobs:\n  review:\n    steps:\n      - name: Read the answer\n'
                                '        run: |\n          python3 x.py --events e \\\n            --diff review.diff\n')
         self.assertEqual(runs_whose_continuations_were_folded(fixed), [], "a block keeps its breaks")
+
+    def test_a_home_of_its_own_carries_its_config_folder(self):
+        for file, doc in self.docs().items():
+            with self.subTest(workflow=file):
+                self.assertEqual(homes_the_runner_overrides(doc), [])
+        broke = {"jobs": {"review": {"steps": [{"name": "Review", "env": {"HOME": "/t/opencode-home"}, "run": "opencode run"}]}}}
+        self.assertEqual(len(homes_the_runner_overrides(broke)), 1, "the reader sees the shape that broke")
+        broke["jobs"]["review"]["steps"][0]["env"]["XDG_CONFIG_HOME"] = "/t/opencode-home/.config"
+        self.assertEqual(homes_the_runner_overrides(broke), [])
 
     def test_the_readers_catch_what_broke(self):
         """Both readers, on the two workflows as they were when each failed."""
