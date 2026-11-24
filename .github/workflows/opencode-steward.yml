@@ -18,7 +18,8 @@
 #   wins), with an `Autofix-Run:` trailer; CI and Coverage start on it. It merges only through the self-merge gate.
 # - A conflict with staging is reported in the comment, never merged here.
 #
-# Knobs: secret OPENCODE_API_KEY; var OPENCODE_MODEL (default opencode/claude-sonnet-5-5); var OPENCODE_STEWARD
+# Knobs: secret OPENCODE_API_KEY; var OPENCODE_MODEL (default AGENT_MODEL, then
+# agent_cli.py's DEFAULT_MODEL; never a Claude model, UNB-248); var OPENCODE_STEWARD
 # (`on`, `manual` = only a dispatch, `off`). Label `no-steward` keeps it off one pull request.
 name: PR Steward
 
@@ -204,8 +205,10 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/opencode-home
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          MODEL: ${{ vars.OPENCODE_MODEL || 'opencode/claude-sonnet-5-5' }}
+          ASKED: ${{ vars.OPENCODE_MODEL || vars.AGENT_MODEL }}
         run: |
+          # The model is checked the way every CI agent's is: a Claude model is refused, a fallback is said.
+          MODEL=$(python3 -I .github/scripts/agent_cli.py --which-model "$ASKED")
           timeout 35m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived \
             --agent steward --format json --model "$MODEL" \
             "Read pr/.autofix/run.md and do what it asks, as your instructions say." \
