@@ -3,7 +3,7 @@
 **Agents use websites without a browser.** The node on your machine learns a site's own API call once, from a page its
 browser walks, and calls it directly after that: plain HTTP, the way the site's own app talks to it.
 
-[Releases](https://github.com/unbrowse-ai/unbrowse-core/releases) ·
+[Releases](https://github.com/unbrowse-ai/unbrowse/releases) ·
 [Architecture (AGENTS.md)](AGENTS.md) ·
 [Contributing](CONTRIBUTING.md) ·
 [Security](SECURITY.md)
@@ -35,34 +35,34 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 
 ## Install
 
-Download the app for your computer:
+Download the app for your computer. Each link is the newest release's file, at a name that stays
+(`releases/latest/download/…`), so it never points at an older build:
 
 | Your computer | Download |
 |---|---|
-| Mac with Apple silicon | [Unbrowse-13.21.0-installers.3-macos-arm64.dmg](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.3/Unbrowse-13.21.0-installers.3-macos-arm64.dmg) |
-| Windows (x64) | [Unbrowse-13.21.0-installers.3-windows-x64-setup.exe](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.3/Unbrowse-13.21.0-installers.3-windows-x64-setup.exe) |
-| Linux, Debian or Ubuntu (x64) | [unbrowse_13.21.0-installers.3_amd64.deb](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.3/unbrowse_13.21.0-installers.3_amd64.deb) |
-| Linux, Debian or Ubuntu (ARM) | [unbrowse_13.21.0-installers.3_arm64.deb](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.3/unbrowse_13.21.0-installers.3_arm64.deb) |
+| Mac with Apple silicon | [Unbrowse-macos-arm64.dmg](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-macos-arm64.dmg) |
+| Windows (x64) | [Unbrowse-windows-x64-setup.exe](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-windows-x64-setup.exe) |
+| Linux, Debian or Ubuntu (x64) | [unbrowse_amd64.deb](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/unbrowse_amd64.deb) |
+| Linux, Debian or Ubuntu (ARM) | [unbrowse_arm64.deb](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/unbrowse_arm64.deb) |
 
-Every file with its SHA-256 is on [the release](https://github.com/unbrowse-ai/unbrowse/releases/tag/v13.21.0-installers.3); the step-by-step guide is at [unbrowse.ai/#install](https://unbrowse.ai/#install).
+Every file with its SHA-256 is on [the release](https://github.com/unbrowse-ai/unbrowse/releases/latest); the step-by-step guide is at [unbrowse.ai/#install](https://unbrowse.ai/#install).
 
 Open the app. The Unbrowse window starts the node on your computer (its MCP server is `http://127.0.0.1:7788/mcp`),
 then its Agents screen, the one it opens on, adds Unbrowse to the agents it finds (Claude Code, Claude Desktop, Cursor,
 Codex, VS Code, Gemini CLI, opencode, Hermes, OpenClaw and 15 more, whichever are installed: [the list](docs/guides/connect-your-agent.md#agents-the-app-connects))
 and gives ChatGPT and Claude on the web an address for this node, with the steps to add it. No terminal, Node or npm.
 
-- **Mac:** open the disk image and drag Unbrowse onto Applications. It is signed ad hoc, not notarized, so open it the
-  first time by hand: right-click it and choose Open, or on macOS 15 and later, after the warning, System Settings >
-  Privacy & Security > Open Anyway.
+- **Mac:** open the disk image and drag Unbrowse onto Applications, then open it. It is signed with Unbrowse's
+  Developer ID and notarized by Apple, so it opens like any app.
 - **Windows:** run the setup. It installs for your user alone, with no administrator prompt, and opens Unbrowse when it
   finishes. It is not code-signed, so SmartScreen asks once: More info, then Run anyway.
-- **Linux:** `sudo apt install ./unbrowse_13.21.0-installers.3_amd64.deb`, then open Unbrowse from your apps menu. The window needs GTK 4.
+- **Linux:** `sudo apt install ./unbrowse_amd64.deb`, then open Unbrowse from your apps menu. The window needs GTK 4.
 
-These installers do not update themselves yet: download the newer one when it ships.
+All three are release builds, like the npm package: each keeps itself up to date from the release's signed metadata.
 
 ### Or from a release, with npm or archives
 
-Install the latest [release](https://github.com/unbrowse-ai/unbrowse-core/releases). A release build keeps itself up to
+Install the latest [release](https://github.com/unbrowse-ai/unbrowse/releases). A release build keeps itself up to
 date and runs on Arc testnet. Foundry's Anvil (`foundryup`) is needed only for test mode, the local devnet: the
 default of a build from source, or a node whose `chain` setting is `devnet`.
 
@@ -73,7 +73,7 @@ default of a build from source, or a node whose `chain` setting is `devnet`.
   install` fetches it now; [docs/guides/the-browser.md](docs/guides/the-browser.md)). `pip install` with the release's
   wheel for your machine does the same.
 - **macOS, without npm:** download the disk image,
-  [Apple silicon](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-arm64.dmg) (there is
+  [Apple silicon](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-macos-arm64.dmg) (there is
   no Intel Mac build), open it and
   drag Unbrowse onto Applications, then open it. After the terms, its "Connect your agents" screen lists the MCP
   clients on the Mac (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI and the rest connect.rs knows)
@@ -146,7 +146,7 @@ On a Mac with the app, click Connect in its window (first run, or Agent access l
 `npm i -g unbrowse && unbrowse connect` is enough for Claude Code: `connect` starts the node if it isn't running and
 registers the agent the node made on its first run; `unbrowse connect --client all` also writes Claude Desktop, Cursor
 and Codex. `unb mcp` starts a node that isn't running, so a client opened after a reboot works without the window. For another agent, make a key (in the
-window: Money, Add agent; or `unbrowse agent new <name>`), then point an MCP client at the node with the key's
+window: Agents, Add agent; or `unbrowse agent new <name>`), then point an MCP client at the node with the key's
 token:
 
 ```bash

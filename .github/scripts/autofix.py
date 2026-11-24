@@ -17,8 +17,8 @@ import re
 import subprocess
 import sys
 
-# What only a person changes (AGENTS.md, "Self-merging PRs": what needs Lewis's countersign; "Generated files are never
-# edited by hand"; "never change a fixture to pass").
+# What the fixer leaves to an author ("Generated files are never edited by hand"; "never change a fixture to pass";
+# workflows, the guide and deploy settings, which a fix of a red run has no reason to touch).
 PERSON_ONLY = [
     (re.compile(r"^\.github/"), "a workflow or CI script"),
     (re.compile(r"^(AGENTS|CLAUDE)\.md$"), "the agent guide"),
@@ -90,6 +90,26 @@ def plan(run_id, out_dir, repo, gh=gh):
     return {"act": True, "signatures": left, "sha": run["headSha"], "url": run["url"], "branch": f"autofix/{run['headSha'][:9]}-{run_id}"}
 
 
+def stopped(pr, repo, run_sha=None):
+    """Why the fixer stays out: the only rules a failed run, a review or a person's ask are all held to."""
+    owner, name = repo.split("/", 1)
+    head_repo = f"{(pr.get('headRepositoryOwner') or {}).get('login', '')}/{(pr.get('headRepository') or {}).get('name', '')}"
+    commits = pr.get("commits") or []
+    by_fixer = [c for c in commits if "Autofix-Run:" in (c.get("messageBody") or "")]
+    labels = {l.get("name") for l in pr.get("labels") or []}
+    return (
+        "the pull request isn't open" if pr.get("state") != "OPEN" else
+        "a draft" if pr.get("isDraft") else
+        "not into staging" if pr.get("baseRefName") != "staging" else
+        "from another repository" if head_repo.lower() != f"{owner}/{name}".lower() else
+        "labelled no-autofix" if labels & {"no-autofix", "no-steward"} else
+        "a newer commit is on the branch" if run_sha and pr.get("headRefOid") != run_sha else
+        "the last commit is the fixer's own: a person looks next" if commits and "Autofix-Run:" in (commits[-1].get("messageBody") or "") else
+        f"the fixer has made {len(by_fixer)} commits here already" if len(by_fixer) >= 2 else
+        None
+    )
+
+
 def plan_pr(run_id, pr_number, out_dir, repo, gh=gh):
     """A pull request's red run: whether the fixer may work on its branch, and what it reads. It may only on an open,
     ready pull request into staging from a branch of this repository, not labelled `no-autofix`, whose head is still the
@@ -98,21 +118,7 @@ def plan_pr(run_id, pr_number, out_dir, repo, gh=gh):
     run = json.loads(gh(["run", "view", str(run_id), "-R", repo, "--json", "workflowName,headSha,headBranch,event,url,jobs"]))
     fields = "number,state,isDraft,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,labels,commits"
     pr = json.loads(gh(["pr", "view", str(pr_number), "-R", repo, "--json", fields]))
-    owner, name = repo.split("/", 1)
-    head_repo = f"{(pr.get('headRepositoryOwner') or {}).get('login', '')}/{(pr.get('headRepository') or {}).get('name', '')}"
-    commits = pr.get("commits") or []
-    by_fixer = [c for c in commits if "Autofix-Run:" in (c.get("messageBody") or "")]
-    stop = (
-        "the pull request isn't open" if pr.get("state") != "OPEN" else
-        "a draft" if pr.get("isDraft") else
-        "not into staging" if pr.get("baseRefName") != "staging" else
-        "from another repository" if head_repo.lower() != f"{owner}/{name}".lower() else
-        "labelled no-autofix" if any(l.get("name") == "no-autofix" for l in pr.get("labels") or []) else
-        "a newer commit is on the branch" if pr.get("headRefOid") != run["headSha"] else
-        "the last commit is the fixer's own: a person looks next" if commits and "Autofix-Run:" in (commits[-1].get("messageBody") or "") else
-        f"the fixer has made {len(by_fixer)} commits here already" if len(by_fixer) >= 2 else
-        None
-    )
+    stop = stopped(pr, repo, run["headSha"])
     if stop:
         return {"act": False, "why": stop}
     mine = failures(run.get("jobs") or [])
@@ -134,6 +140,35 @@ def plan_pr(run_id, pr_number, out_dir, repo, gh=gh):
         if on_staging:
             f.write("Also failing on staging (not this pull request's to fix):\n" + "".join(f"- {x}\n" for x in on_staging if x in mine))
     return {"act": True, "signatures": [f"{run['workflowName']} / {x}" for x in left], "sha": run["headSha"], "url": run["url"], "branch": pr["headRefName"], "pr": pr["number"]}
+
+
+def steer(pr_number, out_dir, repo, run_id=None, head=None, gh=gh):
+    """PR Steward's ask: a failed run, a review's findings, or a person's dispatch. Held to the same rules as the
+    fixer, and given the same context folder; a conflict with staging is reported, never merged."""
+    fields = "number,state,isDraft,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,labels,commits,mergeable,title"
+    pr = json.loads(gh(["pr", "view", str(pr_number), "-R", repo, "--json", fields]))
+    reviewed = head
+    if run_id:
+        reviewed = json.loads(gh(["run", "view", str(run_id), "-R", repo, "--json", "headSha"]))["headSha"]
+    # `stopped` refuses a commit that has moved on, so every ask below reads the branch as it stands.
+    stop = stopped(pr, repo, reviewed or None)
+    if stop:
+        return {"act": False, "why": stop}
+    if run_id:
+        planned = plan_pr(run_id, pr_number, out_dir, repo, gh=gh)
+        if not planned["act"]:
+            return planned
+    else:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "run.md"), "w") as f:
+            f.write(f"Pull request: #{pr['number']} — {pr.get('title') or ''}\nCommit: {pr['headRefOid']}\n")
+            f.write("A person asked PR Steward to work on this pull request. Nothing failed: it is the request alone.\n")
+        planned = {"act": True, "signatures": [], "url": "", "pr": pr["number"]}
+    with open(os.path.join(out_dir, "run.md"), "a") as f:
+        if pr.get("mergeable") == "CONFLICTING":
+            f.write("\nThe branch conflicts with staging. A person merges it: do not merge or resolve it here.\n")
+    planned.update({"sha": pr["headRefOid"], "branch": pr["headRefName"], "pr": pr["number"]})
+    return planned
 
 
 def changed(base, where="."):
@@ -223,6 +258,12 @@ def main(argv=None):
     gu = sub.add_parser("guard")
     gu.add_argument("--base", required=True)
     gu.add_argument("--dir", default=".", help="the work tree the agent changed")
+    st = sub.add_parser("steer")
+    st.add_argument("--pr", required=True)
+    st.add_argument("--out", required=True)
+    st.add_argument("--repo", required=True)
+    st.add_argument("--run")
+    st.add_argument("--head", help="the commit a review read, when a review is why the steward is asked")
     a = p.parse_args(argv)
     if a.cmd == "plan":
         try:
@@ -236,6 +277,18 @@ def main(argv=None):
                 if k in r:
                     f.write(f"{k}={r[k]}\n")
             f.write(f"signatures={json.dumps(r.get('signatures', []))}\n")
+        return 0
+    if a.cmd == "steer":
+        try:
+            r = steer(a.pr, a.out, a.repo, run_id=a.run, head=a.head)
+        except RuntimeError as e:
+            r = {"act": False, "why": f"could not read the pull request: {e}"}
+        print(f"AUTOFIX_STEER {json.dumps(r)}")
+        with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a") as f:
+            f.write(f"act={'true' if r['act'] else 'false'}\n")
+            for k in ("sha", "url", "branch", "pr", "why"):
+                if k in r:
+                    f.write(f"{k}={r[k]}\n")
         return 0
     diffs = changed(a.base, a.dir)
     if not diffs:

@@ -3,9 +3,11 @@
 # fresh VM (UNB-224). Only the npm jobs run on GitHub's own machines, because npm's trusted publishing works from
 # cloud-hosted runners only. There is no Intel Mac build (UNB-224, 22 Nov 2026): Apple silicon only.
 #
-# The programs for every machine (the Mac app on Apple silicon, Linux on x64 and arm64, Windows on x64) and
-# `unbrowse` for npm and PyPI, for each of the three places a commit goes (CONTRIBUTING.md, "Branches and releases"); the
-# version is the ref's (.github/scripts/release-version.sh):
+# The programs for every machine (the Mac app on Apple silicon, Linux on x64 and arm64, Windows on x64), the installers
+# people click (the Mac disk image, the Windows setup, the Linux packages: every one of them on the release itself, so
+# there is one release per version and no second family to keep in step) and `unbrowse` for npm and PyPI, for each of the
+# three places a commit goes (CONTRIBUTING.md, "Branches and releases"); the version is the ref's
+# (.github/scripts/release-version.sh):
 #
 #   staging       every commit on staging CI passes: X.Y.0-staging.N on npm's `staging` tag, and nothing else
 #   pre-production every commit on a release/X.Y branch CI passes: X.Y.P-rc.N on npm's `next` tag and on canary, which
@@ -89,6 +91,24 @@ jobs:
           esac
           { echo "version=$version"; echo "channel=$channel"; echo "npm_tag=$npm_tag"; echo "sha=$(git rev-parse HEAD)"; } >> "$GITHUB_OUTPUT"
           echo "Releasing $version from $REF to $channel"
+      # Nothing ships from a commit whose own checks are not all green (UNB-248): every workflow its pushes started (CI,
+      # Coverage, QA, the promotion gate's harness, …), each one's latest run, waited on while it runs. CI passing is
+      # what starts this on staging and a release branch, and it was the only thing read: on 23-24 Nov 2026 merges with
+      # red and cancelled checks went out. A dry run reads it and goes on.
+      - name: Every check on this commit is green
+        if: steps.next.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.next.outputs.sha }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          status=0
+          python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$SHA" --event push \
+            --skip-run "$GITHUB_RUN_ID" --wait 3600 || status=$?
+          if [ "$status" != 0 ]; then
+            [ "$DRY_RUN" = true ] || { echo "::error::nothing is released from ${SHA:0:12}: its checks are not all green (above)"; exit 1; }
+            echo "::warning::a dry run: ${SHA:0:12}'s checks are not all green (above)"
+          fi
       # Before anything is built: one message naming every package npm doesn't have, where the publish would stop at the
       # first, and a refusal when npm holds the version already. No key and no token, it only reads.
       - name: Npm has every package
@@ -428,6 +448,70 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # The installers people click, for the two systems whose download isn't the disk image: the Windows setup and the Linux
+  # packages, packed from the archives the machines just made (package-windows-installer.sh, package-linux-deb.sh). This
+  # job builds nothing and holds no key; every file it makes is recorded, so the release publishes exactly these bytes
+  # (artifact-hashes.py). A release carries them beside the disk image, so one release is the whole download page and
+  # there is no second family of releases to keep in step.
+  installers:
+    permissions:
+      contents: read
+    name: Installers
+    outputs:
+      installers: ${{ steps.files.outputs.installers }}
+    needs: [version, platforms]
+    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || inputs.dry_run == true)
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: programs-*
+          path: programs
+          merge-multiple: true
+      - name: Install makensis
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq nsis
+      - name: Pack the installers
+        run: |
+          mkdir -p installers
+          sh .github/scripts/package-windows-installer.sh "$VERSION" "programs/unbrowse-$VERSION-windows-x64.zip" installers
+          for arch in x64 arm64; do
+            sh .github/scripts/package-linux-deb.sh "$VERSION" "programs/unbrowse-$VERSION-linux-$arch.tar.gz" installers
+          done
+          # One of each, or the release waits: a person on Windows or Linux has nothing else to click.
+          test -f "installers/Unbrowse-$VERSION-windows-x64-setup.exe"
+          test -f "installers/unbrowse_${VERSION}_amd64.deb"
+          test -f "installers/unbrowse_${VERSION}_arm64.deb"
+          ls -l installers
+      - name: Record the installers' hashes
+        id: files
+        run: python3 -I .github/scripts/artifact-hashes.py record-files installers --key installers --github-output "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installers
+          path: installers/*
+          if-no-files-found: error
+
+  # Each installer on a fresh machine of its kind, installed and opened as a person does, the node's MCP checked from
+  # outside (installers-device-test.yml). A production run does it before npm publishes anything, so an installer that
+  # doesn't install stops the release while its version is still npm's to take; a dry run does it on a release branch,
+  # so the proof comes before the tag.
+  installer-device-test:
+    name: Installer device test
+    needs: [version, installers]
+    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || inputs.dry_run == true)
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/installers-device-test.yml
+    with:
+      run-id: ${{ github.run_id }}
+
   # The release key signs the manifest here and nowhere else. The job installs nothing and runs nothing a package
   # registry gave it: the checkout of the signing script and the node's trusted key, the manifest, and the runner's own
   # Node with its built-in crypto. Its runner is a fresh Blacksmith VM for this job, so no earlier step of another job can
@@ -725,10 +809,11 @@ jobs:
 
   # The GitHub release comes last, once npm has everything: its notes tell people to `npm install -g unbrowse`, so
   # nothing says a release exists that npm doesn't have. Production's alone: a prerelease's programs are this run's
-  # artifacts.
+  # artifacts. It carries every installer (the disk image, the Windows setup, the Linux packages), each of which the
+  # device test above installed on a fresh machine of its kind.
   release:
     name: Release
-    needs: [version, programs, platforms, sdks, pack-updates, sign-artifacts, npm]
+    needs: [version, programs, platforms, installers, installer-device-test, sdks, pack-updates, sign-artifacts, npm]
     if: ${{ !cancelled() && !failure() && needs.version.outputs.channel == 'production' && inputs.dry_run != true }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
@@ -754,7 +839,7 @@ jobs:
           python-version: "3.13.18"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "{programs-*,sdks,browser-*}"
+          pattern: "{programs-*,sdks,browser-*,installers}"
           path: dist
           merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -768,13 +853,14 @@ jobs:
           PLATFORM_HASHES: ${{ needs.platforms.outputs.hashes }}
           FILES: ${{ needs.sdks.outputs.files }}
           PROGRAMS: ${{ needs.platforms.outputs.programs }}
+          INSTALLERS: ${{ needs.installers.outputs.installers }}
         run: |
           python3 -I .github/scripts/artifact-hashes.py verify-subset dist --expected "$PLATFORM_HASHES"
           python3 -I .github/scripts/artifact-hashes.py verify dist --expected "$HASHES"
           node .github/scripts/verify-artifact-manifest.mjs dist "$VERSION" "$HASHES" unbrowse-node/app/src/update.rs release-artifacts/release-artifacts.json
-          # Every file the release publishes (disk images, archives, browser programs, the sdist, the manifest) is
-          # exactly one the job that made it recorded, byte for byte.
-          python3 -I .github/scripts/artifact-hashes.py verify-files dist --expected "$FILES" --expected "$PROGRAMS"
+          # Every file the release publishes (disk images, archives, browser programs, the installers, the sdist, the
+          # manifest) is exactly one the job that made it recorded, byte for byte.
+          python3 -I .github/scripts/artifact-hashes.py verify-files dist --expected "$FILES" --expected "$PROGRAMS" --expected "$INSTALLERS"
       - name: Include the signed package inventory in the release
         run: cp release-artifacts/release-artifacts.json dist/release-artifacts.json
       - name: Tag and publish
@@ -796,17 +882,30 @@ jobs:
           and confirm."
           fi
           cd dist
-          # The newest Mac app at a name that stays: releases/latest/download/Unbrowse-macos-<arch>.dmg.
+          # Every download at a name that stays (releases/latest/download/<name>): unbrowse.ai and the READMEs link
+          # these, so a link never names a build that stops being the newest one, and never rots into an older release.
           cp "Unbrowse-$VERSION-macos-arm64.dmg" "Unbrowse-macos-arm64.dmg"
+          cp "Unbrowse-$VERSION-windows-x64-setup.exe" "Unbrowse-windows-x64-setup.exe"
+          cp "unbrowse_${VERSION}_amd64.deb" "unbrowse_amd64.deb"
+          cp "unbrowse_${VERSION}_arm64.deb" "unbrowse_arm64.deb"
           sha256sum -- * > SHA256SUMS
           # The browser's npm postinstall installs a machine's browser only when its hash is listed here.
           for p in darwin-arm64 linux-x64 linux-arm64 win32-x64.exe; do
             grep -q "  agent-browser-$p\$" SHA256SUMS || { echo "::error::SHA256SUMS lists no agent-browser-$p"; exit 1; }
           done
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          **On a Mac, download the disk image:** [\`Unbrowse-macos-arm64.dmg\`](https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/Unbrowse-macos-arm64.dmg)
-          for Apple silicon (there is no Intel Mac build). Open it and drag Unbrowse onto Applications: the app holds the window, the node, \`unb\` and the
-          browser program the node fetches when a goal first needs it. $MAC_TRUST
+          **Download the app**, the newest release's files at the names that stay
+          (\`releases/latest/download/…\`, which is what unbrowse.ai and the READMEs link):
+          - **Mac** (Apple silicon; there is no Intel Mac build): [\`Unbrowse-macos-arm64.dmg\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/Unbrowse-macos-arm64.dmg).
+            Open it and drag Unbrowse onto Applications. $MAC_TRUST
+          - **Windows** (x64): [\`Unbrowse-windows-x64-setup.exe\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/Unbrowse-windows-x64-setup.exe).
+            It installs for your user alone, with no administrator prompt, and opens Unbrowse when it finishes.
+          - **Linux** (Debian, Ubuntu): [\`unbrowse_amd64.deb\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/unbrowse_amd64.deb)
+            or [\`unbrowse_arm64.deb\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/unbrowse_arm64.deb):
+            \`sudo apt install ./unbrowse_amd64.deb\`, then Unbrowse in your apps menu.
+
+          Each installer holds the window, the node, \`unb\` and the browser program the node fetches when a goal first
+          needs it. The versioned copy of every file is below, with its SHA-256.
 
           **\`unbrowse\`**, the app, the node, the agent skill and the client in one package:
           \`npm install -g unbrowse\` (or \`pip install unbrowse-$VERSION-py3-none-<your machine>.whl\` from below), then
@@ -819,13 +918,14 @@ jobs:
           \`unbrowse browser fetch off\` stops the node fetching them itself.
 
           **The programs alone**, for each machine:
-          - macOS: \`Unbrowse-$VERSION-macos-<arch>.dmg\` is the disk image above, \`Unbrowse-$VERSION-macos-<arch>.zip\` the
+          - macOS: \`Unbrowse-$VERSION-macos-<arch>.dmg\` is the disk image, \`Unbrowse-$VERSION-macos-<arch>.zip\` the
             same app in a zip, and \`unbrowse-$VERSION-macos-<arch>.tar.gz\` the node, \`unb\` and the browser without the
             window.
-          - Linux: \`unbrowse-$VERSION-linux-<arch>.tar.gz\`, the window, the node, \`unb\` and the browser in one folder.
-            The window needs GTK 4 (or 3); on a machine without a desktop the node keeps its key in
-            \`~/.unbrowse/root.key\`, readable by its user alone.
-          - Windows: \`unbrowse-$VERSION-windows-x64.zip\`, the same four programs (\`.exe\`).
+          - Linux: \`unbrowse_${VERSION}_<arch>.deb\` is the installer, \`unbrowse-$VERSION-linux-<arch>.tar.gz\` the
+            window, the node, \`unb\` and the browser in one folder. The window needs GTK 4 (or 3); on a machine without a
+            desktop the node keeps its key in \`~/.unbrowse/root.key\`, readable by its user alone.
+          - Windows: \`Unbrowse-$VERSION-windows-x64-setup.exe\` is the installer, \`unbrowse-$VERSION-windows-x64.zip\` the
+            same four programs (\`.exe\`).
 
           The node browses in Chrome or another Chromium browser on the machine, and downloads Chrome for Testing when a
           goal first needs a browser and there's none. It needs Foundry's Anvil (\`foundryup\`).
@@ -849,7 +949,7 @@ jobs:
   # no update metadata to publish.
   npm:
     name: Publish to npm
-    needs: [version, sdks, platforms, sign-updates, pack-updates, sign-artifacts]
+    needs: [version, sdks, platforms, installer-device-test, sign-updates, pack-updates, sign-artifacts]
     if: ${{ !cancelled() && !failure() && needs.version.outputs.version != '' && inputs.dry_run != true }}
     runs-on: ubuntu-24.04
     environment: release

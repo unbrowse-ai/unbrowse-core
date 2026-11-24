@@ -30,6 +30,13 @@ concurrency:
 
 permissions: {}
 
+# The switch between the CLIs that ask the model, carried to every step: agent_cli.py reads it, so the CLI this
+# repository's variables name is the one that runs. Without it the wrapper falls back to claude — which is how the
+# switch was flipped in the variables but never reached a single job (24 Nov 2026).
+env:
+  AGENT_CLI: ${{ vars.AGENT_CLI }}
+  AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+
 jobs:
   place:
     name: Where the agent jobs run
@@ -104,6 +111,12 @@ jobs:
           # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
           .github/tools/claude-cli/node_modules/.bin/claude --version
+      # The model CLI, when the switch is on opencode: same runner, installed locally, on this job's path.
+      - name: The model CLI (opencode)
+        if: vars.AGENT_CLI == 'opencode'
+        run: |
+          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
+          echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         id: credential
         if: steps.plan.outputs.act == 'true'
@@ -119,6 +132,7 @@ jobs:
         id: claude
         if: steps.plan.outputs.act == 'true'
         env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           PROMPT: >-
@@ -135,7 +149,7 @@ jobs:
             what failed (quote the log line), the cause, what you changed and why it fixes the cause, which test
             covers it (add one that fails without your fix where none does), and anything you could not decide.
         run: |
-          "$GITHUB_WORKSPACE/.github/tools/claude-cli/node_modules/.bin/claude" -p "$PROMPT" --output-format stream-json --verbose \
+          "$GITHUB_WORKSPACE/.github/scripts/agent_cli.py" -p "$PROMPT" --output-format stream-json --verbose \
             --setting-sources project \
             --tools Read,Edit,Write,Glob,Grep \
             --allowedTools "Read,Edit,Write,Glob,Grep" \
@@ -192,5 +206,5 @@ jobs:
             [ -f .autofix/run.md ] && cat .autofix/run.md
             echo
             echo "Asked: $ACT; guard: $GUARD"
-            [ -f .autofix/summary.md ] && { echo; cat .autofix/summary.md; }
+            if [ -f .autofix/summary.md ]; then echo; cat .autofix/summary.md; fi
           } >> "$GITHUB_STEP_SUMMARY"

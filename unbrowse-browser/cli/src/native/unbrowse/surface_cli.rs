@@ -112,7 +112,13 @@ impl Daemon {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        // Most commands never read stdin, and one that exits first closes the pipe: that is the command's
+        // answer, not a failure to feed it.
+        let mut input = child.stdin.take().unwrap();
+        if let Err(e) = input.write_all(stdin.as_bytes()) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "writing stdin: {e}");
+        }
+        drop(input);
         child.wait_with_output().unwrap()
     }
 
@@ -131,6 +137,15 @@ impl Daemon {
             .unwrap_or_else(|e| panic!("{tool}: {e}: {output:?}"));
         (sent, result)
     }
+}
+
+#[test]
+fn a_command_that_exits_before_reading_its_stdin_still_gives_its_answer() {
+    let daemon = Daemon::start();
+    let unread = "x".repeat(4 << 20);
+    let output = daemon.run(&["--version"], &unread);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!output.stdout.is_empty(), "{output:?}");
 }
 
 fn without_id(mut command: Value) -> Value {

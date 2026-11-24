@@ -15,7 +15,7 @@ In Codex, the Unbrowse plugin (or `integrations/codex/install.sh`) adds the node
 `unbrowse mcp` command (`npm install -g unbrowse`), which reaches the node at `UNBROWSE_NODE` (default
 `http://127.0.0.1:7788`). It reads your key's token from `UNBROWSE_AGENT_TOKEN` and signs each request with it, never
 sending it, so the token must be set where Codex starts. `unbrowse agent token` prints the token of the key the node made on its
-first run; the owner makes another with `unbrowse agent new <name>` or in the app (Money, Add agent):
+first run; the owner makes another with `unbrowse agent new <name>` or in the app (Agents, Add agent):
 
 ```sh
 export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"

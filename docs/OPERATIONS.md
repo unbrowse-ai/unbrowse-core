@@ -62,13 +62,13 @@ and reads one more, `MACOS_NOTARIZED` (`true` changes the release notes' Mac tex
 
 | Variable | Set now (read 30 Oct 2026) | What it should be |
 |---|---|---|
-| `UNBROWSE_SITE` | `https://unbrowse-landing.lewis-6d8.workers.dev` | the landing site, until it serves at unbrowse.ai (§5) |
+| `UNBROWSE_SITE` | the landing Worker's `workers.dev` address | the landing site, until it serves at unbrowse.ai (§5) |
 | `UNBROWSE_DEFAULT_CHAIN` | unset: releases now start on `arc-testnet`, the workflow's fallback | unset or `arc-testnet` for the testnet launch, `arc-mainnet` for mainnet |
 | `UNBROWSE_SHARE_DEFAULT` | unset, so `used` | `used` unless decided otherwise |
 
 ```sh
 gh variable set UNBROWSE_DEFAULT_CHAIN --repo unbrowse-ai/unbrowse-core --body arc-testnet
-gh variable set UNBROWSE_SITE --repo unbrowse-ai/unbrowse-core --body https://unbrowse-landing.lewis-6d8.workers.dev
+gh variable set UNBROWSE_SITE --repo unbrowse-ai/unbrowse-core --body "https://unbrowse-landing.<account>.workers.dev"
 gh variable list --repo unbrowse-ai/unbrowse-core
 ```
 
@@ -150,16 +150,26 @@ the folder is absent.
 | `version` | `blacksmith-2vcpu-ubuntu-2404` | the ref's version and channel, and that npm has every package a release publishes and not yet this version (`npm-preflight.mjs`), so a missing package or a spent version stops the run before anything is built |
 | `programs` | darwin-arm64 `blacksmith-6vcpu-macos-15` (there is no Intel Mac build since 22 November 2026, UNB-224); linux-x64 `blacksmith-4vcpu-ubuntu-2204`; linux-arm64 `blacksmith-4vcpu-ubuntu-2204-arm`; win32-x64 `blacksmith-4vcpu-windows-2025` | `UNBROWSE_RELEASE=1 cargo build --release --locked --bin unbrowse-node --bin unb`, the UI (`bun run build`), the window (`zig build`), the Mac app and dmg, a smoke test |
 | `sdks` | `blacksmith-2vcpu-ubuntu-2404` | signs `manifest.json` (checked against `update.rs`'s key), packs the npm packages and Python wheels (a prerelease's in PEP 440's form, `13.19.0rc7`, `13.20.0.dev9`), and but for staging writes and signs the update metadata (`updates.mjs release`), checked against the root nodes trust |
+| `installers` | `blacksmith-2vcpu-ubuntu-2404` | a production release's, and a dry run's: the Windows setup and the Linux packages, packed from the archives `programs` made (`package-windows-installer.sh`, `package-linux-deb.sh`), and each file's hash recorded |
+| `installer-device-test` | a fresh Mac, Windows machine and Ubuntu (`installers-device-test.yml`) | each installer installed and opened as a person does, the node it starts answering MCP (`DEVICE_TEST_OK`); npm publishes nothing until all three pass |
 | `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>`, then `unbrowse`, under the ref's dist-tag, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has with the same bytes is skipped, so a rerun finishes the job, and one it has with other bytes fails the run |
-| `release` | `blacksmith-2vcpu-ubuntu-2404` | a tag's alone, last, once npm has everything: `gh release create v$VERSION --verify-tag --latest`, with `SHA256SUMS` and stable-named dmgs (`releases/latest/download/Unbrowse-macos-<arch>.dmg`) |
+| `release` | `blacksmith-2vcpu-ubuntu-2404` | a tag's alone, last, once npm has everything: `gh release create v$VERSION --verify-tag --latest`, with `SHA256SUMS` and every installer at a name that stays (`releases/latest/download/{Unbrowse-macos-arm64.dmg,Unbrowse-windows-x64-setup.exe,unbrowse_amd64.deb,unbrowse_arm64.deb}`) |
+
+**One release is the whole download page.** A production release carries the Mac disk image, the Windows setup and the
+Linux packages, and the site, the README and the SDKs link the names that stay (`releases/latest/download/…`), so a
+download link never names a build that stops being the newest one. There is no second, installer-only family of
+releases to keep in step with it, and no draft to publish by hand: a branch that needs the installers proven before a
+tag runs `release.yml` with `dry_run` on its release branch (`gh workflow run release.yml --ref release/X.Y -f
+dry_run=true`), which packs them, installs all three on fresh machines, and publishes nothing.
 
 **Every published file is the one its job made.** The job that makes a file records its SHA-256 as a job output, which
 no later job can change (`artifact-hashes.py record-files`): `platforms` records each program archive, disk image and
-browser program before `sdks` runs any third-party build code, `sdks` records every file it hands on (the sdist and the
-manifest too), and `pack-updates` records `@unbrowse/updates`. `npm` and `release` publish a folder only when its files
-are exactly those, byte for byte (`verify-files`); an artifact replaced in between, or a file nobody recorded, stops the
-run. Packages are also checked against the release-signed inventory (`verify-artifact-manifest.mjs`), and the Python
-build tools are installed from hashes (`.github/scripts/requirements-release.txt`, `pip --require-hashes`).
+browser program before `sdks` runs any third-party build code, `installers` records the Windows setup and the Linux
+packages, `sdks` records every file it hands on (the sdist and the manifest too), and `pack-updates` records
+`@unbrowse/updates`. `npm` and `release` publish a folder only when its files are exactly those, byte for byte
+(`verify-files`); an artifact replaced in between, or a file nobody recorded, stops the run. Packages are also checked
+against the release-signed inventory (`verify-artifact-manifest.mjs`), and the Python build tools are installed from
+hashes (`.github/scripts/requirements-release.txt`, `pip --require-hashes`).
 
 **When a run stops part way.** The GitHub release is the last thing a run makes, so it never names a release npm
 doesn't have, and the run is red.
@@ -380,10 +390,10 @@ read instead from `~/.unbrowse/networks/<name>.json` when that exists (`chain::n
 |---|---|---|
 | `chain_id` | 5042002 | 5042 |
 | `registry_from` (the block ERC-8004 registrations are read from) | 69,700,000 | 28,500,000 |
-| `deployment` | the route-coin set, deployed 18 November 2026 from block 72,792,533 (Settlement `0x2043…1ca5`, test UNB `0x577e…c9d0`, stand-in pool `0xb680…5b13` seeded with 5 USDC and 370,000 UNB); the one before route coins (Settlement `0xdb93…272f`) is no longer read | `null` |
+| `deployment` | the route-coin set, deployed 18 November 2026 from block 72,792,533 (Settlement `0x2043…1ca5`, test UNB `0x577e…c9d0`, stand-in pool `0xb680…5b13` seeded with 5 USDC and 370,000 UNB); the one before route coins (Settlement `0xdb93…272f`) is no longer read | deployed 23 November 2026 in blocks 32,740,267 to 32,740,301 (Settlement `0xfcfd…8d4d` on UNB's v4 pool through the adapter `0xeeac…85db`); every address and deploy transaction is in [Arc mainnet's deployment](#arc-mainnets-deployment) |
 | `existing.usdc` | Arc's USDC, `0x3600…0000` | Arc's USDC, `0x3600…0000` |
-| `existing.unb` | `null`: the deploy makes a test UNB | `null`: named on the deploying machine with `UNBROWSE_ARC_MAINNET_UNB` |
-| `existing.pool` | `null`: the deploy makes a stand-in pool | `null`: the same |
+| `existing.unb` | `null`: the deploy makes a test UNB | UNB `0x1232…AE2C`, as the deploy wrote it (named on the deploying machine with `UNBROWSE_ARC_MAINNET_UNB`) |
+| `existing.pool` | `null`: the deploy makes a stand-in pool | `null`: UNB trades in a v4 pool, which has no address of its own |
 
 Until `deployment` is filled, a node on that network runs its identity and the peer network, and Settlement calls
 say it isn't deployed. A node also refuses a deployment whose code on the chain isn't its own ("update the node",
@@ -409,7 +419,7 @@ from a day is accepted, since nothing on chain corrects for it. The owner's numb
 | Network | `epoch_blocks` | From |
 |---|---|---|
 | arc-testnet | 170,000 | about 0.507 s a block, measured 1 to 6 November 2026 (issue #199) |
-| arc-mainnet | not set | measured for a week before its deploy, then set in `arc-mainnet.json` |
+| arc-mainnet | 170,400 | 170,448 blocks a day, measured over the 1.2 million blocks to 32,653,608 (16 to 23 November 2026) |
 
 Nothing can change it afterwards, and a node refuses a deployment whose `epochBlocks()` isn't the file's. If the chain's block time later moves, every epoch moves with it:
 blocks made faster shorten the escrow wait and the withdrawal and claim windows in proportion, until a new deployment.
@@ -427,7 +437,8 @@ needs no running node. It refuses:
   the key would take the nonce Settlement is to go at (`chain::key_is_quiet`);
 - when the RPC's chain id isn't the network's (`check_rpc`);
 - when the network file already names a Settlement with code on chain ("a second deployment would split the network");
-- when the key holds less gas than 16,000,000 at twice the gas price (0.80 USDC at 25 gwei);
+- when the key holds less gas than 45,000,000 at twice the gas price (`DEPLOY_GAS` in `chain/gas.rs`: 2.25 USDC at
+  25 gwei; the mainnet deploy then spent 0.47 USDC);
 - when a contract the file names has no code, a named pool's tokens differ from the named ones, or a named UNB isn't
   18 decimals;
 - when a stand-in pool would sit beside a token the network names and no `--pool` seed is given;
@@ -469,7 +480,7 @@ unbrowse-node chain arc-testnet       # or run the next line with UNBROWSE_CHAIN
 unbrowse-node chain deploy --pool 1000 1000
 ```
 
-The deployer needs the gas (0.80 USDC at 25 gwei) plus the pool's USDC seed. The test UNB is minted for the seed, and
+The deployer needs the gas (2.25 USDC at 25 gwei to pass the check above) plus the pool's USDC seed. The test UNB is minted for the seed, and
 the deployer owns its faucet.
 
 ### Arc mainnet
@@ -507,7 +518,32 @@ claim goes on without the swap and no USDC is lost, but no swap goes through unt
 against a buy on a fork right before deploying. For a pool that already speaks `IUnbPool`, name it with
 `UNBROWSE_ARC_MAINNET_POOL` instead.
 
-The deployer needs real USDC for the gas. Nothing is minted or seeded. Mainnet is not deployed yet.
+The deployer needs real USDC for the gas. Nothing is minted or seeded.
+
+#### Arc mainnet's deployment
+
+Deployed 23 November 2026 (about 14:00 UTC) by `0x9879A80c063eC4D0CEadA3225f865867b8462bEf` with the node built
+from staging `47a2c8a1` (its `unbrowse-settlement/` is the same as staging `c1262e86`), after a rehearsal on a fork
+of Arc mainnet with the same key and values. Values: UNB `0x12329F0D6E930CB6266B91E4A94a9b990E00AE2C`, v4 PoolManager
+`0x8366a39CC670B4001A1121B8F6A443A643e40951`, hook `0x05e803544851e2c9aB0157360173B047EB5820CC`, fee `0x800000`, tick
+spacing 200, buy fee 500 bps (the hook's 400 plus its base 100, read from the hook that day), LP fee 0, fee recipient
+the Safe `0x9F3b4e0bc5fA502F107b0274010f8BC998218E8c`, `epoch_blocks` 170,400, escrow wait 14 epochs. Seven
+transactions, all succeeded, 0.4697 USDC of gas in all:
+
+| Nonce | Contract | Address | Deploy transaction | Block |
+|---|---|---|---|---|
+| 0 | `V4UnbPool` (the adapter over UNB's v4 pool; `pool` in the file) | `0xeeac1d470b2ca72c7c5eeb539e03129bf98685db` | `0x5d60716e3751a0a579c200d0440c9dd5d71ea8a091f1c0a488e167db9d91ae8d` | 32,740,267 |
+| 1 | `Domains` (domain proofs) | `0x21d9788308222107aa35996a5e99f837a13ad39e` | `0x7fcd3c30074fe39f3de4a1b19a53bb8705331693ba54f8459fc09b31f64e9e02` | 32,740,274 |
+| 1 | DNSSEC verifier, made by `Domains`' constructor | `0xbd372b9c952fded4076e76003455ed9dc691901e` | the same as nonce 1 | 32,740,274 |
+| 2 | `RouteCoins` | `0xdb4573b4e0a046da2476cbd13fdd235218514b3c` | `0x4abb501aa49494510481932a953bf7f815c205c442a233f743989edbac5dcc4b` | 32,740,280 |
+| 2 | route-coin implementation, made by `RouteCoins`' constructor | `0x75b87ec8feb7d13feda95fc21f6f15b8429daec9` | the same as nonce 2 | 32,740,280 |
+| 3 | `CoinStakes` | `0x96a66af09501be6fe3cd609e02237864a8b2d6ce` | `0x8cec17d9e68c546bbf3286994aa1be31a0dfc07d1bd52ba5a7328af7df850950` | 32,740,285 |
+| 4 | `CoinFetch` | `0x401a3c751a930183e4a05f8fdd8bfb8169131c73` | `0xd69580bd2a4532784a259de7dc571f4877f6e57c52ffe7eb21fb6512c00bf2f4` | 32,740,290 |
+| 5 | `CoinBounties` | `0x464d60e167c4f6cf39476958e2ec4ccfb3d1bb7b` | `0x222d8f87355113174050f1c9c810bc06ce5d6c347acf64fab49f0f099950e9a1` | 32,740,295 |
+| 6 | `LeanSettlement` | `0xfcfd324306e96168d3d1273715580360166b8d4d` | `0x36b3015d7069f87cfba4f4f537be312cd10f681c4eb32a995613b7991bbe0037` | 32,740,301 |
+
+The deployment is in [`arc-mainnet.json`](../unbrowse-node/app/networks/arc-mainnet.json); nodes on mainnet use it
+from the first release that carries that file (§9).
 
 There is no account contract to deploy (spec §76). Settlement, the coin contracts and the domain proofs name each other
 in their constructors, so their addresses follow the deployer's nonce, not Arc's CREATE2 factory. The network file's
@@ -567,7 +603,7 @@ fund it on each network and watch its balance (§8). Arc testnet's was first fun
 ## 5. The landing site
 
 The site (unbrowse-landing) is a Cloudflare Worker with static assets, served at
-`https://unbrowse-landing.lewis-6d8.workers.dev` (`workers_dev: true`, and no `routes`). unbrowse.ai is still the
+its `workers.dev` address (`workers_dev: true`, and no `routes`). unbrowse.ai is still the
 centralised app, another worker, so this site takes no route there, and a test checks it (`test/worker.test.mjs`).
 Deploy with `npm run deploy` (build, then `wrangler deploy`). The worker answers `/link/`'s relay, `/t` and `/e`; its
 README has each. It pays no one.
@@ -603,7 +639,7 @@ Leave the centralised app's own routes on the zone alone.
 
 Every workflow is in [`.github/workflows/`](../.github/workflows), and runs on Blacksmith's runners except the two
 jobs that can't. The agent jobs (a model, a simulated user or the task bank: Claude QA, the MCP check, skill
-triggers, the gate bank and its slice, Bank, Claude review, SDK polish) may run on Lewis's own runners instead: see
+triggers, the gate bank and its slice, Bank, Code review, PR Steward, SDK polish) may run on Lewis's own runners instead: see
 **Agent jobs on Lewis's runners** below.
 
 | Workflow | Trigger | Jobs and runners |
@@ -615,7 +651,10 @@ triggers, the gate bank and its slice, Bank, Claude review, SDK polish) may run 
 | `gate-bank.yml` (Gate bank) | called by QA (qa.yml) on every push to `staging` and `main` (the six-task slice, in QA's report; not again for a push to staging whose tree already passed it on its pull request), nightly on staging and every push to `release/**` (the whole bank), by hand | the task gate's bank through a scratch node's MCP, a model as client and judge, on `blacksmith-6vcpu-macos-latest`; no pull request starts it (it holds a model credential); keeps `gate-bank-<scope>-<tree>` |
 | `promotion-gate.yml` (Promotion gate) | pull requests, pushes to `staging` and `release/**` | the gate's own tests and its refusal of staging as measured on 17 Nov 2026; on a pull request into `main`, the gate's verdict on the release branch's tree |
 | `qa.yml` | nightly on staging, by hand | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
-| `claude-review.yml` | pushes to `staging`, by hand | placed (below); comments on the merged pull request |
+| `pr-signal.yml` (PR signal, no credential) | every pull request event | one hosted job that says the pull request moved, so the agents that hold a key can start; no secret, no permission |
+| `opencode-review.yml` (Code review) | after `pr-signal`, by hand | placed (below); reviews the change, posts the findings inline, writes the `Code review` check; holds `OPENCODE_API_KEY` in the `opencode-review` environment |
+| `opencode-steward.yml` (PR Steward) | after CI, Coverage, the PR check or Code review, or by hand | placed (below); fixes what failed or what was found, one commit on the branch; holds `OPENCODE_API_KEY` in the `opencode-steward` environment |
+| `opencode-approvals.yml` (Claude Approvals) | every pull request event, every review, after Code review, by hand | reads `.claude/approvals.yml` and writes the `Claude Approvals` check; no secret. [CI-AGENTS.md](CI-AGENTS.md) |
 | `pr-closed.yml` | a pull request closes or merges | cancels that pull request's runs still waiting or running |
 
 **Agent jobs on Lewis's runners (UNB-166).** From 20 to 21 Nov 2026 every job ran on the local pool (four slots on

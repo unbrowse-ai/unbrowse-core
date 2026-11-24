@@ -774,6 +774,34 @@ impl Route {
                 crate::recipe::promote(&mut step.url, &mut step.body, &f.loc, &fixed);
             }
         }
+        // - a fixed value the graph says holds an input inside it (`held`: the caller's word written into a longer
+        //   value, as a search sends the address of the results page it opens) has the caller's word put where the
+        //   owner's stood at call time (`replay`): the owner's word is taken out of it here, a placeholder standing
+        //   where it stood, and the call puts the caller's there.
+        for step in r.graph.steps.iter_mut() {
+            let held: Vec<usize> = (0..step.held.len()).filter(|&i| step.held[i].inside.is_none() && own.iter().any(|(n, _)| *n == step.held[i].input)).collect();
+            for i in held {
+                let (loc, sits, mark) = (step.held[i].loc.clone(), step.held[i].sits.clone(), format!("{{{}}}", step.held[i].input));
+                let mut took = false;
+                for f in step.fields.iter_mut().filter(|f| f.loc == loc) {
+                    if let Class::Constant { value, .. } | Class::Unconfirmed { value } = &mut f.class {
+                        if value.contains(&sits) {
+                            *value = value.replace(&sits, &mark);
+                            took = true;
+                        }
+                    }
+                }
+                if let (Loc::Json(pointer), Some(unbrowse_learn::Body::Json { template, .. })) = (&loc, step.body.as_mut()) {
+                    if let Some(serde_json::Value::String(s)) = template.pointer_mut(pointer).filter(|v| v.as_str().is_some_and(|s| s.contains(&sits))) {
+                        *s = s.replace(&sits, &mark);
+                        took = true;
+                    }
+                }
+                if took {
+                    step.held[i].sits = mark;
+                }
+            }
+        }
         let carries = |text: &str| own.iter().find(|(_, v)| crate::recipe::still_carries(text, v)).map(|(n, _)| n.clone());
         if carries(&r.root).is_some() {
             let bare = r.root.split(['?', '#']).next().unwrap_or_default().to_string();
@@ -1475,6 +1503,13 @@ pub struct Settings {
     /// a node from before the choice reads as on; a new node's window sets it off as it first opens.
     #[serde(default)]
     pub advanced: Option<bool>,
+    /// The SHA-256 of the agent skill the install last put in place (`install::skill_hash`), and when it did: a version
+    /// carrying a different skill installs it again, once, and a machine whose owner has none installed says so. Written
+    /// by the node at start after the terms are accepted, by `unbrowse_setup`'s `tools` step, and by `unb install`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_at: Option<u64>,
     /// Whether the owner lets the node advertise itself and join the peer network, once the terms are acknowledged. On
     /// unless they turn it off (in the window, or `unbrowse-node network off`); a settings file from before this setting
     /// reads as on.
@@ -1841,6 +1876,8 @@ impl Default for Settings {
             private_network: false,
             terms_accepted: None,
             advanced: None,
+            tools_skill: None,
+            tools_at: None,
             peer_network: true,
             light: false,
             serve_kept: false,

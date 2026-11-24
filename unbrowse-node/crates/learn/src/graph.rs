@@ -641,9 +641,14 @@ impl Door {
         let gated = trace.exchanges.iter().find(|e| {
             let refused = e.is_refused() && e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site));
             let challenge = crate::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url);
-            (refused || challenge) && Door::kind_of(e).is_some()
+            (refused || challenge) && e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site))
         })?;
-        let kind = Door::kind_of(gated).or_else(|| trace.exchanges.iter().find_map(Door::kind_of))?;
+        // A check carries a vendor's mark or it doesn't. One that serves itself — a page that only runs its own code to
+        // let a caller in — has none, and is still a door: `Unknown`, earned by that code (`Earn::Recompute`, as the
+        // kind is not device-bound). A bare refusal carries no page to run, and stays the site's own answer.
+        let kind = Door::kind_of(gated)
+            .or_else(|| trace.exchanges.iter().find_map(Door::kind_of))
+            .or(if gated.is_refused() { None } else { Some(DoorKind::Unknown) })?;
         Some(Door { at: Some(gated.url.to_string()), ..Door::classified(trace, kind) })
     }
 
@@ -2005,6 +2010,11 @@ fn url_template(ex: &Exchange, fields: &[Field]) -> String {
                 )
         })
     };
+    // An address with no host and no path of pieces (`data:…`, which holds its own answer) is one opaque text: it has
+    // no place a caller fills, and rebuilt from a host and pieces it would be `data://`, its answer gone.
+    if ex.url.cannot_be_a_base() {
+        return ex.url.as_str().to_string();
+    }
     let mut url = format!("{}://{}", ex.url.scheme(), ex.url.host_str().unwrap_or_default());
     if let Some(port) = ex.url.port() {
         url.push_str(&format!(":{port}"));
@@ -3086,6 +3096,15 @@ mod page_read_tests {
             resource_type: Some(if mime.starts_with("text/html") { "Document" } else { "Fetch" }.into()),
             main_frame: None,
         }
+    }
+
+    /// A `data:` address a page's script fetched holds its own answer, and is kept whole: it has no host or pieces to
+    /// write it again from (rebuilt so, it was `data://`, its answer gone). An address with a host is written as before.
+    #[test]
+    fn an_address_with_no_host_is_kept_whole() {
+        let packed = "data:application/json;base64,eyJxIjoibGFtcCJ9";
+        assert_eq!(url_template(&ex("GET", packed, "application/json", r#"{"q":"lamp"}"#, None), &[]), packed);
+        assert_eq!(url_template(&ex("GET", "https://shop.example/api/items?page=2", "application/json", "{}", None), &[]), "https://shop.example/api/items?page=2");
     }
 
     /// A page read as text keeps the shape of the JSON script it carries: that shape is what tells a later page from a

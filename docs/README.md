@@ -54,6 +54,7 @@ code is what runs, and these docs describe the code.
 | | [MONEY.md](MONEY.md) | Every action that needs gas or tokens, measured; where a fee goes; paying its own way; decimals; known gaps |
 | **Operating** | [OPERATIONS.md](OPERATIONS.md) | The operator's runbook: build flags, releases, deploying a network, the landing site, CI, running a node as a service, go-live checklists |
 | | [TESTING.md](TESTING.md) | Every test suite and how to run it: cargo, the Anvil tests, forge and gas scripts, the SDKs, the UI, zig, the landing worker, the Antithesis harness |
+| | [CI-AGENTS.md](CI-AGENTS.md) | The three agents on a pull request, Claude Ship's, built on GitHub Actions and OpenCode with no Claude organization: what each may touch, when it runs, the knobs, the cost, and what is not built |
 
 ## Elsewhere in the repository
 
