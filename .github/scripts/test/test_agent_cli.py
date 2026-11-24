@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import stat
 import subprocess
 import sys
@@ -71,7 +72,7 @@ class OpencodeCarriesTheSameJob(unittest.TestCase):
             mcp = d / "mcp.json"
             mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": "/x/unb", "args": ["mcp"], "env": {"K": "V"}}}}))
             got = run(
-                {"AGENT_CLI": "opencode", "PATH": f"{d}:{os.environ['PATH']}", "GITHUB_WORKSPACE": str(d), "AGENT_MODEL": "opencode-go/deepseek-v4.1-flash"},
+                {"AGENT_CLI": "opencode", "PATH": f"{d}:{os.environ['PATH']}", "GITHUB_WORKSPACE": str(d), "AGENT_MODEL": "opencode-go/deepseek-v4-pro"},
                 ["-p", "review it", "--output-format", "json", "--strict-mcp-config", "--mcp-config", str(mcp),
                  "--tools", "Read,Grep", "--allowedTools", "Read,Grep", "--disallowedTools", "Bash,WebFetch",
                  "--max-turns", "40", "--max-budget-usd", "3", "--no-session-persistence", "--setting-sources", "project"],
@@ -80,7 +81,7 @@ class OpencodeCarriesTheSameJob(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             argv = (d / "argv.txt").read_text().split("\n")
             self.assertEqual(argv[:5], ["--standalone", "run", "--format", "json", "-m"])
-            self.assertEqual(argv[5], "opencode-go/deepseek-v4.1-flash")
+            self.assertEqual(argv[5], "opencode-go/deepseek-v4-pro")
             self.assertIn("--archived", argv)
             self.assertIn("review it", argv)
             self.assertNotIn("--auto", argv, "a permission map is given, so nothing is auto-approved")
@@ -276,10 +277,10 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
             self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
-            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--model", "anthropic/claude-x"], cwd=d)
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--model", "opencode-go/kimi-k3"], cwd=d)
             self.assertEqual(got.returncode, 0, got.stderr)
             argv = self.argv(d)
-            self.assertEqual(argv[argv.index("-m") + 1], "anthropic/claude-x")
+            self.assertEqual(argv[argv.index("-m") + 1], "opencode-go/kimi-k3")
 
     def test_the_system_prompt_reaches_the_model(self):
         with tempfile.TemporaryDirectory() as d:
@@ -423,6 +424,102 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
         self.assertEqual(got.returncode, 127, got.stderr)
         self.assertIn("tools/claude-cli", got.stderr, "the pinned CLI is named, not the wrapper")
         self.assertNotIn("RecursionError", got.stderr)
+
+
+class ClaudeNeverRunsThroughOpencode(unittest.TestCase):
+    """UNB-248. On 23-24 Nov 2026 the Claude CI account was out of quota and QA ran under opencode on a flash model
+    nobody chose for it, while the review workflows defaulted to Sonnet through opencode. Steve's rule: Claude models go
+    through Claude Code only. A Claude model is refused before opencode starts; any fallback is said in the log and in
+    the job summary."""
+
+    def env(self, d: pathlib.Path, **extra) -> dict:
+        return {"AGENT_CLI": "opencode", "PATH": f"{d}:{os.environ['PATH']}", "GITHUB_WORKSPACE": str(d),
+                "AGENT_MODEL": "", "GITHUB_STEP_SUMMARY": str(d / "summary.md"), **extra}
+
+    def opencode(self, d: pathlib.Path) -> None:
+        fake(d, "opencode", f'printf "%s\\n" "$@" > "{d / "argv.txt"}"\nprintf \'{{"type":"text","part":{{"text":"ok"}}}}\\n\'\n')
+
+    def model_run(self, d: pathlib.Path) -> str:
+        argv = (d / "argv.txt").read_text().split("\n")
+        return argv[argv.index("-m") + 1]
+
+    def summary(self, d: pathlib.Path) -> str:
+        return (d / "summary.md").read_text() if (d / "summary.md").exists() else ""
+
+    def test_a_claude_model_asked_for_is_refused_and_opencode_never_starts(self):
+        for model in ("anthropic/claude-sonnet-5-5", "opencode/claude-sonnet-5-5", "openrouter/anthropic/claude-x",
+                      "opencode/opus-5-5"):
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as d:
+                d = pathlib.Path(d)
+                self.opencode(d)
+                got = run(self.env(d), ["-p", "x", "--output-format", "json", "--model", model], cwd=d)
+                self.assertEqual(got.returncode, 2, got.stderr)
+                self.assertIn("::error::", got.stderr)
+                self.assertIn("Claude Code only", got.stderr)
+                self.assertFalse((d / "argv.txt").exists(), "opencode was started with a Claude model")
+
+    def test_a_claude_model_in_the_switch_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.opencode(d)
+            got = run(self.env(d, AGENT_MODEL="anthropic/claude-haiku-5-5"), ["-p", "x", "--model", "sonnet"], cwd=d)
+            self.assertEqual(got.returncode, 2, got.stderr)
+            self.assertIn("AGENT_MODEL", got.stderr)
+            self.assertFalse((d / "argv.txt").exists())
+
+    def test_no_switch_falls_back_to_a_model_that_is_not_flash_and_says_so(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.opencode(d)
+            got = run(self.env(d), ["-p", "x", "--output-format", "json"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(self.model_run(d), "opencode-go/deepseek-v4-pro")
+            self.assertNotIn("flash", self.model_run(d))
+            self.assertIn("::warning::agent_cli: AGENT_MODEL is not set: fell back", got.stderr)
+            self.assertIn("fell back to agent_cli.py's DEFAULT_MODEL opencode-go/deepseek-v4-pro", self.summary(d))
+            result = json.loads(got.stdout.strip().splitlines()[-1])
+            self.assertEqual(result["agent_cli"]["model"], "opencode-go/deepseek-v4-pro")
+            self.assertTrue(result["agent_cli"]["fallback"], "the answer carries the fallback too")
+
+    def test_a_claude_alias_swapped_for_the_switchs_model_is_said_in_the_log_and_the_summary(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.opencode(d)
+            got = run(self.env(d, AGENT_MODEL="opencode-go/deepseek-v4-pro"), ["-p", "x", "--model", "sonnet"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(self.model_run(d), "opencode-go/deepseek-v4-pro")
+            self.assertIn("--model sonnet is a Claude alias: opencode runs opencode-go/deepseek-v4-pro", got.stderr)
+            self.assertIn("--model sonnet is a Claude alias", self.summary(d))
+
+    def test_a_flash_model_is_named_as_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.opencode(d)
+            got = run(self.env(d, AGENT_MODEL="opencode-go/deepseek-v4.1-flash"), ["-p", "x"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertIn("opencode-go/deepseek-v4.1-flash (AGENT_MODEL) is a flash model", self.summary(d))
+
+    def test_the_model_a_workflow_runs_opencode_with_is_checked_the_same_way(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            got = run(self.env(d), ["--which-model", "opencode/claude-sonnet-5-5"])
+            self.assertEqual(got.returncode, 2, got.stderr)
+            self.assertEqual(got.stdout, "")
+            got = run(self.env(d), ["--which-model", "opencode-go/deepseek-v4-pro"])
+            self.assertEqual((got.returncode, got.stdout.strip()), (0, "opencode-go/deepseek-v4-pro"), got.stderr)
+            got = run(self.env(d), ["--which-model", ""])
+            self.assertEqual((got.returncode, got.stdout.strip()), (0, "opencode-go/deepseek-v4-pro"), got.stderr)
+            self.assertIn("fell back", got.stderr)
+
+    def test_no_workflow_runs_a_claude_model_through_opencode(self):
+        """opencode-review.yml and opencode-steward.yml defaulted to opencode/claude-sonnet-5-5 (UNB-248)."""
+        root = HERE.parent.parent / "workflows"
+        for name in ("opencode-review.yml", "opencode-steward.yml"):
+            text = (root / name).read_text()
+            with self.subTest(workflow=name):
+                found = re.search(r"\|\|\s*'[^']*(claude|sonnet|opus|haiku|anthropic)[^']*'", text.lower())
+                self.assertIsNone(found, f"a Claude model as the default for an opencode run: {found and found[0]}")
+                self.assertIn("agent_cli.py --which-model", text, "the model is checked before opencode runs")
 
 
 if __name__ == "__main__":
