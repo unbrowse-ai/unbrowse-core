@@ -5874,8 +5874,8 @@ fn a_route_tool_answers_as_unbrowse_call_and_is_listed_only_to_the_session_that_
 }
 
 // Steve QA 2026-11-24 (UNB-300): `{session}` in answers and route details where nothing of the session stood. Each test
-// below fails on staging 6443f61 and is held expected-to-fail (`should_panic` on "UNB-300") until the mask is fixed: a
-// fix makes it stop panicking, and the test then fails until its `should_panic` is removed.
+// below failed on staging f2eb676ff (held expected-to-fail there) and passes since the mask reads the request's own
+// address, a name written in camel case and a pick from a listed choice as what they are.
 
 fn walk_exchange(url: &str, headers: Vec<(&str, &str)>, answer: Value) -> unbrowse_learn::trace::Exchange {
     unbrowse_learn::trace::Exchange {
@@ -5896,7 +5896,6 @@ fn walk_exchange(url: &str, headers: Vec<(&str, &str)>, answer: Value) -> unbrow
 /// however token-shaped they read (`Host: uj5wyc0l7x-dsn.algolia.net`, `:path: /?operationName=…`). Steve saw a Hacker
 /// News search route whose site read `{session}`, and an IMDb route whose path did; release v13.18.1 said both.
 #[test]
-#[should_panic(expected = "UNB-300")]
 fn steve_qa_a_routes_site_and_path_are_never_said_as_the_session() {
     let home = store::scratch_home("steve-qa-host");
     let (rt, node, agent) = agent_node(&home);
@@ -5914,7 +5913,6 @@ fn steve_qa_a_routes_site_and_path_are_never_said_as_the_session() {
 /// written by a person, not minted for a visitor, even when the page answered it and then sent it back. Steve saw an
 /// IMDb route whose operation names all read `{session}`; an npm README read `document.{session}('root')`.
 #[test]
-#[should_panic(expected = "UNB-300")]
 fn steve_qa_a_camel_case_name_the_page_sent_back_is_never_said_as_the_session() {
     let home = store::scratch_home("steve-qa-camel");
     let (rt, node, agent) = agent_node(&home);
@@ -5934,7 +5932,6 @@ fn steve_qa_a_camel_case_name_the_page_sent_back_is_never_said_as_the_session() 
 /// pick, not a credential: every visitor who searches the same place gets the same id. Steve saw Airbnb answers whose
 /// links read `place_id={session}` on staging (the Google place id of Osaka, from the site's own suggestions).
 #[test]
-#[should_panic(expected = "UNB-300")]
 fn steve_qa_a_place_id_the_site_listed_is_never_said_as_the_session() {
     let home = store::scratch_home("steve-qa-place");
     let (rt, node, agent) = agent_node(&home);
