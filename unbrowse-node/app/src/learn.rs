@@ -5277,7 +5277,7 @@ pub(crate) fn stood_in_the_way(trace: &Trace, url: &str, why: Unlearned) -> Unle
             && unbrowse_learn::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url)
     });
     // A page that called its own site answered with something: that is a page to drive, however little it draws.
-    let made_a_call = trace.exchanges.iter().any(|e| !e.is_main_document() && on_site(e) && e.own_json().is_some());
+    let made_a_call = trace.answered_a_call(&site);
     let ended = trace.exchanges.iter().rposition(|e| e.is_main_document() && (on_site(e) || e.main_frame == Some(true)));
     let says_the_ask = url::Url::parse(url).ok().is_some_and(|asked| {
         let asked: Vec<String> = unbrowse_learn::trace::asked_pairs(&asked).into_iter().map(|(_, v)| v.to_lowercase()).filter(|v| v.chars().count() > 2).collect();
