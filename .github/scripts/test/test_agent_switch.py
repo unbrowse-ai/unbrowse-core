@@ -63,25 +63,43 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 if OPENCODE_PIN in run:
                     self.assertIn("AGENT_CLI", env, f"{path.name}: job {job} installs opencode but never carries the switch")
 
-    def test_the_gate_banks_runs_exec_the_wrapper_when_the_switch_is_on(self):
-        """The bank's `.args` files are Claude argv, exec'd against CLAUDE_BIN by hand: with opencode on, that has to
-        be the wrapper, which translates the argv and answers in the stream run_gate.py reads."""
-        bank = load("gate-bank.yml")["jobs"]["bank"]
-        self.assertIn("agent_cli.py", bank["env"]["CLAUDE_BIN"])
-        self.assertIn("vars.AGENT_CLI == 'opencode'", bank["env"]["CLAUDE_BIN"])
-        self.assertIn("claude", bank["env"]["CLAUDE_BIN"], "the Claude side of the switch is kept")
+    def test_the_gate_banks_runs_exec_the_wrapper(self):
+        """The bank's `.args` files are Claude argv, exec'd against CLAUDE_BIN by hand: that has to be the wrapper,
+        which decides claude or opencode at run time and answers in the stream run_gate.py reads either way. The bank
+        is run from two places — gate-bank.yml's job and pr-agent-checks.yml's own slice copy — and both exec it."""
+        runners = 0
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for job, step, env in steps_of(yaml.safe_load(path.read_text()) or {}):
+                claude_bin = (yaml.safe_load(path.read_text()).get("jobs", {}).get(job) or {}).get("env", {}).get("CLAUDE_BIN")
+                if not claude_bin:
+                    continue
+                runners += 1
+                self.assertIn("agent_cli.py", str(claude_bin),
+                              f"{path.name}: job {job} execs a CLI no switch reaches")
+        self.assertGreater(runners, 0, "no job execs a CLAUDE_BIN any more; say why, not silence")
 
     def test_the_step_that_runs_the_banks_runs_holds_the_key_it_needs(self):
         """The clients and the judges are where the credential is; opencode authenticates with OPENCODE_API_KEY, and
         a run without it dies as 'no-route' before it says anything useful."""
-        for job, step, env in steps_of(load("gate-bank.yml")):
-            run = str(step.get("run") or "")
-            if "$CLAUDE_BIN" not in run and "run_gate.py" not in run:
-                continue
-            if step.get("env"):
-                self.assertIn("OPENCODE_API_KEY", step["env"],
-                              f"gate-bank.yml: job {job}, step {step.get('name')!r} runs the bank's CLI without the key")
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for job, step, env in steps_of(yaml.safe_load(path.read_text()) or {}):
+                run = str(step.get("run") or "")
+                if "$CLAUDE_BIN" not in run:
+                    continue
+                if step.get("env"):
+                    self.assertIn("OPENCODE_API_KEY", step["env"],
+                                  f"{path.name}: job {job}, step {step.get('name')!r} runs the bank's CLI without the key")
 
+    def test_a_model_session_keeps_the_words_of_one_that_dies(self):
+        """A session's stderr is the only place a CLI that died says why: 'Credit balance is too low' lived in the
+        QA artifacts, and the parallel session steps threw their stderr away, so a dead session left no words."""
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for job, step, env in steps_of(yaml.safe_load(path.read_text()) or {}):
+                run = str(step.get("run") or "")
+                if "agent_cli.py" not in run and '"$cli" -p' not in run:
+                    continue
+                self.assertNotIn("2>/dev/null", run,
+                                 f"{path.name}: job {job}, step {step.get('name')!r} throws away the model CLI's words")
 
 if __name__ == "__main__":
     unittest.main()
