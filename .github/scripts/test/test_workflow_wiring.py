@@ -1,0 +1,147 @@
+"""What a workflow job is handed is what it uses: the scripts it runs and the secrets it reads.
+
+Two ways a job runs with something missing and fails on it, both read from the workflow files themselves:
+
+- a step runs a script from the repository before any checkout put it there: a job starts with an empty work tree
+  (Code review 45318046756: "can't open file .github/scripts/review_plan.py");
+- a called workflow reads a secret its `workflow_call` never declared, or its caller never passed: it reads as empty,
+  with no error (QA 45316072080, the gate bank's slice: OPENCODE_API_KEY empty, nine tasks "error" in 0.7 s each).
+"""
+from __future__ import annotations
+
+import pathlib
+import re
+import unittest
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+WORKFLOWS = ROOT / ".github" / "workflows"
+
+# A script of the repository's that a step runs: `python3 .github/scripts/x.py`, `sh .github/qa/x.sh`,
+# `"$GITHUB_WORKSPACE/.github/scripts/x.py"`. A path in a comment, an echo or a heredoc is not a run.
+RUNS = re.compile(r"(?:^|[\s\"'/}])(\.github/(?:scripts|qa)/[\w./-]+\.(?:py|sh|mjs|js))")
+GIVEN = {"GITHUB_TOKEN"}
+
+
+def load(path: pathlib.Path) -> dict:
+    doc = yaml.safe_load(path.read_text()) or {}
+    # YAML reads a bare `on:` as True.
+    if True in doc and "on" not in doc:
+        doc["on"] = doc.pop(True)
+    return doc
+
+
+def run_lines(text: str) -> list[str]:
+    lines = []
+    for line in text.splitlines():
+        code = line.split(" #", 1)[0].strip()
+        if not code or code.startswith("#") or code.startswith("echo ") or code.startswith("printf "):
+            continue
+        lines.append(code)
+    return lines
+
+
+def scripts_run_before_a_checkout(doc: dict) -> list[str]:
+    problems = []
+    for name, job in (doc.get("jobs") or {}).items():
+        if "uses" in job:
+            continue
+        whole = False
+        sparse: set[str] = set()
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            uses = str(step.get("uses", ""))
+            if uses.startswith("actions/checkout@"):
+                w = step.get("with") or {}
+                if w.get("path"):
+                    continue
+                paths = w.get("sparse-checkout")
+                if paths:
+                    sparse |= {p.strip() for p in str(paths).split() if p.strip()}
+                else:
+                    whole = True
+                continue
+            if whole or "run" not in step or step.get("working-directory"):
+                continue
+            for line in run_lines(str(step["run"])):
+                for script in RUNS.findall(line):
+                    if not any(script == p or script.startswith(p.rstrip("/") + "/") for p in sparse):
+                        problems.append(f"job {name}: step {step.get('name') or step.get('id') or '?'} runs "
+                                        f"{script} before a checkout put it there")
+    return problems
+
+
+def secrets_read(node) -> set[str]:
+    return set(re.findall(r"secrets\.([A-Za-z_][A-Za-z0-9_]*)", yaml.safe_dump(node)))
+
+
+def called_secrets_unwired(called: dict[str, dict], callers: dict[str, dict]) -> list[str]:
+    problems = []
+    for file, doc in called.items():
+        call = (doc.get("on") or {}).get("workflow_call") or {}
+        declared = set((call.get("secrets") or {}).keys())
+        missing = secrets_read(doc.get("jobs") or {}) - declared - GIVEN
+        if missing:
+            problems.append(f"{file}: reads {sorted(missing)} that its workflow_call doesn't declare")
+        # A job held to the called workflow's own name (`github.workflow == 'Gate bank'`) never runs when it is called:
+        # its secrets are not the caller's to pass.
+        own = f"github.workflow == '{doc.get('name')}'"
+        needed = declared & set().union(*[secrets_read(j) for j in (doc.get("jobs") or {}).values()
+                                          if own not in " ".join(str(j.get("if", "")).split())] or [set()])
+        for caller, cdoc in callers.items():
+            for name, job in (cdoc.get("jobs") or {}).items():
+                if str(job.get("uses", "")) != f"./.github/workflows/{file}":
+                    continue
+                given = job.get("secrets")
+                if given == "inherit":
+                    continue
+                unpassed = needed - set((given or {}).keys()) - GIVEN
+                if unpassed:
+                    problems.append(f"{caller}: job {name} calls {file} without {sorted(unpassed)}")
+    return problems
+
+
+class WhatAJobIsHandedIsWhatItUses(unittest.TestCase):
+    def docs(self) -> dict[str, dict]:
+        return {p.name: load(p) for p in sorted(WORKFLOWS.glob("*.y*ml"))}
+
+    def test_no_step_runs_a_script_before_a_checkout_put_it_there(self):
+        for file, doc in self.docs().items():
+            with self.subTest(workflow=file):
+                self.assertEqual(scripts_run_before_a_checkout(doc), [])
+
+    def test_a_called_workflow_declares_every_secret_it_reads_and_its_callers_pass_them(self):
+        docs = self.docs()
+        called = {f: d for f, d in docs.items() if "workflow_call" in (d.get("on") or {})}
+        self.assertIn("gate-bank.yml", called)
+        self.assertEqual(called_secrets_unwired(called, docs), [])
+
+    def test_the_readers_catch_what_broke(self):
+        """Both readers, on the two workflows as they were when each failed."""
+        before_review = {"jobs": {"review": {"steps": [
+            {"id": "auth", "run": "echo ok"},
+            {"name": "The pull request to review", "run": "python3 -I .github/scripts/review_plan.py --run 1"},
+            {"uses": "actions/checkout@x", "with": {"ref": "staging"}},
+        ]}}}
+        self.assertEqual(len(scripts_run_before_a_checkout(before_review)), 1)
+        sparse_first = {"jobs": {"review": {"steps": [
+            {"uses": "actions/checkout@x", "with": {"sparse-checkout": ".github/scripts/review_plan.py"}},
+            {"run": "python3 -I .github/scripts/review_plan.py --run 1"},
+            {"run": "python3 -I .github/scripts/code_review.py"},
+        ]}}}
+        self.assertEqual(len(scripts_run_before_a_checkout(sparse_first)), 1, "a sparse checkout holds only its paths")
+        bank = {"on": {"workflow_call": {"secrets": {"ANTHROPIC_API_KEY": {"required": False}}}},
+                "jobs": {"run": {"steps": [{"env": {"K": "${{ secrets.OPENCODE_API_KEY }}",
+                                                    "A": "${{ secrets.ANTHROPIC_API_KEY }}"}}]}}}
+        qa = {"jobs": {"slice": {"uses": "./.github/workflows/gate-bank.yml",
+                                 "secrets": {"ANTHROPIC_API_KEY": "${{ secrets.ANTHROPIC_API_KEY }}"}}}}
+        self.assertEqual(len(called_secrets_unwired({"gate-bank.yml": bank}, {"qa.yml": qa})), 1)
+        bank["on"]["workflow_call"]["secrets"]["OPENCODE_API_KEY"] = {"required": False}
+        self.assertEqual(len(called_secrets_unwired({"gate-bank.yml": bank}, {"qa.yml": qa})), 1,
+                         "declared but not passed is still empty")
+
+
+if __name__ == "__main__":
+    unittest.main()
