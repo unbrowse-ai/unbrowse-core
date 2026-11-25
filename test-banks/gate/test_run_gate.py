@@ -368,6 +368,28 @@ class Phases(unittest.TestCase):
         self.assertIn("unbrowse_browse", run_gate.warm_browser([call("unbrowse_browse", '{"output":"done"}')]))
         self.assertIn("browser: true", run_gate.warm_browser([call("unbrowse_do", '{"how":"called","result":{"browser":true}}')]))
 
+    def test_a_long_warm_reply_that_used_the_browser_is_still_browsed(self):
+        # A fresh verifier of #935, 25 Nov 2026: the trace keeps 4000 characters of a reply and the node writes `browser`
+        # last, so a warm reply the size of booking.com's (about 6 KB) that used the browser was scored right.
+        data = [{"name": f"Hotel {i}", "price": "¥12,000", "link": f"https://example.com/h/{i}"} for i in range(120)]
+        reply = json.dumps({"how": "called", "route": {"id": "r1"}, "result": {"ok": True, "data": data, "browser": True}})
+        self.assertGreater(len(reply), 6000)
+        self.assertLess(reply.index('"browser"'), len(reply))
+        self.assertGreater(reply.index('"browser"'), 4000, "the fixture puts `browser` past the trace's cut")
+        stream = [json.dumps({"type": "assistant", "message": {"content": [
+                      {"type": "tool_use", "id": "t1", "name": "mcp__unbrowse__unbrowse_do", "input": {}}]}}),
+                  json.dumps({"type": "user", "message": {"content": [
+                      {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": reply}]}]}})]
+        calls, _, _ = run_gate.parse_stream(stream)
+        self.assertLessEqual(len(calls[0]["result"]), 4000, "the trace stays cut")
+        self.assertIn("browser: true", run_gate.warm_browser(calls))
+        hands = reply.replace('"browser": true', '"browser": false, "why": "the page needs clicks or typing"')
+        self.assertGreater(hands.index("needs clicks"), 4000)
+        stream[1] = stream[1].replace(json.dumps(reply)[1:-1], json.dumps(hands)[1:-1])
+        res = {"trace": run_gate.parse_stream(stream)[0], "answer": {"status": "answered"}, "final_text": "", "phase": "warm"}
+        run_gate.first_outcome(res)
+        self.assertTrue(res["needed_hands"], "read from the whole reply too")
+
     def test_a_right_warm_answer_the_route_did_not_give_is_warm_browsed(self):
         res = {"phase": "warm", "warm_browser": "unbrowse_do answered how=learned", "needed_hands": False}
         self.assertEqual(run_gate.judged_outcome(res, {"meets_check": True, "finished": True}, {}), "warm_browsed")
