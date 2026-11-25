@@ -642,9 +642,12 @@ jobs:
           # Each node's round: its cold asks one at a time (each learns alone), then its warm asks all at once (each asks a
           # route a cold ask just learned). The nodes run side by side. Lewis, 25 Nov 2026: "make it do cold calls in
           # sequence then warm calls in parallel".
+          # A client that ends non-zero (its alarm, a refused credential) is said and the round goes on: under the step's
+          # `bash -e` it would otherwise stop the round, skip its other asks and leave its node running.
           one() {
             perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
-              1200 "$CLAUDE_BIN" "$1" < /dev/null > "${1%.args}.out" 2> "${1%.args}.err"
+              1200 "$CLAUDE_BIN" "$1" < /dev/null > "${1%.args}.out" 2> "${1%.args}.err" \
+              || echo "::warning::the client on $1 exited $?: its result reads what it left"
           }
           r=0
           while [ -d "$GATE/runs/round-$r" ]; do
