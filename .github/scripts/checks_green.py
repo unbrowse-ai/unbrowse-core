@@ -38,7 +38,8 @@ REQUIRED = {
     "staging": (".github/workflows/ci.yml", ".github/workflows/qa.yml", ".github/workflows/coverage.yml",
                 ".github/workflows/promotion-gate.yml", ".github/workflows/fake-green-canary.yml"),
     "release": (".github/workflows/ci.yml", ".github/workflows/coverage.yml", ".github/workflows/gate-bank.yml",
-                ".github/workflows/promotion-gate.yml", ".github/workflows/fake-green-canary.yml"),
+                ".github/workflows/gate-1k.yml", ".github/workflows/promotion-gate.yml",
+                ".github/workflows/fake-green-canary.yml"),
     "main": (".github/workflows/ci.yml", ".github/workflows/qa.yml", ".github/workflows/fake-green-canary.yml"),
 }
 # A run may be rerun once for a failure that is not the change's (AGENTS.md, "Push, then watch the run"); a run rerun
