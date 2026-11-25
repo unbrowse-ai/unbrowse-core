@@ -150,6 +150,18 @@ all), and came back a week on.
 weeks. `arms` judges the site's hero test on the first good call: per arm (a tag ending in `-<one letter>`, so `hn-e`
 is arm `e`), installs, how many got a first good call within 7 days, and the same for `settled` installs, first seen 7
 or more days ago, whose window is over.
+**Our own installs are left out** of every question but `gate`, `ours` and `install` (UNB-303): the release train's
+gate, a source build (`0.x`; no release carries it), a node started with source tag `internal`, `dev`, `ci` or
+`test`, and whatever an admin put on the list. To list an install (a team member's node: `unbrowse-node telemetry`
+prints its id) or a version never offered to anyone (a device test build):
+
+```bash
+curl -X POST https://telemetry.unbrowse.ai/v1/ours -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"kind": "install", "value": "<32 hex>", "why": "Lewis Mac"}'      # DELETE with kind and value takes it off
+```
+
+`ours` answers what was left out in the last 30 days: installs and calls, by reason.
+
 `install` is the one question that takes a value: `GET /v1/stats/install?id=<install id>` (32 hex, checked, then bound
 as a value, never written into the SQL) answers one install's first and last seen hour, first source tag, first tool
 call, first good call, and its call counts. The site's `/admin` Journey reads it for a node whose owner signed in.

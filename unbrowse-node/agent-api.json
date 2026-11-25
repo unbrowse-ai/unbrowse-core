@@ -4354,6 +4354,9 @@
         "chain": {
           "type": "string"
         },
+        "chain_chosen": {
+          "type": "boolean"
+        },
         "max_fetch_usdc": {
           "type": "number"
         },
@@ -4421,6 +4424,7 @@
         "passkeys",
         "passkeys_never",
         "chain",
+        "chain_chosen",
         "max_fetch_usdc",
         "deposit_floor_usdc",
         "coin_dev_buy_bps",
@@ -9070,6 +9074,9 @@
               },
               "chain": {
                 "type": "string"
+              },
+              "chain_chosen": {
+                "type": "boolean"
               },
               "max_fetch_usdc": {
                 "type": "number"
