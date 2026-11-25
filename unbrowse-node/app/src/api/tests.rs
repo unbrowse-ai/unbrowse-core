@@ -4803,6 +4803,39 @@ fn a_warm_reply_is_judged_before_its_fields_are_projected() {
 }
 
 #[test]
+fn a_walk_and_its_replay_return_the_same_saved_records() {
+    let first = r#"{"items":[{"title":"Lamp","url":"/item/1"},{"title":"Desk","url":"/item/2"},{"title":"Chair","url":"/item/3"}]}"#;
+    let second = r#"{"items":[{"title":"Clock","url":"/item/4"},{"title":"Shelf","url":"/item/5"},{"title":"Rug","url":"/item/6"}]}"#;
+    let goal_text = "list saved items: each item's title and link";
+    let (home, rt, node, agent, port) = node_and_site("walked-saved-records", vec![(200, first)]);
+    let root = format!("http://127.0.0.1:{port}/saved");
+    let initial = format!("{root}?params=%7B%22count%22%3A3%7D");
+    let later = format!("{root}?params=%7B%22count%22%3A3%2C%22cursor%22%3A%22more%22%7D");
+    let graph = serde_json::from_value(json!({ "provisional": false, "steps": [{
+        "exchange": 0, "method": "GET", "status": 200, "url": initial, "fields": [], "needs_browser": false
+    }] })).unwrap();
+    let route = store::Route::from_graph("once".into(), goal_text.into(), root.clone(), graph).unwrap();
+    store::save_route(&route).unwrap();
+    let exchange = |url: &str, body: &str| unbrowse_learn::Exchange {
+        method: "GET".into(), url: url.parse().unwrap(), request_headers: Vec::new(), request_body: None,
+        status: 200, response_headers: Vec::new(), response_body: Some(body.into()), response_mime: "application/json".into(),
+        resource_type: Some("Fetch".into()), main_frame: Some(true),
+    };
+    let trace = unbrowse_learn::Trace { exchanges: vec![exchange(&initial, first), exchange(&later, second)], inputs: Vec::new() };
+    let given = HashMap::new();
+    let walked = crate::learn::confirm::walks_answer(&route, &trace, &given).unwrap();
+    let ask = Asked { url: &root, goal: goal_text, subject: &[], reworded: false, sibling: false, given: &given };
+    let cold = goal::take_the_walks_answer(&route, &given, &[], &walked, &ask, 42).unwrap();
+    assert_eq!(cold["browser"], true);
+    let next = DoBody { goal: goal_text.into(), url: root, inputs: given, session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let warm = rt.block_on(do_goal(&node, &agent, next)).unwrap();
+    assert_eq!(warm["result"]["browser"], false);
+    assert_eq!(cold["data"], warm["result"]["data"]);
+    assert_eq!(cold["data"]["items"][0]["title"], "Lamp");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn an_ask_for_each_record_uses_the_list_over_fields_in_the_response_wrapper() {
     let goal = "search results for lamps: each product's name, price and link";
     let data = json!({
