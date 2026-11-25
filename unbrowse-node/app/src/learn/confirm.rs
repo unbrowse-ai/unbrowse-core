@@ -1919,7 +1919,7 @@ mod tests {
     /// that made another call is not it, and with none the browse has no first walk to hold the second beside.
     #[test]
     fn the_first_walk_is_the_newest_other_walk_that_made_the_routes_call() {
-        let held = |trace: Trace, url: &str, age: u64| crate::learn::Walk { url: url.into(), trace, probes: Vec::new(), recording: None, at: std::time::Instant::now() - std::time::Duration::from_secs(age), addresses: None };
+        let held = |trace: Trace, url: &str, age: u64| crate::learn::Walk { url: url.into(), trace: trace.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now() - std::time::Duration::from_secs(age), addresses: None };
         let walks = Walks::default();
         walks.0.locked().insert("second".into(), held(walk("glass", true), "https://shop.example/search?q=glass", 1));
         assert!(first_walk(&walks, "second", "https://shop.example/search?q=glass", &route()).is_none(), "no other walk");

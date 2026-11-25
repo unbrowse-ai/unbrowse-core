@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -118,12 +119,12 @@ pub struct StorageSnapshot {
 /// One walk: what it asked and was answered, the code that ran, what the page stored, and what its sockets said.
 #[derive(Clone, Debug)]
 pub struct Recording {
-    pub trace: Trace,
+    pub trace: Arc<Trace>,
     pub scripts: Vec<Script>,
     pub storage: Vec<StorageSnapshot>,
     pub sockets: Vec<SocketEvent>,
     /// Each script's body, by hash, kept only when its bytes have the hash they were listed under.
-    bodies: BTreeMap<String, Vec<u8>>,
+    bodies: Arc<BTreeMap<String, Vec<u8>>>,
     /// Every request the log holds, in the order sent, with what sent it.
     sent: Vec<Sent>,
 }
@@ -187,8 +188,8 @@ impl Recording {
             let text = std::fs::read_to_string(&path).ok()?;
             return Self::from_log(&text).ok();
         }
-        let har = agent_browser_core::session::walk_har(capture_dir, session);
-        let trace = Trace::from_har(&har.to_string(), vec![]).ok()?;
+        let har = agent_browser_core::session::walk_har_from_lines(&lines);
+        let trace = Trace::from_har_value(har).ok()?;
         let sockets = lines.iter().filter(|l| l["type"] == "socket").filter_map(socket_event).collect();
         Some(Self::with(trace, sockets, &lines))
     }
@@ -276,7 +277,7 @@ impl Recording {
             }
         }
         sockets.sort_by(|a, b| a.t.total_cmp(&b.t));
-        Self { trace, scripts, storage, sockets, bodies, sent }
+        Self { trace: Arc::new(trace), scripts, storage, sockets, bodies: Arc::new(bodies), sent }
     }
 
     /// The body of the script listed under `sha`, when the walk kept it.
@@ -320,7 +321,7 @@ impl Recording {
 
     /// Keeps every script body the walk held in `blobs`, once each. Returns how many bodies were put.
     pub fn keep_scripts(&self, blobs: &Blobs) -> Result<usize, BlobError> {
-        for (sha, body) in &self.bodies {
+        for (sha, body) in self.bodies.iter() {
             blobs.put_as(sha, body)?;
         }
         Ok(self.bodies.len())
@@ -396,7 +397,7 @@ mod tests {
             json!({"type": "response", "t": 1.1, "requestId": "app", "url": url, "status": 200, "mimeType": "application/javascript", "headers": {}, "body": prefix}),
         ]);
         write(&dir.0, "w", &lines);
-        let body = |name| Recording::read(&dir.0, name).unwrap().trace.exchanges.into_iter().find(|e| e.url.as_str() == url).unwrap().response_body.unwrap();
+        let body = |name| Recording::read(&dir.0, name).unwrap().trace.exchanges.iter().find(|e| e.url.as_str() == url).unwrap().response_body.clone().unwrap();
         assert_eq!(body("w"), SIGNER);
 
         let other = "function sign(t) { return t; }";

@@ -1210,9 +1210,16 @@ impl Trace {
     }
 
     pub fn from_har(har: &str, inputs: Vec<Input>) -> Result<Self, TraceError> {
-        let har: Har = serde_json::from_str(har)?;
+        Ok(Self::with_har(serde_json::from_str(har)?, inputs))
+    }
+
+    pub(crate) fn from_har_value(har: serde_json::Value) -> Result<Self, TraceError> {
+        Ok(Self::with_har(serde_json::from_value(har)?, Vec::new()))
+    }
+
+    fn with_har(har: Har, inputs: Vec<Input>) -> Self {
         let exchanges = har.log.entries.into_iter().filter_map(HarEntry::into_exchange).collect();
-        Ok(Self { exchanges, inputs })
+        Self { exchanges, inputs }
     }
 }
 

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -24,7 +24,7 @@ use crate::sync::Locked;
 /// A walk the owner is choosing from.
 pub struct Walk {
     pub url: String,
-    pub trace: Trace,
+    pub trace: Arc<Trace>,
     /// What the page's own code built when it signed, if the walk probed it: a recipe is fitted from it.
     pub probes: Vec<unbrowse_learn::trace::Probe>,
     /// The walk as the recording reads it: the scripts by hash and what sent each call, so a learn by example can
@@ -48,7 +48,7 @@ pub fn learn_kept_walk(capture: &std::path::Path, url: &str, goal: &str) -> Resu
     let trace = trace_from_walk(dir, session).ok_or("the capture holds no walk")?;
     let walk = Walk {
         url: url.to_string(),
-        trace,
+        trace: trace.into(),
         probes: unbrowse_learn::walk::probes_from_walk(dir, session),
         recording: unbrowse_learn::recording::Recording::read(dir, session),
         at: std::time::Instant::now(),
@@ -465,7 +465,7 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
             crate::session_held::note_trace(&rec.trace);
             rec.trace.clone()
         }
-        None => trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?,
+        None => trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?.into(),
     };
     // The recording keeps what the page stored as the walk ended, for the page's own origin, where its capture did not:
     // a value a call sends that the page held there is learned as the storage's (`lab::compile::storage_when_called`).
@@ -1281,7 +1281,7 @@ fn history_of(walks: &HashMap<String, Walk>, id: &str, url: &str) -> Vec<(Trace,
         .collect();
     found.sort_by_key(|w| std::cmp::Reverse(w.at));
     found.truncate(3);
-    found.into_iter().map(|w| (w.trace.clone(), w.probes.clone())).collect()
+    found.into_iter().map(|w| ((*w.trace).clone(), w.probes.clone())).collect()
 }
 
 /// Carries the site's own decoder for a reply no standard reader reads onto `route`, so a call reads the answer as the
@@ -1352,7 +1352,7 @@ fn attach_a_decoder(route: &mut Route, trace: &Trace, recording: Option<&unbrows
 fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)], who: &str, live: bool) -> Result<Route, String> {
     let guard = walks.0.locked();
     let w = guard.get(walk).ok_or("that walk has expired; walk the page again")?;
-    let mut trace = w.trace.clone();
+    let mut trace = (*w.trace).clone();
     trace.inputs = walk_inputs(&w.url, extra, &trace.exchanges);
     // A walk only loads the page: every call in it the page sent by itself.
     let history = history_of(&guard, walk, &w.url);
@@ -5707,8 +5707,8 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
     let again = walks.0.locked().get(&format!("{id}c")).map(|w| w.trace.clone());
     if let (Some(route), Some(walked)) = (store::load_route(&standing), walked) {
         if !route.write {
-            let route = links::with_proposed_links(route, &walked, again.as_ref(), url, goal);
-            links::with_proposed_fields(route, &walked, again.as_ref(), goal);
+            let route = links::with_proposed_links(route, &walked, again.as_deref(), url, goal);
+            links::with_proposed_fields(route, &walked, again.as_deref(), goal);
         }
     }
     // With the switch on, the route that stands is put to the site: its four tests, then the smallest request it
@@ -9066,7 +9066,7 @@ mod tests {
         let mut walks = HashMap::new();
         for n in 0..(WALKS_KEPT + 5) {
             let trace = Trace { exchanges: Vec::new(), inputs: Vec::new() };
-            keep_walk(&mut walks, format!("w{n}"), Walk { url: String::new(), trace, probes: Vec::new(), recording: None, at: std::time::Instant::now() + std::time::Duration::from_secs(n as u64), addresses: None });
+            keep_walk(&mut walks, format!("w{n}"), Walk { url: String::new(), trace: trace.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now() + std::time::Duration::from_secs(n as u64), addresses: None });
         }
         assert_eq!(walks.len(), WALKS_KEPT);
         assert!(!walks.contains_key("w0") && walks.contains_key(&format!("w{}", WALKS_KEPT + 4)));
@@ -10203,7 +10203,7 @@ mod tests {
         // The calls a learn picks from are the site it landed on's, while the walk keeps the address it was asked.
         let walks = Walks::default();
         let id = "moved".to_string();
-        let held = Walk { url: asked.into(), trace: trace.clone(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None };
+        let held = Walk { url: asked.into(), trace: trace.clone().into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None };
         keep_walk(&mut walks.0.locked(), id.clone(), held);
         let view = view(&walks, &id).expect("the walk is held");
         assert_eq!(view.url, asked, "the walk says the address it was asked");

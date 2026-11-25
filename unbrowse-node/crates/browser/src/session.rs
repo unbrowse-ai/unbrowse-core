@@ -3722,20 +3722,24 @@ fn sent_by(event: &serde_json::Value) -> Vec<serde_json::Value> {
 
 pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
     let lines = read_capture(&capture_path(capture_dir, session));
-    let mut pending: std::collections::HashMap<String, serde_json::Value> =
+    walk_har_from_lines(&lines)
+}
+
+pub fn walk_har_from_lines(lines: &[serde_json::Value]) -> serde_json::Value {
+    let mut pending: std::collections::HashMap<String, &serde_json::Value> =
         std::collections::HashMap::new();
     let mut entries: Vec<serde_json::Value> = Vec::new();
     // What Chrome sent on the wire, per request: `requestWillBeSent` omits the session's `Cookie`, which arrives in
     // the same request's extra info. Merged into the request it belongs to, the walk shows the request as sent.
     let mut extras: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
-    for v in &lines {
+    for v in lines {
         if v.get("type").and_then(|t| t.as_str()) == Some("request_extra") {
             if let Some(id) = v.get("requestId").and_then(|r| r.as_str()) {
                 extras.insert(id.to_string(), v.get("headers").cloned().unwrap_or_default());
             }
         }
     }
-    let main = main_frames(&lines);
+    let main = main_frames(lines);
     for v in lines {
         match v.get("type").and_then(|t| t.as_str()) {
             Some("request") => {
@@ -3794,7 +3798,7 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                 }
                 entries.push(serde_json::json!({
                     "_resourceType": resource_type,
-                    "_mainFrame": in_main_frame(&req, &main),
+                    "_mainFrame": in_main_frame(req, &main),
                     // Which code sent it, as the walk recorded it (`initiator`); absent in logs from before.
                     "_initiator": req.get("initiator").cloned().filter(|i| !i.is_null()),
                     "request": {

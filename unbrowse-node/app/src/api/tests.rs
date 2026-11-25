@@ -5398,7 +5398,7 @@ fn a_walk_the_node_holds_is_read_and_the_call_an_agent_picks_is_kept() {
     let call = format!("http://127.0.0.1:{port}/api/items?q=lamps");
     let answer = json!({ "items": [{ "id": 1, "name": "desk lamp" }, { "id": 2, "name": "floor lamp" }] }).to_string();
     let trace = unbrowse_learn::Trace { exchanges: vec![walked("GET", &page, None, "<html><body>lamps</body></html>", true), walked("GET", &call, None, &answer, false)], inputs: Vec::new() };
-    node.walks.0.locked().insert("held-walk".into(), learn::Walk { url: page.clone(), trace, probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
+    node.walks.0.locked().insert("held-walk".into(), learn::Walk { url: page.clone(), trace: trace.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
     let walk = |pick: Option<u64>, what: &str| rt.block_on(do_walk(&node, &a, page.clone(), "search the shop".into(), pick, what.into(), "held-walk".into()));
     let seen = walk(None, "").unwrap();
     assert_eq!((seen["walk"].as_str(), seen["site"].as_str()), (Some("held-walk"), Some("127.0.0.1")), "{seen}");
@@ -5696,7 +5696,7 @@ fn a_wiring_the_site_bears_out_is_kept_and_the_route_goes_without_the_value() {
     let mut api = walked("GET", &call, None, &answer, false);
     api.request_headers.push(("x-trace".into(), "9f8e7d6c5b4a".into()));
     let trace = unbrowse_learn::Trace { exchanges: vec![walked("GET", &page, None, "<html><body>lamps</body></html>", true), api], inputs: Vec::new() };
-    node.walks.0.locked().insert("wire-walk".into(), learn::Walk { url: page.clone(), trace, probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
+    node.walks.0.locked().insert("wire-walk".into(), learn::Walk { url: page.clone(), trace: trace.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
     let seen = rt.block_on(do_walk(&node, &a, page.clone(), "search the shop".into(), None, String::new(), "wire-walk".into())).unwrap();
     let index = seen["candidates"].as_array().unwrap().iter().find(|c| c["path"].as_str().is_some_and(|p| p.starts_with("/api/items"))).expect("the call")["index"].as_u64();
     let kept = rt.block_on(do_walk(&node, &a, page.clone(), "search the shop".into(), index, "search the shop".into(), "wire-walk".into())).unwrap();
