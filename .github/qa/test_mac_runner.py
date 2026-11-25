@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKFLOWS = ["qa.yml", "pr-agent-checks.yml", "gate-bank.yml", "bank.yml"]
+WORKFLOWS = ["qa.yml", "pr-agent-checks.yml", "gate-bank.yml"]
 # A job reaches the Mac through the workflow's `place` job (UNB-166): `place_jobs.py qa=mac ...` names it, and its
 # runs-on reads `needs.place.outputs.qa`.
 PLACED_ON = re.compile(r"place_jobs\.py((?: [\w]+=(?:mac|linux))+)")
@@ -82,7 +82,7 @@ class MacRunner(unittest.TestCase):
                 with self.subTest(workflow=name, job=job):
                     self.assertEqual(node_before_setup(j["steps"]), [])
         # Six since pr-agent-checks.yml's copy of the MCP check went (22 Nov 2026).
-        self.assertGreaterEqual(checked, 6, "the jobs that can run on the Mac were found")
+        self.assertGreaterEqual(checked, 5, "the jobs that can run on the Mac were found")
 
     def test_no_qa_job_or_script_talks_to_the_owners_port(self):
         for path in [ROOT / ".github/workflows" / n for n in WORKFLOWS] + [ROOT / ".github/qa/start-node.sh"]:

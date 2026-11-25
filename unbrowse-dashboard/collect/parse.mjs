@@ -3,12 +3,14 @@
 
 // Which artifacts of which workflow hold numbers. Workflows not listed still get wall-clock and conclusion.
 export const ARTIFACTS = {
-  // gate-1k-<tree>: the release gate on the top 1,000 sites (UNB-307), from a Gate bank run of scope top1k.
+  // gate-1k-<tree>: the release gate on the top 1,000 sites (UNB-307): a Gate bank run of scope top1k by hand, or Gate 1k
+  // (gate-1k.yml) on a push to a release branch, which calls it.
   "Gate bank": [/^gate-bank-(slice|full)-/, /^gate-1k-/],
+  "Gate 1k": [/^gate-1k-/],
   QA: [/^qa-report$/],
   Coverage: [/^coverage-summary-/],
 };
-export const WORKFLOWS = ["CI", "Coverage", "QA", "Gate bank"];
+export const WORKFLOWS = ["CI", "Coverage", "QA", "Gate bank", "Gate 1k"];
 
 const num = (s) => (s === undefined ? undefined : Number(s));
 
@@ -77,7 +79,7 @@ export function metricsFrom(workflow, files) {
   const metrics = {};
   let sites = [];
   const find = (re) => Object.keys(files).filter((p) => re.test(p));
-  if (workflow === "Gate bank") {
+  if (workflow === "Gate bank" || workflow === "Gate 1k") {
     for (const p of find(/^(?:gate-bank-(?:slice|full)|gate-1k)-[^/]+\/(?:.*\/)?verdict\.md$/)) {
       const scope = p.startsWith("gate-1k-") ? "top1k" : p.startsWith("gate-bank-full-") ? "full" : "slice";
       const v = parseVerdict(files[p]);

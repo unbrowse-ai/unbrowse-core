@@ -41,17 +41,23 @@ test("coverage reads", () => {
 // Lewis, 25 Nov 2026 (UNB-307): "remove the bank", the live-site bank shown in the dashboard. Its workflow is gone, so
 // nothing collects it and no chart reads it; the top 1,000 sites, the release gate's run, are read in its place.
 test("the live-site bank is not collected, and the top 1,000 sites' gate is", () => {
-  assert.deepEqual(WORKFLOWS, ["CI", "Coverage", "QA", "Gate bank"]);
+  assert.deepEqual(WORKFLOWS, ["CI", "Coverage", "QA", "Gate bank", "Gate 1k"]);
   assert.equal(ARTIFACTS.Bank, undefined);
   assert.deepEqual(metricsFrom("Bank", { "hard-sites-report/hard-sites.json": "{}", "bank/_temp/reads.md": "5 of 13 sites still pass" }), { metrics: {}, sites: [] });
   const page = readFileSync(new URL("../src/routes/index.tsx", import.meta.url), "utf8");
   for (const gone of ["30 hard sites", "Live-site bank", '"Bank"', "hard_wrong", "bank_total"]) assert.ok(!page.includes(gone), gone);
   const top = metricsFrom("Gate bank", { "gate-1k-abc/verdict.md": fx("top1k-verdict.md"), "gate-1k-abc/results.jsonl": fx("slice-results.jsonl.txt") });
   assert.deepEqual(top.metrics, { top1k_right: 1210, top1k_aside: 301, top1k_wrong: 40, top1k_fail: 352, top1k_error: 0, top1k_tasks: 2000, cost_usd: 0.2782 });
-  assert.ok(page.includes('of("Gate bank", "top1k_tasks")'));
+  assert.ok(page.includes('has("top1k_tasks")'));
   const rec = recordFromRun({ ...run, id: 3, name: "Gate bank" }, { "gate-1k-abc/verdict.md": fx("top1k-verdict.md") });
   assert.equal(rec.metrics.top1k_right, 1210);
   assert.equal(checkRecord(rec).error, undefined, "the Worker takes the top 1,000 sites' numbers");
+  // On a release branch the bench runs as Gate 1k (gate-1k.yml calls gate-bank.yml), and its numbers are read the same.
+  assert.deepEqual(ARTIFACTS["Gate 1k"], [/^gate-1k-/]);
+  const release = recordFromRun({ ...run, id: 4, name: "Gate 1k", head_branch: "release/13.2" }, { "gate-1k-abc/verdict.md": fx("top1k-verdict.md") });
+  assert.equal(release.metrics.top1k_right, 1210);
+  assert.equal(checkRecord(release).error, undefined);
+  assert.ok(page.includes('r.workflow === "Gate 1k"'), "the panel reads Gate 1k's runs too");
 });
 
 test("a workflow's artifacts become metrics under the right scope", () => {

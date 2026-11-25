@@ -53,7 +53,7 @@
 #   journey coverage and the report, on the pushed commit, all on Blacksmith machines. The MCP check, Claude QA and the
 #   slice are not run again for a tree that already passed them on its pull request (`passed`, passed_on_pr.py).
 #   Nightly and by hand only: this workflow whatever passed before (nightly, one job may take Lewis's Mac when it is
-#   free), the full gate bank (gate-bank.yml) and the hard-site and writes banks (bank.yml).
+#   free) and the full gate bank (gate-bank.yml).
 name: QA
 
 # A push to staging or main runs it on the commit pushed, which only someone who may push there put there: never a pull

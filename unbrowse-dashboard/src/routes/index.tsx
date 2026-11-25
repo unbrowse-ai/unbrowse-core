@@ -44,7 +44,7 @@ const C = {
   unknown: "#dee2e6",
   line: "#364fc7",
 };
-const WF_COLOR: Record<string, string> = { CI: "#364fc7", Coverage: "#0ca678", QA: "#ae3ec9", "Gate bank": "#f76707" };
+const WF_COLOR: Record<string, string> = { CI: "#364fc7", Coverage: "#0ca678", QA: "#ae3ec9", "Gate bank": "#f76707", "Gate 1k": "#e8590c" };
 
 const runUrl = (id: number) => `${REPO}/actions/runs/${id}`;
 const when = (iso: string) =>
@@ -179,7 +179,7 @@ function Dashboard() {
   const slice = of("Gate bank", "slice_tasks");
   const full = of("Gate bank", "full_tasks");
   const qa = of("QA", "qa_checks_total");
-  const top1k = of("Gate bank", "top1k_tasks");
+  const top1k = runs.filter((r) => (r.workflow === "Gate bank" || r.workflow === "Gate 1k") && has("top1k_tasks")(r));
   const cov = of("Coverage", "coverage_pct");
   const costed = runs.filter(has("cost_usd"));
   const week = Date.now() - 7 * 86400_000;
@@ -237,7 +237,7 @@ function Dashboard() {
             <Lines data={wall} keys={workflows.map((w) => ({ name: w, color: WF_COLOR[w] }))} unit="" log />
           </Panel>
           <Panel title="Model cost" value={`$${weekCost.toFixed(2)} / 7 days`}>
-            <Stacked runs={costed.map((r) => ({ ...r, metrics: { [`cost_${r.workflow}`]: Math.round(r.metrics.cost_usd * 100) / 100 } }))} series={["QA", "Gate bank"].map((w) => ({ key: `cost_${w}`, name: w, color: WF_COLOR[w] }))} />
+            <Stacked runs={costed.map((r) => ({ ...r, metrics: { [`cost_${r.workflow}`]: Math.round(r.metrics.cost_usd * 100) / 100 } }))} series={["QA", "Gate bank", "Gate 1k"].map((w) => ({ key: `cost_${w}`, name: w, color: WF_COLOR[w] }))} />
           </Panel>
         </div>
       )}
