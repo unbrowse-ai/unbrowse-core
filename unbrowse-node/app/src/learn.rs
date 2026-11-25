@@ -4401,7 +4401,7 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
         return Some("its records are the ones it sent: it reports them, and answers nothing".into());
     }
     let fields = goal::fields(goal);
-    let h = holding_of(e, &fields, asked);
+    let h = holding_of(e, &fields, asked, goal);
     // Another site's call whose answer lists nothing and holds none of what the goal asks for was told about the page
     // (its address, its title, the word in it) and answers nothing: a route made of it hands every caller the same
     // few lines. A search service the page uses on another site lists what it found, and is not this. A goal for one
@@ -4614,18 +4614,18 @@ fn short_for_a_list(h: &goal::Holding, goal: &str, asked: &[String]) -> bool {
 /// What a call's answer holds of the goal, read the way its route will answer (`RouteClient`): its JSON, or for a page
 /// the state it embeds when that holds what the page shows, else the page as the replay reads it (its text and its
 /// links: `page::answer`). A page whose state is a scrap of config answers with what it renders, not with that scrap.
-fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String]) -> goal::Holding {
+fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String], goal: &str) -> goal::Holding {
     let body = e.response_body.as_deref().unwrap_or_default();
     let content_type = e.response_header("content-type").unwrap_or(&e.response_mime);
     if unbrowse_learn::page::is_markup(content_type, body) && serde_json::from_str::<serde_json::Value>(body).is_err() {
         let values: Vec<&str> = asked.iter().map(String::as_str).collect();
         return match unbrowse_learn::page::answer_asked(body, &e.url, &values) {
             (page, true) => goal::page_holding(&page, fields, asked),
-            (state, false) => goal::holding(&state, fields, asked),
+            (state, false) => goal::holding_for_goal(&state, fields, asked, goal),
         };
     }
     if let Some(v) = e.json_body() {
-        return goal::holding(&v, fields, asked);
+        return goal::holding_for_goal(&v, fields, asked, goal);
     }
     goal::holding(&serde_json::Value::Null, fields, asked)
 }
@@ -4656,7 +4656,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         }
         let (Some(c), false) = (view.candidates.iter().find(|c| c.index == i), noise) else { continue };
         let e = &trace.exchanges[i];
-        let h = holding_of(e, &fields, query_values);
+        let h = holding_of(e, &fields, query_values, goal);
         let shapes = h.has_shapes();
         let covered = !h.covered.is_empty();
         let answers = shapes && (covered || answers_goal(e, c, goal, query_values));
@@ -5068,7 +5068,7 @@ fn model_rows(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String
         .iter()
         .map(|c| {
             let e = &trace.exchanges[c.index];
-            let h = holding_of(e, &fields, query_values);
+            let h = holding_of(e, &fields, query_values, goal);
             unbrowse_learn::judge::ExchangeRow {
                 index: c.index,
                 method: c.method.clone(),
@@ -5218,7 +5218,7 @@ pub(crate) fn lists_the_ask(e: &Exchange, goal: &str, asked: &[String]) -> bool 
     if asked.is_empty() {
         return false;
     }
-    let h = holding_of(e, &goal::fields(goal), asked);
+    let h = holding_of(e, &goal::fields(goal), asked, goal);
     h.has_shapes() && !h.covered.is_empty() && h.echoes && h.records >= 2
 }
 
@@ -9180,7 +9180,7 @@ mod tests {
         println!("{url}  asked={values:?}  door={} of {}", trace.door(&site).len(), trace.exchanges.len());
         for (score, i, noise, _) in scores.iter().take(15) {
             let c = view.candidates.iter().find(|c| c.index == *i).unwrap();
-            let h = holding_of(&trace.exchanges[*i], &fields, &values);
+            let h = holding_of(&trace.exchanges[*i], &fields, &values, &goal);
             println!("  {score:6.1} {}{} {} {} | {}", if *noise { "noise " } else { "" }, c.method, c.host, bare(&c.path), h.said() + if h.has_shapes() { "" } else { " [missing a shaped field]" });
         }
         // The pick itself is the live learn's (`walk_pick`), so this prints what a walk of the page would keep.

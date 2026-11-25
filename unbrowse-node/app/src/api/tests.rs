@@ -4802,6 +4802,18 @@ fn a_warm_reply_is_judged_before_its_fields_are_projected() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[test]
+fn an_ask_for_each_record_uses_the_list_over_fields_in_the_response_wrapper() {
+    let goal = "search results for lamps: each product's name, price and link";
+    let data = json!({
+        "productInfo": {"name": "Catalog", "price": "$0.00", "url": "/catalog"},
+        "mods": {"listItems": (0..8).map(|i| json!({
+            "name": format!("Lamp {i}"), "priceShow": "$23.00", "itemUrl": format!("https://shop.example/product/{i}")
+        })).collect::<Vec<_>>()}
+    });
+    assert!(goal::holds_goal(&data, goal));
+}
+
 
 /// Calls first: a route learned on one value is called for the next, the agent's own ask, and its answer stands by the
 /// readers a confirming browse holds it to (the new value's own records, said back by them, not the first value's

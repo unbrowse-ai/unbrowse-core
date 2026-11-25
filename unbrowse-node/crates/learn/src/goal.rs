@@ -157,10 +157,11 @@ impl Holding {
     }
 
     pub fn has_record_fields(&self, goal: &str, fields: &[Field]) -> bool {
-        let each = goal.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case("each") || w.eq_ignore_ascii_case("every"));
-        let links = fields.iter().any(|f| f.shape == Shape::Link);
-        let details = fields.iter().any(|f| f.shape == Shape::Plain);
-        !each || !links || !details || (self.records > 1 && self.covered.len() > self.shaped)
+        !linked_records_required(goal, fields) || self.has_linked_records()
+    }
+
+    fn has_linked_records(&self) -> bool {
+        self.records > 1 && self.covered.len() > self.shaped
     }
 
     /// In words, for the owner's window.
@@ -177,6 +178,12 @@ impl Holding {
     }
 }
 
+fn linked_records_required(goal: &str, fields: &[Field]) -> bool {
+    fields.iter().any(|f| f.shape == Shape::Link)
+        && fields.iter().any(|f| f.shape == Shape::Plain)
+        && goal.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case("each") || w.eq_ignore_ascii_case("every"))
+}
+
 fn plural(n: usize, what: &str) -> String {
     if n == 1 {
         format!("1 {what}")
@@ -188,15 +195,24 @@ fn plural(n: usize, what: &str) -> String {
 /// What a JSON answer holds of `fields`: the best of its lists of records (an array of objects, an object of
 /// objects keyed by id, or the answer itself as one record). `asked` is what the caller asked for (the search).
 pub fn holding(answer: &Value, fields: &[Field], asked: &[String]) -> Holding {
+    holding_ranked(answer, fields, asked, false)
+}
+
+pub fn holding_for_goal(answer: &Value, fields: &[Field], asked: &[String], goal: &str) -> Holding {
+    holding_ranked(answer, fields, asked, linked_records_required(goal, fields))
+}
+
+fn holding_ranked(answer: &Value, fields: &[Field], asked: &[String], prefer_records: bool) -> Holding {
     let asked = asked_words(asked);
     let mut sets: Vec<Vec<&Value>> = Vec::new();
     lists(answer, 0, &mut sets);
-    let mut best = sets.iter().map(|records| held(records, fields, &asked, RECORD_DEPTH)).max_by_key(rank);
+    let ranked = |h: &Holding| (prefer_records && h.has_shapes() && h.has_linked_records(), rank(h));
+    let mut best = sets.iter().map(|records| held(records, fields, &asked, RECORD_DEPTH)).max_by_key(ranked);
     // The answer as one record is read near its top only: a field is the answer's when it sits a few keys in, and a
     // config of thousands of settings names every word somewhere deep inside it.
     if answer.is_object() {
         let one = held_one(answer, fields, &asked);
-        best = [best, Some(one)].into_iter().flatten().max_by_key(rank);
+        best = [best, Some(one)].into_iter().flatten().max_by_key(ranked);
     }
     best.unwrap_or_else(|| empty(fields))
 }
