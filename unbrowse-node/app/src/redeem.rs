@@ -219,9 +219,26 @@ impl Visit<'_> {
 /// transport for the check, the solver answers it, and the redemption this node learned for the site is sent with
 /// the token. What the site set in answer is the pass. Nothing, when the node has learned no redemption for the site
 /// or has no solver: the wall is met by the next source, or stands.
+/// The least time between two of the solver's clears of one site. A wall that is back sooner is the site turning the
+/// caller away after a pass, which a second pass only deepens: it is left to time, not solved again.
+pub const SPACING: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// When the solver last cleared each site, while the node runs.
+static CLEARED: std::sync::Mutex<BTreeMap<String, std::time::Instant>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Whether the solver may clear a site it last cleared at `last`, now.
+fn spaced(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= SPACING)
+}
+
 pub fn clearer(host: String, browser: bool) -> Clearer {
     Box::new(move |wall| {
         let site = unbrowse_learn::identity::site_of(&host);
+        let last = CLEARED.lock().unwrap_or_else(|p| p.into_inner()).get(&site).copied();
+        if !spaced(last, std::time::Instant::now()) {
+            eprintln!("   [redeem] {site}: cleared {} min ago and walled again already: not solved again before {} min have passed", last.map(|l| l.elapsed().as_secs() / 60).unwrap_or_default(), SPACING.as_secs() / 60);
+            return None;
+        }
         let kept = load(&site);
         let solver = crate::solver::configured();
         solver.as_ref()?;
@@ -250,7 +267,11 @@ pub fn clearer(host: String, browser: bool) -> Clearer {
         let sample: Value = std::fs::read(unbrowse_learn::client::fingerprint_path(&store::jars_dir(), &host)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut net = if sample.is_null() { net } else { net.as_sampled(&sample) };
         let browse: Option<&mut dyn FnMut(&str) -> Option<Cleared>> = if browser { Some(&mut in_browser) } else { None };
-        clear_with(wall, &kept, &mut net, &mut |check| solver.as_ref()?.token_for(check).map_err(|e| eprintln!("   [redeem] {site}: no token: {e}")).ok(), browse)
+        let pass = clear_with(wall, &kept, &mut net, &mut |check| solver.as_ref()?.token_for(check).map_err(|e| eprintln!("   [redeem] {site}: no token: {e}")).ok(), browse);
+        if pass.is_some() {
+            CLEARED.lock().unwrap_or_else(|p| p.into_inner()).insert(site.clone(), std::time::Instant::now());
+        }
+        pass
     })
 }
 
@@ -270,18 +291,24 @@ fn in_the_browser(cookies: Vec<(String, String, Option<f64>)>, earns: &[String],
 /// given, the check met there instead.
 pub fn clear_with(wall: &Wall, kept: &[Redemption], net: &mut dyn Fetch, token: &mut dyn FnMut(&crate::solver::Check) -> Option<String>, in_browser: Option<&mut dyn FnMut(&str) -> Option<Cleared>>) -> Option<Cleared> {
     let Wall::Check { url } = wall else { return None };
-    if let Some(pass) = (!kept.is_empty()).then(|| redeemed(url, kept, net, token)).flatten() {
+    let start = Url::parse(url).ok()?;
+    let mut visit = Visit { net, jar: BTreeMap::new(), ages: HashMap::new() };
+    // The page is read before anything is spent on it: one that holds no check is the site's word that it won't
+    // answer this caller, which no token passes and only time clears.
+    let Some((check, at)) = visit.find(&start) else {
+        eprintln!("   [redeem] {}: the page the call was sent to holds no check to pass: the site said no, and only time clears that", start.host_str().unwrap_or_default());
+        return None;
+    };
+    if let Some(pass) = (!kept.is_empty()).then(|| redeemed(&mut visit, &check, &at, kept, token)).flatten() {
         return Some(pass);
     }
     in_browser.and_then(|meet| meet(url))
 }
 
-/// The pass a kept redemption earns for the check at `url`, over `net`.
-fn redeemed(url: &str, kept: &[Redemption], net: &mut dyn Fetch, token: &mut dyn FnMut(&crate::solver::Check) -> Option<String>) -> Option<Cleared> {
-    let start = Url::parse(url).ok()?;
-    let mut visit = Visit { net, jar: BTreeMap::new(), ages: HashMap::new() };
-    let (check, at) = visit.find(&start)?;
-    let token = token(&check)?;
+/// The pass a kept redemption earns for `check`, found at `at`, over the visit's transport.
+fn redeemed(visit: &mut Visit, check: &crate::solver::Check, at: &Url, kept: &[Redemption], token: &mut dyn FnMut(&crate::solver::Check) -> Option<String>) -> Option<Cleared> {
+    let at = at.clone();
+    let token = token(check)?;
     for r in kept {
         let Some((to, body)) = r.request(&at, &token) else { continue };
         let headers = vec![
