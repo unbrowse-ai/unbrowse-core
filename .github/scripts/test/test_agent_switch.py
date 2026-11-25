@@ -66,6 +66,41 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 self.assertIn("AGENT_MODEL", env, where)
         self.assertGreater(asking, 0, "no workflow asks through the wrapper any more; say why, not silence")
 
+    def test_a_job_that_asks_installs_opencode_whatever_the_switch_says(self):
+        """Claude is tried first and a refusal runs the same job through opencode, so the fallback CLI is installed
+        on that job whether or not AGENT_CLI is opencode. An install gated on the variable is absent when the switch
+        says claude, and the refusal then stands."""
+        gated, missing = [], []
+        asking = 0
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for job, body in ((yaml.safe_load(path.read_text()) or {}).get("jobs") or {}).items():
+                if not isinstance(body, dict):
+                    continue
+                steps = [s for s in (body.get("steps") or []) if isinstance(s, dict)]
+                asks = any(
+                    "agent_cli.py" in str(s.get("run") or "").replace("agent_cli.py --which-model", "") for s in steps
+                ) or "agent_cli.py" in str((body.get("env") or {}).get("CLAUDE_BIN") or "")
+                if not asks:
+                    continue
+                asking += 1
+                installs = [s for s in steps if "@opencode/cli@2." in str(s.get("run") or "")
+                            or (".github/tools/opencode" in str(s.get("run") or "") and "npm" in str(s.get("run") or ""))]
+                claude = [s for s in steps if "claude-cli" in str(s.get("run") or "") and "npm" in str(s.get("run") or "")]
+                where = f"{path.name}: job {job}"
+                if not installs:
+                    missing.append(where)
+                    continue
+                claude_ifs = {str(s.get("if") or "") for s in claude}
+                for step in installs:
+                    cond = str(step.get("if") or "")
+                    if "AGENT_CLI == 'opencode'" in cond or 'AGENT_CLI == "opencode"' in cond:
+                        gated.append(f"{where} step {step.get('name')!r}")
+                    elif claude_ifs and cond not in claude_ifs:
+                        gated.append(f"{where} step {step.get('name')!r} runs apart from the Claude install ({cond!r})")
+        self.assertGreater(asking, 0)
+        self.assertEqual(missing, [], "these ask a model and install no opencode for the refusal to fall back to")
+        self.assertEqual(gated, [], "these install opencode only when the switch already says opencode, or apart from the Claude install")
+
     def test_every_opencode_install_is_the_cli_the_wrapper_targets(self):
         """The wrapper answers opencode 2.x's events and passes its `--archived`: a 1.x npm package rejects the flag
         (help text, exit 1), so the pin and the wrapper move together."""
