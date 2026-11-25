@@ -120,13 +120,39 @@ So to ship a release:
 last promoted build had right, holds no confident wrong answer, and passes at least as many tasks as that build did
 (`test-banks/gate/promoted.json`, the floor). release.yml's `version` job runs it before anything is built
 (`.github/scripts/promotion-gate.sh`), reading the artifacts CI kept for that tree when the release branch was pushed:
-`coverage-summary-<tree>` (coverage.yml) and `gate-bank-full-<tree>` (gate-bank.yml, the whole bank, a few hours on
-macOS). A pull request into `main` shows the same verdict (promotion-gate.yml). When it refuses it names each rule
+`coverage-summary-<tree>` (coverage.yml), `gate-bank-full-<tree>` (gate-bank.yml, the whole bank, a few hours on
+macOS) and `gate-1k-<tree>` (gate-1k.yml, the top 1,000 sites, below). A pull request into `main` shows the same verdict (promotion-gate.yml). When it refuses it names each rule
 unmet; nothing ships until the release branch meets them. A changed task verdict is re-read by hand, one site at a
 time, and recorded in `test-banks/gate/rereads.json` before it is called a regression or cleared. After a release goes
 out, record its bank run as the new floor in a pull request: `python3 .github/scripts/promotion_gate.py record
 --bank-results results.jsonl --build vX.Y.Z --out test-banks/gate/promoted.json`. Exclusions from the coverage count
 are in `docs/COVERAGE-EXCLUSIONS.md`, each approved by Lewis.
+
+**The top 1,000 sites (UNB-307).** Lewis, 25 Nov 2026: main releases are gated on the top 1,000 Tranco sites, the
+slice's logic over `test-banks/popular-sites/top-1000.json`, cold and warm: 2,000 tasks, made from the list by
+`run_gate.py`'s one rule (`bench_tasks`). Every push to a release branch runs it (`gate-1k.yml`, which calls gate-bank.yml
+with scope `top1k`, 25 shards side by side), all on one pinned kind of runner (`vars.GATE_1K_RUNNER`, else
+`blacksmith-6vcpu-macos-latest`). Each shard then runs once more, on fresh nodes, every task whose verdict measured
+nothing (infra, error) or is not the floor's, with its twin; the second verdict is the one counted. The last job
+reads every shard together and keeps `gate-1k-<tree>` (results, `meta.json`: where it ran and which shards; `rereads.json`;
+the verdict), which promotion-gate.sh reads beside the other two. The rule is Lewis's, rates not every task: it refuses
+when fewer tasks are right than on the floor, or the confidently wrong rate (over every answer the judge read) is above
+the floor's, and it refuses as not measured a task with no result (a shard that did not run), one still infra or error
+after its run again, a changed verdict never run again, a run on another kind of runner than the floor's, or no floor.
+A site that blocked the task is counted apart, never a pass. A task right on the floor and not right on both runs does
+not refuse by itself; it is listed in `rereads.json`, to be re-read by hand, one site at a time.
+
+The floor, `test-banks/gate/promoted-1k.json`, is a run on the last promoted build, on the same kind of runner: by hand,
+`gh workflow run gate-bank.yml --ref staging -f scope=top1k -f shards=25 -f node_ref=vX.Y.Z` (the bench from staging,
+the node from the tag; its artifact is `gate-1k-<tree>-node-vX.Y.Z`, so it never stands for a tree), then
+`python3 .github/scripts/promotion_gate.py record-1k --top1k-results results.jsonl --top1k-meta meta.json --build vX.Y.Z
+--out test-banks/gate/promoted-1k.json` in a pull request. Until one is recorded every release is refused ("no floor
+recorded"). After a release goes out, its own `gate-1k-<tree>` is recorded the same way as the next floor. Other hand
+runs: `-f sites=20` for the first 20 sites, `-f only=3` for one shard, `-f resume_run=<run id>` to keep what an earlier
+run of the same tree finished; any of them leaves tasks without a result, so its verdict refuses as not measured and
+its score still reads. `gate-1k.yml` itself starts by hand only once it is on main (workflow_dispatch reads the default
+branch's files); gate-bank.yml is there already. Cost, from the 20-site pilot (run 45550694686): $0.166 a task with its
+judge, so about $330 a run of 2,000 before reruns (extrapolated, not measured at 2,000).
 
 To release a ref again (a new run, so a new prerelease number), run it by hand on that ref:
 `gh workflow run release.yml --repo unbrowse-ai/unbrowse-core --ref release/X.Y`.
@@ -648,7 +674,8 @@ triggers, the gate bank and its slice, Bank, Code review, PR Steward, SDK polish
 | `release.yml` (Release) | CI passing on a push to `staging` or `release/**`, a pushed `vX.Y.Z` tag, by hand | §2 |
 | `main-source-guard.yml` | pull requests into `main` or `release/**` | fails one into `main` from anything but `release/*`, and one into a release branch not titled `fix:` |
 | `coverage.yml` (Coverage) | pull requests into `staging`, `release/**` or `main`; pushes to `staging` and `release/**`; by hand | line coverage per part: `rust-node` on `blacksmith-8vcpu-ubuntu-2404`, `rust-browser` on `blacksmith-4vcpu-ubuntu-2404`, the SDKs and the contracts (reported apart) on `blacksmith-2vcpu-ubuntu-2404`; posts one comment on a pull request and never blocks it; keeps `coverage-summary-<tree>` for the promotion gate |
-| `gate-bank.yml` (Gate bank) | called by QA (qa.yml) on every push to `staging` and `main` (the six-task slice, in QA's report; not again for a push to staging whose tree already passed it on its pull request), nightly on staging and every push to `release/**` (the whole bank), by hand | the task gate's bank through a scratch node's MCP, a model as client and judge, on `blacksmith-6vcpu-macos-latest`; no pull request starts it (it holds a model credential); keeps `gate-bank-<scope>-<tree>` |
+| `gate-bank.yml` (Gate bank) | called by QA (qa.yml) on every push to `staging` and `main` (the six-task slice, in QA's report; not again for a push to staging whose tree already passed it on its pull request), nightly on staging and every push to `release/**` (the whole bank), by hand (also `top1k`: the top 1,000 sites, cold and warm, in shards, UNB-307; `gate-1k.yml` calls it so on every push to `release/**`) | the task gate's bank through a scratch node's MCP, a model as client and judge, on `blacksmith-6vcpu-macos-latest`; no pull request starts it (it holds a model credential); keeps `gate-bank-<scope>-<tree>` (`top1k`: one per shard, `-<i>of<n>`, each with its tasks run again; then the release gate on every shard together, `gate-1k-<tree>`) |
+| `gate-1k.yml` (Gate 1k) | every push to `release/**`; by hand once on main | the release gate on the top 1,000 sites (UNB-307, §2): calls gate-bank.yml with scope `top1k`, 25 shards on `blacksmith-6vcpu-macos-latest` (`vars.GATE_1K_RUNNER`); keeps `gate-1k-<tree>`, which promotion-gate.sh reads; no pull request starts it |
 | `promotion-gate.yml` (Promotion gate) | pull requests, pushes to `staging` and `release/**` | the gate's own tests and its refusal of staging as measured on 17 Nov 2026; on a pull request into `main`, the gate's verdict on the release branch's tree |
 | `qa.yml` | nightly on staging, by hand | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
 | `pr-signal.yml` (PR signal, no credential) | every pull request event | one hosted job that says the pull request moved, so the agents that hold a key can start; no secret, no permission |
