@@ -34,11 +34,11 @@ same lines streaming, tool calls included), so every reader of it (`qa/costs.py`
                                              server (`--standalone`); each server's tools are queried
                                              (tools/list) for the init event, so a run whose server never answered
                                              says so instead of claiming the tools.
-                        --strict-mcp-config  a home of its own for the child, so a global config's servers, skills
-                                             and plugins cannot leak into a run that asked for only these ones.
+                        --strict-mcp-config  use a private home and disable project config discovery so only the
+                                             explicitly supplied MCP servers are loaded.
                         --system-prompt      like --append-system-prompt: comes before the prompt.
                         --no-session-persistence   `--archived`, so a CI run stays out of the list.
-                        --setting-sources project   the project config is read anyway.
+                        --setting-sources project   OpenCode discovers project config unless strict MCP is set.
                         --model              a name with a provider (`provider/model`) is carried over; a bare Claude
                                              alias (`sonnet`) is Claude's vocabulary and becomes AGENT_MODEL, and the
                                              log and the job summary say so. A Claude model is refused outright:
@@ -260,7 +260,7 @@ def opencode_config(args: dict, servers: dict) -> str:
     """The config this run needs, in a folder of its own, handed to the child as `OPENCODE_CONFIG`. Runs side by side
     share the checkout they run in, so a config written there is another run's, or gone once the run that wrote it
     ends (the gate's slice runs three clients at once: they came up with no MCP tool at all, PR agent checks
-    45328727914). The checkout's own `opencode.json`, if it has one, is still read by the child as its project config."""
+    45328727914)."""
     name_each_server_tool(args, servers)
     cfg: dict = {"update": "disable", "snapshots": False, "formatter": False}
     cfg["mcp"] = {"servers": {
@@ -392,10 +392,11 @@ def run_opencode(args: dict, workspace: str) -> int:
     env["OPENCODE_CONFIG"] = written
     home = None
     if "--strict-mcp-config" in args["passive"]:
-        # Only the MCP servers given: a global config's servers, skills and plugins don't leak in. The model's key
-        # comes from OPENCODE_API_KEY, so there is nothing else this home is needed for.
+        # The Mac runner still discovered the owner's .opencode as project config with a private HOME. That config
+        # defined the same MCP server name as the gate's scratch node. Keep the explicit OPENCODE_CONFIG as the source.
         home = tempfile.mkdtemp(prefix="agent-cli-home-")
         env["HOME"] = home
+        env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
     tokens_cap = args["tokens"]
     turns_cap = args["max_turns"]
     started = time.time()
