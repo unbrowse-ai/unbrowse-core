@@ -848,5 +848,201 @@ class RunAgain(Fixture):
         self.assertLess(names.index("Collect the verdicts of the run again"), names.index("The gate's verdict"))
 
 
+class ATakenPort(unittest.TestCase):
+    """A node already answering on the port the gate was handed does not stop the bank.
+
+    The round starts its own scratch node on a port nothing answers on, and the client's file names that port.
+    7788 stays the owner's: the search never hands it over, and never hands over the port whose devnet would be it.
+    """
+
+    def setUp(self):
+        import subprocess
+        self.subprocess = subprocess
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        self.gate = self.root / "gate"
+        self.gate.mkdir()
+        (self.root / "runner").mkdir()
+        self.asked = self.root / "ports"
+        self.stub = self.root / "scratch-node.sh"
+        marker = self.root / "refused"
+        self.stub.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            set -eu
+            dir=$1
+            echo "$PORT" >> "{self.asked}"
+            case "$PORT" in
+              7788|7787) echo "scratch-node: 7788 is the owner's port" >&2; exit 1 ;;
+            esac
+            if [ "${{FATAL:-}}" = "$PORT" ]; then
+              echo "scratch-node: no runtime to sign a page's calls in" >&2
+              exit 1
+            fi
+            if [ "${{REFUSE_FIRST:-}}" = 1 ] && [ ! -f "{marker}" ]; then
+              echo 1 > "{marker}"
+              echo "scratch-node: a node already answers on port $PORT" >&2
+              exit 1
+            fi
+            mkdir -p "$dir"
+            echo unb_testtoken > "$dir/token"
+        """))
+        self.stub.chmod(0o755)
+        self.servers = []
+
+    def hold(self, port):
+        import socket
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Health(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", port), Health)
+        except OSError:
+            self.skipTest(f"port {port} was taken before the test could hold it")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        self.servers.append(server)
+        # The search treats a port as taken once something accepts a connection.
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            pass
+
+    def free_port(self, span):
+        import socket
+        for _ in range(40):
+            probe = socket.socket()
+            probe.bind(("127.0.0.1", 0))
+            base = probe.getsockname()[1]
+            probe.close()
+            if base < 20000 or base + span >= 65533:
+                continue
+            if any(p in (7787, 7788) for p in range(base, base + span)):
+                continue
+            held = []
+            try:
+                for p in range(base, base + span):
+                    sock = socket.socket()
+                    sock.bind(("127.0.0.1", p))
+                    held.append(sock)
+            except OSError:
+                for sock in held:
+                    sock.close()
+                continue
+            for sock in held:
+                sock.close()
+            return base
+        self.fail("no free ports")
+
+    def start(self, port, **more):
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.root),
+            "TMPDIR": str(self.root),
+            "SCOPE": "slice",
+            "GATE": str(self.gate),
+            "RUNNER_TEMP": str(self.root / "runner"),
+            "CLAUDE_BIN": "claude",
+            "GITHUB_SHA": "abc",
+            "GITHUB_WORKSPACE": str(HERE.parents[1]),
+            "SCRATCH_NODE": str(self.stub),
+        }
+        env.update(more)
+        return self.subprocess.run(
+            ["sh", "test-banks/gate/start-rounds.sh", str(self.gate / "runs"), "n", str(port)],
+            cwd=HERE.parents[1], env=env, capture_output=True, text=True, timeout=60)
+
+    def asked_ports(self):
+        if not self.asked.exists():
+            return []
+        return [int(line) for line in self.asked.read_text().split() if line.strip()]
+
+    def mcp_port(self, round_n=0):
+        mcp = json.loads((self.root / "runner" / f"n{round_n}" / "mcp.json").read_text())
+        url = mcp["mcpServers"]["unbrowse"]["env"]["UNBROWSE_NODE"]
+        self.assertEqual(mcp["mcpServers"]["unbrowse"]["env"]["UNBROWSE_AGENT_TOKEN"], "unb_testtoken")
+        self.assertTrue(url.startswith("http://127.0.0.1:"), url)
+        return int(url.rsplit(":", 1)[1])
+
+    def test_a_free_port_is_the_one_the_round_starts_on(self):
+        port = self.free_port(4)
+        done = self.start(port)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.asked_ports()[0], port)
+        self.assertEqual(self.mcp_port(), port)
+        self.assertNotIn(7788, self.asked_ports())
+
+    def test_a_port_a_node_already_answers_on_is_left_and_the_round_starts_beside_it(self):
+        port = self.free_port(6)
+        self.hold(port)
+        done = self.start(port)
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertNotIn(port, self.asked_ports(), "the port a node already answers on is not started on")
+        self.assertNotIn(7788, self.asked_ports())
+        # Ten cold tasks at six a round is two nodes. Each client's file names the port that node was started on.
+        ports = self.asked_ports()
+        self.assertEqual([self.mcp_port(i) for i in range(len(ports))], ports)
+        self.assertGreaterEqual(ports[0], port + 1)
+        self.assertGreaterEqual(ports[-1], ports[0] + 2)
+        self.assertIn(f"127.0.0.1:{ports[0]}", done.stdout)
+
+    def test_a_port_taken_between_the_look_and_the_start_is_not_the_rounds(self):
+        port = self.free_port(6)
+        done = self.start(port, REFUSE_FIRST="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.asked_ports()[0], port, "the free port is asked, then refused")
+        self.assertGreater(self.mcp_port(), port)
+        self.assertNotEqual(self.mcp_port(), port)
+
+    def test_the_next_round_keeps_clear_of_the_devnet_port(self):
+        port = self.free_port(8)
+        done = self.start(port, PER="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        first, second = self.mcp_port(0), self.mcp_port(1)
+        self.assertEqual(first, port)
+        self.assertGreaterEqual(second, first + 2, "the next node does not take this one's devnet port")
+
+    def test_the_owners_port_is_never_handed_to_the_scratch_node(self):
+        done = self.start(7788)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn(7788, self.asked_ports())
+        self.assertNotIn(7787, self.asked_ports())
+        ports = self.asked_ports()
+        self.assertEqual([self.mcp_port(i) for i in range(len(ports))], ports)
+        self.assertGreater(ports[0], 7788)
+
+    def test_a_run_looks_a_step_of_its_own_past_the_handed_port(self):
+        port = self.free_port(8)
+        done = self.start(port, GITHUB_RUN_ID="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.asked_ports()[0], port + 2)
+        self.assertEqual(self.mcp_port(), port + 2)
+
+    def test_a_failure_that_is_not_a_taken_port_still_stops_the_round(self):
+        port = self.free_port(4)
+        done = self.start(port, FATAL=str(port))
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("no runtime", done.stderr)
+        self.assertFalse((self.root / "runner" / "n0" / "mcp.json").exists())
+
+    def test_the_slice_starts_through_the_same_script(self):
+        text = (HERE.parents[1] / ".github" / "workflows" / "pr-agent-checks.yml").read_text()
+        start = text.split("name: Start the scratch nodes and write the clients' runs", 1)[1]
+        start = start.split("name: The clients", 1)[0]
+        self.assertIn('start-rounds.sh "$GATE/runs" n 17810', start)
+        self.assertIn("SCOPE: slice", start)
+        self.assertNotIn("17810 + r", start)
+        self.assertNotIn("none.jsonl", start)
+
+
 if __name__ == "__main__":
     unittest.main()
