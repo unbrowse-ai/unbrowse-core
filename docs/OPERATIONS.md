@@ -843,6 +843,10 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 4. Put the printed file in `unbrowse-node/app/networks/arc-mainnet.json`.
 5. Landing: nothing to change for the deploy.
 6. Repository variables: `UNBROWSE_DEFAULT_CHAIN=arc-mainnet`. Raise `MIN_VERSION` if testnet-era nodes must leave.
+   A node a testnet release set up saved `arc-testnet` as its chain without its owner picking it (`chain_chosen`
+   false): on its first start on the mainnet release it asks its owner, in the window's dialog, to move, and moves and
+   restarts only on their yes (`chain::offer_chain`). A no or a headless node stays, and its log names `unbrowse-node
+   chain arc-mainnet`.
 7. Release, and check as for testnet.
 
 ---

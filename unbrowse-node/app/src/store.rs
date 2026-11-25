@@ -1556,6 +1556,11 @@ pub struct Settings {
     /// the node starts; `UNBROWSE_CHAIN` overrides it (`unbrowse-node chain`).
     #[serde(default = "devnet")]
     pub chain: String,
+    /// Whether the owner picked `chain` (`unbrowse-node chain <name>`, the window's settings, a yes to a move): one
+    /// nobody picked is the default an older build started the node on, and the node offers its owner this build's
+    /// network (`chain::offer_chain`). A file from before reads as not picked.
+    #[serde(default)]
+    pub chain_chosen: bool,
     /// The most the node pays, in USDC, to fetch one route another contributor lists: an entry whose fee is above it
     /// is passed over as if it weren't offered, so the node never pays more (R3.3). Agents spend up to it on their
     /// own, with nothing to approve. 0: the node pays for no fetch and uses only free entries and its own routes. A
@@ -1888,6 +1893,7 @@ impl Default for Settings {
             passkeys: true,
             passkeys_never: Vec::new(),
             chain: crate::build_config::default_chain().into(),
+            chain_chosen: false,
             max_fetch_usdc: MAX_FETCH_USDC,
             deposit_floor_usdc: DEPOSIT_FLOOR_USDC,
             coin_dev_buy_bps: COIN_DEV_BUY_BPS,
