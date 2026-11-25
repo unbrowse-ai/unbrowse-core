@@ -52,6 +52,109 @@ class ClaudeIsTheDefault(unittest.TestCase):
         self.assertEqual(got.returncode, 127)
         self.assertIn("is not there", got.stderr)
 
+    def _stand_in(self, d: pathlib.Path, name: str, body: str) -> pathlib.Path:
+        return fake(d, name, body)
+
+    def test_a_weekly_limit_falls_back_to_opencode(self):
+        """The account refusing is not an answer: the captured sentence, is_error, no tokens spent. The same argv
+        runs through opencode on AGENT_MODEL, and a bare Claude alias is not what opencode is given."""
+        sentence = "You've hit your weekly limit · resets Nov 27 at 7am (Asia/Singapore)"
+        for code in (1, 0):
+            with self.subTest(exit=code):
+                self._refuses_and_falls_back(sentence, code, as_json=True)
+        self._refuses_and_falls_back("Your usage credits are exhausted", 1, as_json=True)
+
+    def test_a_spent_credit_on_stderr_falls_back_to_opencode(self):
+        """24 Nov 2026 the jobs died on this sentence with no JSON at all."""
+        self._refuses_and_falls_back("Credit balance is too low", 1, as_json=False)
+
+    def test_a_refusal_with_no_opencode_stands(self):
+        """No fallback binary: the sentence is still the answer, and the log says the refusal stands."""
+        sentence = "You've hit your weekly limit · resets Nov 27 at 7am (Asia/Singapore)"
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            said = d / "claude-out.json"
+            said.write_text(json.dumps({
+                "type": "result", "is_error": True, "result": sentence,
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+            }))
+            self._stand_in(d, "claude", f'cat "{said}"\nexit 1\n')
+            got = run(
+                {"CLAUDE_BIN": str(d / "claude"), "PATH": "/usr/bin:/bin",
+                 "AGENT_MODEL": "opencode-go/deepseek-v4-pro"},
+                ["-p", "review it", "--output-format", "json"],
+                cwd=d,
+            )
+            self.assertNotEqual(got.returncode, 0)
+            self.assertIn("weekly limit", got.stdout)
+            self.assertIn("no `opencode` on PATH", got.stderr)
+            self.assertIn("Claude Code refused", got.stderr)
+
+    def _refuses_and_falls_back(self, sentence: str, code: int, as_json: bool) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            seen = d / "opencode-argv.json"
+            if as_json:
+                said = d / "claude-out.json"
+                said.write_text(json.dumps({
+                    "type": "result", "subtype": "success", "is_error": True, "result": sentence,
+                    "total_cost_usd": 0, "num_turns": 1, "duration_ms": 362,
+                    "usage": {"input_tokens": 0, "output_tokens": 0,
+                              "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+                }))
+                claude_body = f'cat "{said}"\nexit {code}\n'
+            else:
+                said = d / "claude-err.txt"
+                said.write_text(sentence + "\n")
+                claude_body = f'cat "{said}" >&2\nexit {code}\n'
+            self._stand_in(d, "claude", claude_body)
+            self._stand_in(d, "opencode",
+                           f'python3 -c \'import json,sys; json.dump(sys.argv[1:], open("{seen}", "w"))\' "$@"\n'
+                           'printf \'{"type":"text","part":{"text":"the route answered"}}\\n\'\n')
+            got = run(
+                {"CLAUDE_BIN": str(d / "claude"), "PATH": f"{d}:{os.environ['PATH']}",
+                 "AGENT_MODEL": "opencode-go/deepseek-v4-pro"},
+                ["-p", "review it", "--output-format", "json", "--model", "sonnet"],
+                cwd=d,
+            )
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertIn("the route answered", got.stdout)
+            self.assertNotIn("weekly limit", got.stdout)
+            self.assertNotIn("Credit balance", got.stdout)
+            self.assertIn("Claude Code refused", got.stderr)
+            self.assertIn("opencode runs opencode-go/deepseek-v4-pro", got.stderr)
+            argv = json.loads(seen.read_text())
+            self.assertIn("opencode-go/deepseek-v4-pro", argv)
+            self.assertNotIn("sonnet", argv)
+
+    def test_a_real_error_stays_claudes(self):
+        """A failure that spent tokens, or that is not the account's sentence, is Claude's own answer."""
+        cases = [
+            {"type": "result", "is_error": True, "result": "found a bug",
+             "usage": {"input_tokens": 40, "output_tokens": 12, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}},
+            {"type": "result", "is_error": True, "result": "weekly limit reached after the review",
+             "usage": {"input_tokens": 40, "output_tokens": 12, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}},
+            {"type": "result", "is_error": True, "result": "the page returned 500",
+             "usage": {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}},
+        ]
+        for payload in cases:
+            with self.subTest(result=payload["result"]):
+                with tempfile.TemporaryDirectory() as d:
+                    d = pathlib.Path(d)
+                    marker = d / "opencode-ran"
+                    self._stand_in(d, "claude", f'printf \'%s\\n\' \'{json.dumps(payload)}\'\nexit 1\n')
+                    self._stand_in(d, "opencode", f'touch "{marker}"\n')
+                    got = run(
+                        {"CLAUDE_BIN": str(d / "claude"), "PATH": f"{d}:{os.environ['PATH']}",
+                         "AGENT_MODEL": "opencode-go/deepseek-v4-pro"},
+                        ["-p", "review it", "--output-format", "json"],
+                        cwd=d,
+                    )
+                    self.assertEqual(got.returncode, 1, got.stderr)
+                    self.assertIn(payload["result"], got.stdout)
+                    self.assertFalse(marker.exists(), "opencode ran for an answer that was Claude's")
+                    self.assertNotIn("opencode runs", got.stderr)
+
 
 class OpencodeCarriesTheSameJob(unittest.TestCase):
     def fake_opencode(self, d: pathlib.Path, events: list) -> pathlib.Path:

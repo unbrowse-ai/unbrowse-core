@@ -398,5 +398,19 @@ class TheBackstopReadsAMergeWithNoPassedCheckAsRed(unittest.TestCase):
         self.assertTrue(got["red"], got["why"])
 
 
+class TheBackstopMayReadWhatItJudges(unittest.TestCase):
+    """The red-merge job reads the merged pull request's statusCheckRollup, which GitHub only gives a token with
+    `checks: read` and `statuses: read`. Without them every merge since 24 Nov failed before judging anything:
+    "GraphQL: Resource not accessible by integration (…statusCheckRollup)" (Closed pull request 45449059793, #922), so
+    no red merge was ever reverted."""
+
+    def test_the_red_merge_job_may_read_checks_and_statuses(self):
+        import yaml
+        doc = yaml.safe_load((pathlib.Path(__file__).resolve().parents[2] / "workflows" / "pr-closed.yml").read_text())
+        perms = doc["jobs"]["red-merge"]["permissions"]
+        self.assertIn("statusCheckRollup", (pathlib.Path(__file__).resolve().parents[2] / "workflows" / "pr-closed.yml").read_text())
+        self.assertEqual((perms.get("checks"), perms.get("statuses")), ("read", "read"), perms)
+
+
 if __name__ == "__main__":
     unittest.main()

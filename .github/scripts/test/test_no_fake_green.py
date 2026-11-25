@@ -140,7 +140,7 @@ class TheVerdictIsTheConclusion(unittest.TestCase):
         seen = 0
         for wf, job, i, step in every_step():
             run = str(step.get("run", ""))
-            if "run_gate.py collect" in run or "promotion_gate.py check --tasks-only" in run:
+            if BY_HAND.search(run):
                 self.fail(f"{wf} {job} step {i} reads the bank's verdict by hand, not through bank_verdict.sh")
             if "bank_verdict.sh" not in run:
                 continue
@@ -193,6 +193,61 @@ class TheVerdictIsTheConclusion(unittest.TestCase):
         self.assertIn("GATE_OK scope=slice", said)
         self.assertIn("ok=true", out)
 
+    def run_scope(self, scope, runs=(), again=(), kept=(), **env):
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = pathlib.Path(tmp) / "gate"
+            for folder, rows in (("runs", runs), ("again", again)):
+                if folder == "runs" or rows:
+                    (gate / folder / "round-0").mkdir(parents=True)
+                for i, res in enumerate(rows):
+                    (gate / folder / "round-0" / f"{i:03}.res.json").write_text(json.dumps(res))
+            if kept:
+                (gate / "kept.jsonl").write_text("".join(json.dumps(r) + "\n" for r in kept))
+            out = pathlib.Path(tmp) / "out"
+            p = subprocess.run(["bash", str(SCRIPTS / "bank_verdict.sh"), scope, str(gate)], cwd=ROOT,
+                               env={"PATH": os.environ["PATH"], "HOME": tmp, "GITHUB_OUTPUT": str(out), **env},
+                               capture_output=True, text=True, timeout=120)
+            lines = (gate / "results.jsonl").read_text().splitlines() if (gate / "results.jsonl").exists() else []
+            return p.returncode, p.stdout + p.stderr, [json.loads(l) for l in lines]
+
+    @staticmethod
+    def row(i, outcome="right"):
+        return {"id": i, "outcome": outcome, "answer": {"status": "answered", "answer": i}, "masks": [],
+                "trace": [{"tool": "mcp__unbrowse__unbrowse_do", "result": "{}"}], "tool_calls": 1, "wall_s": 1,
+                "needed_hands": False, "meta": {}}
+
+    def test_a_task_run_again_reads_as_its_run_again(self):
+        # staging's #943 runs a changed verdict again into again/ before the verdict; the one script reads it after
+        # runs/, so a task's last line is its result. Read only runs/, the run again was thrown away.
+        ids = json.loads((ROOT / "test-banks/gate/slice.json").read_text())["ids"]
+        first = [self.row(i) for i in ids[1:]] + [self.row(ids[0], "error")]
+        code, said, _ = self.run_scope("slice", runs=first)
+        self.assertNotEqual(code, 0, said)
+        code, said, _ = self.run_scope("slice", runs=first, again=[self.row(ids[0])])
+        self.assertEqual(code, 0, said)
+        self.assertIn("GATE_OK scope=slice", said)
+
+    def test_a_resumed_top1k_shard_keeps_what_it_kept_and_no_other_scope_reads_it(self):
+        # A shard started again keeps an earlier run's results of the same tree (gate-bank.yml writes kept.jsonl from
+        # that run's artifact); the script, which builds the results file alone, starts from them. A slice or a whole
+        # bank has no resume, so a kept.jsonl there is never read: a file left in the folder fakes no green.
+        kept = [self.row("top1k:a.example"), self.row("top1k:a.example#warm")]
+        code, said, results = self.run_scope("top1k", kept=kept, SHARD="0/2", SITES="4")
+        self.assertEqual(code, 0, said)
+        self.assertIn("TOP1K_SHARD_OK", said)
+        self.assertEqual([r["id"] for r in results], ["top1k:a.example", "top1k:a.example#warm"])
+        ids = json.loads((ROOT / "test-banks/gate/slice.json").read_text())["ids"]
+        code, said, results = self.run_scope("slice", kept=[self.row(i) for i in ids])
+        self.assertNotEqual(code, 0, said)
+        self.assertEqual(results, [])
+
+    def test_only_the_one_script_writes_the_verdicts_file(self):
+        # The rule the step test below holds: a step that collects into results.jsonl, or checks it, reads the verdict
+        # by hand. A collect into a scratch file (the run-again pick's first.jsonl) makes no verdict.
+        self.assertTrue(BY_HAND.search('python3 -I test-banks/gate/run_gate.py collect --dir "$GATE/runs" --out "$GATE/results.jsonl"'))
+        self.assertTrue(BY_HAND.search('python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results x'))
+        self.assertFalse(BY_HAND.search('python3 -I test-banks/gate/run_gate.py collect --dir "$GATE/runs" --out "$GATE/first.jsonl"'))
+
     def test_the_bank_says_whether_its_verdict_was_ok_to_the_run_that_called_it(self):
         bank = workflow("gate-bank.yml")
         self.assertEqual(bank["on"]["workflow_call"]["outputs"]["ok"]["value"], "${{ jobs.bank.outputs.ok }}")
@@ -200,6 +255,8 @@ class TheVerdictIsTheConclusion(unittest.TestCase):
 
 
 
+# A step that writes the bank's verdicts file or checks it does by hand what only bank_verdict.sh may do.
+BY_HAND = re.compile(r"run_gate\.py collect[^\n]*results\.jsonl|promotion_gate\.py check --tasks-only")
 GATE_SCRIPT = re.compile(r"bank_verdict\.sh|required_ran\.py|promotion_gate\.py check|promotion-gate\.sh|"
                          r"checks_green\.py|gate_ratchet\.py|trusted_artifact\.py")
 # Every step that reaches a gate's verdict, with the `if` of the step and of its job, as written. A verdict step that
@@ -216,6 +273,9 @@ PINNED = {
         ("matrix.verdict == 'required'", "startsWith(github.ref, 'refs/heads/canary/')"),
     ("gate-bank.yml", "bank", "The gate's verdict"):
         ("${{ !cancelled() }}", "github.event_name != 'schedule' || github.ref == 'refs/heads/staging'"),
+    # The release gate on the top 1,000 sites, every shard together (staging #943, UNB-307).
+    ("gate-bank.yml", "top1k", "The gate's verdict on every shard"):
+        (None, "${{ !cancelled() && needs.place.outputs.scope == 'top1k' }}"),
     ("pr-agent-checks.yml", "slice", "The gate's verdict"):
         ("${{ !cancelled() }}", "github.event.pull_request.draft == false && "
                                 "github.event.pull_request.head.repo.full_name == github.repository"),

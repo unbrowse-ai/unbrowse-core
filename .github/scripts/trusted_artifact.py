@@ -28,6 +28,7 @@ SOURCES = {
     "coverage-summary-": [(".github/workflows/coverage.yml", "push", r"staging|release/.+")],
     "gate-bank-full-": [(".github/workflows/gate-bank.yml", "push", r"release/.+"),
                         (".github/workflows/qa.yml", "schedule", r"staging")],
+    "gate-1k-": [(".github/workflows/gate-1k.yml", "push", r"release/.+")],
 }
 
 
