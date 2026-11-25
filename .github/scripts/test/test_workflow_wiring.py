@@ -135,6 +135,49 @@ def a_schedule_cancels_a_push(doc: dict) -> bool:
     return "github.event_name" not in str(c.get("group", ""))
 
 
+class TheSliceRunsEveryClient(unittest.TestCase):
+    """The slice's clients step, run as GitHub runs it (`bash -e`) on two rounds: one cold client that fails must not
+    stop its round. Fresh verifiers of #935 ran it and found it did: the rest of the round's cold asks and all of its
+    warm asks were skipped and its node left running."""
+
+    def run_step(self, workflow):
+        import os, subprocess, tempfile, yaml
+        doc = yaml.safe_load((WORKFLOWS / workflow).read_text())
+        step = next(s for job in doc["jobs"].values() for s in job.get("steps") or []
+                    if isinstance(s, dict) and s.get("name") == "The clients")
+        with tempfile.TemporaryDirectory() as d:
+            runs, temp = os.path.join(d, "runs"), os.path.join(d, "temp")
+            for r in (0, 1):
+                os.makedirs(os.path.join(runs, f"round-{r}", "warm"))
+                os.makedirs(os.path.join(temp, f"n{r}"))
+                with open(os.path.join(temp, f"n{r}", "node.pid"), "w") as f:
+                    f.write("999999")
+                for k in range(2):
+                    open(os.path.join(runs, f"round-{r}", f"{k:03}.args"), "wb").write(b"cold")
+                    open(os.path.join(runs, f"round-{r}", "warm", f"{k:03}.args"), "wb").write(b"warm")
+            # The client: says it ran, and the first cold one of round 0 fails as a killed or errored client does.
+            fake = os.path.join(d, "claude")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\necho ran >> "$0.log"\ncase "$PWD" in *) ;; esac\n'
+                        '[ -e "$0.failed" ] || { touch "$0.failed"; exit 7; }\nexit 0\n')
+            os.chmod(fake, 0o755)
+            env = dict(os.environ, GATE=d, RUNNER_TEMP=temp, CLAUDE_BIN=fake)
+            got = subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=120)
+            ran = open(fake + ".log").read().count("ran") if os.path.exists(fake + ".log") else 0
+            outs = sum(1 for r in (0, 1) for w in ("", "warm") for k in range(2)
+                       if os.path.exists(os.path.join(runs, f"round-{r}", w, f"{k:03}.out")))
+            return got, ran, outs
+
+    def test_a_failing_cold_client_does_not_stop_its_round(self):
+        for workflow in ("gate-bank.yml", "pr-agent-checks.yml"):
+            with self.subTest(workflow=workflow):
+                got, ran, outs = self.run_step(workflow)
+                self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+                self.assertEqual(ran, 8, f"every client of both rounds runs, cold and warm: {got.stdout}{got.stderr}")
+                self.assertIn("round 0 done", got.stdout)
+                self.assertIn("round 1 done", got.stdout)
+
+
 class WhatAJobIsHandedIsWhatItUses(unittest.TestCase):
     def docs(self) -> dict[str, dict]:
         return {p.name: load(p) for p in sorted(WORKFLOWS.glob("*.y*ml"))}
