@@ -349,7 +349,7 @@ jobs:
       # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
       - name: Stop what an earlier job left running
         run: sh .github/qa/stop-left-nodes.sh
-      # One fresh scratch node per round of twelve tasks (test-banks/gate/start-rounds.sh).
+      # 17810 is where the search starts. A node already answering there is left alone. 7788 is never used.
       - name: Start the scratch nodes and write the clients' runs
         run: sh test-banks/gate/start-rounds.sh "$GATE/runs" n 17810
 
@@ -422,6 +422,7 @@ jobs:
           python3 -I test-banks/gate/run_gate.py again --out "$GATE/results.jsonl" --floor test-banks/gate/promoted-1k.json \
             --bank test-banks/popular-sites/top-1000.json --shard "$SHARD" ${SITES:+--first "$SITES"} \
             --write "$GATE/again.ids" | sed 's/^/n=/' | tee -a "$GITHUB_OUTPUT"
+      # 18810 is where the search starts. A node already answering there is left alone. 7788 is never used.
       - name: Start the scratch nodes again and write the clients' runs
         if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
         run: sh test-banks/gate/start-rounds.sh "$GATE/again" a 18810 --again "$GATE/again.ids"
