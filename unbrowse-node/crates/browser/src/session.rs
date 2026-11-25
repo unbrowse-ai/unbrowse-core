@@ -213,15 +213,15 @@ mod tests {
         let (secs, t0) = (std::time::Duration::from_secs, tokio::time::Instant::now());
         let mut open = Open::default();
         assert!(!open.holds(secs(0), t0, &Waits::default()), "nothing open");
-        // An ad's call, on its way: a short while.
+        // An ad's call, on its way: a short while, counted from when it was sent.
         open.note(&sent("ad", "XHR", "https://ads.example/bid?slot=top"), PAGE, &asked, t0);
-        assert!(open.holds(secs(4), t0, &Waits::default()) && !open.holds(secs(6), t0, &Waits::default()));
+        assert!(open.holds(secs(4), t0 + secs(4), &Waits::default()) && !open.holds(secs(6), t0 + secs(6), &Waits::default()));
         // The page asking for its answer: longer, and through the answer's arriving.
         let body = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": "list", "type": "Fetch", "request": {"url": "https://air.example/api/FlightListSearch", "postData": "{\"dcity\":\"BJS\"}"}}});
         open.note(&body, PAGE, &asked, t0);
-        assert!(open.holds(secs(12), t0, &Waits::default()));
+        assert!(open.holds(secs(12), t0 + secs(12), &Waits::default()));
         open.note(&said("Network.responseReceived", "list"), PAGE, &asked, t0);
-        assert!(open.holds(secs(20), t0, &Waits::default()) && !open.holds(secs(26), t0, &Waits::default()), "bounded");
+        assert!(open.holds(secs(20), t0 + secs(20), &Waits::default()) && !open.holds(secs(26), t0 + secs(26), &Waits::default()), "bounded");
         open.note(&said("Network.loadingFinished", "list"), PAGE, &asked, t0);
         open.note(&said("Network.loadingFailed", "ad"), PAGE, &asked, t0);
         assert!(open.holds(secs(12), t0, &Waits::default()), "a moment for the page to act on its answer");
@@ -234,14 +234,40 @@ mod tests {
         // A report of the page carries what it was asked, inside its address: it is not the page asking.
         let mut report = Open::default();
         report.note(&sent("err", "Fetch", "https://errors.example/envelope?page=https%3A%2F%2Fair.example%2Fflights%2Fshowfarefirst%3Fdcity%3Dbjs%26acity%3Dsin%26n%3D2"), PAGE, &asked, t0);
-        assert!(!report.holds(secs(6), t0, &Waits::default()));
+        assert!(!report.holds(secs(6), t0 + secs(6), &Waits::default()));
         // A stream that has begun holds whatever it carries; a call that has not begun and carries nothing does not.
         let mut other = Open::default();
         other.note(&sent("feed", "Fetch", "https://air.example/api/feed"), PAGE, &asked, t0);
-        assert!(!other.holds(secs(6), t0, &Waits::default()));
-        other.note(&said("Network.responseReceived", "feed"), PAGE, &asked, t0);
-        assert!(other.holds(secs(6), t0, &Waits::default()));
+        assert!(!other.holds(secs(6), t0 + secs(6), &Waits::default()));
+        other.note(&said("Network.responseReceived", "feed"), PAGE, &asked, t0 + secs(6));
+        assert!(other.holds(secs(6), t0 + secs(6), &Waits::default()));
         assert!(carries_what_was_asked("https://air.example/s?q=tiny%20house", &["tiny house".to_string()]));
+    }
+
+    /// A page that asks for its data late — after its settle time, and past the grace counted from it — is waited for
+    /// from when it asked, not from when the page settled. The page this was found on settled at 6 s, sent its call at
+    /// 13.7 s and was cut at 17.1 s with the answer on its way; counted from the settle its call had no protection at
+    /// all, and the walk kept the emoji-asset list that had answered instead of the posts it was asked for.
+    #[test]
+    fn a_call_the_page_sends_late_is_waited_for_from_when_it_was_sent() {
+        let sent = |id: &str, kind: &str, url: &str| serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": id, "type": kind, "request": {"url": url}}});
+        let said = |method: &str, id: &str| serde_json::json!({"method": method, "params": {"requestId": id}});
+        const PAGE: &str = "https://shop.example/i/bookmarks";
+        let asked = asked_of(PAGE);
+        let (secs, t0) = (std::time::Duration::from_secs, tokio::time::Instant::now());
+        let mut open = Open::default();
+        // The page's first call, answered at once: by 12 s nothing is open and the walk would end.
+        open.note(&sent("early", "XHR", "https://ads.example/bid?slot=top"), PAGE, &asked, t0);
+        open.note(&said("Network.loadingFinished", "early"), PAGE, &asked, t0 + secs(1));
+        assert!(!open.holds(secs(12), t0 + secs(12), &Waits::default()), "nothing open: the walk ends");
+        // Then the page asks for what it shows, 14 s in: it is waited for from its own send, though the settle and its
+        // grace were 8 s ago, and for its own grace and no longer.
+        open.note(&sent("late", "Fetch", "https://shop.example/api/list"), PAGE, &asked, t0 + secs(14));
+        assert!(open.holds(secs(15), t0 + secs(15), &Waits::default()), "sent a second ago: waited for");
+        assert!(open.holds(secs(18), t0 + secs(18), &Waits::default()), "four seconds on: still on its way");
+        assert!(!open.holds(secs(20), t0 + secs(20), &Waits::default()), "six: its grace is spent");
+        // Counted from the settle, the call that went out at 14 s was never waited for at all: the rule this replaced.
+        assert!(t0 + secs(18) > t0 + secs(6) + Waits::default().in_flight, "the settle counted from is long spent");
     }
 
     /// A walk whose caller sets no waits waits as walks always have, and one whose caller sets them is held as long as
@@ -258,7 +284,7 @@ mod tests {
         const PAGE: &str = "https://air.example/flights";
         let mut open = Open::default();
         open.note(&serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": "ad", "type": "XHR", "request": {"url": "https://ads.example/bid?slot=top"}}}), PAGE, &asked_of(PAGE), t0);
-        assert!(open.holds(secs(4), t0, &Waits::default()) && !open.holds(secs(4), t0, &short), "held as long as the walk said");
+        assert!(open.holds(secs(4), t0 + secs(4), &Waits::default()) && !open.holds(secs(4), t0 + secs(4), &short), "held as long as the walk said");
     }
 
     /// A nudge the page answers with nothing, in any of its contexts, ends the walk's browsing; one it answers with a
@@ -1806,7 +1832,11 @@ fn write_synced(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// How long past its settle time a walk waits for the page's data calls already sent to answer.
+/// How long a walk waits for a data call the page has sent to answer, counted from when that call was sent and not
+/// from when the page settled: a page that asks for its data late is waited for as long as one that asks early, and a
+/// page that asks late and never answers holds the walk no longer. Counted from the settle, a page whose call went out
+/// after settle + this grace had no protection at all (x.com/i/bookmarks, 26 Nov 2026: its call went out at 13.7 s of a
+/// walk that settled at 6 s and ended at 17.1 s, and the answer it was looking for was cut with it).
 const IN_FLIGHT_GRACE: std::time::Duration = std::time::Duration::from_millis(5_000);
 
 /// How long past its settle time a walk waits for what the page is plainly still doing (`Open::still_asking`).
@@ -1869,8 +1899,9 @@ fn browse_move(open: &Open, ready: tokio::time::Instant, nudged: Option<tokio::t
 /// answered, or its scripts had not all arrived and it was never sent.
 #[derive(Default, Clone)]
 struct Open {
-    /// Every data call sent and not yet finished.
-    calls: std::collections::HashSet<String>,
+    /// Every data call sent and not yet finished, with when it was sent: a call is waited for from its own send, not
+    /// from the page's settle (`IN_FLIGHT_GRACE`).
+    calls: std::collections::HashMap<String, tokio::time::Instant>,
     /// Of what is open, what says the page is still asking: a data call that sends what the page's address was asked
     /// (the page asking for its answer), and a data call whose answer has begun and is still arriving (a stream). A
     /// call that sends the page's whole address is reporting the page, not asking for it.
@@ -1901,7 +1932,7 @@ impl Open {
             // waited for while it is on its way, as any call, but sending it is not the page reading on, and an answer
             // to it that carries nothing (`REPORT_ANSWER`) has the page acting on nothing.
             "Network.requestWillBeSent" if reports(v, page) => {
-                self.calls.insert(id.clone());
+                self.calls.insert(id.clone(), now);
                 self.reporting.insert(id);
             }
             "Network.requestWillBeSent" => {
@@ -1909,10 +1940,10 @@ impl Open {
                 if matches!(kind, Some("XHR" | "Fetch" | "Script" | "Document" | "EventSource" | "WebSocket")) {
                     self.last_sent = Some(now);
                 }
-                self.note_sent(v, kind, id, page, asked);
+                self.note_sent(v, kind, id, page, asked, now);
             }
             // An answer that has begun: until it ends, it is arriving.
-            "Network.responseReceived" if self.calls.contains(&id) && !self.reporting.contains(&id) => {
+            "Network.responseReceived" if self.calls.contains_key(&id) && !self.reporting.contains(&id) => {
                 self.asking.insert(id);
             }
             "Network.loadingFinished" | "Network.loadingFailed" => {
@@ -1927,14 +1958,14 @@ impl Open {
     }
 
     /// Notes a request the walked page sent, of Chrome's `kind`.
-    fn note_sent(&mut self, v: &serde_json::Value, kind: Option<&str>, id: String, page: &str, asked: &[String]) {
+    fn note_sent(&mut self, v: &serde_json::Value, kind: Option<&str>, id: String, page: &str, asked: &[String], now: tokio::time::Instant) {
         match kind {
             Some("XHR" | "Fetch") => {
                 let sent = format!("{} {}", v.pointer("/params/request/url").and_then(|u| u.as_str()).unwrap_or_default(), v.pointer("/params/request/postData").and_then(|p| p.as_str()).unwrap_or_default());
                 if carries_what_was_asked(&sent, asked) && !reports_the_page(&sent, page) {
                     self.asking.insert(id.clone());
                 }
-                self.calls.insert(id);
+                self.calls.insert(id, now);
             }
             Some("Script") if v.pointer("/params/request/url").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("http")) => {
                 self.scripts.insert(id);
@@ -1959,10 +1990,12 @@ impl Open {
 
     /// Whether the walk waits on, `past` its settle time: for what the page is still asking, and a moment after each
     /// ends, up to the walk's `asking` wait (`ASKING_GRACE`); for a script still arriving, up to its `scripts` wait; for
-    /// any other data call on its way, up to its `in_flight` wait (`IN_FLIGHT_GRACE`).
+    /// any other data call on its way, up to its `in_flight` wait (`IN_FLIGHT_GRACE`) from when that call was sent.
     fn holds(&self, past: std::time::Duration, now: tokio::time::Instant, waits: &Waits) -> bool {
         let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
-        ((!self.asking.is_empty() || acting) && past < waits.asking) || (!self.scripts.is_empty() && past < waits.scripts) || (!self.calls.is_empty() && past < waits.in_flight)
+        // Counted from the oldest call still on its way, not from the settle: a page that asks late is waited for.
+        let on_its_way = self.calls.values().min().is_some_and(|sent| now.duration_since(*sent) < waits.in_flight);
+        ((!self.asking.is_empty() || acting) && past < waits.asking) || (!self.scripts.is_empty() && past < waits.scripts) || on_its_way
     }
 }
 
