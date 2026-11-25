@@ -28,29 +28,6 @@ pub fn a_plain_word(value: &str) -> bool {
         && (rest.iter().all(|c| c.is_lowercase()) || value.chars().all(char::is_uppercase))
 }
 
-/// Whether a value is a name written as words in camel case (`TitleContentRating`, `getElementById`): letters only, at
-/// most 48, cut before each capital into two or more pieces, each a plain word ([`a_plain_word`]) of at least two
-/// letters, and three letters a piece or more on average. A person writes such a name (a GraphQL operation, a function
-/// a page calls) and every visitor's page says it. A token's letters run their case at random, about one capital in
-/// two, so its pieces come out a letter or two long, and it usually carries digits besides. Read from the string's own
-/// shape, not from any language's words.
-pub fn a_camel_case_name(value: &str) -> bool {
-    let n = value.chars().count();
-    if !(2..=48).contains(&n) || !value.chars().all(|c| c.is_ascii_alphabetic()) {
-        return false;
-    }
-    let mut pieces: Vec<String> = Vec::new();
-    let mut piece = String::new();
-    for c in value.chars() {
-        if c.is_ascii_uppercase() && !piece.is_empty() {
-            pieces.push(std::mem::take(&mut piece));
-        }
-        piece.push(c);
-    }
-    pieces.push(piece);
-    pieces.len() >= 2 && pieces.iter().all(|p| p.len() >= 2 && a_plain_word(p)) && n >= 3 * pieces.len()
-}
-
 /// How many characters before a value in text are kept to find it again.
 const TEXT_CONTEXT: usize = 32;
 

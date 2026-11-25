@@ -5928,6 +5928,40 @@ fn steve_qa_a_camel_case_name_the_page_sent_back_is_never_said_as_the_session() 
     assert!(heard.contains("TitleContentRating") && heard.contains("TitleMainSidebarQuery"), "UNB-300: a camel-case name was said as the session: {heard}");
 }
 
+/// A name the site's own answers use as a field of two or more records is the site's schema, the same for every
+/// visitor, and the page sending it back hands no one a credential. booking.com, PR 940's slice (25 Nov 2026): each
+/// hotel's price sat under `amountPerStay`, the page's query asked for that field by name, and the reply read
+/// `"displayPrice":{"{session}":…}`, so the agent found no price. Read from where the name sits in the walk, not from
+/// its shape (a shape rule let 1.4% of random 16-letter tokens through, measured 25 Nov 2026). A token a site keys
+/// one record by, once, is no field name and stays held.
+#[test]
+fn steve_qa_a_field_name_the_sites_records_share_is_never_said_as_the_session() {
+    let home = store::scratch_home("steve-qa-field-name");
+    let (rt, node, agent) = agent_node(&home);
+    let token = "QwErTyUiOpAsDfGhJkLzXc";
+    crate::session_held::note_trace(&unbrowse_learn::Trace {
+        exchanges: vec![
+            walk_exchange("https://www.stays.example/api/config", vec![], json!({ "price_field": "amountPerStay", "sessions": { token: { "since": 1 } } })),
+            walk_exchange(
+                &format!("https://www.stays.example/api/search?select=amountPerStay&sid={token}"),
+                vec![],
+                json!({ "results": [
+                    { "name": "Sakura Hotel", "displayPrice": { "amountPerStay": { "amount": "$71" } } },
+                    { "name": "APA Hotel", "displayPrice": { "amountPerStay": { "amount": "$123" } } }
+                ] }),
+            ),
+        ],
+        inputs: Vec::new(),
+    });
+    let heard = heard_by_an_agent(&rt, &node, &agent, json!({ "results": [
+        { "name": "Sakura Hotel", "displayPrice": { "amountPerStay": { "amount": "$71" } } },
+        { "name": "APA Hotel", "displayPrice": { "amountPerStay": { "amount": "$123" } } }
+    ], "sid": token }));
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(heard.contains("amountPerStay"), "UNB-300: the site's field name was said as the session: {heard}");
+    assert!(!heard.contains(token), "a token keyed once is no field name, and stays held: {heard}");
+}
+
 /// A name the site's own script carries (`getElementById`, an operation's name in the bundle) is its code, fetched by
 /// every visitor, and the page sending it back hands no one a credential. Steve saw an npm README read
 /// `document.{session}('root')`.
