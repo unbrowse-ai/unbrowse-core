@@ -366,6 +366,44 @@ class TheVerdictStep(unittest.TestCase):
         self.assertIn("judge: $0.02 over 1 run(s)", summary)
 
 
+class EveryShard(unittest.TestCase):
+    """gate-bank.yml's job that scores every top1k shard together, run as written. The 20-site pilot (run 45550694686,
+    25 Nov 2026) ran 40 tasks in its one shard and this job scored none: one artifact is unpacked straight into the
+    download's folder, several each into a folder of its own name, and the step looked only inside named folders."""
+
+    def run_step(self, layout):
+        import subprocess
+        import yaml
+        wf = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())
+        step = next(s for s in wf["jobs"]["top1k"]["steps"] if s.get("name") == "Every shard's score")["run"]
+        row = lambda i: json.dumps({"id": i, "phase": "cold", "outcome": "right", "tool_calls": 1, "wall_s": 30,
+                                    "meta": {"total_cost_usd": 0.1}}) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            shards = pathlib.Path(tmp) / "shards"
+            for folder, ids in layout.items():
+                (shards / folder).mkdir(parents=True, exist_ok=True)
+                (shards / folder / "results.jsonl").write_text("".join(row(i) for i in ids))
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "RUNNER_TEMP": tmp, "SITES": "2",
+                   "GITHUB_ENV": str(pathlib.Path(tmp) / "env"), "GITHUB_STEP_SUMMARY": str(pathlib.Path(tmp) / "sum")}
+            p = subprocess.run(["bash", "-e", "-c", step], cwd=HERE.parents[1], env=env, capture_output=True, text=True,
+                               timeout=120)
+            return p.returncode, p.stdout + p.stderr, (pathlib.Path(tmp) / "sum").read_text() if p.returncode == 0 else ""
+
+    def test_one_shards_artifact_unpacked_straight_into_the_folder_is_scored(self):
+        code, said, summary = self.run_step({".": ["top1k:google.com", "top1k:cloudflare.com"]})
+        self.assertEqual(code, 0, said)
+        self.assertIn("tasks 4; run 2; not run 2", summary)
+
+    def test_several_shards_each_in_its_own_folder_are_scored_together(self):
+        code, said, summary = self.run_step({"a-0of2": ["top1k:google.com"], "a-1of2": ["top1k:cloudflare.com"]})
+        self.assertEqual(code, 0, said)
+        self.assertIn("tasks 4; run 2; not run 2", summary)
+
+    def test_no_shard_results_is_red(self):
+        code, said, _ = self.run_step({})
+        self.assertNotEqual(code, 0, said)
+
+
 def call(tool, result, is_error=False):
     return {"tool": f"mcp__unbrowse__{tool}", "input": {}, "is_error": is_error, "result": result}
 

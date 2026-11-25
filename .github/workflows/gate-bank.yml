@@ -446,16 +446,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - id: tree
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      # This tree's shards only. One artifact is unpacked straight into the path, several each into a folder of its
+      # name (pilot 45550694686 scored nothing when this read the folders' names), so the results are found by name.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: gate-bank-top1k-*
+          pattern: gate-bank-top1k-${{ steps.tree.outputs.tree }}-*of*
           path: ${{ runner.temp }}/shards
       - name: Every shard's score
         run: |
           tree=$(git rev-parse 'HEAD^{tree}')
           out="$RUNNER_TEMP/top1k"
           mkdir -p "$out"
-          find "$RUNNER_TEMP/shards" -path "*gate-bank-top1k-$tree-*" -name results.jsonl | sort | xargs -r cat > "$out/results.jsonl"
+          find "$RUNNER_TEMP/shards" -name results.jsonl | sort | xargs -r cat > "$out/results.jsonl"
+          [ -s "$out/results.jsonl" ] || { echo "::error title=Gate bank (top1k) every shard::no shard of tree $tree left results"; exit 1; }
           python3 -I test-banks/gate/run_gate.py score --out "$out/results.jsonl" --bank test-banks/popular-sites/top-1000.json \
             ${SITES:+--first $SITES} --md "$out/score.md" > /dev/null
           { echo "### Gate bank (top1k, every shard), tree \`$tree\`"; cat "$out/score.md"; } >> "$GITHUB_STEP_SUMMARY"
