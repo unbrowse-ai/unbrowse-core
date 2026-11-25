@@ -229,8 +229,9 @@ jobs:
           # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
           .github/tools/claude-cli/node_modules/.bin/claude --version
-      # The fallback CLI. Claude Code is tried first; a refusal (a weekly limit, a spent credit) runs this.
+      # The model CLI, when the switch is on opencode: same runner, installed locally, on this job's path.
       - name: The model CLI (opencode)
+        if: vars.AGENT_CLI == 'opencode'
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
@@ -479,9 +480,9 @@ jobs:
           # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
           .github/tools/claude-cli/node_modules/.bin/claude --version
-      # The fallback CLI. Claude Code is tried first; a refusal (a weekly limit, a spent credit) runs this.
+      # The model CLI, when the switch is on opencode: same runner, installed locally, on this job's path.
       - name: The model CLI (opencode)
-        if: steps.passed.outputs.cache-hit != 'true'
+        if: vars.AGENT_CLI == 'opencode'
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
@@ -577,8 +578,9 @@ jobs:
           # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
           .github/tools/claude-cli/node_modules/.bin/claude --version
-      # The fallback CLI. Claude Code is tried first; a refusal (a weekly limit, a spent credit) runs this.
+      # The model CLI, when the switch is on opencode: same runner, installed locally, on this job's path.
       - name: The model CLI (opencode)
+        if: vars.AGENT_CLI == 'opencode'
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
