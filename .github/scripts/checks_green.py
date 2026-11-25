@@ -149,7 +149,9 @@ def gh_runs(repo: str, sha: str, event: str | None) -> list[dict]:
     argv = ["gh", "api", "-X", "GET", f"repos/{repo}/actions/runs", "-f", f"head_sha={sha}", "-f", "per_page=100",
             "--paginate", "--jq", ".workflow_runs[]"]
     if event:
-        argv[6:6] = ["-f", f"event={event}"]
+        # Its own -f pair. Spliced in at a fixed index it once landed between `-f` and `head_sha=…`, and every release
+        # failed to ask (Release 45442586420).
+        argv[5:5] = ["-f", f"event={event}"]
     out = subprocess.run(argv, capture_output=True, text=True, check=True).stdout
     return [json.loads(line) for line in out.splitlines() if line.strip()]
 

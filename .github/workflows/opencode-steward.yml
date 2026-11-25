@@ -18,8 +18,8 @@
 #   wins), with an `Autofix-Run:` trailer; CI and Coverage start on it. It merges only through the self-merge gate.
 # - A conflict with staging is reported in the comment, never merged here.
 #
-# Knobs: secret OPENCODE_API_KEY; var OPENCODE_MODEL (default AGENT_MODEL, then
-# agent_cli.py's DEFAULT_MODEL; never a Claude model, UNB-248); var OPENCODE_STEWARD
+# Knobs: var AGENT_CLI (claude, the default: the pinned Claude Code CLI on CLAUDE_CODE_OAUTH_TOKEN(_2); opencode:
+# OpenCode on OPENCODE_API_KEY with AGENT_MODEL, never a Claude model, UNB-248); var OPENCODE_STEWARD
 # (`on`, `manual` = only a dispatch, `off`). Label `no-steward` keeps it off one pull request.
 name: PR Steward
 
@@ -38,6 +38,13 @@ concurrency:
   cancel-in-progress: false
 
 permissions: {}
+
+# The switch between the CLIs that ask the model, as every other model step reads it (agent_cli.py): `claude` (the
+# default) runs the pinned Claude Code CLI, `opencode` runs OpenCode. Lewis, 25 Nov 2026: "lets switch back to claude
+# code then instead of opencode".
+env:
+  AGENT_CLI: ${{ vars.AGENT_CLI }}
+  AGENT_MODEL: ${{ vars.AGENT_MODEL }}
 
 jobs:
   place:
@@ -88,12 +95,15 @@ jobs:
     steps:
       - id: auth
         env:
+          SWITCH: ${{ vars.AGENT_CLI }}
+          CLAUDE: ${{ secrets.ANTHROPIC_API_KEY || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
-          if [ -n "$KEY" ]; then
+          if [ "${SWITCH:-claude}" = opencode ]; then held=$KEY; need="OPENCODE_API_KEY (an OpenCode Console key)"; else held=$CLAUDE; need="CLAUDE_CODE_OAUTH_TOKEN"; fi
+          if [ -n "$held" ]; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::PR Steward didn't run: add OPENCODE_API_KEY as a repository secret (an OpenCode Console key)"
+            echo "::warning::PR Steward didn't run: add $need as a repository secret"
           fi
       # Which pull request, and which of the three asks this is.
       - name: The pull request
@@ -188,12 +198,29 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
+      # Both CLIs, lifecycle scripts off and proven before any key: Claude Code is tried first, a refusal runs opencode.
+      - name: Install the pinned Claude CLI
+        if: steps.plan.outputs.act == 'true'
+        run: |
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
+          .github/tools/claude-cli/node_modules/.bin/claude --version
       - name: Install the pinned opencode CLI
         if: steps.plan.outputs.act == 'true'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/opencode
           node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs
           .github/tools/opencode/node_modules/.bin/opencode --version
+          echo "$GITHUB_WORKSPACE/.github/tools/opencode/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Pick the Claude credential that answers
+        id: credential
+        if: steps.plan.outputs.act == 'true' && vars.AGENT_CLI != 'opencode'
+        env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
       - name: Place the agent's config
         if: steps.plan.outputs.act == 'true'
         run: |
@@ -205,13 +232,19 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/opencode-home
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          ASKED: ${{ vars.OPENCODE_MODEL || vars.AGENT_MODEL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
-          # The model is checked the way every CI agent's is: a Claude model is refused, a fallback is said.
-          MODEL=$(python3 -I .github/scripts/agent_cli.py --which-model "$ASKED")
-          timeout 35m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived \
-            --agent steward --format json --model "$MODEL" \
-            "Read pr/.autofix/run.md and do what it asks, as your instructions say." \
+          # The CLI the switch names, through agent_cli.py, as every model step asks: on claude the pinned Claude Code CLI
+          # with these flags as they are; on opencode the same flags carried over. The agent reads anywhere in the
+          # checkout, edits only under pr/, runs no shell, fetches nothing and reads no .env.
+          timeout 35m python3 -I .github/scripts/agent_cli.py \
+            -p "Read pr/.autofix/run.md and do what it asks, as your instructions say." \
+            --append-system-prompt "$(awk 'NR==1 && /^---$/ {f=1; next} f && /^---$/ {f=0; next} !f' .github/opencode/agents/steward.md)" \
+            --output-format stream-json --verbose --strict-mcp-config --setting-sources project --no-session-persistence \
+            --tools Read,Grep,Glob,Edit,Write --allowedTools "Read,Grep,Glob,Edit(pr/**),Write(pr/**)" \
+            --disallowedTools "Bash,NotebookEdit,WebFetch,WebSearch,Read(**/.env),Read(**/.env.*)" \
+            --max-turns 80 \
             > "$RUNNER_TEMP/steward-events.jsonl" < /dev/null
         continue-on-error: true
       # From here on no step holds a model credential, and only staging's scripts run.

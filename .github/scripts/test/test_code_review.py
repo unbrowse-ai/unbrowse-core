@@ -53,6 +53,24 @@ class Reading(unittest.TestCase):
         self.assertEqual(code_review.object_in('Here:\n```json\n{"a": 1}\n```\nDone.'), {"a": 1})
         self.assertEqual(code_review.object_in('noise {"a": 2} noise'), {"a": 2})
 
+    def test_claude_codes_stream_is_read_for_its_answer_and_cost(self):
+        """The review asks through agent_cli.py, which writes Claude Code's stream-json on either CLI (Lewis, 25 Nov
+        2026: "lets switch back to claude code"): the answer is the result event's text, the cost its total."""
+        stream = [
+            json.dumps({"type": "system", "subtype": "init", "model": "claude-sonnet-5-5"}),
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Reading review.diff."}]}}),
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": '{"summary":"ok","findings":[]}'}]}}),
+            json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": '{"summary":"ok","findings":[]}',
+                        "total_cost_usd": 0.0731}),
+        ]
+        self.assertEqual(code_review.answer(stream), '{"summary":"ok","findings":[]}')
+        self.assertEqual(code_review.cost(stream), 0.0731)
+
+    def test_a_refused_run_says_what_the_model_said(self):
+        stream = [json.dumps({"type": "result", "subtype": "success", "is_error": True, "result": "Credit balance is too low"})]
+        self.assertEqual(code_review.answer(stream), "")
+        self.assertEqual(code_review.refusal(stream), "Credit balance is too low")
+
     def test_an_answer_with_no_object_is_an_error_not_an_empty_review(self):
         with self.assertRaises(ValueError):
             code_review.object_in("I could not review this.")
