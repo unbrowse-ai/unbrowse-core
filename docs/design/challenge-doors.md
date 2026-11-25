@@ -131,8 +131,12 @@ route from it, and closed the browser mid-check. The call-side reader (1) would 
 - **G4. `Source::Solver` is implemented and never registered**, so a wall the owner's solver could clear is an honest
   failure today. *2026-11-25:* the agent's half is built: `unbrowse_challenge` `solve` finds the check in the page or a
   frame of it, gets a token from the node's solver (the owner's, or Unbrowse's gateway for a signed-in owner) and hands
-  it over in the frame's main world. The call-time half, a route's wall cleared by the solver with no agent step,
-  is still unregistered.
+  it over in the frame's main world. *Later the same day:* the call-time half is registered too. A solve keeps the
+  request the page then sent with the token (`app/src/redeem.rs`: each value read as the token, a value of the check's
+  address, or a short constant; a long value the page computed is left out). A call whose answer names its check
+  (`refusal::read` → `Wall::Check`, now also for a page that is only a script sending the reader on, `page::sent_on`)
+  fails as a door, and `Source::Solver` reads the check page over the call's transport, gets a token and sends that
+  request; what the site sets is the pass. The solver now comes before the engine for a check that asks a person.
 - **G5. `docs/DOORS.md` has no class for a check that serves itself.** Its `Unknown` row says "credential none found,
   earn recompute, a browserless re-fetch, then report" — which is precisely wrong for a proof of work (a re-fetch
   returns a new challenge). The class and its earner need to be written down.

@@ -429,6 +429,10 @@ impl RouteClient {
         use crate::refusal::Source;
         let mut asked_the_page = false;
         for source in wall.sources() {
+            // Held, only what the node holds against a wall is tried: no page asked again and no browser opened.
+            if self.heal_held && matches!(source, Source::Page | Source::Sandbox | Source::Engine) {
+                continue;
+            }
             let cleared = match source {
                 Source::Page | Source::Sandbox => {
                     if std::mem::replace(&mut asked_the_page, true) || !self.refresh_session() {
@@ -1290,6 +1294,19 @@ impl RouteClient {
                 }
             }
         }
+        // A door is cleared by what its own answer says may clear it, in that order (`Wall::sources`): the page asked
+        // again is first on every list that has it, so a door whose answer was not read is still asked its page. A
+        // wall stands in front of the route, it is not the route gone wrong: what the node holds against it (the
+        // owner's session, a solver) is tried even where a heal is held, with no browser opened for it (`clear`).
+        let wall = match &first {
+            Err(ReplayError::Door { wall, door, .. }) => Some((wall.clone().unwrap_or(crate::refusal::Wall::Refused), door.clone())),
+            _ => None,
+        };
+        if let Some((wall, door)) = &wall {
+            if let Some(cleared) = self.clear(wall, door, inputs) {
+                return cleared;
+            }
+        }
         // Held, nothing of the node's own mends the call: it fails as it failed (`holding_the_heal`).
         if self.heal_held {
             eprintln!("   [own-ask] held: heal at RouteClient::call_with_ledger");
@@ -1306,17 +1323,7 @@ impl RouteClient {
         // cookies it hands back into the jar, the chain run again. Only a page that hands back nothing new — or one
         // behind a wall — costs the browser a walk (the Eden report's Lazada call, which opened a browser for a
         // session cookie that the page itself had re-issued).
-        // A door is cleared by what its own answer says may clear it, in that order (`Wall::sources`): the page asked
-        // again is first on every list that has it, so a door whose answer was not read is still asked its page.
-        let wall = match &first {
-            Err(ReplayError::Door { wall, door, .. }) => Some((wall.clone().unwrap_or(crate::refusal::Wall::Refused), door.clone())),
-            _ => None,
-        };
-        if let Some((wall, door)) = &wall {
-            if let Some(cleared) = self.clear(wall, door, inputs) {
-                return cleared;
-            }
-        } else if first.as_ref().err().is_some_and(|e| e.is_stale()) && self.refresh_session() {
+        if wall.is_none() && first.as_ref().err().is_some_and(|e| e.is_stale()) && self.refresh_session() {
             let (again, ledger) = self.run(inputs);
             if again.is_ok() || ledger.retry(self.writes) != Retry::AsIs {
                 return (again, ledger);
@@ -6174,6 +6181,59 @@ mod strangers_tests {
             };
             Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status, response_headers: vec![], response_body: Some(body.into()), response_mime: mime.into(), resource_type: None, main_frame: None })
         }
+    }
+
+    /// A shop whose calls answer 200 with data that says the caller must pass a check, and names its page (as a shop's
+    /// results call did on 2026-11-25), until a request carries the pass.
+    struct NamesItsCheck;
+
+    impl Fetch for NamesItsCheck {
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            let cookie = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone()).unwrap_or_default();
+            let body = match (req.url.path(), cookie.contains("cleared=yes")) {
+                ("/api/list", false) => r#"{"ret":["FAIL_SYS_USER_VALIDATE","RGV587_ERROR::SM::busy"],"data":{"url":"https://shop.example.com/api/_check/punish?x5secdata=d1"}}"#,
+                (p, _) if p.starts_with("/api") => r#"{"items":[1]}"#,
+                _ => "<html></html>",
+            };
+            Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: vec![], response_body: Some(body.into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+        }
+    }
+
+    /// A call answered with data that names the check to pass meets a door, not a route gone wrong: the wall is the
+    /// check at that address, and what the node holds against it (here a solver) clears it even where a heal is held,
+    /// with no browser opened, and the call answers.
+    #[test]
+    fn a_check_named_in_a_calls_answer_is_a_door_cleared_even_where_a_heal_is_held() {
+        use crate::refusal::{Cleared, Source, Wall};
+        let told: std::sync::Arc<Mutex<Vec<Wall>>> = Default::default();
+        let heard = told.clone();
+        let pass = Cleared { cookies: [("cleared".to_string(), "yes".to_string())].into(), ttl: Some(7000), bound_to: None, by: Some(Source::Solver) };
+        let solver: Clearer = Box::new(move |wall| {
+            heard.lock().unwrap().push(wall.clone());
+            Some(pass.clone())
+        });
+        let mut client = RouteClient::new(two_reads(false)).with_clearer(Source::Solver, solver);
+        client.root = Some("https://shop.example.com/".into());
+        client.target = Some(("GET".into(), "/api/list".into()));
+        client.wire = Some(|| Box::new(NamesItsCheck));
+        client.heal_held = true;
+        let (answer, _) = client.call_with_ledger(&HashMap::new());
+        assert!(answer.is_ok(), "the solver's pass opens the check: {answer:?}");
+        assert_eq!(*told.lock().unwrap(), [Wall::Check { url: "https://shop.example.com/api/_check/punish?x5secdata=d1".into() }]);
+        assert!(!client.used_browser.load(std::sync::atomic::Ordering::Relaxed), "no browser for it");
+
+        // With nothing to clear it, the call fails as the door it met, saying where the check is.
+        let mut bare = RouteClient::new(two_reads(false));
+        bare.root = Some("https://shop.example.com/".into());
+        bare.target = Some(("GET".into(), "/api/list".into()));
+        bare.wire = Some(|| Box::new(NamesItsCheck));
+        bare.heal_held = true;
+        let (answer, _) = bare.call_with_ledger(&HashMap::new());
+        assert!(matches!(&answer, Err(ReplayError::Door { wall: Some(Wall::Check { url }), status: 200, .. }) if url.ends_with("punish?x5secdata=d1")), "{answer:?}");
     }
 
     /// What is tried against a door is read from what the door's answer was, in that order, and stops at the first

@@ -1106,6 +1106,24 @@ fn run(
     let found_nothing = crate::answer::found_nothing(last, inputs, &target);
     if let Some(asked) = steps.last().and_then(|(u, _)| url::Url::parse(u).ok()).filter(|_| !found_nothing) {
         if let Some(why) = crate::answer::replayed_not_an_answer(last, &asked, &target) {
+            // An answer that names the check to pass (`refusal::read`: `Wall::Check`) is the site's door, whatever its
+            // status: it is met by what may clear a door, as a refusal is, not judged as the route gone wrong.
+            let read = crate::refusal::read(&crate::refusal::Answer { status: target.status, body: target.response_body.as_deref().unwrap_or_default(), url: &target.url, asked: Some(&asked) });
+            if let Some(wall @ crate::refusal::Wall::Check { .. }) = read {
+                let at = match &wall {
+                    crate::refusal::Wall::Check { url } => Some(url.clone()),
+                    _ => None,
+                };
+                let door = graph.door.clone().or_else(|| crate::graph::Door::answered(&target)).unwrap_or(crate::graph::Door {
+                    kind: crate::graph::DoorKind::Unknown,
+                    statuses: vec![target.status],
+                    credential: None,
+                    ttl: None,
+                    earn: crate::graph::Earn::BrowserOrOwner,
+                    at,
+                });
+                return Err(ReplayError::Door { step: steps.len(), url: asked.to_string(), status: target.status, door, wall: Some(wall) });
+            }
             return Err(ReplayError::NotAnAnswer { status: target.status, why, challenge: crate::answer::a_challenge(&target) });
         }
     }
