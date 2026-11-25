@@ -32,6 +32,8 @@
   "api::tests::a_batch_names_its_ask_and_each_page_its_own",
   "api::tests::a_routes_records_are_read_on_its_answer_whole_not_on_the_replys_view",
   "api::tests::after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_call",
+  "api::tests::a_walk_and_its_replay_return_the_same_saved_records",
+  "api::tests::a_warm_reply_is_judged_before_its_fields_are_projected",
   "api::tests::a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands",
   "api::tests::a_first_ask_past_its_wait_says_working_and_waiting_longer_collects_the_answer",
   "api::tests::an_owner_who_turned_learning_off_is_told_so_when_no_route_does_the_goal",
