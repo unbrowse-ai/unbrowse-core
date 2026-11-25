@@ -365,7 +365,7 @@ testing moves off the host machine.
   A pull request into staging, once it is ready for review, also runs the agent QA and the gate bank's slice on its
   merge commit (`PR agent checks`, pr-agent-checks.yml, UNB-248; Lewis, 20 November 2026): open it ready, or mark it
   ready, and watch that run too. A draft or a fork's pull request turns that check red with the reason and never gets
-  the Claude credential. The full bank and the live-site check stay on staging and nightly. Every pull request into
+  the Claude credential. The full bank stays on staging and nightly. Every pull request into
   staging or main, a draft too, also runs `PR check (no credential)` (pr-check.yml, UNB-235): the MCP check (no model)
   and journey coverage, with no secret at all, so a draft shows most breakage in minutes; it prints `PR_CHECK_OK`.
   Which checks run on a pull request and which only after a push is written out in qa.yml's header.
