@@ -256,16 +256,15 @@ pub fn clearer(host: String, browser: bool) -> Clearer {
                 }
             }
         };
-        let net = match unbrowse_learn::http::ChromeFetch::new() {
+        // The transport the site's calls go out over (`client::presenting`): the browser the jar's sample names and the
+        // address a pinned host leaves from, so the pass is earned by the client that will send it.
+        let mut net = match unbrowse_learn::client::presenting(Some(&host), &store::jars_dir(), unbrowse_learn::egress::Egress::Own, None) {
             Ok(n) => n,
             Err(e) => {
                 eprintln!("   [redeem] {site}: no transport: {e}");
                 return None;
             }
         };
-        // The browser the site's calls are shaped to (the jar's sample): the pass is bound to the client that earns it.
-        let sample: Value = std::fs::read(unbrowse_learn::client::fingerprint_path(&store::jars_dir(), &host)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let mut net = if sample.is_null() { net } else { net.as_sampled(&sample) };
         let browse: Option<&mut dyn FnMut(&str) -> Option<Cleared>> = if browser { Some(&mut in_browser) } else { None };
         let pass = clear_with(wall, &kept, &mut net, &mut |check| solver.as_ref()?.token_for(check).map_err(|e| eprintln!("   [redeem] {site}: no token: {e}")).ok(), browse);
         if pass.is_some() {
