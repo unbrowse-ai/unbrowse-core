@@ -301,9 +301,8 @@ fn encoded_windows_script(script: &str) -> String {
 /// The logon API accepts at most 1,024 characters on its command line, so only the fixed reader goes there.
 pub fn run_windows_script() -> String {
     let encoded = encoded_windows_script(
-        "$ErrorActionPreference = 'Stop'; $payload = [Console]::In.ReadLine(); \
-         $script = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($payload)); \
-         & ([ScriptBlock]::Create($script))",
+        "$ErrorActionPreference = 'Stop'; $in = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::ASCII); \
+         & ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($in.ReadLine()))))",
     );
     // Any failure stops the script with an error, so a program that never started is never taken for one that ran.
     format!(
@@ -311,7 +310,9 @@ pub fn run_windows_script() -> String {
          $i = New-Object System.Diagnostics.ProcessStartInfo; $i.FileName = 'powershell'; \
          $i.Arguments = '-NoProfile -NonInteractive -EncodedCommand {encoded}'; $i.UserName = '{NAME}'; $i.Domain = $env:COMPUTERNAME; \
          $i.Password = $p; $i.UseShellExecute = $false; $i.LoadUserProfile = $true; $i.WorkingDirectory = {dir}; $i.RedirectStandardInput = $true; \
-         $r = [System.Diagnostics.Process]::Start($i); $r.StandardInput.WriteLine($payload); $r.StandardInput.Close(); $r.WaitForExit(); exit $r.ExitCode",
+         $r = [System.Diagnostics.Process]::Start($i); $in = $r.StandardInput.BaseStream; \
+         $bytes = [Text.Encoding]::ASCII.GetBytes($payload + [char]10); $in.Write($bytes, 0, $bytes.Length); $in.Close(); \
+         $r.WaitForExit(); exit $r.ExitCode",
         dir = ps_quote(&home(Os::Windows).to_string_lossy()),
     )
 }
@@ -578,7 +579,7 @@ mod tests {
         let wide = "powershell.exe ".encode_utf16().count() + args.encode_utf16().count();
         assert!(wide < 1024, "CreateProcessWithLogonW accepts up to 1024 characters, got {wide}");
         assert!(payload.len() > 1024 && !script.contains(&payload));
-        assert!(script.contains("$r.StandardInput.WriteLine($payload)"));
+        assert!(script.contains("$r.StandardInput.BaseStream") && script.contains("[Text.Encoding]::ASCII.GetBytes($payload + [char]10)"));
     }
 
     /// The probe runs to the end whatever it can't read, and lists only what it could: a last path it can't read
