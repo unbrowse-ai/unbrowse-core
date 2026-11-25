@@ -4511,14 +4511,8 @@ fn main() {
                 // own task: the dialog waits on the owner.
                 let offer = n.clone();
                 tokio::spawn(async move {
-                    if std::env::var("UNBROWSE_CHAIN").is_ok_and(|c| !c.trim().is_empty()) {
-                        return;
-                    }
-                    if let Some((said, moved)) = chain::offer_chain(build_config::default_chain(), offer.key().ok()).await {
-                        eprintln!("{said}");
-                        if moved {
-                            let _ = update::restart(&offer);
-                        }
+                    if chain::offer_on_start(build_config::default_chain(), std::env::var("UNBROWSE_CHAIN").ok(), offer.key().ok()).await {
+                        let _ = update::restart(&offer);
                     }
                 });
                 // The first agent key, made by the node itself so agents connect with no key for the owner to make

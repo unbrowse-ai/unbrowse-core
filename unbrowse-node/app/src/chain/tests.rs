@@ -4090,6 +4090,42 @@ async fn the_move_to_the_builds_network_waits_on_the_owners_yes() {
     assert!(super::offer_chain("arc-mainnet", None).await.is_none(), "moved: never offered again");
 }
 
+/// At start the offer is made only while the setting is what runs: `UNBROWSE_CHAIN` names the chain otherwise, and the
+/// owner isn't asked. On a yes the node says it must restart to run there.
+#[tokio::test]
+async fn the_offer_at_start_is_skipped_while_the_environment_names_the_chain() {
+    let _home = store::scratch_home("offer-on-start");
+    let mut s = store::load_settings();
+    s.chain = "arc-testnet".into();
+    store::save_settings(&s).unwrap();
+    crate::owner_dialog::answer_in_test(Some(true));
+    let before = crate::owner_dialog::asked_in_test().len();
+    assert!(!super::offer_on_start("arc-mainnet", Some("arc-testnet".into()), None).await);
+    assert_eq!(crate::owner_dialog::asked_in_test().len(), before, "the owner isn't asked");
+    assert_eq!(store::load_settings().chain, "arc-testnet");
+    assert!(super::offer_on_start("arc-mainnet", Some("  ".into()), None).await, "an empty UNBROWSE_CHAIN names nothing: offered, and moved on the yes");
+    assert!(!super::offer_on_start("arc-mainnet", None, None).await, "moved: nothing more to offer");
+}
+
+/// A yes whose setting can't be written moves nothing, and says so with the command that moves it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_yes_whose_setting_cant_be_written_moves_nothing_and_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let _home = store::scratch_home("offer-unwritable");
+    let mut s = store::load_settings();
+    s.chain = "arc-testnet".into();
+    store::save_settings(&s).unwrap();
+    let home = store::home();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500)).unwrap();
+    crate::owner_dialog::answer_in_test(Some(true));
+    let offered = super::offer_chain("arc-mainnet", None).await;
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (said, moved) = offered.expect("offered");
+    assert!(!moved && said.contains("couldn't be written") && said.contains("unbrowse-node chain arc-mainnet"), "{said}");
+    assert_eq!(store::load_settings().chain, "arc-testnet");
+}
+
 /// A chain the owner names is chosen, from the shell or the window: no release offers to move it.
 #[test]
 fn a_chain_the_owner_names_is_chosen() {
