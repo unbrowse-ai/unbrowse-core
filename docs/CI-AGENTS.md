@@ -1,5 +1,12 @@
 # The agents on a pull request: OpenCode in CI, without the Claude organization
 
+**Which CLI runs them** (Lewis, 25 November 2026: "lets switch back to claude code then instead of opencode"): Code
+Review and PR Steward ask through `agent_cli.py`, as every other model step does, so the repository variable
+`AGENT_CLI` decides. `claude` (the default) runs the pinned Claude Code CLI (`.github/tools/claude-cli`) on
+`CLAUDE_CODE_OAUTH_TOKEN` / `_2`, picked by `claude-credential.sh`; `opencode` runs OpenCode on `OPENCODE_API_KEY`.
+Their limits are Claude Code tool rules: the reviewer reads (`Read,Grep,Glob`), the steward also edits `pr/**` and
+nothing else, neither runs a shell, fetches the web or reads a `.env`. What follows describes the OpenCode setup.
+
 Claude Ship is three agents Anthropic runs for you, on its own infrastructure, once an Owner turns them on in a Claude
 organization on Team or Enterprise. This repository does not use it. The same three are built here out of GitHub
 Actions and [OpenCode](https://opencode.ai), with one OpenCode Console key and no organization, no GitHub App, and no

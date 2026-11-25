@@ -356,7 +356,15 @@ fn token_shaped(v: &str) -> bool {
 /// Whether a request header's value is shaped like a session's: token-shaped ([`token_shaped`]) in a field that isn't
 /// one of HTTP's representation fields, whose values are never credentials.
 pub(crate) fn session_shaped(header: &str, value: &str) -> bool {
-    token_shaped(value.trim()) && !representation_field(header)
+    token_shaped(value.trim()) && !representation_field(header) && !address_field(header)
+}
+
+/// The fields a request names its own address in (HTTP/2's pseudo-headers, `Host`, and where it was sent from,
+/// `Referer` and `Origin`): a host, a path or a page, the same for everyone who asks there, never who is asking. A host
+/// name reads token-shaped (`uj5wyc0l7x-dsn.algolia.net`), and holding it said a route's site as `{session}` (Steve,
+/// UNB-300).
+fn address_field(h: &str) -> bool {
+    h.starts_with(':') || ["host", "referer", "origin"].iter().any(|f| h.eq_ignore_ascii_case(f))
 }
 
 /// HTTP's representation and negotiation fields (RFC 9110 §8.3 to §8.6, §12.5): their values are media types, codings,
