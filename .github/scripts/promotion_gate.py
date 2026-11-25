@@ -6,7 +6,11 @@
   promotion_gate.py check [--coverage summary.json] [--bank-results results.jsonl] [--bank test-banks/gate/bank.json]
                           [--baseline test-banks/gate/promoted.json] [--rereads test-banks/gate/rereads.json]
                           [--slice test-banks/gate/slice.json] [--coverage-only | --tasks-only] [--md verdict.md]
+                          [--top1k-results results.jsonl --top1k-meta meta.json [--top1k-floor promoted-1k.json]
+                           [--top1k-rereads rereads.json] [--top1k-only]]
   promotion_gate.py record --bank-results results.jsonl --bank bank.json --build vX.Y.Z --out promoted.json
+  promotion_gate.py record-1k --top1k-results results.jsonl --top1k-meta meta.json --build vX.Y.Z
+                              --out test-banks/gate/promoted-1k.json
   promotion_gate.py ratchet --head summary.json [--base staging-summary.json ...] --diff pr.diff
                             [--lcov PART=lcov.info ...] [--istanbul PART=coverage.json ...] [--coveragepy PART=coverage.json ...]
                             [--exclusions docs/COVERAGE-EXCLUSIONS.md] [--root .] [--md ratchet.md]
@@ -28,6 +32,19 @@ set aside now, or has left bank.json, is a regression, named. With --slice, only
 read, against the slice's reference verdicts when promoted.json has none for them, and there is no floor: that is the
 check a pull request gets.
 
+With --top1k-results, `check` also judges the bench (UNB-307): the top 1,000 sites of
+test-banks/popular-sites/top-1000.json, cold and warm, 2,000 tasks, run by gate-bank.yml (gate-1k.yml on a release
+branch's push). Lewis, 25 Nov 2026, chose rates, not every task. It refuses:
+  - fewer tasks right than the floor (promoted-1k.json, the last promoted build's run, `record-1k`);
+  - a higher confidently wrong rate (confidently wrong over answered: every answer the judge read) than the floor's;
+  - a run not measured: a task with no result, or one still infra or error after its run again; a task whose first
+    verdict measured nothing or was not the floor's that was never run again (a changed verdict is rerun once before
+    it counts, and the second verdict is the one counted); a run on another kind of runner than the floor's (a data
+    centre's address is walled where another is not); a run that does not say where it ran; no floor at all.
+A task the site blocked (set_aside) is counted apart and never a pass. A task right on the floor and still not right
+after its run again does not refuse by itself (the rates do): it is written to --top1k-rereads, for a person to re-read
+that site by hand, one at a time.
+
 `ratchet` is the check every pull request to staging gets, and it blocks the merge (Lewis, 18 Nov 2026: a hard block,
 not a report). It refuses:
   - a gated part whose line coverage falls below staging's by RATCHET_TOLERANCE points or more, naming the files that
@@ -44,7 +61,8 @@ the first RATCHET_BASES that measured it, so a staging run that lost a job, or w
 request's did not, is not held against it. Staging is read with the pull request's exclusions, so a newly approved row is not a fall.
 
 `record` writes the promoted.json a promotion leaves behind: every task's verdict and the pass count, which is the
-next promotion's floor.
+next promotion's floor. `record-1k` writes the bench's floor the same way, from a run's results and its meta.json (the
+runner it ran on, the tree, the node it built).
 
 Standard library only: the release workflow runs this beside its signing keys, where nothing is installed.
 """
@@ -591,6 +609,155 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
     return problems, stats
 
 
+# ------------------------------------------------------------------------------------------------ the 1k release gate
+
+TOP1K_SITES = "test-banks/popular-sites/top-1000.json"
+TOP1K_FLOOR = "test-banks/gate/promoted-1k.json"
+# A run that measured nothing for the task: rerun once, and refused as not measured if it is still one of these.
+NOT_MEASURED = ("infra", "error")
+# Outcomes the judge read an answer for: the confidently wrong rate's denominator.
+ANSWERED = ("right", "confidently_wrong", "unfinished", "warm_browsed")
+OUTCOMES = ANSWERED + ("set_aside", "honest_fail") + NOT_MEASURED
+
+
+def top1k_ids(cases):
+    """The bench's task ids, by run_gate.bench_tasks' rule (each site's cold task, then its #warm twin, in rank order),
+    read here so the release job runs none of the bench's own code; a test holds the two to one answer."""
+    out = []
+    for c in sorted(cases, key=lambda c: c.get("tranco_rank", 0)):
+        out += ["top1k:" + c["site"], "top1k:" + c["site"] + "#warm"]
+    return out
+
+
+def load_attempts(path):
+    """Every result line for each task, in the order written: its first run, then its run again."""
+    out = {}
+    with open(path) as f:
+        for line in f:
+            if line.strip():
+                r = json.loads(line)
+                out.setdefault(r["id"], []).append(r)
+    return out
+
+
+def top1k_counts(final):
+    """{outcome: n} over each task's last verdict, with `answered` and `not_measured` (an outcome nobody knows counts as
+    not measured, never as a pass)."""
+    stats = {k: 0 for k in OUTCOMES}
+    for out in final.values():
+        stats[out if out in stats else "error"] += 1
+    stats["answered"] = sum(stats[k] for k in ANSWERED)
+    stats["not_measured"] = sum(stats[k] for k in NOT_MEASURED)
+    return stats
+
+
+def _rate(n, d):
+    return Fraction(n, d) if d else Fraction(0)
+
+
+def check_top1k(ids, attempts, floor, meta):
+    """(problems, stats, rereads). ids: the bench's task ids; attempts: id -> its result lines in order; floor:
+    promoted-1k.json's shape ({} when none); meta: the run's meta.json ({} when none)."""
+    problems, rereads = [], []
+    verdicts = floor.get("verdicts") or {}
+    final, missing, unrerun = {}, [], []
+    for tid in ids:
+        runs = attempts.get(tid) or []
+        if not runs:
+            missing.append(tid)
+            continue
+        first, last = runs[0]["outcome"], runs[-1]["outcome"]
+        final[tid] = last
+        if len(runs) == 1 and (first in NOT_MEASURED or (tid in verdicts and verdicts[tid] != first)):
+            unrerun.append(tid)
+        # A regression that survived its run again: right on the floor, not right at first, and not right again.
+        if verdicts.get(tid) == "right" and len(runs) > 1 and first != "right" and \
+                last not in ("right", "set_aside") + NOT_MEASURED:
+            res = runs[-1]
+            rereads.append({"id": tid, "floor": "right", "first": first, "again": last, "answer_sha": answer_sha(res),
+                            "why": str((res.get("judge") or {}).get("why") or res.get("fail_reason") or "")[:300]})
+    stats = top1k_counts(final)
+    stats["not_run"], stats["not_rerun"], stats["rereads"] = len(missing), len(unrerun), len(rereads)
+    unmeasured = sorted(t for t, o in final.items() if o not in OUTCOMES or o in NOT_MEASURED)
+
+    def few(xs):
+        return ", ".join(xs[:12]) + (" …" if len(xs) > 12 else "")
+
+    if missing:
+        problems.append(f"bench: NOT MEASURED: {len(missing)} of {len(ids)} tasks have no result (a shard that did not run, "
+                        f"a run of only some sites): {few(missing)}")
+    if unmeasured:
+        problems.append(f"bench: NOT MEASURED: {len(unmeasured)} task(s) still measured nothing after their run again "
+                        f"(infra, error): {few(unmeasured)}")
+    if unrerun:
+        problems.append(f"bench: NOT MEASURED: {len(unrerun)} task(s) whose verdict measured nothing or changed from the "
+                        f"floor were never run again (a changed verdict is rerun once before it counts): {few(unrerun)}")
+    if not verdicts or floor.get("right") is None:
+        problems.append(f"bench: no floor recorded ({TOP1K_FLOOR}). Run the bench on the last promoted build and record "
+                        f"it (promotion_gate.py record-1k) before the first promotion")
+        return problems, stats, rereads
+    if not meta.get("runner"):
+        problems.append("bench: NOT MEASURED: the run does not say which runner it ran on (meta.json), so it cannot be "
+                        "held to a floor")
+    elif meta["runner"] != floor.get("runner"):
+        problems.append(f"bench: NOT MEASURED against this floor: the run ran on {meta['runner']}, the floor on "
+                        f"{floor.get('runner')} (a site walls one kind of address and not another)")
+    if stats["right"] < floor["right"]:
+        problems.append(f"bench: {stats['right']} right is below the floor's {floor['right']} ({floor.get('build')})")
+    rate, floor_rate = _rate(stats["confidently_wrong"], stats["answered"]), \
+        _rate(floor.get("confidently_wrong", 0), floor.get("answered", 0))
+    if rate > floor_rate:
+        problems.append(f"bench: confidently wrong {stats['confidently_wrong']} of {stats['answered']} answered "
+                        f"({float(rate) * 100:.2f}%) is above the floor's {floor.get('confidently_wrong', 0)} of "
+                        f"{floor.get('answered', 0)} ({float(floor_rate) * 100:.2f}%, {floor.get('build')})")
+    return problems, stats, rereads
+
+
+def _top1k(a):
+    """The bench's lines and problems for `check`, and its rereads written where --top1k-rereads says."""
+    cases = _load_json(a.top1k_sites)["cases"]
+    ids = top1k_ids(cases)
+    if not os.path.exists(a.top1k_results):
+        return [], [f"bench: no results at {a.top1k_results}: UNMEASURED"]
+    floor = _load_json(a.top1k_floor, {}) or {}
+    meta = _load_json(a.top1k_meta, {}) or {}
+    problems, stats, rereads = check_top1k(ids, load_attempts(a.top1k_results), floor, meta)
+    if a.top1k_rereads:
+        with open(a.top1k_rereads, "w") as f:
+            json.dump(rereads, f, indent=1)
+            f.write("\n")
+    lines = [f"bench, the top {len(cases)} sites ({len(ids)} tasks; run on {meta.get('runner') or 'UNMEASURED'}, tree "
+             f"{str(meta.get('tree') or '?')[:12]}; floor {floor.get('build') or 'none'}: right {floor.get('right')}, "
+             f"confidently wrong {floor.get('confidently_wrong')} of {floor.get('answered')} answered, on "
+             f"{floor.get('runner')}):",
+             "  " + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in stats.items())]
+    if rereads:
+        lines.append(f"  right on the floor, still not right after the run again (re-read by hand, "
+                     f"{a.top1k_rereads or 'rereads.json'}): " + ", ".join(r["id"] for r in rereads))
+    return lines, problems
+
+
+def cmd_record_1k(a):
+    cases = _load_json(a.top1k_sites)["cases"]
+    attempts = load_attempts(a.top1k_results)
+    meta = _load_json(a.top1k_meta, {}) or {}
+    if not meta.get("runner"):
+        raise SystemExit("record-1k: the run's meta.json names no runner; a floor must say where it was taken")
+    verdicts = {i: attempts[i][-1]["outcome"] for i in top1k_ids(cases) if i in attempts}
+    stats = top1k_counts(verdicts)
+    record = {"build": a.build, "recorded": time.strftime("%Y-%m-%d", time.gmtime()), "runner": meta["runner"],
+              "tree": meta.get("tree"), "commit": meta.get("commit"), "node_ref": meta.get("node_ref"),
+              "run": meta.get("run"), "right": stats["right"], "answered": stats["answered"],
+              "confidently_wrong": stats["confidently_wrong"], "set_aside": stats["set_aside"],
+              "not_measured": stats["not_measured"] + len(top1k_ids(cases)) - len(verdicts), "verdicts": verdicts}
+    with open(a.out, "w") as f:
+        json.dump(record, f, indent=1, sort_keys=True)
+        f.write("\n")
+    print(f"recorded {a.build} on {meta['runner']}: {record['right']} right, {record['confidently_wrong']} confidently "
+          f"wrong of {record['answered']} answered, {record['not_measured']} not measured")
+    return 0
+
+
 def _load_json(path, default=None):
     if not path or not os.path.exists(path):
         return default
@@ -600,7 +767,7 @@ def _load_json(path, default=None):
 
 def cmd_check(a):
     lines, problems = [], []
-    if not a.tasks_only:
+    if not a.tasks_only and not a.top1k_only:
         summary = _load_json(a.coverage)
         if summary is None:
             problems.append(f"code coverage: no summary at {a.coverage}: UNMEASURED")
@@ -615,7 +782,11 @@ def cmd_check(a):
                     p = summary["parts"][name]
                     lines.append(f"  {name:20} {p['pct']:6.2f}%  {p['covered']}/{p['total']}  (reported apart)")
             problems += check_coverage(summary)
-    if not a.coverage_only:
+    if a.top1k_results or a.top1k_only:
+        tl, tp = _top1k(a) if a.top1k_results else ([], ["bench: no results given: UNMEASURED"])
+        lines += tl
+        problems += tp
+    if not a.coverage_only and not a.top1k_only:
         bank_tasks = _load_json(a.bank)["tasks"]
         bank_ids = [t["id"] for t in bank_tasks]
         known = {t["id"]: t["known"] for t in bank_tasks if t.get("known")}
@@ -737,6 +908,16 @@ def main(argv=None):
     k.add_argument("--coverage-only", action="store_true")
     k.add_argument("--tasks-only", action="store_true")
     k.add_argument("--md")
+    k.add_argument("--top1k-only", action="store_true", help="judge the bench alone")
+    r1 = sub.add_parser("record-1k")
+    r1.add_argument("--build", required=True)
+    r1.add_argument("--out", required=True)
+    for p in (k, r1):
+        p.add_argument("--top1k-results", required=p is r1, help="the bench run's results.jsonl (gate-1k-<tree>)")
+        p.add_argument("--top1k-meta", required=p is r1, help="the bench run's meta.json: where it ran, on which tree")
+        p.add_argument("--top1k-sites", default=TOP1K_SITES)
+    k.add_argument("--top1k-floor", default=TOP1K_FLOOR)
+    k.add_argument("--top1k-rereads", help="write the regressions that survived their run again here")
     r = sub.add_parser("record")
     r.add_argument("--bank", default="test-banks/gate/bank.json")
     r.add_argument("--bank-results", required=True)
@@ -753,7 +934,8 @@ def main(argv=None):
     t.add_argument("--not-reached", action="append", metavar="PART")
     t.add_argument("--md")
     a = ap.parse_args(argv)
-    return {"coverage": cmd_coverage, "check": cmd_check, "record": cmd_record, "ratchet": cmd_ratchet}[a.cmd](a)
+    return {"coverage": cmd_coverage, "check": cmd_check, "record": cmd_record, "ratchet": cmd_ratchet,
+            "record-1k": cmd_record_1k}[a.cmd](a)
 
 
 if __name__ == "__main__":
