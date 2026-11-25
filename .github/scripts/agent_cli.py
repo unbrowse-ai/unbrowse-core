@@ -223,11 +223,45 @@ def mcp_servers(args: dict) -> dict:
         raise SystemExit(f"agent_cli: --mcp-config {args['mcp']} is not an MCP config ({e})")
 
 
+def name_each_server_tool(args: dict, servers: dict) -> None:
+    """A server prefix in the allow list becomes each tool that server lists.
+
+    Claude's `mcp__unbrowse` means that server's tools. opencode 2.4.1 stores the prefix as the action `unbrowse_*`.
+    With nothing denied after it, the tools are offered (tool choice on PR agent checks 45572219035 called
+    `unbrowse_do`). Once that closed set also denies the shell and the skill, the same prefix offers nothing: the
+    gate's clients on that run said no unbrowse tool was exposed, while the QA job, which names each tool, called
+    the node. An exact action is what that QA job allows. A prefix whose server lists nothing stays a prefix, and
+    the log says so.
+    """
+    allowed = args.get("allowed")
+    if not allowed or not servers:
+        return
+    said: list[str] = []
+    by_server: dict[str, list[str]] = {}
+    for name in mcp_tools(servers, said):
+        parts = name.split("__")
+        if len(parts) >= 3:
+            by_server.setdefault(parts[1], []).append(name)
+    out: list[str] = []
+    for tool in allowed:
+        bare = tool.partition("(")[0].strip()
+        parts = bare.lower().split("__")
+        if bare.lower().startswith("mcp__") and len(parts) == 2:
+            found = by_server.get(parts[1])
+            if found:
+                out.extend(found)
+                continue
+            print(f"::warning::agent_cli: {bare} listed no tools; the prefix stands", file=sys.stderr, flush=True)
+        out.append(tool)
+    args["allowed"] = out
+
+
 def opencode_config(args: dict, servers: dict) -> str:
     """The config this run needs, in a folder of its own, handed to the child as `OPENCODE_CONFIG`. Runs side by side
     share the checkout they run in, so a config written there is another run's, or gone once the run that wrote it
     ends (the gate's slice runs three clients at once: they came up with no MCP tool at all, PR agent checks
     45328727914). The checkout's own `opencode.json`, if it has one, is still read by the child as its project config."""
+    name_each_server_tool(args, servers)
     cfg: dict = {"update": "disable", "snapshots": False, "formatter": False}
     cfg["mcp"] = {"servers": {
         name: {"type": "local", "command": [d["command"], *d.get("args", [])],
