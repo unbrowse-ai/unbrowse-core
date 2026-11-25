@@ -3,12 +3,12 @@
 
 // Which artifacts of which workflow hold numbers. Workflows not listed still get wall-clock and conclusion.
 export const ARTIFACTS = {
-  "Gate bank": [/^gate-bank-(slice|full)-/],
+  // gate-1k-<tree>: the release gate on the top 1,000 sites (UNB-307), from a Gate bank run of scope top1k.
+  "Gate bank": [/^gate-bank-(slice|full)-/, /^gate-1k-/],
   QA: [/^qa-report$/],
-  Bank: [/^bank$/, /^hard-sites-report$/],
   Coverage: [/^coverage-summary-/],
 };
-export const WORKFLOWS = ["CI", "Coverage", "QA", "Gate bank", "Bank"];
+export const WORKFLOWS = ["CI", "Coverage", "QA", "Gate bank"];
 
 const num = (s) => (s === undefined ? undefined : Number(s));
 
@@ -64,12 +64,6 @@ export function parseQa(verdictText, costText) {
   return out;
 }
 
-// bank.yml's reads.md: "**Read regression: 5 of 13 sites still pass their checks, ..."
-export function parseBankReads(text) {
-  const m = text.match(/(\d+) of (\d+) sites? still pass/);
-  return m ? { bank_pass: Number(m[1]), bank_total: Number(m[2]) } : {};
-}
-
 export function parseCoverage(text) {
   try {
     const all = JSON.parse(text).rust_all;
@@ -78,35 +72,19 @@ export function parseCoverage(text) {
   return {};
 }
 
-const HARD_KEY = { right: "hard_right", wrong: "hard_wrong", "needs a browser": "hard_browser", walled: "hard_walled", unknown: "hard_unknown" };
-
-export function parseHardSites(text) {
-  try {
-    const j = JSON.parse(text);
-    const metrics = {};
-    for (const [label, key] of Object.entries(HARD_KEY)) if (Number.isFinite(j.counts?.[label])) metrics[key] = j.counts[label];
-    const sites = (j.rows ?? [])
-      .filter((r) => typeof r?.site === "string" && r.label in HARD_KEY)
-      .map((r) => ({ site: r.site, label: r.label, seconds: Number.isFinite(r.seconds) ? r.seconds : null }));
-    return { metrics, sites };
-  } catch {
-    return { metrics: {}, sites: [] };
-  }
-}
-
 // files: { "<artifact name>/<path inside>": text }. Returns { metrics, sites }.
 export function metricsFrom(workflow, files) {
   const metrics = {};
   let sites = [];
   const find = (re) => Object.keys(files).filter((p) => re.test(p));
   if (workflow === "Gate bank") {
-    for (const p of find(/^gate-bank-(slice|full)-[^/]+\/(?:.*\/)?verdict\.md$/)) {
-      const scope = p.startsWith("gate-bank-full-") ? "full" : "slice";
+    for (const p of find(/^(?:gate-bank-(?:slice|full)|gate-1k)-[^/]+\/(?:.*\/)?verdict\.md$/)) {
+      const scope = p.startsWith("gate-1k-") ? "top1k" : p.startsWith("gate-bank-full-") ? "full" : "slice";
       const v = parseVerdict(files[p]);
       if (v) for (const [k, n] of Object.entries(v)) metrics[`${scope}_${k}`] = n;
     }
     let cost;
-    for (const p of find(/^gate-bank-(slice|full)-[^/]+\/(?:.*\/)?results\.jsonl$/)) {
+    for (const p of find(/^(?:gate-bank-(?:slice|full)|gate-1k)-[^/]+\/(?:.*\/)?results\.jsonl$/)) {
       const c = parseResultsCost(files[p]);
       if (c !== undefined) cost = (cost ?? 0) + c;
     }
@@ -115,15 +93,6 @@ export function metricsFrom(workflow, files) {
     const v = find(/^qa-report\/(?:.*\/)?qa-verdict\.json$/)[0];
     const c = find(/^qa-report\/(?:.*\/)?qa-cost\.json$/)[0];
     if (v) Object.assign(metrics, parseQa(files[v], c ? files[c] : ""));
-  } else if (workflow === "Bank") {
-    const r = find(/^bank\/(?:.*\/)?reads\.md$/)[0];
-    if (r) Object.assign(metrics, parseBankReads(files[r]));
-    const h = find(/^hard-sites-report\/(?:.*\/)?hard-sites\.json$/)[0];
-    if (h) {
-      const hs = parseHardSites(files[h]);
-      Object.assign(metrics, hs.metrics);
-      sites = hs.sites;
-    }
   } else if (workflow === "Coverage") {
     const s = find(/^coverage-summary-[^/]+\/(?:.*\/)?coverage-summary\.json$/)[0];
     if (s) Object.assign(metrics, parseCoverage(files[s]));

@@ -671,26 +671,6 @@
    ]
   },
   {
-   "id": "hard-sites-answer",
-   "surface": "bank",
-   "promise": "The hardest sites we know of (bot walls, signed calls) are learned and answered.",
-   "source": [
-    "UNB-249",
-    "UNB-241",
-    "UNB-242",
-    "UNB-227",
-    "UNB-165"
-   ],
-   "steps": [
-    "the live-site check on the hard sites"
-   ],
-   "expected": "The hard-sites job's verdict.",
-   "picture": "the hard-sites report",
-   "runs_in": [
-    "bank.yml#hard-sites"
-   ]
-  },
-  {
    "id": "bank-lookup-one-value",
    "surface": "bank",
    "promise": "An agent looks up one value on a public site (a code, a rate, a status) and gets it right.",

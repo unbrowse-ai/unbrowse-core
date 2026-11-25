@@ -41,12 +41,10 @@ const C = {
   wrong: "#e03131",
   aside: "#adb5bd",
   failed: "#f08c00",
-  browser: "#4dabf7",
-  walled: "#868e96",
   unknown: "#dee2e6",
   line: "#364fc7",
 };
-const WF_COLOR: Record<string, string> = { CI: "#364fc7", Coverage: "#0ca678", QA: "#ae3ec9", "Gate bank": "#f76707", Bank: "#495057" };
+const WF_COLOR: Record<string, string> = { CI: "#364fc7", Coverage: "#0ca678", QA: "#ae3ec9", "Gate bank": "#f76707" };
 
 const runUrl = (id: number) => `${REPO}/actions/runs/${id}`;
 const when = (iso: string) =>
@@ -59,8 +57,7 @@ function summary(r: Run): string {
   if (has("slice_tasks")(r)) return `slice ${g("slice_right")}/${g("slice_tasks")} right, ${g("slice_wrong")} wrong`;
   if (has("full_tasks")(r)) return `full ${g("full_right")}/${g("full_tasks")} right, ${g("full_wrong")} wrong`;
   if (has("qa_checks_total")(r)) return `${g("qa_checks_pass")}/${g("qa_checks_total")} checks`;
-  if (has("hard_wrong")(r)) return `hard sites ${g("hard_right")} right, ${g("hard_wrong")} wrong, ${g("hard_browser")} browser, ${g("hard_walled")} walled`;
-  if (has("bank_total")(r)) return `${g("bank_pass")}/${g("bank_total")} sites`;
+  if (has("top1k_tasks")(r)) return `top 1,000 sites ${g("top1k_right")}/${g("top1k_tasks")} right, ${g("top1k_wrong")} wrong`;
   if (has("coverage_pct")(r)) return `${g("coverage_pct")}% lines`;
   return "";
 }
@@ -182,14 +179,13 @@ function Dashboard() {
   const slice = of("Gate bank", "slice_tasks");
   const full = of("Gate bank", "full_tasks");
   const qa = of("QA", "qa_checks_total");
-  const hard = of("Bank", "hard_wrong");
-  const bank = of("Bank", "bank_total");
+  const top1k = of("Gate bank", "top1k_tasks");
   const cov = of("Coverage", "coverage_pct");
   const costed = runs.filter(has("cost_usd"));
   const week = Date.now() - 7 * 86400_000;
   const weekCost = costed.filter((r) => Date.parse(r.finished_at) >= week).reduce((s, r) => s + r.metrics.cost_usd, 0);
 
-  const bench = (p: "slice" | "full"): Series[] => [
+  const bench = (p: "slice" | "full" | "top1k"): Series[] => [
     { key: `${p}_right`, name: "right", color: C.right },
     { key: `${p}_wrong`, name: "wrong", color: C.wrong },
     { key: `${p}_aside`, name: "set aside", color: C.aside },
@@ -222,33 +218,15 @@ function Dashboard() {
           <Panel title="Full benchmark" empty={!full.length} value={score(last(full), "full")}>
             <Stacked runs={full} series={bench("full")} />
           </Panel>
+          <Panel title="Top 1,000 sites" empty={!top1k.length} value={score(last(top1k), "top1k")}>
+            <Stacked runs={top1k} series={bench("top1k")} />
+          </Panel>
           <Panel title="Agent QA" empty={!qa.length} value={last(qa) && `${m(last(qa), "qa_checks_pass")}/${m(last(qa), "qa_checks_total")}`}>
             <Stacked
               runs={qa.map((r) => ({ ...r, metrics: { ...r.metrics, qa_checks_fail: r.metrics.qa_checks_total - r.metrics.qa_checks_pass } }))}
               series={[
                 { key: "qa_checks_pass", name: "pass", color: C.right },
                 { key: "qa_checks_fail", name: "fail", color: C.wrong },
-              ]}
-            />
-          </Panel>
-          <Panel title="30 hard sites" empty={!hard.length} value={last(hard) && `${m(last(hard), "hard_right")}/${["hard_right", "hard_wrong", "hard_browser", "hard_walled", "hard_unknown"].reduce((s, k) => s + (m(last(hard), k) ?? 0), 0)}`}>
-            <Stacked
-              runs={hard}
-              series={[
-                { key: "hard_right", name: "right", color: C.right },
-                { key: "hard_wrong", name: "wrong", color: C.wrong },
-                { key: "hard_browser", name: "needs a browser", color: C.browser },
-                { key: "hard_walled", name: "walled", color: C.walled },
-                { key: "hard_unknown", name: "unknown", color: C.unknown },
-              ]}
-            />
-          </Panel>
-          <Panel title="Live-site bank" empty={!bank.length} value={last(bank) && `${m(last(bank), "bank_pass")}/${m(last(bank), "bank_total")}`}>
-            <Stacked
-              runs={bank.map((r) => ({ ...r, metrics: { ...r.metrics, bank_fail: r.metrics.bank_total - r.metrics.bank_pass } }))}
-              series={[
-                { key: "bank_pass", name: "pass", color: C.right },
-                { key: "bank_fail", name: "not passing", color: C.wrong },
               ]}
             />
           </Panel>

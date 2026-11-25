@@ -9,15 +9,16 @@ Staging: https://unbrowse-dashboard-staging.$CF_WORKERS_SUBDOMAIN.workers.dev (`
 | Chart | Workflow | Artifact read by `collect/parse.mjs` |
 |---|---|---|
 | Benchmark slice, Full benchmark | Gate bank | `gate-bank-slice-*` / `gate-bank-full-*`: `verdict.md`, `results.jsonl` (cost) |
+| Top 1,000 sites | Gate bank (scope `top1k`) | `gate-1k-*`: `verdict.md` (the release gate's counts), `results.jsonl` (cost) |
 | Agent QA | QA | `qa-report`: `qa-verdict.json`, `qa-cost.json` |
-| 30 hard sites, Live-site bank | Bank | `hard-sites-report/hard-sites.json`, `bank/.../reads.md` |
 | Line coverage | Coverage | `coverage-summary-*/coverage-summary.json` (`rust_all`) |
-| Minutes per run | all five, with CI | the run's start and end |
+| Minutes per run | all four, with CI | the run's start and end |
 
-QA and Gate bank call `.github/workflows/dashboard-post.yml` from their last job; CI, Coverage and Bank take pull requests or
-change often, so `.github/workflows/dashboard.yml` posts them on `workflow_run`, one post per run that ended (a post
+QA and Gate bank call `.github/workflows/dashboard-post.yml` from their last job (a Gate bank run that gate-1k.yml calls on
+a release branch does not post); CI and Coverage take pull requests or change often, so `.github/workflows/dashboard.yml` posts them on `workflow_run`, one post per run that ended (a post
 is one run's record), and the nightly `Fresh seeds` run with them (its conclusion and minutes). Pull request runs are
-never posted.
+never posted. The live-site bank (Bank: the 30 hard sites and Lundy's reads) was removed on 25 Nov 2026 (UNB-307, Lewis:
+"remove the bank"); its old rows stay in D1 and no chart reads them.
 The repository secret `DASHBOARD_INGEST_KEY` signs each post (HMAC-SHA256 over `<unix time>.<body>`, `src/lib/sign.mjs`).
 
 ## Commands

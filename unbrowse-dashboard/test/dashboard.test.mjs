@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { recordFromRun } from "../collect/collect.mjs";
-import { metricsFrom, parseBankReads, parseCoverage, parseHardSites, parseQa, parseResultsCost, parseVerdict } from "../collect/parse.mjs";
+import { ARTIFACTS, WORKFLOWS, metricsFrom, parseCoverage, parseQa, parseResultsCost, parseVerdict } from "../collect/parse.mjs";
 import { handleApi } from "../src/lib/api.mjs";
 import { checkRecord } from "../src/lib/record.mjs";
 import { sign, verify } from "../src/lib/sign.mjs";
@@ -22,7 +22,6 @@ test("a full verdict reads as its counts", () => {
 test("text with no verdict line gives nothing, not zeros", () => {
   assert.equal(parseVerdict("PROMOTION_REFUSED"), null);
   assert.equal(parseResultsCost("not json\n\n"), undefined);
-  assert.deepEqual(parseBankReads("nothing here"), {});
   assert.deepEqual(parseCoverage("{"), {});
   assert.deepEqual(parseQa("{", ""), {});
 });
@@ -35,15 +34,24 @@ test("QA reads as pass, checks and cost", () => {
   assert.deepEqual(parseQa(fx("qa-verdict.json"), fx("qa-cost.json")), { qa_pass: 1, qa_checks_total: 13, qa_checks_pass: 13, cost_usd: 0.5303 });
 });
 
-test("the live-site bank and coverage read", () => {
-  assert.deepEqual(parseBankReads(fx("bank-reads.md")), { bank_pass: 5, bank_total: 13 });
+test("coverage reads", () => {
   assert.deepEqual(parseCoverage(fx("coverage-summary.json")), { coverage_pct: 81.12, coverage_covered: 176870, coverage_total: 218044 });
 });
 
-test("the hard-site report reads as counts and sites", () => {
-  const { metrics, sites } = parseHardSites(fx("hard-sites.json"));
-  assert.deepEqual(metrics, { hard_right: 0, hard_wrong: 8, hard_browser: 6, hard_walled: 16, hard_unknown: 0 });
-  assert.deepEqual(sites[1], { site: "g2.com", label: "wrong", seconds: 164 });
+// Lewis, 25 Nov 2026 (UNB-307): "remove the bank", the live-site bank shown in the dashboard. Its workflow is gone, so
+// nothing collects it and no chart reads it; the top 1,000 sites, the release gate's run, are read in its place.
+test("the live-site bank is not collected, and the top 1,000 sites' gate is", () => {
+  assert.deepEqual(WORKFLOWS, ["CI", "Coverage", "QA", "Gate bank"]);
+  assert.equal(ARTIFACTS.Bank, undefined);
+  assert.deepEqual(metricsFrom("Bank", { "hard-sites-report/hard-sites.json": "{}", "bank/_temp/reads.md": "5 of 13 sites still pass" }), { metrics: {}, sites: [] });
+  const page = readFileSync(new URL("../src/routes/index.tsx", import.meta.url), "utf8");
+  for (const gone of ["30 hard sites", "Live-site bank", '"Bank"', "hard_wrong", "bank_total"]) assert.ok(!page.includes(gone), gone);
+  const top = metricsFrom("Gate bank", { "gate-1k-abc/verdict.md": fx("top1k-verdict.md"), "gate-1k-abc/results.jsonl": fx("slice-results.jsonl.txt") });
+  assert.deepEqual(top.metrics, { top1k_right: 1210, top1k_aside: 301, top1k_wrong: 40, top1k_fail: 352, top1k_error: 0, top1k_tasks: 2000, cost_usd: 0.2782 });
+  assert.ok(page.includes('of("Gate bank", "top1k_tasks")'));
+  const rec = recordFromRun({ ...run, id: 3, name: "Gate bank" }, { "gate-1k-abc/verdict.md": fx("top1k-verdict.md") });
+  assert.equal(rec.metrics.top1k_right, 1210);
+  assert.equal(checkRecord(rec).error, undefined, "the Worker takes the top 1,000 sites' numbers");
 });
 
 test("a workflow's artifacts become metrics under the right scope", () => {
@@ -55,9 +63,6 @@ test("a workflow's artifacts become metrics under the right scope", () => {
   assert.equal(gb.metrics.slice_right, undefined);
   assert.equal(gb.metrics.cost_usd, 0.2782);
   assert.deepEqual(metricsFrom("CI", { "x/verdict.md": fx("slice-verdict.md") }), { metrics: {}, sites: [] });
-  const bank = metricsFrom("Bank", { "hard-sites-report/hard-sites.json": fx("hard-sites.json"), "bank/_temp/reads.md": fx("bank-reads.md") });
-  assert.equal(bank.metrics.bank_pass, 5);
-  assert.equal(bank.sites.length, 3);
 });
 
 const run = {
@@ -123,10 +128,11 @@ test("the ingest door keeps a signed run, refuses the rest, and the read door sh
   assert.equal((await (await get(env, "/healthz")).json()).runs, 1);
 });
 
-test("an older attempt never overwrites a newer one, and hard sites are kept per run", async () => {
+test("an older attempt never overwrites a newer one, and a run's sites are kept per run", async () => {
   const env = { DB: fakeD1(), INGEST_KEY: KEY };
-  const bank = { ...run, id: 7, name: "Bank", run_attempt: 2 };
-  const rec = recordFromRun(bank, { "hard-sites-report/hard-sites.json": fx("hard-sites.json") });
+  const rec = { ...recordFromRun({ ...run, id: 7, run_attempt: 2 }, {}), sites: [
+    { site: "etsy.com", label: "walled", seconds: 30 }, { site: "g2.com", label: "wrong", seconds: 164 }, { site: "ebay.com", label: "right", seconds: 12 },
+  ] };
   assert.equal((await post(env, rec)).status, 200);
   assert.equal((await post(env, { ...rec, attempt: 1, conclusion: "failure", sites: [] })).status, 200);
   const [row] = (await (await get(env, "/api/runs?days=365")).json()).runs;
