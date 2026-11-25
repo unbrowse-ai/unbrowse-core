@@ -8,6 +8,24 @@
   python3 run_gate.py prepare --dir D --mcp m0.json [--mcp m1.json ...] [--per 12] [--slice slice.json]
   python3 run_gate.py judges  --dir D            then   python3 run_gate.py collect --dir D --out results.jsonl
       (CI: the models run between these, in steps that hold the credential and run no script; see below)
+  python3 run_gate.py tasks --bank ../popular-sites/top-1000.json [--first N] [--shard i/n] [--write tasks.json]
+  python3 run_gate.py again --out results.jsonl [--floor promoted-1k.json] --write again.ids   (what to run once more)
+      then  left/prepare --again again.ids   (those tasks, run again whatever results.jsonl holds)
+
+The bench (UNB-307): `--bank` may name a site list instead of a bank (test-banks/popular-sites/top-1000.json, its
+`cases`); its tasks are made from it by one rule for every site (`bench_tasks`), never written by hand: a search case
+asks its goal with its first value (cold) and then its second (warm, judged against the cold answer, browserless or it
+fails); a read case reads the front page for its goal (cold) and then asks the same read again (warm: answered by the
+route the cold ask learned, no browser). `--first N` keeps the first N sites in the list's order (rank order for the
+bench), `--shard i/n` (i from 0) the sites at positions i, i+n, i+2n...: every task in exactly one shard, a warm twin
+always beside its cold task. Every result records its cost (`cost`: the client's and the judge's dollars and seconds),
+and `score` sums them.
+
+Run once more (UNB-307, Lewis, 25 Nov 2026: "a changed verdict is rerun once before it counts"): `again` names each task
+run once whose outcome measured nothing (infra, error) or differs from the floor's verdict for it (promoted-1k.json),
+with its twin, since a warm ask only means something on the node its cold ask just taught. `prepare --again` runs exactly
+those on fresh nodes, and `collect` appends their results: the last line for a task is its verdict, and the gate reads
+the first beside it (promotion_gate.py check --top1k-results).
 
 Per task, two model runs (AGENTS.md, "The task gate and the 13 November rule": the agent calls and judges; no script
 decides what is right):
@@ -64,6 +82,10 @@ with open(os.path.join(HERE, "judge.md")) as _f:
 # A warm twin is judged against its cold twin's answer, not its check alone (judge-warm.md).
 with open(os.path.join(HERE, "judge-warm.md")) as _f:
     JUDGE_WARM = _f.read()
+# A bench read's warm twin asks the same read again: no value to change, so it is judged for the same page's content.
+with open(os.path.join(HERE, "judge-warm-read.md")) as _f:
+    JUDGE_WARM_READ = _f.read()
+TOP1K = os.path.join(os.path.dirname(HERE), "popular-sites", "top-1000.json")
 SYSTEM = ("You are a careful web research agent in a benchmark. Follow the user's rules exactly and end "
           "with the requested JSON block. If three attempts to access the same site fail with DNS, "
           "connection, or request-timeout errors, stop retrying that site. Changing its path, country, "
@@ -202,7 +224,7 @@ def judge_prompt(task, res, cold=None):
                         check_words=describe_check(task["check"]), answer=json.dumps(res["answer"], indent=1),
                         seen=seen[-9000:] or "(no tool results)", needed_hands="yes" if res["needed_hands"] else "no")
     if task.get("after"):
-        text += JUDGE_WARM.format(cold_task=taskmod.fill_dates((cold or {}).get("task_text") or task["after"]),
+        text += (JUDGE_WARM_READ if task.get("kind") == "read" else JUDGE_WARM).format(cold_task=taskmod.fill_dates((cold or {}).get("task_text") or task["after"]),
                                   cold_answer=json.dumps((cold or {}).get("answer"), indent=1) if cold else
                                   "null (the cold ask left no answer: point 1 fails)")
     return text
@@ -297,7 +319,17 @@ def client_result(task, args, lines, err, timed_out, wall_s):
             "stderr": SECRET.sub("[REDACTED]", err or ""), "tool_calls": len(calls), "trace": calls}
 
 
+def task_cost(res):
+    """What the task cost, from what each model run said of itself: dollars and seconds for the client and for the
+    judge (None where a run said nothing: a client killed by its alarm, or an answer never judged)."""
+    meta, judge = res.get("meta") or {}, res.get("judge_meta") or {}
+    secs = judge.get("duration_ms")
+    return {"client_usd": meta.get("total_cost_usd"), "client_s": res.get("wall_s"),
+            "judge_usd": judge.get("total_cost_usd"), "judge_s": round(secs / 1000, 1) if secs else None}
+
+
 def write_result(res, out):
+    res["cost"] = task_cost(res)
     with LOCK, open(out, "a") as f:
         f.write(json.dumps(res) + "\n")
     print(f"{res['outcome']:18} {res['id']:45} {res['wall_s']:7.1f}s calls={res['tool_calls']} "
@@ -393,11 +425,17 @@ def _write_args(path, argv):
 
 
 def _todo(args):
-    """The tasks to run: not finished, or only hit infrastructure. A warm twin runs only beside its cold task, on the
-    node that learned it, so a twin left to do brings its cold task back with it."""
-    done = load_results(args.out) if getattr(args, "out", None) else {}
+    """The tasks to run: not finished, or only hit infrastructure; with --again, the tasks its file names, whatever is
+    finished. A warm twin runs only beside its cold task, on the node that learned it, so a twin left to do brings its
+    cold task back with it."""
     tasks = bank_tasks(args)
-    todo = [t for t in tasks if t["id"] not in done or done[t["id"]]["outcome"] == "infra"]
+    if getattr(args, "again", None):
+        with open(args.again) as f:
+            again = set(f.read().split())
+        todo = [t for t in tasks if t["id"] in again]
+    else:
+        done = load_results(args.out) if getattr(args, "out", None) else {}
+        todo = [t for t in tasks if t["id"] not in done or done[t["id"]]["outcome"] == "infra"]
     want = {t["after"] for t in todo if t.get("after")}
     have = {t["id"] for t in todo}
     return [t for t in tasks if t["id"] in have or t["id"] in want]
@@ -486,6 +524,48 @@ def cmd_collect(args):
     return 0
 
 
+NOT_MEASURED = ("infra", "error")
+
+
+def load_attempts(path):
+    """Every result line for each task, in the order they were written: the first run, then any run again."""
+    out = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                if line.strip():
+                    r = json.loads(line)
+                    out.setdefault(r["id"], []).append(r)
+    return out
+
+
+def again_ids(tasks, attempts, floor):
+    """The tasks to run once more: each run once whose outcome measured nothing, or is not the floor's verdict for it
+    (`floor`: id -> outcome), and the rest of its site (its cold task and every twin), in the bank's order. A task run
+    more than once already is never named again: a verdict is rerun once."""
+    pick = set()
+    for t in tasks:
+        runs = attempts.get(t["id"]) or []
+        if len(runs) != 1:
+            continue
+        out = runs[0]["outcome"]
+        if out in NOT_MEASURED or (t["id"] in floor and floor[t["id"]] != out):
+            pick.add(t.get("after") or t["id"])
+    return [t["id"] for t in tasks if (t.get("after") or t["id"]) in pick]
+
+
+def cmd_again(args):
+    floor = {}
+    if args.floor and os.path.exists(args.floor):
+        with open(args.floor) as f:
+            floor = json.load(f).get("verdicts") or {}
+    ids = again_ids(bank_tasks(args), load_attempts(args.out), floor)
+    with open(args.write, "w") as f:
+        f.write("\n".join(ids) + ("\n" if ids else ""))
+    print(len(ids))
+    return 0
+
+
 def load_results(path):
     done = {}
     if os.path.exists(path):
@@ -497,16 +577,99 @@ def load_results(path):
     return done
 
 
+def _url_for():
+    """The site list's own reader of a case's address for a value (run_bank.url_for: its `space` and quoting)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("run_bank", os.path.join(os.path.dirname(TOP1K), "run_bank.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.url_for
+
+
+def bench_tasks(cases):
+    """The gate's tasks for a site list (UNB-307), one rule for every site and no hand edit: per case in rank order, a
+    cold task and its warm twin on the same node. A search case (its url takes `{q}`) asks its goal with its first value,
+    then its second, and each answer must list that value's results with the fields a search result has; the warm one is
+    judged against the cold answer (judge-warm.md). A read case reads its front page's own main content, then asks the
+    same read again, judged as the same page's content (judge-warm-read.md). Each task keeps its case's site,
+    tranco_rank and url_source."""
+    url_for = _url_for()
+    out = []
+    for c in sorted(cases, key=lambda c: c.get("tranco_rank", 0)):
+        cold = "top1k:" + c["site"]
+        keep = {"source": "top1k", "site": c["site"], "tranco_rank": c.get("tranco_rank"),
+                "url_source": c.get("url_source"), "goal": c["goal"]}
+        for phase in ("cold", "warm"):
+            twin = {"id": cold, **keep} if phase == "cold" else {"id": cold + "#warm", **keep, "after": cold}
+            if "{q}" in c["url"]:
+                value = c["values"][0 if phase == "cold" else 1]
+                twin.update(kind="search", phase=phase, value=value, url=url_for(c, value),
+                            task=f'On {c["site"]}, {c["goal"]} for "{value}" and list the first 5 results it shows '
+                                 "(the name or title and the link of each, and its price or date where it shows one).",
+                            check=f'count>=3:result of {c["site"]}\'s own search for "{value}", each with its name or '
+                                  "title and its link")
+            else:
+                twin.update(kind="read", phase=phase, url=c["url"],
+                            task=f'On {c["site"]}, {c["goal"]}: list up to 5 of the main items it shows (headlines, '
+                                 "products, listings, posts or sections), with the title of each and its link where it "
+                                 "has one.",
+                            check=f'count>=3:item of the main content of {c["site"]}\'s own front page (a headline, '
+                                  "product, listing, post or section the page itself shows), each with its title")
+            out.append(twin)
+    return out
+
+
+def load_bank(path):
+    """A bank's tasks: its `tasks`, or a site list's `cases` made into tasks by `bench_tasks`."""
+    with open(path) as f:
+        data = json.load(f)
+    return bench_tasks(data["cases"]) if "cases" in data else data["tasks"]
+
+
+def parse_shard(text):
+    i, _, n = (text or "0/1").partition("/")
+    i, n = int(i), int(n or 1)
+    if not 0 <= i < n:
+        raise SystemExit(f"--shard {text}: want i/n with 0 <= i < n")
+    return i, n
+
+
+def pick_sites(tasks, first=None, shard="0/1"):
+    """The tasks of the first `first` sites, then of shard i of n: a site is its cold task and every twin after it, and
+    the site at position p (in the bank's order) is in shard p % n, so each task is in exactly one shard of n."""
+    i, n = parse_shard(shard)
+    order = list(dict.fromkeys(t.get("after") or t["id"] for t in tasks))
+    if first:
+        order = order[:first]
+    keep = {s for p, s in enumerate(order) if p % n == i}
+    return [t for t in tasks if (t.get("after") or t["id"]) in keep]
+
+
 def bank_tasks(args):
-    with open(args.bank) as f:
-        tasks = json.load(f)["tasks"]
+    tasks = load_bank(args.bank)
     ids = None
     if getattr(args, "slice", None):
         with open(args.slice) as f:
             ids = set(json.load(f)["ids"])
     elif getattr(args, "ids", None):
         ids = set(args.ids.split(","))
-    return [t for t in tasks if ids is None or t["id"] in ids]
+    tasks = [t for t in tasks if ids is None or t["id"] in ids]
+    return pick_sites(tasks, getattr(args, "first", None), getattr(args, "shard", None) or "0/1")
+
+
+def cmd_tasks(args):
+    """How many tasks the bank (or a site list) makes, by kind and phase; with --write, the tasks themselves."""
+    tasks = bank_tasks(args)
+    by = {}
+    for t in tasks:
+        k = f"{t.get('kind', 'task')} {t.get('phase', 'cold')}"
+        by[k] = by.get(k, 0) + 1
+    sites = len({t.get("after") or t["id"] for t in tasks})
+    print(f"{len(tasks)} tasks over {sites} sites: " + ", ".join(f"{k} {v}" for k, v in sorted(by.items())))
+    if args.write:
+        with open(args.write, "w") as f:
+            json.dump({"tasks": tasks}, f, indent=1)
+    return 0
 
 
 def cmd_run(args):
@@ -547,8 +710,16 @@ def cmd_score(args):
     counted = sum(v for k, v in by.items() if k not in ("infra", "set_aside"))
     lines = [f"tasks {len(tasks)}; run {len(rows)}; not run {len(tasks) - len(rows)}",
              f"right {by.get('right', 0)} of {counted} counted; " + "; ".join(
-                 f"{k.replace('_', ' ')} {v}" for k, v in sorted(by.items()) if k != "right"),
-             "", "| task | outcome | hands | calls | s | judge | answer (cut) |", "|---|---|---|---|---|---|---|"]
+                 f"{k.replace('_', ' ')} {v}" for k, v in sorted(by.items()) if k != "right")]
+    for phase in ("cold", "warm"):
+        ph = {}
+        for r in rows:
+            if r.get("phase", "cold") == phase:
+                ph[r["outcome"]] = ph.get(r["outcome"], 0) + 1
+        if ph and any(r.get("phase") == "warm" for r in rows):
+            lines.append(f"{phase}: " + "; ".join(f"{k.replace('_', ' ')} {v}" for k, v in sorted(ph.items())))
+    lines += cost_lines(rows)
+    lines += ["", "| task | outcome | hands | calls | s | judge | answer (cut) |", "|---|---|---|---|---|---|---|"]
     for r in sorted(rows, key=lambda r: (r["outcome"] == "right", r["id"])):
         a = r.get("answer") or {}
         txt = str(a.get("answer") or (a.get("gate") or {}).get("evidence") or r.get("final_text", "")[-120:])
@@ -562,6 +733,24 @@ def cmd_score(args):
         with open(args.md, "w") as f:
             f.write(text + "\n")
     return 0
+
+
+def cost_lines(rows):
+    """The run's cost from each task's own `cost`: for the client and the judge, dollars in all, a run and a task, and
+    minutes a run; a run that said no cost is counted apart, as UNMEASURED, never as free."""
+    out = []
+    costs = [r.get("cost") or task_cost(r) for r in rows]
+    for who in ("client", "judge"):
+        usd = [c[f"{who}_usd"] for c in costs if c[f"{who}_usd"] is not None]
+        secs = [c[f"{who}_s"] for c in costs if c[f"{who}_s"] is not None]
+        if not rows:
+            continue
+        line = (f"{who}: ${sum(usd):.2f} over {len(usd)} run(s); ${sum(usd) / max(1, len(usd)):.3f} a run, "
+                f"${sum(usd) / len(rows):.3f} a task of {len(rows)}; {sum(secs) / 60 / max(1, len(secs)):.2f} min a run")
+        if who == "client" and len(usd) < len(rows):
+            line += f"; {len(rows) - len(usd)} run(s) said no cost (UNMEASURED)"
+        out.append(line)
+    return out
 
 
 def cmd_left(args):
@@ -605,8 +794,21 @@ def main(argv=None):
     left = sub.add_parser("left", help="how many tasks are not run yet (or only into infrastructure trouble)")
     left.add_argument("--out", required=True)
     left.add_argument("--slice")
-    for p in (r, s, left, pr):
-        p.add_argument("--bank", default=os.path.join(HERE, "bank.json"))
+    tk = sub.add_parser("tasks", help="count the bank's (or a site list's) tasks; --write them")
+    tk.add_argument("--write")
+    tk.add_argument("--ids")
+    tk.add_argument("--slice")
+    ag = sub.add_parser("again", help="write the tasks to run once more: a verdict that measured nothing or changed")
+    ag.add_argument("--out", required=True)
+    ag.add_argument("--floor", help="the floor's verdicts (promoted-1k.json); none: only what measured nothing")
+    ag.add_argument("--write", required=True)
+    for p in (left, pr):
+        p.add_argument("--again", help="a file of task ids (`again --write`): run exactly those, whatever is finished")
+    for p in (r, s, left, pr, tk, ag):
+        p.add_argument("--bank", default=os.path.join(HERE, "bank.json"),
+                       help="a bank (its tasks) or a site list (its cases, made into tasks: --bank " + TOP1K + ")")
+        p.add_argument("--first", type=int, help="only the first N sites, in the bank's order")
+        p.add_argument("--shard", default="0/1", help="i/n: only the sites at positions i, i+n, ... (i from 0)")
     for p in (r, pr, jd, co):
         p.add_argument("--claude", default="claude")
         p.add_argument("--model", default="sonnet")
@@ -616,7 +818,7 @@ def main(argv=None):
         p.add_argument("--build", default="")
     a = ap.parse_args(argv)
     return {"run": cmd_run, "score": cmd_score, "left": cmd_left, "prepare": cmd_prepare, "judges": cmd_judges,
-            "collect": cmd_collect}[a.cmd](a)
+            "collect": cmd_collect, "tasks": cmd_tasks, "again": cmd_again}[a.cmd](a)
 
 
 if __name__ == "__main__":
