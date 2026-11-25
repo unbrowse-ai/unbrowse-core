@@ -14,7 +14,16 @@
 #                         test-banks/popular-sites/top-1000.json, cold and warm (2,000 tasks, made by run_gate.py's
 #                         one rule), dealt into `shards` jobs side by side (`only` picks some), `sites` to take the
 #                         first N in rank order, `resume_run` to keep what an earlier run of the same tree's shard
-#                         finished. Report only for now: each shard's score and cost, then every shard's together.
+#                         finished, `node_ref` to run the bench on another build's node (the floor's run on the last
+#                         promoted build).
+#   top1k, the release    gate-1k.yml calls it on every push to a release branch: the release gate on the bench
+#   gate (UNB-307)        (Lewis, 25 Nov 2026: rates, not every task). Every shard runs on one pinned kind of runner
+#                         (vars.GATE_1K_RUNNER, else blacksmith-6vcpu-macos-latest), the kind the floor was taken on;
+#                         each shard runs once more every task whose verdict measured nothing or is not the floor's
+#                         (test-banks/gate/promoted-1k.json), on fresh nodes; the last job reads every shard together
+#                         with promotion_gate.py and keeps `gate-1k-<tree>` (results, meta.json, rereads.json, verdict),
+#                         the artifact the promotion gate reads. Red when it refuses: fewer right than the floor, a
+#                         higher confidently wrong rate, or a task not measured (a shard that did not run counts so).
 #
 # No pull request starts it. A ready pull request into staging from a branch of this repository runs the same slice
 # in pr-agent-checks.yml (UNB-248), the one pull request workflow allowed a model's credential, under its own rules in
@@ -34,11 +43,15 @@ on:
   workflow_call:
     inputs:
       scope:
-        description: slice or full
+        description: slice, full or top1k
         type: string
         default: slice
       # QA builds the node once for its jobs and this one (qa.yml's `build`): the SHA-256 of the archive it kept as
       # the artifact `qa-node-build`. Empty (a release branch's push, the nightly run, a run by hand): this job builds.
+      shards:
+        description: "top1k: how many jobs the sites are dealt into, side by side"
+        type: string
+        default: "1"
       build_digest:
         description: SHA-256 of the calling run's qa-node-build archive (empty = build here)
         type: string
@@ -91,6 +104,10 @@ on:
         description: "top1k: an earlier run's id; each shard keeps what that run's same shard of the same tree finished"
         type: string
         default: ""
+      node_ref:
+        description: "top1k: build the node from this ref (a release tag) with this commit's bench: the floor's run"
+        type: string
+        default: ""
 
 concurrency:
   group: gate-bank-${{ github.workflow }}-${{ github.ref }}
@@ -118,6 +135,7 @@ jobs:
       contents: read
     outputs:
       bank: ${{ steps.place.outputs.bank }}
+      runner: ${{ steps.place.outputs.runner }}
       scope: ${{ steps.shards.outputs.scope }}
       shards: ${{ steps.shards.outputs.shards }}
     steps:
@@ -133,8 +151,13 @@ jobs:
           MAC_POOL: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
           PLACED: ${{ inputs.runs_on }}
+          # top1k: one pinned kind of runner, never placed, so the run is held to a floor taken on the same kind: a
+          # data centre's address is walled where a home one is not (bank.yml's 16 of 30 hard sites, Blacksmith Macs).
+          PINNED: ${{ inputs.scope == 'top1k' && (vars.GATE_1K_RUNNER || 'blacksmith-6vcpu-macos-latest') || '' }}
         run: |
-          if [ -n "$PLACED" ]; then
+          if [ -n "$PINNED" ]; then
+            python3 -I -c 'import json, sys; print("bank=" + json.dumps(sys.argv[1])); print("runner=" + sys.argv[1])' "$PINNED" | tee -a "$GITHUB_OUTPUT"
+          elif [ -n "$PLACED" ]; then
             # A runs-on label or label list, nothing else.
             python3 -I -c 'import json, sys; v = json.loads(sys.argv[1]); assert isinstance(v, str) or (isinstance(v, list) and v and all(isinstance(x, str) for x in v))' "$PLACED"
             echo "bank=$PLACED" >> "$GITHUB_OUTPUT"
@@ -193,6 +216,25 @@ jobs:
       - run: echo "GATE=$RUNNER_TEMP/gate" >> "$GITHUB_ENV"
       - id: tree
         run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      # node_ref: the node and its browser from another build (the last promoted tag), the bench from this commit.
+      - if: ${{ env.SCOPE == 'top1k' && inputs.node_ref != '' && inputs.node_ref != null }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.node_ref }}
+          path: node-ref
+          sparse-checkout: |
+            unbrowse-node
+            unbrowse-browser
+      - if: ${{ env.SCOPE == 'top1k' && inputs.node_ref != '' && inputs.node_ref != null }}
+        name: Build the node of node_ref
+        run: |
+          rm -rf unbrowse-node unbrowse-browser
+          mv node-ref/unbrowse-node node-ref/unbrowse-browser .
+          rm -rf node-ref
+          echo "the node's code and its browser are $NODE_REF's; the bench is $(git rev-parse --short HEAD)'s"
+        env:
+          NODE_REF: ${{ inputs.node_ref }}
       # A shard started again keeps what an earlier run of the same tree's same shard finished (run_gate.py resumes:
       # a task in results.jsonl is not prepared again, unless it hit infrastructure).
       - if: ${{ env.SCOPE == 'top1k' && inputs.resume_run != '' }}
@@ -308,41 +350,16 @@ jobs:
       # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
       - name: Stop what an earlier job left running
         run: sh .github/qa/stop-left-nodes.sh
-      # One fresh scratch node per round of twelve tasks, all started now, each stopped when its round ends: on 17 Nov
-      # 2026 one debug node grew from 57 MB to 3.6 GB in 13 minutes of bank tasks (programme 887958, BASELINE.md §4),
-      # and a node that big times tasks out.
+      # One fresh scratch node per round of twelve tasks (test-banks/gate/start-rounds.sh).
       - name: Start the scratch nodes and write the clients' runs
-        run: |
-          mkdir -p "$GATE"
-          case "$SCOPE" in
-            slice) pick="--slice test-banks/gate/slice.json"; per=6 ;;
-            top1k) pick="--bank test-banks/popular-sites/top-1000.json --shard $SHARD${SITES:+ --first $SITES}"; per=12 ;;
-            *) pick=""; per=12 ;;
-          esac
-          left=$(python3 -I test-banks/gate/run_gate.py left --out "$GATE/results.jsonl" $pick)
-          rounds=$(( (left + per - 1) / per ))
-          mcps=""
-          r=0
-          while [ "$r" -lt "$rounds" ]; do
-            dir="$RUNNER_TEMP/n$r"
-            PORT=$((17810 + r)) sh test-banks/popular-sites/scratch-node.sh "$dir" > "$GATE/node-$r.log" 2>&1 || { cat "$GATE/node-$r.log"; exit 1; }
-            token=$(cat "$dir/token")
-            echo "::add-mask::$token"
-            jq -n --arg unb "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" --arg token "$token" --arg node "http://127.0.0.1:$((17810 + r))" \
-              '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: $node, UNBROWSE_AGENT_TOKEN: $token}}}}' > "$dir/mcp.json"
-            rm -f "$dir/token"
-            mcps="$mcps --mcp $dir/mcp.json"
-            r=$((r + 1))
-          done
-          [ "$rounds" -gt 0 ] || { echo "nothing left to run"; mkdir -p "$GATE/runs"; exit 0; }
-          python3 -I test-banks/gate/run_gate.py prepare --dir "$GATE/runs" $mcps --per "$per" $pick \
-            --out "$GATE/results.jsonl" --claude "$CLAUDE_BIN" --build "$GITHUB_SHA debug"
-          echo "$left task(s) in $rounds round(s)"
+        run: sh test-banks/gate/start-rounds.sh "$GATE/runs" n 17810
 
       # The credential is here and in the judges' step alone. Each run is the locked CLI on its argument file, three at
       # a time, under an alarm (20 minutes a task, as the unbrowse6 harness gives); a round's node stops when it ends.
       - name: The clients
         env:
+          RUNS: ${{ env.GATE }}/runs
+          NODES: n
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -358,14 +375,14 @@ jobs:
               || echo "::warning::the client on $1 exited $?: its result reads what it left"
           }
           r=0
-          while [ -d "$GATE/runs/round-$r" ]; do
+          while [ -d "$RUNS/round-$r" ]; do
             (
-              for f in "$GATE/runs/round-$r"/*.args; do one "$f"; done
-              if [ -d "$GATE/runs/round-$r/warm" ]; then
-                for f in "$GATE/runs/round-$r/warm"/*.args; do one "$f" & done
+              for f in "$RUNS/round-$r"/*.args; do one "$f"; done
+              if [ -d "$RUNS/round-$r/warm" ]; then
+                for f in "$RUNS/round-$r/warm"/*.args; do one "$f" & done
                 wait
               fi
-              kill "$(cat "$RUNNER_TEMP/n$r/node.pid")" 2>/dev/null || true
+              kill "$(cat "$RUNNER_TEMP/$NODES$r/node.pid")" 2>/dev/null || true
               echo "round $r done"
             ) &
             r=$((r + 1))
@@ -379,17 +396,96 @@ jobs:
 
       - name: The judges
         env:
+          RUNS: ${{ env.GATE }}/runs
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
-          for f in "$GATE/runs/judge"/*.args; do
+          for f in "$RUNS/judge"/*.args; do
             [ -e "$f" ] || continue
             while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 2; done
             perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
               300 "$CLAUDE_BIN" "$f" < /dev/null > "${f%.args}.out" 2> "${f%.args}.err" &
           done
           wait
+
+      - name: Collect the clients' and the judges' verdicts
+        if: ${{ !cancelled() }}
+        run: python3 -I test-banks/gate/run_gate.py collect --dir "$GATE/runs" --out "$GATE/results.jsonl"
+
+      # top1k: a verdict that measured nothing (infra, error) or is not the floor's is run once more before it counts
+      # (Lewis, 25 Nov 2026), with its twin, on nodes that never saw the first run; the second verdict is the one
+      # counted, and promotion_gate.py refuses a changed verdict that was never run again.
+      - name: What to run again
+        id: again
+        if: ${{ !cancelled() && env.SCOPE == 'top1k' }}
+        run: |
+          python3 -I test-banks/gate/run_gate.py again --out "$GATE/results.jsonl" --floor test-banks/gate/promoted-1k.json \
+            --bank test-banks/popular-sites/top-1000.json --shard "$SHARD" ${SITES:+--first "$SITES"} \
+            --write "$GATE/again.ids" | sed 's/^/n=/' | tee -a "$GITHUB_OUTPUT"
+      - name: Start the scratch nodes again and write the clients' runs
+        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
+        run: sh test-banks/gate/start-rounds.sh "$GATE/again" a 18810 --again "$GATE/again.ids"
+
+      - name: The clients, again
+        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
+        env:
+          RUNS: ${{ env.GATE }}/again
+          NODES: a
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          # Each node's round: its cold asks one at a time (each learns alone), then its warm asks all at once (each asks a
+          # route a cold ask just learned). The nodes run side by side. Lewis, 25 Nov 2026: "make it do cold calls in
+          # sequence then warm calls in parallel".
+          # A client that ends non-zero (its alarm, a refused credential) is said and the round goes on: under the step's
+          # `bash -e` it would otherwise stop the round, skip its other asks and leave its node running.
+          one() {
+            perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
+              1200 "$CLAUDE_BIN" "$1" < /dev/null > "${1%.args}.out" 2> "${1%.args}.err" \
+              || echo "::warning::the client on $1 exited $?: its result reads what it left"
+          }
+          r=0
+          while [ -d "$RUNS/round-$r" ]; do
+            (
+              for f in "$RUNS/round-$r"/*.args; do one "$f"; done
+              if [ -d "$RUNS/round-$r/warm" ]; then
+                for f in "$RUNS/round-$r/warm"/*.args; do one "$f" & done
+                wait
+              fi
+              kill "$(cat "$RUNNER_TEMP/$NODES$r/node.pid")" 2>/dev/null || true
+              echo "round $r done"
+            ) &
+            r=$((r + 1))
+          done
+          wait
+
+      - name: Write the judges' runs, again
+        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
+        run: |
+          n=$(python3 -I test-banks/gate/run_gate.py judges --dir "$GATE/again" --claude "$CLAUDE_BIN")
+          echo "$n answer(s) to judge"
+
+      - name: The judges, again
+        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
+        env:
+          RUNS: ${{ env.GATE }}/again
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          for f in "$RUNS/judge"/*.args; do
+            [ -e "$f" ] || continue
+            while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 2; done
+            perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
+              300 "$CLAUDE_BIN" "$f" < /dev/null > "${f%.args}.out" 2> "${f%.args}.err" &
+          done
+          wait
+
+      - name: Collect the verdicts of the run again
+        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
+        run: python3 -I test-banks/gate/run_gate.py collect --dir "$GATE/again" --out "$GATE/results.jsonl"
 
       - name: The gate's verdict
         id: verdict
@@ -398,9 +494,8 @@ jobs:
           tree=$(git rev-parse 'HEAD^{tree}')
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
           [ "$SCOPE" = slice ] && pick="--slice test-banks/gate/slice.json" || pick=""
-          python3 -I test-banks/gate/run_gate.py collect --dir "$GATE/runs" --out "$GATE/results.jsonl"
           if [ "$SCOPE" = top1k ]; then
-            # The bench reports; the release gate on it is UNB-307's next step. Red only when the shard ran nothing.
+            # A shard reports; the gate is the `top1k` job's, on every shard together. Red only when it ran nothing.
             pick="--bank test-banks/popular-sites/top-1000.json --shard $SHARD${SITES:+ --first $SITES}"
             python3 -I test-banks/gate/run_gate.py score --out "$GATE/results.jsonl" $pick --md "$GATE/score.md" > /dev/null
             echo "top1k shard $SHARD${SITES:+ of the first $SITES sites}" > "$GATE/verdict.md"
@@ -422,7 +517,7 @@ jobs:
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gate-bank-${{ env.SCOPE }}-${{ steps.verdict.outputs.tree || github.sha }}${{ env.SCOPE == 'top1k' && format('-{0}of{1}', matrix.shard.i, matrix.shard.n) || '' }}
+          name: gate-bank-${{ env.SCOPE }}-${{ steps.verdict.outputs.tree || github.sha }}${{ env.SCOPE == 'top1k' && format('-{0}of{1}', matrix.shard.i, matrix.shard.n) || '' }}${{ inputs.node_ref && format('-node-{0}', inputs.node_ref) || '' }}
           path: |
             ${{ env.GATE }}/results.jsonl
             ${{ env.GATE }}/score.md
@@ -430,8 +525,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
-  # top1k: every shard's results as one, scored over the sites the run took (a shard that did not run counts its tasks
-  # not run), kept as `gate-bank-top1k-<tree>`: the run the bench's release gate reads.
+  # top1k: every shard's results as one, scored, and judged by the release gate (promotion_gate.py check --top1k-only:
+  # the rates rule against test-banks/gate/promoted-1k.json; a shard that did not run leaves its tasks not measured,
+  # which refuses). Kept as `gate-1k-<tree>`, the artifact promotion-gate.sh reads; a run of another build's node
+  # (node_ref) is kept under a name of its own, so it never stands for this tree.
   top1k:
     needs: [place, bank]
     if: ${{ !cancelled() && needs.place.outputs.scope == 'top1k' }}
@@ -442,6 +539,9 @@ jobs:
       contents: read
     env:
       SITES: ${{ inputs.sites }}
+      NODE_REF: ${{ inputs.node_ref }}
+      RUNNER_KIND: ${{ needs.place.outputs.runner }}
+      SHARDS: ${{ needs.place.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -466,12 +566,37 @@ jobs:
           { echo "### Gate bank (top1k, every shard), tree \`$tree\`"; cat "$out/score.md"; } >> "$GITHUB_STEP_SUMMARY"
           head -6 "$out/score.md"
           echo "tree=$tree" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # Where it ran, on what, and which shards: the gate holds the run to a floor taken on the same kind of runner.
+      - name: The gate's verdict on every shard
+        run: |
+          out="$RUNNER_TEMP/top1k"
+          python3 -I -c '
+          import json, os, sys
+          shards = json.loads(os.environ.get("SHARDS") or "[]")
+          json.dump({"runner": os.environ.get("RUNNER_KIND") or None, "tree": os.environ["tree"], "commit": os.environ["GITHUB_SHA"],
+                     "node_ref": os.environ.get("NODE_REF") or None, "run": os.environ.get("GITHUB_RUN_ID"),
+                     "shards": shards[0]["n"] if shards else None, "ran": [s["i"] for s in shards],
+                     "sites": int(os.environ["SITES"]) if os.environ.get("SITES") else None}, open(sys.argv[1], "w"), indent=1)
+          ' "$out/meta.json"
+          status=0
+          python3 -I .github/scripts/promotion_gate.py check --top1k-only --top1k-results "$out/results.jsonl" \
+            --top1k-meta "$out/meta.json" --top1k-rereads "$out/rereads.json" --md "$out/verdict.md" || status=$?
+          { echo "### The release gate on the bench, tree \`$tree\`"; cat "$out/verdict.md"; } >> "$GITHUB_STEP_SUMMARY"
+          [ -z "$NODE_REF" ] && name="gate-1k-$tree" || name="gate-1k-$tree-node-$NODE_REF"
+          echo "name=$name" >> "$GITHUB_ENV"
+          [ "$status" = 0 ] && echo "GATE_1K_OK tree=${tree::12}"
+          [ "$status" = 0 ] || echo "::error title=Gate 1k refused::$(grep -m1 -o 'PROMOTION_REFUSED.*' "$out/verdict.md" || echo "the gate exited $status")"
+          exit "$status"
+      - if: ${{ !cancelled() && env.name != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gate-bank-top1k-${{ env.tree }}
+          name: ${{ env.name }}
           path: |
             ${{ runner.temp }}/top1k/results.jsonl
             ${{ runner.temp }}/top1k/score.md
+            ${{ runner.temp }}/top1k/meta.json
+            ${{ runner.temp }}/top1k/rereads.json
+            ${{ runner.temp }}/top1k/verdict.md
           retention-days: 90
 
   # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red. Called from QA, QA
