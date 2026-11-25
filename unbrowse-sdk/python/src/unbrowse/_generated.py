@@ -1442,6 +1442,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     passkeys: bool
     passkeys_never: List[str]
     chain: str
+    chain_chosen: bool
     max_fetch_usdc: float
     deposit_floor_usdc: float
     coin_dev_buy_bps: int
@@ -1501,6 +1502,7 @@ class _SettingsRequired(TypedDict):
     passkeys: bool
     passkeys_never: List[str]
     chain: str
+    chain_chosen: bool
     max_fetch_usdc: float
     deposit_floor_usdc: float
     coin_dev_buy_bps: int
