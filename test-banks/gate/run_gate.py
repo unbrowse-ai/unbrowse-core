@@ -252,6 +252,18 @@ def judged_outcome(res, verdict, meta):
     return "right"
 
 
+def twin_outcome(res, cold):
+    """A warm twin's outcome once its cold ask's is final. A twin is read against what its cold ask learned, so one whose
+    cold ask did not come out right has nothing to match: a wall there sets the pair aside, an infrastructure fault
+    reruns it, and any other cold outcome makes the twin a fail it did not choose, never a confident wrong answer of its
+    own. A local judged run on 25 Nov 2026 filed real rice cookers confidently wrong because the cold ask met the wall."""
+    if res.get("phase") != "warm" or not cold or cold.get("outcome") == "right" or res["outcome"] in ("infra", "error"):
+        return res["outcome"]
+    was = cold.get("outcome")
+    res["fail_reason"] = f"cold_{was}: its cold ask came out {was}, so there was no learned route to match"
+    return was if was in ("set_aside", "infra") else "honest_fail"
+
+
 def client_argv(args, task, mcp):
     prompt = (PROMPT_AUTHED if task.get("phase") == "authed" else PROMPT).format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
                            today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps)
@@ -266,7 +278,8 @@ def client_result(task, args, lines, err, timed_out, wall_s):
     calls, final, meta = parse_stream(lines)
     if wall_s is None and meta.get("duration_ms"):
         wall_s = meta["duration_ms"] / 1000
-    return {"id": task["id"], "source": task["source"], "phase": task.get("phase", "cold"), "check": task["check"], "model": args.model,
+    return {"id": task["id"], "source": task["source"], "phase": task.get("phase", "cold"), "after": task.get("after"),
+            "check": task["check"], "model": args.model,
             "judge_model": args.judge_model, "node_build": args.build, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "wall_s": round(wall_s or 0, 1), "timed_out": timed_out, "meta": meta,
             "task_text": task.get("task", ""), "final_text": SECRET.sub("[REDACTED]", final or "")[-4000:], "answer": last_json(final),
@@ -350,6 +363,8 @@ def run_one(task, args, watch=None):
         cold = load_results(args.out).get(task["after"]) if task.get("after") else None
         jlines, _, _ = run_claude([args.claude] + judge_argv(args, task, res, cold), 300)
         res["outcome"] = judged_outcome(res, *read_verdict(jlines))
+    if task.get("after"):
+        res["outcome"] = twin_outcome(res, load_results(args.out).get(task["after"]))
     write_result(res, args.out)
     return res
 
@@ -445,6 +460,7 @@ def cmd_judges(args):
 
 
 def cmd_collect(args):
+    final = {}  # each result's last outcome by task id: a round's cold folder is read before its warm one (`_folders`)
     for folder in _folders(args.dir):
         base = os.path.join(args.dir, folder)
         for name in sorted(f for f in os.listdir(base) if f.endswith(".res.json")):
@@ -453,6 +469,8 @@ def cmd_collect(args):
             if res["outcome"] is None:
                 out = os.path.join(args.dir, "judge", f"{folder.replace('/', '-')}-{name[:-len('.res.json')]}.out")
                 res["outcome"] = judged_outcome(res, *read_verdict(_read_lines(out)))
+            res["outcome"] = twin_outcome(res, final.get(res.get("after")))
+            final[res["id"]] = res
             write_result(res, args.out)
     return 0
 
