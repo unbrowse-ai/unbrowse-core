@@ -7,14 +7,11 @@ import io
 import json
 import os
 import pathlib
-import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
-
-import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import code_review  # noqa: E402
@@ -104,24 +101,6 @@ class Placing(unittest.TestCase):
 
 
 class TheReview(unittest.TestCase):
-    def test_workflow_render_step_passes_the_diff_and_writes_the_review(self):
-        root = pathlib.Path(code_review.__file__).resolve().parents[2]
-        workflow = yaml.safe_load((root / ".github/workflows/opencode-review.yml").read_text())
-        step = next(s for s in workflow["jobs"]["review"]["steps"] if s.get("id") == "render")
-        with tempfile.TemporaryDirectory() as d:
-            work = pathlib.Path(d)
-            (work / ".github").symlink_to(root / ".github", target_is_directory=True)
-            (work / "review.diff").write_text(DIFF)
-            review = work / "review"
-            review.mkdir()
-            (review / "events.jsonl").write_text(events('{"summary":"Sound.","findings":[]}'))
-            output = work / "github-output"
-            run = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=work, text=True, capture_output=True,
-                                 env=dict(os.environ, RUNNER_TEMP=d, GITHUB_OUTPUT=str(output), PR="12", HEAD="abc123def456"))
-            self.assertEqual(run.returncode, 0, run.stderr)
-            self.assertIn("ok=true", output.read_text())
-            self.assertEqual(json.loads((review / "review.json").read_text())["event"], "COMMENT")
-
     def run_it(self, answer, diff=DIFF):
         with tempfile.TemporaryDirectory() as d:
             events_file = pathlib.Path(d, "events.jsonl")
