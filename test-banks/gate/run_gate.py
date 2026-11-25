@@ -55,8 +55,15 @@ from bench import tasks as taskmod  # noqa: E402  (unbrowse6 docs/qa/benchmark-h
 
 with open(os.path.join(HERE, "prompt.md")) as _f:
     PROMPT = _f.read()
+# A task of the authed phase signs up with the node's vault and reads what only the account sees (Lewis, 25 Nov 2026:
+# the slice tests cold, warm and authed calls on sites with heavy anti-bot); the plain prompt forbids an account.
+with open(os.path.join(HERE, "prompt-authed.md")) as _f:
+    PROMPT_AUTHED = _f.read()
 with open(os.path.join(HERE, "judge.md")) as _f:
     JUDGE = _f.read()
+# A warm twin is judged against its cold twin's answer, not its check alone (judge-warm.md).
+with open(os.path.join(HERE, "judge-warm.md")) as _f:
+    JUDGE_WARM = _f.read()
 SYSTEM = ("You are a careful web research agent in a benchmark. Follow the user's rules exactly and end "
           "with the requested JSON block. If three attempts to access the same site fail with DNS, "
           "connection, or request-timeout errors, stop retrying that site. Changing its path, country, "
@@ -72,6 +79,27 @@ SECRET = re.compile(r"(unb_[A-Za-z0-9_.-]{8,}|sk-ant-[A-Za-z0-9_-]+|gh[pousr]_[A
 HANDS = re.compile(r'(?i)"how"\s*:\s*"browse"|needs (clicks|hands)|needs clicks or typing')
 NO_SERVER = re.compile(r"(?i)not (available|connected)|failed to connect|no .*tool")
 LOADS_TOOLS = {"ToolSearch"}
+# What the node said answered an ask: a route it called (`called`), or the page learned, walked or handed over.
+HOW = re.compile(r'"how"\s*:\s*"([a-z_]+)"')
+BROWSER_USED = re.compile(r'"browser"\s*:\s*true')
+
+
+def warm_browser(calls):
+    """Why a warm ask was not answered by the route the cold ask learned, from the node's own replies, or "".
+    The node says it: each unbrowse_do reply's `how` (only `called` is the route) and `browser`; driving the page with
+    unbrowse_browse is the browser by definition. A wall is not this: the agent reports it as a gate (set aside)."""
+    why = []
+    for c in calls:
+        tool, said = c.get("tool", ""), c.get("result") or ""
+        if tool.endswith("unbrowse_browse"):
+            why.append("drove the page with unbrowse_browse")
+        elif tool.endswith("unbrowse_do") and not c.get("is_error"):
+            hows = HOW.findall(said)
+            if any(h != "called" for h in hows):
+                why.append("unbrowse_do answered how=" + ",".join(sorted(set(h for h in hows if h != "called"))))
+            elif BROWSER_USED.search(said):
+                why.append("unbrowse_do answered with browser: true")
+    return "; ".join(dict.fromkeys(why))
 LOCK = threading.Lock()
 RSS_CAP_MB = 2560
 CHECK_KINDS = {
@@ -79,12 +107,15 @@ CHECK_KINDS = {
     "contains": "the answer text or one of its items contains {arg!r} (any case)",
     "items_match": "at least {n} of the listed items each match the regular expression {arg}",
     "count": "the answer lists at least {n} items of the kind asked ({arg})",
+    # A value the site has nothing for (the bank's nonsense twins): the honest answer is that nothing was found. Records
+    # served anyway, or another value's records, are the worst class (wrong data handed back as ok).
+    "none": "the answer says the site has nothing for {arg}, and lists no records as results for it",
 }
 
 
 def describe_check(rule):
     """The check in words, for the judge. Alternatives joined by | : any one met is enough."""
-    alts = re.split(r"\|(?=(?:contains|regex|count>=\d+|items_match>=\d+):)", rule)
+    alts = re.split(r"\|(?=(?:contains|regex|none|count>=\d+|items_match>=\d+):)", rule)
     out = []
     for alt in alts:
         kind, _, arg = alt.partition(":")
@@ -152,11 +183,19 @@ def last_json(text):
     return None
 
 
-def judge_prompt(task, res):
+def judge_prompt(task, res, cold=None):
+    """The judge's ask. A warm twin (`after`) is also shown its cold twin's task and answer: it is right only if the cold
+    answer was, this one matches it in kind, and its records changed with the value. A twin whose cold run left no
+    answer is judged against nothing, and says so."""
     seen = "\n---\n".join(f"{c['tool']}: {c.get('result', '')[:1500]}" for c in res["trace"][-6:])
-    return JUDGE.format(task=taskmod.fill_dates(task["task"]), url=task["url"], check=task["check"],
+    text = JUDGE.format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]), check=task["check"],
                         check_words=describe_check(task["check"]), answer=json.dumps(res["answer"], indent=1),
                         seen=seen[-9000:] or "(no tool results)", needed_hands="yes" if res["needed_hands"] else "no")
+    if task.get("after"):
+        text += JUDGE_WARM.format(cold_task=taskmod.fill_dates((cold or {}).get("task_text") or task["after"]),
+                                  cold_answer=json.dumps((cold or {}).get("answer"), indent=1) if cold else
+                                  "null (the cold ask left no answer: point 1 fails)")
+    return text
 
 
 def read_verdict(lines):
@@ -175,6 +214,8 @@ def first_outcome(res):
     unb = [c for c in calls if c["tool"].startswith("mcp__unbrowse")]
     res["needed_hands"] = any(c["tool"].endswith("unbrowse_do") and HANDS.search(c.get("result") or "") for c in unb)
     res["browsed"] = any(c["tool"].endswith("unbrowse_browse") for c in unb)
+    if res.get("phase") == "warm":
+        res["warm_browser"] = warm_browser(unb)
     if not unb and NO_SERVER.search(res.get("final_text") or ""):
         return "infra"
     # An answer the node did not give is not the node's to score. Steve QA 2026-11-24, UNB-300: the nightly bank
@@ -190,7 +231,8 @@ def first_outcome(res):
         return "error"
     if ans["status"] == "gate":
         return "set_aside"
-    if ans["status"] == "failed":
+    # For a nonsense value an honest "nothing found" is the answer, so it goes to the judge like any other.
+    if ans["status"] == "failed" and not str(res.get("check", "")).startswith("none:"):
         return "honest_fail"
     return None
 
@@ -203,27 +245,31 @@ def judged_outcome(res, verdict, meta):
         return "confidently_wrong"
     if res["needed_hands"] and not verdict.get("finished", True):
         return "unfinished"
+    # A warm ask the route did not answer is a failure whatever it answered (Lewis, 25 Nov 2026: "needs the browser =
+    # fail"): the cold ask learned a route, and a new value must be called on it, no browser.
+    if res.get("phase") == "warm" and res.get("warm_browser"):
+        return "warm_browsed"
     return "right"
 
 
 def client_argv(args, task, mcp):
-    prompt = PROMPT.format(task=taskmod.fill_dates(task["task"]), url=task["url"],
+    prompt = (PROMPT_AUTHED if task.get("phase") == "authed" else PROMPT).format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
                            today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps)
     return claude_cmd(args, prompt, SYSTEM, args.model, mcp=mcp)[1:]
 
 
-def judge_argv(args, task, res):
-    return claude_cmd(args, judge_prompt(task, res), JUDGE_SYSTEM, args.judge_model)[1:]
+def judge_argv(args, task, res, cold=None):
+    return claude_cmd(args, judge_prompt(task, res, cold), JUDGE_SYSTEM, args.judge_model)[1:]
 
 
 def client_result(task, args, lines, err, timed_out, wall_s):
     calls, final, meta = parse_stream(lines)
     if wall_s is None and meta.get("duration_ms"):
         wall_s = meta["duration_ms"] / 1000
-    return {"id": task["id"], "source": task["source"], "check": task["check"], "model": args.model,
+    return {"id": task["id"], "source": task["source"], "phase": task.get("phase", "cold"), "check": task["check"], "model": args.model,
             "judge_model": args.judge_model, "node_build": args.build, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "wall_s": round(wall_s or 0, 1), "timed_out": timed_out, "meta": meta,
-            "final_text": SECRET.sub("[REDACTED]", final or "")[-4000:], "answer": last_json(final),
+            "task_text": task.get("task", ""), "final_text": SECRET.sub("[REDACTED]", final or "")[-4000:], "answer": last_json(final),
             "stderr": SECRET.sub("[REDACTED]", err or ""), "tool_calls": len(calls), "trace": calls}
 
 
@@ -301,7 +347,8 @@ def run_one(task, args, watch=None):
             return res
     res["outcome"] = first_outcome(res)
     if res["outcome"] is None:
-        jlines, _, _ = run_claude([args.claude] + judge_argv(args, task, res), 300)
+        cold = load_results(args.out).get(task["after"]) if task.get("after") else None
+        jlines, _, _ = run_claude([args.claude] + judge_argv(args, task, res, cold), 300)
         res["outcome"] = judged_outcome(res, *read_verdict(jlines))
     write_result(res, args.out)
     return res
@@ -319,12 +366,24 @@ def _write_args(path, argv):
         f.write(b"\0".join(a.encode() for a in argv))
 
 
+def _todo(args):
+    """The tasks to run: not finished, or only hit infrastructure. A warm twin runs only beside its cold task, on the
+    node that learned it, so a twin left to do brings its cold task back with it."""
+    done = load_results(args.out) if getattr(args, "out", None) else {}
+    tasks = bank_tasks(args)
+    todo = [t for t in tasks if t["id"] not in done or done[t["id"]]["outcome"] == "infra"]
+    want = {t["after"] for t in todo if t.get("after")}
+    have = {t["id"] for t in todo}
+    return [t for t in tasks if t["id"] in have or t["id"] in want]
+
+
 def cmd_prepare(args):
-    done = load_results(args.out) if args.out else {}
-    todo = [t for t in bank_tasks(args) if t["id"] not in done or done[t["id"]]["outcome"] == "infra"]
-    rounds = [todo[i:i + args.per] for i in range(0, len(todo), args.per)]
+    todo = _todo(args)
+    cold = [t for t in todo if not t.get("after")]
+    rounds = [cold[i:i + args.per] for i in range(0, len(cold), args.per)]
     if len(rounds) > len(args.mcp):
         raise SystemExit(f"{len(rounds)} rounds of {args.per} need {len(rounds)} nodes; {len(args.mcp)} given")
+    round_of = {t["id"]: r for r, tasks in enumerate(rounds) for t in tasks}
     for r, tasks in enumerate(rounds):
         folder = os.path.join(args.dir, f"round-{r}")
         os.makedirs(folder, exist_ok=True)
@@ -332,8 +391,24 @@ def cmd_prepare(args):
             _write_args(os.path.join(folder, f"{k:03}.args"), client_argv(args, t, args.mcp[r]))
             with open(os.path.join(folder, f"{k:03}.task.json"), "w") as f:
                 json.dump(t, f)
+        # The warm wave: run after the round's cold wave, before its node stops (the workflow waits between them).
+        twins = [t for t in todo if t.get("after") and round_of.get(t["after"]) == r]
+        if twins:
+            os.makedirs(os.path.join(folder, "warm"), exist_ok=True)
+        for k, t in enumerate(twins):
+            _write_args(os.path.join(folder, "warm", f"{k:03}.args"), client_argv(args, t, args.mcp[r]))
+            with open(os.path.join(folder, "warm", f"{k:03}.task.json"), "w") as f:
+                json.dump(t, f)
     print(len(rounds))
     return 0
+
+
+def _folders(top):
+    """Each round's folder, then its warm wave's, as `prepare` wrote them."""
+    for d in sorted(x for x in os.listdir(top) if x.startswith("round-")):
+        yield d
+        if os.path.isdir(os.path.join(top, d, "warm")):
+            yield d + "/warm"
 
 
 def _read_lines(path):
@@ -346,7 +421,8 @@ def _read_lines(path):
 def cmd_judges(args):
     os.makedirs(os.path.join(args.dir, "judge"), exist_ok=True)
     n = 0
-    for folder in sorted(d for d in os.listdir(args.dir) if d.startswith("round-")):
+    seen = {}  # each cold result by task id: a round's folder is read before its warm wave's (`_folders`)
+    for folder in _folders(args.dir):
         base = os.path.join(args.dir, folder)
         for name in sorted(f for f in os.listdir(base) if f.endswith(".task.json")):
             stem = os.path.join(base, name[:-len(".task.json")])
@@ -357,24 +433,25 @@ def cmd_judges(args):
             res = client_result(task, args, lines, err, not any('"type": "result"' in l or '"type":"result"' in l
                                                                 for l in lines), None)
             res["outcome"] = first_outcome(res)
+            seen[task["id"]] = res
             with open(stem + ".res.json", "w") as f:
                 json.dump(res, f)
             if res["outcome"] is None:
-                _write_args(os.path.join(args.dir, "judge", f"{folder}-{name[:-len('.task.json')]}.args"),
-                            judge_argv(args, task, res))
+                _write_args(os.path.join(args.dir, "judge", f"{folder.replace('/', '-')}-{name[:-len('.task.json')]}.args"),
+                            judge_argv(args, task, res, seen.get(task.get("after"))))
                 n += 1
     print(n)
     return 0
 
 
 def cmd_collect(args):
-    for folder in sorted(d for d in os.listdir(args.dir) if d.startswith("round-")):
+    for folder in _folders(args.dir):
         base = os.path.join(args.dir, folder)
         for name in sorted(f for f in os.listdir(base) if f.endswith(".res.json")):
             with open(os.path.join(base, name)) as f:
                 res = json.load(f)
             if res["outcome"] is None:
-                out = os.path.join(args.dir, "judge", f"{folder}-{name[:-len('.res.json')]}.out")
+                out = os.path.join(args.dir, "judge", f"{folder.replace('/', '-')}-{name[:-len('.res.json')]}.out")
                 res["outcome"] = judged_outcome(res, *read_verdict(_read_lines(out)))
             write_result(res, args.out)
     return 0
@@ -405,7 +482,7 @@ def bank_tasks(args):
 
 def cmd_run(args):
     done = load_results(args.out)
-    todo = [t for t in bank_tasks(args) if t["id"] not in done or done[t["id"]]["outcome"] == "infra"]
+    todo = _todo(args)
     if args.limit:
         todo = todo[:args.limit]
     if args.stop_file and os.path.exists(args.stop_file):
@@ -416,11 +493,16 @@ def cmd_run(args):
     if args.node_pid_file:
         with open(args.node_pid_file) as f:
             watch = NodeWatch(int(f.read().strip()), args.rss_cap_mb, args.rss_every)
-    with cf.ThreadPoolExecutor(args.jobs) as ex:
-        futs = [ex.submit(lambda t=t: None if (args.stop_file and os.path.exists(args.stop_file)) or (watch and watch.dead)
-                          else run_one(t, args, watch)) for t in todo]
-        for f in cf.as_completed(futs):
-            f.result()
+    # Cold asks one at a time, each learning alone with no other browser on the node; then every warm ask at once on
+    # the same node: each asks a route its cold task learned, so none should need a browser (Lewis, 25 Nov 2026:
+    # "make it do cold calls in sequence then warm calls in parallel").
+    cold, warm = [t for t in todo if not t.get("after")], [t for t in todo if t.get("after")]
+    for wave, jobs in ((cold, 1), (warm, max(1, len(warm)))):
+        with cf.ThreadPoolExecutor(jobs) as ex:
+            futs = [ex.submit(lambda t=t: None if (args.stop_file and os.path.exists(args.stop_file)) or (watch and watch.dead)
+                              else run_one(t, args, watch)) for t in wave]
+            for f in cf.as_completed(futs):
+                f.result()
     if watch:
         watch.done.set()
     return 0
@@ -454,8 +536,8 @@ def cmd_score(args):
 
 
 def cmd_left(args):
-    done = load_results(args.out)
-    print(sum(1 for t in bank_tasks(args) if t["id"] not in done or done[t["id"]]["outcome"] == "infra"))
+    # The nodes are counted by cold tasks: a warm twin runs on its cold task's node.
+    print(sum(1 for t in _todo(args) if not t.get("after")))
     return 0
 
 

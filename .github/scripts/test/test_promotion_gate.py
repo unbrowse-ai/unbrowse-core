@@ -567,6 +567,16 @@ class TaskGate(unittest.TestCase):
         self.assertEqual(stats["confidently_wrong"], 1)
         self.assertTrue(any("confidently wrong" in p and "c" in p for p in problems), problems)
 
+    def test_a_warm_ask_that_needed_the_browser_refuses_with_no_reference(self):
+        # Lewis, 25 Nov 2026: a warm ask the learned route did not answer is a fail ("needs the browser = fail"), named,
+        # even for a twin with no reference verdict yet.
+        results = {"c": {"id": "c", "outcome": "right"}, "c#warm": {"id": "c#warm", "outcome": "warm_browsed"}}
+        problems, stats = gate.check_tasks(["c", "c#warm"], results, {"verdicts": {"c": "right", "c#warm": "new"}}, [], slice_mode=True)
+        self.assertEqual(stats["warm_browsed"], 1)
+        self.assertTrue(any("needed the browser again" in p and "c#warm" in p for p in problems), problems)
+        results["c#warm"]["outcome"] = "right"
+        self.assertEqual(gate.check_tasks(["c", "c#warm"], results, {"verdicts": {"c": "right", "c#warm": "new"}}, [], slice_mode=True)[0], [])
+
     def test_a_check_fault_found_by_hand_is_not_a_confident_wrong_answer_and_not_a_pass(self):
         wrong = result("c", "confidently_wrong")
         reread = {"id": "c", "answer_sha": gate.answer_sha(wrong), "finding": "check_fault"}
