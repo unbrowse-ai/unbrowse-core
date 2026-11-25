@@ -296,9 +296,24 @@ def twin_outcome(res, cold):
     return was if was in ("set_aside", "infra") else "honest_fail"
 
 
+COLD_ROUTE_RULES = (
+    "- If a bot check or CAPTCHA stops you, pass it through the node itself, as an agent using Unbrowse is told to: unbrowse_challenge (look, then click, drag, hold or type as its picture shows) until it no longer asks, then go on. Report a gate only when the node could not pass it. Never get around a paywall or a login.\n"
+    "- If the tool offers a one-call \"run\" or learned-tool path, you may use it. If it offers a browser, use the site's own search, filters and pagination."
+)
+WARM_ROUTE_RULES = (
+    "- Find the route learned by the cold task using unbrowse_search with an empty query to list local routes. "
+    "Choose the matching site and operation, inspect its inputs if needed with unbrowse_inspect, and use "
+    "unbrowse_call with the current task's values. Check the returned data against the task.\n"
+    "- Do not open the browser, learn another route, or use a remote route. If the learned route cannot supply "
+    "the requested data, report what happened."
+)
+
+
 def client_argv(args, task, mcp):
-    prompt = (PROMPT_AUTHED if task.get("phase") == "authed" else PROMPT).format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
-                           today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps)
+    template = PROMPT_AUTHED if task.get("phase") == "authed" else PROMPT
+    prompt = template.format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
+                             today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps,
+                             route_rules=WARM_ROUTE_RULES if task.get("after") else COLD_ROUTE_RULES)
     return claude_cmd(args, prompt, SYSTEM, args.model, mcp=mcp)[1:]
 
 
