@@ -111,6 +111,14 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 self.assertIn("vars.AGENT_CLI != 'opencode'", install["if"])
                 self.assertNotIn("--silent", install["run"])
 
+    def test_review_and_steward_install_from_the_cli_package_directories(self):
+        for name, job in (("opencode-review.yml", "review"), ("opencode-steward.yml", "steward")):
+            for cli, step_name in (("claude-cli", "Claude"), ("opencode", "opencode")):
+                with self.subTest(workflow=name, cli=cli):
+                    steps = load(name)["jobs"][job]["steps"]
+                    install = next(s for s in steps if s.get("name") == f"Install the pinned {step_name} CLI")
+                    self.assertIn(f"(cd -P .github/tools/{cli} && npm ci --ignore-scripts)", install["run"])
+
     def test_every_opencode_install_is_the_cli_the_wrapper_targets(self):
         """The wrapper answers opencode 2.x's events and passes its `--archived`: a 1.x npm package rejects the flag
         (help text, exit 1), so the pin and the wrapper move together."""
