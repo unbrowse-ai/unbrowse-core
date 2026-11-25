@@ -375,6 +375,19 @@ mod tests {
         assert_eq!(browse_move(&open, ready, Some(nudged), 4, nudged + QUIET), Move::Wait, "four nudges: browsing is done");
     }
 
+    #[test]
+    fn a_nudge_cannot_end_a_walk_with_a_data_call_already_on_its_way() {
+        let page = "https://reading.example/saved";
+        let ready = tokio::time::Instant::now();
+        let mut open = Open::default();
+        open.note(&serde_json::json!({
+            "method": "Network.requestWillBeSent",
+            "params": {"requestId": "bootstrap", "type": "Fetch", "documentURL": page,
+                       "request": {"url": "https://reading.example/api/viewer"}}
+        }), page, &asked_of(page), ready);
+        assert_eq!(browse_move(&open, ready, Some(ready + NUDGE_EVERY), 1, ready + NUDGE_EVERY + QUIET), Move::Wait);
+    }
+
     /// What the browser's own pages ask for (its new-tab page's bar: a call and a script that never come back) never
     /// holds the walk past its settle time; the same requests made by the walked page do.
     #[test]
@@ -1201,10 +1214,11 @@ pub fn seed_params(cookies: &[SeedCookie], url: &str) -> serde_json::Value {
 /// Nothing here knows a site; it reads the words pages use.
 const NUDGE: &str = r#"(() => {
   window.scrollTo(0, document.documentElement.scrollHeight);
-  const words = /^(show|load|view|see)\s+more\b|^more\s+results\b|^next(\s+page)?\b|^›$|^»$/i;
-  const el = [...document.querySelectorAll('button, a[role=button], [role=button], a[rel=next]')]
-    .find(e => e.offsetParent && words.test((e.innerText || e.getAttribute('aria-label') || '').trim()));
-  if (el) { el.scrollIntoView({block: 'center'}); el.click(); return 'pressed: ' + (el.innerText || '').trim().slice(0, 40); }
+  const words = /^(show|load|view)\s+more(?:\s+results)?$|^more\s+results$|^next\s+page$/i;
+  const label = e => (e.innerText || '').trim() || (e.getAttribute('aria-label') || '').trim();
+  const el = [...document.querySelectorAll('button, [role=button], a[rel=next]')]
+    .find(e => e.offsetParent && (e.matches('a[rel=next]') || words.test(label(e))));
+  if (el) { const said = label(el).slice(0, 40); el.scrollIntoView({block: 'center'}); el.click(); return 'pressed: ' + said; }
   return 'scrolled';
 })()"#;
 
@@ -1954,7 +1968,7 @@ impl Open {
     /// it asked is still open or just answered. A reader who scrolls to the end and sees nothing come has read the page.
     fn did_nothing_since(&self, nudged: tokio::time::Instant, now: tokio::time::Instant) -> bool {
         let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
-        self.last_sent.is_none_or(|at| at < nudged) && self.asking.is_empty() && self.scripts.is_empty() && !acting
+        self.last_sent.is_none_or(|at| at < nudged) && self.calls.is_empty() && self.scripts.is_empty() && !acting
     }
 
     /// Whether the walk waits on, `past` its settle time: for what the page is still asking, and a moment after each
@@ -2530,7 +2544,8 @@ async fn walk_tab(
     let mut open = Open::default();
     let page_asked = asked_of(&opts.url);
     let settle_at = deadline;
-    loop {
+    let mut drain_until = None;
+    let end = loop {
         let now = tokio::time::Instant::now();
         if asked_to_stop(opts) {
             return Err(STOPPED.to_string());
@@ -2540,19 +2555,24 @@ async fn walk_tab(
                 deadline = now + std::time::Duration::from_millis(250);
                 continue;
             }
-            break;
+            if events.has_pending() {
+                let drain = *drain_until.get_or_insert(now + std::time::Duration::from_secs(2));
+                if now < drain {
+                    deadline = now + std::time::Duration::from_millis(100);
+                    continue;
+                }
+                break "capture still had queued events when its drain time was up";
+            }
+            break "the settle time was up and the page had no more to wait for";
         }
-        let next = if opts.browse { browse_move(&open, browse_from, nudged_at, nudges, now) } else { Move::Wait };
+        let next = if opts.browse && !events.has_pending() { browse_move(&open, browse_from, nudged_at, nudges, now) } else { Move::Wait };
         if next == Move::End {
             // The last nudge made the page do nothing, in any of its contexts, and nothing it asked is still open: it
             // has no more to give, and the walk ends here rather than at its fixed settle time and three nudges more.
-            if let Some(log) = log.as_mut() {
-                log.write(serde_json::json!({ "type": "walk_end", "t": now_secs(), "why": "the last nudge made the page do nothing" }));
+            if !trying {
+                break "the last nudge made the page do nothing";
             }
             nudges = 4;
-            if !trying {
-                deadline = now;
-            }
             continue;
         }
         if next == Move::Nudge {
@@ -2798,11 +2818,14 @@ async fn walk_tab(
             // broke): the walk didn't end its record itself, so the record says so.
             Ok(None) => {
                 cut_off = true;
-                break;
+                break "the browser's event stream closed";
             }
             // The wait ran out: the walk's end, or the next nudge's turn.
             Err(_) => continue,
         }
+    };
+    if let Some(log) = log.as_mut() {
+        log.write(serde_json::json!({ "type": "walk_end", "t": now_secs(), "why": end }));
     }
     // The walk has ended: a worker the page starts from here on runs at once, as it would in a browser nobody walks.
     let _ = client

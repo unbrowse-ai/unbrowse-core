@@ -458,9 +458,15 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
             let _ = std::fs::remove_file(&fingerprint_file);
         }
     }
-    let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
     let probes = unbrowse_learn::walk::probes_from_walk(&capture_dir, &session);
     let mut recording = unbrowse_learn::recording::Recording::read(&capture_dir, &session);
+    let trace = match &recording {
+        Some(rec) => {
+            crate::session_held::note_trace(&rec.trace);
+            rec.trace.clone()
+        }
+        None => trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?,
+    };
     // The recording keeps what the page stored as the walk ended, for the page's own origin, where its capture did not:
     // a value a call sends that the page held there is learned as the storage's (`lab::compile::storage_when_called`).
     if let (Some(rec), Ok(page)) = (recording.as_mut(), url::Url::parse(url)) {
@@ -3055,7 +3061,8 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     let write = graph.steps.last().is_some_and(unbrowse_learn::ledger::writes);
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         for f in graph.steps.last().into_iter().flat_map(|s| &s.fields).filter(|f| !matches!(f.loc, unbrowse_learn::Loc::Path(_) | unbrowse_learn::Loc::Cookie(_)) && !matches!(f.class, unbrowse_learn::Class::Constant { .. } | unbrowse_learn::Class::Input { .. })) {
-            eprintln!("   [route] as built, {:?} is {}", f.loc, serde_json::to_string(&f.class).unwrap_or_default().chars().take(90).collect::<String>());
+            let class = serde_json::to_value(&f.class).unwrap_or_default();
+            eprintln!("   [route] as built, {:?} is {}", f.loc, serde_json::json!({ "class": class["class"] }));
         }
     }
     if let Some(why) = unbrowse_learn::answer::not_an_answer(&target, write) {
@@ -4407,6 +4414,9 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
         let shaped: Vec<&str> = fields.iter().filter(|f| f.shape != goal::Shape::Plain).map(|f| f.word.as_str()).collect();
         return Some(format!("its answer holds no {}", shaped.join(" or ")));
     }
+    if !h.has_record_fields(goal, &fields) && (!e.is_main_document() || !shows_document_records(e)) {
+        return Some("its links do not come with the requested record fields".into());
+    }
     // A search's answer is its results: a list, a call that asks for what was searched by itself, or what says it
     // back. One record from a call carrying the word only inside another value (the page's title), saying none of it
     // back, is about the page the search ran on (its ad slot, its settings).
@@ -4618,6 +4628,12 @@ fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String]) -> goal::H
         return goal::holding(&v, fields, asked);
     }
     goal::holding(&serde_json::Value::Null, fields, asked)
+}
+
+fn shows_document_records(e: &Exchange) -> bool {
+    let Some(body) = e.response_body.as_deref().filter(|b| unbrowse_learn::page::is_markup(&e.response_mime, b)) else { return false };
+    let page = unbrowse_learn::page::read(body, &e.url);
+    goal::has_rendered_links(&page)
 }
 
 /// The rule's pick (`rule_scores` best first): of the calls whose answer holds the goal, the one whose records say
@@ -11536,6 +11552,30 @@ mod tests {
         let values: Vec<String> = walk_inputs(url, &in_path, &[]).into_iter().map(|i| i.value).collect();
         let scores = rule_scores(&trace, &view, goal, &values, &[]);
         rule_pick(&trace, &view, goal, &values, scores).map(|(i, _)| format!("{} {}", trace.exchanges[i].method, trace.exchanges[i].url.path()))
+    }
+
+    #[test]
+    fn a_list_of_asset_urls_cannot_answer_for_linked_records() {
+        let url = "https://reading.example/saved";
+        let goal = "my saved posts: each post's text, author handle and its link, newest first";
+        let assets = serde_json::Value::Array((0..30).map(|i| serde_json::json!({
+            "hashtag": format!("tag-{i}"),
+            "asset_url": format!("https://static.example/assets/{i}.png")
+        })).collect()).to_string();
+        let shell = walked("GET", url, "<html><title>Saved</title><body><main></main><script src='/app.js'></script></body></html>", true);
+        let flags = walked("GET", "https://reading.example/api/assets.json", &assets, false);
+        assert!(picked(url, goal, vec![shell.clone(), flags.clone()]).is_err());
+
+        let entries: Vec<_> = (0..8).map(|i| serde_json::json!({
+            "content": {"itemContent": {"post_results": {"result": {
+                "legacy": {"full_text": format!("Saved note {i}")},
+                "author": {"handle": "reader"},
+                "url": format!("https://reading.example/posts/{i}")
+            }}}}
+        })).collect();
+        let timeline = serde_json::json!({"data": {"saved_timeline": {"timeline": {"instructions": [{"entries": entries}]}}}}).to_string();
+        let answer = walked("GET", "https://reading.example/api/graphql/operation/Saved", &timeline, false);
+        assert_eq!(picked(url, goal, vec![shell, flags, answer]).as_deref(), Ok("GET /api/graphql/operation/Saved"));
     }
 
     /// A call an agent rejected for a page (`unbrowse_judge`) is never the learner's pick for it again: the learner keeps

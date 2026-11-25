@@ -1625,7 +1625,23 @@ const MIN_ISSUED: usize = 16;
 /// was made for the visit, not kept from before it, and sent again later it is refused. It is the page's to make, so
 /// the step needs the page, and the jar never holds it.
 fn issued_this_visit(trace: &Trace, value: &str) -> bool {
-    value.chars().count() >= MIN_ISSUED && trace.exchanges.iter().any(|e| e.response_body.as_deref().is_some_and(|b| b.contains(value)))
+    value.chars().count() >= MIN_ISSUED && trace.exchanges.iter().any(|e| {
+        e.response_body.as_deref().is_some_and(|b| b.contains(value)) && !immutable_public_script(e)
+    })
+}
+
+fn immutable_public_script(e: &Exchange) -> bool {
+    if e.resource_type.as_deref() != Some("Script") || !(200..300).contains(&e.status) ||
+        e.request_header("authorization").is_some() || e.request_header("cookie").is_some() ||
+        e.response_header("set-cookie").is_some() {
+        return false;
+    }
+    let cache = e.response_header("cache-control").unwrap_or_default().to_ascii_lowercase();
+    let directives = || cache.split(',').map(|part| part.trim().split('=').next().unwrap_or_default());
+    let vary = e.response_header("vary").unwrap_or_default().to_ascii_lowercase();
+    directives().any(|part| part == "immutable")
+        && !directives().any(|part| matches!(part, "private" | "no-store" | "no-cache"))
+        && vary.split(',').map(str::trim).all(|part| matches!(part, "" | "accept-encoding" | "origin"))
 }
 
 /// Whether the walk kept the header `name` at `value` across its requests: it sent the header once, or some request
@@ -1779,6 +1795,44 @@ mod session_header_tests {
         unconfirmed(&mut g);
         assert_eq!(session_headers(&mut g, &kept).len(), 1, "no call issued it: the session's");
         assert!(matches!(field(&g), Some(Class::Minted { .. })));
+    }
+
+    #[test]
+    fn a_bearer_from_an_immutable_public_script_stays_in_the_session() {
+        let bearer = "Bearer sample_application_token_12345";
+        let bundle = Exchange {
+            method: "GET".into(),
+            url: "https://static.example/app.js".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("cache-control".into(), "max-age=31536000, immutable".into()), ("vary".into(), "origin, Accept-Encoding".into())],
+            response_body: Some(format!("const credential = '{bearer}';")),
+            response_mime: "application/javascript".into(),
+            resource_type: Some("Script".into()),
+            main_frame: None,
+        };
+        let call = Exchange {
+            url: "https://app.example/api/saved".parse().unwrap(),
+            request_headers: vec![("authorization".into(), bearer.into())],
+            response_headers: vec![],
+            response_body: Some(r#"{"items":[{"id":1}]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            ..bundle.clone()
+        };
+        let mut trace = Trace { exchanges: vec![bundle, call], inputs: vec![] };
+        let unconfirmed = || {
+            let mut graph = build(&[Trace { exchanges: vec![trace.exchanges[1].clone()], inputs: vec![] }], |_| true).unwrap();
+            graph.steps[0].fields.iter_mut().find(|f| f.loc == Loc::Header("authorization".into())).unwrap().class = Class::Unconfirmed { value: bearer.into() };
+            graph
+        };
+        let (mut public, mut private) = (unconfirmed(), unconfirmed());
+        assert_eq!(session_headers(&mut public, &trace), vec![("authorization".into(), bearer.into())]);
+        assert!(!serde_json::to_string(&public).unwrap().contains(bearer));
+        trace.exchanges[0].response_headers[0].1 = "private, immutable".into();
+        assert!(session_headers(&mut private, &trace).is_empty());
+        assert!(private.steps[0].needs_browser);
     }
 
     /// A header that only says what the body is, spelled also in a script the page loaded, was not issued for the visit

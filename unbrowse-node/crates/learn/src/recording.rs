@@ -200,7 +200,7 @@ impl Recording {
         Ok(Self::with(session.trace, session.sockets, &lines))
     }
 
-    fn with(trace: Trace, mut sockets: Vec<SocketEvent>, lines: &[Value]) -> Self {
+    fn with(mut trace: Trace, mut sockets: Vec<SocketEvent>, lines: &[Value]) -> Self {
         let mut scripts = Vec::new();
         let mut storage = Vec::new();
         let mut bodies = BTreeMap::new();
@@ -258,6 +258,21 @@ impl Recording {
                     }
                 }
                 _ => {}
+            }
+        }
+        for exchange in &mut trace.exchanges {
+            if exchange.resource_type.as_deref() != Some("Script") {
+                continue;
+            }
+            let Some(prefix) = exchange.response_body.as_deref().filter(|s| !s.is_empty()) else { continue };
+            let mut sources = scripts.iter()
+                .filter(|s| s.language == Language::Js && s.url == exchange.url.as_str())
+                .filter_map(|s| std::str::from_utf8(bodies.get(s.sha256.as_ref()?)?).ok())
+                .filter(|s| s.starts_with(prefix));
+            if let Some(full) = sources.next() {
+                if full.len() > prefix.len() && sources.all(|other| other == full) {
+                    exchange.response_body = Some(full.to_owned());
+                }
             }
         }
         sockets.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -367,6 +382,27 @@ mod tests {
             json!({"type": "origin_storage", "t": 2.0, "at": "settle", "origin": "https://shop.example", "local": {"early": "at-load"}, "session": {"tab": "one"}}),
             json!({"type": "origin_storage", "t": 5.0, "at": "end", "origin": "https://shop.example", "local": {"early": "at-load", "late": "after-settle"}, "session": {"tab": "one"}}),
         ]
+    }
+
+    #[test]
+    fn a_fetched_script_prefix_is_completed_by_what_the_browser_parsed() {
+        let dir = Scratch::new("script-prefix");
+        let url = "https://shop.example/app.js";
+        let prefix = "function sign(t) {";
+        let mut lines = walk_lines(true);
+        lines.extend(script_lines());
+        lines.extend([
+            json!({"type": "request", "t": 1.0, "requestId": "app", "method": "GET", "url": url, "headers": {}, "resourceType": "Script", "frameId": "MAIN"}),
+            json!({"type": "response", "t": 1.1, "requestId": "app", "url": url, "status": 200, "mimeType": "application/javascript", "headers": {}, "body": prefix}),
+        ]);
+        write(&dir.0, "w", &lines);
+        let body = |name| Recording::read(&dir.0, name).unwrap().trace.exchanges.into_iter().find(|e| e.url.as_str() == url).unwrap().response_body.unwrap();
+        assert_eq!(body("w"), SIGNER);
+
+        let other = "function sign(t) { return t; }";
+        lines.push(json!({"type": "script", "scriptId": "13", "url": url, "language": "js", "sha256": sha256_hex(other.as_bytes()), "source": other}));
+        write(&dir.0, "other", &lines);
+        assert_eq!(body("other"), prefix);
     }
 
     fn write(dir: &Path, session: &str, lines: &[Value]) {
