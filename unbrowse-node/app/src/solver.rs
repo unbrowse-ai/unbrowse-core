@@ -137,6 +137,41 @@ pub(crate) fn check_of(found: &Value) -> Option<Check> {
     Some(Check { page_url: page_url.to_string(), key: key.to_string(), kind, action, invisible: is("invisible") })
 }
 
+/// The check a page's markup holds, read without running it: its public key, on the widget's container
+/// (`data-sitekey`), in a widget frame's address (`k`, `sitekey`), or handed to the widget by the page's own script
+/// (`sitekey: "…"`); its kind, from the widget's code the page loads. `None` for a page with no key, or a widget the
+/// solver has no task for. The document the key is in is the check's page (`page_url`).
+pub(crate) fn check_in_html(html: &str, at: &url::Url) -> Option<Check> {
+    let attr = regex::Regex::new(r#"data-sitekey\s*=\s*["']([\w-]{10,})["']"#).ok()?;
+    let in_script = regex::Regex::new(r#"(?i)site_?key["']?\s*[:=]\s*["']([\w-]{20,})["']"#).ok()?;
+    let in_frame = regex::Regex::new(r#"<iframe[^>]+src\s*=\s*["']([^"']+)["']"#).ok()?;
+    let from_frame = in_frame.captures_iter(html).filter_map(|c| at.join(&c[1].replace("&amp;", "&")).ok()).find_map(|u| u.query_pairs().find(|(k, _)| k == "k" || k == "sitekey").map(|(_, v)| v.into_owned()));
+    let key = attr.captures(html).map(|c| c[1].to_string()).or_else(|| in_script.captures(html).map(|c| c[1].to_string())).or(from_frame)?;
+    let lower = html.to_ascii_lowercase();
+    let kind = if lower.contains("turnstile") {
+        Kind::Turnstile
+    } else if lower.contains("recaptcha/enterprise") || lower.contains("grecaptcha.enterprise") || lower.contains("enterprise.js") {
+        Kind::RecaptchaV2Enterprise
+    } else if lower.contains("recaptcha") {
+        Kind::RecaptchaV2
+    } else {
+        return None;
+    };
+    let action = regex::Regex::new(r#"data-action\s*=\s*["']([^"']{1,64})["']"#).ok()?.captures(html).map(|c| c[1].to_string());
+    Some(Check { page_url: at.to_string(), key, kind, action, invisible: lower.contains("size=invisible") || lower.contains("data-size=\"invisible\"") })
+}
+
+/// The frames a page's markup holds on its own site, in order: where a check drawn in a frame is read next.
+pub(crate) fn frames_in_html(html: &str, at: &url::Url) -> Vec<url::Url> {
+    let Ok(in_frame) = regex::Regex::new(r#"<iframe[^>]+src\s*=\s*["']([^"']+)["']"#) else { return Vec::new() };
+    let here = at.host_str().unwrap_or_default().to_string();
+    in_frame
+        .captures_iter(html)
+        .filter_map(|c| at.join(&c[1].replace("&amp;", "&")).ok())
+        .filter(|u| u.host_str().is_some_and(|h| unbrowse_learn::identity::same_site(h, &here)))
+        .collect()
+}
+
 impl Check {
     /// The proxyless token task for this check, in the protocol's words.
     pub(crate) fn task(&self) -> Value {

@@ -67,6 +67,11 @@ pub fn read(a: &Answer) -> Option<Wall> {
         return Some(Wall::Check { url });
     }
     let html = a.body.trim_start().starts_with('<');
+    // An answer that is only a script sending the reader to another page of the site names its check there, as an
+    // answer in data does above (`page::sent_on`).
+    if let Some(url) = html.then(|| crate::page::sent_on(a.body, a.url)).flatten() {
+        return Some(Wall::Check { url: url.to_string() });
+    }
     if html {
         let door = crate::page::a_door(200, a.body, a.url);
         if crate::challenge::shows_a_widget(a.body, a.url) && (!crate::challenge::a_page_with_a_check(a.body, a.url) || stands_in_front(a)) {
@@ -128,7 +133,9 @@ impl Wall {
             Wall::Session => &[Page, OwnerSession, SignIn, Owner],
             Wall::Script => &[Page, Sandbox, Engine],
             Wall::Refused => &[Page, OwnerSession, Engine],
-            Wall::Check { .. } | Wall::Person | Wall::Puzzle => &[OwnerSession, Engine, Solver, Owner],
+            // A check for a person is one the engine's own visit passes only when it passes itself; a solver the node
+            // has answers it outright, and is tried first where the node has one for it.
+            Wall::Check { .. } | Wall::Person | Wall::Puzzle => &[OwnerSession, Solver, Engine, Owner],
         }
     }
 
@@ -205,6 +212,20 @@ mod tests {
     fn wall(status: u16, body: &str) -> Option<Wall> {
         let asked = at("https://shop.example.com/search?q=lamp");
         read(&Answer { status, body, url: &asked, asked: Some(&asked) })
+    }
+
+    /// An answer that is only a script sending the page on to another address of its own site stands at that address:
+    /// the call asked for the site's data and was handed a page that leaves for a check. Captured 2026-11-25 from a
+    /// shop's results call (`tests/fixtures/answers/a-script-that-sends-the-page-to-its-check.html`).
+    #[test]
+    fn a_script_that_sends_the_page_on_to_its_check_is_a_wall_at_that_address() {
+        let body = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/answers/a-script-that-sends-the-page-to-its-check.html")).unwrap();
+        let asked = at("https://www.lazada.sg/tag/air-fryer/?ajax=true&catalog_redirect_tag=true&isFirstRequest=true&page=1&q=air+fryer");
+        let w = read(&Answer { status: 200, body: &body, url: &asked, asked: Some(&asked) });
+        assert!(matches!(&w, Some(Wall::Check { url }) if url.starts_with("https://www.lazada.sg//tag/air-fryer//_____tmd_____/punish?x5secdata=")), "{w:?}");
+        // The same script sending the page to another site is not a check of this one.
+        let away = body.replace("//www.lazada.sg//tag", "//elsewhere.example//tag").replace("https://www.lazada.sg//tag", "https://elsewhere.example//tag");
+        assert!(!matches!(read(&Answer { status: 200, body: &away, url: &asked, asked: Some(&asked) }), Some(Wall::Check { .. })));
     }
 
     /// A check shown at another address, carrying the asked one to continue to, stands in front of the page however
