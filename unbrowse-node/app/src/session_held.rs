@@ -493,12 +493,34 @@ pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
     let in_a_script = |v: &str| scripts.iter().any(|s| s.contains(v));
     let answers: Vec<Value> = trace.exchanges.iter().filter_map(unbrowse_learn::trace::Exchange::own_json).collect();
     let listed = |v: &str| answers.iter().any(|a| listed_among_others(v, a));
+    let fields = field_names(&answers);
     let back: Vec<String> = unbrowse_learn::provenance::session_values(trace)
         .into_iter()
-        .filter(|v| !own.contains(v) && !in_an_address(v) && unguessable(v) && !in_a_script(v) && !listed(v))
+        .filter(|v| !own.contains(v) && !in_an_address(v) && unguessable(v) && !in_a_script(v) && !listed(v) && !fields.contains(v.as_str()))
         .collect();
     note(own);
     note(back);
+}
+
+/// The names the walk's answers give a field of two or more records: the site's schema, which every visitor's answer
+/// carries alike (booking.com's `amountPerStay`, under each hotel's price). A page that asks for a field by its name
+/// sends no credential. A token a site keys one record by sits there once, and is no field name.
+fn field_names(answers: &[Value]) -> std::collections::HashSet<&str> {
+    fn count<'a>(v: &'a Value, seen: &mut std::collections::HashMap<&'a str, usize>) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m {
+                    *seen.entry(k.as_str()).or_default() += 1;
+                    count(x, seen);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|i| count(i, seen)),
+            _ => {}
+        }
+    }
+    let mut seen = std::collections::HashMap::new();
+    answers.iter().for_each(|a| count(a, &mut seen));
+    seen.into_iter().filter(|(_, n)| *n >= 2).map(|(k, _)| k).collect()
 }
 
 /// Whether `ex` is a script the site serves alike to everyone who loads it: one a cache shared between visitors may
@@ -589,13 +611,11 @@ pub(crate) fn unguessable(v: &str) -> bool {
     n as f64 * f64::from(alphabet).log2() >= UNGUESSABLE_BITS
 }
 
-/// Whether `v` reads as text: every run of letters a plain word (`provenance::a_plain_word`) or words in camel case
-/// (`provenance::a_camel_case_name`: `TitleContentRating`, `getElementById`, UNB-300), and every number at most six
-/// digits.
+/// Whether `v` reads as text: every run of letters a plain word (`provenance::a_plain_word`) and every number at most
+/// six digits.
 fn plain_text(v: &str) -> bool {
-    use unbrowse_learn::provenance::{a_camel_case_name, a_plain_word};
     let mut runs = v.split(|c: char| !c.is_alphanumeric()).filter(|r| !r.is_empty()).peekable();
-    runs.peek().is_some() && runs.all(|r| a_plain_word(r) || a_camel_case_name(r) || (r.len() <= 6 && r.chars().all(|c| c.is_ascii_digit())))
+    runs.peek().is_some() && runs.all(|r| unbrowse_learn::provenance::a_plain_word(r) || (r.len() <= 6 && r.chars().all(|c| c.is_ascii_digit())))
 }
 
 /// Whether a request header's value is an address, the request's own or a page's: the host it went to (`Host`,
@@ -710,14 +730,8 @@ mod tests {
             "authenticated-user-preferences",
             "iphone 13 pro max",
             "h4ndle992kq",
-            "TitleContentRating",
-            "getElementById",
         ] {
             assert!(!unguessable(written), "{written}");
-        }
-        // Letters only and in camel case's places is still a token when its pieces are no words (UNB-300's rule).
-        for minted in ["xKqTzRbWnVmLpJhGfD", "aBcDeFgHiJkLmNoP", "QwErTyUiOpAsDfGhJk", "ZxCvBnMqWrTpLkJhGf"] {
-            assert!(unguessable(minted), "{minted}");
         }
     }
 
