@@ -108,10 +108,12 @@ fn its_call(route: &Route, trace: &Trace) -> Option<usize> {
 /// that reloads it) made the call twice, and one that reads on as it scrolls made it once a page. The route's own is
 /// the one that sends what the route sends where the caller gives nothing and nothing it leaves out: the fewest query
 /// keys the route leaves empty (`leaves_out`: a page's fetch of its own next page or of its own link's data sends one
-/// more key, and answers other records), then the most of its inputs' own values (the first page, the page's size),
-/// then the latest.
+/// more key, and answers other records), then the most of its inputs' own values (the first page, the page's size).
+/// A tie goes to the route's recorded query: reading on may add a cursor inside an existing query value.
 fn its_calls(route: &Route, trace: &Trace) -> Vec<usize> {
     let Some(step) = route.graph.steps.last() else { return Vec::new() };
+    let address = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")).ok();
+    let same_query = |e: &Exchange| address.as_ref().is_some_and(|u| u.query_pairs().eq(e.url.query_pairs()));
     let left_out = |e: &Exchange| e.url.query_pairs().filter(|(k, _)| leaves_out(step, k)).count();
     let own = |e: &Exchange| {
         step.fields
@@ -123,7 +125,10 @@ fn its_calls(route: &Route, trace: &Trace) -> Vec<usize> {
             .count()
     };
     let mut calls: Vec<usize> = (0..trace.exchanges.len()).filter(|&i| (200..300).contains(&trace.exchanges[i].status) && same_call(step, &trace.exchanges[i].method, &trace.exchanges[i].url, trace.exchanges[i].request_body.as_deref())).collect();
-    calls.sort_by_key(|&i| (left_out(&trace.exchanges[i]), std::cmp::Reverse((own(&trace.exchanges[i]), i))));
+    calls.sort_by_key(|&i| {
+        let e = &trace.exchanges[i];
+        (left_out(e), std::cmp::Reverse((own(e), same_query(e), i)))
+    });
     calls
 }
 
@@ -984,6 +989,17 @@ mod tests {
         let mut only = walk_and_its_next_page("glass");
         only.exchanges.remove(1);
         assert_eq!(its_call(&route, &only), Some(1));
+    }
+
+    #[test]
+    fn the_walk_uses_the_routes_query_when_the_next_page_changes_a_value_inside_it() {
+        let first = "https://shop.example/api/feed?params=%7B%22count%22%3A20%7D";
+        let second = "https://shop.example/api/feed?params=%7B%22count%22%3A20%2C%22cursor%22%3A%22after-20%22%7D";
+        let mut route = route();
+        route.graph.steps[0].url = first.into();
+        route.graph.steps[0].fields.clear();
+        let trace = Trace { exchanges: vec![call(first, &records("first").to_string()), call(second, &records("second").to_string())], inputs: Vec::new() };
+        assert_eq!(walks_answer(&route, &trace, &HashMap::new()), Some(records("first")));
     }
 
     /// An answer that holds the walk's records but never says the new value back is the site answering something else

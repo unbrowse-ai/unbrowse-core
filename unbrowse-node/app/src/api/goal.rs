@@ -1446,9 +1446,9 @@ pub(super) fn holds_goal(data: &Value, goal: &str) -> bool {
     let holds = |h: read::Holding| h.has_shapes() && h.has_record_fields(goal, &fields);
     if page {
         let rendered = read::page_holding(data, &fields, &[]);
-        return (rendered.has_shapes() && read::has_rendered_links(data)) || holds(rendered) || state.is_some_and(|s| holds(read::holding(s, &fields, &[])));
+        return (rendered.has_shapes() && read::has_rendered_links(data)) || holds(rendered) || state.is_some_and(|s| holds(read::holding_for_goal(s, &fields, &[], goal)));
     }
-    holds(read::holding(data, &fields, &[]))
+    holds(read::holding_for_goal(data, &fields, &[], goal))
 }
 
 /// The routes that may answer `goal`. A route made from another contributor's body that writes answers only a goal
