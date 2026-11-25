@@ -337,7 +337,7 @@ class ChainStatus(TypedDict):
 
 
 class _ChallengeArgsRequired(TypedDict):
-    action: Literal["look", "click", "drag", "hold", "type", "press", "wait", "done", "solve"]
+    action: Literal["look", "click", "drag", "hold", "type", "press", "wait", "done"]
 
 
 class ChallengeArgs(_ChallengeArgsRequired, total=False):
