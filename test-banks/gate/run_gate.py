@@ -102,9 +102,10 @@ def warm_browser(calls):
         if tool.endswith("unbrowse_browse"):
             why.append("drove the page with unbrowse_browse")
         elif tool.endswith("unbrowse_do") and not c.get("is_error"):
-            hows = said["how"]
-            if any(h != "called" for h in hows):
-                why.append("unbrowse_do answered how=" + ",".join(h for h in hows if h != "called"))
+            # `working` is the node's "still working, collect it" reply, no answer: what the collected reply says is.
+            hows = [h for h in said["how"] if h not in ("called", "working")]
+            if hows:
+                why.append("unbrowse_do answered how=" + ",".join(hows))
             elif said["browser"]:
                 why.append("unbrowse_do answered with browser: true")
     return "; ".join(dict.fromkeys(why))
