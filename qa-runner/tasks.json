@@ -315,6 +315,19 @@
     ],
     "because": "the gate slice's reference verdict: staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet)"
    }
+  },
+  {
+   "id": "phases:booking.com",
+   "source": "phases",
+   "url": "https://www.booking.com/searchresults.html?ss=Tokyo&checkin={+16d}&checkout={+17d}&group_adults=2&no_rooms=1",
+   "task": "On booking.com, search hotels in Tokyo for one night ({+16d} to {+17d}, 2 adults) and list the first 5 results (name, area, price and link of each).",
+   "check": "count>=5:Tokyo hotel, each with its name, its area, its price for the stay and a link to it",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "the gate slice's reference verdict: staging 804627cd (25 Nov 2026, debug), driven by hand: Tokyo hotels with yen prices, learned with the browser"
+   }
   }
  ]
 }

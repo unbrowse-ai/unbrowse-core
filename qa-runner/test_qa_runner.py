@@ -175,8 +175,12 @@ class TheTaskList(unittest.TestCase):
                 self.assertIsInstance(t["expect"]["steve_msg"], int, t["id"])
                 self.assertIs(t.get("answer_by_route"), True, t["id"])
                 self.assertIn("inferred", t["check"], t["id"])
+        # A warm twin (`after`) runs only on the node its cold ask learned on, which run_gate.py arranges and this
+        # runner, one task at a time, does not: the slice's other tasks are all in the runner's list.
+        with open(os.path.join(qr.ROOT, "test-banks/gate/bank.json")) as f:
+            twins = {t["id"] for t in json.load(f)["tasks"] if t.get("after")}
         with open(os.path.join(qr.ROOT, "test-banks/gate/slice.json")) as f:
-            self.assertTrue(set(json.load(f)["ids"]) <= set(ids), "the gate slice is in the runner's own list")
+            self.assertTrue(set(json.load(f)["ids"]) - twins <= set(ids), "the gate slice is in the runner's own list")
 
 
 class TheClientReachesTheNodeAsThatCommitsAgentsDid(unittest.TestCase):
