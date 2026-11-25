@@ -129,7 +129,10 @@ route from it, and closed the browser mid-check. The call-side reader (1) would 
 - **G3. A door the walk does not see becomes a route.** Seen: `fc9a231f80209a56`, "Read cgi bin on bailii.org", learned
   from the check page. With G1 fixed, the door stretch is the door's and is not learned from.
 - **G4. `Source::Solver` is implemented and never registered**, so a wall the owner's solver could clear is an honest
-  failure today.
+  failure today. *2026-11-25:* the agent's half is built: `unbrowse_challenge` `solve` finds the check in the page or a
+  frame of it, gets a token from the node's solver (the owner's, or Unbrowse's gateway for a signed-in owner) and hands
+  it over in the frame's main world. The call-time half, a route's wall cleared by the solver with no agent step,
+  is still unregistered.
 - **G5. `docs/DOORS.md` has no class for a check that serves itself.** Its `Unknown` row says "credential none found,
   earn recompute, a browserless re-fetch, then report" — which is precisely wrong for a proof of work (a re-fetch
   returns a new challenge). The class and its earner need to be written down.
