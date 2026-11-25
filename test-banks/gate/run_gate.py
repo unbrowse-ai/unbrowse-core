@@ -9,8 +9,6 @@
   python3 run_gate.py judges  --dir D            then   python3 run_gate.py collect --dir D --out results.jsonl
       (CI: the models run between these, in steps that hold the credential and run no script; see below)
   python3 run_gate.py tasks --bank ../popular-sites/top-1000.json [--first N] [--shard i/n] [--write tasks.json]
-  python3 run_gate.py again --out results.jsonl [--floor promoted-1k.json] --write again.ids   (what to run once more)
-      then  left/prepare --again again.ids   (those tasks, run again whatever results.jsonl holds)
 
 The bench (UNB-307): `--bank` may name a site list instead of a bank (test-banks/popular-sites/top-1000.json, its
 `cases`); its tasks are made from it by one rule for every site (`bench_tasks`), never written by hand: a search case
@@ -20,12 +18,6 @@ route the cold ask learned, no browser). `--first N` keeps the first N sites in 
 bench), `--shard i/n` (i from 0) the sites at positions i, i+n, i+2n...: every task in exactly one shard, a warm twin
 always beside its cold task. Every result records its cost (`cost`: the client's and the judge's dollars and seconds),
 and `score` sums them.
-
-Run once more (UNB-307, Lewis, 25 Nov 2026: "a changed verdict is rerun once before it counts"): `again` names each task
-run once whose outcome measured nothing (infra, error) or differs from the floor's verdict for it (promoted-1k.json),
-with its twin, since a warm ask only means something on the node its cold ask just taught. `prepare --again` runs exactly
-those on fresh nodes, and `collect` appends their results: the last line for a task is its verdict, and the gate reads
-the first beside it (promotion_gate.py check --top1k-results).
 
 Per task, two model runs (AGENTS.md, "The task gate and the 13 November rule": the agent calls and judges; no script
 decides what is right):
@@ -424,17 +416,11 @@ def _write_args(path, argv):
 
 
 def _todo(args):
-    """The tasks to run: not finished, or only hit infrastructure; with --again, the tasks its file names, whatever is
-    finished. A warm twin runs only beside its cold task, on the node that learned it, so a twin left to do brings its
-    cold task back with it."""
+    """The tasks to run: not finished, or only hit infrastructure. A warm twin runs only beside its cold task, on the
+    node that learned it, so a twin left to do brings its cold task back with it."""
+    done = load_results(args.out) if getattr(args, "out", None) else {}
     tasks = bank_tasks(args)
-    if getattr(args, "again", None):
-        with open(args.again) as f:
-            again = set(f.read().split())
-        todo = [t for t in tasks if t["id"] in again]
-    else:
-        done = load_results(args.out) if getattr(args, "out", None) else {}
-        todo = [t for t in tasks if t["id"] not in done or done[t["id"]]["outcome"] == "infra"]
+    todo = [t for t in tasks if t["id"] not in done or done[t["id"]]["outcome"] == "infra"]
     want = {t["after"] for t in todo if t.get("after")}
     have = {t["id"] for t in todo}
     return [t for t in tasks if t["id"] in have or t["id"] in want]
@@ -520,48 +506,6 @@ def cmd_collect(args):
             res["outcome"] = twin_outcome(res, final.get(res.get("after")))
             final[res["id"]] = res
             write_result(res, args.out)
-    return 0
-
-
-NOT_MEASURED = ("infra", "error")
-
-
-def load_attempts(path):
-    """Every result line for each task, in the order they were written: the first run, then any run again."""
-    out = {}
-    if os.path.exists(path):
-        with open(path) as f:
-            for line in f:
-                if line.strip():
-                    r = json.loads(line)
-                    out.setdefault(r["id"], []).append(r)
-    return out
-
-
-def again_ids(tasks, attempts, floor):
-    """The tasks to run once more: each run once whose outcome measured nothing, or is not the floor's verdict for it
-    (`floor`: id -> outcome), and the rest of its site (its cold task and every twin), in the bank's order. A task run
-    more than once already is never named again: a verdict is rerun once."""
-    pick = set()
-    for t in tasks:
-        runs = attempts.get(t["id"]) or []
-        if len(runs) != 1:
-            continue
-        out = runs[0]["outcome"]
-        if out in NOT_MEASURED or (t["id"] in floor and floor[t["id"]] != out):
-            pick.add(t.get("after") or t["id"])
-    return [t["id"] for t in tasks if (t.get("after") or t["id"]) in pick]
-
-
-def cmd_again(args):
-    floor = {}
-    if args.floor and os.path.exists(args.floor):
-        with open(args.floor) as f:
-            floor = json.load(f).get("verdicts") or {}
-    ids = again_ids(bank_tasks(args), load_attempts(args.out), floor)
-    with open(args.write, "w") as f:
-        f.write("\n".join(ids) + ("\n" if ids else ""))
-    print(len(ids))
     return 0
 
 
@@ -797,13 +741,7 @@ def main(argv=None):
     tk.add_argument("--write")
     tk.add_argument("--ids")
     tk.add_argument("--slice")
-    ag = sub.add_parser("again", help="write the tasks to run once more: a verdict that measured nothing or changed")
-    ag.add_argument("--out", required=True)
-    ag.add_argument("--floor", help="the floor's verdicts (promoted-1k.json); none: only what measured nothing")
-    ag.add_argument("--write", required=True)
-    for p in (left, pr):
-        p.add_argument("--again", help="a file of task ids (`again --write`): run exactly those, whatever is finished")
-    for p in (r, s, left, pr, tk, ag):
+    for p in (r, s, left, pr, tk):
         p.add_argument("--bank", default=os.path.join(HERE, "bank.json"),
                        help="a bank (its tasks) or a site list (its cases, made into tasks: --bank " + TOP1K + ")")
         p.add_argument("--first", type=int, help="only the first N sites, in the bank's order")
@@ -817,7 +755,7 @@ def main(argv=None):
         p.add_argument("--build", default="")
     a = ap.parse_args(argv)
     return {"run": cmd_run, "score": cmd_score, "left": cmd_left, "prepare": cmd_prepare, "judges": cmd_judges,
-            "collect": cmd_collect, "tasks": cmd_tasks, "again": cmd_again}[a.cmd](a)
+            "collect": cmd_collect, "tasks": cmd_tasks}[a.cmd](a)
 
 
 if __name__ == "__main__":

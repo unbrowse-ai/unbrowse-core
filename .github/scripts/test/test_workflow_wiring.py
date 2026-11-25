@@ -161,8 +161,7 @@ class TheSliceRunsEveryClient(unittest.TestCase):
                 f.write('#!/bin/sh\necho ran >> "$0.log"\ncase "$PWD" in *) ;; esac\n'
                         '[ -e "$0.failed" ] || { touch "$0.failed"; exit 7; }\nexit 0\n')
             os.chmod(fake, 0o755)
-            # gate-bank.yml names its run's folder and nodes on the step (RUNS, NODES: the first run, or the run again).
-            env = dict(os.environ, GATE=d, RUNNER_TEMP=temp, CLAUDE_BIN=fake, RUNS=runs, NODES="n")
+            env = dict(os.environ, GATE=d, RUNNER_TEMP=temp, CLAUDE_BIN=fake)
             got = subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=120)
             ran = open(fake + ".log").read().count("ran") if os.path.exists(fake + ".log") else 0
             outs = sum(1 for r in (0, 1) for w in ("", "warm") for k in range(2)

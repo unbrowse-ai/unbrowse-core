@@ -3,8 +3,6 @@
 A stand-in `claude` (written per test) plays both models; no key, node or site is needed.
 Run: python3 -m unittest discover -s test-banks/gate -p 'test_*.py' -v
 """
-import contextlib
-import io
 import json
 import os
 import pathlib
@@ -405,54 +403,6 @@ class EveryShard(unittest.TestCase):
         code, said, _ = self.run_step({})
         self.assertNotEqual(code, 0, said)
 
-    def verdict(self, layout, floor=None):
-        """The job's verdict step after its score step, as written: meta.json, then promotion_gate.py on the bench."""
-        import subprocess
-        import yaml
-        wf = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())
-        steps = {s.get("name"): s["run"] for s in wf["jobs"]["top1k"]["steps"] if s.get("name")}
-        cases = top1k_cases()[:2]
-        with tempfile.TemporaryDirectory() as tmp:
-            out = pathlib.Path(tmp) / "top1k"
-            out.mkdir()
-            with open(out / "results.jsonl", "w") as f:
-                for tid, o in layout.items():
-                    for x in ([o] if isinstance(o, str) else o):
-                        f.write(json.dumps({"id": tid, "outcome": x, "answer": {"status": "answered"}}) + "\n")
-            env = {"PATH": os.environ["PATH"], "HOME": tmp, "RUNNER_TEMP": tmp, "tree": "t" * 40, "GITHUB_SHA": "c" * 40,
-                   "GITHUB_RUN_ID": "7", "RUNNER_KIND": "blacksmith-6vcpu-macos-latest", "NODE_REF": "",
-                   "SHARDS": json.dumps([{"i": 0, "n": 2, "label": "x"}]), "SITES": "",
-                   "GITHUB_ENV": str(pathlib.Path(tmp) / "env"), "GITHUB_STEP_SUMMARY": str(pathlib.Path(tmp) / "sum")}
-            run = steps["The gate's verdict on every shard"]
-            if floor is not None:
-                (pathlib.Path(tmp) / "floor.json").write_text(json.dumps(floor))
-                run = run.replace("--top1k-only", f"--top1k-only --top1k-floor {tmp}/floor.json")
-            p = subprocess.run(["bash", "-e", "-c", run], cwd=HERE.parents[1], env=env, capture_output=True, text=True,
-                               timeout=120)
-            meta = json.loads((out / "meta.json").read_text())
-            return p.returncode, p.stdout + p.stderr, meta, (pathlib.Path(tmp) / "env").read_text()
-
-    def test_the_verdict_holds_a_run_that_skipped_a_shard_not_measured_and_red(self):
-        # The plant: a run whose shard 1 of 2 never ran, every task it did run right, against a floor it equals.
-        ids = [i for c in top1k_cases() for i in ("top1k:" + c["site"], "top1k:" + c["site"] + "#warm")]
-        floor = {"build": "v", "runner": "blacksmith-6vcpu-macos-latest", "right": 2, "answered": 2,
-                 "confidently_wrong": 0, "verdicts": {i: "right" for i in ids}}
-        code, said, meta, env = self.verdict({i: "right" for i in ids[:2]}, floor)
-        self.assertNotEqual(code, 0, said)
-        self.assertIn("NOT MEASURED: 1998 of 2000 tasks have no result", said)
-        self.assertIn("::error title=Gate 1k refused::PROMOTION_REFUSED", said)
-        self.assertNotIn("GATE_1K_OK", said)
-        self.assertEqual((meta["runner"], meta["shards"], meta["ran"]), ("blacksmith-6vcpu-macos-latest", 2, [0]))
-        self.assertIn("name=gate-1k-" + "t" * 40, env, "the refused run is still kept, for the record")
-
-    def test_the_verdict_passes_every_task_measured_as_good_as_the_floor(self):
-        ids = [i for c in top1k_cases() for i in ("top1k:" + c["site"], "top1k:" + c["site"] + "#warm")]
-        floor = {"build": "v", "runner": "blacksmith-6vcpu-macos-latest", "right": 2000, "answered": 2000,
-                 "confidently_wrong": 0, "verdicts": {i: "right" for i in ids}}
-        code, said, _, _ = self.verdict({i: "right" for i in ids}, floor)
-        self.assertEqual(code, 0, said)
-        self.assertIn("GATE_1K_OK", said)
-
 
 def call(tool, result, is_error=False):
     return {"tool": f"mcp__unbrowse__{tool}", "input": {}, "is_error": is_error, "result": result}
@@ -734,107 +684,6 @@ class TheBench(Fixture):
         before = len(self.calls())
         self.bench_run({"tool_text": '{"how":"called"}', "answer": ANSWERED}, ("--shard", "0/1"))
         self.assertEqual(len(self.calls()), before, "a finished shard runs nothing again")
-
-
-class RunAgain(Fixture):
-    """A changed verdict is rerun once before it counts (UNB-307; Lewis, 25 Nov 2026). `again` names each task run once
-    whose outcome measured nothing or is not the floor's, with the rest of its site (a warm ask means something only on
-    the node its cold ask just taught), and never a task already run twice; `prepare --again` runs exactly those."""
-
-    SITES = ("google.com", "cloudflare.com", "facebook.com")
-
-    def setUp(self):
-        super().setUp()
-        path = pathlib.Path(self.tmp.name) / "sites.json"
-        path.write_text(json.dumps({"cases": [c for c in top1k_cases() if c["site"] in self.SITES]}))
-        self.sites = str(path)
-        self.tasks = run_gate.load_bank(self.sites)
-
-    def write(self, outcomes):
-        with open(self.out, "w") as f:
-            for tid, outs in outcomes.items():
-                for o in ([outs] if isinstance(outs, str) else outs):
-                    f.write(json.dumps({"id": tid, "outcome": o}) + "\n")
-
-    def again(self, floor=None):
-        ids = pathlib.Path(self.tmp.name) / "again.ids"
-        argv = ["again", "--out", str(self.out), "--bank", self.sites, "--write", str(ids)]
-        if floor is not None:
-            fp = pathlib.Path(self.tmp.name) / "floor.json"
-            fp.write_text(json.dumps({"verdicts": floor}))
-            argv += ["--floor", str(fp)]
-        run_gate.main(argv)
-        return ids.read_text().split()
-
-    def all(self, outcome="right"):
-        return {t["id"]: outcome for t in self.tasks}
-
-    def test_a_verdict_not_the_floors_is_named_with_its_whole_site(self):
-        floor = self.all()
-        now = dict(floor, **{"top1k:cloudflare.com#warm": "honest_fail"})
-        self.write(now)
-        self.assertEqual(self.again(floor), ["top1k:cloudflare.com", "top1k:cloudflare.com#warm"])
-        better = dict(floor, **{"top1k:google.com": "confidently_wrong"})
-        self.write(dict(floor))
-        self.assertEqual(self.again(better), ["top1k:google.com", "top1k:google.com#warm"], "a change either way runs again")
-
-    def test_a_task_that_measured_nothing_is_named_with_no_floor_at_all(self):
-        self.write(dict(self.all(), **{"top1k:facebook.com": "error", "top1k:google.com#warm": "infra"}))
-        self.assertEqual(self.again(), ["top1k:google.com", "top1k:google.com#warm", "top1k:facebook.com",
-                                        "top1k:facebook.com#warm"])
-
-    def test_the_same_verdict_as_the_floor_is_not_run_again(self):
-        self.write(self.all())
-        self.assertEqual(self.again(self.all()), [])
-
-    def test_a_task_already_run_again_is_never_named_again(self):
-        self.write(dict(self.all(), **{"top1k:cloudflare.com": ["error", "error"], "top1k:cloudflare.com#warm": ["right", "right"]}))
-        self.assertEqual(self.again(self.all()), [])
-
-    def test_prepare_again_writes_exactly_the_named_tasks_though_they_are_finished(self):
-        self.write(self.all())
-        ids = pathlib.Path(self.tmp.name) / "again.ids"
-        ids.write_text("top1k:cloudflare.com\ntop1k:cloudflare.com#warm\n")
-        runs = pathlib.Path(self.tmp.name) / "again"
-        run_gate.main(["prepare", "--dir", str(runs), "--mcp", "m0.json", "--per", "12", "--bank", self.sites,
-                       "--out", str(self.out), "--again", str(ids)])
-        cold = [json.loads(p.read_text())["id"] for p in sorted((runs / "round-0").glob("*.task.json"))]
-        warm = [json.loads(p.read_text())["id"] for p in sorted((runs / "round-0" / "warm").glob("*.task.json"))]
-        self.assertEqual((cold, warm), (["top1k:cloudflare.com"], ["top1k:cloudflare.com#warm"]))
-        left = io.StringIO()
-        with contextlib.redirect_stdout(left):
-            run_gate.main(["left", "--out", str(self.out), "--bank", self.sites, "--again", str(ids)])
-        self.assertEqual(left.getvalue().strip(), "1")
-        with contextlib.redirect_stdout(io.StringIO()) as plain:
-            run_gate.main(["left", "--out", str(self.out), "--bank", self.sites])
-        self.assertEqual(plain.getvalue().strip(), "0", "without --again a finished task is not run")
-
-    def test_the_workflow_runs_again_on_fresh_nodes_and_collects_both_runs(self):
-        import yaml
-        wf = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())
-        steps = wf["jobs"]["bank"]["steps"]
-        names = [st.get("name") for st in steps]
-        again = next(st for st in steps if st.get("id") == "again")
-        self.assertIn("--floor test-banks/gate/promoted-1k.json", again["run"])
-        self.assertIn("env.SCOPE == 'top1k'", again["if"])
-        start = steps[names.index("Start the scratch nodes again and write the clients' runs")]
-        self.assertIn('start-rounds.sh "$GATE/again" a 18810 --again "$GATE/again.ids"', start["run"])
-        for name in ("The clients, again", "The judges, again"):
-            st = steps[names.index(name)]
-            self.assertIn("steps.again.outputs.n > 0", st["if"], name)
-            self.assertTrue(st["env"]["RUNS"].endswith("/again"), name)
-            first = steps[names.index(name.replace(", again", ""))]
-            self.assertEqual(st["run"], first["run"], f"{name} runs as the first run does")
-        # Writing the judges' runs holds no env: a step that names $CLAUDE_BIN with an env must carry the key
-        # (test_agent_switch), and only the steps that exec the model may (test_workflow_security).
-        write = steps[names.index("Write the judges' runs, again")]
-        self.assertIn("steps.again.outputs.n > 0", write["if"])
-        self.assertEqual(write["run"], steps[names.index("Write the judges' runs")]["run"].replace("$GATE/runs", "$GATE/again"))
-        self.assertEqual(steps[names.index("The clients, again")]["env"]["NODES"], "a")
-        collect = steps[names.index("Collect the verdicts of the run again")]
-        self.assertIn('collect --dir "$GATE/again" --out "$GATE/results.jsonl"', collect["run"])
-        self.assertLess(names.index("Collect the clients' and the judges' verdicts"), names.index("What to run again"))
-        self.assertLess(names.index("Collect the verdicts of the run again"), names.index("The gate's verdict"))
 
 
 if __name__ == "__main__":
