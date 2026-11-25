@@ -158,12 +158,12 @@ class TheLatestArtifact(unittest.TestCase):
         with zipfile.ZipFile(buf, "w") as z:
             z.writestr("../escaped.md", "x")
             z.writestr("ok.md", "y")
-        R.api = lambda path, **kw: {"artifacts": [{"id": 5, "name": "bank", "expired": False, "created_at": "2026-11-24T15:00:00Z"}]}
+        R.api = lambda path, **kw: {"artifacts": [{"id": 5, "name": "gate-bank-slice-t", "expired": False, "created_at": "2026-11-24T15:00:00Z"}]}
         R.fetch_zip = lambda repo, artifact_id: buf.getvalue()
         with tempfile.TemporaryDirectory() as d:
             R.download("o/r", 7, pathlib.Path(d) / "run")
             self.assertFalse((pathlib.Path(d) / "escaped.md").exists())
-            self.assertEqual((pathlib.Path(d) / "run" / "bank" / "ok.md").read_text(), "y")
+            self.assertEqual((pathlib.Path(d) / "run" / "gate-bank-slice-t" / "ok.md").read_text(), "y")
 
 
 class Worker(http.server.BaseHTTPRequestHandler):

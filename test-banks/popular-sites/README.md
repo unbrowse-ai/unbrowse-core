@@ -172,16 +172,14 @@ python3 -m unittest discover -s test-banks/popular-sites -p 'test_*.py'
 servers on this machine (a site with the report's shapes, a model that leaves out
 `type`), with no network. They need `scratch-node.sh`'s two binaries built.
 
-## Staging's live-site check: the 30 hardest sites
+## The 30 hardest sites
 
 `staging-hard-sites.json` holds the 30 hardest sites we know of (UNB-249), each a `run_bank.py` case with `hard`: the
 wall or trouble, the evidence (run ids, tickets, the hard-site ledger) and what a right answer holds; `left_out` says why
-other known-hard sites are not in it. `.github/workflows/bank.yml` reads them nightly on staging and by hand (not on a push since
-21 Nov 2026, UNB-166: the next push cancelled 27 of 40 push runs before they finished), in ten jobs of three sites (`hard_sites.py shard`), one site per `run_bank.py run` so each site's seconds are measured.
-`hard_sites.py report` sorts each site into right (all five checks pass, no warm call in the browser), wrong (the rule
-reads an answer as wrong, or the calls fail), needs a browser (right only through the node's browser, or it needed
-hands), walled (a wall, a sign-in or a rate limit) or unknown (no record, a timeout, a safety stop). It decides no answer
-itself: `run_bank.py`'s rule does. A wrong site is read by hand before it is called a regression (AGENTS.md).
+other known-hard sites are not in it. `top-1000.json` takes its cases for those sites from it. Staging's live-site
+check read them every night (`bank.yml`) until Lewis removed it on 25 Nov 2026 (UNB-307, "remove the bank"): the
+release gate on the top 1,000 sites (`test-banks/gate`, gate-bank.yml scope `top1k`) reads live sites now.
+`hard_sites.py report` still sorts a folder of `run_bank.py` reads into right, wrong, needs a browser, walled or unknown.
 
 ## The top 1,000 web-facing sites (UNB-260)
 
@@ -203,18 +201,16 @@ every front page, and names no site:
   one-word link counts three times; menu words and the site's own name are left out). Else a **read** of the front
   page (`kind: read`): asked for, asked for again (it must be a call of the same route) and the route called; each
   answer must hold at least 5 lines of words and the warm two at least half the first one's lines.
-- **The run.** `bank.yml` by hand with `scope=top1000` (`limit` for a pilot, `shards`, `parallel`): every read on
-  Lewis's own runners (the steam-machine labels, no Blacksmith fallback), a scratch node with no decision model, one
-  site a call, 900 s at most a site. The report job sorts each site into `hard_sites.py`'s five labels, adds the
-  hours, each job's peak memory and the ten commonest reasons a site was not right, writes them to the run's summary
-  and keeps them as the `top-sites-report` artifact. It is report-only: it gates nothing.
+- **The run.** The task gate runs the list (`test-banks/gate/README.md`, UNB-307): gate-bank.yml with scope `top1k`,
+  every site a cold task and a warm twin, a model as the client and the judge, and the release gate on the result.
+  `bank.yml`'s report-only `top1000` run was removed with the live-site bank on 25 Nov 2026.
 
 ```sh
 curl -L https://tranco-list.eu/download/GQ3LK/1000000 -o /tmp/tranco-GQ3LK.csv
 python3 top_sites.py probe --tranco-csv /tmp/tranco-GQ3LK.csv --upto 2200 --out /tmp/probe.jsonl --workers 24
 python3 top_sites.py probe --tranco-csv /tmp/tranco-GQ3LK.csv --upto 2200 --out /tmp/probe.jsonl --workers 4 --again
 python3 top_sites.py build --tranco-csv /tmp/tranco-GQ3LK.csv --probe /tmp/probe.jsonl --probe-date <date>
-gh workflow run bank.yml --ref <branch> -f scope=top1000 -f limit=20 -f shards=4
+gh workflow run gate-bank.yml --ref <branch> -f scope=top1k -f sites=20 -f shards=2
 ```
 
 A probe is one vantage point on one day: a site that refused it, or answered it differently, may be kept or passed

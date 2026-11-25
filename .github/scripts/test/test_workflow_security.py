@@ -631,10 +631,15 @@ class WorkflowSecurityTest(unittest.TestCase):
                     self.assertIn("cargo build", str(steps[i - 1].get("run", "")), f"{where} saves a cache other than right after its build")
         self.assertGreaterEqual(agents, 5, "the agent jobs were found: bank's writes, QA's and the pull request's QA and skill triggers")
 
-    def test_bank_does_not_run_secret_bearing_agent_on_pull_request_code(self):
-        bank = (ROOT / ".github/workflows/bank.yml").read_text()
-        self.assertNotIn("pull_request:", bank)
-        self.assertIn("if: github.ref == 'refs/heads/staging'", bank)
+    def test_the_live_site_bank_is_gone(self):
+        # Lewis, 25 Nov 2026 (UNB-307): "remove the bank", the live-site bank shown in the dashboard. The release gate on
+        # the top 1,000 sites (gate-bank.yml, scope top1k) reads live sites now; no workflow reads the 30 hard sites.
+        wf = ROOT / ".github/workflows"
+        self.assertFalse((wf / "bank.yml").exists())
+        for path in sorted(wf.glob("*.y*ml")):
+            text = path.read_text()
+            self.assertNotEqual((yaml.safe_load(text) or {}).get("name"), "Bank", path.name)
+            self.assertNotIn("staging-hard-sites.json", text, path.name)
 
     def test_a_job_that_installs_a_pinned_tool_checks_out_its_lockfile(self):
         # `npm ci --prefix <dir>` with <dir> left out of a sparse checkout finds no lockfile and stops the job, which in
@@ -850,8 +855,6 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertGreaterEqual(placed, 11, "the placed agent jobs were found")
 
     def test_only_a_job_started_by_hand_names_the_pool_without_a_fallback(self):
-        bank = yaml.safe_load((ROOT / ".github/workflows/bank.yml").read_text())["jobs"]
-        self.assertTrue(_by_hand_on_the_pool(bank["top-sites"], bank["top-sites"]["runs-on"]))
         for cond in ("always()", "github.ref == 'refs/heads/staging'", "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'",
                      "github.event_name != 'workflow_dispatch'"):
             self.assertFalse(_by_hand_on_the_pool({"if": cond}, ["self-hosted", "Linux", "X64", "steam-machine"]), cond)
@@ -863,7 +866,6 @@ class WorkflowSecurityTest(unittest.TestCase):
         agents = {
             "pr-agent-checks.yml": {"qa", "skills", "slice"},
             "qa.yml": {"check", "qa", "skills"},
-            "bank.yml": {"hard-sites", "writes"},
             "gate-bank.yml": {"bank"},
             "opencode-review.yml": {"review"},
             "opencode-steward.yml": {"steward"},

@@ -98,29 +98,36 @@ class CoverageTest(unittest.TestCase):
         self.assertTrue(any("qa:no-such-task isn't in" in p for p in problems), problems)
         self.assertTrue(any("release.yml doesn't run on a push to staging" in p for p in problems), problems)
 
+    NIGHTLY = "name: Nightly\non:\n  schedule:\n    - cron: '0 3 * * *'\n  workflow_dispatch:\n\njobs:\n  read:\n    runs-on: x\n    steps: []\n"
+
+    def nightly_repo(self):
+        repo = Repo()
+        (repo.root / ".github/workflows/nightly.yml").write_text(self.NIGHTLY)
+        doc = repo.journeys()
+        doc["journeys"].append({"id": "qa-nightly", "surface": "bank", "promise": "x", "source": ["y"],
+                                "runs_in": ["nightly.yml#read"]})
+        repo.save(doc)
+        return repo
+
     def test_a_job_of_a_nightly_workflow_walks_its_journey_nightly(self):
-        # bank.yml takes no push (UNB-166): its journey is walked every night, and the report says "nightly", never
-        # "pass", for a run that did not read the sites.
-        rows, problems = jc.coverage()
+        # A workflow that takes no push is walked every night, and the report says "nightly", never "pass", for a run
+        # that did not read the sites (UNB-166). The live-site bank (bank.yml) was the one such workflow until it was
+        # removed (UNB-307), so a made-up one stands for it.
+        repo = self.nightly_repo()
+        rows, problems = jc.coverage(repo.root, repo.qa)
         self.assertEqual(problems, [])
-        hard = next(r for r in rows if r["id"] == "hard-sites-answer")
-        self.assertEqual(hard["walked_by"], ["job bank.yml#hard-sites (nightly)"])
-        self.assertTrue(hard["nightly_only"])
-        md, tally = jc.journey_report([hard], jc.step_results(None, None, [], {}))
+        row = next(r for r in rows if r["id"] == "qa-nightly")
+        self.assertEqual(row["walked_by"], ["job nightly.yml#read (nightly)"])
+        self.assertTrue(row["nightly_only"])
+        md, tally = jc.journey_report([row], jc.step_results(None, None, [], {}))
         self.assertEqual(tally["nightly"], 1)
         self.assertEqual(tally["pass"], 0)
 
-    def test_bank_runs_nightly_and_by_hand_never_on_a_push(self):
-        on = (ROOT / ".github/workflows/bank.yml").read_text().split("\non:\n", 1)[1].split("\n\n", 1)[0]
-        triggers = re.findall(r"(?m)^  ([a-z_]+):", on)
-        self.assertEqual(triggers, ["schedule", "workflow_dispatch"])
-        self.assertEqual(jc.workflow_jobs(ROOT / ".github/workflows/bank.yml")[1:], (False, True))
-
     def test_a_workflow_that_runs_neither_on_a_push_nor_nightly_walks_nothing(self):
-        repo = Repo()
-        bank = repo.root / ".github/workflows/bank.yml"
-        bank.write_text(re.sub(r"(?m)^  schedule:\n    - cron: .*\n", "", bank.read_text()))
-        self.assertTrue(any("bank.yml doesn't run on a push to staging, nor every night" in p for p in repo.problems()))
+        repo = self.nightly_repo()
+        nightly = repo.root / ".github/workflows/nightly.yml"
+        nightly.write_text(re.sub(r"(?m)^  schedule:\n    - cron: .*\n", "", nightly.read_text()))
+        self.assertTrue(any("nightly.yml doesn't run on a push to staging, nor every night" in p for p in repo.problems()))
 
     def test_the_check_exits_red_with_its_marker(self):
         repo = Repo()

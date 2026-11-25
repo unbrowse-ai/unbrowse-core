@@ -1,8 +1,8 @@
-# Posts one finished run's numbers to the test dashboard (UNB-250, unbrowse-dashboard/): scores, QA checks, the hard
-# sites, line coverage, wall-clock and model cost, signed with DASHBOARD_INGEST_KEY.
+# Posts one finished run's numbers to the test dashboard (UNB-250, unbrowse-dashboard/): scores (the top 1,000 sites'
+# among them), QA checks, line coverage, wall-clock and model cost, signed with DASHBOARD_INGEST_KEY.
 #
 # Called at the end of qa.yml and gate-bank.yml (their own run, still going: --in-progress, conclusion from their
-# jobs), and by dashboard.yml when CI, Coverage, Bank or the nightly fresh-seed run ends (workflows that take pull
+# jobs), and by dashboard.yml when CI, Coverage or the nightly fresh-seed run ends (workflows that take pull
 # requests may not hold a secret: test_workflow_security.py). Pull request runs are never posted.
 #
 # It runs only this repository's collector from a trusted checkout; the artifacts it reads are data (JSON, Markdown),

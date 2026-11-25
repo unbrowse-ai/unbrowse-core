@@ -304,10 +304,10 @@ pays anyone (no faucet, no sponsor, spec §76) and that it takes no route on unb
 - One change by hand: [`skills/verify-unbrowse`](../skills/verify-unbrowse/SKILL.md) builds this checkout, starts a
   scratch node with `scripts/unbrowse-verify`, checks it with `doctor`, asks it a goal and keeps the evidence; its
   feature map lists what to drive for each surface.
-- Lundy's bank, nightly: `bank.yml` runs `test-banks/popular-sites/regression.json` through `run_bank.py` on a scratch node
-  (`scratch-node.sh`) and holds each site to the checks it passed (`run_bank.py compare`), then Claude works through
-  `.github/qa/writes.md`. It never gates a pull request: live sites change on their own, and no pull
-  request runs it.
+- The live-site bank (`bank.yml`: the 30 hardest sites nightly, Claude's writes through `.github/qa/writes.md`, the
+  report-only top 1,000 run) was removed on 25 Nov 2026 (UNB-307, Lewis: "remove the bank"). Live sites are read by the
+  task gate (`test-banks/gate/README.md`): the slice on every push, the whole bank nightly, the top 1,000 sites on a
+  release branch.
 - `unbrowse-browser`: `npm run test:launcher` (4 passed). Its `evals/`, `benchmarks/` and nested `.github/workflows/`
   come from upstream; GitHub doesn't run that folder.
 - `.github/qa/checklist.md`: eight checks an agent runs against a built node through its MCP tools, in `qa.yml`

@@ -15,11 +15,9 @@ from pathlib import Path
 from test_mac_runner import code, jobs
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
-# workflow: [(a build job, the artifact it keeps, the jobs that unpack it)]. One build per platform the jobs run on: Bank's
-# writes run on the Mac and its hard sites on the Steam Machine (Linux), so Bank builds once for each.
+# workflow: [(a build job, the artifact it keeps, the jobs that unpack it)]. One build per platform the jobs run on.
 BUILT_ONCE = {
     "qa.yml": [("build", "qa-node-build", {"check", "qa"})],
-    "bank.yml": [("build", "bank-node-build", {"writes"}), ("build-linux", "bank-node-build-linux", {"hard-sites", "top-sites"})],
     "pr-agent-checks.yml": [("build", "pr-node-build", {"qa", "slice"})],
 }
 
@@ -131,7 +129,7 @@ class BuildOnce(unittest.TestCase):
         # Built on Blacksmith (/Users/runner), unpacked on a person's Mac (/Users/<owner>/actions-runner): the debug
         # node's built-in browser path was the build machine's, so Claude QA's browser checks came back
         # "blocked: browser_missing" (9 of 27) with a passing verdict, staging QA 44917313753.
-        for name in ("qa.yml", "pr-agent-checks.yml", "gate-bank.yml", "bank.yml"):
+        for name in ("qa.yml", "pr-agent-checks.yml", "gate-bank.yml"):
             text = read(name)
             unpacks = [m.start() for m in re.finditer(r'tar -xf "\$RUNNER_TEMP/node-build/node-build.tar"', text)]
             with self.subTest(workflow=name):

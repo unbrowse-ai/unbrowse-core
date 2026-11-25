@@ -665,7 +665,7 @@ Leave the centralised app's own routes on the zone alone.
 
 Every workflow is in [`.github/workflows/`](../.github/workflows), and runs on Blacksmith's runners except the two
 jobs that can't. The agent jobs (a model, a simulated user or the task bank: Claude QA, the MCP check, skill
-triggers, the gate bank and its slice, Bank, Code review, PR Steward, SDK polish) may run on Lewis's own runners instead: see
+triggers, the gate bank and its slice, Code review, PR Steward, SDK polish) may run on Lewis's own runners instead: see
 **Agent jobs on Lewis's runners** below.
 
 | Workflow | Trigger | Jobs and runners |

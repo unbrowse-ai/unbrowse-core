@@ -33,9 +33,9 @@ MARKER = "<!-- unbrowse-ci-report -->"
 # The runs a pull request's commit has, in the order the report shows them.
 ON_THE_PR = ["PR agent checks", "PR check (no credential)", "CI", "Coverage", "Promotion gate"]
 # The runs its merge commit gets on staging.
-AFTER_MERGE = ["QA", "Gate bank", "Bank"]
+AFTER_MERGE = ["QA", "Gate bank"]
 # The artifacts worth reading, by name or prefix; the rest (builds, node logs) are never downloaded.
-READ = ("qa-report-", "qa-screenshots", "qa-mcp-check", "qa-skill-triggers", "gate-bank-slice", "gate-bank-full", "bank")
+READ = ("qa-report-", "qa-screenshots", "qa-mcp-check", "qa-skill-triggers", "gate-bank-slice", "gate-bank-full")
 LIMIT = 62000  # GitHub's comment limit is 65 536 characters
 # Cloudflare turns Python's own user agent away (403, before the worker sees it): every picture was refused so.
 AGENT = "unbrowse-ci-report"

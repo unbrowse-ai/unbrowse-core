@@ -1,16 +1,16 @@
-# The test dashboard's feed for workflows that take pull requests (CI, Coverage), for Bank and for the nightly
-# fresh-seed run (UNB-250): when one of them ends on staging or main, its numbers are posted by dashboard-post.yml. QA
+# The test dashboard's feed for workflows that take pull requests (CI, Coverage) and for the nightly fresh-seed run
+# (UNB-250): when one of them ends on staging or main, its numbers are posted by dashboard-post.yml. QA
 # and Gate bank post from their own last job. A pull request's run, or a run from another repository, is never posted.
 #
 # One post per run that ended, not one per push: a post is one run's record (its id, workflow, conclusion, wall-clock
 # and the numbers in its own artifacts), the dashboard keeps a row per run, and the collector reads a run only once it
-# has ended. CI and Coverage end at different times, so a push posts twice (three times while Bank ran on every push,
-# until UNB-166). Fresh seeds posts its conclusion and wall-clock, so a failed night shows.
+# has ended. CI and Coverage end at different times, so a push posts twice. The live-site bank (Bank) was posted here
+# too until it was removed (UNB-307). Fresh seeds posts its conclusion and wall-clock, so a failed night shows.
 name: Dashboard
 
 on:
   workflow_run:
-    workflows: [CI, Coverage, Bank, Fresh seeds]
+    workflows: [CI, Coverage, Fresh seeds]
     types: [completed]
     branches: [staging, main]
 

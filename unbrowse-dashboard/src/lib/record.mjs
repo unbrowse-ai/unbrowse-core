@@ -3,11 +3,10 @@
 export const METRICS = [
   "slice_right", "slice_aside", "slice_wrong", "slice_fail", "slice_error", "slice_tasks",
   "full_right", "full_aside", "full_wrong", "full_fail", "full_error", "full_tasks",
+  "top1k_right", "top1k_aside", "top1k_wrong", "top1k_fail", "top1k_error", "top1k_tasks",
   "qa_pass", "qa_checks_pass", "qa_checks_total",
   "cost_usd",
   "coverage_pct", "coverage_covered", "coverage_total",
-  "bank_pass", "bank_total",
-  "hard_right", "hard_wrong", "hard_browser", "hard_walled", "hard_unknown",
 ];
 export const HARD_LABELS = ["right", "wrong", "needs a browser", "walled", "unknown"];
 const CONCLUSIONS = ["success", "failure", "cancelled", "skipped", "timed_out", "neutral", "action_required", "stale", "startup_failure"];
