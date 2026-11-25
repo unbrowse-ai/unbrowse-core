@@ -26,6 +26,8 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import io
+import zipfile
 
 MARKER = "<!-- unbrowse-ci-report -->"
 # The runs a pull request's commit has, in the order the report shows them.
@@ -81,18 +83,38 @@ def failed_jobs(repo: str, run_id: int) -> list[dict]:
             for j in jobs if j.get("conclusion") == "failure"]
 
 
+def fetch_zip(repo: str, artifact_id: int) -> bytes:
+    """One artifact's zip, by its id."""
+    out = subprocess.run(["gh", "api", f"repos/{repo}/actions/artifacts/{artifact_id}/zip"], capture_output=True)
+    if out.returncode != 0:
+        raise RuntimeError(f"artifact {artifact_id}: {out.stderr.decode(errors='replace').strip()[:300]}")
+    return out.stdout
+
+
 def download(repo: str, run_id: int, into: pathlib.Path) -> list[str]:
-    """The run's readable artifacts, each in a folder of its name. Returns the names of those it didn't download."""
+    """The run's readable artifacts, each in a folder of its name. Of several with one name (a rerun leaves one per
+    attempt) the newest is read. Returns the names of those it couldn't read. An entry that would land outside its
+    folder is skipped: an artifact is data a run wrote."""
     arts = api(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100").get("artifacts") or []
-    skipped = []
+    newest: dict[str, dict] = {}
     for a in arts:
         if a.get("expired") or not a["name"].startswith(READ):
             continue
-        dest = into / a["name"]
+        if a["name"] not in newest or (a.get("created_at") or "", a["id"]) > (newest[a["name"]].get("created_at") or "", newest[a["name"]]["id"]):
+            newest[a["name"]] = a
+    skipped = []
+    for name, a in newest.items():
+        dest = (into / name).resolve()
         try:
-            gh(["run", "download", str(run_id), "-R", repo, "-n", a["name"], "-D", str(dest)])
-        except RuntimeError:
-            skipped.append(a["name"])
+            with zipfile.ZipFile(io.BytesIO(fetch_zip(repo, a["id"]))) as z:
+                for entry in z.infolist():
+                    target = (dest / entry.filename).resolve()
+                    if entry.is_dir() or not str(target).startswith(str(dest) + os.sep):
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(z.read(entry))
+        except (RuntimeError, zipfile.BadZipFile, OSError):
+            skipped.append(name)
     return skipped
 
 
@@ -238,12 +260,15 @@ def mcp_section(arts: pathlib.Path, picture) -> str:
     return out
 
 
-def md_section(arts: pathlib.Path, pattern: str, title: str) -> str:
-    """A report a run wrote as Markdown, quoted under a fold."""
+def md_section(arts: pathlib.Path, pattern: str, title: str, open_when: str | None = None) -> str:
+    """A report a run wrote as Markdown, quoted under a fold; shown open when it holds `open_when` (its own word for a
+    failure), so the reason a run is red is never folded away."""
     found = sorted(arts.glob(pattern))
     if not found:
         return ""
     body = "\n\n".join(quoted(p.read_text(errors="replace")) for p in found)
+    if open_when and open_when in body:
+        return f"{body}\n\n"
     return f"<details><summary>{title}</summary>\n\n{body}\n\n</details>\n"
 
 
@@ -256,6 +281,7 @@ def run_section(run: dict, failed: list[dict], arts: pathlib.Path, picture) -> s
     if failed:
         out += "\n"
     out += mcp_section(arts, picture)
+    out += md_section(arts, "qa-mcp-check/attack/attack.md", "Attack bank", open_when="**FAILED:**")
     out += qa_section(arts, picture)
     out += md_section(arts, "qa-skill-triggers/skill-trigger.md", "Skill triggers")
     out += md_section(arts, "gate-bank-*/verdict.md", "The gate's verdict")
