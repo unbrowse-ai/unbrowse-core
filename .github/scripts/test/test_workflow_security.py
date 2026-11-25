@@ -186,7 +186,8 @@ def _opencode_agent_problems(text, kind):
         cond = " ".join(str(job.get("if", "")).split())
         if guard not in cond:
             problems.append(f"job {name}: its `if` doesn't hold it to a pull request from this repository")
-        if "secrets.OPENCODE_API_KEY" in yaml.safe_dump(job) and job.get("environment") != env:
+        if any(k in yaml.safe_dump(job) for k in ("secrets.OPENCODE_API_KEY", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.ANTHROPIC_API_KEY")) \
+                and job.get("environment") != env:
             problems.append(f"job {name}: the model key outside the {env} environment")
         steps = [s for s in (job.get("steps") or []) if isinstance(s, dict)]
         for st in steps:
@@ -217,8 +218,29 @@ def _opencode_agent_problems(text, kind):
                     problems.append(f"job {name}: the agent runs in the runner's own home")
                 if any("github.token" in str(v) for v in step_env.values()):
                     problems.append(f"job {name}: the agent holds a GitHub token")
-            if "secrets.OPENCODE_API_KEY" in str(st.get("env") or {}) and "opencode run" not in run_text \
-                    and str(st.get("id")) != "auth":
+            through_switch = "agent_cli.py" in run_text and "--which-model" not in run_text
+            if through_switch:
+                # The agent through agent_cli.py (Claude Code, or opencode on the switch): its own home, no GitHub
+                # token, no shell, no web, and edits only where its job needs them.
+                step_env = st.get("env") or {}
+                if "runner.temp" not in str(step_env.get("HOME", "")):
+                    problems.append(f"job {name}: the agent runs in the runner's own home")
+                if any("github.token" in str(v) for v in step_env.values()):
+                    problems.append(f"job {name}: the agent holds a GitHub token")
+                flags = dict(re.findall(r'--(tools|allowedTools|disallowedTools)\s+"?([^"\s]+)"?', run_text))
+                tools = set(flags.get("tools", "").split(","))
+                allowed = [x for x in flags.get("allowedTools", "").split(",") if x]
+                denied = set(flags.get("disallowedTools", "").split(","))
+                if not {"Bash", "WebFetch", "WebSearch"} <= denied or "Bash" in tools:
+                    problems.append(f"job {name}: the agent may run a shell or fetch the web")
+                edits = [x for x in allowed if x.split("(")[0] in ("Edit", "Write")]
+                if kind == "review" and (tools & {"Edit", "Write", "NotebookEdit"} or edits):
+                    problems.append(f"job {name}: the reviewer can edit")
+                if kind == "steward" and (not edits or any(not re.fullmatch(r"(Edit|Write)\(pr/\*\*\)", x) for x in edits)):
+                    problems.append(f"job {name}: the steward may edit outside pr/")
+            keys = ("secrets.OPENCODE_API_KEY", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.ANTHROPIC_API_KEY")
+            if any(k in str(st.get("env") or {}) for k in keys) and "opencode run" not in run_text \
+                    and not through_switch and str(st.get("id")) not in ("auth", "credential"):
                 problems.append(f"job {name}: step {st.get('name', st.get('id', '?'))} holds the model key")
         names = [str(s.get("id") or s.get("name", "")) for s in steps]
         pushes = [i for i, s in enumerate(steps) if "git push" in str(s.get("run", ""))]
@@ -487,7 +509,9 @@ class WorkflowSecurityTest(unittest.TestCase):
                 "the key outside its environment": ("    environment: opencode-steward\n", ""),
                 "the root checked out at the pull request": ("          ref: staging\n", "          ref: ${{ steps.who.outputs.head_sha }}\n"),
                 "the pull request somewhere else": ("          path: pr\n", "          path: prsrc\n"),
-                "another agent": ("--agent steward", "--agent build"),
+                "a shell for the agent": ("--tools Read,Grep,Glob,Edit,Write ", "--tools Read,Grep,Glob,Edit,Write,Bash "),
+                "edits outside pr/": ("Edit(pr/**)", "Edit(**)"),
+                "the web for the agent": ("--disallowedTools \"Bash,NotebookEdit,WebFetch,", "--disallowedTools \"Bash,NotebookEdit,"),
                 "the agent in the runner's home": ("          HOME: ${{ runner.temp }}/opencode-home\n", ""),
                 "the agent holding a GitHub token": ("          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n",
                                                      "          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n          GH_TOKEN: ${{ github.token }}\n"),
@@ -501,7 +525,10 @@ class WorkflowSecurityTest(unittest.TestCase):
                 "the key outside its environment": ("    environment: opencode-review\n", ""),
                 "the root checked out at the pull request": ("          ref: staging\n", "          ref: ${{ steps.plan.outputs.head }}\n"),
                 "the pull request somewhere else": ("          path: pr\n", "          path: prsrc\n"),
-                "another agent": ("--agent review", "--agent build"),
+                "an editing reviewer": ("--tools Read,Grep,Glob ", "--tools Read,Grep,Glob,Edit "),
+                "a shell for the reviewer": ("--disallowedTools \"Bash,", "--disallowedTools \""),
+                "the Claude key in another step": ("        run: python3 -I .github/scripts/code_review.py",
+                                                   "        env:\n          T: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n        run: python3 -I .github/scripts/code_review.py"),
                 "the agent in the runner's home": ("          HOME: ${{ runner.temp }}/opencode-home\n", ""),
                 "the agent holding a GitHub token": ("          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n",
                                                      "          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n          GH_TOKEN: ${{ github.token }}\n"),
