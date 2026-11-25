@@ -516,6 +516,8 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
     // Keeping card security codes changes only through `keep_card_codes`, which asks the owner before it goes on and
     // forgets every code as it goes off: a save from a stale read turns it neither way.
     settings.keep_card_codes = kept.keep_card_codes;
+    // A chain the window moves is the owner's pick; a save from a window that doesn't know the field keeps the choice.
+    settings.chain_chosen = kept.chain_chosen || settings.chain != kept.chain;
     store::check_max_fetch(settings.max_fetch_usdc)?;
     if settings.coin_dev_buy_bps > 10_000 {
         return Err("the listing's first buy is a share of the wallet's UNB, in basis points: 0 (none) to 10,000 (all of it)".into());
@@ -3199,10 +3201,7 @@ fn chain_cli(args: &[String]) -> i32 {
             _ => Err("unbrowse-node chain kept [release <key>]".into()),
         },
         Some(name) if args.len() == 1 && chain::names().contains(&name) => {
-            let _held = store::settings_held();
-            let mut s = store::load_settings();
-            s.chain = name.into();
-            store::save_settings(&s).map(|_| {
+            chain::pick(name).map(|_| {
                 println!("{name}: the node runs on it from its next start (`unbrowse restart` now)");
                 if let Some(env) = std::env::var("UNBROWSE_CHAIN").ok().filter(|e| !e.trim().is_empty() && e != name) {
                     println!("UNBROWSE_CHAIN={env} is set in this shell, and a node started from it runs on {env} instead");
@@ -4508,6 +4507,14 @@ fn main() {
                     link::note_joined(&me.address);
                 }
                 link::tell(&n, "node_started");
+                // A node on a network nobody picked is offered this build's, on the owner's yes alone (UNB-99). Its
+                // own task: the dialog waits on the owner.
+                let offer = n.clone();
+                tokio::spawn(async move {
+                    if chain::offer_on_start(build_config::default_chain(), std::env::var("UNBROWSE_CHAIN").ok(), offer.key().ok()).await {
+                        let _ = update::restart(&offer);
+                    }
+                });
                 // The first agent key, made by the node itself so agents connect with no key for the owner to make
                 // (`unb connect`); local, no chain write. Then its grants kept current, hourly.
                 if let Ok(keys) = n.key() {
