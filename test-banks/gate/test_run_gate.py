@@ -466,6 +466,17 @@ class Phases(unittest.TestCase):
         said = '{"how":"called","route":{"id":"r1"},"result":{"ok":true,"browser":false,"data":[1]}}'
         self.assertEqual(run_gate.warm_browser([call("unbrowse_do", said)]), "")
 
+    def test_a_collected_warm_ask_is_scored_by_its_answer(self):
+        started = call("unbrowse_do", '{"how":"working","ask":"ask_1"}')
+        called = call("unbrowse_do", '{"how":"called","result":{"browser":false}}')
+        learned = call("unbrowse_do", '{"how":"learned","result":{"browser":true}}')
+        self.assertEqual(run_gate.warm_browser([started, called]), "")
+        self.assertIn("how=learned", run_gate.warm_browser([started, learned]))
+
+    def test_a_warm_direct_call_that_uses_the_browser_is_browsed(self):
+        self.assertIn("browser: true", run_gate.warm_browser(
+            [call("unbrowse_call", '{"ok":true,"browser":true}')]))
+
     def test_a_warm_ask_learned_walked_or_driven_again_is_browsed(self):
         learned = '{"how":"learned","route":{"id":"r2"},"result":{"ok":true,"browser":true}}'
         browse = '{"how":"browse","why":"loading the page sends no call that answers the goal"}'

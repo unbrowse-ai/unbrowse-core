@@ -130,19 +130,22 @@ def reply_says(text):
 
 def warm_browser(calls):
     """Why a warm ask was not answered by the route the cold ask learned, from the node's own replies, or "".
-    The node says it: each unbrowse_do reply's `how` (only `called` is the route) and `browser`; driving the page with
-    unbrowse_browse is the browser by definition. A wall is not this: the agent reports it as a gate (set aside)."""
+    Read completed do and call replies. An ask ID means the call is still in progress. Driving or walking a page is
+    browser use. The agent separately reports a wall as a gate."""
     why = []
     for c in calls:
         tool, said = c.get("tool", ""), c.get("said") or reply_says(c.get("result") or "")
         if tool.endswith("unbrowse_browse"):
             why.append("drove the page with unbrowse_browse")
-        elif tool.endswith("unbrowse_do") and not c.get("is_error"):
-            hows = said["how"]
-            if any(h != "called" for h in hows):
-                why.append("unbrowse_do answered how=" + ",".join(h for h in hows if h != "called"))
+        elif tool.endswith("unbrowse_walk"):
+            why.append("walked the page with unbrowse_walk")
+        elif tool.endswith(("unbrowse_do", "unbrowse_call")) and not c.get("is_error"):
+            name = "unbrowse_do" if tool.endswith("unbrowse_do") else "unbrowse_call"
+            hows = [h for h in said["how"] if h not in ("called", "working")] if name == "unbrowse_do" else []
+            if hows:
+                why.append(f"{name} answered how=" + ",".join(hows))
             elif said["browser"]:
-                why.append("unbrowse_do answered with browser: true")
+                why.append(f"{name} answered with browser: true")
     return "; ".join(dict.fromkeys(why))
 LOCK = threading.Lock()
 RSS_CAP_MB = 2560
