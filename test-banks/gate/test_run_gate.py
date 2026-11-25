@@ -585,6 +585,12 @@ class Phases(unittest.TestCase):
         self.assertFalse(any("vault:new:" in a for a in plain))
         self.assertTrue(any("Never log in, create accounts" in a for a in plain))
 
+    def test_a_warm_direct_call_reports_browser_fallback(self):
+        call = {"tool": "mcp__unbrowse__unbrowse_call", "result": '{"ok":true,"browser":true}'}
+        self.assertIn("unbrowse_call", run_gate.warm_browser([call]))
+        call["result"] = '{"ok":true,"browser":false}'
+        self.assertEqual(run_gate.warm_browser([call]), "")
+
     def test_a_warm_task_is_told_to_reuse_the_local_route(self):
         class A:
             model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
