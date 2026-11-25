@@ -336,6 +336,17 @@ pub async fn offer_chain(build: &str, keys: Option<&(dyn unbrowse_core::KeyStore
     }
 }
 
+/// [`offer_chain`] as the node starts: never while `UNBROWSE_CHAIN` (`env`) names the chain, since the setting isn't
+/// what runs then. Logs what it did; true when the node moved and must restart to run there.
+pub async fn offer_on_start(build: &str, env: Option<String>, keys: Option<&(dyn unbrowse_core::KeyStore + Send + Sync)>) -> bool {
+    if env.is_some_and(|c| !c.trim().is_empty()) {
+        return false;
+    }
+    let Some((said, moved)) = offer_chain(build, keys).await else { return false };
+    eprintln!("{said}");
+    moved
+}
+
 /// The chain this node runs on: `UNBROWSE_CHAIN` when set, else the `chain` setting; on a live network, the RPC
 /// `UNBROWSE_RPC` names, else Unbrowse's gateway while the node holds a pass it hasn't refused (`gateway::url_for`),
 /// else the network's public RPC from the table. Read once, when the chain starts.
