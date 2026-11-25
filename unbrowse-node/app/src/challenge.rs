@@ -75,11 +75,11 @@ pub fn batch(who: &str, site: &str, session: &str, steps: Vec<Act>) -> Result<Va
         let target = crate::browse::target_of(&site, &tab).ok_or("the session's tab isn't open in that browser")?;
         let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
         let opened = rt.block_on(open(&cdp, &target))?;
-        let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title };
+        let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title, told: None };
         let mut done = Vec::new();
         for a in &steps {
             match take(&mut page, a) {
-                Ok(()) => { note(&site, session, a.said()); done.push(a.said()); }
+                Ok(()) => { let line = page.told.take().unwrap_or_else(|| a.said()); note(&site, session, line.clone()); done.push(line); }
                 Err(e) => { note(&site, session, format!("{} failed: {e}", a.said())); done.push(format!("{} failed: {e}", a.said())); }
             }
         }
@@ -131,7 +131,7 @@ fn shown(_who: &str, site: &str, session: &str, act: Option<Act>, quick: bool) -
     let target = crate::browse::target_of(&site, &tab).ok_or("the session's tab isn't open in that browser")?;
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let opened = rt.block_on(open(&cdp, &target))?;
-    let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title };
+    let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title, told: None };
     let done = matches!(act, Some(Act::Done));
     let hand = act.as_ref().is_some_and(|a| !matches!(a, Act::Wait(_) | Act::Done));
     // A page holding a secret has no picture taken: the page policy above refused it, and the node's own read of what
@@ -143,7 +143,7 @@ fn shown(_who: &str, site: &str, session: &str, act: Option<Act>, quick: bool) -
     }
     if let Some(act) = &act {
         match take(&mut page, act) {
-            Ok(()) => note(&site, session, act.said()),
+            Ok(()) => note(&site, session, page.told.take().unwrap_or_else(|| act.said())),
             Err(e) => note(&site, session, format!("{} failed: {e}", act.said())),
         }
     }
@@ -208,6 +208,10 @@ fn take(page: &mut CdpPage, act: &Act) -> Result<(), String> {
         Act::Wait(ms) => page.settle(*ms),
         // `done` says what the agent thinks; the page is read after it, and says whether it asked still.
         Act::Done => {}
+        Act::Solve => {
+            let line = page.solve()?;
+            page.told = Some(line);
+        }
     }
     Ok(())
 }
@@ -391,6 +395,8 @@ struct CdpPage {
     viewport: View,
     url: String,
     title: String,
+    /// What the last step did, when it says more than its name (`Act::said`): a solve says what it handed over.
+    told: Option<String>,
 }
 
 impl CdpPage {
@@ -505,6 +511,77 @@ impl Page for CdpPage {
 }
 
 impl CdpPage {
+    /// Meets the check with the node's captcha solver: finds the check in the page or any frame it holds in its own
+    /// process (`solver::find_js`), asks the solver for a token (the owner's own, or Unbrowse's gateway for a node whose
+    /// owner signed in), and hands the token over in that document's main world, where the widget's code runs
+    /// (`solver::HAND_JS`). What it did, in a line; the page's own answer after it decides whether it passed.
+    fn solve(&mut self) -> Result<String, String> {
+        self.solve_with(crate::solver::configured())
+    }
+
+    fn solve_with(&mut self, solver: Option<crate::solver::Solver>) -> Result<String, String> {
+        let worlds = self.main_worlds();
+        let mut found = None;
+        for (frame, context) in &worlds {
+            let Ok(said) = self.send("Runtime.evaluate", json!({ "expression": crate::solver::find_js(), "returnByValue": true, "contextId": context })) else { continue };
+            let Some(seen) = said.pointer("/result/value").and_then(Value::as_str).and_then(|s| serde_json::from_str::<Value>(s).ok()) else { continue };
+            if let Some(check) = crate::solver::check_of(&seen) {
+                found = Some((frame.clone(), *context, check));
+                break;
+            }
+        }
+        let (_, context, check) = found.ok_or("no check the solver answers is on this page: no widget's public key beside a response field it fills")?;
+        let solver = solver.ok_or("no captcha solver: the owner configures one (UNBROWSE_CAPTCHA_SOLVER), or signs in on unbrowse.ai to use Unbrowse's")?;
+        let token = solver.token_for(&check)?;
+        let expression = format!("{}({})", crate::solver::HAND_JS, serde_json::to_string(&token).map_err(|e| e.to_string())?);
+        let said = self.send("Runtime.evaluate", json!({ "expression": expression, "returnByValue": true, "contextId": context }))?;
+        let what: Value = said.pointer("/result/value").and_then(Value::as_str).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        let line = crate::solver::handed(&what)?;
+        self.landed();
+        Ok(line)
+    }
+
+    /// Waits, up to ten seconds, for the page the token led to: loaded, and showing words. A check that sends the page
+    /// on is read, a moment after the token, as a blank page still on its way, which reads as asking still (seen on a
+    /// shop's search wall, 2026-11-25: `asks` true and no text, then the results a second later).
+    fn landed(&mut self) {
+        self.settle(LANDED_FIRST_MS);
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(LANDED_MOST_MS);
+        while std::time::Instant::now() < end {
+            let said = self.send("Runtime.evaluate", json!({ "expression": LANDED_JS, "returnByValue": true }));
+            if said.ok().and_then(|v| v.pointer("/result/value").and_then(Value::as_bool)) == Some(true) {
+                return;
+            }
+            self.settle(500);
+        }
+    }
+
+    /// Each document's main world (the page's own, and each frame's in this process), by frame, the page's first: the
+    /// browser names them all again when the runtime is turned back on.
+    fn main_worlds(&self) -> Vec<(String, i64)> {
+        let mut told = self.client.subscribe_methods(&["Runtime.executionContextCreated"]);
+        let _ = self.send("Runtime.disable", json!({}));
+        let _ = self.send("Runtime.enable", json!({}));
+        let session = self.session.clone();
+        let mut worlds: Vec<(String, i64)> = Vec::new();
+        self.rt.block_on(async {
+            let end = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
+            while let Ok(Some(event)) = tokio::time::timeout_at(end, told.recv()).await {
+                if event.session_id.as_deref() != Some(session.as_str()) {
+                    continue;
+                }
+                let ctx = &event.params["context"];
+                let aux = &ctx["auxData"];
+                if let (Some(true), Some(frame), Some(id)) = (aux["isDefault"].as_bool(), aux["frameId"].as_str(), ctx["id"].as_i64()) {
+                    worlds.push((frame.to_string(), id));
+                }
+            }
+        });
+        let top = self.send("Page.getFrameTree", json!({})).ok().and_then(|t| t.pointer("/frameTree/frame/id").and_then(Value::as_str).map(String::from));
+        worlds.sort_by_key(|(frame, _)| Some(frame) != top.as_ref());
+        worlds
+    }
+
     /// Each frame of the page's own site, at any depth, read as the page is (`READ_JS`). A check is often drawn in a
     /// frame the site serves from another of its hosts over its page, and the page under it reads as a page of the
     /// site. Another site's frame runs apart from the page (its own process) and isn't read here: what it shows is
@@ -535,6 +612,12 @@ impl CdpPage {
             .collect()
     }
 }
+
+/// Whether the page is loaded and shows words (`CdpPage::landed`).
+const LANDED_JS: &str = "document.readyState==='complete'&&!!document.body&&document.body.innerText.trim().length>0";
+/// How long a solve lets the page take the token on before it looks, and the most it then waits for the page to land.
+const LANDED_FIRST_MS: u64 = 1000;
+const LANDED_MOST_MS: u64 = 9000;
 
 /// The most frames of the site read per step: a page of the site frames a few of its own; more is not a check.
 const FRAMES_MOST: usize = 12;
@@ -686,7 +769,7 @@ mod hold_tests {
         let (ws, heard) = devtools();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let opened = rt.block_on(open(&ws, "T1")).unwrap();
-        let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title };
+        let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title, told: None };
         take(&mut page, &Act::Hold(664.0, 494.0, 700)).unwrap();
         let heard = heard.locked().clone();
         let kinds: Vec<&str> = heard.iter().map(|(p, _)| p["type"].as_str().unwrap_or_default()).collect();
