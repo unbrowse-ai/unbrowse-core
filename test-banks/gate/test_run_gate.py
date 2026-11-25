@@ -360,6 +360,17 @@ class Phases(unittest.TestCase):
         said = '{"how":"called","route":{"id":"r1"},"result":{"ok":true,"browser":false,"data":[1]}}'
         self.assertEqual(run_gate.warm_browser([call("unbrowse_do", said)]), "")
 
+    def test_a_warm_ask_collected_after_still_working_is_judged_by_its_answer(self):
+        # PR 905's slice, 25 Nov 2026: the reader named `how=working` (the node's "still working, collect it" reply) as
+        # an answer the route did not give. A route call that outlasts the caller's wait says `working` first and
+        # `called` when collected: that ask was answered by the route.
+        working = '{"how":"working","ask":"ask_1","phase":"call"}'
+        called = '{"how":"called","route":{"id":"r1"},"result":{"ok":true,"browser":false,"data":[1]}}'
+        self.assertEqual(run_gate.warm_browser([call("unbrowse_do", working), call("unbrowse_do", called)]), "")
+        learned = '{"how":"learned","route":{"id":"r2"},"result":{"ok":true,"browser":true}}'
+        self.assertEqual(run_gate.warm_browser([call("unbrowse_do", working), call("unbrowse_do", learned)]),
+                         "unbrowse_do answered how=learned")
+
     def test_a_warm_ask_learned_walked_or_driven_again_is_browsed(self):
         learned = '{"how":"learned","route":{"id":"r2"},"result":{"ok":true,"browser":true}}'
         browse = '{"how":"browse","why":"loading the page sends no call that answers the goal"}'
