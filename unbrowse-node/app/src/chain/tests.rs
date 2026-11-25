@@ -4045,6 +4045,21 @@ async fn a_node_the_gateway_refused_takes_it_again_once_it_answers() {
     assert!(retaken(&on_public, &format!("{wrong}/arc-testnet/pass")).await.is_none(), "an answer as another chain is never taken");
 }
 
+/// The owner's answer a test sets, put back to "no dialog" when the test ends: the test threads are reused, and a yes
+/// left behind answers the next test's question.
+struct Answering;
+impl Answering {
+    fn with(yes: Option<bool>) -> Self {
+        crate::owner_dialog::answer_in_test(yes);
+        Answering
+    }
+}
+impl Drop for Answering {
+    fn drop(&mut self) {
+        crate::owner_dialog::answer_in_test(None);
+    }
+}
+
 /// UNB-99, Lewis 25 Nov 2026 ("yes" to mainnet in the next release): a node saves the default chain it first started
 /// on (`chain: arc-testnet` for every node a testnet release set up), so the release that moves the default to Arc
 /// mainnet would leave all of them on testnet and split the network. A node whose owner never picked a chain is
@@ -4070,19 +4085,19 @@ async fn the_move_to_the_builds_network_waits_on_the_owners_yes() {
     s.chain_chosen = false;
     store::save_settings(&s).unwrap();
 
-    crate::owner_dialog::answer_in_test(Some(false));
+    let _answering = Answering::with(Some(false));
     let (said, moved) = super::offer_chain("arc-mainnet", None).await.expect("a testnet node is offered mainnet");
     assert!(!moved && said.contains("unbrowse-node chain arc-mainnet"), "a no says the one command that moves it: {said}");
     assert_eq!((store::load_settings().chain.as_str(), store::load_settings().chain_chosen), ("arc-testnet", false), "a no moves nothing");
     let asked = crate::owner_dialog::asked_in_test();
     assert!(asked.last().is_some_and(|q| q.contains("arc-mainnet") && q.contains("real USDC")), "{asked:?}");
 
-    crate::owner_dialog::answer_in_test(None);
+    let _answering = Answering::with(None);
     let (_, moved) = super::offer_chain("arc-mainnet", None).await.expect("still offered");
     assert!(!moved, "no dialog and no passphrase is no yes");
     assert_eq!(store::load_settings().chain, "arc-testnet");
 
-    crate::owner_dialog::answer_in_test(Some(true));
+    let _answering = Answering::with(Some(true));
     let (said, moved) = super::offer_chain("arc-mainnet", None).await.expect("offered again");
     assert!(moved && said.contains("unbrowse-node chain arc-testnet"), "a yes moves it and says how to go back: {said}");
     let s = store::load_settings();
@@ -4098,7 +4113,7 @@ async fn the_offer_at_start_is_skipped_while_the_environment_names_the_chain() {
     let mut s = store::load_settings();
     s.chain = "arc-testnet".into();
     store::save_settings(&s).unwrap();
-    crate::owner_dialog::answer_in_test(Some(true));
+    let _answering = Answering::with(Some(true));
     let before = crate::owner_dialog::asked_in_test().len();
     assert!(!super::offer_on_start("arc-mainnet", Some("arc-testnet".into()), None).await);
     assert_eq!(crate::owner_dialog::asked_in_test().len(), before, "the owner isn't asked");
@@ -4118,7 +4133,7 @@ async fn a_yes_whose_setting_cant_be_written_moves_nothing_and_says_so() {
     store::save_settings(&s).unwrap();
     let home = store::home();
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500)).unwrap();
-    crate::owner_dialog::answer_in_test(Some(true));
+    let _answering = Answering::with(Some(true));
     let offered = super::offer_chain("arc-mainnet", None).await;
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (said, moved) = offered.expect("offered");
