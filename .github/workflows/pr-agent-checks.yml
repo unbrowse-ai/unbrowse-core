@@ -609,11 +609,28 @@ jobs:
       # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
       - name: Stop what an earlier job left running
         run: sh .github/qa/stop-left-nodes.sh
-      # 17810 is where the search starts. A node already answering there is left alone. 7788 is never used.
       - name: Start the scratch nodes and write the clients' runs
-        env:
-          SCOPE: slice
-        run: sh test-banks/gate/start-rounds.sh "$GATE/runs" n 17810
+        run: |
+          mkdir -p "$GATE"
+          pick="--slice test-banks/gate/slice.json"; per=6
+          left=$(python3 -I test-banks/gate/run_gate.py left --out "$GATE/none.jsonl" $pick)
+          rounds=$(( (left + per - 1) / per ))
+          mcps=""
+          r=0
+          while [ "$r" -lt "$rounds" ]; do
+            dir="$RUNNER_TEMP/n$r"
+            PORT=$((17810 + r)) sh test-banks/popular-sites/scratch-node.sh "$dir" > "$GATE/node-$r.log" 2>&1 || { cat "$GATE/node-$r.log"; exit 1; }
+            token=$(cat "$dir/token")
+            echo "::add-mask::$token"
+            jq -n --arg unb "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" --arg token "$token" --arg node "http://127.0.0.1:$((17810 + r))" \
+              '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: $node, UNBROWSE_AGENT_TOKEN: $token}}}}' > "$dir/mcp.json"
+            rm -f "$dir/token"
+            mcps="$mcps --mcp $dir/mcp.json"
+            r=$((r + 1))
+          done
+          python3 -I test-banks/gate/run_gate.py prepare --dir "$GATE/runs" $mcps --per "$per" $pick \
+            --claude "$CLAUDE_BIN" --build "$GITHUB_SHA debug"
+          echo "$left task(s) in $rounds round(s)"
       - name: The clients
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
