@@ -120,10 +120,16 @@ fn a_wall_is_cleared_by_the_solver_and_the_redemption_kept_for_the_site() {
     let kept = vec![proposed()];
     let mut asked_for = Vec::new();
     let mut site = Site { sets: true, asked: Vec::new() };
-    let pass = clear_with(&wall, &kept, &mut site, &mut |c| {
-        asked_for.push((c.key.clone(), c.kind));
-        Some("SOLVED".into())
-    })
+    let pass = clear_with(
+        &wall,
+        &kept,
+        &mut site,
+        &mut |c| {
+            asked_for.push((c.key.clone(), c.kind));
+            Some("SOLVED".into())
+        },
+        None,
+    )
     .expect("the wall was cleared");
     assert_eq!(asked_for, [("6LeKU1AnAAAAANDF_Hx4z4OgLH1CJRwTO4IQ0Rfa".to_string(), Kind::RecaptchaV2Enterprise)]);
     assert_eq!((pass.cookies.get("x5sec").map(String::as_str), pass.ttl, pass.by), (Some("the-pass"), Some(7000), Some(Source::Solver)));
@@ -131,7 +137,36 @@ fn a_wall_is_cleared_by_the_solver_and_the_redemption_kept_for_the_site() {
     assert_eq!((validate.0.as_str(), validate.1.as_str()), ("POST", "https://www.lazada.sg/tag/air-fryer/_____tmd_____/validate"));
 
     let mut stingy = Site { sets: false, asked: Vec::new() };
-    assert!(clear_with(&wall, &kept, &mut stingy, &mut |_| Some("SOLVED".into())).is_none(), "the site set nothing");
-    assert!(clear_with(&Wall::Rate, &kept, &mut Site { sets: true, asked: Vec::new() }, &mut |_| Some("SOLVED".into())).is_none(), "a wall that names no check");
-    assert!(clear_with(&wall, &kept, &mut Site { sets: true, asked: Vec::new() }, &mut |_| None).is_none(), "no token");
+    assert!(clear_with(&wall, &kept, &mut stingy, &mut |_| Some("SOLVED".into()), None).is_none(), "the site set nothing");
+    assert!(clear_with(&Wall::Rate, &kept, &mut Site { sets: true, asked: Vec::new() }, &mut |_| Some("SOLVED".into()), None).is_none(), "a wall that names no check");
+    assert!(clear_with(&wall, &kept, &mut Site { sets: true, asked: Vec::new() }, &mut |_| None, None).is_none(), "no token");
+}
+
+/// With no redemption kept for the site, or one the site no longer pays out on, the check is met in the node's own
+/// browser where the call may open it, and what was earned there is the pass; where it may not, nothing is.
+#[test]
+fn a_check_with_no_redemption_that_earns_is_met_in_the_nodes_browser_where_the_call_may_open_it() {
+    let wall = Wall::Check { url: "https://www.lazada.sg//tag/air-fryer//_____tmd_____/punish?x5secdata=xf".into() };
+    let met: std::cell::RefCell<Vec<String>> = Default::default();
+    let mut browser = |url: &str| {
+        met.borrow_mut().push(url.to_string());
+        Some(in_the_browser(vec![("x5sec".into(), "from-the-browser".into(), Some(1_000_700.0)), ("other".into(), "v".into(), None)], &["x5sec".to_string()], 1_000_000.0))
+    };
+    let pass = clear_with(&wall, &[], &mut Site { sets: true, asked: Vec::new() }, &mut |_| Some("SOLVED".into()), Some(&mut browser)).expect("met in the browser");
+    assert!(pass.browser && pass.cookies.get("x5sec").map(String::as_str) == Some("from-the-browser"), "{pass:?}");
+    assert_eq!(pass.ttl, Some(700), "the life of the cookie a redemption earns");
+    assert_eq!(*met.borrow(), [wall_url(&wall)]);
+
+    let mut stingy = Site { sets: false, asked: Vec::new() };
+    assert!(clear_with(&wall, &[proposed()], &mut stingy, &mut |_| Some("SOLVED".into()), Some(&mut browser)).is_some_and(|p| p.browser), "a redemption that earned nothing falls to the browser");
+    assert_eq!(met.borrow().len(), 2);
+    assert!(clear_with(&wall, &[], &mut Site { sets: true, asked: Vec::new() }, &mut |_| Some("SOLVED".into()), None).is_none(), "no browser where the call may not open one");
+    assert_eq!(in_the_browser(vec![("x5sec".into(), "v".into(), None)], &[], 0.0).ttl, None, "no life said, none made up");
+}
+
+fn wall_url(wall: &Wall) -> String {
+    match wall {
+        Wall::Check { url } => url.clone(),
+        _ => String::new(),
+    }
 }

@@ -33,7 +33,7 @@ fn owners_session_from(host: String, mut reach: impl FnMut(&str) -> Option<Resul
             return None;
         }
         let jar: HashMap<String, String> = store::read_json(&store::jar_path(&host), &unbrowse_files::JAR);
-        (!jar.is_empty()).then(|| Cleared { cookies: jar.into_iter().collect(), ttl: None, bound_to: Some(OWNERS_BROWSER.into()), by: Some(Source::OwnerSession) })
+        (!jar.is_empty()).then(|| Cleared { browser: false, cookies: jar.into_iter().collect(), ttl: None, bound_to: Some(OWNERS_BROWSER.into()), by: Some(Source::OwnerSession) })
     })
 }
 

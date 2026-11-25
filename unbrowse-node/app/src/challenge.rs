@@ -197,6 +197,46 @@ fn shown(_who: &str, site: &str, session: &str, act: Option<Act>, quick: bool) -
     Ok(reply)
 }
 
+/// The tab the node meets a call's check in: its own, never an agent's.
+const CLEARANCE_SESSION: &str = "clearance";
+
+/// Meets the check at `url` in the node's own browser with its solver, for a call that met it and has no way of its
+/// own to redeem a token (`redeem::clearer`): the page is opened in a tab of the node's own, solved as `solve` solves
+/// it, and the cookies the site holds for its site afterwards are handed back, each with when it runs out. Solving
+/// keeps the request that redeemed the token (`redemption_heard`), so the next check on the site needs no browser.
+pub fn solve_in_the_nodes_browser(url: &str) -> Result<(String, Vec<(String, String, Option<f64>)>), String> {
+    crate::browse::act(&["open".to_string(), url.to_string()], None, "the node", CLEARANCE_SESSION)?;
+    let site = crate::browse::last_site(CLEARANCE_SESSION).ok_or("the check's page didn't open")?;
+    crate::browse::in_the_sites_turn(&site.clone(), "the node meeting a call's check".to_string(), || {
+        let tab = crate::browse::tab_of(CLEARANCE_SESSION);
+        let cdp = crate::browse::cdp_of(&site).ok_or_else(|| format!("{site}'s browser isn't open"))?;
+        let target = crate::browse::target_of(&site, &tab).ok_or("the node's tab isn't open in that browser")?;
+        let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+        let opened = rt.block_on(open(&cdp, &target))?;
+        let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title, told: None };
+        let line = page.solve()?;
+        Ok((line, page.cookies_of(&site)))
+    })
+}
+
+impl CdpPage {
+    /// The cookies the browser holds for `site`, each with when it runs out (Unix seconds; None for one that ends with
+    /// the session).
+    fn cookies_of(&self, site: &str) -> Vec<(String, String, Option<f64>)> {
+        let Ok(said) = self.send("Network.getAllCookies", json!({})) else { return Vec::new() };
+        said["cookies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["domain"].as_str().is_some_and(|d| unbrowse_learn::identity::same_site(d.trim_start_matches('.'), site)))
+            .filter_map(|c| {
+                let expires = c["expires"].as_f64().filter(|e| *e > 0.0);
+                Some((c["name"].as_str()?.to_string(), c["value"].as_str()?.to_string(), expires))
+            })
+            .collect()
+    }
+}
+
 /// Takes the step on the page.
 fn take(page: &mut CdpPage, act: &Act) -> Result<(), String> {
     match act {

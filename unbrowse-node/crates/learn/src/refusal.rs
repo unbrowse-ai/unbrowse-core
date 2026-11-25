@@ -134,8 +134,9 @@ impl Wall {
             Wall::Script => &[Page, Sandbox, Engine],
             Wall::Refused => &[Page, OwnerSession, Engine],
             // A check for a person is one the engine's own visit passes only when it passes itself; a solver the node
-            // has answers it outright, and is tried first where the node has one for it.
-            Wall::Check { .. } | Wall::Person | Wall::Puzzle => &[OwnerSession, Solver, Engine, Owner],
+            // has answers it outright and asks nobody, so it goes first, before the owner's session (which asks the
+            // owner, and waits on them) and the engine.
+            Wall::Check { .. } | Wall::Person | Wall::Puzzle => &[Solver, OwnerSession, Engine, Owner],
         }
     }
 
@@ -151,6 +152,9 @@ impl Wall {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cleared {
     pub cookies: std::collections::BTreeMap<String, String>,
+    /// Whether earning it opened the node's browser: the call that took it says it did (`browser: true`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser: bool,
     /// Seconds the pass lasts, where the site said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u64>,
@@ -280,8 +284,10 @@ mod tests {
     }
 
     /// What is tried against a wall is read from the wall: a page that earns its own pass never asks a person, time
-    /// alone clears a site out of asks, and a check for a person tries the owner's own session and the engine before
-    /// a solver, and the owner last.
+    /// alone clears a site out of asks, and a check for a person tries the node's solver first (it asks nobody), then
+    /// the owner's own session (which asks the owner, and waits on them) and the engine, and the owner last. Until
+    /// 2026-11-25 the owner's session came first, and a call on a node nobody watched waited out its two-minute
+    /// question before the solver was tried.
     #[test]
     fn what_clears_a_wall_is_read_from_the_wall() {
         use Source::*;
@@ -291,7 +297,8 @@ mod tests {
         assert!(!Wall::Rate.clears_alone());
         let person = Wall::Person.sources();
         assert_eq!(person.last(), Some(&Owner), "the owner is asked last");
-        assert!(person.iter().position(|s| *s == OwnerSession) < person.iter().position(|s| *s == Solver));
+        assert_eq!(person.first(), Some(&Solver), "the solver, which asks nobody, first");
+        assert!(person.iter().position(|s| *s == Solver) < person.iter().position(|s| *s == OwnerSession));
         assert_eq!(Wall::Check { url: String::new() }.sources(), person, "a named check and a widget are cleared the same ways");
     }
 
