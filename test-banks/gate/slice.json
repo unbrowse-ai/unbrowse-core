@@ -1,5 +1,5 @@
 {
- "about": "The short slice a pull request to staging runs (UNB-208). Six bank tasks that were right on staging on 17 Nov 2026, each answered in one or two tool calls in under two minutes, on six different sites; and, since 19 Nov 2026, one search task for each of the three sites Lewis's staging criteria name (lazada.sg, carousell.sg, ticketmaster.com), which a fresh node has to learn first, so they take several calls and up to six minutes each. A slice task right on the reference that is not right on the pull request fails the check as changed, to be re-read by hand; a confident wrong answer fails it; a wall is set aside. Since 25 Nov 2026 each criteria site also has a warm twin (a new value, judged against its cold answer, browserless or it fails) and Lazada and Carousell a nonsense twin; booking.com joins with its warm twin. A verdict `new` has no reference yet, so it is never called changed; a wrong answer or a browsed warm ask still refuses.",
+ "about": "The short slice a pull request to staging runs (UNB-208). Six bank tasks that were right on staging on 17 Nov 2026, each answered in one or two tool calls in under two minutes, on six different sites; and, since 19 Nov 2026, one search task for each of the three sites Lewis's staging criteria name (lazada.sg, carousell.sg, ticketmaster.com), which a fresh node has to learn first, so they take several calls and up to six minutes each. A slice task right on the reference that is not right on the pull request fails the check as changed, to be re-read by hand; a confident wrong answer fails it; a wall is set aside. Since 25 Nov 2026 each criteria site also has a warm twin (a new value, judged against its cold answer, browserless or it fails) and Lazada and Carousell a nonsense twin; booking.com joins with its warm twin. A twin joins the slice once a run has measured it; the rest (Carousell's and Ticketmaster's) run in the nightly full bank until then.",
  "ids": [
   "u6:customs-broker-1",
   "lundy:pypi.org",
@@ -12,14 +12,11 @@
   "criteria:ticketmaster.com",
   "criteria:lazada.sg#warm",
   "criteria:lazada.sg#none",
-  "criteria:carousell.sg#warm",
-  "criteria:carousell.sg#none",
-  "criteria:ticketmaster.com#warm",
   "phases:booking.com",
   "phases:booking.com#warm"
  ],
  "reference": {
-  "build": "staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet)",
+  "build": "staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet); the phase tasks: staging 804627cd (25 Nov 2026, debug), driven by hand one site at a time, the data read: booking.com cold learned with the browser (Tokyo hotels with yen prices), its warm twin called the same route with no browser (Osaka hotels with prices); Lazada's warm and nonsense twins met its punish page (set aside)",
   "verdicts": {
    "u6:customs-broker-1": "right",
    "lundy:pypi.org": "right",
@@ -30,13 +27,10 @@
    "criteria:lazada.sg": "right",
    "criteria:carousell.sg": "right",
    "criteria:ticketmaster.com": "set_aside",
-   "criteria:lazada.sg#warm": "new",
-   "criteria:lazada.sg#none": "new",
-   "criteria:carousell.sg#warm": "new",
-   "criteria:carousell.sg#none": "new",
-   "criteria:ticketmaster.com#warm": "new",
-   "phases:booking.com": "new",
-   "phases:booking.com#warm": "new"
+   "criteria:lazada.sg#warm": "set_aside",
+   "criteria:lazada.sg#none": "set_aside",
+   "phases:booking.com": "right",
+   "phases:booking.com#warm": "right"
   }
  }
 }
