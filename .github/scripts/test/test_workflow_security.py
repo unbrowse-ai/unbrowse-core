@@ -162,11 +162,8 @@ def _by_hand_on_the_pool(job, runner):
     return isinstance(runner, list) and "self-hosted" in runner and bool(BY_HAND.match(str(job.get("if", ""))))
 
 
-OPENCODE_INSTALL = "(cd -P .github/tools/opencode && npm ci --ignore-scripts)"
-CLAUDE_INSTALL = re.compile(
-    r"npm ci --silent --ignore-scripts --prefix \.github/tools/claude-cli\b"
-    r"|\(cd -P \.github/tools/claude-cli && npm ci --ignore-scripts\)"
-)
+OPENCODE_INSTALL = re.compile(r"npm ci (?:--silent )?--ignore-scripts --prefix \.github/tools/opencode\b")
+CLAUDE_INSTALL = re.compile(r"npm ci (?:--silent )?--ignore-scripts --prefix \.github/tools/claude-cli\b")
 
 
 def _opencode_agent_problems(text, kind):
@@ -572,7 +569,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         # stub that answers every ask with "postinstall script was not run"), and --version proves it before any secret.
         for workflow in (REVIEW, STEWARD):
             text = workflow.read_text()
-            install = [s for s in text.split("      - ") if OPENCODE_INSTALL in s]
+            install = [s for s in text.split("      - ") if OPENCODE_INSTALL.search(s)]
             self.assertEqual(len(install), 1, workflow.name)
             self.assertIn("node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs", install[0])
             self.assertIn(".github/tools/opencode/node_modules/.bin/opencode --version", install[0])
