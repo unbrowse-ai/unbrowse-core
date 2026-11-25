@@ -4044,3 +4044,69 @@ async fn a_node_the_gateway_refused_takes_it_again_once_it_answers() {
     let wrong = replying(200, r#"{"jsonrpc":"2.0","id":0,"result":"0x1"}"#.into()).await;
     assert!(retaken(&on_public, &format!("{wrong}/arc-testnet/pass")).await.is_none(), "an answer as another chain is never taken");
 }
+
+/// UNB-99, Lewis 25 Nov 2026 ("yes" to mainnet in the next release): a node saves the default chain it first started
+/// on (`chain: arc-testnet` for every node a testnet release set up), so the release that moves the default to Arc
+/// mainnet would leave all of them on testnet and split the network. A node whose owner never picked a chain is
+/// offered this build's, between live networks only; one whose owner picked stays where they put it.
+#[test]
+fn a_node_whose_owner_never_picked_a_chain_is_offered_the_builds_live_network() {
+    assert_eq!(super::build_moved("arc-testnet", false, "arc-mainnet"), Some("arc-mainnet"));
+    assert_eq!(super::build_moved("arc-testnet", true, "arc-mainnet"), None, "the owner picked testnet: it stays");
+    assert_eq!(super::build_moved("arc-testnet", false, "arc-testnet"), None, "the build's default is where it is");
+    assert_eq!(super::build_moved("arc-testnet", false, "devnet"), None, "a source build offers no network");
+    assert_eq!(super::build_moved("devnet", false, "arc-mainnet"), None, "a devnet is a developer's own");
+    assert_eq!(super::build_moved("arc-mainnet", false, "arc-testnet"), Some("arc-testnet"), "either way between live networks");
+    assert_eq!(super::build_moved("no-such-net", false, "arc-mainnet"), None, "a name the build doesn't know is left alone");
+}
+
+/// Moving to another chain moves where the node pays, with that chain's money ("chain", `store::SPENDING`): on mainnet
+/// a linked wallet's real USDC. So the node never moves on its own: it asks the owner, and moves only on their yes.
+#[tokio::test]
+async fn the_move_to_the_builds_network_waits_on_the_owners_yes() {
+    let _home = store::scratch_home("offer-build-chain");
+    let mut s = store::load_settings();
+    s.chain = "arc-testnet".into();
+    s.chain_chosen = false;
+    store::save_settings(&s).unwrap();
+
+    crate::owner_dialog::answer_in_test(Some(false));
+    let (said, moved) = super::offer_chain("arc-mainnet", None).await.expect("a testnet node is offered mainnet");
+    assert!(!moved && said.contains("unbrowse-node chain arc-mainnet"), "a no says the one command that moves it: {said}");
+    assert_eq!((store::load_settings().chain.as_str(), store::load_settings().chain_chosen), ("arc-testnet", false), "a no moves nothing");
+    let asked = crate::owner_dialog::asked_in_test();
+    assert!(asked.last().is_some_and(|q| q.contains("arc-mainnet") && q.contains("real USDC")), "{asked:?}");
+
+    crate::owner_dialog::answer_in_test(None);
+    let (_, moved) = super::offer_chain("arc-mainnet", None).await.expect("still offered");
+    assert!(!moved, "no dialog and no passphrase is no yes");
+    assert_eq!(store::load_settings().chain, "arc-testnet");
+
+    crate::owner_dialog::answer_in_test(Some(true));
+    let (said, moved) = super::offer_chain("arc-mainnet", None).await.expect("offered again");
+    assert!(moved && said.contains("unbrowse-node chain arc-testnet"), "a yes moves it and says how to go back: {said}");
+    let s = store::load_settings();
+    assert_eq!((s.chain.as_str(), s.chain_chosen), ("arc-mainnet", true));
+    assert!(super::offer_chain("arc-mainnet", None).await.is_none(), "moved: never offered again");
+}
+
+/// A chain the owner names is chosen, from the shell or the window: no release offers to move it.
+#[test]
+fn a_chain_the_owner_names_is_chosen() {
+    let _home = store::scratch_home("chain-chosen");
+    assert!(!store::load_settings().chain_chosen, "a fresh node started on the build's default chose nothing");
+    super::pick("arc-testnet").unwrap();
+    let s = store::load_settings();
+    assert_eq!((s.chain.as_str(), s.chain_chosen), ("arc-testnet", true));
+    assert_eq!(super::build_moved(&s.chain, s.chain_chosen, "arc-mainnet"), None);
+}
+
+/// A settings file from before `chain_chosen` reads as a chain nobody picked.
+#[test]
+fn settings_from_before_the_choice_was_kept_read_as_unchosen() {
+    let mut v = serde_json::to_value(store::Settings::default()).unwrap();
+    v.as_object_mut().unwrap().remove("chain_chosen");
+    v["chain"] = serde_json::json!("arc-testnet");
+    let s: store::Settings = serde_json::from_value(v).unwrap();
+    assert_eq!((s.chain.as_str(), s.chain_chosen), ("arc-testnet", false));
+}
