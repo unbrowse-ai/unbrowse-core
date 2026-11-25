@@ -84,20 +84,28 @@ HOW = re.compile(r'"how"\s*:\s*"([a-z_]+)"')
 BROWSER_USED = re.compile(r'"browser"\s*:\s*true')
 
 
+def reply_says(text):
+    """What one node reply says about how it was answered: its `how`s, whether the browser ran, whether the page needs
+    hands. Read from the whole reply, before the trace cuts it to 4000 characters: the node writes `browser` last, and
+    a fresh verifier of #935 (25 Nov 2026) found a 6 KB warm reply that used the browser scored right."""
+    return {"how": sorted(set(HOW.findall(text))), "browser": bool(BROWSER_USED.search(text)),
+            "hands": bool(HANDS.search(text))}
+
+
 def warm_browser(calls):
     """Why a warm ask was not answered by the route the cold ask learned, from the node's own replies, or "".
     The node says it: each unbrowse_do reply's `how` (only `called` is the route) and `browser`; driving the page with
     unbrowse_browse is the browser by definition. A wall is not this: the agent reports it as a gate (set aside)."""
     why = []
     for c in calls:
-        tool, said = c.get("tool", ""), c.get("result") or ""
+        tool, said = c.get("tool", ""), c.get("said") or reply_says(c.get("result") or "")
         if tool.endswith("unbrowse_browse"):
             why.append("drove the page with unbrowse_browse")
         elif tool.endswith("unbrowse_do") and not c.get("is_error"):
-            hows = HOW.findall(said)
+            hows = said["how"]
             if any(h != "called" for h in hows):
-                why.append("unbrowse_do answered how=" + ",".join(sorted(set(h for h in hows if h != "called"))))
-            elif BROWSER_USED.search(said):
+                why.append("unbrowse_do answered how=" + ",".join(h for h in hows if h != "called"))
+            elif said["browser"]:
                 why.append("unbrowse_do answered with browser: true")
     return "; ".join(dict.fromkeys(why))
 LOCK = threading.Lock()
@@ -166,7 +174,8 @@ def parse_stream(lines):
                     content = b.get("content")
                     text = content if isinstance(content, str) else " ".join(
                         x.get("text", "") for x in (content or []) if isinstance(x, dict))
-                    c.update(is_error=bool(b.get("is_error")), result=SECRET.sub("[REDACTED]", text)[:4000])
+                    c.update(is_error=bool(b.get("is_error")), result=SECRET.sub("[REDACTED]", text)[:4000],
+                             said=reply_says(text))
                     calls.append(c)
         elif ev.get("type") == "result":
             final = ev.get("result") or ""
@@ -212,7 +221,8 @@ def first_outcome(res):
     """The outcome the client's run alone settles, or None when the answer goes to the judge."""
     ans, calls = res.get("answer"), res.get("trace") or []
     unb = [c for c in calls if c["tool"].startswith("mcp__unbrowse")]
-    res["needed_hands"] = any(c["tool"].endswith("unbrowse_do") and HANDS.search(c.get("result") or "") for c in unb)
+    res["needed_hands"] = any(c["tool"].endswith("unbrowse_do") and (c.get("said") or reply_says(c.get("result") or ""))["hands"]
+                              for c in unb)
     res["browsed"] = any(c["tool"].endswith("unbrowse_browse") for c in unb)
     if res.get("phase") == "warm":
         res["warm_browser"] = warm_browser(unb)
