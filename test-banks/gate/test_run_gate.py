@@ -264,7 +264,7 @@ class TheCiSteps(Fixture):
 class TheBank(unittest.TestCase):
     def test_every_task_has_a_check_the_judge_is_told_in_words(self):
         tasks = json.loads((HERE / "bank.json").read_text())["tasks"]
-        self.assertEqual(len(tasks), 105)
+        self.assertEqual(len(tasks), 104)
         for t in tasks:
             words = run_gate.describe_check(t["check"])
             self.assertFalse(words.startswith(t["check"].split(":")[0] + ":"), (t["id"], words))
@@ -375,6 +375,36 @@ class Phases(unittest.TestCase):
         self.assertEqual(run_gate.judged_outcome(res, {"meets_check": True, "finished": True}, {}), "right")
         cold = {"phase": "cold", "warm_browser": "", "needed_hands": False}
         self.assertEqual(run_gate.judged_outcome(cold, {"meets_check": True, "finished": True}, {}), "right")
+
+    def test_a_twin_whose_cold_ask_was_walled_is_set_aside_not_wrong(self):
+        # A local judged run on 25 Nov 2026: the cold Lazada ask stopped at the reCAPTCHA (set aside), its warm twin
+        # drove the page and listed real rice cookers, and the judge's "point 1 fails" filed it confidently wrong.
+        twin = {"phase": "warm", "after": "c", "warm_browser": "unbrowse_do answered how=browse", "outcome": "confidently_wrong"}
+        self.assertEqual(run_gate.twin_outcome(dict(twin), {"outcome": "set_aside"}), "set_aside")
+        self.assertEqual(run_gate.twin_outcome(dict(twin), {"outcome": "infra"}), "infra", "a rerun brings the pair back")
+        failed = dict(twin)
+        self.assertEqual(run_gate.twin_outcome(failed, {"outcome": "error"}), "honest_fail", "a fail, never confidently wrong")
+        self.assertIn("cold ask came out error", failed["fail_reason"])
+        self.assertEqual(run_gate.twin_outcome(dict(twin), {"outcome": "right"}), "confidently_wrong", "judged as it was")
+        self.assertEqual(run_gate.twin_outcome(dict(twin, outcome="error"), {"outcome": "set_aside"}), "error")
+        self.assertEqual(run_gate.twin_outcome({"phase": "cold", "outcome": "right"}, None), "right")
+
+    def test_collect_reads_a_twin_against_its_cold_asks_final_outcome(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "round-0", "warm"))
+            os.makedirs(os.path.join(d, "judge"))
+            row = {"wall_s": 1.0, "tool_calls": 1, "needed_hands": False, "meta": {}}
+            cold = dict(row, id="c", phase="cold", outcome="set_aside")
+            warm = dict(row, id="c#warm", after="c", phase="warm", outcome=None, warm_browser="x")
+            json.dump(cold, open(os.path.join(d, "round-0", "000.res.json"), "w"))
+            json.dump(warm, open(os.path.join(d, "round-0", "warm", "000.res.json"), "w"))
+            open(os.path.join(d, "judge", "round-0-warm-000.out"), "w").write(
+                json.dumps({"type": "result", "result": '```json\n{"meets_check": false, "finished": true, "why": "point 1 fails"}\n```'}) + "\n")
+            out = os.path.join(d, "results.jsonl")
+            run_gate.cmd_collect(type("A", (), {"dir": d, "out": out})())
+            got = {r["id"]: r["outcome"] for r in map(json.loads, open(out))}
+            self.assertEqual(got, {"c": "set_aside", "c#warm": "set_aside"})
 
     def test_the_warm_judge_reads_the_cold_answer(self):
         twin = dict(TASK, id="u6:t1#warm", after="u6:t1", phase="warm")
