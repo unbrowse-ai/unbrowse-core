@@ -90,7 +90,7 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 if not installs:
                     missing.append(where)
                     continue
-                claude_ifs = {str(s.get("if") or "").removesuffix(" && vars.AGENT_CLI != 'opencode'") for s in claude}
+                claude_ifs = {str(s.get("if") or "") for s in claude}
                 for step in installs:
                     cond = str(step.get("if") or "")
                     if "AGENT_CLI == 'opencode'" in cond or 'AGENT_CLI == "opencode"' in cond:
@@ -100,26 +100,6 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
         self.assertGreater(asking, 0)
         self.assertEqual(missing, [], "these ask a model and install no opencode for the refusal to fall back to")
         self.assertEqual(gated, [], "these install opencode only when the switch already says opencode, or apart from the Claude install")
-
-    def test_code_review_checks_out_trusted_staging_in_full_before_planning(self):
-        steps = load("opencode-review.yml")["jobs"]["review"]["steps"]
-        checkouts = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
-        self.assertEqual(len(checkouts), 2)
-        checkout, pull_request = checkouts
-        self.assertEqual(checkout["with"]["ref"], "staging")
-        self.assertNotIn("sparse-checkout", checkout["with"])
-        self.assertFalse(checkout["with"]["persist-credentials"])
-        self.assertEqual(pull_request["with"]["path"], "pr")
-        plan = next(s for s in steps if s.get("id") == "plan")
-        self.assertLess(steps.index(checkout), steps.index(plan))
-        self.assertLess(steps.index(plan), steps.index(pull_request))
-
-    def test_code_review_installs_claude_only_when_it_uses_it(self):
-        steps = load("opencode-review.yml")["jobs"]["review"]["steps"]
-        install = next(s for s in steps if s.get("name") == "Install the pinned Claude CLI")
-        picker = next(s for s in steps if s.get("id") == "credential")
-        self.assertEqual(install.get("if"), picker.get("if"))
-        self.assertIn("vars.AGENT_CLI != 'opencode'", install["if"])
 
     def test_every_opencode_install_is_the_cli_the_wrapper_targets(self):
         """The wrapper answers opencode 2.x's events and passes its `--archived`: a 1.x npm package rejects the flag

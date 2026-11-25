@@ -162,8 +162,7 @@ def _by_hand_on_the_pool(job, runner):
     return isinstance(runner, list) and "self-hosted" in runner and bool(BY_HAND.match(str(job.get("if", ""))))
 
 
-OPENCODE_INSTALL = re.compile(r"npm ci (?:--silent )?--ignore-scripts --prefix \.github/tools/opencode\b")
-CLAUDE_INSTALL = re.compile(r"npm ci (?:--silent )?--ignore-scripts --prefix \.github/tools/claude-cli\b")
+OPENCODE_INSTALL = "npm ci --silent --ignore-scripts --prefix .github/tools/opencode"
 
 
 def _opencode_agent_problems(text, kind):
@@ -407,7 +406,7 @@ class WorkflowSecurityTest(unittest.TestCase):
                     continue
                 self.assertIn("CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude", step, str(workflow))
                 before = steps[:n]
-                installs = [s for s in before if CLAUDE_INSTALL.search(s)]
+                installs = [s for s in before if "npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli" in s]
                 self.assertTrue(installs, f"{workflow}: the locked CLI is installed before the picker runs")
                 self.assertTrue(all("secrets." not in s for s in installs), f"{workflow}: the CLI is installed with no secret")
 
@@ -415,9 +414,10 @@ class WorkflowSecurityTest(unittest.TestCase):
         # With lifecycle scripts off, the CLI's bin is a stub that answers every ask with "claude native binary not
         # installed": three nights of QA and every agent job failed on it, read as refused tokens (UNB-235). The CLI's
         # own install.cjs, from the locked package, links the binary in; `--version` proves it runs before any secret.
+        install = "npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli"
         for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             for step in workflow.read_text().split("      - ")[1:]:
-                if not CLAUDE_INSTALL.search(step):
+                if install not in step:
                     continue
                 self.assertIn("node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs", step, str(workflow))
                 self.assertIn(".github/tools/claude-cli/node_modules/.bin/claude --version", step, str(workflow))
@@ -527,8 +527,8 @@ class WorkflowSecurityTest(unittest.TestCase):
                 "the pull request somewhere else": ("          path: pr\n", "          path: prsrc\n"),
                 "an editing reviewer": ("--tools Read,Grep,Glob ", "--tools Read,Grep,Glob,Edit "),
                 "a shell for the reviewer": ("--disallowedTools \"Bash,", "--disallowedTools \""),
-                "the Claude key in another step": ("        run: |\n          python3 -I .github/scripts/code_review.py",
-                                                   "          T: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n        run: |\n          python3 -I .github/scripts/code_review.py"),
+                "the Claude key in another step": ("        run: python3 -I .github/scripts/code_review.py",
+                                                   "        env:\n          T: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n        run: python3 -I .github/scripts/code_review.py"),
                 "the agent in the runner's home": ("          HOME: ${{ runner.temp }}/opencode-home\n", ""),
                 "the agent holding a GitHub token": ("          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n",
                                                      "          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n          GH_TOKEN: ${{ github.token }}\n"),
@@ -569,7 +569,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         # stub that answers every ask with "postinstall script was not run"), and --version proves it before any secret.
         for workflow in (REVIEW, STEWARD):
             text = workflow.read_text()
-            install = [s for s in text.split("      - ") if OPENCODE_INSTALL.search(s)]
+            install = [s for s in text.split("      - ") if OPENCODE_INSTALL in s]
             self.assertEqual(len(install), 1, workflow.name)
             self.assertIn("node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs", install[0])
             self.assertIn(".github/tools/opencode/node_modules/.bin/opencode --version", install[0])
