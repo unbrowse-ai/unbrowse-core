@@ -125,9 +125,8 @@ jobs:
             node .github/scripts/npm-preflight.mjs "$VERSION"
           fi
       # Public only with the bar met (UNB-208, AGENTS.md "Tests, requirements and the merge scorecard"): 90% line
-      # coverage in every gated part, the whole task bank on this tree with no task lost from the last promotion,
-      # no confident wrong answer and no fewer passes than the floor, and the bench on the top 1,000 sites (gate-1k.yml,
-      # UNB-307) with no fewer right and no higher confidently wrong rate than its floor, every task measured. A tag stops here when it isn't met, each rule
+      # coverage in every gated part, and the whole task bank on this tree with no task lost from the last promotion,
+      # no confident wrong answer and no fewer passes than the floor. A tag stops here when it isn't met, each rule
       # named. A dry run reads the gate and goes on; staging and release branches don't reach public, so they skip it.
       - name: The promotion gate
         if: steps.next.outputs.version != '' && (steps.next.outputs.channel == 'production' || inputs.dry_run == true)
