@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mcp_check  # noqa: E402
@@ -54,6 +55,18 @@ for a in "$@"; do case $a in --screenshot=*) printf '\211PNG\r\n\032\nfake' > "$
 
 
 class McpCheckTest(unittest.TestCase):
+    def test_data_url_screenshots_the_reply_from_the_live_call(self):
+        journey = json.loads(Path(__file__).with_name("mcp-journey.json").read_text())
+        step = next(step for step in journey["steps"] if step["id"] == "do-data-url")
+        step = dict(step, n=1, answer='{"result":{"data":{"text":"User-agent: *"}}}')
+        with tempfile.TemporaryDirectory() as tmp:
+            shots = Path(tmp)
+            with patch.object(mcp_check, "chrome_shot", return_value=True) as shot:
+                _, source, _ = mcp_check.shoot(None, "chrome", shots, step, {})
+            self.assertEqual(source, "the reply, drawn")
+            self.assertEqual(shot.call_args.args[1], (shots / ".01.html").as_uri())
+            self.assertIn("User-agent: *", (shots / ".01.html").read_text())
+
     def run_check(self, fault="", journey=None):
         tmp = Path(tempfile.mkdtemp())
         (tmp / "server.py").write_text(SERVER)
