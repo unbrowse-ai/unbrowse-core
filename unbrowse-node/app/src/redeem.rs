@@ -219,14 +219,26 @@ impl Visit<'_> {
 /// transport for the check, the solver answers it, and the redemption this node learned for the site is sent with
 /// the token. What the site set in answer is the pass. Nothing, when the node has learned no redemption for the site
 /// or has no solver: the wall is met by the next source, or stands.
-pub fn clearer(host: String) -> Clearer {
+pub fn clearer(host: String, browser: bool) -> Clearer {
     Box::new(move |wall| {
         let site = unbrowse_learn::identity::site_of(&host);
         let kept = load(&site);
         let solver = crate::solver::configured();
-        if kept.is_empty() || solver.is_none() {
-            return None;
-        }
+        solver.as_ref()?;
+        // With no redemption that earns the pass, the check is met in the node's own browser where the call may open it.
+        let mut in_browser = |url: &str| -> Option<Cleared> {
+            match crate::challenge::solve_in_the_nodes_browser(url) {
+                Ok((line, cookies)) => {
+                    eprintln!("   [redeem] {site}: met in the node's browser: {line}");
+                    let earns = load(&site).first().map(|r| r.earns.clone()).unwrap_or_default();
+                    Some(in_the_browser(cookies, &earns, now()))
+                }
+                Err(e) => {
+                    eprintln!("   [redeem] {site}: not met in the node's browser: {e}");
+                    None
+                }
+            }
+        };
         let net = match unbrowse_learn::http::ChromeFetch::new() {
             Ok(n) => n,
             Err(e) => {
@@ -237,14 +249,35 @@ pub fn clearer(host: String) -> Clearer {
         // The browser the site's calls are shaped to (the jar's sample): the pass is bound to the client that earns it.
         let sample: Value = std::fs::read(unbrowse_learn::client::fingerprint_path(&store::jars_dir(), &host)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut net = if sample.is_null() { net } else { net.as_sampled(&sample) };
-        clear_with(wall, &kept, &mut net, &mut |check| solver.as_ref()?.token_for(check).map_err(|e| eprintln!("   [redeem] {site}: no token: {e}")).ok())
+        let browse: Option<&mut dyn FnMut(&str) -> Option<Cleared>> = if browser { Some(&mut in_browser) } else { None };
+        clear_with(wall, &kept, &mut net, &mut |check| solver.as_ref()?.token_for(check).map_err(|e| eprintln!("   [redeem] {site}: no token: {e}")).ok(), browse)
     })
 }
 
+fn now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
+}
+
+/// The pass a solve in the node's browser earned: the site's cookies there, and the life of the ones a redemption
+/// earns (`earns`, the soonest to run out), when the solve kept one and the browser said when they run out.
+fn in_the_browser(cookies: Vec<(String, String, Option<f64>)>, earns: &[String], now: f64) -> Cleared {
+    let ttl = cookies.iter().filter(|(n, _, _)| earns.contains(n)).filter_map(|(_, _, e)| *e).map(|e| (e - now).max(0.0) as u64).min();
+    Cleared { browser: true, cookies: cookies.into_iter().map(|(n, v, _)| (n, v)).collect(), ttl, bound_to: None, by: Some(Source::Solver) }
+}
+
 /// [`clearer`]'s work over `net`, with `token` answering a check: the wall's page read for the check, each redemption
-/// tried with the token until the site sets what one earned before.
-pub fn clear_with(wall: &Wall, kept: &[Redemption], net: &mut dyn Fetch, token: &mut dyn FnMut(&crate::solver::Check) -> Option<String>) -> Option<Cleared> {
+/// tried with the token until the site sets what one earned before; and, where none earns it and `in_browser` is
+/// given, the check met there instead.
+pub fn clear_with(wall: &Wall, kept: &[Redemption], net: &mut dyn Fetch, token: &mut dyn FnMut(&crate::solver::Check) -> Option<String>, in_browser: Option<&mut dyn FnMut(&str) -> Option<Cleared>>) -> Option<Cleared> {
     let Wall::Check { url } = wall else { return None };
+    if let Some(pass) = (!kept.is_empty()).then(|| redeemed(url, kept, net, token)).flatten() {
+        return Some(pass);
+    }
+    in_browser.and_then(|meet| meet(url))
+}
+
+/// The pass a kept redemption earns for the check at `url`, over `net`.
+fn redeemed(url: &str, kept: &[Redemption], net: &mut dyn Fetch, token: &mut dyn FnMut(&crate::solver::Check) -> Option<String>) -> Option<Cleared> {
     let start = Url::parse(url).ok()?;
     let mut visit = Visit { net, jar: BTreeMap::new(), ages: HashMap::new() };
     let (check, at) = visit.find(&start)?;
@@ -264,7 +297,7 @@ pub fn clear_with(wall: &Wall, kept: &[Redemption], net: &mut dyn Fetch, token: 
             continue;
         }
         let ttl = r.earns.iter().filter_map(|e| visit.ages.get(e)).min().copied();
-        return Some(Cleared { cookies: visit.jar.clone(), ttl, bound_to: None, by: Some(Source::Solver) });
+        return Some(Cleared { browser: false, cookies: visit.jar.clone(), ttl, bound_to: None, by: Some(Source::Solver) });
     }
     None
 }
