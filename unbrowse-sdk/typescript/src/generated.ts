@@ -695,6 +695,7 @@ export type Settings = {
   passkeys: boolean;
   passkeys_never: string[];
   chain: string;
+  chain_chosen: boolean;
   max_fetch_usdc: number;
   deposit_floor_usdc: number;
   coin_dev_buy_bps: number;
@@ -1518,6 +1519,7 @@ export interface OwnerCommandTypes {
         passkeys?: boolean;
         passkeys_never?: string[];
         chain?: string;
+        chain_chosen?: boolean;
         max_fetch_usdc?: number;
         deposit_floor_usdc?: number;
         coin_dev_buy_bps?: number;
