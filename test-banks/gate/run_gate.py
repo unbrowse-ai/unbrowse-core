@@ -123,6 +123,8 @@ def warm_browser(calls):
         tool, said = c.get("tool", ""), c.get("said") or reply_says(c.get("result") or "")
         if tool.endswith("unbrowse_browse"):
             why.append("drove the page with unbrowse_browse")
+        elif tool.endswith("unbrowse_call") and said["browser"]:
+            why.append("unbrowse_call answered with browser: true")
         elif tool.endswith("unbrowse_do") and not c.get("is_error"):
             hows = said["how"]
             if any(h != "called" for h in hows):
