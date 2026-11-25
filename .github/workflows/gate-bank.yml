@@ -232,7 +232,7 @@ jobs:
           rm -rf unbrowse-node unbrowse-browser
           mv node-ref/unbrowse-node node-ref/unbrowse-browser .
           rm -rf node-ref
-          echo "the node and its browser are $NODE_REF's; the bench is $(git rev-parse --short HEAD)'s"
+          echo "the node's code and its browser are $NODE_REF's; the bench is $(git rev-parse --short HEAD)'s"
         env:
           NODE_REF: ${{ inputs.node_ref }}
       # A shard started again keeps what an earlier run of the same tree's same shard finished (run_gate.py resumes:
@@ -390,10 +390,8 @@ jobs:
           wait
 
       - name: Write the judges' runs
-        env:
-          RUNS: ${{ env.GATE }}/runs
         run: |
-          n=$(python3 -I test-banks/gate/run_gate.py judges --dir "$RUNS" --claude "$CLAUDE_BIN")
+          n=$(python3 -I test-banks/gate/run_gate.py judges --dir "$GATE/runs" --claude "$CLAUDE_BIN")
           echo "$n answer(s) to judge"
 
       - name: The judges
@@ -465,10 +463,8 @@ jobs:
 
       - name: Write the judges' runs, again
         if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
-        env:
-          RUNS: ${{ env.GATE }}/again
         run: |
-          n=$(python3 -I test-banks/gate/run_gate.py judges --dir "$RUNS" --claude "$CLAUDE_BIN")
+          n=$(python3 -I test-banks/gate/run_gate.py judges --dir "$GATE/again" --claude "$CLAUDE_BIN")
           echo "$n answer(s) to judge"
 
       - name: The judges, again

@@ -618,6 +618,10 @@ NOT_MEASURED = ("infra", "error")
 # Outcomes the judge read an answer for: the confidently wrong rate's denominator.
 ANSWERED = ("right", "confidently_wrong", "unfinished", "warm_browsed")
 OUTCOMES = ANSWERED + ("set_aside", "honest_fail") + NOT_MEASURED
+# The verdict line's order, the slice's ("right N, set aside N, confidently wrong N, honest fail N, error N"): the
+# dashboard's parseVerdict reads it by that shape.
+COUNTED_IN_ORDER = ("right", "set_aside", "confidently_wrong", "honest_fail", "error", "unfinished", "warm_browsed",
+                    "infra")
 
 
 def top1k_ids(cases):
@@ -643,7 +647,7 @@ def load_attempts(path):
 def top1k_counts(final):
     """{outcome: n} over each task's last verdict, with `answered` and `not_measured` (an outcome nobody knows counts as
     not measured, never as a pass)."""
-    stats = {k: 0 for k in OUTCOMES}
+    stats = {k: 0 for k in COUNTED_IN_ORDER}
     for out in final.values():
         stats[out if out in stats else "error"] += 1
     stats["answered"] = sum(stats[k] for k in ANSWERED)
