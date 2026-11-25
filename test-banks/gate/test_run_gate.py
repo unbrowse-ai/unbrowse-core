@@ -585,6 +585,18 @@ class Phases(unittest.TestCase):
         self.assertFalse(any("vault:new:" in a for a in plain))
         self.assertTrue(any("Never log in, create accounts" in a for a in plain))
 
+    def test_the_warm_client_is_told_to_replay_the_full_task_without_a_browser(self):
+        class A:
+            model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
+        cold = " ".join(run_gate.client_argv(A(), TASK, "mcp.json"))
+        warm = " ".join(run_gate.client_argv(A(), dict(TASK, phase="warm"), "mcp.json"))
+        self.assertIn("full Task text as goal", cold)
+        self.assertIn("full Task text as goal", warm)
+        self.assertIn('browser: "never"', warm)
+        self.assertIn("collect the same ask", warm)
+        self.assertNotIn("If it offers a browser", warm)
+        self.assertNotIn('browser: "never"', cold)
+
     def test_a_bot_check_is_passed_through_the_node_before_it_is_a_gate(self):
         # Lewis, 25 Nov 2026: "figure out how to solve the captcha and blockers"; "wire it in". The node's own tool for
         # a check a person could pass by eye is unbrowse_challenge; the slice's agent uses it, as the browse tool tells

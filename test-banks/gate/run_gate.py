@@ -86,6 +86,20 @@ with open(os.path.join(HERE, "judge-warm.md")) as _f:
 with open(os.path.join(HERE, "judge-warm-read.md")) as _f:
     JUDGE_WARM_READ = _f.read()
 TOP1K = os.path.join(os.path.dirname(HERE), "popular-sites", "top-1000.json")
+COLD_RULES = (
+    '- If the tool offers a one-call path, start with the Start page as url and the full Task text as goal. '
+    'If it offers a browser, use the site\'s own search, filters and pagination.\n'
+    '- If a bot check or CAPTCHA stops you, pass it through the node itself using unbrowse_challenge until it '
+    'no longer asks, then go on. Report a gate only when the node could not pass it. Never get around a paywall or a login.'
+)
+WARM_RULES = (
+    '- This warm task measures replay of a route learned by the preceding task on this node. '
+    'Start with unbrowse_do using the Start page as url, the full Task text as goal, and browser: "never". '
+    'If the node is still working, collect the same ask by its ID.\n'
+    '- Use the order and fields of the site records returned by replay. Use the saved route for any additional '
+    'fields you need. Keep the requested search values in any follow-up calls. Do not open a browser to confirm the '
+    'results or learn the route again. If replay does not supply the requested data, report the failure and its evidence.'
+)
 SYSTEM = ("You are a careful web research agent in a benchmark. Follow the user's rules exactly and end "
           "with the requested JSON block. If three attempts to access the same site fail with DNS, "
           "connection, or request-timeout errors, stop retrying that site. Changing its path, country, "
@@ -297,8 +311,12 @@ def twin_outcome(res, cold):
 
 
 def client_argv(args, task, mcp):
-    prompt = (PROMPT_AUTHED if task.get("phase") == "authed" else PROMPT).format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
-                           today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps)
+    phase = task.get("phase")
+    prompt = (PROMPT_AUTHED if phase == "authed" else PROMPT).format(
+        task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
+        today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps,
+        phase_rules=WARM_RULES if phase == "warm" else COLD_RULES,
+    )
     return claude_cmd(args, prompt, SYSTEM, args.model, mcp=mcp)[1:]
 
 
