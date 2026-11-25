@@ -6,7 +6,11 @@ answers in the same shape either way (a `result` object with `result`, `total_co
 same lines streaming, tool calls included), so every reader of it (`qa/costs.py`, `qa/tool_choice.py`,
 `qa/skill_trigger.py`, `test-banks/gate/run_gate.py`, the workflows' `jq`, the dashboards) is unchanged.
 
-    AGENT_CLI=claude    (default) exec the pinned Claude CLI with the argv untouched: nothing changes.
+    AGENT_CLI=claude    (default) try the pinned Claude CLI with the argv untouched. When its answer is the
+                        account refusing — a short `is_error` that spent no tokens and names a weekly limit, a
+                        credit balance or usage credits, or those words with no JSON — the same argv runs through
+                        opencode on AGENT_MODEL (or DEFAULT_MODEL). A real answer, and a real error that spent
+                        tokens, stays Claude's. The log names the refusal and the model opencode runs.
     AGENT_CLI=opencode  run the same job through `opencode run`, with the things the Claude CLI takes as flags but
                         opencode has none for enforced here instead, because dropping them would loosen a check:
 
@@ -219,11 +223,45 @@ def mcp_servers(args: dict) -> dict:
         raise SystemExit(f"agent_cli: --mcp-config {args['mcp']} is not an MCP config ({e})")
 
 
+def name_each_server_tool(args: dict, servers: dict) -> None:
+    """A server prefix in the allow list becomes each tool that server lists.
+
+    Claude's `mcp__unbrowse` means that server's tools. opencode 2.4.1 stores the prefix as the action `unbrowse_*`.
+    With nothing denied after it, the tools are offered (tool choice on PR agent checks 45572219035 called
+    `unbrowse_do`). Once that closed set also denies the shell and the skill, the same prefix offers nothing: the
+    gate's clients on that run said no unbrowse tool was exposed, while the QA job, which names each tool, called
+    the node. An exact action is what that QA job allows. A prefix whose server lists nothing stays a prefix, and
+    the log says so.
+    """
+    allowed = args.get("allowed")
+    if not allowed or not servers:
+        return
+    said: list[str] = []
+    by_server: dict[str, list[str]] = {}
+    for name in mcp_tools(servers, said):
+        parts = name.split("__")
+        if len(parts) >= 3:
+            by_server.setdefault(parts[1], []).append(name)
+    out: list[str] = []
+    for tool in allowed:
+        bare = tool.partition("(")[0].strip()
+        parts = bare.lower().split("__")
+        if bare.lower().startswith("mcp__") and len(parts) == 2:
+            found = by_server.get(parts[1])
+            if found:
+                out.extend(found)
+                continue
+            print(f"::warning::agent_cli: {bare} listed no tools; the prefix stands", file=sys.stderr, flush=True)
+        out.append(tool)
+    args["allowed"] = out
+
+
 def opencode_config(args: dict, servers: dict) -> str:
     """The config this run needs, in a folder of its own, handed to the child as `OPENCODE_CONFIG`. Runs side by side
     share the checkout they run in, so a config written there is another run's, or gone once the run that wrote it
     ends (the gate's slice runs three clients at once: they came up with no MCP tool at all, PR agent checks
     45328727914). The checkout's own `opencode.json`, if it has one, is still read by the child as its project config."""
+    name_each_server_tool(args, servers)
     cfg: dict = {"update": "disable", "snapshots": False, "formatter": False}
     cfg["mcp"] = {"servers": {
         name: {"type": "local", "command": [d["command"], *d.get("args", [])],
@@ -500,6 +538,115 @@ def release(lock) -> None:
         lock.close()
 
 
+# The account's own sentence, not a task that failed. A long answer that happens to quote one of these is not it.
+REFUSAL_PHRASES = ("weekly limit", "credit balance", "usage credits")
+REFUSAL_CHARS = 400
+
+
+def _tokens(value) -> int:
+    """Every numeric usage field, however nested. A bool is not a token count."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, dict):
+        return sum(_tokens(v) for v in value.values())
+    if isinstance(value, list):
+        return sum(_tokens(v) for v in value)
+    return 0
+
+
+def _result_event(stdout: str) -> dict | None:
+    """The last `type: result` event: one JSON line, or the whole stdout when that is the one object."""
+    last = None
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            last = event
+    if last is not None:
+        return last
+    text = (stdout or "").strip()
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            event = json.loads(text)
+        except ValueError:
+            return None
+        if isinstance(event, dict) and event.get("type") == "result":
+            return event
+    return None
+
+
+def _account_sentence(text: str) -> str | None:
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if not stripped or len(stripped) > REFUSAL_CHARS:
+        return None
+    low = stripped.lower()
+    if any(phrase in low for phrase in REFUSAL_PHRASES):
+        return stripped
+    return None
+
+
+def account_refused(stdout: str, stderr: str) -> str | None:
+    """The account refusing, or None when Claude answered.
+
+    A result event decides it: only a short `is_error` that spent no tokens and names a weekly limit, a credit
+    balance or usage credits. Usage missing counts as nothing spent. A result that is not that is Claude's, even
+    when stderr says the words. With no result JSON, the whole reply has to be that short sentence.
+    """
+    event = _result_event(stdout)
+    if event is not None:
+        if event.get("is_error") is not True or _tokens(event.get("usage")) != 0:
+            return None
+        return _account_sentence(event.get("result"))
+    return _account_sentence((stdout or "") + (stderr or ""))
+
+
+def run_claude(argv: list[str]) -> int:
+    """Claude Code, argv untouched. A refusal of the account runs the same argv through opencode."""
+    real = claude_bin()
+    if not os.access(real, os.X_OK):
+        print(f"agent_cli: {real} is not there (set CLAUDE_BIN, or AGENT_CLI=opencode)", file=sys.stderr)
+        return 127
+    child = subprocess.run([real, *argv], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    reason = account_refused(child.stdout, child.stderr)
+    if reason is None:
+        sys.stdout.write(child.stdout)
+        sys.stderr.write(child.stderr)
+        return child.returncode
+    try:
+        args = parse(argv)
+        model, _notes = pick_model(args["model"], os.environ)
+    except Refused as e:
+        print(f"::error::agent_cli: refused: {e}", file=sys.stderr)
+        return 2
+    except SystemExit as e:
+        # The job cannot run on opencode (a flag it has no mapping for). The refusal stands.
+        if e.code:
+            print(e.code, file=sys.stderr)
+        sys.stdout.write(child.stdout)
+        sys.stderr.write(child.stderr)
+        return child.returncode or 1
+    print(f"::warning::agent_cli: Claude Code refused ({reason}): opencode runs {model}", file=sys.stderr, flush=True)
+    if not shutil.which("opencode"):
+        print("agent_cli: no `opencode` on PATH, so the refusal stands", file=sys.stderr)
+        sys.stdout.write(child.stdout)
+        sys.stderr.write(child.stderr)
+        return child.returncode or 1
+    try:
+        return run_opencode(args, os.getcwd())
+    except Refused as e:
+        print(f"::error::agent_cli: refused: {e}", file=sys.stderr)
+        return 2
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] == ["--which-model"]:
         # For a workflow that runs opencode itself (opencode-review.yml): the same choice and the same refusal.
@@ -512,11 +659,7 @@ def main(argv: list[str]) -> int:
         print(model)
         return 0
     if (os.environ.get("AGENT_CLI") or "claude") == "claude":
-        real = claude_bin()
-        if not os.access(real, os.X_OK):
-            print(f"agent_cli: {real} is not there (set CLAUDE_BIN, or AGENT_CLI=opencode)", file=sys.stderr)
-            return 127
-        os.execv(real, [real, *argv])
+        return run_claude(argv)
     args = parse(argv)
     # The caller's directory, not GITHUB_WORKSPACE: the skill sessions cd into a project of their own before asking,
     # and the config and the child belong where the caller stands.
