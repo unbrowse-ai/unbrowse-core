@@ -232,6 +232,9 @@ jobs:
           rm -rf unbrowse-node unbrowse-browser
           mv node-ref/unbrowse-node node-ref/unbrowse-browser .
           rm -rf node-ref
+          if [ "$NODE_REF" = v13.18.1 ]; then
+            echo "SCRATCH_SETTINGS_VERSION=2" >> "$GITHUB_ENV"
+          fi
           echo "the node's code and its browser are $NODE_REF's; the bench is $(git rev-parse --short HEAD)'s"
         env:
           NODE_REF: ${{ inputs.node_ref }}

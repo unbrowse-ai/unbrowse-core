@@ -809,6 +809,25 @@ class RunAgain(Fixture):
             run_gate.main(["left", "--out", str(self.out), "--bank", self.sites])
         self.assertEqual(plain.getvalue().strip(), "0", "without --again a finished task is not run")
 
+    def test_the_promoted_node_gets_its_scratch_settings_version(self):
+        import subprocess
+        import yaml
+        workflow = HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml"
+        steps = yaml.safe_load(workflow.read_text())["jobs"]["bank"]["steps"]
+        prepare = next(step for step in steps if step.get("name") == "Build the node of node_ref")
+        for ref, expected in [("v13.18.1", "SCRATCH_SETTINGS_VERSION=2"), ("staging", "")]:
+            with self.subTest(ref=ref), tempfile.TemporaryDirectory() as directory:
+                temp = pathlib.Path(directory)
+                for project in ("unbrowse-node", "unbrowse-browser"):
+                    (temp / "node-ref" / project).mkdir(parents=True)
+                env_file = temp / "github-env"
+                env_file.touch()
+                subprocess.run(["sh", "-ec", prepare["run"]], cwd=temp,
+                               env={**os.environ, "NODE_REF": ref, "GITHUB_ENV": str(env_file),
+                                    "GIT_DIR": subprocess.check_output(["git", "rev-parse", "--absolute-git-dir"], cwd=HERE, text=True).strip()}, check=True,
+                               stdout=subprocess.DEVNULL)
+                self.assertEqual(env_file.read_text().strip(), expected)
+
     def test_the_workflow_runs_again_on_fresh_nodes_and_collects_both_runs(self):
         import yaml
         wf = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())

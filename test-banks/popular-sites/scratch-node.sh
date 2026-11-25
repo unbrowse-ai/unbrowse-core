@@ -52,6 +52,11 @@ node=${NODE:-${CARGO_TARGET_DIR:-$root/unbrowse-node/target}/debug/unbrowse-node
 program=${BROWSER_PROGRAM:-${CARGO_TARGET_DIR:-$root/unbrowse-browser/cli/target}/debug/agent-browser}
 port=${PORT:-17810}
 headed=${ALLOW_HEADED:-0}
+settings_version=${SCRATCH_SETTINGS_VERSION:-5}
+case "$settings_version" in
+  2|5) ;;
+  *) refuse "unsupported scratch settings version: $settings_version" ;;
+esac
 
 # Nothing below may reach the owner's node or their keys, so all of it is checked before anything is written.
 case "$node" in
@@ -134,7 +139,7 @@ in_scratch() {
 # migrated from the first, and version 4 turns `accept_bearer` off, so the bank's bearer token would be refused.
 settings() {
   cat > "$home/settings.json" <<JSON
-{"v":5,"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":$port,"storage_gb":1.0,
+{"v":$settings_version,"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":$port,"storage_gb":1.0,
  "excluded":[],"share_routes":"off","share_notice_seen":true,"private_network":${PRIVATE_NETWORK:-false},"terms_accepted":"2026-10-29",
  "peer_network":false,"light":true,"auto_update":false,"fetch_browser":$1,"headless_only":$([ "$headed" = 1 ] && echo false || echo true),"passkeys":false,"passkeys_never":[],"max_fetch_usdc":0,"accept_bearer":true}
 JSON
@@ -233,9 +238,12 @@ printf '{"path": "%s"}\n' "$dir/guard-chrome" > "$home/browser.json"
 settings false
 start
 wait_for
-# `agent new` names the agent's number and no longer prints its key; `agent token <n>` prints it.
-agent=$(in_scratch "$node" agent new bank 2>/dev/null | sed -n 's/.* agent token \([0-9][0-9]*\).*/\1/p' | head -n 1)
-[ -n "$agent" ] && in_scratch "$node" agent token "$agent" < /dev/null 2>/dev/null | grep -o 'unb_[A-Za-z0-9_.-]*' | head -n 1 > "$dir/token"
+if [ "$settings_version" = 2 ]; then
+  in_scratch "$node" agent new bank 2>/dev/null | grep -o 'unb_[A-Za-z0-9_.-]*' | head -n 1 > "$dir/token"
+else
+  agent=$(in_scratch "$node" agent new bank 2>/dev/null | sed -n 's/.* agent token \([0-9][0-9]*\).*/\1/p' | head -n 1)
+  [ -n "$agent" ] && in_scratch "$node" agent token "$agent" < /dev/null 2>/dev/null | grep -o 'unb_[A-Za-z0-9_.-]*' | head -n 1 > "$dir/token"
+fi
 chmod 600 "$dir/token"
 [ -s "$dir/token" ] || { echo "couldn't make an agent key" >&2; exit 1; }
 echo "scratch node on 127.0.0.1:$port, browsing through $chrome"
