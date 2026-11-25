@@ -1136,4 +1136,18 @@ mod tests {
         assert_eq!(markup_records(list).unwrap()["records"][1]["name"], "jar");
         assert!(markup_records(r#"<?xml version="1.0"?><rss><channel><title>nothing - News</title></channel></rss>"#).is_none());
     }
+
+    /// An answer that is only a pointer to a page names that page; one with a second address, a long value or anything
+    /// structured carries more than a pointer, and names none.
+    #[test]
+    fn an_answer_that_only_points_to_a_page_names_it() {
+        let p = |v: Value| pointer_url(&v);
+        assert_eq!(p(serde_json::json!({ "rgv587_flag": "sm", "url": "https://deny.example/t.html?action=deny" })).as_deref(), Some("https://deny.example/t.html?action=deny"));
+        assert_eq!(p(serde_json::json!({ "go": "http://a.example/", "n": 3, "ok": true, "x": null })).as_deref(), Some("http://a.example/"));
+        assert!(p(serde_json::json!({ "a": "https://a.example/", "b": "https://b.example/" })).is_none(), "two addresses");
+        assert!(p(serde_json::json!({ "url": "https://a.example/", "why": "a sentence longer than any short word or flag would be" })).is_none(), "a long value");
+        assert!(p(serde_json::json!({ "url": "https://a.example/", "items": [] })).is_none(), "something structured");
+        assert!(p(serde_json::json!({ "flag": "sm" })).is_none() && p(serde_json::json!({})).is_none() && p(serde_json::json!([1])).is_none(), "no address");
+        assert!(p(serde_json::json!({ "a": 1, "b": 2, "c": 3, "d": 4, "url": "https://a.example/" })).is_none(), "too many members");
+    }
 }
