@@ -240,6 +240,7 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
         lines = "\\n".join(json.dumps(e).replace('"', '\\"') for e in events)
         body = (f'python3 -c \'import json, sys; json.dump(sys.argv[1:], open("{argv}", "w"))\' "$@"\n'
                 f'pwd > "{cwd}"\nprintf "%s" "$HOME" > "{home}"\n'
+                f'printf "%s" "${{OPENCODE_DISABLE_PROJECT_CONFIG:-}}" > "{d / "project-config-disabled.txt"}"\n'
                 f'cfg="${{OPENCODE_CONFIG:-opencode.json}}"; [ -f "$cfg" ] && cp "$cfg" "{config}"\n'
                 f'printf "{lines}\\n"\nexit {exit_code}\n')
         return fake(d, "opencode", body)
@@ -457,20 +458,24 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(os.path.realpath((d / "cwd.txt").read_text().strip()), os.path.realpath(d))
             self.assertTrue((d / "config.json").exists(), "the child was handed the run's config")
 
-    def test_strict_mcp_config_gives_the_child_a_home_of_its_own(self):
+    def test_strict_mcp_config_isolates_home_and_disables_project_config_discovery(self):
         """--strict-mcp-config means only the servers given: the global config's servers, skills and plugins must not
         leak in, so the child runs under a home of its own. Without the flag the caller's home is kept."""
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
             self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
-            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--strict-mcp-config"], cwd=d)
+            env = dict(self.env(d), OPENCODE_DISABLE_PROJECT_CONFIG="0")
+            got = run(env, ["-p", "x", "--output-format", "json", "--strict-mcp-config", "--setting-sources", "project"], cwd=d)
             self.assertEqual(got.returncode, 0, got.stderr)
             home = (d / "home.txt").read_text()
             self.assertNotEqual(home, os.environ["HOME"])
             self.assertFalse(pathlib.Path(home).exists(), "the scratch home is taken away again")
-            got = run(self.env(d), ["-p", "x", "--output-format", "json"], cwd=d)
+            disabled = d / "project-config-disabled.txt"
+            self.assertEqual(disabled.read_text(), "1")
+            got = run(env, ["-p", "x", "--output-format", "json"], cwd=d)
             self.assertEqual(got.returncode, 0, got.stderr)
             self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
+            self.assertEqual(disabled.read_text(), "0")
 
     def test_runs_side_by_side_on_a_cold_store_all_start(self):
         """opencode 2.4.1 sets up its data store on its first start; a second start on the same cold store meanwhile
