@@ -819,12 +819,17 @@ class RunAgain(Fixture):
         self.assertIn("env.SCOPE == 'top1k'", again["if"])
         start = steps[names.index("Start the scratch nodes again and write the clients' runs")]
         self.assertIn('start-rounds.sh "$GATE/again" a 18810 --again "$GATE/again.ids"', start["run"])
-        for name in ("The clients, again", "The judges, again", "Write the judges' runs, again"):
+        for name in ("The clients, again", "The judges, again"):
             st = steps[names.index(name)]
             self.assertIn("steps.again.outputs.n > 0", st["if"], name)
             self.assertTrue(st["env"]["RUNS"].endswith("/again"), name)
             first = steps[names.index(name.replace(", again", ""))]
             self.assertEqual(st["run"], first["run"], f"{name} runs as the first run does")
+        # Writing the judges' runs holds no env: a step that names $CLAUDE_BIN with an env must carry the key
+        # (test_agent_switch), and only the steps that exec the model may (test_workflow_security).
+        write = steps[names.index("Write the judges' runs, again")]
+        self.assertIn("steps.again.outputs.n > 0", write["if"])
+        self.assertEqual(write["run"], steps[names.index("Write the judges' runs")]["run"].replace("$GATE/runs", "$GATE/again"))
         self.assertEqual(steps[names.index("The clients, again")]["env"]["NODES"], "a")
         collect = steps[names.index("Collect the verdicts of the run again")]
         self.assertIn('collect --dir "$GATE/again" --out "$GATE/results.jsonl"', collect["run"])

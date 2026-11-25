@@ -7,6 +7,7 @@ Run: python3 -m unittest discover -s .github/scripts/test -p 'test_promotion_gat
 import importlib.util
 import io
 import json
+import re
 import pathlib
 import tempfile
 import unittest
@@ -860,6 +861,16 @@ class TheBenchCommands(unittest.TestCase):
         self.assertEqual(code, 1, text)
         self.assertIn("REFUSE bench: 1 right is below the floor's 2", text)
         self.assertEqual([r["id"] for r in json.loads((self.dir / "rereads.json").read_text())], ["top1k:a#warm"])
+
+    def test_the_verdict_line_reads_as_the_dashboard_reads_a_bank_verdict(self):
+        """unbrowse-dashboard's parseVerdict finds the line by `right N, set aside N` and the tasks by `(N tasks`."""
+        sites, results, meta = self.files("sites.json", "results.jsonl", "meta.json")
+        _, text = self.run_gate("check", "--top1k-only", "--top1k-results", results, "--top1k-meta", meta,
+                                "--top1k-sites", sites)
+        line = next((ln for ln in text.splitlines() if re.search(r"\bright \d+, set aside \d+", ln)), None)
+        self.assertIsNotNone(line, text)
+        self.assertRegex(line, r"right 2, set aside 1, confidently wrong 0, honest fail 1, error 0\b")
+        self.assertRegex(text, r"\(4 tasks")
 
     def test_no_results_at_all_is_unmeasured(self):
         sites, meta = self.files("sites.json", "meta.json")
