@@ -941,6 +941,7 @@ pub const Settings = struct {
     passkeys: bool = false,
     passkeys_never: []const []const u8 = &.{},
     chain: []const u8 = "",
+    chain_chosen: bool = false,
     max_fetch_usdc: f64 = 0,
     deposit_floor_usdc: f64 = 0,
     coin_dev_buy_bps: f64 = 0,
