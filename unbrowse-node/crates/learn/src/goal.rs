@@ -77,6 +77,27 @@ pub fn fields(goal: &str) -> Vec<Field> {
     out
 }
 
+/// Whether a goal asks for one thing (`get the price of a coin`, `get a crate's details`) rather than a list (`search
+/// stories`, `list open markets`): it never asks for a list or for all of something.
+pub fn wants_one(goal: &str) -> bool {
+    let words: Vec<String> = goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
+    let lists = ["search", "list", "find", "browse", "compare", "show", "all", "every", "each"];
+    // A goal that asks for several of something names it up front (`flights from Singapore to Tokyo`), even where the
+    // caller left out a list's verb. It was read as a goal for one thing, so the page's own last piece
+    // (`showfarefirst` at `/flights/showfarefirst`) was taken for the thing it names and the streamed answer rejected
+    // for never saying it. The head word is the first that isn't an article or a verb of asking; the endings that look
+    // plural and are not (`status`, `analysis`, `gas`, `chaos`) and a number's pieces are left out.
+    let lead = ["the", "a", "an", "me", "please", "get", "read", "give", "fetch", "retrieve", "check", "look", "for"];
+    let plural = |w: &str| {
+        w.chars().count() >= 4
+            && w.ends_with('s')
+            && !["ss", "us", "is", "as", "os"].iter().any(|e| w.ends_with(e))
+            && w.chars().any(|c| c.is_alphabetic())
+    };
+    let head = words.iter().find(|w| !lead.contains(&w.as_str()));
+    !words.iter().any(|w| lists.contains(&w.as_str())) && !head.is_some_and(|w| plural(w))
+}
+
 /// The shape a field's word names. The word, not a site: what a price, a link or a date looks like is the same
 /// everywhere.
 /// The words that say a number is what a thing costs, in a goal's own words and in a key's: one list for both, so
@@ -167,6 +188,41 @@ pub fn holding(answer: &Value, fields: &[Field], asked: &[String]) -> Holding {
         best = [best, Some(one)].into_iter().flatten().max_by_key(rank);
     }
     best.unwrap_or_else(|| empty(fields))
+}
+
+/// The one thing a page is about, by its address: the last piece of its path (`tt0111161` of `/title/tt0111161/`),
+/// decoded. None for a page at the site's root.
+pub fn thing_of(page: &str) -> Option<String> {
+    let page = url::Url::parse(page).ok()?;
+    let piece = page.path_segments()?.rfind(|p| !p.is_empty())?;
+    Some(percent_encoding::percent_decode_str(piece).decode_utf8_lossy().into_owned())
+}
+
+/// What the record of the one thing a goal asks about holds of `fields`: a record anywhere in the answer that names the
+/// thing (a value of its own equal to `thing`, `id: "tt0111161"`), read as one record ([`held_one`]): its own fields,
+/// never those of a list of other records inside it. A title's rating is its `ratingsSummary`; the ratings of its
+/// featured reviews, listed under it, are theirs. Nothing when no record names the thing.
+pub fn thing_holding(answer: &Value, fields: &[Field], thing: &str) -> Holding {
+    fn naming<'a>(v: &'a Value, thing: &str, depth: usize, out: &mut Vec<&'a Value>) {
+        if depth > 16 || out.len() >= 16 {
+            return;
+        }
+        match v {
+            Value::Object(map) => {
+                if map.values().any(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(thing))) {
+                    out.push(v);
+                }
+                map.values().for_each(|x| naming(x, thing, depth + 1, out));
+            }
+            Value::Array(items) => items.iter().for_each(|x| naming(x, thing, depth + 1, out)),
+            _ => {}
+        }
+    }
+    let mut named = Vec::new();
+    if thing.chars().count() >= 3 {
+        naming(answer, thing, 0, &mut named);
+    }
+    named.into_iter().map(|r| held_one(r, fields, &[])).max_by_key(rank).unwrap_or_else(|| empty(fields))
 }
 
 /// What a page holds of `fields`, read as the replay reads it (`page::read`: `{title, state, text, links}`): its
