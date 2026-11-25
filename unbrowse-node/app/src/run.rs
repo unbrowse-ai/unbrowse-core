@@ -198,8 +198,88 @@ pub(crate) fn held_to_ceiling(reply: &mut serde_json::Value) {
             break;
         }
     }
+    if size(reply) > REPLY_BUDGET {
+        texts_to_ceiling(reply, SAYING);
+    }
     if answers && size(reply) > REPLY_BUDGET {
         eprintln!("reply: {} bytes over the ceiling, none of them an answer's data", size(reply) - REPLY_BUDGET);
+    }
+}
+
+/// What is left over the ceiling once the answers are cut (or in a reply with none: a browse reply's page snapshot),
+/// taken from the reply's longest texts, each keeping its start up to the end of a line, and said in `texts_cut`. A
+/// page snapshot's start is the top of the page, where the first results are; a client that refuses a reply over its
+/// limit hands the agent nothing at all.
+fn texts_to_ceiling(reply: &mut serde_json::Value, saying: usize) {
+    let mut cuts: Vec<Cut> = Vec::new();
+    for _ in 0..8 {
+        let over = size(reply).saturating_sub(REPLY_BUDGET);
+        if over == 0 {
+            break;
+        }
+        let mut longest = (String::new(), 0usize);
+        longest_text(reply, String::new(), &mut longest);
+        let (at, chars) = longest;
+        if chars == 0 {
+            break;
+        }
+        let Some(serde_json::Value::String(s)) = reply.pointer_mut(&at) else { break };
+        // A text's escaped size is at least its characters, so this many fewer characters is at least `over` fewer bytes.
+        let keep = chars.saturating_sub(over + saying);
+        let end = s.char_indices().nth(keep).map(|(i, _)| i).unwrap_or(s.len());
+        let end = s[..end].rfind('\n').filter(|&nl| end - nl < 2048).unwrap_or(end);
+        s.truncate(end);
+        let kept = s.chars().count();
+        match cuts.iter_mut().find(|c| c.at == at) {
+            Some(c) => c.kept = kept,
+            None => cuts.push(Cut { at, kept, total: chars, unit: "chars" }),
+        }
+    }
+    if cuts.is_empty() {
+        return;
+    }
+    let note = format!(
+        "The reply was over the {} KB a reply carries: each text in cuts keeps only its first kept characters (a page's top, where its first results are).",
+        REPLY_BUDGET / 1024
+    );
+    if let Some(o) = reply.as_object_mut() {
+        o.insert("texts_cut".into(), serde_json::json!({ "cuts": cuts, "note": note }));
+    }
+    // The note itself must fit: what it added comes off the same text again.
+    let over = size(reply).saturating_sub(REPLY_BUDGET);
+    if over > 0 {
+        let at = reply["texts_cut"]["cuts"][0]["at"].as_str().unwrap_or_default().to_string();
+        if let Some(serde_json::Value::String(s)) = reply.pointer_mut(&at) {
+            let keep = s.chars().count().saturating_sub(over);
+            let end = s.char_indices().nth(keep).map(|(i, _)| i).unwrap_or(s.len());
+            let end = s[..end].rfind('\n').unwrap_or(end);
+            s.truncate(end);
+            let kept = s.chars().count();
+            reply["texts_cut"]["cuts"][0]["kept"] = serde_json::json!(kept);
+        }
+    }
+}
+
+/// The JSON pointer and length in characters of the longest text in `v`.
+fn longest_text(v: &serde_json::Value, at: String, best: &mut (String, usize)) {
+    match v {
+        serde_json::Value::String(s) => {
+            let n = s.chars().count();
+            if n > best.1 {
+                *best = (at, n);
+            }
+        }
+        serde_json::Value::Object(o) => {
+            for (k, x) in o {
+                longest_text(x, format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")), best);
+            }
+        }
+        serde_json::Value::Array(a) => {
+            for (i, x) in a.iter().enumerate() {
+                longest_text(x, format!("{at}/{i}"), best);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3034,6 +3114,35 @@ mod tests {
         assert_eq!(answer["outcome_from"], "result.truncated");
         assert!(answer["truncated"]["cuts"].as_array().is_some_and(|c| c.iter().any(|c| c["at"] == "/rows" && c["total"] == 2000)), "{}", answer["truncated"]);
         assert_eq!(reply["outcome"], serde_json::Value::Null, "only the answer's own outcome says it");
+    }
+
+    /// A reply whose bulk is no answer's data (a browse reply's page snapshot) is held to the ceiling too: its longest
+    /// text keeps its start, and the cut is said. PR 926's slice, 25 Nov 2026: Carousell's page after a Turnstile was
+    /// handed over as a 61 KB `how: browse` reply, the client refused it ("exceeds maximum allowed tokens"), and the
+    /// agent answered without the links it needed.
+    #[test]
+    fn a_reply_over_the_ceiling_with_no_answer_cuts_its_longest_text() {
+        let lines: Vec<String> = (0..900)
+            .map(|i| format!("- link \"Nintendo Switch listing {i}\" [ref=e{i}] -> https://www.carousell.sg/p/nintendo-switch-{i}/"))
+            .collect();
+        let page = lines.join("\n");
+        assert!(page.len() > 2 * REPLY_BUDGET, "{}", page.len());
+        let mut reply = serde_json::json!({ "how": "browse", "site": "carousell.sg", "page": page, "why": "the page needs clicks",
+            "note": "Drive it with unbrowse_browse." });
+        held_to_ceiling(&mut reply);
+        assert!(size(&reply) <= REPLY_BUDGET, "the reply is {} bytes", size(&reply));
+        let kept = reply["page"].as_str().unwrap();
+        assert!(kept.starts_with(&lines[0]) && kept.contains(&lines[40]), "the page keeps its start: its first results");
+        assert!(page.starts_with(kept.trim_end_matches('\n')) && kept.ends_with(&lines[kept.lines().count() - 1]), "cut at a line's end");
+        let cut = &reply["texts_cut"];
+        assert_eq!(cut["cuts"][0]["at"], "/page", "{cut}");
+        assert_eq!(cut["cuts"][0]["total"], page.chars().count());
+        assert!(cut["note"].as_str().is_some_and(|n| n.contains("32 KB")), "{cut}");
+        assert_eq!((reply["how"].as_str(), reply["why"].as_str()), (Some("browse"), Some("the page needs clicks")), "the rest is as it was");
+        let mut small = serde_json::json!({ "how": "browse", "page": "- heading \"Results\"" });
+        let before = small.clone();
+        held_to_ceiling(&mut small);
+        assert_eq!(small, before, "a reply under the ceiling is untouched");
     }
 
     /// The owner is shown a route's session values, a piece of their value and a form body as they are sent; a body
