@@ -272,6 +272,37 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertLess(rules.index({"action": "shell", "resource": "*", "effect": "deny"}), len(rules))
             self.assertNotIn("--auto", self.argv(d), "a restricted run is not auto-approved")
 
+    def test_a_server_prefix_names_each_tool_the_server_lists(self):
+        """`mcp__unbrowse` is every tool of that server to Claude. opencode 2.4.1 keeps a prefix as `unbrowse_*`,
+        and the gate's clients on PR agent checks 45572219035 (25 Nov 2026) then saw no unbrowse tool once the
+        closed set also denied the shell and the skill. That run's QA job named each tool and called the node.
+        A server that answers tools/list is allowed by those exact names. A prefix with no server keeps the
+        wildcard, and the log says it listed nothing."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            server = d / "mcp.py"
+            server.write_text(
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    if msg.get('id') == 2:\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':2,'result':{'tools':["
+                "{'name':'unbrowse_do'},{'name':'unbrowse_call'}]}}), flush=True)\n"
+            )
+            mcp = d / "mcp.json"
+            mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": sys.executable, "args": [str(server)]}}}))
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--mcp-config", str(mcp),
+                                    "--allowedTools", "mcp__unbrowse,mcp__qa",
+                                    "--disallowedTools", "Bash,Skill"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            rules = json.loads((d / "config.json").read_text())["permissions"]
+            self.assertIn({"action": "unbrowse_unbrowse_do", "resource": "*", "effect": "allow"}, rules)
+            self.assertIn({"action": "unbrowse_unbrowse_call", "resource": "*", "effect": "allow"}, rules)
+            self.assertNotIn({"action": "unbrowse_*", "resource": "*", "effect": "allow"}, rules)
+            self.assertIn({"action": "qa_*", "resource": "*", "effect": "allow"}, rules)
+            self.assertIn("mcp__qa listed no tools", got.stderr)
+
     def test_the_skill_tool_speaks_the_readers_vocabulary(self):
         """skill_trigger.py reads the skill a session opened from Claude's Skill input (`skill`, `command` or
         `name`); opencode's tool is handed `{id: …}`. The stream is the readers' shape either way."""
