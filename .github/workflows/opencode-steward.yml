@@ -198,16 +198,17 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
+      # Both CLIs, lifecycle scripts off and proven before any key: Claude Code is tried first, a refusal runs opencode.
       - name: Install the pinned Claude CLI
-        if: steps.plan.outputs.act == 'true' && vars.AGENT_CLI != 'opencode'
+        if: steps.plan.outputs.act == 'true'
         run: |
-          (cd -P .github/tools/claude-cli && npm ci --ignore-scripts)
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
           .github/tools/claude-cli/node_modules/.bin/claude --version
       - name: Install the pinned opencode CLI
         if: steps.plan.outputs.act == 'true'
         run: |
-          (cd -P .github/tools/opencode && npm ci --ignore-scripts)
+          npm ci --silent --ignore-scripts --prefix .github/tools/opencode
           node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs
           .github/tools/opencode/node_modules/.bin/opencode --version
           echo "$GITHUB_WORKSPACE/.github/tools/opencode/node_modules/.bin" >> "$GITHUB_PATH"

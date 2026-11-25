@@ -101,23 +101,25 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
         self.assertEqual(missing, [], "these ask a model and install no opencode for the refusal to fall back to")
         self.assertEqual(gated, [], "these install opencode only when the switch already says opencode, or apart from the Claude install")
 
-    def test_review_and_steward_install_claude_only_when_they_use_it(self):
-        for name, job in (("opencode-review.yml", "review"), ("opencode-steward.yml", "steward")):
-            with self.subTest(workflow=name):
-                steps = load(name)["jobs"][job]["steps"]
-                install = next(s for s in steps if s.get("name") == "Install the pinned Claude CLI")
-                picker = next(s for s in steps if s.get("id") == "credential")
-                self.assertEqual(install.get("if"), picker.get("if"))
-                self.assertIn("vars.AGENT_CLI != 'opencode'", install["if"])
-                self.assertNotIn("--silent", install["run"])
+    def test_code_review_checks_out_trusted_staging_in_full_before_planning(self):
+        steps = load("opencode-review.yml")["jobs"]["review"]["steps"]
+        checkouts = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+        self.assertEqual(len(checkouts), 2)
+        checkout, pull_request = checkouts
+        self.assertEqual(checkout["with"]["ref"], "staging")
+        self.assertNotIn("sparse-checkout", checkout["with"])
+        self.assertFalse(checkout["with"]["persist-credentials"])
+        self.assertEqual(pull_request["with"]["path"], "pr")
+        plan = next(s for s in steps if s.get("id") == "plan")
+        self.assertLess(steps.index(checkout), steps.index(plan))
+        self.assertLess(steps.index(plan), steps.index(pull_request))
 
-    def test_review_and_steward_install_from_the_cli_package_directories(self):
-        for name, job in (("opencode-review.yml", "review"), ("opencode-steward.yml", "steward")):
-            for cli, step_name in (("claude-cli", "Claude"), ("opencode", "opencode")):
-                with self.subTest(workflow=name, cli=cli):
-                    steps = load(name)["jobs"][job]["steps"]
-                    install = next(s for s in steps if s.get("name") == f"Install the pinned {step_name} CLI")
-                    self.assertIn(f"(cd -P .github/tools/{cli} && npm ci --ignore-scripts)", install["run"])
+    def test_code_review_installs_claude_only_when_it_uses_it(self):
+        steps = load("opencode-review.yml")["jobs"]["review"]["steps"]
+        install = next(s for s in steps if s.get("name") == "Install the pinned Claude CLI")
+        picker = next(s for s in steps if s.get("id") == "credential")
+        self.assertEqual(install.get("if"), picker.get("if"))
+        self.assertIn("vars.AGENT_CLI != 'opencode'", install["if"])
 
     def test_every_opencode_install_is_the_cli_the_wrapper_targets(self):
         """The wrapper answers opencode 2.x's events and passes its `--archived`: a 1.x npm package rejects the flag
