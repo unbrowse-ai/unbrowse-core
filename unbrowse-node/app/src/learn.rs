@@ -4765,7 +4765,26 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
             read["links"].as_array().is_some_and(|links| links.iter().filter(|l| l["text"].as_str().is_some_and(said)).count() >= LISTS_IT)
         }
     });
-    let rank = |h: &goal::Holding, i: usize| -> (bool, bool, bool, bool, bool, bool, bool, usize, usize, usize) {
+    // The one thing the page is about is the last piece of its address (`/title/tt0111161/`): the record that names it
+    // is the thing's own, and a field it holds is the thing's (`thing_holding`).
+    let thing = goal::thing_of(&view.url);
+    let thing_held = |i: usize| -> Option<goal::Holding> {
+        let thing = thing.as_deref()?;
+        let e = &trace.exchanges[i];
+        let body = e.response_body.as_deref().unwrap_or_default();
+        let answer = if markup(e) && e.own_json().is_none() {
+            let values: Vec<&str> = query_values.iter().map(String::as_str).collect();
+            match unbrowse_learn::page::answer_asked(body, &e.url, &values) {
+                (page, true) => page.get("state").cloned().unwrap_or_default(),
+                (state, false) => state,
+            }
+        } else {
+            e.own_json().unwrap_or_default()
+        };
+        Some(goal::thing_holding(&answer, &fields, thing)).filter(|h| !h.covered.is_empty())
+    };
+    let thing_has = |i: usize| thing_held(i).map_or(0, |h| h.covered.len());
+    let rank = |h: &goal::Holding, i: usize| -> (bool, bool, usize, bool, bool, bool, bool, bool, usize, usize, usize) {
         let e = &trace.exchanges[i];
         let names = asks_for_itself(e, &subject);
         let itself = one && (names == Some(true) || says_its_name(e, &subject));
@@ -4775,7 +4794,9 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let page_or_data = e.is_main_document() || !markup(e);
         if one {
             // Then, of the rest, a data call over the page: it holds the thing's figures, the page its words about it.
-            (true, itself, itself && !e.is_main_document(), names != Some(false), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), 0)
+            // Of those, the one whose record of the thing holds the goal's fields itself, over one that holds them only
+            // in a list of other records it carries (a title's featured reviews, each with a rating of its own).
+            (true, itself, if itself { thing_has(i) } else { 0 }, itself && !e.is_main_document(), names != Some(false), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), 0)
         } else {
             // The site's data call before the page that renders it: HTML is the fallback, and a call that answers the
             // same question with records is the route. A call whose own address names the goal (`opname=…Availability`)
@@ -4790,7 +4811,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
             // picks, beside the results). It took the word and answers with its records all the same, so it looked
             // like the search; it is a list at the side of it, and the page is the answer.
             let beside = page_says_it_back && !e.is_main_document() && !markup(e) && !h.echoes;
-            (!beside, answers(i) || (names_goal(i) && !e.is_main_document() && !markup(e)), !e.is_main_document() && !markup(e), names_goal(i), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), carried(i))
+            (!beside, answers(i) || (names_goal(i) && !e.is_main_document() && !markup(e)), 0, !e.is_main_document() && !markup(e), names_goal(i), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), carried(i))
         }
     };
     held.sort_by(|a, b| rank(&b.0, b.2).cmp(&rank(&a.0, a.2)).then(b.1.total_cmp(&a.1)));
@@ -4803,28 +4824,15 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     }
     let (h, _, i, mut reasons) = held.into_iter().next().ok_or(NEEDS_HANDS)?;
     reasons.insert(0, h.said());
+    if let Some(own) = thing_held(i).filter(|_| one) {
+        reasons.insert(0, format!("its record of {} holds {} itself", thing.as_deref().unwrap_or_default(), own.covered.join(", ")));
+    }
     Ok((i, reasons))
 }
 
-/// Whether a goal asks for one thing (`get the price of a coin`, `get a crate's details`) rather than a list (`search
-/// stories`, `list open markets`): it never asks for a list or for all of something.
+/// Whether a goal asks for one thing rather than a list: `goal::wants_one`, the one reader.
 pub(crate) fn wants_one(goal: &str) -> bool {
-    let words: Vec<String> = goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
-    let lists = ["search", "list", "find", "browse", "compare", "show", "all", "every", "each"];
-    // A goal that asks for several of something names it up front (`flights from Singapore to Tokyo`), even where the
-    // caller left out a list's verb. It was read as a goal for one thing, so the page's own last piece
-    // (`showfarefirst` at `/flights/showfarefirst`) was taken for the thing it names and the streamed answer rejected
-    // for never saying it. The head word is the first that isn't an article or a verb of asking; the endings that look
-    // plural and are not (`status`, `analysis`, `gas`, `chaos`) and a number's pieces are left out.
-    let lead = ["the", "a", "an", "me", "please", "get", "read", "give", "fetch", "retrieve", "check", "look", "for"];
-    let plural = |w: &str| {
-        w.chars().count() >= 4
-            && w.ends_with('s')
-            && !["ss", "us", "is", "as", "os"].iter().any(|e| w.ends_with(e))
-            && w.chars().any(|c| c.is_alphabetic())
-    };
-    let head = words.iter().find(|w| !lead.contains(&w.as_str()));
-    !words.iter().any(|w| lists.contains(&w.as_str())) && !head.is_some_and(|w| plural(w))
+    goal::wants_one(goal)
 }
 
 /// Whether a call asks for the thing a page names by itself: a value the page was asked for is the last piece of the
@@ -7662,7 +7670,12 @@ fn learn_from_flow(
     route.given = session.actions.iter().filter(|a| within(a.t) && a.gives_a_value()).filter_map(|a| a.field.clone().or_else(|| a.selector.clone())).collect();
     // The owner's own session gave them, not a caller's word: the route is held to the fragment guard's sources.
     route.session_gave = !route.given.is_empty();
-    if goal.is_none_or(|g| g.trim().is_empty()) {
+    // The route is named for the agent's goal only when something tied it to the goal: it sent what was typed, or the
+    // decision model said it answers it. The rule's pick is the page's best call by score and by the goal's words, which
+    // a feed the page polls by itself can match: named for the goal, it would answer that goal from then on. It is named
+    // from its own call, as with no goal stated.
+    let tied_to_the_goal = matches!(by, "what was typed" | "the decision model");
+    if goal.is_none_or(|g| g.trim().is_empty()) || !tied_to_the_goal {
         route.what = name_of(target, route.write);
     }
     Ok(Outcome::Route { route, by, notes, at: session.time_of(index), carries_page, secrets })
@@ -9622,6 +9635,23 @@ mod tests {
         let scores = rule_scores(&trace, &view, goal, &values, &[]);
         let (i, reasons) = rule_pick(&trace, &view, goal, &values, scores).expect("a pick");
         assert_eq!(trace.exchanges[i].url.path(), "/restapi/soa2/27015/FlightListSearchSSE", "the streamed call, not the page that renders it: {reasons:?}");
+    }
+
+    /// A goal for one thing (`IMDb rating of The Shawshank Redemption`, on the thing's own page `/title/tt0111161/`) is
+    /// answered where the thing's own record holds the field: the record that names it (`id: "tt0111161"`) carrying a
+    /// rating of its own (`ratingsSummary.aggregateRating`). A call about the thing whose ratings belong to a list of
+    /// other records under it (each featured review's `authorRating`) answers something else. Steve, UNB-300: IMDb's
+    /// route was its featured reviews, while only the title page's embedded state carried the title's rating (9.3); the
+    /// rank put a data call over the page whenever both named the thing. The cut is that walk's page (its title and the
+    /// state of the title) and its reviews call, reviewers scrubbed.
+    #[test]
+    fn a_goal_for_one_thing_is_answered_by_the_things_own_record_not_a_list_under_it() {
+        store::scratch_home("one-thing");
+        let session = browsed_session(&cut("title-page-and-its-reviews.jsonl")).unwrap();
+        let out = learn_from_session(&session, "imdb.com", Some("IMDb rating of The Shawshank Redemption"), 1795540000.0, 1795540000.0, 1795540004.0, "w", &no_eye, None).unwrap();
+        let Outcome::Route { route, .. } = out else { panic!("the page answers") };
+        assert_eq!(route.site, "www.imdb.com", "the page whose state holds the title's own rating, not the reviews call: {} {}", route.site, route.path);
+        assert!(!route.path.contains("operationName"), "the title page, not {}", route.path);
     }
 
     /// A call that carries the page's address along holds every value the page was asked with, and each one reads as a
@@ -13184,6 +13214,40 @@ $(document).ready(function() {
         let Outcome::Route { route, by, carries_page, .. } = learn_from_session(&session, "shop.example", None, 9.9, 9.9, 19.9, "w", &no_eye, None).unwrap() else { panic!() };
         assert_eq!((by, carries_page, route.method.as_str()), ("the rule", true, "GET"));
         assert_eq!(route.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["q"]);
+    }
+
+    /// A call kept from a page that was only read is named for the agent's goal only when something tied it to that
+    /// goal: the decision model said it answers it, or it sent what was typed. The rule's pick, by score and the goal's
+    /// words, is the page's call and is named from its own request. A chart page polls a news feed by itself, carrying
+    /// the page's symbol; the agent clicked about and nothing it did sent anything. Kept under "compile a strategy
+    /// source and add it to the chart", every later ask for that goal was answered with the news.
+    #[test]
+    fn a_call_the_goal_never_picked_is_not_named_for_it() {
+        let line = |t: f64, kind: &str, url: &str, mime: &str, body: &str| {
+            format!(
+                r#"{{"type":"exchange","t":{t},"resourceType":"{kind}","entry":{{"_resourceType":"{kind}","request":{{"method":"GET","url":"{url}","headers":[]}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"{mime}","text":{}}}}}}}}}"#,
+                serde_json::to_string(body).unwrap()
+            )
+        };
+        let page = "<html><title>BTCUSDT chart</title><body><div id=chart></div></body></html>";
+        let feed = r#"{"items":[{"title":"Bitcoin slips below 60k","source":"Wire One","symbols":["BINANCE:BTCUSDT"],"place":"chart"},{"title":"ETF flows turn negative","source":"Wire Two","symbols":["BINANCE:BTCUSDT"],"place":"chart"},{"title":"Miners sell into weakness","source":"Wire One","symbols":["BINANCE:BTCUSDT"],"place":"chart"}]}"#;
+        let news = "https://news.chart.example/public/news?symbol=BINANCE%3ABTCUSDT&client=chart";
+        let log = [
+            r#"{"type":"action","t":1.0,"action":"navigate","value":"https://www.chart.example/chart/?symbol=BINANCE%3ABTCUSDT&interval=240"}"#.to_string(),
+            line(1.5, "Document", "https://www.chart.example/chart/?symbol=BINANCE%3ABTCUSDT&interval=240", "text/html", page),
+            line(2.0, "Fetch", news, "application/json", feed),
+            r#"{"type":"action","t":5.0,"action":"click","selector":"e93"}"#.to_string(),
+            r#"{"type":"action","t":6.0,"action":"press","value":"Escape"}"#.to_string(),
+            line(8.0, "Fetch", news, "application/json", feed),
+        ]
+        .join("\n");
+        let session = browsed_session(&log).unwrap();
+        let goal = "compile a strategy source and add it to the chart";
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "chart.example", Some(goal), 0.0, 0.0, 9.0, "w", &no_eye, None).unwrap() else { panic!("the page's call is still kept") };
+        assert_eq!(by, "the rule");
+        assert_eq!(route.path.split('?').next().unwrap(), "/public/news");
+        assert_ne!(route.what, goal, "the rule's pick is named for a goal nothing tied it to");
+        assert_eq!(route.what, name_of(&session.trace.exchanges[session.trace.exchanges.iter().position(|e| e.url.path() == "/public/news").unwrap()], route.write));
     }
 
     /// A page that was only read is answered by the call that holds what was read off it, not by the page's own

@@ -519,7 +519,10 @@ class ClaudeNeverRunsThroughOpencode(unittest.TestCase):
             with self.subTest(workflow=name):
                 found = re.search(r"\|\|\s*'[^']*(claude|sonnet|opus|haiku|anthropic)[^']*'", text.lower())
                 self.assertIsNone(found, f"a Claude model as the default for an opencode run: {found and found[0]}")
-                self.assertIn("agent_cli.py --which-model", text, "the model is checked before opencode runs")
+                # The agent runs through agent_cli.py (Lewis, 25 Nov 2026: back on Claude Code), which refuses a Claude
+                # model itself when the switch says opencode; a direct `opencode run` must check it first.
+                self.assertTrue("agent_cli.py --which-model" in text or ("python3 -I .github/scripts/agent_cli.py" in text
+                                and "opencode run" not in text), "the model is checked before opencode runs")
 
 
 if __name__ == "__main__":
