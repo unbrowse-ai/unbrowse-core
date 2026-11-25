@@ -44,6 +44,7 @@
   "api::tests::a_route_called_for_a_new_value_whose_call_the_site_refuses_is_not_served",
   "api::tests::a_page_whose_plain_request_the_site_fails_is_said_as_the_site_said_it",
   "api::tests::two_agents_asking_for_one_page_in_batches_at_once_each_get_their_own_walk",
-  "api::tests::a_route_another_node_listed_signs_in_only_as_this_nodes_own_owner"
+  "api::tests::a_route_another_node_listed_signs_in_only_as_this_nodes_own_owner",
+  "api::tests::a_reply_with_no_answer_to_cut_is_held_to_the_ceiling_too"
  ]
 }
