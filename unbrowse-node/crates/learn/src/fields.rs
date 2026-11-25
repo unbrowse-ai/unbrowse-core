@@ -57,6 +57,7 @@ const RECORDS_READ: usize = 24;
 
 /// The most paths read from one answer.
 const MOST_PATHS: usize = 5000;
+const MAX_FIELD_DEPTH: usize = 20;
 
 /// The longest a value that looks like money is, to be an amount: "S$828" is one, "Start trading with $20" mentions one.
 const SHORT_MONEY: usize = 24;
@@ -111,7 +112,7 @@ impl Read {
     /// How many fields reading `v` would give, as `walk` reads it, up to [`MOST_PATHS`]: a list's records are alike,
     /// so a list needs what its biggest record needs. Noted for `v` and every object and list inside it.
     fn measure(&mut self, v: &Value, depth: usize) -> usize {
-        if depth > 12 {
+        if depth > MAX_FIELD_DEPTH {
             return 1;
         }
         let n = match v {
@@ -227,7 +228,7 @@ fn walk(v: &Value, prefix: &str, depth: usize, held: usize, out: &mut Vec<Field>
     if out.len() >= limit {
         return;
     }
-    if depth > 12 {
+    if depth > MAX_FIELD_DEPTH {
         note(out, prefix, v, held);
         return;
     }
@@ -465,7 +466,8 @@ fn keys(path: &str) -> Vec<&str> {
 /// alike in every field they hold, not their top keys alone: a cache of different answers in one wrapping is not a list;
 /// and an answer's parts share the fields read, so a big early part can't keep its records from being read (2026-11-18).
 /// 8: a goal for one thing hands back the thing's own record, not the richest list beside it (2026-11-25).
-pub const DEFAULTS_RULE: u32 = 8;
+/// 9: deep record fields include requested text and handles.
+pub const DEFAULTS_RULE: u32 = 9;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
 /// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the
@@ -555,6 +557,16 @@ fn names(path: &str, word: &str) -> bool {
     let want = singular(word);
     let inside = &path[records_of(path).len()..];
     keys(inside).iter().any(|k| name_words(k).iter().any(|w| singular(w) == want))
+}
+
+fn requested_text(f: &Field, word: &str) -> Option<bool> {
+    let key = name_words(leaf(&f.path));
+    let shows_text = matches!(f.kind, "text" | "long text");
+    match word {
+        "text" => Some(shows_text && (key.last().is_some_and(|w| w == "text") || key == ["text", "content"])),
+        "handle" => Some(shows_text && (key.last().is_some_and(|w| w == "handle" || w == "username") || key == ["screen", "name"] || key == ["user", "name"])),
+        _ => None,
+    }
 }
 
 /// Whether a field's own key is a price of the moment by its words (`tick.close`, `bestBid`, `last`).
@@ -817,14 +829,15 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     let nearest = |shape: Shape, list: &str| {
         usable.iter().filter(|f| looks(f, shape) && f.path.starts_with(list)).map(|f| steps_down(&f.path[list.len()..])).min()
     };
-    let nearest_named = |word: &str, list: &str| usable.iter().filter(|f| f.path.starts_with(list) && names(&f.path, word)).map(|f| steps_down(&f.path[list.len()..])).min();
+    let by_word = |f: &Field, word: &str| requested_text(f, word).unwrap_or_else(|| names(&f.path, word));
+    let nearest_named = |word: &str, list: &str| usable.iter().filter(|f| f.path.starts_with(list) && by_word(f, word)).map(|f| steps_down(&f.path[list.len()..])).min();
     for f in &usable {
         let figure = f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
         // Outside the records, in an answer that has them, a key above the field names nothing: `request.search.root`
         // is no field of a search's.
         let beside = main_list.is_some() && records_of(&f.path).is_empty();
         let by_name = wanted.iter().any(|w| {
-            let named = if beside { name_words(leaf(&f.path)).iter().any(|k| singular(k) == singular(&w.word)) } else { names(&f.path, &w.word) };
+            let named = if beside { requested_text(f, &w.word).unwrap_or_else(|| name_words(leaf(&f.path)).iter().any(|k| singular(k) == singular(&w.word))) } else { by_word(f, &w.word) };
             // A word the goal asks for is the record's own field too: the nearest the word names, not each part's.
             let own = match main_list.filter(|l| f.path.starts_with(*l)) {
                 Some(list) => nearest_named(&w.word, list).is_none_or(|n| steps_down(&f.path[list.len()..]) <= n),
@@ -839,7 +852,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
                     None => true,
                 }
         });
-        if (by_name || by_look) && f.kind != "long text" {
+        if (by_name || by_look) && (f.kind != "long text" || wanted.iter().any(|w| requested_text(f, &w.word) == Some(true))) {
             keep.push(&f.path);
         }
     }
@@ -948,7 +961,8 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
             0
         } else if amount(f) && words.any(|w| names(&f.path, w)) {
             1
-        } else if looked || (main_list.is_some_and(|l| f.path.starts_with(l)) && priced(f)) {
+        } else if looked || (main_list.is_some_and(|l| f.path.starts_with(l)) && priced(f))
+            || wanted.iter().any(|w| requested_text(f, &w.word) == Some(true)) {
             // A look the goal asked for, or what a record costs (`priced`): beside its name, ahead of the rest.
             2
         } else if NAMES.iter().any(|n| name_words(leaf(&f.path)).last().is_some_and(|w| w == n)) {
@@ -1787,6 +1801,22 @@ mod tests {
         let d = defaults(&paths(&answer), "search products", &["towels".into()]);
         assert!(d.iter().any(|p| p == "zones[].modules[].items[].title"), "{d:?}");
         assert!(d.first().is_some_and(|p| p.starts_with("zones[].modules[].items[]")), "the products lead: {d:?}");
+    }
+
+    #[test]
+    fn a_wrapped_record_keeps_its_requested_text_and_handle() {
+        let rows: Vec<Value> = (0..8).map(|i| serde_json::json!({
+            "entryId": format!("post-{i}"),
+            "content": { "item": { "result": {
+                "legacy": { "display_text_range": [0, 200], "full_text": format!("Post {i}: {}", "a line of text. ".repeat(24)) },
+                "core": { "user": { "result": { "profile": { "screen_name": format!("reader{i}") } } } }
+            } } }
+        })).collect();
+        let answer = serde_json::json!({"data": {"saved": {"timeline": {"instructions": [{"add": {"entries": rows}}]}}}});
+        let d = defaults(&paths(&answer), "my saved posts: each post's text and author handle", &[]);
+        assert!(d.iter().any(|p| p.ends_with(".full_text")), "{d:?}");
+        assert!(d.iter().any(|p| p.ends_with(".screen_name")), "{d:?}");
+        assert!(!d.iter().any(|p| p.ends_with(".display_text_range")), "{d:?}");
     }
 
     /// A record with a price comes back with it, whatever the goal's words: its own price, the shallowest, once.

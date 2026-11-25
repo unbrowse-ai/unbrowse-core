@@ -4777,6 +4777,31 @@ fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[test]
+fn a_warm_reply_is_judged_before_its_fields_are_projected() {
+    let goal_text = "list the products with price";
+    let data = json!({ "items": (0..8).map(|i| json!({
+        "title": format!("Desk lamp {i}"),
+        "price": 25 + i,
+        "about": "A desk lamp with an adjustable shade. ".repeat(20)
+    })).collect::<Vec<_>>() });
+    let body: &'static str = Box::leak(data.to_string().into_boxed_str());
+    let (home, rt, node, a, port) = node_and_site("warm-whole-answer", vec![(200, body), (200, body)]);
+    let url = format!("http://127.0.0.1:{port}/api/products");
+    let crate::learn::Plain::Route(mut route) = crate::learn::learn_plain(&url, goal_text, "You") else { panic!("the JSON page teaches a route") };
+    route.fields = vec!["items[].title".into()];
+    route.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+    store::save_route(&route).unwrap();
+    let ask = DoBody { goal: goal_text.into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let reply = rt.block_on(async move { do_goal(&node, &a, ask).await }).expect("the whole reply has prices");
+    assert_eq!(reply["how"], "called");
+    assert_eq!(reply["result"]["browser"], false);
+    let item = &reply["result"]["data"]["items"][0];
+    assert_eq!(item["title"], "Desk lamp 0");
+    assert!(item.get("price").is_none(), "{item}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 
 /// Calls first: a route learned on one value is called for the next, the agent's own ask, and its answer stands by the
 /// readers a confirming browse holds it to (the new value's own records, said back by them, not the first value's

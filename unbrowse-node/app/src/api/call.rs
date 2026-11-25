@@ -87,6 +87,16 @@ pub(super) fn waits_for_the_browser(route: &store::Route) -> bool {
 tokio::task_local! {
     /// Whether the ask this task answers said `browser: never` ([`with_the_browser_shut`]).
     static BROWSER_SHUT: bool;
+    static CALL_ANSWER: std::cell::RefCell<Option<Value>>;
+}
+
+pub(super) fn with_call_answer<F: std::future::Future>(work: F) -> impl std::future::Future<Output = (F::Output, Option<Value>)> {
+    let work = Box::pin(work);
+    CALL_ANSWER.scope(std::cell::RefCell::new(None), async move {
+        let reply = work.await;
+        let answer = CALL_ANSWER.with(|cell| cell.take());
+        (reply, answer)
+    })
 }
 
 /// `work`, every route call it makes holding to `shut`: an ask that said `browser: never` opens no browser for any
@@ -719,6 +729,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     }
     node.events.tell("call", &started.end(&r, paid));
     node.events.emit("activity", ());
+    let _ = CALL_ANSWER.try_with(|answer| answer.replace(r.whole_answer));
     let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated, "fields": r.fields, "browser": r.browser });
     if let Some(more) = &r.more {
         out["more"] = json!(more);

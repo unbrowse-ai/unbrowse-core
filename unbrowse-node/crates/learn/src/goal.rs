@@ -49,6 +49,10 @@ pub fn over_a_span(words: &[String]) -> bool {
 /// How many times a rendered page must show a field before it is a list of them, not a stray one.
 pub const FEWEST: usize = 5;
 
+pub fn has_rendered_links(page: &Value) -> bool {
+    page["links"].as_array().is_some_and(|links| links.iter().filter(|link| link["text"].as_str().is_some_and(|text| !text.trim().is_empty())).take(FEWEST).count() >= FEWEST)
+}
+
 /// The words that join a goal's fields or point at the page, never fields themselves: a goal that says "get the
 /// price on this page" asks for a price, not for a `get` or a `this`.
 const JOINS: [&str; 22] = [
@@ -150,6 +154,13 @@ impl Holding {
     /// Every field with a shape of its own is there: a goal that asks for prices is not answered without prices.
     pub fn has_shapes(&self) -> bool {
         self.shaped == self.shaped_asked
+    }
+
+    pub fn has_record_fields(&self, goal: &str, fields: &[Field]) -> bool {
+        let each = goal.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case("each") || w.eq_ignore_ascii_case("every"));
+        let links = fields.iter().any(|f| f.shape == Shape::Link);
+        let details = fields.iter().any(|f| f.shape == Shape::Plain);
+        !each || !links || !details || (self.records > 1 && self.covered.len() > self.shaped)
     }
 
     /// In words, for the owner's window.
