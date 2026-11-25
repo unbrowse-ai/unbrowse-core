@@ -70,7 +70,7 @@ import answer_source  # noqa: E402
 
 # The outcomes run_gate.py writes. Anything else in a results line (the runner's not_run, a skipped task, nothing) is
 # a task that did not run, never one that passed or one counted nowhere (UNB-300).
-OUTCOMES = ("right", "set_aside", "confidently_wrong", "honest_fail", "error", "unfinished")
+OUTCOMES = ("right", "set_aside", "confidently_wrong", "honest_fail", "error", "unfinished", "warm_browsed")
 # The share of the bank's tasks that must run for a verdict to stand (UNB-300): every one. A task not run is a fail.
 RAN_SHARE = Fraction(1)
 
@@ -530,12 +530,17 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
     known = known or {}
     problems, stats = [], {"right": 0, "set_aside": 0, "confidently_wrong": 0, "honest_fail": 0, "error": 0,
                            "unfinished": 0, "not_run": 0, "changed": 0, "regressed": 0, "check_fault": 0,
-                           "known_failing": 0}
+                           "known_failing": 0, "warm_browsed": 0}
     verdicts = baseline.get("verdicts") or {}
     if not verdicts and not slice_mode:
         problems.append("task baseline: none recorded (test-banks/gate/promoted.json). Run the full bank on the last "
                         "promoted build and record it (promotion_gate.py record) before the first promotion")
-    not_run, wrong, changed, regressed, known_right = [], [], [], [], []
+    not_run, wrong, changed, regressed, known_right, browsed = [], [], [], [], [], []
+    # A task the model answered nothing on (no final block: a spent credential, a provider that refused) says nothing
+    # about the site. It refuses the promotion — that run measured nothing for the task — but it is not "changed",
+    # which asks a person to re-read a site that was never asked about (nine tasks, "Credit balance is too low",
+    # staging QA 24 Nov 2026).
+    unmeasured = []
     # A task right on the baseline that the site now blocks, or that left the bank, answers nothing it answered before:
     # a regression, named, not a gap only the floor might notice. A slice reads a few tasks, so the rest are not dropped.
     blocked = []
@@ -569,8 +574,14 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
             stats[out] += 1
         if out == "confidently_wrong" and finding != "check_fault":
             wrong.append(tid)
+        # A warm ask the learned route did not answer (the node walked or browsed it again): Lewis, 25 Nov 2026, "needs
+        # the browser = fail", whatever its reference verdict.
+        if out == "warm_browsed":
+            browsed.append(tid)
         if verdicts.get(tid) == "right" and out == "set_aside":
             blocked.append(tid)
+        elif verdicts.get(tid) == "right" and out == "error":
+            unmeasured.append(tid)
         elif verdicts.get(tid) == "right" and out != "right":
             if finding == "regression" or finding == "confirmed_wrong":
                 regressed.append(tid)
@@ -587,6 +598,9 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
                         f"{', '.join(not_run[:12])}{' …' if len(not_run) > 12 else ''}")
     if wrong:
         problems.append(f"task bank: {len(wrong)} answer(s) confidently wrong (must be 0): {', '.join(wrong)}")
+    if browsed:
+        problems.append(f"task bank: {len(browsed)} warm ask(s) needed the browser again instead of the route the cold ask "
+                        f"learned (must be 0): {', '.join(browsed)}")
     if regressed:
         problems.append(f"task bank: {len(regressed)} task(s) right on {baseline.get('build') or 'the reference'} "
                         f"regressed (re-read by hand): {', '.join(regressed)}")
@@ -600,6 +614,11 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
         problems.append(f"task bank: {len(changed)} task(s) right on {baseline.get('build') or 'the reference'} are not "
                         f"right now: changed, to be re-read by hand one site at a time (rereads.json): "
                         f"{', '.join(changed)}")
+    if unmeasured:
+        problems.append(f"task bank: {len(unmeasured)} task(s) right on {baseline.get('build') or 'the reference'} "
+                        f"could not be measured: the model answered nothing (its own words are in the run's log — a "
+                        f"spent credential, a refused provider), so nothing is known about these sites: "
+                        f"{', '.join(unmeasured)}")
     if known_right:
         problems.append(f"task bank: {len(known_right)} task(s) marked expected to fail are right now: take the "
                         f"`known` mark off in bank.json, so the task counts: "

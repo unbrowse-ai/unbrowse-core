@@ -591,6 +591,16 @@ class TaskGate(unittest.TestCase):
         self.assertEqual(stats["confidently_wrong"], 1)
         self.assertTrue(any("confidently wrong" in p and "c" in p for p in problems), problems)
 
+    def test_a_warm_ask_that_needed_the_browser_refuses_with_no_reference(self):
+        # Lewis, 25 Nov 2026: a warm ask the learned route did not answer is a fail ("needs the browser = fail"), named,
+        # even for a twin with no reference verdict yet.
+        results = {"c": result("c", "right"), "c#warm": result("c#warm", "warm_browsed")}
+        problems, stats = gate.check_tasks(["c", "c#warm"], results, {"verdicts": {"c": "right", "c#warm": "new"}}, [], slice_mode=True)
+        self.assertEqual(stats["warm_browsed"], 1)
+        self.assertTrue(any("needed the browser again" in p and "c#warm" in p for p in problems), problems)
+        results["c#warm"]["outcome"] = "right"
+        self.assertEqual(gate.check_tasks(["c", "c#warm"], results, {"verdicts": {"c": "right", "c#warm": "new"}}, [], slice_mode=True)[0], [])
+
     def test_a_check_fault_found_by_hand_is_not_a_confident_wrong_answer_and_not_a_pass(self):
         wrong = result("c", "confidently_wrong")
         reread = {"id": "c", "answer_sha": gate.answer_sha(wrong), "finding": "check_fault"}
@@ -623,6 +633,15 @@ class TaskGate(unittest.TestCase):
     def test_a_slice_never_counts_the_tasks_outside_it_as_dropped(self):
         problems, _ = gate.check_tasks(["a"], [result("a", "right")], self.BASELINE, [], slice_mode=True)
         self.assertEqual(problems, [])
+
+    def test_a_task_the_model_never_answered_is_unmeasured_not_changed(self):
+        """A model that answered nothing (a spent credential, a provider that refused) says nothing about the site.
+        Measured as "changed", it demands a hand re-read of every task it touched and reads as six sites that drifted
+        (staging QA, 24 Nov 2026: nine tasks, every one "Credit balance is too low"). It still refuses the promotion:
+        a run in which the model did not run measured nothing."""
+        problems, _ = self.check([result("a", "right"), result("b", "error"), result("c", "right")])
+        self.assertTrue(any("b" in p and "could not be measured" in p for p in problems), problems)
+        self.assertFalse(any("re-read" in p for p in problems), problems)
 
     def test_a_bank_that_did_not_finish_refuses(self):
         problems, _ = self.check([result("a", "right"), result("b", "right"), result("c", "infra")])

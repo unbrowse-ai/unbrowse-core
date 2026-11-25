@@ -347,7 +347,7 @@ class TheCiSteps(Fixture):
 class TheBank(unittest.TestCase):
     def test_every_task_has_a_check_the_judge_is_told_in_words(self):
         tasks = json.loads((HERE / "bank.json").read_text())["tasks"]
-        self.assertEqual(len(tasks), 112)
+        self.assertEqual(len(tasks), 118)
         for t in tasks:
             words = run_gate.describe_check(t["check"])
             self.assertFalse(words.startswith(t["check"].split(":")[0] + ":"), (t["id"], words))
@@ -429,6 +429,127 @@ class TheVerdictStep(unittest.TestCase):
     def test_a_slice_that_left_its_tasks_unrun_is_red_too(self):
         code, said, _ = self.run_step("slice")
         self.assertNotEqual(code, 0, said)
+
+
+def call(tool, result, is_error=False):
+    return {"tool": f"mcp__unbrowse__{tool}", "input": {}, "is_error": is_error, "result": result}
+
+
+class Phases(unittest.TestCase):
+    """Cold, warm and authed (Lewis, 25 Nov 2026): a warm twin runs after its cold task on the node that learned it,
+    is judged against the cold answer, and fails when anything but the learned route answered it."""
+
+    def test_a_warm_ask_the_route_answered_is_not_browsed(self):
+        said = '{"how":"called","route":{"id":"r1"},"result":{"ok":true,"browser":false,"data":[1]}}'
+        self.assertEqual(run_gate.warm_browser([call("unbrowse_do", said)]), "")
+
+    def test_a_warm_ask_learned_walked_or_driven_again_is_browsed(self):
+        learned = '{"how":"learned","route":{"id":"r2"},"result":{"ok":true,"browser":true}}'
+        browse = '{"how":"browse","why":"loading the page sends no call that answers the goal"}'
+        self.assertIn("how=learned", run_gate.warm_browser([call("unbrowse_do", learned)]))
+        self.assertIn("how=browse", run_gate.warm_browser([call("unbrowse_do", browse)]))
+        self.assertIn("unbrowse_browse", run_gate.warm_browser([call("unbrowse_browse", '{"output":"done"}')]))
+        self.assertIn("browser: true", run_gate.warm_browser([call("unbrowse_do", '{"how":"called","result":{"browser":true}}')]))
+
+    def test_a_right_warm_answer_the_route_did_not_give_is_warm_browsed(self):
+        res = {"phase": "warm", "warm_browser": "unbrowse_do answered how=learned", "needed_hands": False}
+        self.assertEqual(run_gate.judged_outcome(res, {"meets_check": True, "finished": True}, {}), "warm_browsed")
+        res["warm_browser"] = ""
+        self.assertEqual(run_gate.judged_outcome(res, {"meets_check": True, "finished": True}, {}), "right")
+        cold = {"phase": "cold", "warm_browser": "", "needed_hands": False}
+        self.assertEqual(run_gate.judged_outcome(cold, {"meets_check": True, "finished": True}, {}), "right")
+
+    def test_a_twin_whose_cold_ask_was_walled_is_set_aside_not_wrong(self):
+        # A local judged run on 25 Nov 2026: the cold Lazada ask stopped at the reCAPTCHA (set aside), its warm twin
+        # drove the page and listed real rice cookers, and the judge's "point 1 fails" filed it confidently wrong.
+        twin = {"phase": "warm", "after": "c", "warm_browser": "unbrowse_do answered how=browse", "outcome": "confidently_wrong"}
+        self.assertEqual(run_gate.twin_outcome(dict(twin), {"outcome": "set_aside"}), "set_aside")
+        self.assertEqual(run_gate.twin_outcome(dict(twin), {"outcome": "infra"}), "infra", "a rerun brings the pair back")
+        failed = dict(twin)
+        self.assertEqual(run_gate.twin_outcome(failed, {"outcome": "error"}), "honest_fail", "a fail, never confidently wrong")
+        self.assertIn("cold ask came out error", failed["fail_reason"])
+        self.assertEqual(run_gate.twin_outcome(dict(twin), {"outcome": "right"}), "confidently_wrong", "judged as it was")
+        self.assertEqual(run_gate.twin_outcome(dict(twin, outcome="error"), {"outcome": "set_aside"}), "error")
+        self.assertEqual(run_gate.twin_outcome({"phase": "cold", "outcome": "right"}, None), "right")
+
+    def test_collect_reads_a_twin_against_its_cold_asks_final_outcome(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "round-0", "warm"))
+            os.makedirs(os.path.join(d, "judge"))
+            row = {"wall_s": 1.0, "tool_calls": 1, "needed_hands": False, "meta": {}}
+            cold = dict(row, id="c", phase="cold", outcome="set_aside")
+            warm = dict(row, id="c#warm", after="c", phase="warm", outcome=None, warm_browser="x")
+            json.dump(cold, open(os.path.join(d, "round-0", "000.res.json"), "w"))
+            json.dump(warm, open(os.path.join(d, "round-0", "warm", "000.res.json"), "w"))
+            open(os.path.join(d, "judge", "round-0-warm-000.out"), "w").write(
+                json.dumps({"type": "result", "result": '```json\n{"meets_check": false, "finished": true, "why": "point 1 fails"}\n```'}) + "\n")
+            out = os.path.join(d, "results.jsonl")
+            run_gate.cmd_collect(type("A", (), {"dir": d, "out": out})())
+            got = {r["id"]: r["outcome"] for r in map(json.loads, open(out))}
+            self.assertEqual(got, {"c": "set_aside", "c#warm": "set_aside"})
+
+    def test_the_warm_judge_reads_the_cold_answer(self):
+        twin = dict(TASK, id="u6:t1#warm", after="u6:t1", phase="warm")
+        res = {"trace": [], "answer": {"status": "answered", "items": ["Osaka hotel"]}, "needed_hands": False}
+        cold = {"task_text": "hotels in Tokyo", "answer": {"status": "answered", "items": ["Tokyo hotel"]}}
+        text = run_gate.judge_prompt(twin, res, cold)
+        self.assertIn("Tokyo hotel", text)
+        self.assertIn("hotels in Tokyo", text)
+        self.assertIn("matches cold", text, "the judge is told the rule in Lewis's words")
+        self.assertIn("point 1 fails", run_gate.judge_prompt(twin, res, None), "no cold answer: the twin cannot pass")
+        self.assertNotIn("warm twin", run_gate.judge_prompt(TASK, res), "a cold task is judged on its check alone")
+
+    def test_a_nonsense_value_answered_honestly_goes_to_the_judge(self):
+        self.assertIn("nothing for zzqxvkwj", run_gate.describe_check("none:zzqxvkwj"))
+        res = {"answer": {"status": "failed", "answer": "no results"}, "check": "none:zzqxvkwj",
+               "trace": [call("unbrowse_do", '{"how":"called"}')], "final_text": ""}
+        self.assertIsNone(run_gate.first_outcome(res), "judged, not filed as an honest failure")
+        res["check"] = "count>=5:x"
+        self.assertEqual(run_gate.first_outcome(res), "honest_fail")
+
+    def test_a_twin_runs_in_its_cold_tasks_round_and_brings_it_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            bank = pathlib.Path(d, "bank.json")
+            tasks = [dict(TASK, id=f"c{i}") for i in range(3)] + [dict(TASK, id="c2#warm", after="c2", phase="warm")]
+            bank.write_text(json.dumps({"tasks": tasks}))
+            out = pathlib.Path(d, "results.jsonl")
+            out.write_text(json.dumps({"id": "c2", "outcome": "right"}) + "\n")
+            class A:
+                pass
+            a = A()
+            a.bank, a.out, a.slice, a.ids, a.dir, a.per, a.mcp = str(bank), str(out), None, None, str(pathlib.Path(d, "runs")), 2, ["m0", "m1"]
+            a.model = a.judge_model = "sonnet"; a.max_steps = 30; a.max_turns = 40; a.claude = "claude"
+            todo = [t["id"] for t in run_gate._todo(a)]
+            self.assertIn("c2", todo, "a twin to run brings its finished cold task back to the same node")
+            run_gate.cmd_prepare(a)
+            rounds = {r: sorted(json.loads(pathlib.Path(d, "runs", r, f).read_text())["id"]
+                                for f in os.listdir(pathlib.Path(d, "runs", r)) if f.endswith(".task.json"))
+                      for r in ("round-0", "round-1")}
+            twin_round = [r for r in rounds if "c2" in rounds[r]][0]
+            warm = sorted(os.listdir(pathlib.Path(d, "runs", twin_round, "warm")))
+            self.assertIn("000.task.json", warm, "the twin sits in its cold task's round, in the warm wave")
+            self.assertEqual(list(run_gate._folders(str(pathlib.Path(d, "runs")))), ["round-0", "round-1", twin_round + "/warm"] if twin_round == "round-1" else ["round-0", "round-0/warm", "round-1"])
+
+    def test_an_authed_task_is_told_it_may_sign_up_and_no_other_is(self):
+        class A:
+            model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
+        authed = run_gate.client_argv(A(), dict(TASK, phase="authed"), "mcp.json")
+        plain = run_gate.client_argv(A(), TASK, "mcp.json")
+        self.assertTrue(any("vault:new:" in a for a in authed))
+        self.assertFalse(any("vault:new:" in a for a in plain))
+        self.assertTrue(any("Never log in, create accounts" in a for a in plain))
+
+    def test_a_bot_check_is_passed_through_the_node_before_it_is_a_gate(self):
+        # Lewis, 25 Nov 2026: "figure out how to solve the captcha and blockers"; "wire it in". The node's own tool for
+        # a check a person could pass by eye is unbrowse_challenge; the slice's agent uses it, as the browse tool tells
+        # every agent to, and reports a gate only when the node could not pass it.
+        class A:
+            model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
+        for task in (TASK, dict(TASK, phase="authed")):
+            prompt = " ".join(run_gate.client_argv(A(), task, "mcp.json"))
+            self.assertIn("unbrowse_challenge", prompt)
+            self.assertNotIn("Never solve a CAPTCHA", prompt)
 
 
 if __name__ == "__main__":
