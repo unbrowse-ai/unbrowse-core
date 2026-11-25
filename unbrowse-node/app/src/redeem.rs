@@ -232,6 +232,32 @@ fn spaced(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
 }
 
 pub fn clearer(host: String, browser: bool) -> Clearer {
+    clearer_with(
+        host,
+        browser,
+        || crate::solver::configured().map(|s| -> Token { Box::new(move |check| s.token_for(check)) }),
+        // The transport the site's calls go out over (`client::presenting`): the browser the jar's sample names and the
+        // address a pinned host leaves from, so the pass is earned by the client that will send it.
+        |host| unbrowse_learn::client::presenting(Some(host), &store::jars_dir(), unbrowse_learn::egress::Egress::Own, None).map(|n| Box::new(n) as Box<dyn Fetch>).map_err(|e| e.to_string()),
+        crate::challenge::solve_in_the_nodes_browser,
+    )
+}
+
+/// A token for a check, from the node's solver.
+pub type Token = Box<dyn FnMut(&crate::solver::Check) -> Result<String, String>>;
+
+/// What a solve in the node's browser hands back: what it did, and the site's cookies with when each runs out.
+pub type Met = Result<(String, Vec<(String, String, Option<f64>)>), String>;
+
+/// [`clearer`], with the solver it asks (`solver`, none when the node has none), the transport it reads and redeems
+/// over (`net`, for the host) and the solve in the node's own browser (`meet`) given to it.
+pub fn clearer_with(
+    host: String,
+    browser: bool,
+    solver: impl Fn() -> Option<Token> + Send + 'static,
+    net: impl Fn(&str) -> Result<Box<dyn Fetch>, String> + Send + 'static,
+    meet: impl Fn(&str) -> Met + Send + 'static,
+) -> Clearer {
     Box::new(move |wall| {
         let site = unbrowse_learn::identity::site_of(&host);
         let last = CLEARED.lock().unwrap_or_else(|p| p.into_inner()).get(&site).copied();
@@ -240,11 +266,10 @@ pub fn clearer(host: String, browser: bool) -> Clearer {
             return None;
         }
         let kept = load(&site);
-        let solver = crate::solver::configured();
-        solver.as_ref()?;
+        let mut token = solver()?;
         // With no redemption that earns the pass, the check is met in the node's own browser where the call may open it.
         let mut in_browser = |url: &str| -> Option<Cleared> {
-            match crate::challenge::solve_in_the_nodes_browser(url) {
+            match meet(url) {
                 Ok((line, cookies)) => {
                     eprintln!("   [redeem] {site}: met in the node's browser: {line}");
                     let earns = load(&site).first().map(|r| r.earns.clone()).unwrap_or_default();
@@ -256,9 +281,7 @@ pub fn clearer(host: String, browser: bool) -> Clearer {
                 }
             }
         };
-        // The transport the site's calls go out over (`client::presenting`): the browser the jar's sample names and the
-        // address a pinned host leaves from, so the pass is earned by the client that will send it.
-        let mut net = match unbrowse_learn::client::presenting(Some(&host), &store::jars_dir(), unbrowse_learn::egress::Egress::Own, None) {
+        let mut net = match net(&host) {
             Ok(n) => n,
             Err(e) => {
                 eprintln!("   [redeem] {site}: no transport: {e}");
@@ -266,7 +289,7 @@ pub fn clearer(host: String, browser: bool) -> Clearer {
             }
         };
         let browse: Option<&mut dyn FnMut(&str) -> Option<Cleared>> = if browser { Some(&mut in_browser) } else { None };
-        let pass = clear_with(wall, &kept, &mut net, &mut |check| solver.as_ref()?.token_for(check).map_err(|e| eprintln!("   [redeem] {site}: no token: {e}")).ok(), browse);
+        let pass = clear_with(wall, &kept, net.as_mut(), &mut |check| token(check).map_err(|e| eprintln!("   [redeem] {site}: no token: {e}")).ok(), browse);
         if pass.is_some() {
             CLEARED.lock().unwrap_or_else(|p| p.into_inner()).insert(site.clone(), std::time::Instant::now());
         }

@@ -413,6 +413,11 @@ fn solve_devtools_sending(frame_check: Value, handed: Value, events: Vec<Value>)
                     let result = match method.as_str() {
                         "Target.attachToTarget" => json!({ "sessionId": "S1" }),
                         "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "top" }, "childFrames": [{ "frame": { "id": "F1" } }] } }),
+                        "Network.getAllCookies" => json!({ "cookies": [
+                            { "name": "x5sec", "value": "the-pass", "domain": ".shop.example", "expires": 1_900_000_000.0 },
+                            { "name": "sid", "value": "s", "domain": "www.shop.example", "expires": -1.0 },
+                            { "name": "other", "value": "o", "domain": "elsewhere.example", "expires": 1_900_000_000.0 },
+                        ] }),
                         "Runtime.evaluate" => {
                             let expression = cmd["params"]["expression"].as_str().unwrap_or_default();
                             let value = if expression == crate::solver::find_js() {
@@ -532,4 +537,14 @@ fn a_solve_keeps_the_request_that_redeemed_the_token() {
     assert!(line.contains("the request that redeemed it (POST validate) is kept"), "{line}");
     let kept = crate::redeem::load("lazada.sg");
     assert_eq!((kept.len(), kept[0].to.as_str(), kept[0].earns.as_slice()), (1, "validate", &["x5sec".to_string()][..]));
+}
+
+/// The cookies the node's browser holds for a site are read with when each runs out; another site's are left out, and a
+/// cookie that ends with the session says no end.
+#[test]
+fn the_browsers_cookies_for_a_site_are_read_with_their_ends() {
+    let (ws, _) = solve_devtools(json!({}), json!({}));
+    let mut cookies = page_on(&ws).cookies_of("shop.example");
+    cookies.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(cookies, vec![("sid".to_string(), "s".to_string(), None), ("x5sec".to_string(), "the-pass".to_string(), Some(1_900_000_000.0))]);
 }

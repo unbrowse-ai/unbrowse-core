@@ -207,3 +207,33 @@ fn a_site_is_cleared_again_only_once_its_spacing_has_passed() {
     assert!(!spaced(Some(now), now + SPACING / 2), "walled again soon after a pass");
     assert!(spaced(Some(now), now + SPACING), "once the spacing has passed");
 }
+
+/// The clearer as a call holds it: nothing without a solver or a transport; with no redemption kept, the check is met
+/// in the node's browser (one that fails earns nothing); a site cleared a moment ago is left to time, whatever walls it
+/// again; and the redemption kept for a site earns the pass over the call's transport.
+#[test]
+fn the_clearer_tries_its_solver_its_redemption_then_the_browser_and_spaces_its_clears() {
+    crate::store::scratch_home("redeem-clearer");
+    // The stand-in's check page frames its check on this host, as the site it was captured from does.
+    let wall = Wall::Check { url: "https://www.lazada.sg//tag/air-fryer//_____tmd_____/punish?x5secdata=xf".into() };
+    let solved = || -> Option<Token> { Some(Box::new(|_| Ok("SOLVED".to_string()))) };
+    let site = |_: &str| -> Result<Box<dyn Fetch>, String> { Ok(Box::new(Site { sets: true, asked: Vec::new() })) };
+    let unmet = |_: &str| -> Met { Err("no browser in a test".into()) };
+    let met = |_: &str| -> Met { Ok(("solved in the tab".into(), vec![("pass".into(), "from-the-tab".into(), None)])) };
+
+    assert!(clearer_with("www.lazada.sg".into(), true, || None, site, unmet)(&wall).is_none(), "no solver, no pass");
+    let no_net = |_: &str| -> Result<Box<dyn Fetch>, String> { Err("no transport in a test".into()) };
+    assert!(clearer_with("www.lazada.sg".into(), true, solved, no_net, unmet)(&wall).is_none(), "no transport, no pass");
+    assert!(clearer_with("www.lazada.sg".into(), true, solved, site, unmet)(&wall).is_none(), "a browser that failed earned nothing");
+
+    let mut tab = clearer_with("www.lazada.sg".into(), true, solved, site, met);
+    assert!(tab(&wall).is_some_and(|p| p.browser && p.cookies.get("pass").map(String::as_str) == Some("from-the-tab")), "met in the node's browser");
+    assert!(tab(&wall).is_none(), "walled again a moment after a pass: left to time");
+
+    // Another site, its redemption kept: its pass earned over the call's own transport, no browser. Its check page is
+    // the captured one, framed on the first site, so the stand-in is asked for it there.
+    keep("lazada.sg", proposed());
+    let mut kept = clearer_with("www.lazada.com.sg".into(), false, solved, site, unmet);
+    let wall_too = Wall::Check { url: "https://www.lazada.sg//tag/air-fryer//_____tmd_____/punish?x5secdata=xf&step=2".into() };
+    assert!(kept(&wall_too).is_none(), "no redemption kept for that site, and no browser for this call");
+}
