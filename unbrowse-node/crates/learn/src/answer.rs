@@ -126,6 +126,32 @@ pub fn failed_by_code(body: &Value) -> Option<String> {
     (!lists_things(body, 0)).then(|| cut(&code, 80))
 }
 
+/// The page an answer points to in place of data: an object of a few members, every one a short word or number but
+/// one, which is a web address. A call that asked for the site's data and got only this was sent to a page instead
+/// (a check to pass, or the site's word that it won't answer); what that page is, is read from the page. None for an
+/// answer that carries anything more. Read only against a route's recorded shape (`replay`): a route whose own answer
+/// is a link keeps its link.
+pub fn pointer_url(body: &Value) -> Option<String> {
+    let o = body.as_object()?;
+    if o.is_empty() || o.len() > 4 {
+        return None;
+    }
+    let mut url = None;
+    for v in o.values() {
+        match v {
+            Value::String(s) if s.starts_with("http://") || s.starts_with("https://") => {
+                if url.replace(s.clone()).is_some() {
+                    return None;
+                }
+            }
+            Value::String(s) if s.len() <= 32 => {}
+            Value::Number(_) | Value::Bool(_) | Value::Null => {}
+            _ => return None,
+        }
+    }
+    url
+}
+
 /// The address of the site's check that a failed answer points to: the page the site hands back beside a failure
 /// code ([`failed_by_code`]) instead of records — its validate/punish page (Alibaba baxia puts it under `data.url`;
 /// others name a top-level `url`/`redirect`). The clearance flow opens this page; once it is passed (by a person, or

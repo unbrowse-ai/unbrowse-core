@@ -170,3 +170,40 @@ fn wall_url(wall: &Wall) -> String {
         _ => String::new(),
     }
 }
+
+/// The page a call was sent to is read before anything is spent on it: one that holds no check (the site's word that
+/// it won't answer this caller) buys no token and opens no browser, and the wall is left to time.
+#[test]
+fn a_page_with_no_check_on_it_is_left_to_time_with_nothing_spent() {
+    struct Says;
+    impl Fetch for Says {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            let page = "<html><body><p>We have detected unusual traffic from your network, please try again later.</p></body></html>";
+            Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: vec![], response_body: Some(page.into()), response_mime: "text/html".into(), resource_type: None, main_frame: None })
+        }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+    }
+    let wall = Wall::Check { url: "https://deny.example/punish/template.html?action=deny".into() };
+    let spent = std::cell::Cell::new(0);
+    let mut browser = |_: &str| {
+        spent.set(spent.get() + 1);
+        None
+    };
+    let pass = clear_with(&wall, &[proposed()], &mut Says, &mut |_| {
+        spent.set(spent.get() + 1);
+        Some("SOLVED".into())
+    }, Some(&mut browser));
+    assert!(pass.is_none());
+    assert_eq!(spent.get(), 0, "no token bought and no browser opened for a page that holds no check");
+}
+
+/// The solver clears a site at most once in a while: a wall back sooner is left to time.
+#[test]
+fn a_site_is_cleared_again_only_once_its_spacing_has_passed() {
+    let now = std::time::Instant::now();
+    assert!(spaced(None, now), "never cleared");
+    assert!(!spaced(Some(now), now + SPACING / 2), "walled again soon after a pass");
+    assert!(spaced(Some(now), now + SPACING), "once the spacing has passed");
+}
