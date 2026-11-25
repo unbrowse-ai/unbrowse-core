@@ -209,31 +209,21 @@ pub(crate) fn held_to_ceiling(reply: &mut serde_json::Value) {
 /// What is left over the ceiling once the answers are cut (or in a reply with none: a browse reply's page snapshot),
 /// taken from the reply's longest texts, each keeping its start up to the end of a line, and said in `texts_cut`. A
 /// page snapshot's start is the top of the page, where the first results are; a client that refuses a reply over its
-/// limit hands the agent nothing at all.
+/// limit hands the agent nothing at all. Each cut takes `saying` more than is over, which is room for `texts_cut`
+/// itself, so a text is cut once: the next pass, if any, cuts the next longest.
 fn texts_to_ceiling(reply: &mut serde_json::Value, saying: usize) {
     let mut cuts: Vec<Cut> = Vec::new();
-    for _ in 0..8 {
-        let over = size(reply).saturating_sub(REPLY_BUDGET);
-        if over == 0 {
-            break;
-        }
+    while size(reply) > REPLY_BUDGET && cuts.len() < 8 {
+        let over = size(reply) - REPLY_BUDGET;
         let mut longest = (String::new(), 0usize);
         longest_text(reply, String::new(), &mut longest);
         let (at, chars) = longest;
-        if chars == 0 {
-            break;
-        }
-        let Some(serde_json::Value::String(s)) = reply.pointer_mut(&at) else { break };
+        let Some(serde_json::Value::String(s)) = reply.pointer_mut(&at).filter(|_| chars > 0) else { break };
         // A text's escaped size is at least its characters, so this many fewer characters is at least `over` fewer bytes.
-        let keep = chars.saturating_sub(over + saying);
-        let end = s.char_indices().nth(keep).map(|(i, _)| i).unwrap_or(s.len());
+        let end = s.char_indices().nth(chars.saturating_sub(over + saying)).map_or(s.len(), |(i, _)| i);
         let end = s[..end].rfind('\n').filter(|&nl| end - nl < 2048).unwrap_or(end);
         s.truncate(end);
-        let kept = s.chars().count();
-        match cuts.iter_mut().find(|c| c.at == at) {
-            Some(c) => c.kept = kept,
-            None => cuts.push(Cut { at, kept, total: chars, unit: "chars" }),
-        }
+        cuts.push(Cut { kept: s.chars().count(), at, total: chars, unit: "chars" });
     }
     if cuts.is_empty() {
         return;
@@ -244,19 +234,6 @@ fn texts_to_ceiling(reply: &mut serde_json::Value, saying: usize) {
     );
     if let Some(o) = reply.as_object_mut() {
         o.insert("texts_cut".into(), serde_json::json!({ "cuts": cuts, "note": note }));
-    }
-    // The note itself must fit: what it added comes off the same text again.
-    let over = size(reply).saturating_sub(REPLY_BUDGET);
-    if over > 0 {
-        let at = reply["texts_cut"]["cuts"][0]["at"].as_str().unwrap_or_default().to_string();
-        if let Some(serde_json::Value::String(s)) = reply.pointer_mut(&at) {
-            let keep = s.chars().count().saturating_sub(over);
-            let end = s.char_indices().nth(keep).map(|(i, _)| i).unwrap_or(s.len());
-            let end = s[..end].rfind('\n').unwrap_or(end);
-            s.truncate(end);
-            let kept = s.chars().count();
-            reply["texts_cut"]["cuts"][0]["kept"] = serde_json::json!(kept);
-        }
     }
 }
 
@@ -3143,6 +3120,23 @@ mod tests {
         let before = small.clone();
         held_to_ceiling(&mut small);
         assert_eq!(small, before, "a reply under the ceiling is untouched");
+    }
+
+    /// A reply over the ceiling with no text in it is left as it is, said in the log: there is nothing a cut could keep
+    /// the start of. A long text inside a list is found and cut like any other.
+    #[test]
+    fn the_ceiling_cuts_a_text_in_a_list_and_leaves_a_reply_with_no_text() {
+        let numbers: Vec<u64> = (0..20_000).collect();
+        let mut plain = serde_json::json!({ "n": numbers });
+        let before = plain.clone();
+        texts_to_ceiling(&mut plain, 2048);
+        assert_eq!(plain, before, "no text: nothing to cut");
+        let long = "- row\n".repeat(12_000);
+        let mut listed = serde_json::json!({ "how": "browse", "n": 7, "pages": [{ "url": "https://a.example/", "page": long }] });
+        held_to_ceiling(&mut listed);
+        assert!(size(&listed) <= REPLY_BUDGET, "{}", size(&listed));
+        assert_eq!(listed["texts_cut"]["cuts"][0]["at"], "/pages/0/page", "{}", listed["texts_cut"]);
+        assert_eq!((listed["n"].as_u64(), listed["pages"][0]["url"].as_str()), (Some(7), Some("https://a.example/")));
     }
 
     /// The owner is shown a route's session values, a piece of their value and a form body as they are sent; a body
