@@ -10,7 +10,11 @@
 #   nightly, on staging   the whole bank: the floor's early warning, red when the promotion gate would refuse it
 #   push to release/**    the whole bank on the candidate: the run the promotion gate (release.yml, promotion-gate.yml)
 #                         reads, kept as the artifact `gate-bank-full-<tree>`
-#   by hand               either, on any branch
+#   by hand               either, on any branch; or `top1k`, the bench (UNB-307): the top 1,000 sites of
+#                         test-banks/popular-sites/top-1000.json, cold and warm (2,000 tasks, made by run_gate.py's
+#                         one rule), dealt into `shards` jobs side by side (`only` picks some), `sites` to take the
+#                         first N in rank order, `resume_run` to keep what an earlier run of the same tree's shard
+#                         finished. Report only for now: each shard's score and cost, then every shard's together.
 #
 # No pull request starts it. A ready pull request into staging from a branch of this repository runs the same slice
 # in pr-agent-checks.yml (UNB-248), the one pull request workflow allowed a model's credential, under its own rules in
@@ -67,10 +71,26 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: slice or full
+        description: slice, full, or top1k (the top 1,000 sites, cold and warm; UNB-307)
         type: choice
-        options: [slice, full]
+        options: [slice, full, top1k]
         default: slice
+      sites:
+        description: "top1k: only the first N sites in rank order (empty: all 1,000)"
+        type: string
+        default: ""
+      shards:
+        description: "top1k: how many jobs the sites are dealt into, side by side"
+        type: string
+        default: "1"
+      only:
+        description: "top1k: which shards to run, from 0, comma-separated (empty: every one)"
+        type: string
+        default: ""
+      resume_run:
+        description: "top1k: an earlier run's id; each shard keeps what that run's same shard of the same tree finished"
+        type: string
+        default: ""
 
 concurrency:
   group: gate-bank-${{ github.workflow }}-${{ github.ref }}
@@ -98,6 +118,8 @@ jobs:
       contents: read
     outputs:
       bank: ${{ steps.place.outputs.bank }}
+      scope: ${{ steps.shards.outputs.scope }}
+      shards: ${{ steps.shards.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,17 +142,47 @@ jobs:
           else
             python3 -I .github/scripts/place_jobs.py bank=mac
           fi
+      # The scope, and the jobs the bank runs as: one for the slice or the whole bank, one per shard for top1k.
+      - id: shards
+        env:
+          SCOPE: ${{ inputs.scope == 'top1k' && 'top1k' || ((inputs.scope == 'slice' || github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) && 'slice' || 'full') }}
+          SHARDS: ${{ inputs.shards }}
+          ONLY: ${{ inputs.only }}
+          SITES: ${{ inputs.sites }}
+        run: |
+          said=$(python3 -I -c '
+          import json, os
+          scope = os.environ["SCOPE"]
+          n = int(os.environ.get("SHARDS") or 1) if scope == "top1k" else 1
+          assert 1 <= n <= 64, f"shards {n}: want 1 to 64"
+          assert (os.environ.get("SITES") or "0").isdigit(), "sites: a number"
+          only = sorted({int(x) for x in (os.environ.get("ONLY") or "").split(",") if x.strip()}) or list(range(n))
+          assert all(0 <= i < n for i in only), f"only {only}: shards are 0 to {n - 1}"
+          label = (lambda i: f"top1k, shard {i + 1} of {n}") if scope == "top1k" else (lambda i: scope)
+          print("scope=" + scope)
+          print("shards=" + json.dumps([{"i": i, "n": n, "label": label(i)} for i in only]))
+          ')
+          echo "$said" | tee -a "$GITHUB_OUTPUT"
 
   bank:
     needs: place
     if: github.event_name != 'schedule' || github.ref == 'refs/heads/staging'
-    name: Gate bank (${{ (inputs.scope == 'slice' || github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) && 'slice' || 'full' }})
+    name: Gate bank (${{ matrix.shard.label }})
     runs-on: ${{ fromJSON(needs.place.outputs.bank) }}
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.place.outputs.shards) }}
     permissions:
+      # actions: read for `resume_run` (an earlier run's artifact); a caller (qa.yml) already gives it.
+      actions: read
       contents: read
     env:
-      SCOPE: ${{ (inputs.scope == 'slice' || github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) && 'slice' || 'full' }}
+      SCOPE: ${{ needs.place.outputs.scope }}
+      # top1k: this job's shard of the sites (i/n, i from 0), and the first N sites when the run takes only some.
+      SHARD: ${{ matrix.shard.i }}/${{ matrix.shard.n }}
+      SITES: ${{ inputs.sites }}
       # Every run execs CLAUDE_BIN by hand, and it is this wrapper: the switch decides at run time whether that is
       # opencode or the pinned claude CLI, so the bank's Claude argv files work on either, translated where needed.
       CLAUDE_BIN: ${{ github.workspace }}/.github/scripts/agent_cli.py
@@ -139,6 +191,27 @@ jobs:
         with:
           persist-credentials: false
       - run: echo "GATE=$RUNNER_TEMP/gate" >> "$GITHUB_ENV"
+      - id: tree
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      # A shard started again keeps what an earlier run of the same tree's same shard finished (run_gate.py resumes:
+      # a task in results.jsonl is not prepared again, unless it hit infrastructure).
+      - if: ${{ env.SCOPE == 'top1k' && inputs.resume_run != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ inputs.resume_run }}
+          github-token: ${{ github.token }}
+          pattern: gate-bank-top1k-${{ steps.tree.outputs.tree }}-${{ matrix.shard.i }}of${{ matrix.shard.n }}
+          path: ${{ runner.temp }}/resume
+      - if: ${{ env.SCOPE == 'top1k' && inputs.resume_run != '' }}
+        name: Keep the earlier run's results
+        run: |
+          mkdir -p "$GATE"
+          found=$(find "$RUNNER_TEMP/resume" -name results.jsonl 2>/dev/null | head -1)
+          [ -n "$found" ] || { echo "::error::run $RESUME has no artifact for shard $SHARD of tree ${{ steps.tree.outputs.tree }}"; exit 1; }
+          cp "$found" "$GATE/results.jsonl"
+          echo "kept $(wc -l < "$GATE/results.jsonl") result line(s) from run $RESUME"
+        env:
+          RESUME: ${{ inputs.resume_run }}
       # Node before the CLI's npm ci: a self-hosted Mac's runner service has no npm on its PATH ("npm: command not
       # found", run 44870008228 on lewis-macbook-pro); a hosted image ships one.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -241,8 +314,12 @@ jobs:
       - name: Start the scratch nodes and write the clients' runs
         run: |
           mkdir -p "$GATE"
-          if [ "$SCOPE" = slice ]; then pick="--slice test-banks/gate/slice.json"; per=6; else pick=""; per=12; fi
-          left=$(python3 -I test-banks/gate/run_gate.py left --out "$GATE/none.jsonl" $pick)
+          case "$SCOPE" in
+            slice) pick="--slice test-banks/gate/slice.json"; per=6 ;;
+            top1k) pick="--bank test-banks/popular-sites/top-1000.json --shard $SHARD${SITES:+ --first $SITES}"; per=12 ;;
+            *) pick=""; per=12 ;;
+          esac
+          left=$(python3 -I test-banks/gate/run_gate.py left --out "$GATE/results.jsonl" $pick)
           rounds=$(( (left + per - 1) / per ))
           mcps=""
           r=0
@@ -257,8 +334,9 @@ jobs:
             mcps="$mcps --mcp $dir/mcp.json"
             r=$((r + 1))
           done
+          [ "$rounds" -gt 0 ] || { echo "nothing left to run"; mkdir -p "$GATE/runs"; exit 0; }
           python3 -I test-banks/gate/run_gate.py prepare --dir "$GATE/runs" $mcps --per "$per" $pick \
-            --claude "$CLAUDE_BIN" --build "$GITHUB_SHA debug"
+            --out "$GATE/results.jsonl" --claude "$CLAUDE_BIN" --build "$GITHUB_SHA debug"
           echo "$left task(s) in $rounds round(s)"
 
       # The credential is here and in the judges' step alone. Each run is the locked CLI on its argument file, three at
@@ -321,6 +399,16 @@ jobs:
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
           [ "$SCOPE" = slice ] && pick="--slice test-banks/gate/slice.json" || pick=""
           python3 -I test-banks/gate/run_gate.py collect --dir "$GATE/runs" --out "$GATE/results.jsonl"
+          if [ "$SCOPE" = top1k ]; then
+            # The bench reports; the release gate on it is UNB-307's next step. Red only when the shard ran nothing.
+            pick="--bank test-banks/popular-sites/top-1000.json --shard $SHARD${SITES:+ --first $SITES}"
+            python3 -I test-banks/gate/run_gate.py score --out "$GATE/results.jsonl" $pick --md "$GATE/score.md" > /dev/null
+            echo "top1k shard $SHARD${SITES:+ of the first $SITES sites}" > "$GATE/verdict.md"
+            { echo "### Gate bank (top1k, shard $SHARD), tree \`$tree\`"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
+            [ -s "$GATE/results.jsonl" ] || { echo "::error title=Gate bank (top1k) ran nothing::shard $SHARD has no result"; exit 1; }
+            echo "TOP1K_SHARD_OK shard=$SHARD tree=${tree::12}"
+            exit 0
+          fi
           python3 -I test-banks/gate/run_gate.py score --out "$GATE/results.jsonl" $pick --md "$GATE/score.md" > /dev/null
           status=0
           python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$GATE/results.jsonl" $pick --md "$GATE/verdict.md" || status=$?
@@ -334,12 +422,51 @@ jobs:
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gate-bank-${{ env.SCOPE }}-${{ steps.verdict.outputs.tree || github.sha }}
+          name: gate-bank-${{ env.SCOPE }}-${{ steps.verdict.outputs.tree || github.sha }}${{ env.SCOPE == 'top1k' && format('-{0}of{1}', matrix.shard.i, matrix.shard.n) || '' }}
           path: |
             ${{ env.GATE }}/results.jsonl
             ${{ env.GATE }}/score.md
             ${{ env.GATE }}/verdict.md
           if-no-files-found: ignore
+          retention-days: 90
+
+  # top1k: every shard's results as one, scored over the sites the run took (a shard that did not run counts its tasks
+  # not run), kept as `gate-bank-top1k-<tree>`: the run the bench's release gate reads.
+  top1k:
+    needs: [place, bank]
+    if: ${{ !cancelled() && needs.place.outputs.scope == 'top1k' }}
+    name: Gate bank (top1k, every shard)
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      SITES: ${{ inputs.sites }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: gate-bank-top1k-*
+          path: ${{ runner.temp }}/shards
+      - name: Every shard's score
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          out="$RUNNER_TEMP/top1k"
+          mkdir -p "$out"
+          find "$RUNNER_TEMP/shards" -path "*gate-bank-top1k-$tree-*" -name results.jsonl | sort | xargs -r cat > "$out/results.jsonl"
+          python3 -I test-banks/gate/run_gate.py score --out "$out/results.jsonl" --bank test-banks/popular-sites/top-1000.json \
+            ${SITES:+--first $SITES} --md "$out/score.md" > /dev/null
+          { echo "### Gate bank (top1k, every shard), tree \`$tree\`"; cat "$out/score.md"; } >> "$GITHUB_STEP_SUMMARY"
+          head -6 "$out/score.md"
+          echo "tree=$tree" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-bank-top1k-${{ env.tree }}
+          path: |
+            ${{ runner.temp }}/top1k/results.jsonl
+            ${{ runner.temp }}/top1k/score.md
           retention-days: 90
 
   # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red. Called from QA, QA
