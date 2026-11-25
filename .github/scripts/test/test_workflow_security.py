@@ -984,7 +984,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         # this repository's collector from a trusted checkout, installs nothing, and posts no pull request's run.
         wf = ROOT / ".github/workflows"
         holders = sorted(p.name for p in wf.glob("*.y*ml") if "secrets.DASHBOARD_INGEST_KEY" in p.read_text())
-        self.assertEqual(holders, ["dashboard-post.yml", "dashboard.yml", "gate-bank.yml", "qa.yml"])
+        self.assertEqual(holders, ["dashboard-post.yml", "dashboard.yml", "gate-1k.yml", "gate-bank.yml", "qa.yml"])
         post = yaml.safe_load((wf / "dashboard-post.yml").read_text())
         self.assertEqual(list(_triggers(post)), ["workflow_call"])
         self.assertEqual(list(post["jobs"]), ["post"])
@@ -1009,9 +1009,11 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertNotIn("||", cond)
         self.assertIn("github.event.workflow_run.event != 'pull_request'", cond)
         self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", cond)
-        for name in ("qa.yml", "gate-bank.yml"):
+        for name in ("qa.yml", "gate-bank.yml", "gate-1k.yml"):
             doc = yaml.safe_load((wf / name).read_text())
             self.assertFalse(any(t.startswith("pull_request") for t in _triggers(doc)), name)
+            if name == "gate-1k.yml":
+                continue
             self.assertEqual(doc["jobs"]["dashboard"]["uses"], "./.github/workflows/dashboard-post.yml", name)
             self.assertEqual(doc["jobs"]["dashboard"]["permissions"], {"actions": "read", "contents": "read"}, name)
 

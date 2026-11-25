@@ -599,10 +599,11 @@ jobs:
           retention-days: 90
 
   # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red. Called from QA, QA
-  # posts its own run's numbers, so this one is skipped there.
+  # posts its own run's numbers, so this one is skipped there; called from Gate 1k (a release branch), it posts, after
+  # the top1k job, so the run's gate-1k-<tree> is there to read (UNB-307).
   dashboard:
-    needs: bank
-    if: always() && github.workflow == 'Gate bank'
+    needs: [bank, top1k]
+    if: always() && (github.workflow == 'Gate bank' || github.workflow == 'Gate 1k')
     permissions:
       actions: read
       contents: read
