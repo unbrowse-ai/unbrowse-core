@@ -5407,6 +5407,9 @@
         "browser_fetch": {
           "type": "boolean"
         },
+        "call_browser": {
+          "type": "boolean"
+        },
         "owner": {
           "$ref": "#/types/OwnerReach"
         }
@@ -6043,7 +6046,7 @@
     },
     {
       "tool": "unbrowse_call",
-      "description": "Replay a route by id. Inputs use the route's names. Unused inputs appear in ignored_inputs. Fields as in unbrowse_do. Files use paths under AGENT_BROWSER_FILE_ROOT (default ~/.agent-browser/files) and a fresh upload id. Vault card approval shows the route and non-secret inputs and waits up to 5 min. The node pays once per network route, runs with the owner's session and caches the body. The reply's network object gives entry, server and cached. Fees above the owner's limit and robots opt-outs are refused unpaid. Failed writes are never resent automatically. Read possible_commit and retry (as_is, check_first, never) before retrying.",
+      "description": "Replay a route by id. Inputs use the route's names. Unused inputs appear in ignored_inputs. Fields as in unbrowse_do. Files use paths under AGENT_BROWSER_FILE_ROOT (default ~/.agent-browser/files) and a fresh upload id. A vault card requires the owner's confirmation of the route and non-secret inputs within 5 min. The node pays once per network route, runs with the owner's session and caches the body. The reply's network object gives entry, server and cached. Fees above the owner's limit and robots opt-outs are refused unpaid. Failed writes are never resent automatically. Read possible_commit and retry (as_is, check_first, never) before retrying.",
       "method": "POST",
       "path": "/v1/routes/{id}/call",
       "renamed": [

@@ -1809,6 +1809,7 @@ class _WhoamiRequired(TypedDict):
 class Whoami(_WhoamiRequired, total=False):
     browser: BrowserState
     browser_fetch: bool
+    call_browser: bool
     owner: OwnerReach
 
 

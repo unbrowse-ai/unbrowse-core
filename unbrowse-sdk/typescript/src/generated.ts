@@ -817,6 +817,7 @@ export type Whoami = {
   node: string;
   browser?: BrowserState;
   browser_fetch?: boolean;
+  call_browser?: boolean;
   owner?: OwnerReach;
 };
 export type WrongPage = { page: string; why: string };

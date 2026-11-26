@@ -87,15 +87,15 @@ pub(super) fn waits_for_the_browser(route: &store::Route) -> bool {
 tokio::task_local! {
     /// Whether the ask this task answers said `browser: never` ([`with_the_browser_shut`]).
     static BROWSER_SHUT: bool;
-    static CALL_ANSWER: std::cell::RefCell<Option<Value>>;
+    /// The unprojected reply of the call that a goal is confirming.
+    static WHOLE_CALL: std::cell::Cell<Option<Arc<run::WholeAnswer>>>;
 }
 
-pub(super) fn with_call_answer<F: std::future::Future>(work: F) -> impl std::future::Future<Output = (F::Output, Option<Value>)> {
+pub(super) fn with_call_answer<F: std::future::Future>(work: F) -> impl std::future::Future<Output = (F::Output, Option<Arc<run::WholeAnswer>>)> {
     let work = Box::pin(work);
-    CALL_ANSWER.scope(std::cell::RefCell::new(None), async move {
+    WHOLE_CALL.scope(std::cell::Cell::new(None), async move {
         let reply = work.await;
-        let answer = CALL_ANSWER.with(|cell| cell.take());
-        (reply, answer)
+        (reply, WHOLE_CALL.with(std::cell::Cell::take))
     })
 }
 
@@ -154,6 +154,11 @@ pub(crate) async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: Has
 /// The same, handing back `fields` of the answer besides the route's defaults (`*` for the whole of it).
 pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
     do_call_as_seen(node, a, id, inputs, fields, None).await
+}
+
+pub(super) async fn do_call_with_whole(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>) -> Result<(Value, Option<run::WholeAnswer>), Fail> {
+    let (reply, whole) = with_call_answer(do_call_fields(node, a, id, inputs, Vec::new())).await;
+    Ok((reply?, whole.map(Arc::unwrap_or_clone)))
 }
 
 /// The same, for a caller that chose the route by what it was when it looked (`seen_write`: whether it changed the
@@ -729,7 +734,6 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     }
     node.events.tell("call", &started.end(&r, paid));
     node.events.emit("activity", ());
-    let _ = CALL_ANSWER.try_with(|answer| answer.replace(r.whole_answer));
     let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated, "fields": r.fields, "browser": r.browser });
     if let Some(more) = &r.more {
         out["more"] = json!(more);
@@ -776,6 +780,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
             "ran_on": "this node, under its own session: the node that served the body never sees the call",
         });
     }
+    let _ = WHOLE_CALL.try_with(|slot| slot.set(r.whole));
     Ok(out)
 }
 

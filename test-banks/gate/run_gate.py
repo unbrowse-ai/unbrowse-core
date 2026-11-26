@@ -106,7 +106,7 @@ WARM_RULES = (
     'for the same site and operation, then use unbrowse_call with browser: "never" and the current task\'s values.\n'
     '- Use the order and fields of the site records returned by replay. Use the saved route for any additional '
     'fields you need. Keep the requested search values in any follow-up calls. Do not open a browser to confirm the '
-    'results or learn the route again. If replay does not supply the requested data, report the failure and its evidence.'
+    'results, learn the route again, or use a remote route. If replay does not supply the requested data, report the failure and its evidence.'
 )
 SYSTEM = ("You are a careful web research agent in a benchmark. Follow the user's rules exactly and end "
           "with the requested JSON block. If three attempts to access the same site fail with DNS, "
@@ -157,6 +157,8 @@ def warm_browser(calls):
             why.append("drove the page with unbrowse_browse")
         elif tool.endswith("unbrowse_walk"):
             why.append("walked the page with unbrowse_walk")
+        elif tool.endswith("unbrowse_challenge"):
+            why.append("used the browser challenge tool")
         elif tool.endswith(("unbrowse_do", "unbrowse_call")) and not c.get("is_error"):
             name = "unbrowse_do" if tool.endswith("unbrowse_do") else "unbrowse_call"
             hows = [h for h in said["how"] if h not in ("called", "working")] if name == "unbrowse_do" else []
@@ -212,6 +214,21 @@ def run_claude(cmd, timeout):
             return out.splitlines(), "timeout", True
 
 
+def trace_excerpt(text):
+    return limit_evidence(SECRET.sub("[REDACTED]", text), TRACE_RESULT_LIMIT)
+
+
+def limit_evidence(text, limit):
+    if len(text) <= limit:
+        return text
+    gap = "\n[Middle of tool reply omitted]\n"
+    kept = limit - len(gap)
+    if kept < 5:
+        return text[:limit]
+    first = kept * 4 // 5
+    return text[:first] + gap + text[-(kept - first):]
+
+
 def parse_stream(lines):
     calls, pending, final, meta = [], {}, None, {}
     for line in lines:
@@ -231,7 +248,7 @@ def parse_stream(lines):
                     content = b.get("content")
                     text = content if isinstance(content, str) else " ".join(
                         x.get("text", "") for x in (content or []) if isinstance(x, dict))
-                    c.update(is_error=bool(b.get("is_error")), result=SECRET.sub("[REDACTED]", text)[:TRACE_RESULT_LIMIT],
+                    c.update(is_error=bool(b.get("is_error")), result=trace_excerpt(text),
                              said=reply_says(text))
                     calls.append(c)
         elif ev.get("type") == "result":
@@ -249,30 +266,42 @@ def last_json(text):
     return None
 
 
+def judge_evidence(trace):
+    replies, actions = [], []
+    for number, call in enumerate(trace, start=1):
+        tool = call["tool"]
+        result = call.get("result") or ""
+        arguments = call.get("input") or {}
+        words = arguments.get("do") if isinstance(arguments, dict) else None
+        if tool.endswith("unbrowse_browse") and isinstance(words, list) and words:
+            action = words[0]
+            if action in ("open", "click", "fill", "type", "press", "eval", "get", "snapshot", "scroll"):
+                tool = f"{tool} ({action})"
+            if action in ("click", "fill", "type", "press"):
+                actions.append(f"{number}. {tool}: {result[:180]}")
+        replies.append(f"{number}. {tool}: {result}")
+    separator = "\n---\n"
+    seen = separator.join(replies)
+    if len(seen) <= JUDGE_TRACE_LIMIT:
+        return seen
+    action_summary = "\n".join(actions)[:2_000]
+    summary = f"\nBrowser actions by call number:\n{action_summary}\n" if action_summary else ""
+    remaining = JUDGE_TRACE_LIMIT - len(summary) - len(separator) * (len(replies) - 1)
+    # Short replies leave room for longer ones, and even middle replies retain an excerpt in time order.
+    for position, i in enumerate(sorted(range(len(replies)), key=lambda i: len(replies[i]))):
+        replies[i] = limit_evidence(replies[i], max(0, remaining // (len(replies) - position)))
+        remaining -= len(replies[i])
+    return separator.join(replies) + summary
+
+
 def judge_prompt(task, res, cold=None):
     """The judge's ask. A warm twin (`after`) is also shown its cold twin's task and answer: it is right only if the cold
     answer was, this one matches it in kind, and its records changed with the value. A twin whose cold run left no
     answer is judged against nothing, and says so."""
-    def seen_call(call):
-        tool = call["tool"]
-        if tool.endswith("unbrowse_browse") and isinstance(call.get("input"), dict):
-            words = call["input"].get("do")
-            if isinstance(words, list) and words and words[0] in ("open", "click", "fill", "type", "press", "eval", "get", "snapshot", "scroll"):
-                tool = f"{tool} ({words[0]})"
-        return f"{tool}: {call.get('result', '')}"
-
-    separator = "\n---\n"
-    replies = [seen_call(call) for call in res["trace"]]
-    if sum(map(len, replies)) + len(separator) * (len(replies) - 1) > JUDGE_TRACE_LIMIT:
-        remaining = JUDGE_TRACE_LIMIT - len(separator) * (len(replies) - 1)
-        # Keep every tool reply in time order. Short replies leave room for longer ones.
-        for position, i in enumerate(sorted(range(len(replies)), key=lambda i: len(replies[i]))):
-            replies[i] = replies[i][:max(0, remaining // (len(replies) - position))]
-            remaining -= len(replies[i])
-    seen = separator.join(replies)
     text = JUDGE.format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]), check=task["check"],
                         check_words=describe_check(task["check"]), answer=json.dumps(res["answer"], indent=1),
-                        seen=seen or "(no tool results)", needed_hands="yes" if res["needed_hands"] else "no")
+                        seen=judge_evidence(res["trace"]) or "(no tool results)",
+                        needed_hands="yes" if res["needed_hands"] else "no")
     if task.get("after"):
         text += (JUDGE_WARM_READ if task.get("kind") == "read" else JUDGE_WARM).format(cold_task=taskmod.fill_dates((cold or {}).get("task_text") or task["after"]),
                                   cold_answer=json.dumps((cold or {}).get("answer"), indent=1) if cold else
