@@ -4902,6 +4902,42 @@ fn a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[test]
+fn another_stored_read_is_called_before_browser_confirmation() {
+    let (home, rt, node, agent, _) = node_and_site("other-stored-read", vec![(200, "{}")]);
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let heard = calls.clone();
+    let port = a_site_answering_by_its_request(move |target| {
+        heard.lock().unwrap().push(target.to_string());
+        let word = if target.starts_with("/find?") { "chairs" } else { "lamps" };
+        let items: Vec<_> = (0..6).map(|n| json!({"title": format!("{word} model {n}")})).collect();
+        (200, json!({"results": items}).to_string())
+    });
+    let root = format!("http://127.0.0.1:{port}/find?q=lamps");
+    let goal = "search the listings";
+    let mut stale = a_lamps_route_on("stale-call", port);
+    stale.what = goal.into();
+    stale.root = root.clone();
+    store::save_route(&stale).unwrap();
+    let mut page = a_lamps_route_on("opening-page", port);
+    page.what = goal.into();
+    page.root = root;
+    page.path = "/find?q={q}".into();
+    page.graph.steps[0].url = format!("http://127.0.0.1:{port}/find?q={{q}}");
+    page.graph.provisional = true;
+    store::save_route(&page).unwrap();
+    let ask = DoBody {
+        goal: goal.into(), url: format!("http://127.0.0.1:{port}/find?q=chairs"), browser: "never".into(),
+        inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: true, budget_usdc: None,
+    };
+    let reply = rt.block_on(do_goal(&node, &agent, ask)).expect("the next stored route can answer");
+    assert_eq!(reply["route"]["id"], "opening-page", "{reply}");
+    assert_eq!(reply["result"]["browser"], false, "{reply}");
+    assert!(reply["result"]["data"].to_string().contains("chairs model 2"), "{reply}");
+    assert_eq!(*calls.lock().unwrap(), ["/api/items?q=chairs", "/find?q=chairs"]);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A second value on a learned search route is answered by that route's own call, the same route, and no page is
 /// walked, where the answer is a page read whole: its results sit among the links of the site's frame, a hundred
 /// links both values' pages hold. Before, fewer than half the links naming the new value put the call in doubt, the

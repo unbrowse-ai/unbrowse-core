@@ -110,7 +110,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     if unbrowse_learn::goal::only_reads(&goal) {
         tries.sort_by_key(asks_least);
     }
-    // A read route whose answer was not taken comes back once, `browsed`, to be served by the browser beside it.
+    // A read route whose answer was not taken comes back once, `browsed`, after the other stored reads.
     let mut queue: std::collections::VecDeque<(store::Route, bool)> = tries.into_iter().map(|r| (r, false)).collect();
     // What the first route the goal called said when its call failed: told with the browser's refusal, should the goal
     // end there (`tried_first`). A route passed over without a call (a value the ask doesn't give) is not one: for it
@@ -204,7 +204,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 failed = failed.or(fail(json!(format!("its call for this value does not stand on its own: {doubt}"))));
                 continue;
             }
-            queue.push_front((route.clone(), true));
+            queue.push_back((route, true));
             continue;
         }
         // A route learned from one sighting, asked a value it was not learned on, with the switch on: the browser
@@ -337,8 +337,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                             // not taken is served by the browser, the route called beside it (`learn::confirm`): a
                             // walk that finds nothing there too leaves the route standing and answers with what the
                             // browser got, and one that finds what the route missed learns the route that stands.
-                            eprintln!("   [goal] {} {} was called and its answer not taken: the browser serves the ask beside it: {}", route.method, route.site, why.as_str().unwrap_or("it did not answer").chars().take(200).collect::<String>());
-                            queue.push_front((route.clone(), true));
+                            let why = why.as_str().unwrap_or("it did not answer");
+                            refused_first.get_or_insert_with(|| why.to_string());
+                            eprintln!("   [goal] {} {} was called and its answer not taken: browser confirmation queued: {}", route.method, route.site, why.chars().take(200).collect::<String>());
+                            queue.push_back((route, true));
                             continue;
                         }
                         None => {
