@@ -1605,7 +1605,11 @@ pub(crate) fn observed_walk_origin(route: &store::Route, inputs: &HashMap<String
 }
 
 fn origin_has_secret(origin: &str, secrets: &[(String, String)]) -> bool {
-    secrets.iter().any(|(value, _)| unbrowse_learn::trace::Written::of(value).carries(origin))
+    let lower_origin = origin.to_lowercase();
+    secrets.iter().any(|(value, _)| {
+        let written = unbrowse_learn::trace::Written::of(value);
+        written.carries(origin) || written.forms().iter().any(|(form, _)| lower_origin.contains(&form.to_lowercase()))
+    })
 }
 
 /// The values the jar of `graph`'s site holds that a call may send as a session, each with the name the reply shows
