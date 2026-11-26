@@ -59,11 +59,11 @@ def main():
                 continue
             try:
                 message = json.loads(line)
-            except (json.JSONDecodeError, RecursionError):
+            except (ValueError, RecursionError):
                 send(output_lock, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "not JSON"}})
                 continue
-            if not isinstance(message, dict):
-                send(output_lock, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "expected a request object"}})
+            if not isinstance(message, dict) or not isinstance(message.get("method"), str):
+                send(output_lock, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "expected a request object with a string method"}})
                 continue
             if message.get("method") in ("initialize", "notifications/initialized"):
                 if session := forward(url, headers, line, message, output_lock):
