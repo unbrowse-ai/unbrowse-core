@@ -120,17 +120,25 @@ SECRET = re.compile(r"(unb_[A-Za-z0-9_.-]{8,}|sk-ant-[A-Za-z0-9_-]+|gh[pousr]_[A
 HANDS = re.compile(r'(?i)"how"\s*:\s*"browse"|needs (clicks|hands)|needs clicks or typing')
 NO_SERVER = re.compile(r"(?i)not (available|connected)|failed to connect|no .*tool")
 LOADS_TOOLS = {"ToolSearch"}
-# What the node said answered an ask: a route it called (`called`), or the page learned, walked or handed over.
-HOW = re.compile(r'"how"\s*:\s*"([a-z_]+)"')
-BROWSER_USED = re.compile(r'"browser"\s*:\s*true')
 
 
 def reply_says(text):
     """What one node reply says about how it was answered: its `how`s, whether the browser ran, whether the page needs
     hands. Read from the whole reply, before the trace cuts it to 4000 characters: the node writes `browser` last, and
     a fresh verifier of #935 (25 Nov 2026) found a 6 KB warm reply that used the browser scored right."""
-    return {"how": sorted(set(HOW.findall(text))), "browser": bool(BROWSER_USED.search(text)),
-            "hands": bool(HANDS.search(text))}
+    try:
+        reply = json.loads(text)
+    except json.JSONDecodeError:
+        return {"how": [], "browser": False, "hands": bool(HANDS.search(text))}
+    if not isinstance(reply, dict):
+        return {"how": [], "browser": False, "hands": False}
+    how = reply.get("how")
+    result = reply.get("result")
+    meta = [reply, result] if isinstance(result, dict) else [reply]
+    notes = (part.get(key) for part in meta for key in ("why", "error", "note"))
+    return {"how": [how] if isinstance(how, str) else [],
+            "browser": any(part.get("browser") is True for part in meta),
+            "hands": how == "browse" or any(HANDS.search(note) for note in notes if isinstance(note, str))}
 
 
 def warm_browser(calls):

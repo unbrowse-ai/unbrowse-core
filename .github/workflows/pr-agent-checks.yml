@@ -698,7 +698,7 @@ jobs:
           for round in "$GATE/runs"/round-*; do
             log="$RUNNER_TEMP/n${round##*-}/node.log"
             if [ -f "$log" ]; then
-              grep '^eye ' "$log" > "$GATE/node-xray/${round##*/}.log" || true
+              awk '/^eye /' "$log" > "$GATE/node-xray/${round##*/}.log"
             fi
           done
           pick="--slice test-banks/gate/slice.json"

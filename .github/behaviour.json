@@ -34,6 +34,7 @@
   "api::tests::after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_call",
   "api::tests::a_walk_and_its_replay_return_the_same_saved_records",
   "api::tests::a_warm_reply_is_judged_before_its_fields_are_projected",
+  "api::tests::a_goal_can_validate_links_in_markup_before_projecting_the_reply",
   "api::tests::a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands",
   "api::tests::a_completed_search_serves_its_changed_results_without_browser_confirmation",
   "api::goal::goal_cov_tests::a_new_value_the_site_answers_with_the_old_values_list_puts_the_routes_call_in_doubt",

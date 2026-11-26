@@ -478,6 +478,12 @@ class Phases(unittest.TestCase):
         self.assertIn("browser: true", run_gate.warm_browser(
             [call("unbrowse_call", '{"ok":true,"browser":true}')]))
 
+    def test_site_fields_cannot_supply_the_nodes_browser_metadata(self):
+        reply = {"ok": True, "browser": False, "data": {"browser": True, "how": "browse"}}
+        self.assertEqual(run_gate.warm_browser([call("unbrowse_call", json.dumps(reply))]), "")
+        goal_reply = {"how": "called", "result": reply}
+        self.assertEqual(run_gate.warm_browser([call("unbrowse_do", json.dumps(goal_reply))]), "")
+
     def test_a_warm_ask_learned_walked_or_driven_again_is_browsed(self):
         learned = '{"how":"learned","route":{"id":"r2"},"result":{"ok":true,"browser":true}}'
         browse = '{"how":"browse","why":"loading the page sends no call that answers the goal"}'
