@@ -82,6 +82,7 @@ WHY = {
                          rebuild=[('Kind', 'Session')]),
     'walked-header': dict(wrote='hole', seam=['graph.rs::held_in_text'], tree='swap, or text where the site does not read it', rebuild=['lab/synth.rs::holding']),
     # What the node's log of the learn says (xray_log).
+    'browser-flow-landing': dict(seam=['learn.rs::learn_from_flow', 'learn.rs::not_the_page', 'learn.rs::main_pages', 'session.rs::from_lines'], tree=None, rebuild=[]),
     'picked-without-fields': dict(seam=['learn.rs::pick_and_keep', 'learn.rs::verify_learned'], tree='answer.step, settled by two walks or not written', rebuild=['lab/answer.rs::settle_of_two', 'lab/answer.rs::own_lines_back'],
                                   gap='A pick whose own reason says it holds none of what was asked for is still kept and answered as ok. The rebuild writes no route where no reply says the value back.'),
     'shell-kept': dict(seam=['learn.rs::verify_learned', 'learn.rs::pick_and_keep', 'learn/links.rs::borne_out'], tree='answer.step, settled by two walks or not written', rebuild=['lab/answer.rs::settle_of_two', 'lab/compile.rs::learn']),

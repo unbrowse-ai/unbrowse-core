@@ -6883,7 +6883,14 @@ fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Si
                 let origin = known_page.as_deref().and_then(|page| url::Url::parse(page.trim()).ok())
                     .map(|page| page.origin().ascii_serialization()).unwrap_or_else(|| format!("https://{site}/"));
                 eye(Eye::Started { walk: id.clone(), url: origin, goal, agent: who.to_string() });
-                eye(Eye::Failed { walk: id, error: "the recorded browser flow ended without an answering route".into() });
+                let decisions = decisions.into_inner().unwrap_or_else(|err| err.into_inner());
+                let observed_failure = decisions.iter().any(|event| matches!(event, Eye::Failed { .. }));
+                for event in decisions {
+                    eye(event);
+                }
+                if !observed_failure {
+                    eye(Eye::Failed { walk: id, error: "the recorded browser flow ended without an answering route".into() });
+                }
             }
             None
         }
@@ -7579,7 +7586,14 @@ fn learn_from_flow(
     // answer, and a walk of the same page is held to the same (`the_pages_ask_was_refused`). Kept as "the page,
     // read", it would answer every value with a title, a header and a footer.
     if !session.actions.iter().any(typed_value) {
-        if let Some(why) = with_flow(session, within, |flow| not_the_page(flow, &page).or_else(|| the_pages_ask_was_refused(flow, &page, site))) {
+        if let Some(why) = with_flow(session, within, |flow| {
+            let (why, reason) = not_the_page(flow, &page).map(|why| (why, "the captured navigation did not reach the requested page"))
+                .or_else(|| the_pages_ask_was_refused(flow, &page, site).map(|why| (why, "the captured page's own request was refused")))?;
+            let mut statuses: Vec<_> = main_pages(flow).into_iter().rev().take(4).map(|doc| doc.status).collect();
+            statuses.reverse();
+            eye(Eye::Failed { walk: id.to_string(), error: format!("{reason} ({} exchanges, main document statuses {statuses:?})", flow.exchanges.len()) });
+            Some(why)
+        }) {
             return Ok(Outcome::Nothing(why));
         }
     }
@@ -7699,6 +7713,7 @@ fn learn_from_flow(
             view.candidates.retain(|c| in_flow(c.index) && (!c.page || is_opened(&trace.exchanges[c.index])));
             pass_over(&mut view, trace, &rejected_calls(&page, goal));
             if view.candidates.is_empty() {
+                eye(Eye::Failed { walk: id.to_string(), error: format!("no recorded call reached candidate scoring ({} exchanges)", view.exchanges) });
                 return Ok(Outcome::Nothing("the browsing made no call that answers with data".into()));
             }
             let read: Vec<String> = session.actions.iter().filter(|a| a.kind == "read" && within(a.t)).filter_map(|a| a.value.clone()).collect();
@@ -13446,7 +13461,7 @@ $(document).ready(function() {
         };
         assert_eq!(walk, failed);
         assert_eq!(url.trim_end_matches('/'), format!("https://{site}"));
-        assert_eq!(error, "the recorded browser flow ended without an answering route");
+        assert_eq!(error, "the captured navigation did not reach the requested page (1 exchanges, main document statuses [404])");
     }
 
     /// A message sent by hand: the call that carries what the agent typed is the route, though it answers with
