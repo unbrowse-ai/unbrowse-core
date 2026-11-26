@@ -541,6 +541,33 @@ class ARegressionIsBisected(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("no LINEAR_API_KEY", p.stdout)
 
+    def test_subscription_runner_checks_the_subject_before_building_it(self):
+        steps = workflow("qa-runner.yml")["jobs"]["judge"]["steps"]
+        require_staging = next(s for s in steps if s.get("name") == "Require staging for subscription QA")
+        require_subject = next(s for s in steps if s.get("name") == "Require a trusted subject for subscription QA")
+        build = next(s for s in steps if s.get("name") == "Build the node and its browser at the commit under test")
+        self.assertLess(steps.index(require_staging), steps.index(require_subject))
+        self.assertLess(steps.index(require_subject), steps.index(build))
+        self.assertEqual(steps[0]["with"]["fetch-depth"], 0)
+        for step in (require_staging, require_subject):
+            self.assertEqual(step["if"], "vars.AGENT_AUTH == 'chatgpt'")
+        for ref, expected in (("refs/heads/staging", 0), ("refs/heads/qa-runner/test", 1)):
+            p = subprocess.run(["bash", "-e", "-c", require_staging["run"]],
+                               env=dict(os.environ, GITHUB_REF=ref), capture_output=True)
+            self.assertEqual(p.returncode, expected, p.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            commit = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                      "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm"]
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            subprocess.run([*commit, "approved"], cwd=tmp, check=True)
+            subprocess.run(["git", "clone", "-q", ".", "sut"], cwd=tmp, check=True)
+            run = ["bash", "-e", "-c", require_subject["run"]]
+            self.assertEqual(subprocess.run(run, cwd=tmp, capture_output=True).returncode, 0)
+            subprocess.run([*commit, "unapproved"], cwd=pathlib.Path(tmp) / "sut", check=True)
+            denied = subprocess.run(run, cwd=tmp, capture_output=True)
+            self.assertEqual(denied.returncode, 1)
+            self.assertIn(b"only run commits already in staging", denied.stdout)
+
     def test_a_red_bank_on_staging_starts_the_bisect_and_the_bisect_runs_the_qa_runner(self):
         watch = workflow("regression-watch.yml")
         names = {workflow(n)["name"] for n in ("qa.yml", "gate-bank.yml")}
