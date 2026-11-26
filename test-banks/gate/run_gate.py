@@ -304,7 +304,8 @@ def parse_stream(lines):
         if ev.get("type") == "assistant":
             for b in msg.get("content") or []:
                 if b.get("type") == "tool_use":
-                    pending[b["id"]] = {"call_id": b["id"], "tool": b["name"], "input": b.get("input"), "sent": event}
+                    pending[b["id"]] = {"call_id": b["id"], "tool": b["name"], "input": b.get("input"),
+                                        "sent": event, "model_step": b.get("model_step")}
         elif ev.get("type") == "user":
             for b in msg.get("content") or []:
                 if b.get("type") == "tool_result" and b.get("tool_use_id") in pending:
@@ -516,6 +517,7 @@ def repeat_evidence(case, url, calls, replies):
              if call["tool"] in (do_tool, call_tool)}
     asked, evidence = {}, []
     previous_receipt = -1
+    previous_step = None
     for reply in replies:
         entry = by_id.get(reply.get("call_id"))
         if reply.get("batch") or entry is None:
@@ -524,17 +526,20 @@ def repeat_evidence(case, url, calls, replies):
         request = call.get("input")
         if not isinstance(request, dict):
             continue
-        source, sent = request, call["sent"]
+        source, sent, model_step = request, call["sent"], call["model_step"]
         ask = request.get("ask")
         if call["tool"] == do_tool and isinstance(ask, str) and ask.strip():
             tracked = asked.get(ask.strip())
             if tracked is None:
                 continue
-            source, sent = tracked
+            source, sent, model_step = tracked
         reply_ask = reply.get("ask")
         if call["tool"] == do_tool and isinstance(reply_ask, str) and reply.get("how") == "working":
-            asked[reply_ask] = (source, sent)
+            asked[reply_ask] = (source, sent, model_step)
         if sent <= previous_receipt:
+            continue
+        # OpenCode emits tool completions one at a time, including calls it issued in the same model step.
+        if previous_step is not None and (model_step is None or model_step <= previous_step):
             continue
         if key in (reply.get("ignored_inputs") or []):
             continue
@@ -564,6 +569,7 @@ def repeat_evidence(case, url, calls, replies):
                 first_route = reply.get("route_id")
             evidence.append({"call": number, "query": case["values"][len(evidence)], "browser": browser})
             previous_receipt = call["received"]
+            previous_step = call["model_step"]
             if len(evidence) == len(expected):
                 break
     return evidence
