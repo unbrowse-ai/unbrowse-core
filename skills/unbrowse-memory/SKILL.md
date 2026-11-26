@@ -19,6 +19,8 @@ python3 -I scripts/memory.py --scope work remember
 
 Send the request on stdin. If using a file, protect it with owner-only permissions and discard it after import. Keep only fields the user wants remembered. Use nonsecret labels, goals and source parameters. Put credentials in the node's own authentication flow. Ask the original route for the selected response fields when necessary.
 
+For a shared route (`how: network`), call `unbrowse_inspect` with the reply's `entry.id` as `route_id` and include its JSON as `inspection`. This reads the body held on your node and checks which entry and content produced the answer. If that body is unavailable, report that the result couldn't be saved with a route reference.
+
 ```json
 {
   "view": "release-blockers",
@@ -46,7 +48,7 @@ For a single record, use `"rows": ""` for the root or point to a nested object, 
 ## Recall and compare
 
 1. Run `python3 -I scripts/memory.py --scope work recall "release blockers"`. Use an exact view name when you have it. Open a result with `get <observation_id>` in the same scope. Its `binding` holds the route ID and the original arguments.
-2. For a current comparison, get a fresh successful `unbrowse_do` reply using that binding under the owner's normal authorization. Recall the head **before** the site call, then submit the new reply with that head as `expected`. A changed route binding needs a new view. Use `compare <before-id> <after-id>` to compare any two retained checkpoints for the same view. A record absent from a response might still exist on the site.
+2. For a current comparison, get a fresh successful `unbrowse_do` reply using that binding under the owner's normal authorization. Recall the head **before** the site call, then submit the new reply with that head as `expected`. If the saved observation has an `api_origin`, include a fresh route inspection. A changed route binding needs a new view. Use `compare <before-id> <after-id>` to compare any two retained checkpoints for the same view. A record absent from a response might still exist on the site.
 3. Cite the checkpoint IDs, recording times and source when explaining a difference. If the fresh read fails, report it and cite the last recorded observation. `checked_at` records local confirmation time. A repeated identical result advances that time and keeps the original observation ID.
 4. Use `forget <view> <current-id>` when the owner asks to remove that view, its history, and its relationship rules from the store.
 
@@ -56,7 +58,7 @@ For an ambiguous query, local MiniLM can add one dense candidate alongside lexic
 
 For “Which of my open orders contain recalled products?”, work out which reads show open orders, product IDs and recall status. Use a relevant saved relationship if available. Otherwise, use the API's documentation or explicit response references to establish the relationship. Resolve the view names, field selectors and helper arguments internally. If an essential detail is ambiguous, ask about that detail in the user's terms. If the relationship can't be verified, describe which records you found and where the evidence runs out.
 
-For a one-off answer, keep both reads in the same authorized account and HTTPS API origin. Use a private temporary directory as `UNBROWSE_MEMORY_HOME` with a scope you choose, such as `session`, then clean up that directory. For an explicitly remembered view, use the matching saved account scope. Summarize the result the user asked for with source links and any relevant gaps.
+For a one-off answer, keep both reads in the same authorized account. Inspect each answering route using the reply's `route.id` or network `entry.id`. Include each verbatim `unbrowse_inspect` reply as `inspection` in its `remember` request. A relationship requires matching HTTPS origins, including the port, on the routes' answering steps. The URLs supplied to `unbrowse_do` can be pages that use the API. Use a private temporary directory as `UNBROWSE_MEMORY_HOME` with a scope you choose, such as `session`, then clean it up. For an explicitly remembered view, use the matching saved account scope. Summarize the result with source links and any gaps.
 
 Remember the source first. Its selected fields must include the reference, such as `/product_id`. A target such as `products` can use its record key `/id` or a selected scalar field. Register the relationship by passing JSON on stdin to `python3 -I scripts/memory.py --scope work link`:
 
@@ -79,4 +81,4 @@ Remember the source first. Its selected fields must include the reference, such 
 
 Run `links` to find existing rules and `graph order-product` to follow one rule. Use `--key` with a JSON integer or quoted string to select one source record. For a historical answer, include both `--source <observation_id>` and `--target <observation_id>`. Cite the observation ID, timestamp and response pointer on each side. Pointers locate values in the original `unbrowse_do` result's `data` as received by the skill. `get` can inspect the retained fields at those pointers.
 
-Read `linked` rows as observed matches. Missing, incompatible, or ambiguous results leave the relationship unresolved. When the user's question calls for a current answer, pass `next_read.args` to the normal Unbrowse tool if that read is needed and authorized. For a question about what was previously seen, use its recorded evidence. Then remember that result with the exact declared target arguments and query the graph again. An older checkpoint without response pointers needs a fresh observation. Treat dates and coverage as part of the answer, including partial results caused by pagination or limits.
+Read `linked` rows as observed matches. Missing, incompatible, or ambiguous results leave the relationship unresolved. When the user's question calls for a current answer, pass `next_read.args` to the normal Unbrowse tool if that read is needed and authorized. Inspect the answering route, remember the result with the exact declared target arguments, and query the graph again. For a question about what was previously seen, use its recorded evidence. A checkpoint without an inspected API origin or response pointers needs a fresh observation before it can support a join. Treat dates and coverage as part of the answer, including partial results caused by pagination or limits.

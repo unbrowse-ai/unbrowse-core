@@ -4835,10 +4835,13 @@ fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_
 /// of one sighting (3 to 45 s on the owner's real routes, where PR 542 called them warm).
 #[test]
 fn a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands() {
-    let body = |w: &str| -> &'static str { Box::leak(serde_json::json!({ "query": w, "results": (0..6).map(|n| json!({ "id": n, "title": format!("{w} item number {n}") })).collect::<Vec<_>>() }).to_string().into_boxed_str()) };
+    let body = |w: &str| -> &'static str { Box::leak(serde_json::json!({ "query": w, "next": "page-two", "results": (0..6).map(|n| json!({ "id": n, "title": format!("{w} item number {n}") })).collect::<Vec<_>>() }).to_string().into_boxed_str()) };
     let (home, rt, node, a, port) = node_and_site("calls-first", vec![(200, body("kettle")), (200, body("teapot"))]);
     let url = format!("http://127.0.0.1:{port}/api/items?q=kettle");
     let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
+    store::update_route(&route.id, |r| {
+        r.paging = Some(unbrowse_learn::paging::Paging::Token { input: "cursor".into(), from: "/next".into() });
+    }).unwrap().expect("the learned route");
     crate::learn::sighted::called(&route, &HashMap::new(), Some(&serde_json::from_str(body("kettle")).unwrap()), true, 40, 0);
     let next = format!("http://127.0.0.1:{port}/api/items?q=teapot");
     let ask = DoBody { goal: "search the items".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
@@ -4846,6 +4849,7 @@ fn a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands() {
     assert_eq!(r["how"], "called", "{r}");
     assert_eq!(r["route"]["verdict"], "agreed", "{r}");
     assert!(r["result"]["data"].to_string().contains("teapot item number 2"), "{r}");
+    assert_eq!(r["result"]["more"], json!({ "cursor": "page-two" }), "the confirmed call keeps its continuation: {r}");
     let stood = store::load_route(&route.id).expect("the route stands");
     assert!(!stood.provisional && stood.heard.said_back.as_deref() == Some("teapot") && stood.heard.records_at.as_deref() == Some("results"), "{:?}", stood.heard);
     let _ = std::fs::remove_dir_all(&home);
@@ -4941,6 +4945,27 @@ fn an_inspect_names_every_kind_of_value_a_route_holds() {
     assert_eq!(said["route"]["id"], "inspected");
     assert_eq!(said["browser"], true, "a value the page's own code makes needs the browser");
     assert_eq!(super::call::do_inspect("nobody-holds-this".into()).unwrap_err().0, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn inspect_identifies_the_held_body_of_a_network_read() {
+    let home = store::scratch_home("inspect-network-body");
+    store::use_home(&home);
+    let entry = format!("{:#x}", chain::test_entry("inspect-network-body"));
+    let mut kept = route("held-network-read", "shop.example", "read products", &[]);
+    kept.graph = serde_json::from_value(json!({ "provisional": false, "steps": [step_of("GET", "https://shop.example:8443/api/products", json!([]))] })).unwrap();
+    kept.fetched = Some(store::Fetched {
+        entry_id: entry.clone(), route_id: "read-products".into(), agent_id: String::new(),
+        content_id: "test-body".into(), listed_as: "read products".into(), fetched_at: store::now(),
+    });
+    store::save_route(&kept).unwrap();
+    let said = super::call::do_inspect(entry.clone()).unwrap();
+    assert_eq!(said["route"]["id"], kept.id);
+    assert_eq!(said["route"]["entry_id"], entry);
+    assert_eq!(said["route"]["content_id"], "test-body");
+    assert_eq!(said["route"]["write"], false);
+    assert_eq!(said["steps"][0]["url"], "https://shop.example:8443/api/products");
     let _ = std::fs::remove_dir_all(&home);
 }
 
