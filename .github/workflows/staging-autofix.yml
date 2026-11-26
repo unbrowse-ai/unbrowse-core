@@ -1,5 +1,5 @@
 # Staging went red: an agent reads the failed run and proposes the fix, as a pull request that goes through every check
-# and the self-merge gate like any other. Lewis, 23 November 2026: "can you make ci auto fix such bugs" (after #829,
+# and the merge checks in AGENTS.md like any other. Lewis, 23 November 2026: "can you make ci auto fix such bugs" (after #829,
 # #832, #833 and #837 were each a red staging run read and fixed by hand).
 #
 # Only staging: the run that failed was a push to staging, code already merged by someone with write access. A workflow
@@ -181,7 +181,7 @@ jobs:
           {
             echo "Staging went red: $URL"
             echo
-            echo "**Proposed by the staging autofix.** It read the failed log and edited files only, with no shell, and \`autofix.py guard\` found nothing it loosened. CI and Coverage start on this branch below; it merges only through the self-merge gate."
+            echo "**Proposed by the staging autofix.** It read the failed log and edited files only, with no shell, and \`autofix.py guard\` found nothing it loosened. CI and Coverage start on this branch below; it merges only through the merge checks in AGENTS.md."
             echo
             cat .autofix/summary.md
             echo

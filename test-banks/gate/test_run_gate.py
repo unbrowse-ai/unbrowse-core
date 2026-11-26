@@ -458,6 +458,39 @@ def call(tool, result, is_error=False):
     return {"tool": f"mcp__unbrowse__{tool}", "input": {}, "is_error": is_error, "result": result}
 
 
+class JudgeEvidence(unittest.TestCase):
+    def test_a_long_trace_keeps_the_browser_action_without_its_typed_input(self):
+        # Staging recovery QA 45772995736: the judge could not identify the browser action in a long trace.
+        trace = [{"tool": "mcp__unbrowse__unbrowse_do", "result": "page " * 1600} for _ in range(17)]
+        trace.insert(8, {
+            "tool": "mcp__unbrowse__unbrowse_browse",
+            "input": {"do": ["fill", "@e35", "input value kept out of the judge prompt"]},
+            "result": "✓ Done",
+        })
+        trace.append({"tool": "mcp__unbrowse__unbrowse_browse", "input": {"do": ["snapshot"]},
+                      "result": "search results for restitution"})
+        prompt = run_gate.judge_prompt(TASK, {"trace": trace, "answer": ANSWERED, "needed_hands": True})
+        self.assertIn("(fill): ✓ Done", prompt)
+        self.assertIn("(snapshot): search results for restitution", prompt)
+        self.assertNotIn("input value kept out of the judge prompt", prompt)
+        self.assertLess(len(prompt), 24000)
+
+    def test_judge_sees_answer_records_late_in_a_tool_reply(self):
+        # The last item used to fall outside the 1,500 characters passed to the judge.
+        reply = json.dumps({"earlier_records": "first records " * 360, "last_item": "Hotel five"})
+        events = [
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "1", "name": "mcp__unbrowse__unbrowse_call", "input": {}}
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "1", "content": reply}
+            ]}},
+        ]
+        trace, _, _ = run_gate.parse_stream(map(json.dumps, events))
+        prompt = run_gate.judge_prompt(TASK, {"trace": trace, "answer": ANSWERED, "needed_hands": False})
+        self.assertIn('"last_item": "Hotel five"', prompt)
+
+
 class Phases(unittest.TestCase):
     """Cold, warm and authed (Lewis, 25 Nov 2026): a warm twin runs after its cold task on the node that learned it,
     is judged against the cold answer, and fails when anything but the learned route answered it."""
@@ -584,6 +617,31 @@ class Phases(unittest.TestCase):
         self.assertTrue(any("vault:new:" in a for a in authed))
         self.assertFalse(any("vault:new:" in a for a in plain))
         self.assertTrue(any("Never log in, create accounts" in a for a in plain))
+
+    def test_a_warm_direct_call_reports_browser_fallback(self):
+        call = {"tool": "mcp__unbrowse__unbrowse_call", "result": '{"ok":true,"browser":true}'}
+        self.assertIn("unbrowse_call", run_gate.warm_browser([call]))
+        call["result"] = '{"ok":true,"browser":false}'
+        self.assertEqual(run_gate.warm_browser([call]), "")
+
+    def test_a_warm_task_is_told_to_reuse_the_local_route(self):
+        class A:
+            model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
+        task = dict(TASK, phase="warm", after="cold")
+        prompt = " ".join(run_gate.client_argv(A(), task, "mcp.json"))
+        self.assertIn('unbrowse_search with an empty query', prompt)
+        self.assertIn("unbrowse_call", prompt)
+        self.assertNotIn("unbrowse_challenge", prompt)
+        self.assertNotIn("If it offers a browser", prompt)
+
+    def test_cold_read_explains_how_to_read_a_snapshot_link(self):
+        class A:
+            model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
+        command = '["get", "attr", "@e2", "href"]'
+        cold = " ".join(run_gate.client_argv(A(), TASK, "mcp.json"))
+        warm = " ".join(run_gate.client_argv(A(), dict(TASK, phase="warm", after="cold"), "mcp.json"))
+        self.assertIn(command, cold)
+        self.assertNotIn(command, warm)
 
     def test_a_bot_check_is_passed_through_the_node_before_it_is_a_gate(self):
         # Lewis, 25 Nov 2026: "figure out how to solve the captcha and blockers"; "wire it in". The node's own tool for

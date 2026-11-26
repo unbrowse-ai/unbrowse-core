@@ -87,6 +87,8 @@ pub(super) fn waits_for_the_browser(route: &store::Route) -> bool {
 tokio::task_local! {
     /// Whether the ask this task answers said `browser: never` ([`with_the_browser_shut`]).
     static BROWSER_SHUT: bool;
+    /// The unprojected reply of the call that a goal is confirming.
+    static WHOLE_CALL: std::cell::Cell<Option<Arc<run::WholeAnswer>>>;
 }
 
 /// `work`, every route call it makes holding to `shut`: an ask that said `browser: never` opens no browser for any
@@ -144,6 +146,15 @@ pub(crate) async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: Has
 /// The same, handing back `fields` of the answer besides the route's defaults (`*` for the whole of it).
 pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
     do_call_as_seen(node, a, id, inputs, fields, None).await
+}
+
+pub(super) async fn do_call_with_whole(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>) -> Result<(Value, Option<run::WholeAnswer>), Fail> {
+    let call = Box::pin(do_call_fields(node, a, id, inputs, Vec::new()));
+    WHOLE_CALL.scope(std::cell::Cell::new(None), async move {
+        let reply = call.await?;
+        let whole = WHOLE_CALL.with(std::cell::Cell::take).map(Arc::unwrap_or_clone);
+        Ok((reply, whole))
+    }).await
 }
 
 /// The same, for a caller that chose the route by what it was when it looked (`seen_write`: whether it changed the
@@ -765,6 +776,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
             "ran_on": "this node, under its own session: the node that served the body never sees the call",
         });
     }
+    let _ = WHOLE_CALL.try_with(|slot| slot.set(r.whole));
     Ok(out)
 }
 

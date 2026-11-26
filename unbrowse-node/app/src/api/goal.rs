@@ -148,22 +148,12 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         // learned again as the goal goes on (a plain request), never walked to learn nothing.
         if learn::own_asks::confirms_by_use() && learn::own_asks::calls_first() && !url.is_empty() && !browsed && learn::confirm::served_by_the_browser(&route, &inputs) {
             let began = std::time::Instant::now();
-            // The call is made as a reply's, and its whole answer is read here, where the call kept it
-            // (`run::take_whole_here`), never cut to a reply's size and read back from a file; where it isn't there, the
-            // call is made again for the whole answer.
-            let called = match do_call_fields(node, a, route.id.clone(), inputs.clone(), Vec::new()).await {
-                Ok(r) if r["ok"].as_bool() == Some(true) => match crate::run::take_whole_here(&route.id, &inputs) {
-                    Some(whole) => Ok((r, Some(whole))),
-                    None => do_call_fields(node, a, route.id.clone(), inputs.clone(), vec!["*".to_string()]).await.map(|r| (r, None)),
-                },
-                other => other.map(|r| (r, None)),
-            };
+            let called = call::do_call_with_whole(node, a, route.id.clone(), inputs.clone()).await;
             let doubt = match called {
-                Ok((r, kept)) if r["ok"].as_bool() == Some(true) => {
-                    let whole = kept.unwrap_or_else(|| r["truncated"]["whole"].as_str().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_else(|| r["data"].clone()));
+                Ok((r, Some(whole))) if r["ok"].as_bool() == Some(true) => {
                     let reply = crate::run::as_a_reply(&route, &inputs, &body.fields, whole.clone(), began.elapsed().as_millis() as u64, r["browser"].as_bool() == Some(true));
                     let held = unanswered(&reply, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &inputs }).map(|w| w.as_str().unwrap_or("its answer is not this page's").to_string());
-                    match held.map_or_else(|| learn::confirm::by_its_call(&route, &inputs, &whole), Err) {
+                    match held.map_or_else(|| learn::confirm::by_its_call(&route, &inputs, &whole.data), Err) {
                         Ok((place, said)) => {
                             let standing = store::update_route(&route.id, |r| {
                                 r.provisional = false;
@@ -190,6 +180,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                         Err(why) => why,
                     }
                 }
+                Ok((r, None)) if r["ok"].as_bool() == Some(true) => "the call returned no data to confirm".to_string(),
                 Ok((r, _)) => r["error"].as_str().unwrap_or("its call failed").to_string(),
                 Err((_, e)) => e,
             };
@@ -250,7 +241,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let answered = match confirmation.answer {
                 Some(data) => {
                     crate::run::served_by_the_browser(&standing, true, began.elapsed().as_millis() as u64, None);
-                    Ok(crate::run::as_a_reply(&standing, &inputs_for(&standing, &url, body.inputs.clone()), &body.fields, data, began.elapsed().as_millis() as u64, true))
+                    Ok(crate::run::as_a_reply(&standing, &inputs_for(&standing, &url, body.inputs.clone()), &body.fields, data.into(), began.elapsed().as_millis() as u64, true))
                 }
                 None => do_call_fields(node, a, standing.id.clone(), inputs_for(&standing, &url, body.inputs.clone()), body.fields.clone()).await,
             };
@@ -1848,7 +1839,7 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
 /// shaped as a call's (`run::as_a_reply`), with `records` counted on the whole answer where the route's records were
 /// seen (`run::records_where_seen`), as a call's reply carries it, so `unanswered` reads it alike.
 pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &Value, ms: u64) -> Value {
-    let mut r = crate::run::as_a_reply(route, inputs, fields, whole.clone(), ms, true);
+    let mut r = crate::run::as_a_reply(route, inputs, fields, whole.clone().into(), ms, true);
     if let Some(records) = crate::run::records_where_seen(route, whole) {
         r["records"] = json!(records);
     }
