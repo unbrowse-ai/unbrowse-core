@@ -810,6 +810,19 @@ pub(super) fn document_list_unready(r: &Value, route: &store::Route, url: &str) 
     r.get("records").is_some_and(|n| n.is_null() || n.as_u64() == Some(0)) && calls_the_page_itself(route, url)
 }
 
+/// An unchanged resource can return its one witnessed list empty, without the surrounding state of a search page.
+pub(super) fn explicit_unchanged_empty(route: &store::Route, given: &HashMap<String, String>, data: &Value) -> bool {
+    if route.inputs.iter().any(|input| given.get(&input.name).is_some_and(|value| input.default.as_ref() != Some(value))) {
+        return false;
+    }
+    let Some(witness) = route.heard.records_at.as_deref().and_then(|place| learn::confirm::stable_list_at(data, place)) else { return false };
+    let mut only = data;
+    while let Some(next) = only.as_object().filter(|outer| outer.len() == 1).and_then(|outer| outer.values().next()) {
+        only = next;
+    }
+    std::ptr::eq(only, witness) && witness.as_array().is_some_and(Vec::is_empty)
+}
+
 /// A page's own browserless read declares that the changed query completed with zero results. Return the fields
 /// that say so when the ordinary projection would surface only the page around them. A side request cannot stand
 /// for the site's search, even when that request's own results are empty.
@@ -822,10 +835,10 @@ pub(super) fn empty_page_reply(r: &Value, route: &store::Route, ask: &Asked, dat
         || !calls_the_page_itself(route, ask.url) {
         return None;
     }
-    let witness = if route.heard.document_records {
-        Some(learn::confirm::stable_list_at(data, route.heard.records_at.as_deref()?)?)
-    } else {
-        None
+    let witness = match route.heard.records_at.as_deref() {
+        Some(place) => Some(learn::confirm::stable_list_at(data, place)?),
+        None if route.heard.document_records => return None,
+        None => None,
     };
     let mut changed = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| {
         let now = ask.given.get(&i.name)?;
