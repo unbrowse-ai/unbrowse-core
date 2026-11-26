@@ -3328,44 +3328,53 @@ fn page_made(graph: &unbrowse_learn::Graph, trace: &Trace, root: &str) -> Option
     let mut bare = walked.clone();
     bare.set_fragment(None);
     let (navigated, served) = sources_before_code(trace, &bare);
-    // Each source's layers are read once: every word the route carries is looked for in all of them.
-    let sources: Vec<unbrowse_learn::trace::Readings> = std::iter::once(bare.as_str()).chain(served.iter().copied()).map(unbrowse_learn::trace::Readings::of).collect();
-    let explained = |v: &str| sources.iter().any(|r| r.carries_whole(v));
     let browsers_own = |loc: &unbrowse_learn::slots::Loc, v: &str| match loc {
         unbrowse_learn::slots::Loc::Header(h) => unbrowse_learn::sandbox::forbidden_header(h) || navigated.iter().any(|(k, nv)| k.eq_ignore_ascii_case(h) && nv == v),
         _ => false,
     };
+    let checks: Vec<_> = graph.steps.iter().map(|step| {
+        let host = unbrowse_learn::replay::step_host(&step.url).filter(|host| !bare.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)));
+        let fields: Vec<_> = step.fields.iter().map(|field| {
+            let value = match &field.class {
+                unbrowse_learn::Class::Constant { value, .. } | unbrowse_learn::Class::Unconfirmed { value }
+                    if !matches!(field.loc, unbrowse_learn::slots::Loc::Cookie(_)) && !browsers_own(&field.loc, value) => Some(value.as_str()),
+                _ => None,
+            };
+            let browser_key = matches!(&field.loc, unbrowse_learn::slots::Loc::Header(h) if unbrowse_learn::sandbox::forbidden_header(h) || navigated.iter().any(|(k, _)| k.eq_ignore_ascii_case(h)));
+            let keys = if browser_key { Vec::new() } else { loc_words(&field.loc) };
+            (&field.loc, value, keys)
+        }).collect();
+        let mut keys = Vec::new();
+        shape_keys(step.response_shape.as_ref(), &mut keys);
+        (host, fields, keys)
+    }).collect();
+    let words = checks.iter().flat_map(|(host, fields, keys)| {
+        let field_words = fields.iter().flat_map(|(_, value, keys)| value.iter().copied().chain(keys.iter().map(String::as_str)));
+        host.as_deref().into_iter().chain(field_words).chain(keys.iter().map(String::as_str))
+    });
+    let explained = unbrowse_learn::trace::whole_values(std::iter::once(bare.as_str()).chain(served), words);
     // Every text the route would carry that the walk wrote, not only a value: the key a value goes under (a query
     // name, a header name, a JSON or form key, a cookie name), the host a step goes to, and the keys of the answer it
     // expects. Any of them may be the page's own work on the fragment as much as a value may.
-    let unexplained_word = |w: &str| !w.is_empty() && !explained(w);
+    let unexplained = |word: &str| !explained.contains(&word.to_lowercase());
     let mut made = Vec::new();
-    for (n, step) in graph.steps.iter().enumerate() {
+    for (n, (host, fields, keys)) in checks.into_iter().enumerate() {
         let at = |what: String| format!("step {} {what}", n + 1);
-        if let Some(host) = unbrowse_learn::replay::step_host(&step.url) {
-            if !(bare.host_str().is_some_and(|h| h.eq_ignore_ascii_case(&host)) || explained(&host)) {
-                made.push(at(format!("host {host}")));
-            }
+        if let Some(host) = host.filter(|host| unexplained(host)) {
+            made.push(at(format!("host {host}")));
         }
-        for f in &step.fields {
+        for (loc, value, keys) in fields {
             // Every value the walk sent that the route sends again, whichever learner made the graph and however it
             // classed the value: a constant, or one left open for the caller to fill (`Unconfirmed`). A value the page
             // made from the fragment is the owner's either way, and a route that asks for it isn't shared, even empty.
-            if let unbrowse_learn::Class::Constant { value, .. } | unbrowse_learn::Class::Unconfirmed { value } = &f.class {
-                if !matches!(f.loc, unbrowse_learn::slots::Loc::Cookie(_)) && !browsers_own(&f.loc, value) && !explained(value) {
-                    made.push(at(f.loc.to_string()));
-                }
+            if value.is_some_and(unexplained) {
+                made.push(at(loc.to_string()));
             }
-            if let Some(key) = loc_words(&f.loc).into_iter().find(|w| unexplained_word(w)) {
-                let theirs = matches!(&f.loc, unbrowse_learn::slots::Loc::Header(h) if unbrowse_learn::sandbox::forbidden_header(h) || navigated.iter().any(|(k, _)| k.eq_ignore_ascii_case(h)));
-                if !theirs {
-                    made.push(at(format!("key {key} ({})", f.loc)));
-                }
+            if let Some(key) = keys.into_iter().find(|w| !w.is_empty() && unexplained(w)) {
+                made.push(at(format!("key {key} ({loc})")));
             }
         }
-        let mut keys = Vec::new();
-        shape_keys(step.response_shape.as_ref(), &mut keys);
-        if let Some(key) = keys.into_iter().find(|k| unexplained_word(k)) {
+        if let Some(key) = keys.into_iter().find(|k| !k.is_empty() && unexplained(k)) {
             made.push(at(format!("answer key {key}")));
         }
     }

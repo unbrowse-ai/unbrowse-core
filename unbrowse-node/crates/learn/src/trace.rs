@@ -746,14 +746,60 @@ impl Readings {
         if value.trim().is_empty() {
             return false;
         }
-        self.0.iter().any(|r| {
-            r.match_indices(value.as_str()).any(|(at, _)| {
-                let before = r[..at].chars().next_back();
-                let after = r[at + value.len()..].chars().next();
-                !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
-            })
-        })
+        self.0.iter().any(|r| r.match_indices(value.as_str()).any(|(at, _)| whole_at(r, at, at + value.len())))
     }
+}
+
+fn whole_at(text: &str, start: usize, end: usize) -> bool {
+    !text[..start].chars().next_back().is_some_and(char::is_alphanumeric) && !text[end..].chars().next().is_some_and(char::is_alphanumeric)
+}
+
+/// The lowercased values carried whole by any source, with each source scanned once per layer of escaping.
+pub fn whole_values<'a>(texts: impl IntoIterator<Item = &'a str>, values: impl IntoIterator<Item = &'a str>) -> std::collections::HashSet<String> {
+    use std::collections::HashSet;
+
+    let distinct: HashSet<_> = values.into_iter().filter(|v| !v.trim().is_empty()).map(str::to_lowercase).collect();
+    let values: Vec<_> = distinct.into_iter().collect();
+    if values.is_empty() {
+        return HashSet::new();
+    }
+    let finder = (values.len() > 1).then(|| aho_corasick::AhoCorasick::new(&values).ok()).flatten();
+    let Some(finder) = finder else {
+        let mut found = HashSet::new();
+        for text in texts {
+            let readings = Readings::of(text);
+            for value in &values {
+                if !found.contains(value) && readings.carries_whole(value) {
+                    found.insert(value.clone());
+                }
+            }
+        }
+        return found;
+    };
+    let mut found = vec![false; values.len()];
+    let mut remaining = values.len();
+    let mut next = vec![0; values.len()];
+    'sources: for text in texts {
+        for layer in readings(text) {
+            next.fill(0);
+            for hit in finder.find_overlapping_iter(layer.as_str()) {
+                let i = hit.pattern().as_usize();
+                if found[i] || hit.start() < next[i] {
+                    continue;
+                }
+                // Match the non-overlapping order of `str::match_indices` for each individual value.
+                next[i] = hit.end();
+                if whole_at(&layer, hit.start(), hit.end()) {
+                    found[i] = true;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break 'sources;
+                    }
+                }
+            }
+        }
+    }
+    values.into_iter().zip(found).filter_map(|(value, found)| found.then_some(value)).collect()
 }
 
 /// One layer of the ways a value may be written as text (each with whether it sits inside longer text by nature): as
@@ -1905,6 +1951,21 @@ mod tests {
         assert!(!carries_whole(r#"{"ok":true,"expires":12345}"#, "1234"));
         assert!(carries_whole("q=blue+chair&page=1", "blue chair"));
         assert!(!carries_whole("q=blue+chairs", "blue chair"));
+    }
+
+    #[test]
+    fn scanning_many_values_agrees_with_reading_each_one() {
+        let sources = [
+            r#"q=blue%2520chair&page=1; aux=warm+weather"#,
+            r#"{"county":"Z\u00fcrich","note":"x---","age":345}"#,
+            "red chair; solaris; Café; {c++ jobs}; 12345",
+            "warm; door-test; élan and elan",
+        ];
+        let values = ["123", "12345", "BLUE CHAIR", "red chair", "blue", "warm weather", "warm", "Zürich", "Café", "--", "c++ jobs", "door", "test", "elan", "élan", "lan", "solar", "  ", "blue chair"];
+        let expected = values.iter().filter(|v| sources.iter().any(|s| carries_whole(s, v))).map(|v| v.to_lowercase()).collect();
+        assert_eq!(super::whole_values(sources, values), expected);
+        assert_eq!(super::whole_values(sources, ["ZÜRICH"]), ["zürich".to_string()].into_iter().collect());
+        assert!(super::whole_values(sources, ["  "]).is_empty());
     }
 
     /// The page a route was learned on is the walk's last main document on its own site: another site's page is not
