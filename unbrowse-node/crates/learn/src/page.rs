@@ -118,6 +118,7 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     }
 
     let mut links = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     // The content region's own links before the page's: a search's results are its main region's anchors, and a menu's
     // hundred links would fill the budget first.
     let mut anchors: Vec<_> = doc.select(&sel("a[href]")).collect();
@@ -133,7 +134,7 @@ fn read_once(body: &str, base: &url::Url) -> Value {
         // inside the anchor, and that is no part of its name.
         let label = squash(&a.descendants().filter(|n| !skipped.contains(&n.id())).filter_map(|n| n.value().as_text().map(|t| t.to_string())).collect::<Vec<_>>().join(" "));
         let Some(href) = a.value().attr("href").and_then(|h| base.join(h).ok()) else { continue };
-        if label.is_empty() || !matches!(href.scheme(), "http" | "https") {
+        if label.is_empty() || !matches!(href.scheme(), "http" | "https") || !seen.insert(href.as_str().to_owned()) {
             continue;
         }
         links.push(json!({ "text": label, "url": href.as_str() }));
@@ -307,6 +308,12 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&
         Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => (state, false),
         _ => (page, true),
     }
+}
+
+/// The links the received markup actually rendered. Preserve distinct query strings and the first text for a URL.
+pub(crate) fn rendered_links(body: &str, base: &url::Url) -> Vec<Value> {
+    let mut page = read(body, base);
+    std::mem::take(page["links"].as_array_mut().expect("a page read has links"))
 }
 
 /// The fewest lines with a price that make a page's text a price list.
@@ -713,6 +720,52 @@ mod tests {
         // The result's link, not the menu's: a page's chrome is not its answer.
         assert_eq!(v["links"][0]["url"], "https://www.example.com/packages/playwright");
         assert!(!v["links"].as_array().unwrap().iter().any(|l| l["url"] == "https://www.example.com/login"));
+    }
+
+    #[test]
+    fn rendered_links_do_not_change_the_structured_answer() {
+        let base = url::Url::parse("https://shop.example/search?q=desk").unwrap();
+        let html = |state: &str, link: &str| format!(r#"<html><body><main><a href="{link}">Browse catalog</a></main><script type="application/json">{state}</script></body></html>"#);
+        let initial = json!({ "items": [{"name": "desk"}], "total": 1 });
+        let state = initial.to_string();
+        let (first, _) = answer_asked(&html(&state, "/catalog?view=a"), &base, &["desk"]);
+        let (second, _) = answer_like(&html(&state, "/catalog?view=b"), &base, Some(&initial), &["desk"]);
+        assert_eq!(first, initial);
+        assert_eq!(first, second);
+        let empty = json!({ "items": [] });
+        let (reply, _) = answer_like(&html(&empty.to_string(), "/catalog"), &base, Some(&initial), &["desk"]);
+        assert_eq!(reply, empty);
+        assert!(crate::answer::lists_nothing(&reply, &["desk"]));
+        assert!(crate::replay::answers_like(&crate::graph::shape(&first), &crate::graph::shape(&empty)));
+    }
+
+    #[test]
+    fn a_page_answer_keeps_links_alongside_its_embedded_state() {
+        let html = r#"<html><head><title>Packages</title></head><body>
+            <nav><a href="/login">Sign in</a></nav>
+            <main><a href="/packages/playwright">playwright</a><a href="/packages/playwright">Read more</a>
+                <a href="/packages/playwright?tab=versions">Versions</a></main>
+            <script type="application/json">{"items":[{"name":"playwright","version":"1.56.0"}]}</script>
+            </body></html>"#;
+        let base = url::Url::parse("https://www.example.com/search?q=playwright").unwrap();
+        let shape = json!({ "items": [{"name": "playwright", "version": "1.56.0"}] });
+        let (replayed, is_page) = answer_like(html, &base, Some(&shape), &["playwright"]);
+        assert!(!is_page);
+        assert_eq!(replayed["items"], shape["items"]);
+        assert_eq!(Value::Array(rendered_links(html, &base)), json!([
+            { "text": "playwright", "url": "https://www.example.com/packages/playwright" },
+            { "text": "Versions", "url": "https://www.example.com/packages/playwright?tab=versions" }
+        ]));
+
+        let html = html.replace(r#"{"items":"#, r#"{"links":["/packages/docs"],"items":"#);
+        let (replayed, _) = answer_like(&html, &base, Some(&shape), &["playwright"]);
+        assert_eq!(replayed["links"], json!(["/packages/docs"]));
+
+        let repeats = r#"<a href="/packages/playwright">playwright</a>"#.repeat(LINK_LIMIT);
+        let html = format!(r#"<html><body><main>{repeats}<a href="/packages/docs">docs</a></main></body></html>"#);
+        let links = rendered_links(&html, &base);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[1]["url"], "https://www.example.com/packages/docs");
     }
 
     #[test]
