@@ -114,6 +114,7 @@ jobs:
       contents: read
     outputs:
       digest: ${{ steps.pack.outputs.digest }}
+      skill_key: ${{ steps.skill-inputs.outputs.key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -198,7 +199,13 @@ jobs:
           retention-days: 3
           if-no-files-found: error
       - name: Pack the PR skill descriptions
-        run: git archive --format=tar --output "$RUNNER_TEMP/pr-skills.tar" HEAD skills
+        id: skill-inputs
+        env:
+          AGENT_AUTH: chatgpt
+        run: |
+          git archive --format=tar --output "$RUNNER_TEMP/pr-skills.tar" HEAD skills
+          key=$(python3 .github/qa/skill_trigger.py --key)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pr-skills
