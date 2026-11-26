@@ -260,7 +260,7 @@ fn local_listing_is_safe(listing: &Listing, safe: &impl Fn(&str) -> bool) -> boo
     signed.is_some_and(|signed| {
         [listing.site.as_str(), listing.description.as_str(), &signed.route_id, &signed.site, &signed.terms.description]
             .into_iter().all(safe)
-            && signed.terms.response.as_ref().is_none_or(|response| crate::vault::route_payload_is_safe(response, true, safe))
+            && crate::vault::listing_response_is_safe(signed.terms.response.as_ref(), safe)
     })
 }
 
