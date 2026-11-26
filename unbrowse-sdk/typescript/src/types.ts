@@ -121,6 +121,14 @@ export type CallResult<T = Json> = {
    * `answerBounty`. Absent when it asks nothing.
    */
   bounties?: BountyAsks;
+  /** Whether the node used its browser for this call, when reported. */
+  browser?: boolean;
+  /** The replacement route that answered, when the requested id was retired. */
+  routeId?: string;
+  /** The retired route id that was requested. */
+  replaced?: string;
+  /** The id of the new route when the node learned a failed read again. */
+  learnedAgain?: string;
 };
 
 /** What a call's result asks about bounties (spec ch. 8), as the node sends it. */
@@ -134,7 +142,7 @@ export type AnswerFields = { returned: string[]; more: AnswerField[]; moreTotal:
 
 export type CallOptions = {
   signal?: AbortSignal;
-  /** Use "never" to disable browser fallback for the route. */
+  /** `"auto"` (default) allows browser fallback. `"never"` requires replay only and is refused on older nodes. */
   browser?: "auto" | "never";
   /**
    * Fields of the answer to get besides the ones a call hands back by default, by the paths in `result.fields.more`
@@ -142,7 +150,7 @@ export type CallOptions = {
    * and each record's name.
    */
   fields?: string[];
-  /** @deprecated Ignored and not sent: no call waits for the owner, and the node pays a route's fee itself, up to its
+  /** @deprecated Ignored and not sent: the node pays a route's fee itself, up to its
    * owner's per-fetch maximum. Kept so code written for older nodes still compiles. */
   paysUsd?: number;
   /** @deprecated Ignored and not sent, as `paysUsd`. */
@@ -263,6 +271,8 @@ export type DoResult<T = Json> =
       result: CallResult<T>;
       /** For `learned`: how the node chose the call that answers the goal. */
       pickedBy: string | null;
+      /** The ids of any other routes learned on the same walk. */
+      learnedRoutes?: string[];
       routeFailed: RouteFailure | null;
       networkSkipped: NetworkSkipped | null;
       networkOffers: NetworkOffers | null;
@@ -431,6 +441,8 @@ export type Whoami = {
    * ask is refused at once). Absent from an older node.
    */
   owner?: "watching" | "can_open" | "off";
+  /** Whether the node supports `call`'s `browser` option. Absent from an older node. */
+  callBrowser?: boolean;
 };
 
 /** What the node can do now (`capabilities()`). */
@@ -444,6 +456,8 @@ export type Capabilities = {
   fetchesBrowser: boolean;
   /** Whether the node takes `do`'s `browser` option, and so honours `"never"`. */
   browserOption: boolean;
+  /** Whether the node supports `call`'s `browser` option, independently of `do`'s. Absent from an older node. */
+  callBrowser?: boolean;
 };
 
 /** A saved login, offered as a reference. The node never hands out the value. */

@@ -115,7 +115,7 @@ def answer(method, path, query, headers, body):
             return 200, {"how": "called", "route": HN, "result": call}
         if goal == "search HN comments":
             failed = {"route_id": "old-comments", "error": "the site answered 404"}
-            return 200, {"how": "learned", "picked_by": "judge", "route": dict(HN, id="hn-comments", what=goal), "result": call, "route_failed": failed}
+            return 200, {"how": "learned", "picked_by": "judge", "learned_routes": ["hn-users", "hn-tags"], "route": dict(HN, id="hn-comments", what=goal), "result": call, "route_failed": failed}
         if goal == "search flights":
             entry = {"id": "0x" + "b" * 64, "contributor": "0xfed", "fee": 0.02, "listed_as": {"site": "example-air.com", "what": "Search flights"}}
             return 200, {"how": "network", "entry": entry, "result": dict(call, paid_unb=0.02, network={"entry_id": entry["id"], "cached": False})}
@@ -137,6 +137,10 @@ def answer(method, path, query, headers, body):
         return 200, {"how": "browse", "site": "chat.example.com", "page": '- textbox "Message" [ref=e3]', "why": "no call on the page answers the goal", "next": "drive it with unbrowse_browse"}
     if route == "POST /v1/routes/hn-search/call":
         return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
+    if route == "POST /v1/routes/old-search/call":
+        return 200, {"ok": True, "ms": 212, "data": [], "browser": False, "route_id": "hn-search", "replaced": "old-search"}
+    if route == "POST /v1/routes/stale-search/call":
+        return 200, {"ok": True, "ms": 212, "data": [], "learned_again": "fresh-search"}
     if route == "POST /v1/routes/list-rows/call":
         truncated = {"kept_bytes": 65400, "total_bytes": 2900000, "cuts": [{"at": "/items", "kept": 70, "total": 3000, "unit": "items"}], "whole": "/home/me/.unbrowse/answers/1-list-rows.json", "note": "The answer is 2832 KB, over the 64 KB a reply carries"}
         return 200, {"ok": True, "ms": 90, "data": {"items": []}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is", "truncated": truncated}
@@ -248,9 +252,11 @@ class ClientTest(unittest.TestCase):
     def test_whoami_says_whether_the_node_has_its_browser_and_an_older_nodes_reads_as_unknown(self):
         w = self.node().whoami()
         self.assertEqual((w.browser, w.browser_fetch), ("missing", False))
-        self.assertEqual(self.node().capabilities(), Capabilities(browser="missing", fetches_browser=False, browser_option=True))
+        self.assertIs(w.call_browser, True)
+        self.assertEqual(self.node().capabilities(), Capabilities(browser="missing", fetches_browser=False, browser_option=True, call_browser=True))
         old = UnbrowseNode(token=OLD_TOKEN, base_url=self.base)
         self.assertEqual((old.whoami().browser, old.whoami().browser_fetch), (None, None))
+        self.assertIsNone(old.whoami().call_browser)
         self.assertEqual(old.capabilities(), Capabilities(browser="unknown", fetches_browser=False, browser_option=False))
 
     def test_whoami_says_whether_the_owner_can_be_asked_and_an_older_node_says_nothing(self):
@@ -407,6 +413,7 @@ class ClientTest(unittest.TestCase):
         r = self.node().do("search HN comments", url="https://hn.algolia.com/?q=rust&type=comment")
         self.assertEqual(r.how, "learned")
         self.assertEqual(r.picked_by, "judge")
+        self.assertEqual(r.learned_routes, ["hn-users", "hn-tags"])
         self.assertEqual(r.route.id, "hn-comments")
         self.assertEqual((r.route_failed.route_id, r.route_failed.error), ("old-comments", "the site answered 404"))
 
@@ -434,6 +441,18 @@ class ClientTest(unittest.TestCase):
         self.assertFalse(r.possible_commit)
         self.assertIsNone(r.paid_usdc)
         self.assertIsNone(r.truncated)
+        self.assertIsNone(r.route_id)
+        self.assertIsNone(r.browser)
+
+    def test_call_preserves_browser_use_replacement_and_relearning_metadata(self):
+        replaced = self.node().call("old-search", browser="never")
+        self.assertIs(replaced.browser, False)
+        self.assertEqual((replaced.route_id, replaced.replaced), ("hn-search", "old-search"))
+        self.assertIsNone(replaced.learned_again)
+
+        relearned = self.node().call("stale-search", browser="auto")
+        self.assertEqual(last()["body"], {"inputs": {}, "browser": "auto"})
+        self.assertEqual(relearned.learned_again, "fresh-search")
 
     def test_a_call_whose_answer_was_cut_down_says_where_how_much_and_where_the_whole_is(self):
         r = self.node().call("list-rows")

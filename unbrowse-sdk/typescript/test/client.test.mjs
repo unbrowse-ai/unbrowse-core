@@ -82,7 +82,7 @@ function answer(req, body) {
       const hn = { id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] };
       const call = { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q ?? "rust" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" };
       if (body.goal === "search HN stories") return [200, { how: "called", route: hn, result: call }];
-      if (body.goal === "search HN comments") return [200, { how: "learned", picked_by: "judge", route: { ...hn, id: "hn-comments", what: body.goal }, result: call, route_failed: { route_id: "old-comments", error: "the site answered 404" } }];
+      if (body.goal === "search HN comments") return [200, { how: "learned", picked_by: "judge", learned_routes: ["hn-users", "hn-tags"], route: { ...hn, id: "hn-comments", what: body.goal }, result: call, route_failed: { route_id: "old-comments", error: "the site answered 404" } }];
       if (body.goal === "search flights") {
         const entry = { id: "0x" + "b".repeat(64), contributor: "0xfed", fee: 0.02, listed_as: { site: "example-air.com", what: "Search flights" } };
         return [200, { how: "network", entry, result: { ...call, paid_usdc: 0.02, paid_unb: 0.02, network: { entry_id: entry.id, cached: false } } }];
@@ -106,6 +106,10 @@ function answer(req, body) {
     }
     case "POST /v1/routes/hn-search/call":
       return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" }];
+    case "POST /v1/routes/old-search/call":
+      return [200, { ok: true, ms: 212, data: [], browser: false, route_id: "hn-search", replaced: "old-search" }];
+    case "POST /v1/routes/stale-search/call":
+      return [200, { ok: true, ms: 212, data: [], learned_again: "fresh-search" }];
     case "POST /v1/routes/list-rows/call": {
       const truncated = { kept_bytes: 65400, total_bytes: 2900000, cuts: [{ at: "/items", kept: 70, total: 3000, unit: "items" }], whole: "/home/me/.unbrowse/answers/1-list-rows.json", note: "The answer is 2832 KB, over the 64 KB a reply carries" };
       const fields = { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], more_total: 1, whole: false, add: "call again with fields" };
@@ -293,6 +297,7 @@ test("do says when it learned the route, and which route failed first", async ()
   const r = await node().do("search HN comments", { url: "https://hn.algolia.com/?q=rust&type=comment" });
   assert.equal(r.how, "learned");
   assert.equal(r.pickedBy, "judge");
+  assert.deepEqual(r.learnedRoutes, ["hn-users", "hn-tags"]);
   assert.equal(r.route.id, "hn-comments");
   assert.deepEqual(r.routeFailed, { routeId: "old-comments", error: "the site answered 404" });
 });
@@ -322,6 +327,18 @@ test("call refuses to send browser never to a node that does not support it", as
   assert.deepEqual(last().body, { inputs: { q: "tauri" }, browser: "never" });
   await assert.rejects(new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base }).call("hn-search", {}, { browser: "never" }), (e) => e.code === "unsupported");
   assert.equal(last().url, "/v1/whoami");
+});
+
+test("call preserves browser use, replacement and relearning metadata", async () => {
+  const replaced = await node().call("old-search", {}, { browser: "never" });
+  assert.equal(replaced.browser, false);
+  assert.equal(replaced.routeId, "hn-search");
+  assert.equal(replaced.replaced, "old-search");
+  assert.equal(replaced.learnedAgain, undefined);
+
+  const relearned = await node().call("stale-search", {}, { browser: "auto" });
+  assert.deepEqual(last().body, { inputs: {}, browser: "auto" });
+  assert.equal(relearned.learnedAgain, "fresh-search");
 });
 
 test("a call whose answer was cut down says where, how much, and where the whole of it is", async () => {
@@ -409,8 +426,8 @@ test("logins are references only", async () => {
 });
 
 test("whoami says whether the node has its browser; capabilities reads it, and an older node's as unknown", async () => {
-  assert.deepEqual(await node().whoami(), { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browserFetch: false, owner: "off" });
-  assert.deepEqual(await node().capabilities(), { browser: "missing", fetchesBrowser: false, browserOption: true });
+  assert.deepEqual(await node().whoami(), { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browserFetch: false, owner: "off", callBrowser: true });
+  assert.deepEqual(await node().capabilities(), { browser: "missing", fetchesBrowser: false, browserOption: true, callBrowser: true });
   const old = new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base });
   assert.deepEqual(await old.whoami(), { agent: "claude", address: "0xabc", node: "old-mac" });
   assert.deepEqual(await old.capabilities(), { browser: "unknown", fetchesBrowser: false, browserOption: false });

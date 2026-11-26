@@ -284,7 +284,8 @@ class UnbrowseNode:
         """Which agent key this client holds, and the node it's live on. A cheap way to check the setup."""
         r: wire.Whoami = self._primitive("unbrowse_whoami", {})
         fetch = r.get("browser_fetch")
-        return Whoami(agent=r.get("agent", ""), address=r.get("address", ""), node=r.get("node", ""), browser=r.get("browser"), browser_fetch=fetch if isinstance(fetch, bool) else None, owner=r.get("owner"))
+        call_browser = r.get("call_browser")
+        return Whoami(agent=r.get("agent", ""), address=r.get("address", ""), node=r.get("node", ""), browser=r.get("browser"), browser_fetch=fetch if isinstance(fetch, bool) else None, owner=r.get("owner"), call_browser=call_browser if isinstance(call_browser, bool) else None)
 
     def setup(self, do: Optional[str] = None, host: Optional[str] = None) -> Dict[str, Any]:
         """The node's setup, step by step: each step done or not, a line saying where it stands, and the ``setup`` call
@@ -301,10 +302,9 @@ class UnbrowseNode:
     def capabilities(self) -> Capabilities:
         """What the node can do now: whether it has its browser (``present``, ``missing``, ``installing``, or
         ``unknown`` for a node from before the browser was optional), whether it fetches it itself when a goal needs
-        it, and whether it takes ``do``'s ``browser`` option. Search and calls never need the browser; learning a page
-        and driving one do."""
+        it, and whether it takes the ``browser`` option for ``do`` and, separately, for direct ``call``s."""
         w = self.whoami()
-        return Capabilities(browser=w.browser or "unknown", fetches_browser=w.browser_fetch is True, browser_option=w.browser is not None)
+        return Capabilities(browser=w.browser or "unknown", fetches_browser=w.browser_fetch is True, browser_option=w.browser is not None, call_browser=w.call_browser)
 
     def observe(self, site: str = "", session: str = "", goal: str = "") -> Dict[str, Any]:
         """The page in the node's browser as actions, not text: each interactive element with its stable ref, role,
@@ -507,9 +507,11 @@ class UnbrowseNode:
     ) -> CallResult:
         """Call a route and get the site's answer.
 
-        Inputs go by the names in the route's ``inputs``; values are sent as strings. Nothing waits for the owner: a
-        network route's fee is paid by the node itself, once, and one costing more than the owner's per-fetch maximum
-        is refused (``payment_required``). ``pays_usd`` and ``pays`` are accepted from older code and ignored.
+        Inputs go by the names in the route's ``inputs``; values are sent as strings. Use ``browser="never"`` for
+        replay only; an older node that doesn't support it is refused before the route is called. The default
+        ``"auto"`` allows browser fallback. A vault card requires owner confirmation. A network route's fee is paid
+        by the node itself, once, and one costing more than the owner's per-fetch maximum is refused
+        (``payment_required``). ``pays_usd`` and ``pays`` are accepted from older code and ignored.
 
         A call that doesn't pass returns ``ok=False`` rather than raising: read ``retry`` before running a write
         again. ``data`` holds the fields the route's goal names and each record's name; ``fields`` adds others by the

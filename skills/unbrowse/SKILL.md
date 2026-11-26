@@ -35,10 +35,10 @@ You set the node up with your own tools.
 1. **Say what you want.** `unbrowse_do` with a `goal` in plain words and the `url` of a page that does it. Put the
    thing you'd search for in the URL's query (`https://hn.algolia.com/?q=rust`): that value becomes the route's
    input. The reply's `how` says what the node did:
-   - `called`: a route already does this goal. `result` is the site's JSON (tens to hundreds of milliseconds, no
-     browser).
+   - `called`: a route already does this goal. `result` holds the site's answer; `result.browser`, when present,
+     tells you whether a browser was used.
    - `learned`: no route did, so the node's browser walked the page once, kept the call that answers the goal, and
-     called it. Every later `unbrowse_do` with the same goal skips the browser.
+     called it. `learned_routes`, when present, names other routes learned on the same walk.
    - `browse`: loading the page isn't enough; it needs clicks or typing. The page is open in the node's browser and
      `page` is a snapshot of it. Go to step 2.
 2. **Drive the page when it needs hands.** `unbrowse_browse` (`click`, `fill`, `press`, `snapshot -i`), never another
@@ -84,17 +84,22 @@ You set the node up with your own tools.
 5. **Repeat with new values.** `unbrowse_do` with the same goal and new `inputs` (by the names in the route's
    `inputs`), or a new value in the url's query. `unbrowse_call` with a `route_id` does the same when you already
    hold the id; `unbrowse_search` lists what the node knows, and other nodes' routes for a site you name in the query.
+   For replay only, use `unbrowse_call` with `browser: "never"` on a node where `unbrowse_whoami` reports
+   `call_browser: true`. If support isn't advertised, don't send a call that must stay browser-free. The default
+   `"auto"` allows browser fallback. If the reply names `replaced`, use its `route_id` for the replacement route;
+   `learned_again`, when reported, names a route learned again after a failed read.
 
 The same goal words find the same route, so keep using the words you started with. If routes on two sites do the
 goal, the node asks for `url` to say which.
 
-Nothing waits for the owner. Another contributor's route costs its fetch fee, which the node pays by itself from its
-balance, once, up to the owner's per-fetch maximum; a route over it is skipped (`network_skipped` in an `unbrowse_do` reply,
+A call carrying a vault card waits for the owner's confirmation (up to five minutes). Another contributor's route
+costs its fetch fee, which the node pays by itself from its balance, once, up to the owner's per-fetch maximum.
+A route over it is skipped (`network_skipped` in an `unbrowse_do` reply,
 `over_max` in a search) and calling it is refused, naming both. A fee your daily limit or the balance couldn't cover
 comes back in `payment_refused`, with what the owner can do. Routes others list for the site in other words than
 your goal's come back in `network_offers`, each with what it does: if one does what you asked, `unbrowse_call` its
-`entry_id` (as the `route_id`). A write that fails is never retried for you: read
-`result.retry` (`as_is`, `check_first`, `never`) before sending it again.
+`entry_id` (as the `route_id`). A write that fails is never retried for you: read `possible_commit` and `retry`
+(`as_is`, `check_first`, `never`) before sending it again. For `unbrowse_do` these are inside `result`.
 
 ## Links
 
