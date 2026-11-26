@@ -46,10 +46,13 @@ class PrGuestTest(unittest.TestCase):
         extra.size = 1
         digest = self.archive_with(extra)
         guest.unpack_build(self.archive, digest, self.build)
-        self.assertEqual({path.name for path in self.build.iterdir()}, set(guest.PROGRAMS))
-        for path in self.build.iterdir():
-            self.assertEqual(path.read_text(), path.name)
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o555)
+        files = {item.relative_to(self.build).as_posix() for item in self.build.rglob("*") if item.is_file()}
+        self.assertEqual(files, {"unbrowse-node", "unb", "agent-browser", "window/unbrowse-window"})
+        self.assertEqual(stat.S_IMODE((self.build / "window").stat().st_mode), 0o755)
+        for name in files:
+            installed = self.build / name
+            self.assertEqual(installed.read_text(), installed.name)
+            self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o555)
 
     def test_refuses_a_symlink_and_a_path_outside_the_build(self):
         symlink = tarfile.TarInfo("linked")
@@ -85,6 +88,7 @@ class PrGuestTest(unittest.TestCase):
         self.assertEqual(command[:6], ["/usr/bin/sudo", "-n", "-u", "nobody", "/usr/bin/env", "-i"])
         env = dict(item.split("=", 1) for item in command[6:])
         self.assertEqual(env["HOME"], str(self.directory))
+        self.assertEqual(env["QA_WINDOW"], str(self.build / "window/unbrowse-window"))
         self.assertEqual(env["UNBROWSE_NODE"], runner_env["UNBROWSE_NODE"])
         self.assertEqual(env["PATH"], f"{self.directory.parent / 'kit'}:{guest.GUEST_PATH}")
         self.assertFalse((set(runner_env) - {"PATH", "UNBROWSE_NODE"}) & env.keys())
@@ -141,7 +145,7 @@ class PrGuestTest(unittest.TestCase):
         for text in (f"the window is open; picture (now): {picture}", f"done: click:Next; picture: {picture}"):
             with self.subTest(text=text):
                 reply = reply_for(text)
-                guest.attach_window_picture(call, reply, shots)
+                guest.attach_window_picture(call, reply, shots, set())
                 self.assertEqual(reply["result"]["content"], [
                     {"type": "text", "text": text},
                     {"type": "image", "mimeType": "image/png",
@@ -151,7 +155,7 @@ class PrGuestTest(unittest.TestCase):
         for name in (outside, linked):
             with self.subTest(name=name):
                 reply = reply_for(f"the window is open; picture (now): {name}")
-                guest.attach_window_picture(call, reply, shots)
+                guest.attach_window_picture(call, reply, shots, set())
                 self.assertEqual(len(reply["result"]["content"]), 1)
         for method, tool, text in (
             ("tools/call", "terminal", f"done; picture: {picture}"),
@@ -160,8 +164,37 @@ class PrGuestTest(unittest.TestCase):
         ):
             request = {"method": method, "params": {"name": tool}}
             reply = reply_for(text)
-            guest.attach_window_picture(request, reply, shots)
+            guest.attach_window_picture(request, reply, shots, set())
             self.assertEqual(len(reply["result"]["content"]), 1)
+
+    def test_a_delayed_window_picture_can_be_read_after_it_is_drawn(self):
+        shots = self.directory / "shots"
+        steps = shots / "steps"
+        steps.mkdir(parents=True)
+        picture = steps / "007-window-owner.png"
+        tool = {"method": "tools/call", "params": {"name": "window"}}
+        scheduled = set()
+        reply = {"result": {"content": [{"type": "text", "text":
+            f"the window will be pictured in 20 s, at {picture}: carry on, then read that path's name in your note"}]}}
+        guest.attach_window_picture(tool, reply, shots, scheduled)
+        self.assertEqual(len(reply["result"]["content"]), 1)
+        self.assertEqual(scheduled, {str(picture)})
+        request = {**tool, "id": 7, "params": {"name": "window", "arguments": {"path": str(picture)}}}
+        self.assertTrue(guest.read_scheduled_picture(request, shots, scheduled)["result"]["isError"])
+
+        picture.write_bytes(guest.PNG + b"owner's window")
+        outcome = guest.read_scheduled_picture(request, shots, scheduled)["result"]
+        self.assertFalse(outcome["isError"])
+        self.assertEqual(base64.b64decode(outcome["content"][1]["data"]), picture.read_bytes())
+
+        other = steps / "008-window-unrequested.png"
+        other.write_bytes(picture.read_bytes())
+        request["params"]["arguments"]["path"] = str(other)
+        self.assertTrue(guest.read_scheduled_picture(request, shots, scheduled)["result"]["isError"])
+        request["params"]["arguments"]["path"] = str(picture)
+        picture.unlink()
+        picture.symlink_to(other)
+        self.assertTrue(guest.read_scheduled_picture(request, shots, scheduled)["result"]["isError"])
 
     def test_actions_archive_accepts_only_the_expected_payload(self):
         incoming = self.directory / "incoming"
