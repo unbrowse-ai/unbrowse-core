@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from pathlib import Path
 from unittest.mock import patch
 
@@ -58,12 +58,16 @@ for a in "$@"; do case $a in --screenshot=*) printf '\211PNG\r\n\032\nfake\000\0
 
 
 class ChromePictureTest(unittest.TestCase):
+    @staticmethod
+    def screenshot_path(command):
+        return Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("--screenshot=")))
+
     def test_a_picture_written_before_chrome_times_out_counts(self):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "shot.png"
 
             def wrote_then_waited(command, **options):
-                target.write_bytes(base64.b64decode(
+                self.screenshot_path(command).write_bytes(base64.b64decode(
                     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO9WZ2QAAAAASUVORK5CYII="
                 ))
                 raise subprocess.TimeoutExpired(command, options["timeout"])
@@ -71,6 +75,7 @@ class ChromePictureTest(unittest.TestCase):
             with patch.object(mcp_check.subprocess, "run", side_effect=wrote_then_waited) as chrome:
                 self.assertTrue(mcp_check.chrome_shot("chrome", "file:///card.html", target, target.parent / "profile"))
                 chrome.assert_called_once()
+            self.assertTrue(mcp_check.is_png(target, complete=True))
 
     def test_chrome_timeouts_without_a_picture_still_fail(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -79,20 +84,47 @@ class ChromePictureTest(unittest.TestCase):
                 self.assertFalse(mcp_check.chrome_shot("chrome", "file:///card.html", target, target.parent / "profile"))
                 self.assertEqual(chrome.call_count, 2)
 
+    def test_a_previous_run_screenshot_does_not_count(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "shot.png"
+            target.write_bytes(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO9WZ2QAAAAASUVORK5CYII="
+            ))
+            with patch.object(mcp_check.subprocess, "run", side_effect=subprocess.TimeoutExpired("chrome", 90)) as chrome:
+                self.assertFalse(mcp_check.chrome_shot("chrome", "file:///card.html", target, target.parent / "profile"))
+                self.assertEqual(chrome.call_count, 2)
+            self.assertFalse(target.exists())
+
     def test_an_interrupted_png_write_still_fails(self):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "shot.png"
 
             def interrupted_write(command, **options):
-                target.write_bytes(mcp_check.PNG + b"partial")
+                self.screenshot_path(command).write_bytes(mcp_check.PNG + b"partial")
                 raise subprocess.TimeoutExpired(command, options["timeout"])
 
             with patch.object(mcp_check.subprocess, "run", side_effect=interrupted_write) as chrome:
                 self.assertFalse(mcp_check.chrome_shot("chrome", "file:///card.html", target, target.parent / "profile"))
                 self.assertEqual(chrome.call_count, 2)
+            self.assertFalse(target.exists())
 
 
 class McpCheckTest(unittest.TestCase):
+    def test_the_nodes_browser_must_take_a_new_screenshot(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shots = Path(folder)
+            previous = shots / "01-session.png"
+            previous.write_bytes(mcp_check.PNG + b"previous picture" + mcp_check.PNG_END)
+            step = {"n": 1, "id": "session", "tool": "unbrowse_browse",
+                    "shot": {"session": "session-fixture", "url": "https://example.test/"}}
+            mcp = Mock()
+            mcp.request.return_value = {"result": {"content": []}}
+            path, source, _ = mcp_check.shoot(mcp, None, shots, step, {})
+            self.assertIsNone(path)
+            self.assertIsNone(source)
+            self.assertFalse(previous.exists())
+            self.assertNotEqual(Path(mcp.request.call_args.args[1]["arguments"]["do"][1]), previous)
+
     def test_data_url_screenshots_the_reply_from_the_live_call(self):
         journey = json.loads(Path(__file__).with_name("mcp-journey.json").read_text())
         step = next(step for step in journey["steps"] if step["id"] == "do-data-url")
