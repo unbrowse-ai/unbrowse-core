@@ -784,7 +784,8 @@ pub(super) fn calls_the_page_itself(route: &store::Route, url: &str) -> bool {
     // A document may have been learned at a canonical path that adds or removes a terminal slash. The original
     // opening URL and the recorded answer must establish that rule for this route's path and origin.
     let Ok(root) = url::Url::parse(&route.root) else { return false };
-    route.heard.document_records && root.origin() == call.origin()
+    route.heard.records_at.is_some() && root.origin() == call.origin()
+        && route.graph.steps.len() == 1 && step.method == "GET"
         && root.path().ends_with('/') == page.path().ends_with('/') && root.path().ends_with('/') != path.ends_with('/')
         && matches_document_path(without_last_slash(root.path()), without_last_slash(path))
         && matches_document_path(without_last_slash(page.path()), without_last_slash(path))
@@ -810,9 +811,9 @@ pub(super) fn document_list_unready(r: &Value, route: &store::Route, url: &str) 
     r.get("records").is_some_and(|n| n.is_null() || n.as_u64() == Some(0)) && calls_the_page_itself(route, url)
 }
 
-/// An unchanged resource can return its one witnessed list empty, without the surrounding state of a search page.
-pub(super) fn explicit_unchanged_empty(route: &store::Route, given: &HashMap<String, String>, data: &Value) -> bool {
-    if route.inputs.iter().any(|input| given.get(&input.name).is_some_and(|value| input.default.as_ref() != Some(value))) {
+/// A resource with no parameters can return its one witnessed list empty without a search completion flag.
+pub(super) fn explicit_collection_empty(route: &store::Route, data: &Value) -> bool {
+    if !route.inputs.is_empty() {
         return false;
     }
     let Some(witness) = route.heard.records_at.as_deref().and_then(|place| learn::confirm::stable_list_at(data, place)) else { return false };
@@ -847,19 +848,22 @@ pub(super) fn empty_page_reply(r: &Value, route: &store::Route, ask: &Asked, dat
     let evidence = match changed.next() {
         Some(term) if changed.any(|v| v != term) => return None,
         Some(term) => unbrowse_learn::answer::empty_search_fields(data, term, witness),
+        None if explicit_collection_empty(route, data) => Some(Vec::new()),
         None if witness.is_some() => route.inputs.iter().filter(|i| !i.secret && !i.file)
             .filter_map(|i| ask.given.get(&i.name).or(i.default.as_ref()))
             .find_map(|term| unbrowse_learn::answer::empty_search_fields(data, term, witness)),
         None => None,
     }?;
-    let mut wanted = fields.to_vec();
-    wanted.extend(evidence);
-    let mut view = crate::run::as_a_reply(route, ask.given, &wanted, data.clone().into(), 0, false);
-    let sent: Vec<&str> = ask.given.values().map(String::as_str).collect();
-    view = super::said_to_an_agent_who_sent(route, view, &sent);
     let mut result = r.clone();
-    for key in ["data", "fields", "truncated"] {
-        result[key] = view[key].take();
+    if !evidence.is_empty() {
+        let mut wanted = fields.to_vec();
+        wanted.extend(evidence);
+        let view = crate::run::as_a_reply(route, ask.given, &wanted, data.clone().into(), 0, false);
+        let sent: Vec<&str> = ask.given.values().map(String::as_str).collect();
+        let mut view = super::said_to_an_agent_who_sent(route, view, &sent);
+        for key in ["data", "fields", "truncated"] {
+            result[key] = view[key].take();
+        }
     }
     result["records"] = json!(0);
     let mut reply = json!({ "how": "called", "route": route_json(route), "result": result });

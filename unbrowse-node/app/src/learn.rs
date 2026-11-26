@@ -3262,12 +3262,13 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
                     confirm::observed_search_list(&answer, term, |rows| {
                         let holding = goal::holding_for_goal(rows, &fields, &values, &route.what);
                         if holding.has_shapes() && holding.has_record_fields(&route.what, &fields) {
-                            return true;
+                            return Some(holding.covered.len());
                         }
                         let anchors = anchors.get_or_init(|| unbrowse_learn::page::links_beside_state(
                             target.response_body.as_deref().unwrap_or_default(), &target.url, &answer,
                         ));
-                        goal::holding_with_rendered_links(rows, anchors, &fields, &values, &route.what).is_some()
+                        goal::holding_with_rendered_links(rows, anchors, &fields, &values, &route.what)
+                            .map(|result| result.holding.covered.len())
                     })
                 });
             route.heard.document_records = route.heard.records_at.is_some();
@@ -9411,17 +9412,22 @@ mod tests {
         let _home = store::scratch_home("opening-search-route");
         let url = "https://shop.example/search?q=lamp";
         let rendered_url = "https://shop.example/search?q=lamp&view=cards";
-        let what = "search listings for lamp and list the title, price and link of each result";
+        let what = "search listings for lamp and list the title, price, availability and link of each result";
         let session = "fixture-page-session-9eddbbbe61";
         let cards: Vec<_> = (1..=6).map(|n| serde_json::json!({
             "title": format!("Desk lamp model {n}"),
             "price": "$36.00",
+            "availability": "in stock",
             "photo": format!("https://shop.example/photos/{n}.jpg")
         })).collect();
         let suggestions: Vec<_> = (1..=8).map(|n| serde_json::json!({
             "title": format!("Lamp suggestion {n}"), "url": format!("https://shop.example/suggest/{n}")
         })).collect();
-        let state = serde_json::json!({"search":{"session":session,"results":cards,"suggestions":suggestions}});
+        let recommendations: Vec<_> = suggestions.iter().cloned().map(|mut row| {
+            row["price"] = "$29.00".into();
+            row
+        }).collect();
+        let state = serde_json::json!({"search":{"session":session,"results":cards,"suggestions":suggestions,"recommendations":recommendations}});
         let offers: String = (1..=6).map(|n| format!(
             "<article><a href='/products/{n}'>Desk lamp model {n}</a><span>$36.00</span></article>"
         )).collect();
