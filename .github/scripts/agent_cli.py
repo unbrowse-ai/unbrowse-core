@@ -597,6 +597,9 @@ def run_codex(args: dict, workspace: str, access: str) -> int:
                 method, params = event.get("method"), event.get("params", {})
                 item = params.get("item", {})
                 kind = item.get("type")
+                if web and method and ("item/" in method or "turn/" in method):
+                    print(f"CODEX_WEB_TRACE {method} type={kind} action={(item.get('action') or {}).get('type')}",
+                          file=sys.stderr)
                 if method == "item/started" and kind == "mcpToolCall":
                     began = True
                     emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": item["id"],

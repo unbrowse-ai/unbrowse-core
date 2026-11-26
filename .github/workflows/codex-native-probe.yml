@@ -62,6 +62,8 @@ jobs:
         run: |
           export PATH="$RUNNER_TEMP/native-codex/node_modules/.bin:$PATH"
           python3 -I .github/scripts/agent_cli.py -p "Use the native web tool to open https://example.com and report the page title."             --output-format stream-json --tools WebFetch,WebSearch --allowedTools WebFetch,WebSearch             --max-turns 6 --no-session-persistence > "$RUNNER_TEMP/codex-web-proof.jsonl"
+          jq -c '{type, tools: [.message.content[]?|select(.type=="tool_use")|.name],
+            final: (if .type=="result" then .result else null end)}' "$RUNNER_TEMP/codex-web-proof.jsonl"
           jq -e -s 'any(.[]; .message.content[]? | .type == "tool_use" and (.name == "WebFetch" or .name == "WebSearch")) and
             (last | .agent_cli.cli == "codex" and .is_error == false and (.result | contains("Example Domain")))'             "$RUNNER_TEMP/codex-web-proof.jsonl"
           echo "CODEX_CI_WEB_PROOF_OK"
