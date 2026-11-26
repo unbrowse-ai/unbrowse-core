@@ -6627,8 +6627,8 @@ pub fn note_setups(site: &str) {
 /// sent what was typed is learned as soon as it lands. When the agent leaves a page (`until`: the moment it opened
 /// the next one, or closed the browser), the flow ends: a page that was only read is learned from the call that
 /// answered with the page's own inputs, or that answers the goal the agent gave for it, and typing that left by no recorded call is noted. What the node already
-/// knows isn't learned twice. One at a time; a learn already running leaves this one to the next command. With the
-/// route comes the time the call it was learned from went out, so the node can tell whose step set it off.
+/// knows isn't learned twice. The final read waits its turn before the browser can leave the flow. With the route
+/// comes the time the call it was learned from went out, so the node can tell whose step set it off.
 pub fn learn_auto(site: &str, session: &str, until: Option<f64>, who: &str, eye: Sink) -> Option<(Route, f64)> {
     learn_with(site, session, until, who, eye, false)
 }
@@ -6639,14 +6639,27 @@ pub fn learn_now(site: &str, session: &str, who: &str, eye: Sink) -> Option<(Rou
     learn_with(site, session, None, who, eye, true)
 }
 
+static BROWSE_LEARN: Mutex<()> = Mutex::new(());
+
 fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Sink, patient: bool) -> Option<(Route, f64)> {
-    static RUNNING: Mutex<()> = Mutex::new(());
     let since = std::time::Instant::now();
+    let mut waiting_to_leave = false;
     let _one = loop {
-        match RUNNING.try_lock() {
+        if unbrowse_learn::mint::asked_to_stop() {
+            return None;
+        }
+        match BROWSE_LEARN.try_lock() {
             Ok(one) => break one,
             // A learn that failed partway holds nothing the next one needs: the lock only keeps them one at a time.
             Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+            Err(_) if until.is_some() => {
+                // Leaving advances the capture mark. A cancelled command stops waiting before it can leave.
+                if !waiting_to_leave {
+                    eprintln!("   [learn] {site}: waiting for the running learn before leaving the page");
+                    waiting_to_leave = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             Err(_) if patient && since.elapsed() < std::time::Duration::from_secs(5) => std::thread::sleep(std::time::Duration::from_millis(100)),
             Err(_) => {
                 eprintln!("   [learn] {site}: another learn is running; this one is skipped");
@@ -6794,13 +6807,18 @@ pub fn leaving(site: &str, session: &str, end: f64) -> Leaving {
 
 impl Leaving {
     /// The step is over. It left the page when it says so, or when its tab is elsewhere whatever it said: a command that
-    /// timed out may have done its work. One that was refused, or never reached the browser, left nothing, and what comes
-    /// next is still this flow.
-    pub fn over(self, done: bool) {
+    /// timed out may have done its work. Return whether the command completed or the tab reached a different page.
+    pub fn over(self, done: bool, learning: bool) -> bool {
         let now = crate::browse::page_url(&self.site, Some(&crate::browse::tab_of(&self.session)));
-        if left_the_page(done, self.page.as_deref(), now.as_deref()) {
+        self.over_at(done, learning, now.as_deref())
+    }
+
+    fn over_at(self, done: bool, learning: bool, now: Option<&str>) -> bool {
+        let left = left_the_page(done, self.page.as_deref(), now);
+        if learning && left {
             self.ended();
         }
+        done || (left && now.is_some())
     }
 
     /// Ends the session's flow. Another session's goes on: the site's mark moves only when nobody else acted since it

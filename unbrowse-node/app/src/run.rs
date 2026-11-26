@@ -1729,6 +1729,7 @@ pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Valu
 pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], answer: WholeAnswer, ms: u64, browser: bool) -> serde_json::Value {
     let all = unbrowse_learn::fields::paths(&answer.data);
     let held = !route.fields.is_empty()
+        && (route.judged.fields || route.stats.fields_rule >= unbrowse_learn::fields::DEFAULTS_RULE)
         && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len()
         && !unbrowse_learn::fields::misses_the_records(&route.fields, &all)
         && !unbrowse_learn::fields::records_gone(&route.fields, &all);
@@ -2924,6 +2925,24 @@ mod tests {
         assert_eq!(got.data.as_ref().unwrap()["results"][7]["item"]["sku"], "s7", "{:?}", got.fields);
         assert!(got.data.as_ref().unwrap().get("facets").is_none(), "{:?}", got.fields);
         assert_eq!(store::load_route("search").unwrap().fields, r.fields, "the defaults are kept");
+    }
+
+    #[test]
+    fn a_release_read_refreshes_old_saved_fields() {
+        store::scratch_home("run-release-fields");
+        let data = serde_json::json!({"published_at":"2026-11-26", "tag":"2.34.2", "description":"more details ".repeat(350)});
+        let port = test_site(vec![("/release", 200, "application/json", data.to_string())]);
+        let mut route = read_route("release", &format!("http://127.0.0.1:{port}/release"));
+        route.what = "get the latest published version of widget".into();
+        route.fields = vec!["published_at".into()];
+        route.stats.fields_rule = 8;
+        store::save_route(&route).unwrap();
+
+        let reply = as_a_reply(&route, &HashMap::new(), &[], WholeAnswer { data, rendered_links: None }, 0, false);
+        assert_eq!(reply["data"]["tag"], "2.34.2", "{reply}");
+        let actual = call("release", &HashMap::new(), "You").unwrap();
+        assert_eq!(actual.data.unwrap()["tag"], "2.34.2");
+        assert_eq!(store::load_route("release").unwrap().stats.fields_rule, unbrowse_learn::fields::DEFAULTS_RULE);
     }
 
     /// A route's stored fields are its own: a call never chooses them again because the rule now leaves out a copy of a
