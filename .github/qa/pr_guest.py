@@ -240,7 +240,7 @@ def owner_only(path, flags):
     return os.open(path, flags, 0o600)
 
 
-def start_gate(scratch, port, output):
+def start_gate(scratch, port, output, token_only=False):
     """Start a bank scratch node and construct its model-facing MCP config on the runner."""
     scratch = checked_scratch(scratch)
     check_port(port)
@@ -271,7 +271,10 @@ def start_gate(scratch, port, output):
                                     cwd=scratch, env=SUDO_ENV, text=True, timeout=10).strip()
     config = {"mcpServers": {"unbrowse": unbrowse_mcp(scratch, port, token, folder / "home/node")}}
     with open(output, "x", opener=owner_only) as path:
-        json.dump(config, path)
+        if token_only:
+            path.write(token + "\n")
+        else:
+            json.dump(config, path)
 
 
 def take_artifact(directory, member, destination):
@@ -377,6 +380,7 @@ def main():
     gate.add_argument("scratch", type=Path)
     gate.add_argument("port", type=int)
     gate.add_argument("mcp_config", type=Path)
+    gate.add_argument("--token-only", action="store_true")
     artifact = subcommands.add_parser("take-artifact")
     artifact.add_argument("directory", type=Path)
     artifact.add_argument("member", choices=ARTIFACT_BYTES)
@@ -403,7 +407,7 @@ def main():
         elif options.operation == "start-qa":
             print(json.dumps(start_qa(options.scratch, options.port, options.mcp_config, options.sdk_package)))
         elif options.operation == "start-gate":
-            start_gate(options.scratch, options.port, options.mcp_config)
+            start_gate(options.scratch, options.port, options.mcp_config, options.token_only)
         elif options.operation == "take-artifact":
             take_artifact(options.directory, options.member, options.destination)
         elif options.operation == "take-skills":

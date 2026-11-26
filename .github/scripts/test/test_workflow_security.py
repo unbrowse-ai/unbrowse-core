@@ -38,6 +38,7 @@ def _evaluate(expr, draft, same_repo):
         expr = expr[3:-2]
     expr = expr.replace("github.event.pull_request.draft", repr(draft))
     expr = expr.replace("github.event.pull_request.head.repo.full_name == github.repository", repr(same_repo))
+    expr = expr.replace("github.ref == format('refs/pull/{0}/merge', github.event.pull_request.number)", "True")
     expr = re.sub(r"\b(?:always|success|failure|cancelled)\(\)", "True", expr)
     expr = re.sub(r"\b(?:needs|steps|inputs|github|env|vars)\.[\w.-]+\s*(?:==|!=)\s*'[^']*'", "True", expr)
     expr = re.sub(r"\b(?:needs|steps|inputs|github|env|vars)\.[\w.-]+", "True", expr)
