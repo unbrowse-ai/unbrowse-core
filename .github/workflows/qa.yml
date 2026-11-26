@@ -90,6 +90,32 @@ env:
   AGENT_AUTH: ${{ vars.AGENT_AUTH == 'chatgpt' && 'chatgpt' || vars.AGENT_AUTH }}
 
 jobs:
+  credential-boundary:
+    name: Run the PR artifact through the guest launcher
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/codex-run-auth-smoke' && !inputs.model
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-node-build
+          run-id: 45758901288
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/isolation-build
+      - name: Run signed MCP and capture a window under the guest identity
+        run: bash .github/qa/probe-runner-isolation.sh "$RUNNER_TEMP/isolation-build/node-build.tar" "$RUNNER_TEMP/isolated-window.png"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: isolated-window
+          path: ${{ runner.temp }}/isolated-window.png
+          if-no-files-found: error
+
   run-auth-smoke:
     name: Verify real GitHub run authorization with a fixture
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/codex-run-auth-smoke'
