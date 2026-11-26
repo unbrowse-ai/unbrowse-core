@@ -153,7 +153,11 @@ def reply_says(text):
     how = reply.get("how")
     result = reply.get("result")
     meta = [reply, result] if isinstance(result, dict) else [reply]
-    notes = (part.get(key) for part in meta for key in ("why", "error", "note"))
+    pages = reply.get("pages")
+    parts = meta
+    if how == "pages" and isinstance(pages, list):
+        parts = meta + [page for page in pages if isinstance(page, dict)]
+    notes = (part.get(key) for part in parts for key in ("why", "error", "note"))
     route = reply.get("route")
     route_id = meta[-1].get("learned_again") or meta[-1].get("route_id") or reply.get("route_id")
     if route_id is None and isinstance(route, dict):
@@ -161,12 +165,14 @@ def reply_says(text):
     learned = reply.get("learned")
     companions = reply.get("learned_routes")
     return {"how": [how] if isinstance(how, str) else [],
-            "browser": any(part.get("browser") is True for part in meta),
-            "hands": how == "browse" or any(HANDS.search(note) for note in notes if isinstance(note, str)),
+            "browser": any(part.get("browser") is True for part in parts),
+            "hands": any(part.get("how") == "browse" or part.get("outcome") == "needs_hands" for part in parts)
+                     or any(HANDS.search(note) for note in notes if isinstance(note, str)),
             "route": route_id if isinstance(route_id, str) else None,
             "learned": [row["route_id"] for row in learned if isinstance(row, dict) and isinstance(row.get("route_id"), str)]
                        if isinstance(learned, list) else [],
             "companions": [route for route in companions if isinstance(route, str)] if isinstance(companions, list) else [],
+            "answered_empty": reply.get("outcome") == "answered_empty",
             "ok": meta[-1].get("ok") is True}
 
 
@@ -210,11 +216,12 @@ def route_evidence(trace, *, cold):
         if tool.endswith("unbrowse_walk") and cold and said.get("route"):
             seen.add(said["route"])
         how = "learned" if cold else "called"
-        if tool.endswith("unbrowse_do") and how in said["how"] and said.get("ok") and said.get("route"):
+        answered = said.get("ok") or (not cold and said.get("answered_empty"))
+        if tool.endswith("unbrowse_do") and how in said["how"] and answered and said.get("route"):
             seen.add(said["route"])
             if cold:
                 seen.update(said.get("companions") or ())
-        if not cold and tool.endswith("unbrowse_call") and said.get("ok"):
+        if not cold and tool.endswith("unbrowse_call") and answered:
             args = call.get("input")
             actual = said.get("route") or (args.get("route_id") if isinstance(args, dict) else None)
             if isinstance(actual, str):
@@ -427,9 +434,7 @@ def judged_outcome(res, verdict, meta):
         return "infra"
     if not verdict["meets_check"]:
         return "confidently_wrong"
-    if res.get("phase") == "authed" and verdict.get("finished") is not True:
-        return "unfinished"
-    if res["needed_hands"] and not verdict.get("finished", True):
+    if (res.get("phase") == "authed" or res["needed_hands"]) and verdict.get("finished") is not True:
         return "unfinished"
     # A warm ask the route did not answer is a failure whatever it answered (Lewis, 25 Nov 2026: "needs the browser =
     # fail"): the cold ask learned a route, and a new value must be called on it, no browser.
