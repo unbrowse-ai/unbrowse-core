@@ -5249,6 +5249,12 @@ fn an_empty_document_reply_uses_the_exact_page_and_keeps_owner_values_private() 
     let fields = vec!["recent".into()];
     let reply = goal::empty_page_reply(&r, &route, &ask, &data, &fields, Some(goal::MISSING_RECORDS)).unwrap();
     assert_eq!(reply["result"]["data"]["recent"], "{q}");
+    route.heard.document_records = false;
+    let partial = json!({"search":{"query":"desk","pending":true},
+        "catalog":{"query":"desk","listingCards":[],"resultCount":0,"pending":false}});
+    assert!(goal::empty_page_reply(&r, &route, &ask, &partial, &fields, Some(goal::MISSING_RECORDS)).is_none(),
+        "a legacy recorded list still has to supply its own evidence");
+    route.heard.document_records = true;
     route.graph.steps[0].url = format!("http://127.0.0.1:{port}/Find?q={{q}}");
     assert!(goal::empty_page_reply(&r, &route, &ask, &data, &fields, Some(goal::MISSING_RECORDS)).is_none());
     route.graph.steps[0].url = format!("http://127.0.0.1:{port}/%66ind?q={{q}}");
@@ -5281,6 +5287,23 @@ fn a_direct_document_call_preserves_the_learned_querys_completed_empty_result() 
     assert_eq!(reply["records"], 0);
     assert_eq!(reply["outcome"], "answered_empty");
     assert_eq!(reply["data"]["search"], state);
+
+    let (port, _) = hearing_site(json!({"results":[]}).to_string());
+    let mut saved = a_lamps_route_on("saved-items-empty", port);
+    saved.what = "read my saved items".into();
+    saved.root = format!("http://127.0.0.1:{port}/list");
+    saved.graph.steps[0].url = saved.root.clone();
+    saved.graph.steps[0].fields.clear();
+    saved.inputs.clear();
+    saved.heard.records_at = Some("results".into());
+    store::save_route(&saved).unwrap();
+    let empty = rt.block_on(call::with_the_browser_shut(true, call::do_call_when_settled(
+        &node, &agent, saved.id, Default::default(), vec![]))).unwrap();
+    assert_eq!(empty["ok"], true, "{empty}");
+    assert_eq!(empty["browser"], false);
+    assert_eq!(empty["records"], 0);
+    assert_eq!(empty["outcome"], "answered_empty");
+    assert_eq!(empty["data"]["results"], json!([]));
     let _ = std::fs::remove_dir_all(&home);
 }
 

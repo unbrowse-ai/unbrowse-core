@@ -3249,14 +3249,27 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     // Read from the whole walk, its scripts included: the lean trace the graph was built from sets them aside.
     route.page_made = page_made(&route.graph, walked, root);
     route.walk_without_fragment = walk_without_fragment(root, visited, walked);
-    if target.is_main_document() && !route.write && goal::only_reads(&route.what) && !wants_one(&route.what)
-        && goal::fields(&route.what).iter().any(|field| field.shape == goal::Shape::Link)
-    {
+    if target.is_main_document() && !route.write && goal::only_reads(&route.what) && !wants_one(&route.what) {
+        let fields = goal::fields(&route.what);
         let values: Vec<String> = route.inputs.iter().filter(|input| !input.secret && !input.optional)
             .filter_map(|input| input.default.as_ref()).filter(|value| a_word(value) && !address_setting(value)).cloned().collect();
-        if let Some(term) = values.iter().max_by_key(|value| (value.split_whitespace().count(), value.len())) {
+        if let Some(term) = values.iter().max_by_key(|value| (value.split_whitespace().count(), value.len()))
+            .filter(|_| fields.iter().any(|field| field.shape == goal::Shape::Link))
+        {
             route.heard.records_at = confirm::as_the_route_reads(&route, &target, &values)
-                .and_then(|answer| confirm::observed_search_list(&answer, term));
+                .and_then(|answer| {
+                    let anchors = std::cell::OnceCell::new();
+                    confirm::observed_search_list(&answer, term, |rows| {
+                        let holding = goal::holding_for_goal(rows, &fields, &values, &route.what);
+                        if holding.has_shapes() && holding.has_record_fields(&route.what, &fields) {
+                            return true;
+                        }
+                        let anchors = anchors.get_or_init(|| unbrowse_learn::page::links_beside_state(
+                            target.response_body.as_deref().unwrap_or_default(), &target.url, &answer,
+                        ));
+                        goal::holding_with_rendered_links(rows, anchors, &fields, &values, &route.what).is_some()
+                    })
+                });
             route.heard.document_records = route.heard.records_at.is_some();
         }
     }
@@ -9405,7 +9418,10 @@ mod tests {
             "price": "$36.00",
             "photo": format!("https://shop.example/photos/{n}.jpg")
         })).collect();
-        let state = serde_json::json!({"search":{"session":session,"results":cards}});
+        let suggestions: Vec<_> = (1..=8).map(|n| serde_json::json!({
+            "title": format!("Lamp suggestion {n}"), "url": format!("https://shop.example/suggest/{n}")
+        })).collect();
+        let state = serde_json::json!({"search":{"session":session,"results":cards,"suggestions":suggestions}});
         let offers: String = (1..=6).map(|n| format!(
             "<article><a href='/products/{n}'>Desk lamp model {n}</a><span>$36.00</span></article>"
         )).collect();
