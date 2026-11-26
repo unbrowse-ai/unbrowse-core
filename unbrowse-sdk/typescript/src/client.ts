@@ -467,7 +467,7 @@ export class UnbrowseNode {
    * refused (`payment_required`), naming both.
    */
   async call<T = Json>(routeId: string, inputs: Record<string, string | number | boolean> = {}, opts: CallOptions = {}): Promise<CallResult<T>> {
-    return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs), ...(opts.fields?.length && { fields: opts.fields }) }, opts.signal));
+    return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs), ...(opts.fields?.length && { fields: opts.fields }), ...(opts.browser && { browser: opts.browser }) }, opts.signal));
   }
 
   /**

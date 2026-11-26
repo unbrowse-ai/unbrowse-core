@@ -587,6 +587,16 @@ class Phases(unittest.TestCase):
         self.assertIn("opening result contains all ten patents", prompt)
         self.assertIn("signed-in account balance", prompt)
 
+    def test_the_judge_sees_the_action_and_can_use_a_later_direct_read(self):
+        action = call("unbrowse_browse", "The click changed nothing")
+        action["input"] = {"do": ["click", "@private-reference"]}
+        read = call("unbrowse_do", '{"how":"called","result":{"ok":true,"data":{"rate":"12%"}}}')
+        prompt = run_gate.judge_prompt(TASK, {"trace": [action, read], "answer": ANSWERED, "needed_hands": True})
+        self.assertIn("unbrowse_browse (click): The click changed nothing", prompt)
+        self.assertNotIn("@private-reference", prompt)
+        self.assertIn("A successful direct read of an allowed source can finish the task", prompt)
+        self.assertIn("12%", prompt)
+
     def test_a_twin_runs_in_its_cold_tasks_round_and_brings_it_back(self):
         with tempfile.TemporaryDirectory() as d:
             bank = pathlib.Path(d, "bank.json")

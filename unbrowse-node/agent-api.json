@@ -6053,6 +6053,7 @@
         }
       ],
       "args": [
+        "browser",
         "fields",
         "inputs",
         "route_id"
@@ -6075,6 +6076,14 @@
             "additionalProperties": {
               "type": "string"
             }
+          },
+          "browser": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "never"
+            ],
+            "description": "auto (default): permit a browser fallback. never: replay only, including if the site refuses a plain request."
           },
           "fields": {
             "type": "array",

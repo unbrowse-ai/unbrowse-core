@@ -589,6 +589,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
             "properties": {
                 "route_id": { "type": "string" },
                 "inputs": { "type": "object", "additionalProperties": { "type": "string" } },
+                "browser": { "type": "string", "enum": ["auto", "never"], "description": "auto (default): permit a browser fallback. never: replay only, including if the site refuses a plain request." },
                 "fields": { "type": "array", "items": { "type": "string" } }
             },
             "required": ["route_id"]
@@ -596,7 +597,14 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || r("CallResult"),
         sdk: &["call"],
         cli: "call",
-        run: |node, a, args| plainly(async move { do_call_when_settled(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields")).await }),
+        run: |node, a, args| plainly(async move {
+            let shut = match text_arg(&args, "browser").as_str() {
+                "" | "auto" => false,
+                "never" => true,
+                _ => return Err((StatusCode::BAD_REQUEST, "browser must be auto or never".into())),
+            };
+            call::with_the_browser_shut(shut, do_call_when_settled(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields"))).await
+        }),
     },
     Primitive {
         tool: "unbrowse_inspect",

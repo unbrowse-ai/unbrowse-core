@@ -540,10 +540,17 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
     dropped = [] if slice_mode else sorted(t for t, v in verdicts.items() if v == "right" and t not in set(bank_ids))
     for tid in bank_ids:
         res = results.get(tid)
+        # Browser use is an independent finding. A failed, blocked or unmeasured answer can still have opened one.
+        warm_used_browser = res and (res.get("outcome") == "warm_browsed" or
+                                      (res.get("phase") == "warm" and res.get("warm_browser")))
+        if warm_used_browser:
+            browsed.append(tid)
         if not res or res.get("outcome") == "infra":
             not_run.append(tid)
             continue
         out = res["outcome"]
+        if warm_used_browser and out == "right":
+            out = "warm_browsed"
         if tid in known:
             if out == "right":
                 known_right.append(tid)
@@ -553,14 +560,10 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
         finding = _reread(rereads, res)
         if out == "confidently_wrong" and finding == "check_fault":
             stats["check_fault"] += 1
-        elif out in stats:
+        elif out in stats and out != "warm_browsed":
             stats[out] += 1
         if out == "confidently_wrong" and finding != "check_fault":
             wrong.append(tid)
-        # A warm ask the learned route did not answer (the node walked or browsed it again): Lewis, 25 Nov 2026, "needs
-        # the browser = fail", whatever its reference verdict.
-        if out == "warm_browsed":
-            browsed.append(tid)
         if verdicts.get(tid) == "right" and out == "set_aside":
             blocked.append(tid)
         elif out == "error" and (slice_mode or verdicts.get(tid) == "right"):
@@ -571,6 +574,7 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
             elif finding not in ("not_a_regression", "check_fault"):
                 changed.append(tid)
     stats["not_run"] = len(not_run)
+    stats["warm_browsed"] = len(browsed)
     stats["changed"], stats["regressed"] = len(changed), len(regressed) + len(blocked) + len(dropped)
     if not_run:
         problems.append(f"task bank: {len(not_run)} of {len(bank_ids)} tasks not run or only hit infrastructure "
