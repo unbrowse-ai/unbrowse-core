@@ -65,8 +65,12 @@ def off_node(trace, answered=True):
                     if not str(c.get("tool", "")).startswith(NODE_TOOL) and c.get("tool") not in LOADS_TOOLS})
     if other:
         return ", ".join(other)
-    if answered and not node_calls(trace):
-        return "an answer with no call to the node"
+    if answered:
+        calls = node_calls(trace)
+        if not calls:
+            return "an answer with no call to the node"
+        if not any(c.get("result") and not c.get("is_error") for c in calls):
+            return "an answer with no usable reply from the node"
     return None
 
 

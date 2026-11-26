@@ -655,6 +655,12 @@ class TaskGate(unittest.TestCase):
         self.assertEqual((stats["right"], stats["not_run"]), (2, 1))
         self.assertTrue(any("not run" in p and "c" in p for p in problems), problems)
 
+    def test_a_right_line_with_only_an_errored_node_reply_is_unmeasured(self):
+        trace = [dict(NODE_CALL[0], is_error=True, result="node unavailable")]
+        problems, stats = self.check([result("a", "right"), result("b", "right"), result("c", "right", trace=trace)])
+        self.assertEqual((stats["right"], stats["not_run"]), (2, 1))
+        self.assertTrue(any("not run" in p and "c" in p for p in problems), problems)
+
     def test_a_right_line_another_tool_answered_is_not_run_never_right(self):
         trace = NODE_CALL + [{"tool": "WebFetch", "result": "<html>"}]
         problems, stats = self.check([result("a", "right"), result("b", "right"), result("c", "right", trace=trace)])
@@ -734,6 +740,16 @@ class KnownFailing(unittest.TestCase):
     def test_a_known_bug_that_did_not_run_is_still_not_run(self):
         problems, _ = self.check(None)
         self.assertTrue(any("not run" in p and "steve:x" in p for p in problems), problems)
+
+    def test_an_error_is_unmeasured_even_for_a_new_or_known_task(self):
+        results = [result("a", "right"), result("steve:x", "error", trace=[])]
+        for slice_mode in (False, True):
+            for known in ({}, {"steve:x": "UNB-300"}):
+                with self.subTest(slice_mode=slice_mode, known=known):
+                    problems, stats = gate.check_tasks(self.BANK, results, self.BASELINE, [],
+                                                       slice_mode=slice_mode, known=known)
+                    self.assertEqual((stats["ran"], stats["not_run"], stats["known_failing"]), (1, 1, 0))
+                    self.assertTrue(any("could not be measured" in p and "steve:x" in p for p in problems), problems)
 
     def test_the_banks_marks_name_a_ticket(self):
         tasks = json.loads((ROOT / "test-banks/gate/bank.json").read_text())["tasks"]

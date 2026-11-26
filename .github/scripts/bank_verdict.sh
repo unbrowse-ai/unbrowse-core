@@ -14,11 +14,11 @@ set -u
 scope=${1:-}
 gate=${2:-}
 case "$scope" in
-  slice) pick=(--slice test-banks/gate/slice.json) ;;
-  full) pick=() ;;
+  slice) set -- --slice test-banks/gate/slice.json ;;
+  full) set -- ;;
   # One shard of the top 1,000 sites (UNB-307, gate-1k.yml): it reports, and the `top1k` job gates every shard together.
-  top1k) pick=(--bank test-banks/popular-sites/top-1000.json --shard "${SHARD:?a top1k shard names SHARD}")
-         [ -z "${SITES:-}" ] || pick+=(--first "$SITES") ;;
+  top1k) set -- --bank test-banks/popular-sites/top-1000.json --shard "${SHARD:?a top1k shard names SHARD}"
+         [ -z "${SITES:-}" ] || set -- "$@" --first "$SITES" ;;
   *) echo "::error::bank_verdict.sh: the scope is slice, full or top1k, not '$scope'"; exit 2 ;;
 esac
 [ -n "$gate" ] || { echo "::error::bank_verdict.sh: no gate folder"; exit 2; }
@@ -41,7 +41,7 @@ if [ -d "$gate/again" ]; then
   python3 -I test-banks/gate/run_gate.py collect --dir "$gate/again" --out "$gate/results.jsonl" ||
     { echo "::error title=Gate bank ($scope) has no verdict::reading the run again failed"; exit 1; }
 fi
-python3 -I test-banks/gate/run_gate.py score --out "$gate/results.jsonl" "${pick[@]}" --md "$gate/score.md" > /dev/null ||
+python3 -I test-banks/gate/run_gate.py score --out "$gate/results.jsonl" "$@" --md "$gate/score.md" > /dev/null ||
   { echo "::error title=Gate bank ($scope) has no verdict::scoring the runs failed"; exit 1; }
 if [ "$scope" = top1k ]; then
   echo "top1k shard $SHARD${SITES:+ of the first $SITES sites}" > "$gate/verdict.md"
@@ -51,7 +51,7 @@ if [ "$scope" = top1k ]; then
   exit 0
 fi
 status=0
-python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$gate/results.jsonl" "${pick[@]}" \
+python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$gate/results.jsonl" "$@" \
   --md "$gate/verdict.md" || status=$?
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] ||
   { echo "### Gate bank ($scope), tree \`$tree\`"; cat "$gate/verdict.md" "$gate/score.md" 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"

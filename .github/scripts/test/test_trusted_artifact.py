@@ -82,6 +82,13 @@ class OnlyTheTreesOwnRunIsRead(unittest.TestCase):
                 got, passed = ta.pick([art(70, name, rid, "2026-11-25T05:00:00Z")], api, name, TREE, REPO)
                 self.assertIsNone(got, passed)
 
+    def test_the_scheduled_bank_run_supplies_the_full_bank_artifact(self):
+        name = f"gate-bank-full-{TREE}"
+        run = run_of(3, ".github/workflows/gate-bank.yml", "schedule", "staging", "aaa")
+        self.assertIsNone(ta.why_not(run, TREE, name, TREE, REPO))
+        run["path"] = ".github/workflows/qa.yml"
+        self.assertIsNotNone(ta.why_not(run, TREE, name, TREE, REPO))
+
     def test_another_repository_s_run_is_not_read(self):
         RUNS[5] = run_of(5, ".github/workflows/gate-bank.yml", "push", "release/13.19", "aaa", repo="fork/r")
         name = f"gate-bank-full-{TREE}"
