@@ -266,7 +266,8 @@ def chrome_shot(chrome, url, target, profile):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90, check=False,
             )  # fmt: skip
         except subprocess.TimeoutExpired:
-            continue
+            # Chrome can finish writing the screenshot before it gets stuck exiting.
+            pass
         if is_png(target):
             return True
     return False
