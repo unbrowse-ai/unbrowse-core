@@ -387,6 +387,41 @@ fn exchange_line(t: f64, kind: &str, method: &str, url: &str, mime: &str, text: 
     serde_json::json!({"type":"exchange","t":t,"resourceType":kind,"entry":{"request":{"method":method,"url":url,"headers":[]},"response":{"status":200,"headers":[],"content":{"mimeType":mime,"text":text}}}}).to_string()
 }
 
+#[test]
+fn leaving_a_page_keeps_its_read_route_while_another_learn_is_running() {
+    let site = "lamps-leaving.example";
+    let (ready, started) = std::sync::mpsc::channel();
+    let (result, finished) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let running = BROWSE_LEARN.locked();
+        scope.spawn(move || {
+            store::scratch_home("read-leaving");
+            std::fs::create_dir_all(crate::browse::capture_dir()).unwrap();
+            let url = format!("https://{site}/search?q=lamp");
+            let answer = a_search_answer(site);
+            let opened = serde_json::json!({"type":"action","t":0.5,"action":"navigate","value":url,"secret":false});
+            std::fs::write(log_of(site), format!("{opened}\n{}\n{}\n",
+                exchange_line(1.0, "Document", "GET", &url, "text/html", "<html><body><h1>Desk lamps</h1><p>Desk lamp model 1</p><p>Desk lamp model 2</p></body></html>"),
+                exchange_line(2.0, "XHR", "GET", answer.url.as_str(), "application/json", answer.response_body.as_deref().unwrap()),
+            )).unwrap();
+            crate::browse::set_goal(site, "1:leaving", "list desk lamp search results");
+            ready.send(()).unwrap();
+            result.send(learn_auto(site, "1:leaving", Some(3.0), "agent", &no_eye).map(|(route, _)| {
+                assert!(store::load_route(&route.id).is_some(), "the route is saved before the flow ends");
+                (route.site, route.path, route.write)
+            })).unwrap();
+        });
+        started.recv().unwrap();
+        let early = finished.recv_timeout(Duration::from_millis(500));
+        drop(running);
+        let kept = early.unwrap_or_else(|_| finished.recv().unwrap());
+        let (host, path, write) = kept.expect("leaving must keep the captured read even while a learn is running");
+        assert_eq!(host, site);
+        assert!(path.starts_with("/api/search"), "{path}");
+        assert!(!write);
+    });
+}
+
 /// A transfer the owner made on `site`: the form, the accounts it lists, an amount typed and an account chosen (and a
 /// note typed that no call carried when `note`), and the call that sent it at 3.0.
 fn a_transfer_log(site: &str, note: bool) -> String {
