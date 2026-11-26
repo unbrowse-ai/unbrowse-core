@@ -229,6 +229,20 @@ class PrGuestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bounded regular file"):
             guest.take_skills(self.archive, self.build)
 
+    def test_gate_diagnostics_read_only_the_selected_guest_node_log(self):
+        output = self.directory / "node.log"
+        with patch.object(guest, "checked_scratch", return_value=self.directory), patch.object(
+            guest.subprocess, "check_output", return_value=b"key unb_" + b"a" * 48 + b"\n"
+        ) as command:
+            guest.copy_node_log(self.directory, output, gate_port=17810)
+            self.assertEqual(command.call_args.args[0][-4:], [
+                "/usr/bin/tail", "-c", "8388608", str(self.directory / "guest/gate-17810/node.log"),
+            ])
+            self.assertEqual(output.read_text(), "key [redacted]\n")
+            with self.assertRaisesRegex(ValueError, "leave room"):
+                guest.copy_node_log(self.directory, output, gate_port=7788)
+            self.assertEqual(command.call_count, 1)
+
     def test_gate_mcp_adapter_uses_the_home_for_its_loopback_port(self):
         mock_python = self.directory / "python3"
         mock_python.write_text('#!/bin/sh\nprintf "%s\\n" "$UNBROWSE_HOME" "$@"\n')
