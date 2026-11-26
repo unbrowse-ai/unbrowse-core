@@ -72,6 +72,15 @@ on:
         description: Run the model jobs too (Claude QA, skill triggers). Off runs the MCP check alone, spending no model use.
         type: boolean
         default: true
+      benchmark_arm:
+        description: First-learn comparison arm
+        type: string
+      benchmark_run:
+        description: Run that built this arm
+        type: string
+      benchmark_digest:
+        description: SHA-256 of that node build
+        type: string
 
 # Per event: a newer push cancels the older push's run, and the nightly run never cancels a push's (QA 45328263663, the
 # push of 6e7d47b73, was cancelled at 05:01 by the scheduled run that started at 05:00).
@@ -90,9 +99,45 @@ env:
   AGENT_AUTH: ${{ vars.AGENT_AUTH == 'chatgpt' && 'chatgpt' || vars.AGENT_AUTH }}
 
 jobs:
+  first-learn:
+    name: Measure the first learn once on a fresh node
+    if: github.event_name == 'workflow_dispatch' && inputs.benchmark_arm != ''
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.benchmark_arm == 'staging' && 'qa-node-build' || 'pr-node-build' }}
+          run-id: ${{ inputs.benchmark_run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/first-learn-build
+          skip-decompress: true
+      - name: Read the app's response and sample the node's RSS
+        env:
+          ARM: ${{ inputs.benchmark_arm }}
+          DIGEST: ${{ inputs.benchmark_digest }}
+        run: |
+          out="$RUNNER_TEMP/first-learn"
+          mkdir "$out"
+          python3 -I .github/qa/probe-first-learn.py "$ARM" "$RUNNER_TEMP/first-learn-build" "$DIGEST" "$out"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: first-learn-evidence
+          path: |
+            ${{ runner.temp }}/first-learn/result.json
+            ${{ runner.temp }}/first-learn/node.log
+          if-no-files-found: ignore
+
   run-auth-smoke:
     name: Verify real GitHub run authorization with a fixture
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/codex-isolated-qa-proof'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/codex-isolated-qa-proof' && inputs.benchmark_arm == ''
     permissions:
       contents: read
       actions: read

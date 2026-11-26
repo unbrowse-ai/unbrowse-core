@@ -1,0 +1,95 @@
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+
+def measure(server, pid):
+    peak = []
+    done = threading.Event()
+
+    def sample():
+        while not done.is_set():
+            value = subprocess.run(["/bin/ps", "-o", "rss=", "-p", str(pid)],
+                                   capture_output=True, text=True).stdout.strip()
+            if value.isdigit():
+                peak.append(int(value))
+            done.wait(0.2)
+
+    thread = threading.Thread(target=sample, daemon=True)
+    thread.start()
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                    "clientInfo": {"name": "first-learn-scorecard", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "unbrowse_do", "arguments": {
+                "goal": "Find Hacker News stories about SQLite",
+                "url": "https://hn.algolia.com/?q=sqlite",
+                "wait_ms": 90000,
+                "budget_usdc": 0,
+            },
+        }},
+    ]
+    start = time.monotonic()
+    try:
+        result = subprocess.run([server["command"], *server["args"]],
+                                input="\n".join(map(json.dumps, messages)) + "\n",
+                                env={**os.environ, **server["env"]},
+                                capture_output=True, text=True, timeout=110, check=True)
+    finally:
+        elapsed = round((time.monotonic() - start) * 1000)
+        done.set()
+        thread.join()
+    replies = [json.loads(line) for line in result.stdout.splitlines()]
+    reply = next(message["result"] for message in replies if message.get("id") == 2)
+    return {"tool_wall_ms": elapsed, "node_peak_rss_mib": round(max(peak) / 1024, 2), "reply": reply}
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("arm", choices=("staging", "candidate"))
+parser.add_argument("incoming", type=Path)
+parser.add_argument("digest")
+parser.add_argument("out", type=Path)
+args = parser.parse_args()
+helper = Path(__file__).with_name("pr_guest.py").resolve()
+cli = [sys.executable, "-I", str(helper)]
+archive = args.out / "build.tar"
+subprocess.run([*cli, "take-artifact", str(args.incoming), "node-build.tar", str(archive)], check=True)
+scratch = Path(subprocess.check_output([*cli, "stage", str(archive), args.digest], text=True).strip())
+config_path = scratch / "mcp.json"
+port = 17963
+if args.arm == "staging":
+    home = scratch / "ordinary-node"
+    env = {**os.environ, "PORT": str(port), "GITHUB_ENV": "/dev/null", "GITHUB_ACTIONS": "",
+           "UNBROWSE_BROWSER": str(scratch / "build/agent-browser")}
+    subprocess.run(["/bin/sh", str(helper.with_name("start-node.sh")),
+                    str(scratch / "build/unbrowse-node"), str(scratch / "build/unb"), str(home)],
+                   env=env, check=True, timeout=540, stdout=subprocess.DEVNULL)
+    config_path = home / "mcp.json"
+    pid = int((home / "node.pid").read_text().strip())
+else:
+    home = scratch / "guest/node"
+    subprocess.run([*cli, "start-qa", str(scratch), str(port), str(config_path)],
+                   check=True, timeout=540, stdout=subprocess.DEVNULL)
+    pid = int(subprocess.check_output(
+        ["/usr/bin/sudo", "-n", "-u", "nobody", "/bin/cat", str(home / "node.pid")], text=True,
+    ).strip())
+server = json.loads(config_path.read_text())["mcpServers"]["unbrowse"]
+result = measure(server, pid)
+reply = result["reply"]
+data = reply.get("structuredContent") or json.loads(reply["content"][0]["text"])
+result.update({"arm": args.arm, "how": data.get("how"), "outcome": data.get("outcome")})
+(args.out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+print(json.dumps({k: v for k, v in result.items() if k != "reply"}))
+if args.arm == "staging":
+    log = (home / "node.log").read_bytes()
+else:
+    log = subprocess.check_output(["/usr/bin/sudo", "-n", "-u", "nobody", "/bin/cat", str(home / "node.log")])
+(args.out / "node.log").write_bytes(log)
+assert data.get("how") == "learned", "the selected task did not learn a route on the fresh node"
