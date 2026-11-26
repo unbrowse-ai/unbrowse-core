@@ -19,7 +19,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: 4b71ca5b9d672d71b3876180adfdab4f9af27ce8
-          HEAD_SHA: 48d927828b8bd732cd5bb036eaf9b4147a6278d0
+          HEAD_SHA: ce9728c073ccfec4903588133d1ea9b6df4fe740
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
