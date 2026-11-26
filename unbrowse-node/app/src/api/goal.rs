@@ -66,10 +66,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         }
         false => found,
     };
-    // A read of a page that a route was learned on, in other words: that route, when the two goals share what they ask
-    // for. Its answer is checked against this goal before it is handed back (`holds_goal`).
-    let reworded = found.is_empty() && !url.is_empty() && unbrowse_learn::goal::only_reads(&goal);
-    let found = if reworded { page_routes(&routes, &goal, &url) } else { found };
+    // If the route's goal differs, look for a read of the requested page. Its reply must hold this goal's fields.
+    let try_page = found.is_empty() && !url.is_empty();
+    let found = if try_page { page_routes(&routes, &goal, &url) } else { found };
+    let reworded = try_page && !found.is_empty();
     // Else a route learned on another page of the same collection (`/prices/bitcoin` for `/prices/ethereum`) that
     // takes no input for the page: it answers only when its answer names this page's thing (a list of every coin
     // does; bitcoin's own price doesn't).
@@ -1305,16 +1305,58 @@ pub(super) fn said_with_another_value<'a>(routes: &'a [store::Route], goal: &str
 /// one of this goal's fields (`goal::fields`: "get live bitcoin price" and "get live coin price in USD" share price),
 /// most shared first. Writes never answer a read, and a route an agent named (`unbrowse_judge`) is found by the
 /// agent's words alone: a word it shares with this goal (the site's own name) says nothing against what the agent said.
+/// A release query can name just the field in a noun phrase. The document at its URL can answer it, and the release
+/// field will be checked on the reply. The page's other calls have no such tie to the ask.
 pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
+    use unbrowse_learn::goal::{self, Shape};
+
+    let read = goal::only_reads(goal);
+    let release = goal::fields(goal).iter().any(|field| field.shape == Shape::ReleaseVersion);
+    let reads = if release { release_read(goal) } else { read };
+    if !reads {
+        return Vec::new();
+    }
     let asked = asked_of(goal, url);
-    let mut found: Vec<(usize, &store::Route)> = routes
+    let page = url::Url::parse(url).ok();
+    let mut found: Vec<_> = routes
         .iter()
         .filter(|r| !r.write && r.fetched.is_none() && !r.judged.named && fits(r, url))
-        .map(|r| (unbrowse_learn::goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count(), r))
-        .filter(|(shared, _)| *shared > 0)
+        .filter(|r| !release || page.as_ref().is_some_and(|page| url::Url::parse(&r.root).is_ok_and(|root| &root == page)))
+        .filter_map(|r| {
+            let step = r.graph.steps.last();
+            let document = release && step.zip(page.as_ref()).is_some_and(|(step, page)| reads_document_at(step, page));
+            if release && step.is_some_and(|step| step.reads_page) && !document {
+                return None;
+            }
+            let shared = if read { goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count() } else { 0 };
+            (document || shared > 0).then_some(((document, shared), r))
+        })
         .collect();
-    found.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+    found.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
     found.into_iter().map(|(_, r)| r).collect()
+}
+
+/// A document's GET must account for every requested query pair and send no extra ones. The browser reads fragment inputs.
+fn reads_document_at(step: &unbrowse_learn::Step, page: &url::Url) -> bool {
+    let query_count = step.url.split_once('?').map_or(0, |(_, query)| url::form_urlencoded::parse(query.as_bytes()).count());
+    step.reads_page
+        && step.method == "GET"
+        && step.url.split_once("://").is_some_and(|(scheme, _)| scheme == page.scheme())
+        && unbrowse_learn::trace::fragment_pairs(page).is_empty()
+        && query_count == page.query_pairs().count()
+        && call_inputs(step, page).is_some()
+}
+
+/// A release document can answer an explicit read or a noun phrase beginning with the release qualifier.
+fn release_read(goal: &str) -> bool {
+    let phrase = goal.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let phrase = match phrase.split_once(char::is_whitespace) {
+        Some((intro, rest)) if intro.eq_ignore_ascii_case("please") || intro.eq_ignore_ascii_case("the") => rest.trim_start(),
+        _ => phrase,
+    };
+    !unbrowse_learn::goal::asks_a_change(goal)
+        && (unbrowse_learn::goal::opens_with_a_read(phrase)
+            || phrase.split_whitespace().next().is_some_and(|word| matches!(word.to_ascii_lowercase().as_str(), "latest" | "current" | "published")))
 }
 
 /// The words of `goal` that ask for a field, without the site's own name: every goal on a site may name it ("search
@@ -1921,8 +1963,11 @@ pub(super) fn takes_all<'a>(found: Vec<&'a store::Route>, given: &HashMap<String
 }
 
 pub(super) fn route_can_reuse_for_url(route: &store::Route, url: &str) -> bool {
-    let has_query_value = url::Url::parse(url).ok().is_some_and(|u| unbrowse_learn::trace::asked_pairs(&u).iter().any(|(_, v)| !v.is_empty()));
+    let Ok(page) = url::Url::parse(url) else { return true };
+    let has_query_value = unbrowse_learn::trace::asked_pairs(&page).iter().any(|(_, v)| !v.is_empty());
     !has_query_value || !route.inputs.is_empty()
+        || (!route.write && url::Url::parse(&route.root).is_ok_and(|root| root == page)
+            && route.graph.steps.last().is_some_and(|step| reads_document_at(step, &page)))
 }
 
 /// What a plain request for `url` says (`learn::learn_plain`): a route when the page answers with data itself.

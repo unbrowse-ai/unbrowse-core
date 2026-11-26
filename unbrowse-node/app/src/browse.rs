@@ -1679,7 +1679,7 @@ pub fn site(args: &[String], site: Option<&str>, session: &str) -> Result<String
 }
 
 /// Notes the site `session` browsed last.
-fn browsed(session: &str, site: &str) {
+pub(crate) fn browsed(session: &str, site: &str) {
     let mut last = LAST.locked();
     last.retain(|(w, _)| w != session);
     last.push((session.to_string(), site.to_string()));
@@ -1823,7 +1823,7 @@ fn with_fresh_refs(said: String, snapshot: Option<&str>) -> String {
         return said;
     }
     match snapshot.filter(|s| !s.trim().is_empty()) {
-        Some(s) if stale => out.push_str(&format!("\nUse the fresh references below, or take a new snapshot (snapshot -i) before trying again.\n{s}")),
+        Some(s) if stale => out.push_str(&format!("\nTake a new snapshot (snapshot -i) if the page changes again. For this retry, use the fresh refs below:\n{s}")),
         Some(s) => out.push_str(&format!("\nThe page's elements now, with the refs to use:\n{s}")),
         None => out.push_str(" Take a new snapshot (snapshot -i) for the page's elements now."),
     }
