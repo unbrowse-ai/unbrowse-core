@@ -265,8 +265,9 @@ class TheCiSteps(Fixture):
 
 class TheBank(unittest.TestCase):
     def test_every_task_has_a_check_the_judge_is_told_in_words(self):
-        tasks = json.loads((HERE / "bank.json").read_text())["tasks"]
-        self.assertEqual(len(tasks), 104)
+        bank = json.loads((HERE / "bank.json").read_text())
+        tasks = bank["tasks"]
+        self.assertEqual(len(tasks), bank["count"])
         for t in tasks:
             words = run_gate.describe_check(t["check"])
             self.assertFalse(words.startswith(t["check"].split(":")[0] + ":"), (t["id"], words))

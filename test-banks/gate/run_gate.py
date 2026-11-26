@@ -89,6 +89,8 @@ TOP1K = os.path.join(os.path.dirname(HERE), "popular-sites", "top-1000.json")
 COLD_RULES = (
     '- If the tool offers a one-call path, start with the Start page as url and the full Task text as goal. '
     'If it offers a browser, use the site\'s own search, filters and pagination.\n'
+    '- If a required link appears in a snapshot without its URL, read the href using its actual reference. '
+    'For example, send ["get", "attr", "@e2", "href"] to unbrowse_browse. Resolve relative URLs against the page.\n'
     '- If a bot check or CAPTCHA stops you, pass it through the node itself using unbrowse_challenge until it '
     'no longer asks, then go on. Report a gate only when the node could not pass it. Never get around a paywall or a login.'
 )
