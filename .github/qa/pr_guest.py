@@ -282,6 +282,17 @@ def start_gate(scratch, port, output, token_only=False):
             json.dump(config, path)
 
 
+def stop_gate(scratch, port):
+    scratch = checked_scratch(scratch)
+    check_port(port)
+    home = scratch / "guest"
+    script = 'read -r pid < "$1" || exit 0; case "$pid" in ""|0*|*[!0-9]*) exit 2;; esac; kill "$pid"'
+    # The saved PID belongs to the guest. The same identity must send the signal.
+    subprocess.run([*user_switch(home, scratch / "build"), "/bin/sh", "-c", script,
+                    "stop-gate", str(home / f"gate-{port}/node.pid")],
+                   cwd=scratch, env=SUDO_ENV, timeout=10, check=True)
+
+
 def take_artifact(directory, member, destination):
     """Copy a single blob from an Actions artifact without extracting its paths or modes."""
     expected_size = ARTIFACT_BYTES[member]
@@ -386,6 +397,9 @@ def main():
     gate.add_argument("port", type=int)
     gate.add_argument("mcp_config", type=Path)
     gate.add_argument("--token-only", action="store_true")
+    stop = subcommands.add_parser("stop-gate")
+    stop.add_argument("scratch", type=Path)
+    stop.add_argument("port", type=int)
     artifact = subcommands.add_parser("take-artifact")
     artifact.add_argument("directory", type=Path)
     artifact.add_argument("member", choices=ARTIFACT_BYTES)
@@ -413,6 +427,8 @@ def main():
             print(json.dumps(start_qa(options.scratch, options.port, options.mcp_config, options.sdk_package)))
         elif options.operation == "start-gate":
             start_gate(options.scratch, options.port, options.mcp_config, options.token_only)
+        elif options.operation == "stop-gate":
+            stop_gate(options.scratch, options.port)
         elif options.operation == "take-artifact":
             take_artifact(options.directory, options.member, options.destination)
         elif options.operation == "take-skills":
