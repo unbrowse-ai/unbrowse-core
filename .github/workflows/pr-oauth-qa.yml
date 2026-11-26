@@ -168,3 +168,122 @@ jobs:
         run: |
           jq -e '.pass == true' "$RUNNER_TEMP/qa-out/qa-verdict.json" > /dev/null
           [ "$TOOL_CHOICE" != true ] || jq -e '.pass == true' "$RUNNER_TEMP/qa-out/tool-choice.json" > /dev/null
+
+  slice:
+    name: Gate bank (slice)
+    if: github.event_name == 'pull_request' && github.base_ref == 'staging' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      AGENT_AUTH: chatgpt
+      AGENT_CLI: opencode
+      OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
+      CLAUDE_BIN: ${{ github.workspace }}/.github/scripts/agent_cli.py
+      GATE: ${{ runner.temp }}/gate
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - name: Install the pinned OpenCode CLI
+        run: |
+          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
+          echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-node-build
+          path: ${{ runner.temp }}/node-build
+          skip-decompress: true
+      - name: Start the gate nodes as the guest
+        id: gate
+        env:
+          DIGEST: ${{ inputs.build_digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          mkdir "$GATE"
+          helper=.github/qa/pr_guest.py
+          bank=test-banks/gate/slice.json
+          driver=test-banks/gate/run_gate.py
+          archive="$GATE/node-build.tar"
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha)
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          python3 -I "$helper" take-artifact "$RUNNER_TEMP/node-build" node-build.tar "$archive"
+          scratch=$(python3 -I "$helper" stage "$archive" "$DIGEST")
+          left=$(python3 -I "$driver" left --out "$GATE/results.jsonl" --slice "$bank")
+          rounds=$(( (left + 5) / 6 ))
+          configs=()
+          for ((r=0; r<rounds; r++)); do
+            config="$GATE/mcp-$r.json"
+            python3 -I "$helper" start-gate "$scratch" "$((17810 + r * 2))" "$config"
+            configs+=(--mcp "$config")
+          done
+          python3 -I "$driver" prepare --dir "$GATE/runs" "${configs[@]}" --per 6 --slice "$bank" \
+            --out "$GATE/results.jsonl" --claude "$CLAUDE_BIN" --build "$GITHUB_SHA debug"
+      - name: The clients
+        env:
+          OPENCODE_CHATGPT_GITHUB_JOB_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          one() {
+            perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
+              1200 "$CLAUDE_BIN" "$1" < /dev/null > "${1%.args}.out" 2> "${1%.args}.err" \
+              || echo "::warning::the client on $1 exited $?: its result reads what it left"
+          }
+          for round in "$GATE/runs"/round-*; do
+            [ -d "$round" ] || continue
+            (
+              for f in "$round"/*.args; do one "$f"; done
+              if [ -d "$round/warm" ]; then
+                for f in "$round"/warm/*.args; do one "$f" & done
+                wait
+              fi
+            ) &
+          done
+          wait
+      - name: Write the judges' runs
+        run: python3 -I test-banks/gate/run_gate.py judges --dir "$GATE/runs" --claude "$CLAUDE_BIN"
+      - name: The judges
+        env:
+          OPENCODE_CHATGPT_GITHUB_JOB_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          for f in "$GATE"/runs/judge/*.args; do
+            [ -e "$f" ] || continue
+            while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 2; done
+            perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
+              300 "$CLAUDE_BIN" "$f" < /dev/null > "${f%.args}.out" 2> "${f%.args}.err" &
+          done
+          wait
+      - name: The gate's verdict
+        if: ${{ !cancelled() && steps.gate.conclusion == 'success' }}
+        env:
+          TREE: ${{ steps.gate.outputs.tree }}
+        run: |
+          driver=test-banks/gate/run_gate.py
+          bank=test-banks/gate/slice.json
+          python3 -I "$driver" collect --dir "$GATE/runs" --out "$GATE/results.jsonl"
+          python3 -I "$driver" score --out "$GATE/results.jsonl" --slice "$bank" --md "$GATE/score.md" > /dev/null
+          status=0
+          python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$GATE/results.jsonl" \
+            --slice "$bank" --md "$GATE/verdict.md" || status=$?
+          { echo "### Gate bank (slice), tree \`$TREE\`"; cat "$GATE/verdict.md"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" = 0 ] && echo "GATE_OK scope=slice tree=${TREE:0:12}"
+          exit "$status"
+      - if: ${{ !cancelled() && steps.gate.outputs.tree != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-bank-slice-${{ steps.gate.outputs.tree }}
+          path: |
+            ${{ runner.temp }}/gate/results.jsonl
+            ${{ runner.temp }}/gate/score.md
+            ${{ runner.temp }}/gate/verdict.md
