@@ -171,8 +171,9 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     started), its terms (Agree and continue), then, in that same window only, a sign-in (Skip for now), then the AI
     apps found here (Skip, or Next when none is found), ChatGPT and Claude on the web (Not now) and You're set (Open
     Unbrowse): click through the controls the pictures show. The snapshot process can reopen after an onboarding
-    transition has been saved. If a setup click reports `TextNotFound`, inspect its current picture. Report the
-    click error and continue from the next setup step or app screen when the picture confirms that progress.
+    transition has been saved. If a setup click reports `TextNotFound`, inspect the current picture attached to the
+    error, or use `window` `shot` if the reply has no picture. Report the error and record the picture. Continue only
+    if the picture shows the next setup step or app screen. If it still shows the same step, report `fail`.
     A new node then lists Agents, Money, Vault and Settings. Click More screens to reveal the full sidebar.
     A required sidebar click that errors or fails to picture its named screen makes the check `fail`.
     Journeys: window-screens.
