@@ -1206,6 +1206,27 @@ fn a_release_read_keeps_the_requested_channel() {
     assert_eq!(page_routes(std::slice::from_ref(&document), ask, &beta).len(), 1);
     assert!(route_can_reuse_for_url(&document, &beta));
     assert!(!route_can_reuse_for_url(&document, &format!("{page}?channel=stable")));
+
+    let mut parameterized = route("with-input", "registry.example", "Read widget on registry.example", &["channel"]);
+    parameterized.root = beta.clone();
+    let mut step = step_of("GET", &format!("{page}?channel={{channel}}"), json!([
+        {"loc":{"in":"query","key":"channel"},"class":"input","name":"channel","default":"beta","secret":false}
+    ]));
+    step["reads_page"] = json!(true);
+    parameterized.graph.steps = vec![serde_json::from_value(step).unwrap()];
+    assert_eq!(page_routes(std::slice::from_ref(&parameterized), ask, &beta).len(), 1);
+    assert!(page_routes(&[parameterized], ask, page).is_empty());
+}
+
+#[test]
+fn a_reworded_release_read_still_finds_its_api_route() {
+    let page = "https://registry.example/releases/widget";
+    let mut saved = route("release-api", "registry.example", "get the latest published version of widget", &[]);
+    saved.root = page.into();
+    saved.graph.steps = vec![serde_json::from_value(step_of("GET", "https://registry.example/api/releases/latest", json!([]))).unwrap()];
+    let routes = [saved];
+    let found = page_routes(&routes, "read the latest published version of widget", page);
+    assert_eq!(found.iter().map(|route| route.id.as_str()).collect::<Vec<_>>(), ["release-api"]);
 }
 
 #[test]

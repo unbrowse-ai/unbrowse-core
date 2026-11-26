@@ -94,12 +94,10 @@ fn actions_for(role: &str) -> Vec<&'static str> {
 }
 
 fn site_for_browse_result(result: Result<&str, &str>, stopped: bool, previous: impl FnOnce() -> Option<String>) -> Option<String> {
-    if stopped {
-        return None;
-    }
     match result {
         Ok(site) => Some(site.into()),
         Err(agent_browser_core::session::STOPPED) => None,
+        Err(_) if stopped => None,
         Err(_) => previous(),
     }
 }
@@ -1058,6 +1056,7 @@ mod observe_tests {
         assert_eq!(site_for_browse_result(Err("the browser did not start"), true, previous), None);
         assert_eq!(site_for_browse_result(Err("the browser timed out"), false, previous).as_deref(), Some("before.example"));
         assert_eq!(site_for_browse_result(Ok("after.example"), false, previous).as_deref(), Some("after.example"));
+        assert_eq!(site_for_browse_result(Ok("after.example"), true, previous).as_deref(), Some("after.example"));
     }
 
     /// Loom's library, opened signed in, was told "a check that asks for a person, not the page asked for": its first
