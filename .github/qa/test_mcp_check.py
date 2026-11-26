@@ -1,4 +1,5 @@
 """mcp_check.py against a fake MCP server: it passes a sound one and fails each kind of fault it is there to catch."""
+import base64
 import json
 import os
 import stat
@@ -52,7 +53,7 @@ for line in sys.stdin:
 '''
 
 CHROME = r'''#!/bin/sh
-for a in "$@"; do case $a in --screenshot=*) printf '\211PNG\r\n\032\nfake' > "${a#--screenshot=}" ;; esac; done
+for a in "$@"; do case $a in --screenshot=*) printf '\211PNG\r\n\032\nfake\000\000\000\000IEND\256B\140\202' > "${a#--screenshot=}" ;; esac; done
 '''
 
 
@@ -62,7 +63,9 @@ class ChromePictureTest(unittest.TestCase):
             target = Path(folder) / "shot.png"
 
             def wrote_then_waited(command, **options):
-                target.write_bytes(mcp_check.PNG + b"picture")
+                target.write_bytes(base64.b64decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO9WZ2QAAAAASUVORK5CYII="
+                ))
                 raise subprocess.TimeoutExpired(command, options["timeout"])
 
             with patch.object(mcp_check.subprocess, "run", side_effect=wrote_then_waited) as chrome:
@@ -73,6 +76,18 @@ class ChromePictureTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "shot.png"
             with patch.object(mcp_check.subprocess, "run", side_effect=subprocess.TimeoutExpired("chrome", 90)) as chrome:
+                self.assertFalse(mcp_check.chrome_shot("chrome", "file:///card.html", target, target.parent / "profile"))
+                self.assertEqual(chrome.call_count, 2)
+
+    def test_an_interrupted_png_write_still_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "shot.png"
+
+            def interrupted_write(command, **options):
+                target.write_bytes(mcp_check.PNG + b"partial")
+                raise subprocess.TimeoutExpired(command, options["timeout"])
+
+            with patch.object(mcp_check.subprocess, "run", side_effect=interrupted_write) as chrome:
                 self.assertFalse(mcp_check.chrome_shot("chrome", "file:///card.html", target, target.parent / "profile"))
                 self.assertEqual(chrome.call_count, 2)
 

@@ -39,6 +39,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")  # spec: 1-128 characters, letters, digits, _ - .
 PNG = b"\x89PNG\r\n\x1a\n"
+PNG_END = b"\0\0\0\0IEND\xaeB`\x82"
 MAX_LIST_BYTES = 64_000  # a client holds the whole list in every turn's context
 
 
@@ -235,8 +236,11 @@ def schema_problem(error):
     return f"reply breaks its schema at {where}: {message[:240]} (schema {'/'.join(map(str, error.schema_path))})"
 
 
-def is_png(path):
-    return path.is_file() and path.read_bytes()[:8] == PNG
+def is_png(path, *, complete=False):
+    if not path.is_file():
+        return False
+    image = path.read_bytes()
+    return image.startswith(PNG) and (not complete or image.endswith(PNG_END))
 
 
 def draw_card(card, title, said, answer):
@@ -268,7 +272,7 @@ def chrome_shot(chrome, url, target, profile):
         except subprocess.TimeoutExpired:
             # Chrome can finish writing the screenshot before it gets stuck exiting.
             pass
-        if is_png(target):
+        if is_png(target, complete=True):
             return True
     return False
 
