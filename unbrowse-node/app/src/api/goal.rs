@@ -163,7 +163,11 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 Ok((r, kept)) if r["ok"].as_bool() == Some(true) => {
                     let whole = kept.unwrap_or_else(|| r["truncated"]["whole"].as_str().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_else(|| r["data"].clone()));
                     let reply = crate::run::as_a_reply(&route, &inputs, &body.fields, whole.clone(), began.elapsed().as_millis() as u64, r["browser"].as_bool() == Some(true));
-                    let held = unanswered_on(&reply, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &inputs }, &whole).map(|w| w.as_str().unwrap_or("its answer is not this page's").to_string());
+                    let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &inputs };
+                    let held = unanswered_on(&reply, &route, &ask, &whole).map(|w| w.as_str().unwrap_or("its answer is not this page's").to_string());
+                    if let Some(out) = empty_page_reply(&r, &route, &ask, &whole, &body.fields, held.as_deref()) {
+                        return Ok(out);
+                    }
                     match held.map_or_else(|| learn::confirm::by_its_call(&route, &inputs, &whole), Err) {
                         Ok((place, said)) => {
                             let standing = store::update_route(&route.id, |r| {
@@ -284,8 +288,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         if came_back_empty(&called, &route, &url) && !learn::own_asks::held_at(learn::own_asks::Ask::Again, "api::goal::came_back_empty") {
             (called, whole) = call::with_call_answer(do_call_as_seen(node, a, route.id.clone(), inputs, body.fields.clone(), Some(route.write))).await;
         }
+        let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &asked };
         let this = match called {
-            Ok(r) => match unanswered_on(&r, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &asked }, whole.as_ref().unwrap_or(&r["data"])) {
+            Ok(r) => match unanswered_on(&r, &route, &ask, whole.as_ref().unwrap_or(&r["data"])) {
                 None => {
                     // A route whose call found the site drifted was learned again from its plan, and answered by the new one.
                     let again = r.get("learned_again").and_then(|v| v.as_str()).and_then(store::load_route);
@@ -296,6 +301,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     return Ok(json!({ "how": how, "route": route_json(answered), "result": own_records(r, &subject, &body.fields) }));
                 }
                 Some(why) => {
+                    if let Some(out) = empty_page_reply(&r, &route, &ask, whole.as_ref().unwrap_or(&r["data"]), &body.fields, why.as_str()) {
+                        return Ok(out);
+                    }
                     // An answer that lacks only what the goal asks of each result, for another value than the route's
                     // own, from a route that still gives it for its own, where the page asked for shows nothing for
                     // it either: a search that found nothing. It is the site's answer to this value, and the page is
@@ -763,6 +771,40 @@ pub(super) fn calls_the_page_itself(route: &store::Route, url: &str) -> bool {
 
 /// What `unanswered` says of an answer without what the goal asks for.
 pub(super) const LACKS_THE_GOAL: &str = "its answer doesn't hold what this goal asks for";
+const MISSING_RECORDS: &str = "its answer holds no records where the browser saw this route's records";
+
+/// A page's own browserless read declares that the changed query completed with zero results. Return the fields
+/// that say so when the ordinary projection would surface only the page around them. A side request cannot stand
+/// for the site's search, even when that request's own results are empty.
+pub(super) fn empty_page_reply(r: &Value, route: &store::Route, ask: &Asked, data: &Value, fields: &[String], why: Option<&str>) -> Option<Value> {
+    if !matches!(why, Some(LACKS_THE_GOAL | MISSING_RECORDS))
+        || r["ok"].as_bool() != Some(true)
+        || r["browser"].as_bool() != Some(false)
+        || route.write
+        || !route.graph.steps.last().is_some_and(|s| s.method == "GET")
+        || !calls_the_page_itself(route, ask.url) {
+        return None;
+    }
+    let mut changed = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| {
+        let now = ask.given.get(&i.name)?;
+        i.default.as_ref().is_some_and(|was| was != now).then_some(now.as_str())
+    });
+    let term = changed.next()?;
+    if changed.any(|v| v != term) {
+        return None;
+    }
+    let mut wanted = fields.to_vec();
+    wanted.extend(unbrowse_learn::answer::empty_search_fields(data, term)?);
+    let mut view = crate::run::as_a_reply(route, ask.given, &wanted, data.clone(), 0, false);
+    let mut result = r.clone();
+    for key in ["data", "fields", "truncated"] {
+        result[key] = view[key].take();
+    }
+    result["records"] = json!(0);
+    let mut reply = json!({ "how": "called", "route": route_json(route), "result": result });
+    Said::new(Outcome::AnsweredEmpty, "goal.empty_page_search").put(&mut reply);
+    Some(reply)
+}
 
 /// Why a route's result doesn't answer `ask`, or None when it does and the goal ends with it. A write's answer stands
 /// however it went: it may have landed. With no page to go on to, so does any answer.
@@ -797,7 +839,7 @@ fn unanswered_on(r: &Value, route: &store::Route, ask: &Asked, data: &Value) -> 
     // Read by the call on its answer whole (`run::records_where_seen`), never on `data`: the reply's fields and its cut
     // may leave the place out of a right answer.
     if ok && page && r.get("records").is_some_and(Value::is_null) {
-        return Some(json!("its answer holds no records where the browser saw this route's records"));
+        return Some(json!(MISSING_RECORDS));
     }
     if ok && page && answers_the_walk(route, ask.given, data) {
         return Some(json!("it answered what the walk asked, not what this page asks"));

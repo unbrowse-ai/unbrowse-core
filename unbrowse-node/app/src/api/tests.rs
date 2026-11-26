@@ -3417,6 +3417,37 @@ fn an_answer_without_a_price_for_another_value_is_a_search_that_found_nothing() 
     assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut never, &mut unread));
 }
 
+#[test]
+fn a_browserless_page_replay_preserves_its_explicit_empty_search_evidence() {
+    let graph = serde_json::from_value(serde_json::json!({"provisional":false,"steps":[{"exchange":0,"method":"GET","status":200,
+        "needs_browser":false,"url":"https://shop.example/s?k={k}",
+        "fields":[{"loc":{"in":"query","key":"k"},"class":"input","name":"k","default":"lamps","secret":false}]}]})).unwrap();
+    let goal = "search products with names and prices";
+    let route = crate::store::Route::from_graph("r".into(), goal.into(), "https://shop.example/s?k=lamps".into(), graph).unwrap();
+    let given = std::collections::HashMap::from([("k".into(), "zqxv".into())]);
+    let ask = super::goal::Asked { url: "https://shop.example/s?k=zqxv", goal, subject: &[], reworded: false, sibling: false, given: &given };
+    let search = serde_json::json!({"context":{"query":"zqxv"},"listingCards":[],"numberOfResults":0,"pending":false,"error":null});
+    let data = serde_json::json!({"search":search,"chrome":{"theme":"light","script":"y".repeat(64_000)}});
+    let reply = serde_json::json!({"ok":true,"browser":false,"ms":4250,"data":{"chrome":{"theme":"light"}}});
+    let reason = Some(super::goal::LACKS_THE_GOAL);
+    let fields = ["chrome.theme".into()];
+    let answered = super::goal::empty_page_reply(&reply, &route, &ask, &data, &fields, reason).expect("the page completed an empty search");
+    assert_eq!(answered["outcome"], "answered_empty");
+    assert_eq!(answered["how"], "called");
+    assert_eq!(answered["result"]["browser"], false);
+    assert_eq!(answered["result"]["records"], 0);
+    assert_eq!(answered["result"]["ms"], 4250);
+    assert_eq!(answered["result"]["data"]["search"], search);
+    assert_eq!(answered["result"]["data"]["chrome"]["theme"], "light");
+
+    let mut side_call = route.clone();
+    side_call.graph.steps[0].url = "https://shop.example/api/featured?k={k}".into();
+    assert!(super::goal::empty_page_reply(&reply, &side_call, &ask, &data, &fields, reason).is_none());
+    let mut browsed = reply.clone();
+    browsed["browser"] = serde_json::json!(true);
+    assert!(super::goal::empty_page_reply(&browsed, &route, &ask, &data, &fields, reason).is_none());
+}
+
 /// UNB-165. Carousell's search page lists dozens of MacBook Airs, and beside them calls its strip of certified
 /// products, which a walk for `iphone 15` kept as the route. For `macbook air` the strip is empty: no price, so the
 /// goal is lacked, and the strip still answers `iphone 15`. Before this the node took that as a search that found

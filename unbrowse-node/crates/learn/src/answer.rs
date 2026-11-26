@@ -414,6 +414,84 @@ pub fn lists_nothing(data: &Value, asked: &[&str]) -> bool {
     lists_nothing_beside(data, asked, None)
 }
 
+/// The fields that show a page's search settled with zero results for this query. A page can carry menus, filters
+/// and other state beside its search. Require a matching query, a completed search, a zero count and an empty
+/// result list in the same state object. Another populated result list anywhere on the page vetoes the evidence.
+pub fn empty_search_fields(data: &Value, asked: &str) -> Option<Vec<String>> {
+    fn result_list(name: &str) -> bool {
+        let words = crate::goal::key_words(name);
+        matches!(words.last().map(String::as_str), Some("results" | "listings")) || words == ["listing", "cards"]
+    }
+
+    fn result_count(name: &str) -> bool {
+        let words = crate::goal::key_words(name);
+        words == ["number", "of", "results"] || words == ["result", "count"] || words == ["total", "results"]
+    }
+
+    fn field_name(name: &str) -> bool {
+        !name.is_empty() && !name.contains(['.', '[', ']', '{', '}'])
+    }
+
+    fn read(data: &Value, asked: &str, path: &mut Vec<String>, eligible: bool, evidence: &mut Option<Vec<String>>) -> Option<()> {
+        let Some(object) = data.as_object() else { return Some(()) };
+        let mut results = Vec::new();
+        for (name, value) in object {
+            if let Some(items) = value.as_array().filter(|_| result_list(name)) {
+                if !items.is_empty() {
+                    return None;
+                }
+                if field_name(name) {
+                    results.push(name);
+                }
+            }
+        }
+        let error = object.get("error");
+        let eligible = eligible
+            && !["pending", "loading"].iter().any(|k| object.get(*k) == Some(&Value::Bool(true)))
+            && error.is_none_or(|e| e.is_null() || e.as_bool() == Some(false));
+        if evidence.is_none() && eligible && !results.is_empty() {
+            let complete = ["pending", "loading"].into_iter().find(|k| object.get(*k) == Some(&Value::Bool(false)));
+            if let Some(complete) = complete {
+                let own_query = object.get("query").and_then(Value::as_str).map(|q| ("query".to_string(), q));
+                let context_queries = object.iter().filter(|(name, _)| field_name(name)).filter_map(|(name, v)| {
+                    Some((format!("{name}.query"), v.get("query")?.as_str()?))
+                });
+                let mut queries = own_query.into_iter().chain(context_queries);
+                let asked_here = |q: &str| q.trim().eq_ignore_ascii_case(asked);
+                let query = queries.next().filter(|(_, q)| asked_here(q) && queries.all(|(_, q)| asked_here(q)));
+                let counts: Vec<_> = object.iter().filter(|(name, _)| result_count(name)).collect();
+                let zero = !counts.is_empty() && counts.iter().all(|(k, v)| field_name(k) && (v.as_u64() == Some(0) || v.as_str() == Some("0")));
+                if let Some((query, _)) = query.filter(|_| zero) {
+                    let at = |key: &str| path.iter().map(String::as_str).chain(std::iter::once(key)).collect::<Vec<_>>().join(".");
+                    let mut fields = vec![at(&query), at(complete)];
+                    fields.extend(counts.into_iter().map(|(k, _)| at(k)));
+                    fields.extend(results.into_iter().map(|k| at(k)));
+                    if error.is_some() {
+                        fields.push(at("error"));
+                    }
+                    *evidence = Some(fields);
+                }
+            }
+        }
+        if path.len() < 16 {
+            for (name, value) in object.iter().filter(|(_, v)| v.is_object()) {
+                path.push(name.clone());
+                read(value, asked, path, eligible && field_name(name), evidence)?;
+                path.pop();
+            }
+        }
+        Some(())
+    }
+
+    let asked = asked.trim();
+    if asked.chars().count() < 3 {
+        return None;
+    }
+    let mut evidence = None;
+    read(data, asked, &mut Vec::new(), true, &mut evidence)?;
+    evidence
+}
+
 /// [`lists_nothing`], held beside another answer of the same page (`beside`: the same call for another value). A page's
 /// links that the other answer carries too are the page's frame (its menus, the same whatever was asked), not results:
 /// a page whose every link is frame links nowhere, where the other answer links somewhere of its own (two links or
@@ -701,6 +779,33 @@ mod tests {
         assert!(lists_nothing(&page(json!([]), json!({ "search": { "q": "zqxv", "hits": [] } })), &["zqxv"]));
         assert!(!lists_nothing(&page(json!([{ "text": "Brass desk lamp", "url": "https://shop.example/p/1" }]), Value::Null), &[]));
         assert!(!lists_nothing(&page(json!([]), json!({ "hits": [{ "name": "Brass desk lamp" }] })), &[]));
+    }
+
+    #[test]
+    fn empty_search_evidence_needs_a_completed_query_and_no_other_results() {
+        let search = json!({"context":{"query":"zqxv"},"listingCards":[],"numberOfResults":0,"pending":false,"error":null});
+        let complete = json!({"search":search, "navigation":{"items":[{"label":"Home"}]}});
+        let fields = empty_search_fields(&complete, "zqxv").expect("the settled search has no listings");
+        assert_eq!(crate::fields::project(&complete, &fields), json!({"search":search}));
+        assert!(empty_search_fields(&complete, "lamps").is_none(), "the result belongs to another query");
+        let mut partial = complete.clone();
+        partial["search"].as_object_mut().unwrap().remove("listingCards");
+        assert!(empty_search_fields(&partial, "zqxv").is_none(), "a shell may have nothing to show yet");
+        let mut pending = complete.clone();
+        pending["loading"] = json!(true);
+        assert!(empty_search_fields(&pending, "zqxv").is_none(), "the parent search is still loading");
+        let mut failed = complete.clone();
+        failed["search"]["error"] = json!("Unavailable");
+        assert!(empty_search_fields(&failed, "zqxv").is_none(), "the search failed");
+        let mut other = complete.clone();
+        other["page"]["searchProductResults"] = json!([{"title":"A result"}]);
+        assert!(empty_search_fields(&other, "zqxv").is_none(), "the page still lists matching products");
+        let mut inconsistent = complete.clone();
+        inconsistent["search"]["resultCount"] = json!(5);
+        assert!(empty_search_fields(&inconsistent, "zqxv").is_none(), "the counts disagree");
+        let mut stale = complete.clone();
+        stale["search"]["query"] = json!("lamps");
+        assert!(empty_search_fields(&stale, "zqxv").is_none(), "some state belongs to another query");
     }
 
     /// JSON that only says back what was asked, beside a list with nothing in it, is the site's empty answer for the
