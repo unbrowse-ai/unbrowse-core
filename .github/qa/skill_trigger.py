@@ -47,6 +47,7 @@ INPUTS = (
     ".github/tools/opencode",
     ".github/workflows/qa.yml",
     ".github/workflows/pr-agent-checks.yml",
+    ".github/workflows/pr-oauth-qa.yml",
 )
 
 
