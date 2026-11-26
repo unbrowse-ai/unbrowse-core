@@ -7,6 +7,8 @@ caps itself, because dropping them would loosen a check rather than swap a produ
 """
 from __future__ import annotations
 
+import base64
+import importlib.util
 import json
 import os
 import pathlib
@@ -15,7 +17,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import Mock, patch
 
 HERE = pathlib.Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "agent_cli.py"
@@ -240,6 +244,7 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
         lines = "\\n".join(json.dumps(e).replace('"', '\\"') for e in events)
         body = (f'python3 -c \'import json, sys; json.dump(sys.argv[1:], open("{argv}", "w"))\' "$@"\n'
                 f'pwd > "{cwd}"\nprintf "%s" "$HOME" > "{home}"\n'
+                f'printf "%s" "${{OPENCODE_DISABLE_PROJECT_CONFIG:-}}" > "{d / "project-config-disabled.txt"}"\n'
                 f'cfg="${{OPENCODE_CONFIG:-opencode.json}}"; [ -f "$cfg" ] && cp "$cfg" "{config}"\n'
                 f'printf "{lines}\\n"\nexit {exit_code}\n')
         return fake(d, "opencode", body)
@@ -271,6 +276,37 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertIn({"action": "read", "resource": "/tmp/*", "effect": "deny"}, rules)
             self.assertLess(rules.index({"action": "shell", "resource": "*", "effect": "deny"}), len(rules))
             self.assertNotIn("--auto", self.argv(d), "a restricted run is not auto-approved")
+
+    def test_a_server_prefix_names_each_tool_the_server_lists(self):
+        """`mcp__unbrowse` is every tool of that server to Claude. opencode 2.4.1 keeps a prefix as `unbrowse_*`,
+        and the gate's clients on PR agent checks 45572219035 (25 Nov 2026) then saw no unbrowse tool once the
+        closed set also denied the shell and the skill. That run's QA job named each tool and called the node.
+        A server that answers tools/list is allowed by those exact names. A prefix with no server keeps the
+        wildcard, and the log says it listed nothing."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            server = d / "mcp.py"
+            server.write_text(
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    if msg.get('id') == 2:\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':2,'result':{'tools':["
+                "{'name':'unbrowse_do'},{'name':'unbrowse_call'}]}}), flush=True)\n"
+            )
+            mcp = d / "mcp.json"
+            mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": sys.executable, "args": [str(server)]}}}))
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--mcp-config", str(mcp),
+                                    "--allowedTools", "mcp__unbrowse,mcp__qa",
+                                    "--disallowedTools", "Bash,Skill"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            rules = json.loads((d / "config.json").read_text())["permissions"]
+            self.assertIn({"action": "unbrowse_unbrowse_do", "resource": "*", "effect": "allow"}, rules)
+            self.assertIn({"action": "unbrowse_unbrowse_call", "resource": "*", "effect": "allow"}, rules)
+            self.assertNotIn({"action": "unbrowse_*", "resource": "*", "effect": "allow"}, rules)
+            self.assertIn({"action": "qa_*", "resource": "*", "effect": "allow"}, rules)
+            self.assertIn("mcp__qa listed no tools", got.stderr)
 
     def test_the_skill_tool_speaks_the_readers_vocabulary(self):
         """skill_trigger.py reads the skill a session opened from Claude's Skill input (`skill`, `command` or
@@ -385,6 +421,78 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             argv = self.argv(d)
             self.assertEqual(argv[argv.index("-m") + 1], "opencode-go/kimi-k3")
 
+    def test_the_subscription_model_requests_ultrafast_with_high_reasoning(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            model = "openai/gpt-6.2-sol#ultrafast-high"
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d, AGENT_MODEL=model), ["-p", "x", "--output-format", "json",
+                                                      "--strict-mcp-config"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            argv = self.argv(d)
+            self.assertEqual(argv[argv.index("-m") + 1], model)
+            config = json.loads((d / "config.json").read_text())
+            variants = config["providers"]["openai"]["models"]["gpt-6.2-sol"]["variants"]
+            self.assertIn({"id": "ultrafast-high", "settings": {"reasoningEffort": "high"},
+                           "body": {"service_tier": "ultrafast", "store": False}}, variants)
+
+    def test_chatgpt_uses_only_a_current_plan_oauth_access_grant(self):
+        def token(**overrides):
+            now = int(time.time())
+            claims = {"iss": "https://auth.openai.com", "aud": "https://api.openai.com/v1",
+                      "scope": "chatgpt.tokens.use.direct", "iat": now, "exp": now + 3600}
+            claims.update(overrides)
+            payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            return f"fixture.{payload}.signature"
+
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            fake(d, "opencode",
+                 f'cp "$OPENCODE_CONFIG" "{d / "config.json"}"\n'
+                 'printf "%s\\n" "$OPENAI_API_KEY" "$OPENCODE_API_KEY" "$OPENCODE_CHATGPT_ACCESS_TOKEN" > '
+                 f'"{d / "keys.txt"}"\n'
+                 "printf '%s\\n' '{\"type\":\"text\",\"part\":{\"text\":\"ok\"}}'\n")
+            env = self.env(d, AGENT_AUTH="ChatGPT", AGENT_CLI="claude", AGENT_MODEL="opencode/wrong",
+                           OPENCODE_CHATGPT_ACCESS_TOKEN="", OPENCODE_API_KEY="wrong", OPENAI_API_KEY="wrong")
+            mcp_config = d / "mcp.json"
+            mcp_config.write_text(json.dumps({"mcpServers": {"node": {"command": "unb", "args": ["mcp"]}}}))
+            args = ["-p", "x", "--output-format", "json", "--strict-mcp-config", "--mcp-config", str(mcp_config)]
+            for invalid in ("", "paid-api-key", token(scope="openid"), token(aud="https://unrelated.example"),
+                            token(exp=int(time.time()) - 1), token(exp=int(time.time()) + 86400)):
+                env["OPENCODE_CHATGPT_ACCESS_TOKEN"] = invalid
+                refused = run(env, ["--check-subscription"], cwd=d)
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn("expected a current OpenCode ChatGPT OAuth access token", refused.stderr)
+            self.assertFalse((d / "config.json").exists())
+            env["OPENCODE_CHATGPT_ACCESS_TOKEN"] = token()
+            result = run(env, args, cwd=d)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((d / "keys.txt").read_text().splitlines(), [env["OPENCODE_CHATGPT_ACCESS_TOKEN"], "", ""])
+            config = json.loads((d / "config.json").read_text())
+            self.assertEqual(config["providers"]["openai"]["settings"]["baseURL"], "https://api.openai.com/v1")
+            self.assertEqual(config["mcp"]["servers"]["node"]["command"],
+                             ["/usr/bin/env", "-u", "OPENAI_API_KEY", "unb", "mcp"])
+            self.assertEqual(json.loads(result.stdout)["agent_cli"]["model"], "openai/gpt-6.2-sol#ultrafast-high")
+
+    def test_the_credential_endpoint_returns_an_access_grant_without_following_redirects(self):
+        spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        url = "https://credentials.example/v1/chatgpt-access"
+        with patch.object(cli.http.client, "HTTPSConnection") as connect:
+            connection = connect.return_value
+            connection.getresponse.return_value = Mock(status=200, read=lambda _: b'{"access_token":"fixture"}')
+            self.assertEqual(cli.fetch_subscription_access(url, "fixture-key"), "fixture")
+            connection.request.assert_called_once_with("POST", "/v1/chatgpt-access",
+                                                       headers={"Authorization": "Bearer fixture-key"})
+            connection.getresponse.return_value = Mock(status=307)
+            with self.assertRaisesRegex(cli.Refused, "HTTP 307"):
+                cli.fetch_subscription_access(url, "fixture-key")
+            self.assertEqual(connect.call_count, 2)
+            with self.assertRaisesRegex(cli.Refused, "expected the HTTPS"):
+                cli.fetch_subscription_access("http://credentials.example/v1/chatgpt-access", "fixture-key")
+            self.assertEqual(connect.call_count, 2)
+
     def test_the_system_prompt_reaches_the_model(self):
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
@@ -426,20 +534,24 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(os.path.realpath((d / "cwd.txt").read_text().strip()), os.path.realpath(d))
             self.assertTrue((d / "config.json").exists(), "the child was handed the run's config")
 
-    def test_strict_mcp_config_gives_the_child_a_home_of_its_own(self):
+    def test_strict_mcp_config_isolates_home_and_disables_project_config_discovery(self):
         """--strict-mcp-config means only the servers given: the global config's servers, skills and plugins must not
         leak in, so the child runs under a home of its own. Without the flag the caller's home is kept."""
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
             self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
-            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--strict-mcp-config"], cwd=d)
+            env = dict(self.env(d), OPENCODE_DISABLE_PROJECT_CONFIG="0")
+            got = run(env, ["-p", "x", "--output-format", "json", "--strict-mcp-config", "--setting-sources", "project"], cwd=d)
             self.assertEqual(got.returncode, 0, got.stderr)
             home = (d / "home.txt").read_text()
             self.assertNotEqual(home, os.environ["HOME"])
             self.assertFalse(pathlib.Path(home).exists(), "the scratch home is taken away again")
-            got = run(self.env(d), ["-p", "x", "--output-format", "json"], cwd=d)
+            disabled = d / "project-config-disabled.txt"
+            self.assertEqual(disabled.read_text(), "1")
+            got = run(env, ["-p", "x", "--output-format", "json"], cwd=d)
             self.assertEqual(got.returncode, 0, got.stderr)
             self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
+            self.assertEqual(disabled.read_text(), "0")
 
     def test_runs_side_by_side_on_a_cold_store_all_start(self):
         """opencode 2.4.1 sets up its data store on its first start; a second start on the same cold store meanwhile
