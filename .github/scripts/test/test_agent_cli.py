@@ -501,6 +501,45 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             self.assertIn("the harness rules\n\nthe task", self.argv(d))
 
+    def test_the_run_scoped_grant_uses_the_signed_job_and_removes_exchange_credentials(self):
+        spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        now = int(time.time())
+        jwt = {"iss": "https://auth.openai.com", "aud": "https://api.openai.com/v1",
+               "scope": "chatgpt.tokens.use.direct", "iat": now, "exp": now + 1800}
+        encoded = base64.urlsafe_b64encode(json.dumps(jwt).encode()).decode().rstrip("=")
+        token = f"fixture.{encoded}.signature"
+        settings = {
+            "OPENCODE_CHATGPT_ACCESS_TOKEN": "fallback-access",
+            "OPENCODE_CHATGPT_CREDENTIAL_KEY": "fallback-key",
+            "OPENCODE_CHATGPT_GITHUB_JOB_TOKEN": "job",
+            "OPENCODE_CHATGPT_CREDENTIAL_URL": "https://broker.example/v1/chatgpt-access",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://fixture.actions.githubusercontent.com/idtoken?api-version=2",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "issuer",
+        }
+        with patch.dict(os.environ, settings, clear=True), patch.object(cli.http.client, "HTTPSConnection") as connect:
+            issuer, broker = Mock(), Mock()
+            connect.side_effect = [issuer, broker]
+            issuer.getresponse.return_value = Mock(status=200, read=lambda _: b'{"value":"signed-run-id"}')
+            broker.getresponse.return_value = Mock(
+                status=200, read=lambda _: json.dumps({"access_token": token}).encode())
+
+            self.assertEqual(cli.subscription_access(4000), token)
+            issuer.request.assert_called_once_with(
+                "GET", "/idtoken?api-version=2&audience=unbrowse-ci-chatgpt-access",
+                headers={"Authorization": "Bearer issuer"})
+            broker.request.assert_called_once_with("POST", "/v1/chatgpt-access", headers={
+                "Authorization": "Bearer signed-run-id",
+                "X-GitHub-Job-Token": "job",
+                "X-Unbrowse-Reserved-Tokens": "4000",
+            })
+            self.assertEqual(dict(os.environ), {"OPENCODE_CHATGPT_CREDENTIAL_URL": settings["OPENCODE_CHATGPT_CREDENTIAL_URL"]})
+
+            with self.assertRaisesRegex(cli.Refused, "GitHub Actions identity endpoint"):
+                cli.fetch_actions_identity("https://actions.githubusercontent.com.example/idtoken", "issuer")
+            self.assertEqual(connect.call_count, 2)
+
     def test_an_error_event_the_child_answers_with_is_not_dropped(self):
         """opencode answers a refusal (a provider with no route, a bad credential) as a JSON error event. Dropping it
         is how a switch fails silently: the words reach the log and the answer."""
