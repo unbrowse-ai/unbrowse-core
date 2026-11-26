@@ -585,6 +585,31 @@ class Phases(unittest.TestCase):
         self.assertFalse(any("vault:new:" in a for a in plain))
         self.assertTrue(any("Never log in, create accounts" in a for a in plain))
 
+    def test_a_warm_direct_call_reports_browser_fallback(self):
+        call = {"tool": "mcp__unbrowse__unbrowse_call", "result": '{"ok":true,"browser":true}'}
+        self.assertIn("unbrowse_call", run_gate.warm_browser([call]))
+        call["result"] = '{"ok":true,"browser":false}'
+        self.assertEqual(run_gate.warm_browser([call]), "")
+
+    def test_a_warm_task_is_told_to_reuse_the_local_route(self):
+        class A:
+            model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
+        task = dict(TASK, phase="warm", after="cold")
+        prompt = " ".join(run_gate.client_argv(A(), task, "mcp.json"))
+        self.assertIn('unbrowse_search with an empty query', prompt)
+        self.assertIn("unbrowse_call", prompt)
+        self.assertNotIn("unbrowse_challenge", prompt)
+        self.assertNotIn("If it offers a browser", prompt)
+
+    def test_cold_read_explains_how_to_read_a_snapshot_link(self):
+        class A:
+            model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
+        command = '["get", "attr", "@e2", "href"]'
+        cold = " ".join(run_gate.client_argv(A(), TASK, "mcp.json"))
+        warm = " ".join(run_gate.client_argv(A(), dict(TASK, phase="warm", after="cold"), "mcp.json"))
+        self.assertIn(command, cold)
+        self.assertNotIn(command, warm)
+
     def test_a_bot_check_is_passed_through_the_node_before_it_is_a_gate(self):
         # Lewis, 25 Nov 2026: "figure out how to solve the captcha and blockers"; "wire it in". The node's own tool for
         # a check a person could pass by eye is unbrowse_challenge; the slice's agent uses it, as the browse tool tells
