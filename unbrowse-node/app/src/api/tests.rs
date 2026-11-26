@@ -5718,6 +5718,7 @@ fn a_route_called_for_a_new_value_whose_call_the_site_refuses_is_not_served() {
     let (status, said) = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap_err();
     assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{said}");
     assert!(said.contains("the call said browser: never") && said.contains("served by the node's browser"), "{said}");
+    assert!(said.contains("the site answered 500: the shelf is down"), "{said}");
     let stood = store::load_route(&route.id).expect("the route stands as it was");
     assert!(!stood.provisional || stood.heard.said_back.is_none(), "a refused call confirmed nothing: {:?}", stood.heard);
     let _ = std::fs::remove_dir_all(&home);
