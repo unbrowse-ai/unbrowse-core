@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import importlib.util
 import io
@@ -121,6 +122,46 @@ class PrGuestTest(unittest.TestCase):
         steps.symlink_to(shots / "hidden", target_is_directory=True)
         with self.assertRaises(OSError):
             guest.read_picture(shots, "steps/check.png")
+
+    def test_window_mcp_attaches_only_a_screenshot_from_the_guest(self):
+        shots = self.directory / "shots"
+        steps = shots / "steps"
+        steps.mkdir(parents=True)
+        picture = steps / "005-window-onboarding.png"
+        picture.write_bytes(guest.PNG + b"fixture")
+        outside = self.directory / "outside.png"
+        outside.write_bytes(picture.read_bytes())
+        linked = steps / "link.png"
+        linked.symlink_to(outside)
+        call = {"method": "tools/call", "params": {"name": "window", "arguments": {"action": "shot"}}}
+
+        def reply_for(text):
+            return {"result": {"content": [{"type": "text", "text": text}], "isError": False}}
+
+        for text in (f"the window is open; picture (now): {picture}", f"done: click:Next; picture: {picture}"):
+            with self.subTest(text=text):
+                reply = reply_for(text)
+                guest.attach_window_picture(call, reply, shots)
+                self.assertEqual(reply["result"]["content"], [
+                    {"type": "text", "text": text},
+                    {"type": "image", "mimeType": "image/png",
+                     "data": base64.b64encode(picture.read_bytes()).decode("ascii")},
+                ])
+
+        for name in (outside, linked):
+            with self.subTest(name=name):
+                reply = reply_for(f"the window is open; picture (now): {name}")
+                guest.attach_window_picture(call, reply, shots)
+                self.assertEqual(len(reply["result"]["content"]), 1)
+        for method, tool, text in (
+            ("tools/call", "terminal", f"done; picture: {picture}"),
+            ("tools/call", "window", f"the window will be pictured in 20 s, at {picture}: carry on"),
+            ("tools/list", "window", f"done; picture: {picture}"),
+        ):
+            request = {"method": method, "params": {"name": tool}}
+            reply = reply_for(text)
+            guest.attach_window_picture(request, reply, shots)
+            self.assertEqual(len(reply["result"]["content"]), 1)
 
     def test_actions_archive_accepts_only_the_expected_payload(self):
         incoming = self.directory / "incoming"

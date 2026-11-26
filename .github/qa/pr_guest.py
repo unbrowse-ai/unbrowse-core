@@ -6,10 +6,12 @@ archive and the processes started from its contents belong to the PR.
 """
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import stat
 import subprocess
@@ -46,6 +48,7 @@ QA_ENV = (
 )
 PNG = b"\x89PNG\r\n\x1a\n"
 MAX_PICTURE_BYTES = 16 * 1024 * 1024
+WINDOW_PICTURE = re.compile(r"; picture(?: \([^\r\n)]+\))?: ([^\r\n]+)\Z")
 
 
 def unpack_build(archive, digest, build):
@@ -133,7 +136,10 @@ def run_guest(scratch, program, args):
     home, build = scratch / "guest", scratch / "build"
     command = [str(build / program), *args]
     if program == "qa_tools":
-        command = [sys.executable, "-I", str(scratch / "kit/qa_tools.py"), *args]
+        if args:
+            command = [sys.executable, "-I", str(scratch / "kit/qa_tools.py"), *args]
+        else:
+            command = [sys.executable, "-I", str(scratch / "kit/pr_guest.py"), "serve-qa"]
     os.chdir(scratch)
     os.execve("/usr/bin/sudo", [*user_switch(home, build), *command], SUDO_ENV)
 
@@ -356,6 +362,49 @@ def read_picture(root, name):
         os.close(directory)
 
 
+def attach_window_picture(message, reply, shots):
+    """Attach the window's completed screenshot to its successful tool reply."""
+    if message.get("method") != "tools/call" or (message.get("params") or {}).get("name") != "window":
+        return
+    result = reply.get("result")
+    if not result or result.get("isError"):
+        return
+    blocks = result.get("content", [])
+    if len(blocks) != 1 or blocks[0].get("type") != "text":
+        return
+    match = WINDOW_PICTURE.search(blocks[0]["text"])
+    if not match:
+        return
+    try:
+        name = Path(match[1]).relative_to(shots)
+        picture = read_picture(shots, name.as_posix())
+    except (OSError, ValueError):
+        return
+    blocks.append({"type": "image", "mimeType": "image/png", "data": base64.b64encode(picture).decode("ascii")})
+
+
+def serve_qa():
+    # This runs in the guest, from the same pinned QA kit as the original MCP server.
+    qa = runpy.run_path(str(Path(__file__).with_name("qa_tools.py")))
+    steps = qa["SHOTS"]
+    for directory in (steps, qa["WORK"]):
+        directory.mkdir(parents=True, exist_ok=True)
+    try:
+        for line in sys.stdin:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(message, dict):
+                continue
+            reply = qa["handle"](message)
+            if reply is not None:
+                attach_window_picture(message, reply, steps.parent)
+                print(json.dumps(reply), flush=True)
+    finally:
+        qa["window"]({"action": "close"})
+
+
 def copy_picture(scratch, name, destination):
     scratch = checked_scratch(scratch)
     home = scratch / "guest"
@@ -387,6 +436,7 @@ def main():
     running.add_argument("scratch", type=Path)
     running.add_argument("program", choices=(*PROGRAMS, "qa_tools"))
     running.add_argument("args", nargs=argparse.REMAINDER)
+    subcommands.add_parser("serve-qa")
     starting = subcommands.add_parser("start-qa")
     starting.add_argument("scratch", type=Path)
     starting.add_argument("port", type=int)
@@ -423,6 +473,8 @@ def main():
             print(stage(options.archive, options.sha256))
         elif options.operation == "run":
             run_guest(options.scratch, options.program, options.args)
+        elif options.operation == "serve-qa":
+            serve_qa()
         elif options.operation == "start-qa":
             print(json.dumps(start_qa(options.scratch, options.port, options.mcp_config, options.sdk_package)))
         elif options.operation == "start-gate":
