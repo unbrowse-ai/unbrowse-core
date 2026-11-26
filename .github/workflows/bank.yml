@@ -61,6 +61,7 @@ permissions: {}
 env:
   AGENT_CLI: ${{ vars.AGENT_CLI }}
   AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+  AGENT_AUTH: ${{ vars.AGENT_AUTH }}
 
 jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
@@ -88,6 +89,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
+          SUBSCRIPTION_JOBS: writes
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
         run: python3 -I .github/scripts/place_jobs.py hard_sites=linux writes=mac
 
@@ -584,6 +586,7 @@ jobs:
 
       # The Claude CLI the credential is asked with: the locked one, its lifecycle scripts off, in a step with no secret.
       - name: Install the pinned Claude CLI
+        if: vars.AGENT_AUTH != 'chatgpt'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
           # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
@@ -597,6 +600,7 @@ jobs:
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
+        if: vars.AGENT_AUTH != 'chatgpt'
         id: credential
         env:
           CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude

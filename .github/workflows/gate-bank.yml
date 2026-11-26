@@ -121,6 +121,7 @@ permissions: {}
 env:
   AGENT_CLI: ${{ vars.AGENT_CLI }}
   AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+  AGENT_AUTH: ${{ vars.AGENT_AUTH }}
 
 jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
@@ -149,21 +150,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
+          SUBSCRIPTION_JOBS: bank
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
           PLACED: ${{ inputs.runs_on }}
           # top1k: one pinned kind of runner, never placed, so the run is held to a floor taken on the same kind: a
           # data centre's address is walled where a home one is not (bank.yml's 16 of 30 hard sites, Blacksmith Macs).
           PINNED: ${{ inputs.scope == 'top1k' && (vars.GATE_1K_RUNNER || 'blacksmith-6vcpu-macos-latest') || '' }}
         run: |
-          if [ -n "$PINNED" ]; then
+          if [ -n "$PINNED" ] && [ "$AGENT_AUTH" != chatgpt ]; then
             python3 -I -c 'import json, sys; print("bank=" + json.dumps(sys.argv[1])); print("runner=" + sys.argv[1])' "$PINNED" | tee -a "$GITHUB_OUTPUT"
           elif [ -n "$PLACED" ]; then
             # A runs-on label or label list, nothing else.
             python3 -I -c 'import json, sys; v = json.loads(sys.argv[1]); assert isinstance(v, str) or (isinstance(v, list) and v and all(isinstance(x, str) for x in v))' "$PLACED"
+            if [ "$AGENT_AUTH" = chatgpt ]; then
+              python3 -I -c 'import json, sys; v = json.loads(sys.argv[1]); assert isinstance(v, list) and "opencode-chatgpt" in v, "the calling run must use a subscription runner"' "$PLACED"
+            fi
             echo "bank=$PLACED" >> "$GITHUB_OUTPUT"
             echo "bank=$PLACED (placed by the calling run)"
           else
             python3 -I .github/scripts/place_jobs.py bank=mac
+            if [ -n "$PINNED" ]; then
+              echo "runner=opencode-chatgpt-mac" >> "$GITHUB_OUTPUT"
+            fi
           fi
       # The scope, and the jobs the bank runs as: one for the slice or the whole bank, one per shard for top1k.
       - id: shards
@@ -261,6 +269,7 @@ jobs:
           node-version: 26
       # The Claude CLI the bank runs: the locked one, its lifecycle scripts off, in a step with no secret.
       - name: Install the pinned Claude CLI
+        if: vars.AGENT_AUTH != 'chatgpt'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
           # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
@@ -273,6 +282,7 @@ jobs:
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
+        if: vars.AGENT_AUTH != 'chatgpt'
         id: credential
         env:
           CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude

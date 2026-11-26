@@ -36,6 +36,7 @@ permissions: {}
 env:
   AGENT_CLI: ${{ vars.AGENT_CLI }}
   AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+  AGENT_AUTH: ${{ vars.AGENT_AUTH }}
 
 jobs:
   place:
@@ -63,6 +64,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
+          SUBSCRIPTION_JOBS: fix
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
         run: python3 -I .github/scripts/place_jobs.py fix=linux
 
@@ -81,7 +83,7 @@ jobs:
           API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
-          if [ -n "$API_KEY$OAUTH_TOKEN" ]; then
+          if [ "$AGENT_AUTH" = chatgpt ] || [ -n "$API_KEY$OAUTH_TOKEN" ]; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::Staging autofix didn't run: add ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN as a repository secret"
@@ -104,7 +106,7 @@ jobs:
         with:
           node-version: 26
       - name: Install the pinned Claude CLI
-        if: steps.plan.outputs.act == 'true'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.plan.outputs.act == 'true'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
           # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
@@ -119,7 +121,7 @@ jobs:
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         id: credential
-        if: steps.plan.outputs.act == 'true'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.plan.outputs.act == 'true'
         env:
           CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

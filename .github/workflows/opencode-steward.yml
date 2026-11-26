@@ -45,6 +45,7 @@ permissions: {}
 env:
   AGENT_CLI: ${{ vars.AGENT_CLI }}
   AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+  AGENT_AUTH: ${{ vars.AGENT_AUTH }}
 
 jobs:
   place:
@@ -73,6 +74,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
+          SUBSCRIPTION_JOBS: fix
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
         run: python3 -I .github/scripts/place_jobs.py fix=linux
 
@@ -99,6 +101,10 @@ jobs:
           CLAUDE: ${{ secrets.ANTHROPIC_API_KEY || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
+          if [ "$AGENT_AUTH" = chatgpt ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "${SWITCH:-claude}" = opencode ]; then held=$KEY; need="OPENCODE_API_KEY (an OpenCode Console key)"; else held=$CLAUDE; need="CLAUDE_CODE_OAUTH_TOKEN"; fi
           if [ -n "$held" ]; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
@@ -200,7 +206,7 @@ jobs:
           node-version: 26
       # Both CLIs, lifecycle scripts off and proven before any key: Claude Code is tried first, a refusal runs opencode.
       - name: Install the pinned Claude CLI
-        if: steps.plan.outputs.act == 'true'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.plan.outputs.act == 'true'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
@@ -214,7 +220,7 @@ jobs:
           echo "$GITHUB_WORKSPACE/.github/tools/opencode/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         id: credential
-        if: steps.plan.outputs.act == 'true' && vars.AGENT_CLI != 'opencode'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.plan.outputs.act == 'true' && vars.AGENT_CLI != 'opencode'
         env:
           CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -238,7 +244,7 @@ jobs:
           # The CLI the switch names, through agent_cli.py, as every model step asks: on claude the pinned Claude Code CLI
           # with these flags as they are; on opencode the same flags carried over. The agent reads anywhere in the
           # checkout, edits only under pr/, runs no shell, fetches nothing and reads no .env.
-          timeout 35m python3 -I .github/scripts/agent_cli.py \
+          perl -e 'alarm shift; exec @ARGV' 2100 python3 -I .github/scripts/agent_cli.py \
             -p "Read pr/.autofix/run.md and do what it asks, as your instructions say." \
             --append-system-prompt "$(awk 'NR==1 && /^---$/ {f=1; next} f && /^---$/ {f=0; next} !f' .github/opencode/agents/steward.md)" \
             --output-format stream-json --verbose --strict-mcp-config --setting-sources project --no-session-persistence \
