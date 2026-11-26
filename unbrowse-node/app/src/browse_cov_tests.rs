@@ -408,7 +408,7 @@ mod hands {
         let said = act(&args(&["click", "@e9"]), Some(site), "agent", session).unwrap_err();
         assert!(said.starts_with("Unknown ref: e9"), "{said}");
         assert!(said.contains("the page changed since the snapshot") && said.contains("- link \"Next\" [ref=e2]"), "{said}");
-        assert!(said.contains("Take a new snapshot (snapshot -i)"), "{said}");
+        assert!(said.contains("Take a new snapshot (snapshot -i) if the page changes again. For this retry, use the fresh refs below:"), "{said}");
         complains(&dir, "hover", "Element not found");
         let said = act(&args(&["hover", "@e9"]), Some(site), "agent", session).unwrap_err();
         assert_eq!(said, "Element not found", "an error a fresh look wouldn't answer");
