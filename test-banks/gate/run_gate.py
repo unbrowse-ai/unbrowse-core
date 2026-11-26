@@ -142,11 +142,19 @@ LOADS_TOOLS = {"ToolSearch"}
 # the node failed. The phrases are the providers' own, not a site's: no page's answer reaches here (this is read only
 # where the client gave no answer at all).
 CREDENTIAL_REFUSAL = re.compile(
-    r"(?i)(usage|weekly|monthly|rate) limit (?:reached|hit|exceeded)"
+    r"(?i)(usage|weekly|monthly) limit (?:reached|hit|exceeded)"
     r"|credit balance is too low|insufficient[_ ]quota|exceeded your current quota"
     r"|invalid (?:api key|x-api-key)|incorrect api key"
     r"|credential (?:was )?refused|no (?:claude |model |opencode )?credential"
     r"|oauth token (?:expired|revoked)|not (?:logged|signed) in to opencode")
+# The one refusal that answers later by itself. A rate limit is waited out and asked again, each wait twice the last
+# (UNB-307, Lewis 26 Nov 2026: "do retries exponential for rate limit"); a spent window or a refused key is not waited
+# for, because no wait brings it back.
+RATE_LIMIT = re.compile(r"(?i)rate limit|too many requests|\b429\b|overloaded|try again in \d+\s*(?:ms|s|sec|seconds)"
+                        r"|temporarily unavailable")
+RETRY_TRIES_DEFAULT = 4
+RETRY_BASE_S_DEFAULT = 5.0
+RETRY_CAP_S = 300.0
 # Set when the credential refuses an ask: the wave in flight stops starting tasks, so one dead window costs one ask, not
 # every task behind it. A run that resumes retries each of them (infra).
 CREDENTIAL_STOP = threading.Event()
@@ -289,6 +297,56 @@ def run_claude(cmd, timeout):
         except subprocess.TimeoutExpired as e:
             out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
             return out.splitlines(), "timeout", True
+
+
+def rate_limit_words(lines, err):
+    """What the provider said when it asked to be asked again later, or "" when it did not.
+
+    A rate limit is the one refusal a wait fixes: a per-minute window, a burst of 12 parallel asks, an `overloaded`. A
+    spent usage window (`usage limit reached`) matches nothing here and is not waited for — no wait brings it back.
+    """
+    text = "\n".join((lines or [])[-20:]) + "\n" + (err or "")
+    found = RATE_LIMIT.search(text)
+    return found.group(0) if found else ""
+
+
+def retry_settings(env=None):
+    """How many asks, and the first wait: `GATE_RETRY_TRIES` and `GATE_RETRY_BASE_S`, or the defaults.
+
+    Read per call so a test, and a workflow that wants a longer first wait, both say so in the environment.
+    """
+    env = os.environ if env is None else env
+    try:
+        tries = max(1, int(env.get("GATE_RETRY_TRIES") or RETRY_TRIES_DEFAULT))
+    except ValueError:
+        tries = RETRY_TRIES_DEFAULT
+    try:
+        base = max(0.0, float(env.get("GATE_RETRY_BASE_S") or RETRY_BASE_S_DEFAULT))
+    except ValueError:
+        base = RETRY_BASE_S_DEFAULT
+    return tries, base
+
+
+def run_model(cmd, timeout, say=print):
+    """`run_claude`, and when the provider says it is rate limited, wait and ask again: each wait twice the last, capped.
+
+    A rate limit is the provider asking for time, not a verdict on a site. Without this a burst of parallel asks turns a
+    wave of tasks into `error`: on 26 Nov 2026 the 1k bench filed rate-limited asks as task errors, and a resume skipped
+    them as done. With it, the ask that was only told to wait comes back with an answer, and the record is the answer.
+    An ask still limited after every wait is `infra` (a rerun retries it) and does not stop the run: one lane's
+    congestion is not the next lane's.
+    """
+    tries, delay = retry_settings()
+    lines, err, timed_out = [], "", False
+    for attempt in range(1, tries + 1):
+        lines, err, timed_out = run_claude(cmd, timeout)
+        words = "" if timed_out else rate_limit_words(lines, err)
+        if not words or attempt == tries:
+            return lines, err, timed_out
+        say(f"  rate limited ({words}); waiting {delay:.0f}s and asking again ({attempt}/{tries})")
+        time.sleep(delay)
+        delay = min(delay * 2, RETRY_CAP_S)
+    return lines, err, timed_out
 
 
 def trace_excerpt(text):
@@ -445,6 +503,12 @@ def first_outcome(res):
             # The credential's refusal is the run's, not the site's: rerun it when the credential answers again, and
             # stop the run at once (run_one) rather than write a thousand task errors behind it.
             res["fail_reason"] = f"credential: {refused}"
+            return "infra"
+        limited = rate_limit_words([res.get("final_text") or ""] if not calls else [], res.get("stderr") or "")
+        if limited:
+            # Still limited after every wait (run_model): a rerun retries it, and the run goes on, because one lane's
+            # congestion is not the next lane's verdict.
+            res["fail_reason"] = f"rate_limited: {limited}"
             return "infra"
         return "error"
     if ans["status"] == "gate":
@@ -612,7 +676,7 @@ def run_one(task, args, watch=None):
     t0 = time.time()
     if watch:
         watch.start(task["id"])
-    lines, err, timed_out = run_claude([args.claude] + client_argv(args, task, args.mcp), args.timeout)
+    lines, err, timed_out = run_model([args.claude] + client_argv(args, task, args.mcp), args.timeout)
     res = client_result(task, args, lines, err, timed_out, time.time() - t0)
     if watch:
         res["node_peak_rss_mb"], killed = watch.end(task["id"])
@@ -623,7 +687,7 @@ def run_one(task, args, watch=None):
     res["outcome"] = first_outcome(res)
     if res["outcome"] is None:
         cold = load_results(args.out).get(task["after"]) if task.get("after") else None
-        jlines, _, _ = run_claude([args.claude] + judge_argv(args, task, res, cold), 300)
+        jlines, _, _ = run_model([args.claude] + judge_argv(args, task, res, cold), 300)
         res["outcome"] = judged_outcome(res, *read_verdict(jlines))
     if task.get("after"):
         res["outcome"] = twin_outcome(res, load_results(args.out).get(task["after"]))
