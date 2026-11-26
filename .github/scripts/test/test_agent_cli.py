@@ -8,6 +8,7 @@ caps itself, because dropping them would loosen a check rather than swap a produ
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import os
 import pathlib
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 HERE = pathlib.Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "agent_cli.py"
@@ -471,6 +473,25 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(config["mcp"]["servers"]["node"]["command"],
                              ["/usr/bin/env", "-u", "OPENAI_API_KEY", "unb", "mcp"])
             self.assertEqual(json.loads(result.stdout)["agent_cli"]["model"], "openai/gpt-6.2-sol#ultrafast-high")
+
+    def test_the_credential_endpoint_returns_an_access_grant_without_following_redirects(self):
+        spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        url = "https://credentials.example/v1/chatgpt-access"
+        with patch.object(cli.http.client, "HTTPSConnection") as connect:
+            connection = connect.return_value
+            connection.getresponse.return_value = Mock(status=200, read=lambda _: b'{"access_token":"fixture"}')
+            self.assertEqual(cli.fetch_subscription_access(url, "fixture-key"), "fixture")
+            connection.request.assert_called_once_with("POST", "/v1/chatgpt-access",
+                                                       headers={"Authorization": "Bearer fixture-key"})
+            connection.getresponse.return_value = Mock(status=307)
+            with self.assertRaisesRegex(cli.Refused, "HTTP 307"):
+                cli.fetch_subscription_access(url, "fixture-key")
+            self.assertEqual(connect.call_count, 2)
+            with self.assertRaisesRegex(cli.Refused, "expected the HTTPS"):
+                cli.fetch_subscription_access("http://credentials.example/v1/chatgpt-access", "fixture-key")
+            self.assertEqual(connect.call_count, 2)
 
     def test_the_system_prompt_reaches_the_model(self):
         with tempfile.TemporaryDirectory() as d:
