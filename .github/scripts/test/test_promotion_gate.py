@@ -578,6 +578,16 @@ class TaskGate(unittest.TestCase):
         results["c#warm"]["outcome"] = "right"
         self.assertEqual(gate.check_tasks(["c", "c#warm"], results, {"verdicts": {"c": "right", "c#warm": "new"}}, [], slice_mode=True)[0], [])
 
+    def test_a_failed_warm_answer_still_counts_browser_use(self):
+        results = [result("c", "right"), {
+            "id": "c#warm", "phase": "warm", "outcome": "honest_fail",
+            "warm_browser": "unbrowse_call answered with browser: true",
+        }]
+        problems, stats = gate.check_tasks(["c", "c#warm"], results, {"verdicts": {"c": "right"}}, [], slice_mode=True)
+        self.assertEqual(stats["honest_fail"], 1)
+        self.assertEqual(stats["warm_browsed"], 1)
+        self.assertTrue(any("needed the browser again" in p and "c#warm" in p for p in problems), problems)
+
     def test_a_check_fault_found_by_hand_is_not_a_confident_wrong_answer_and_not_a_pass(self):
         wrong = result("c", "confidently_wrong")
         reread = {"id": "c", "answer_sha": gate.answer_sha(wrong), "finding": "check_fault"}

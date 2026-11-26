@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import warnings
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union
 
 from . import _generated as wire
 from ._proof import answer_holds, node_proof, port_of, token_key
@@ -498,6 +498,7 @@ class UnbrowseNode:
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         fields: Optional[Sequence[str]] = None,
+        browser: Optional[Literal["auto", "never"]] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
     ) -> CallResult:
@@ -515,6 +516,8 @@ class UnbrowseNode:
         args: wire.CallArgs = {"route_id": route_id, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
         if fields:
             args["fields"] = list(fields)
+        if browser is not None:
+            args["browser"] = browser
         return CallResult.of(self._primitive("unbrowse_call", dict(args)))
 
     def open(self, link: str) -> LinkPreview:

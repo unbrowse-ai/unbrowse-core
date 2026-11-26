@@ -4275,6 +4275,22 @@ fn a_call_that_forbade_the_browser_says_it_was_declined_not_missing() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[test]
+fn a_direct_route_call_can_decline_browser_fallback() {
+    let (home, rt, node, agent, port) = node_and_site("direct-never", vec![(403, r#"{"error":"access refused"}"#)]);
+    let route = a_lamps_route_on("direct-never", port);
+    let primitive = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_call").unwrap();
+    let args = json!({"route_id":route.id,"browser":"never"});
+    let reply = rt.block_on(run_primitive(primitive, &node, &agent, args, "unbrowse_call")).unwrap();
+    assert_eq!(reply["browser"], false, "{reply}");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().is_some_and(|error| error.contains("403")), "{reply}");
+    let invalid = json!({"route_id":route.id,"browser":"always"});
+    let failure = rt.block_on(run_primitive(primitive, &node, &agent, invalid, "unbrowse_call")).unwrap_err();
+    assert_eq!(failure.plain().0, StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Whether ask_owner can run is known before it is called: whoami says it (`owner`), and a step that needs the owner
 /// where none can be asked names no ask_owner to make. It says `owner_unavailable` and to tell the user, and an
 /// ask_owner no window can show says the same.

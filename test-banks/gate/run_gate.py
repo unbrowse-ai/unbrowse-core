@@ -100,7 +100,7 @@ WARM_RULES = (
     'Start with unbrowse_do using the Start page as url, the full Task text as goal, and browser: "never". '
     'If the node is still working, collect the same ask by its ID.\n'
     '- If goal lookup misses, use unbrowse_search with an empty query to list local routes. Inspect a saved route '
-    'for the same site and operation, then call it with the current task\'s values.\n'
+    'for the same site and operation, then use unbrowse_call with browser: "never" and the current task\'s values.\n'
     '- Use the order and fields of the site records returned by replay. Use the saved route for any additional '
     'fields you need. Keep the requested search values in any follow-up calls. Do not open a browser to confirm the '
     'results or learn the route again. If replay does not supply the requested data, report the failure and its evidence.'
@@ -248,7 +248,15 @@ def judge_prompt(task, res, cold=None):
     """The judge's ask. A warm twin (`after`) is also shown its cold twin's task and answer: it is right only if the cold
     answer was, this one matches it in kind, and its records changed with the value. A twin whose cold run left no
     answer is judged against nothing, and says so."""
-    seen = "\n---\n".join(f"{c['tool']}: {c.get('result', '')}" for c in res["trace"])
+    def seen_call(call):
+        tool = call["tool"]
+        if tool.endswith("unbrowse_browse") and isinstance(call.get("input"), dict):
+            words = call["input"].get("do")
+            if isinstance(words, list) and words and words[0] in ("open", "click", "fill", "type", "press", "eval", "get", "snapshot", "scroll"):
+                tool = f"{tool} ({words[0]})"
+        return f"{tool}: {call.get('result', '')}"
+
+    seen = "\n---\n".join(seen_call(c) for c in res["trace"])
     if len(seen) > 20_000:
         seen = seen[:10_000] + "\n[Middle tool results omitted]\n" + seen[-10_000:]
     text = JUDGE.format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]), check=task["check"],

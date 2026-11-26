@@ -4,7 +4,7 @@
 //!   unb do <goal words...> [--url <page>] [name=value ...] [--fields <path,path> | --fields '*']
 //!                                           what you want: the route that does it, or one learned from the page
 //!   unb search [words]                      routes this node knows
-//!   unb call <route id> [name=value ...]
+//!   unb call <route id> [name=value ...] [--browser auto|never]
 //!
 //! Nothing waits for the owner: the node pays a route's fee itself, up to the owner's per-fetch maximum.
 //!   unb browse <command...> [--site <site>] [--goal <words>] [--session <name>]
@@ -642,7 +642,11 @@ fn request_with(args: &[String], stdin: &mut dyn FnMut() -> Option<String>) -> O
         }
         Some("call") if args.len() >= 2 => {
             let (_, _, inputs, fields) = parts(&args[2..]);
-            Req::Post(format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs, "fields": fields }))
+            let mut body = json!({ "inputs": inputs, "fields": fields });
+            if let Some(at) = args[2..].iter().position(|a| a == "--browser") {
+                body["browser"] = json!(args.get(at + 3)?);
+            }
+            Req::Post(format!("/v1/routes/{}/call", args[1]), body)
         }
         _ => return None,
     })
@@ -1857,6 +1861,15 @@ mod tests {
         assert_eq!(fields, ["items[].title", "items[].price"], "blank paths are dropped");
         let (words, url, inputs, fields) = parts(&a(&["--fields"]));
         assert!(words.is_empty() && url.is_none() && inputs.is_empty() && fields.is_empty(), "a flag with nothing after it adds nothing");
+    }
+
+    #[test]
+    fn a_direct_call_can_pass_its_browser_policy() {
+        let args = ["call", "id", "--browser", "never", "q=lamps"].map(str::to_string);
+        let Some(Req::Post(path, body)) = request(&args) else { panic!("a route request") };
+        assert_eq!(path, "/v1/routes/id/call");
+        assert_eq!(body["browser"], "never");
+        assert_eq!(body["inputs"]["q"], "lamps");
     }
 
     /// A grant for an agent that isn't a number, and a connect that is given a flag it doesn't have, say the usage and
