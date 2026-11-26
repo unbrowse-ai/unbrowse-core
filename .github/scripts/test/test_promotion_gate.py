@@ -667,6 +667,11 @@ class KnownFailing(unittest.TestCase):
         for t in marked:
             self.assertRegex(t["known"], r"^UNB-\d+$", t["id"])
 
+    def test_sq321_task_follows_the_route_the_baseline_verified(self):
+        tasks = json.loads((ROOT / "test-banks/gate/bank.json").read_text())["tasks"]
+        task = next(t for t in tasks if t["id"] == "u6:airline-revenue-4")
+        self.assertIn("SQ321 (London Heathrow to Singapore)", task["task"])
+
     def slice_verdict(self, outcome):
         """The slice's verdict, through the gate's own command line, on the real bank, slice and baseline."""
         ids = json.loads((ROOT / "test-banks/gate/slice.json").read_text())["ids"]
