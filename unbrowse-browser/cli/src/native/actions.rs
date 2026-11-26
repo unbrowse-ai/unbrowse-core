@@ -16883,6 +16883,19 @@ mod tests {
                 "/session/test-session/url",
                 json!({ "value": "https://example.test/first" }),
             ),
+            ("POST /session/test-session/back", json!({ "value": null })),
+            (
+                "/session/test-session/url",
+                json!({ "value": "https://example.test/previous" }),
+            ),
+            (
+                "POST /session/test-session/forward",
+                json!({ "value": null }),
+            ),
+            (
+                "/session/test-session/url",
+                json!({ "value": "https://example.test/first" }),
+            ),
         ])
         .await;
         let mut state = DaemonState::new();
@@ -16907,7 +16920,21 @@ mod tests {
             assert!(state.webdriver_backend.is_some());
         }
 
-        assert_eq!(server.await.unwrap(), 2);
+        for (action, url) in [
+            ("back", "https://example.test/previous"),
+            ("forward", "https://example.test/first"),
+        ] {
+            let response = execute_command(
+                &json!({ "id": action, "action": action, "provider": "safari" }),
+                &mut state,
+            )
+            .await;
+            assert_eq!(response["success"], true, "{response}");
+            assert_eq!(response["data"]["url"], url);
+            assert!(state.browser.is_none());
+        }
+
+        assert_eq!(server.await.unwrap(), 6);
     }
 
     #[tokio::test]
