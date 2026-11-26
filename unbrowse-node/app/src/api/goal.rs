@@ -824,13 +824,12 @@ pub(super) fn explicit_collection_empty(route: &store::Route, data: &Value) -> b
     std::ptr::eq(only, witness) && witness.as_array().is_some_and(Vec::is_empty)
 }
 
-/// A page's own browserless read declares that the changed query completed with zero results. Return the fields
+/// A page's own read declares that the query completed with zero results. Return the fields
 /// that say so when the ordinary projection would surface only the page around them. A side request cannot stand
 /// for the site's search, even when that request's own results are empty.
 pub(super) fn empty_page_reply(r: &Value, route: &store::Route, ask: &Asked, data: &Value, fields: &[String], why: Option<&str>) -> Option<Value> {
     if !matches!(why, Some(LACKS_THE_GOAL | MISSING_RECORDS))
         || r["ok"].as_bool() != Some(true)
-        || r["browser"].as_bool() != Some(false)
         || route.write
         || !route.graph.steps.last().is_some_and(|s| s.method == "GET")
         || !calls_the_page_itself(route, ask.url) {
@@ -858,7 +857,7 @@ pub(super) fn empty_page_reply(r: &Value, route: &store::Route, ask: &Asked, dat
     if !evidence.is_empty() {
         let mut wanted = fields.to_vec();
         wanted.extend(evidence);
-        let view = crate::run::as_a_reply(route, ask.given, &wanted, data.clone().into(), 0, false);
+        let view = crate::run::as_a_reply(route, ask.given, &wanted, data.clone().into(), 0, r["browser"] == true);
         let sent: Vec<&str> = ask.given.values().map(String::as_str).collect();
         let mut view = super::said_to_an_agent_who_sent(route, view, &sent);
         for key in ["data", "fields", "truncated"] {
@@ -928,7 +927,7 @@ fn unanswered_from(r: &Value, route: &store::Route, ask: &Asked, whole: Option<&
     if ok && page && (r.get("records").is_some_and(Value::is_null) || document_list_unready(r, route, ask.url)) {
         return Some(json!(MISSING_RECORDS));
     }
-    if ok && page && answers_the_walk(route, ask.given, data) {
+    if ok && page && replay_answers_the_walk(route, ask.given, data, data) {
         return Some(json!("it answered what the walk asked, not what this page asks"));
     }
     // A list that says not one word of what this call asks for (a strip of featured cards, fares with every place left
@@ -1479,7 +1478,7 @@ async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &Hash
         }
         let second = do_call_as_seen(node, a, route.id.clone(), other.clone(), Vec::new(), Some(route.write)).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
         let says_it = second["data"].to_string().to_lowercase().contains(&value.to_lowercase());
-        let stale = answers_the_walk(route, &other, &second["data"]);
+        let stale = answers_the_walk(route, &other, &second["data"], None);
         if !(stale || (!says_it && same_answer(&first["data"], &second["data"], &[&was, value]))) {
             return None;
         }
@@ -1577,14 +1576,34 @@ fn records_saying(v: &Value, s: &str) -> usize {
 
 /// Whether `data` answers the walk rather than this call: an input was given a new value, the answer says the old one,
 /// and it says no word of the new one. A value too short to say anything by itself is passed over.
-pub(super) fn answers_the_walk(route: &store::Route, given: &HashMap<String, String>, data: &Value) -> bool {
-    let text = data.to_string().to_lowercase();
+pub(super) fn answers_the_walk(route: &store::Route, given: &HashMap<String, String>, data: &Value, query: Option<&str>) -> bool {
+    let text = std::cell::OnceCell::new();
     let words = |v: &str| v.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3).map(str::to_lowercase).collect::<Vec<_>>();
     route.inputs.iter().any(|i| {
         let (Some(was), Some(now)) = (i.default.as_deref(), given.get(&i.name)) else { return false };
+        if was == now {
+            return false;
+        }
+        if let Some(query) = query.filter(|_| !i.secret && !i.file) {
+            if query.trim().eq_ignore_ascii_case(now.trim()) {
+                return false;
+            }
+            if query.trim().eq_ignore_ascii_case(was.trim()) {
+                return true;
+            }
+        }
         let (old, new) = (words(was), words(now));
-        was != now && !old.is_empty() && !new.is_empty() && old.iter().all(|w| text.contains(w.as_str())) && !new.iter().any(|w| text.contains(w.as_str()))
+        let text = text.get_or_init(|| data.to_string().to_lowercase());
+        !old.is_empty() && !new.is_empty() && old.iter().all(|w| text.contains(w.as_str())) && !new.iter().any(|w| text.contains(w.as_str()))
     })
+}
+
+/// Compare the witnessed list and its own query. Without a stable list use the reply's selected fields.
+pub(super) fn replay_answers_the_walk(route: &store::Route, given: &HashMap<String, String>, data: &Value, projected: &Value) -> bool {
+    let Some((rows, query)) = route.heard.records_at.as_deref().and_then(|place| learn::confirm::stable_list_with_query(data, place)) else {
+        return answers_the_walk(route, given, projected, None);
+    };
+    answers_the_walk(route, given, rows, query)
 }
 
 /// Whether a call's data holds what `goal` asks for that has a look of its own (a price, a link, a day).

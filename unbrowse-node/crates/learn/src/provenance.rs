@@ -1056,26 +1056,26 @@ fn pointer_volatile(pointer: &str) -> bool {
 /// keeps its page-view id beside each listing); two values under one name say nothing about which is the value's, so
 /// such a name is not read.
 fn unique_leaf_named<'v>(docs: &'v [Value], name: &str) -> Option<&'v Value> {
-    fn walk<'v>(v: &'v Value, name: &str, found: &mut Vec<&'v Value>) {
+    fn unambiguous<'v>(v: &'v Value, name: &str, found: &mut Option<&'v Value>) -> bool {
         match v {
             Value::Object(m) => {
                 for (k, val) in m {
-                    if k == name && !matches!(val, Value::Object(_) | Value::Array(_) | Value::Null) && !found.contains(&val) {
-                        found.push(val);
+                    if k == name && !matches!(val, Value::Object(_) | Value::Array(_) | Value::Null) {
+                        if *found.get_or_insert(val) != val {
+                            return false;
+                        }
+                    } else if !unambiguous(val, name, found) {
+                        return false;
                     }
-                    walk(val, name, found);
                 }
+                true
             }
-            Value::Array(a) => a.iter().for_each(|val| walk(val, name, found)),
-            _ => {}
+            Value::Array(a) => a.iter().all(|val| unambiguous(val, name, found)),
+            _ => true,
         }
     }
-    let mut found = Vec::new();
-    docs.iter().for_each(|d| walk(d, name, &mut found));
-    match found.as_slice() {
-        [one] => Some(*one),
-        _ => None,
-    }
+    let mut found = None;
+    if docs.iter().all(|doc| unambiguous(doc, name, &mut found)) { found } else { None }
 }
 
 /// Reads the value at `at` from a response: how replay takes a derived value from a fresh

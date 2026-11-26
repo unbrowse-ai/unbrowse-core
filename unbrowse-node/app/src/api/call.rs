@@ -127,6 +127,7 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
     // An answer that says the walked value and no word of the one this call gave answered the walk, whatever the
     // site's status says: handed back as ok, the caller reads another search's results as its own. A read only.
     if let (Ok(reply), Some(route)) = (called.as_mut(), store::load_route(&id).filter(|r| !r.write)) {
+        let whole_data = whole.as_ref().map(|answer| &answer.data);
         // A page that asks for a person, read back as the answer, is the site's check and not what was called for.
         let a_check = reply["data"].get("title").is_some() && reply["data"].get("text").and_then(Value::as_str).is_some_and(|t| t.chars().count() < 4000 && crate::challenge::wants_a_person(t));
         if reply["ok"].as_bool() == Some(true) && a_check {
@@ -134,9 +135,10 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
             reply["error"] = json!("the site answered with a page that asks for a person, not the page asked for");
             let page = json!({ "action": "look", "site": route.site, "url": route.root });
             crate::outcome::Said::new(crate::outcome::Outcome::Challenge, "call.asks_a_person").then("unbrowse_challenge", page).put(reply);
-        } else if reply["ok"].as_bool() == Some(true) && goal::document_list_unready(reply, &route, &route.root) {
+        } else if reply["ok"].as_bool() == Some(true) && goal::document_list_unready(reply, &route, &route.root)
+            && (reply["records"].is_null() || route.heard.document_records || whole_data.is_some_and(|data| goal::explicit_collection_empty(&route, data))) {
             let ask = goal::Asked { url: &route.root, goal: &route.what, subject: &[], reworded: false, sibling: false, given: &asked };
-            if let Some(mut empty) = whole.as_ref().and_then(|answer| goal::empty_page_reply(reply, &route, &ask, &answer.data, &fields, Some(goal::MISSING_RECORDS))) {
+            if let Some(mut empty) = whole_data.and_then(|data| goal::empty_page_reply(reply, &route, &ask, data, &fields, Some(goal::MISSING_RECORDS))) {
                 *reply = empty["result"].take();
                 crate::outcome::Said::new(crate::outcome::Outcome::AnsweredEmpty, "call.empty_page_search").put(reply);
             } else {
@@ -145,7 +147,8 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
                 reply["data"] = Value::Null;
                 crate::outcome::Said::new(crate::outcome::Outcome::CallFailed, "call.missing_page_records").put(reply);
             }
-        } else if reply["ok"].as_bool() == Some(true) && goal::answers_the_walk(&route, &asked, &reply["data"]) {
+        } else if reply["ok"].as_bool() == Some(true)
+            && goal::replay_answers_the_walk(&route, &asked, whole_data.unwrap_or(&reply["data"]), &reply["data"]) {
             reply["ok"] = json!(false);
             reply["error"] = json!("it answered what the route was learned on, not what this call asked: the value did not reach the site");
             crate::outcome::Said::new(crate::outcome::Outcome::CallFailed, "call.answers_the_walk").put(reply);
