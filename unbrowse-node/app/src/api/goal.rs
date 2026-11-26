@@ -160,7 +160,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     }
                     let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &inputs };
                     let held = unanswered_from(&r, &route, &ask, Some(&whole)).map(|w| w.as_str().unwrap_or("its answer is not this page's").to_string());
-                    if let Some(out) = empty_page_reply(&r, &route, &ask, &whole.data, &body.fields, held.as_deref()) {
+                    if let Some(out) = empty_page_reply(&r, &route, &ask, Some(&whole), &body.fields, held.as_deref()) {
                         return Ok(out);
                     }
                     match held.map_or_else(|| learn::confirm::by_its_call(&route, &inputs, &whole.data), Err) {
@@ -299,7 +299,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     return Ok(json!({ "how": how, "route": route_json(answered), "result": records_for_ask(r, answered, &ask, &body.fields, whole.as_deref()) }));
                 }
                 Some(why) => {
-                    if let Some(out) = empty_page_reply(&r, &route, &ask, whole.as_ref().map(|answer| &answer.data).unwrap_or(&r["data"]), &body.fields, why.as_str()) {
+                    if let Some(out) = empty_page_reply(&r, &route, &ask, whole.as_deref(), &body.fields, why.as_str()) {
                         return Ok(out);
                     }
                     // An answer that lacks only what the goal asks of each result, for another value than the route's
@@ -811,23 +811,17 @@ pub(super) fn document_list_unready(r: &Value, route: &store::Route, url: &str) 
     r.get("records").is_some_and(|n| n.is_null() || n.as_u64() == Some(0)) && calls_the_page_itself(route, url)
 }
 
-/// A resource with no parameters can return its one witnessed list empty without a search completion flag.
-pub(super) fn explicit_collection_empty(route: &store::Route, data: &Value) -> bool {
-    if !route.inputs.is_empty() {
-        return false;
-    }
-    let Some(witness) = route.heard.records_at.as_deref().and_then(|place| learn::confirm::stable_list_at(data, place)) else { return false };
-    let mut only = data;
-    while let Some(next) = only.as_object().filter(|outer| outer.len() == 1).and_then(|outer| outer.values().next()) {
-        only = next;
-    }
-    std::ptr::eq(only, witness) && witness.as_array().is_some_and(Vec::is_empty)
+/// A native collection with its witnessed list present can answer zero without a document's completion flags.
+pub(super) fn native_empty_collection(r: &Value, route: &store::Route, given: &HashMap<String, String>, answer: &crate::run::WholeAnswer) -> bool {
+    !route.heard.document_records && answer.answered_with_data && r["records"].as_u64() == Some(0)
+        && route.heard.records_at.as_deref().is_some_and(|place| learn::confirm::settled_empty_list(&answer.data, place))
+        && !replay_answers_the_walk(route, given, &answer.data, &answer.data)
 }
 
 /// A page's own read declares that the query completed with zero results. Return the fields
 /// that say so when the ordinary projection would surface only the page around them. A side request cannot stand
 /// for the site's search, even when that request's own results are empty.
-pub(super) fn empty_page_reply(r: &Value, route: &store::Route, ask: &Asked, data: &Value, fields: &[String], why: Option<&str>) -> Option<Value> {
+pub(super) fn empty_page_reply(r: &Value, route: &store::Route, ask: &Asked, whole: Option<&crate::run::WholeAnswer>, fields: &[String], why: Option<&str>) -> Option<Value> {
     if !matches!(why, Some(LACKS_THE_GOAL | MISSING_RECORDS))
         || r["ok"].as_bool() != Some(true)
         || route.write
@@ -835,19 +829,21 @@ pub(super) fn empty_page_reply(r: &Value, route: &store::Route, ask: &Asked, dat
         || !calls_the_page_itself(route, ask.url) {
         return None;
     }
+    let data = whole.map(|answer| &answer.data).unwrap_or(&r["data"]);
     let witness = match route.heard.records_at.as_deref() {
         Some(place) => Some(learn::confirm::stable_list_at(data, place)?),
         None if route.heard.document_records => return None,
         None => None,
     };
+    let returned_empty_collection = whole.is_some_and(|answer| native_empty_collection(r, route, ask.given, answer));
     let mut changed = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| {
         let now = ask.given.get(&i.name)?;
         i.default.as_ref().is_some_and(|was| was != now).then_some(now.as_str())
     });
     let evidence = match changed.next() {
+        _ if returned_empty_collection => Some(Vec::new()),
         Some(term) if changed.any(|v| v != term) => return None,
         Some(term) => unbrowse_learn::answer::empty_search_fields(data, term, witness),
-        None if explicit_collection_empty(route, data) => Some(Vec::new()),
         None if witness.is_some() => route.inputs.iter().filter(|i| !i.secret && !i.file)
             .filter_map(|i| ask.given.get(&i.name).or(i.default.as_ref()))
             .find_map(|term| unbrowse_learn::answer::empty_search_fields(data, term, witness)),
@@ -1621,13 +1617,20 @@ fn records_saying(v: &Value, s: &str) -> usize {
 pub(super) fn answers_the_walk(route: &store::Route, given: &HashMap<String, String>, data: &Value, query: Option<&str>) -> bool {
     let text = std::cell::OnceCell::new();
     let words = |v: &str| v.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3).map(str::to_lowercase).collect::<Vec<_>>();
+    // The result list's query label only identifies an input if precisely one public input had that recorded value.
+    // A filter and a search can start with the same word, even though changing the filter leaves the label alone.
+    let labelled = query.and_then(|query| {
+        let mut matching = route.inputs.iter().filter(|i| !i.secret && !i.file && i.default.as_deref().is_some_and(|was| query.trim().eq_ignore_ascii_case(was.trim())));
+        let input = matching.next()?;
+        matching.next().is_none().then_some((input.name.as_str(), query))
+    });
     route.inputs.iter().any(|i| {
         let (Some(was), Some(now)) = (i.default.as_deref(), given.get(&i.name)) else { return false };
         if was == now {
             return false;
         }
-        if query.filter(|_| !i.secret && !i.file).is_some_and(|query| {
-            query.trim().eq_ignore_ascii_case(was.trim()) && !query.trim().eq_ignore_ascii_case(now.trim())
+        if labelled.is_some_and(|(name, query)| {
+            name == i.name && !query.trim().eq_ignore_ascii_case(now.trim())
         }) {
             return true;
         }

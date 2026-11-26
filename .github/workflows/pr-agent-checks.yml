@@ -727,7 +727,7 @@ jobs:
           python3 -I test-banks/gate/run_gate.py score --out "$GATE/results.jsonl" $pick --md "$GATE/score.md" > /dev/null
           status=0
           python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$GATE/results.jsonl" $pick --md "$GATE/verdict.md" || status=$?
-          python3 -I test-banks/gate/run_gate.py browser-verdict --dir "$GATE/runs" >> "$GATE/verdict.md" || status=$?
+          python3 -I test-banks/gate/run_gate.py browser-verdict --dir "$GATE/runs" --results "$GATE/results.jsonl" >> "$GATE/verdict.md" || status=$?
           { echo "### Gate bank (slice), tree \`$tree\`"; cat "$GATE/verdict.md"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
           [ "$status" = 0 ] && echo "GATE_OK scope=slice tree=${tree::12}"
           exit "$status"

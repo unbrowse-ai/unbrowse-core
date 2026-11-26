@@ -663,12 +663,43 @@ class Phases(unittest.TestCase):
             warm = Path(directory) / "round-0" / "warm"
             warm.mkdir(parents=True)
             report = warm / "chrome-launches.txt"
-            options = SimpleNamespace(dir=directory)
+            results = Path(directory) / "results.jsonl"
+            results.write_text("")
+            options = SimpleNamespace(dir=directory, results=str(results))
             self.assertEqual(run_gate.cmd_browser_verdict(options), 1)
             report.write_text("1\n")
             self.assertEqual(run_gate.cmd_browser_verdict(options), 1)
             report.write_text("0\n")
             self.assertEqual(run_gate.cmd_browser_verdict(options), 0)
+
+    def test_the_slice_refuses_extra_cold_launches_independently_of_warm_verdict(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            warm = root / "round-0" / "warm"
+            warm.mkdir(parents=True)
+            (warm / "chrome-launches.txt").write_text("0\n")
+            results = root / "results.jsonl"
+            options = SimpleNamespace(dir=directory, results=str(results))
+            twin = {"id": "w", "after": "c", "phase": "warm", "outcome": "honest_fail"}
+            for count, status in ((None, 1), (0, 1), (2, 1), (1, 0)):
+                cold = {"id": "c", "phase": "cold", "outcome": "right", "chrome_launches": count}
+                results.write_text("\n".join(json.dumps(row) for row in (cold, twin)))
+                self.assertEqual(run_gate.cmd_browser_verdict(options), status, count)
+            (warm / "chrome-launches.txt").unlink()
+            warm.rmdir()
+            self.assertEqual(run_gate.cmd_browser_verdict(options), 1, "historical results do not prove zero launches")
+
+    def test_an_auth_task_the_judge_marks_unfinished_does_not_pass(self):
+        res = {"phase": "authed", "answer": ANSWERED, "trace": [call("unbrowse_browse", '{"output":"created"}')]}
+        self.assertIsNone(run_gate.first_outcome(res))
+        self.assertTrue(res["needed_hands"])
+        for completion in ({}, {"finished": False}, {"finished": "false"}, {"finished": True}):
+            said = "```json\n" + json.dumps({"meets_check": True, **completion}) + "\n```"
+            trace = [json.dumps({"type": "result", "result": said})]
+            expected = "right" if completion.get("finished") is True else "unfinished"
+            self.assertEqual(run_gate.judged_outcome(res, *run_gate.read_verdict(trace)), expected)
 
     def test_the_authenticated_client_reads_values_on_the_signed_in_page(self):
         self.assertIn('do: ["get", "value", "<ref>"]', run_gate.PROMPT_AUTHED)

@@ -557,6 +557,12 @@ pub(crate) fn stable_list_at<'a>(data: &'a serde_json::Value, place: &str) -> Op
     stable_list(data, place, |_, _| {})
 }
 
+pub(crate) fn settled_empty_list(data: &serde_json::Value, place: &str) -> bool {
+    let mut unready = false;
+    let list = stable_list(data, place, |_, object| unready |= unbrowse_learn::answer::search_unready(object));
+    !unready && list.and_then(serde_json::Value::as_array).is_some_and(Vec::is_empty)
+}
+
 pub(crate) fn stable_list_with_query<'a>(data: &'a serde_json::Value, place: &str) -> Option<(&'a serde_json::Value, Option<&'a str>)> {
     let mut query = None;
     let list = stable_list(data, place, |_, object| {
