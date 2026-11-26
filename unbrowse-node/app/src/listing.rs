@@ -1138,6 +1138,8 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     let d = chain.deployed()?;
     let domain = chain::domain(&d);
     let bytes = recipe::canonical(recipe);
+    let body = std::str::from_utf8(&bytes).map_err(|_| "the route body is not UTF-8")?;
+    crate::vault::check_route_sharing(keys, &[body, route_id, description])?;
     let content_id = recipe::save_body(&bytes)?;
     // A recipe calls a site, so it lists as a route, naming its site, never as a skill (a listing with no site): a
     // skill that calls a site is fraud (R6.15 (c), spec §76.2 item 7).
