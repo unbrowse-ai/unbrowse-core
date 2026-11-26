@@ -175,11 +175,20 @@ fn a_walk_reply_reports_its_actual_origin_without_secret_hosts() {
     let mut route = search_route("origin-metadata", 1, "kettle", &[]);
     route.inputs[0].secret = true;
     let inputs = HashMap::from([("q".into(), "Private-Test-Value".into())]);
-    let answer = json!({"ok": true});
-    let public = "https://catalog.example:9443/records?x=1".parse().unwrap();
-    let sensitive = "https://private-test-value.catalog.example/records".parse().unwrap();
-    assert_eq!(with_walk_origin(answer.clone(), &route, &inputs, &public)["answer_origin"], "https://catalog.example:9443");
-    assert!(with_walk_origin(answer, &route, &inputs, &sensitive).get("answer_origin").is_none());
+    let mut answer = learn::confirm::WalkedAnswer {
+        data: json!({"items": [1]}), url: "https://catalog.example:9443/records?x=1".parse().unwrap(), sent: Vec::new(),
+    };
+    let reply = json!({"ok": true, "data": answer.data});
+    let missing = with_walk_evidence(reply.clone(), &route, &inputs, &inputs, &answer);
+    assert_eq!(missing["answer_origin"], "https://catalog.example:9443");
+    assert_eq!(missing["ignored_inputs"], json!(["q"]));
+    assert_eq!(missing["data"], reply["data"]);
+    answer.sent.push(unbrowse_learn::slots::Slot { loc: unbrowse_learn::Loc::Query("q".into()), value: "Private-Test-Value".into() });
+    assert!(with_walk_evidence(reply.clone(), &route, &inputs, &inputs, &answer).get("ignored_inputs").is_none());
+    answer.sent.push(unbrowse_learn::slots::Slot { loc: unbrowse_learn::Loc::Query("q".into()), value: "different-value".into() });
+    assert_eq!(with_walk_evidence(reply.clone(), &route, &inputs, &inputs, &answer)["ignored_inputs"], json!(["q"]));
+    answer.url = "https://private-test-value.catalog.example/records".parse().unwrap();
+    assert!(with_walk_evidence(reply, &route, &inputs, &inputs, &answer).get("answer_origin").is_none());
     let _ = std::fs::remove_dir_all(&home);
 }
 
