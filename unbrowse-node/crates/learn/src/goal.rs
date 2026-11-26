@@ -91,6 +91,8 @@ pub fn fields(goal: &str) -> Vec<Field> {
 pub fn wants_one(goal: &str) -> bool {
     let words: Vec<String> = goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
     let lists = ["search", "list", "find", "browse", "compare", "show", "all", "every", "each"];
+    let shows_one_release = words.iter().any(|word| word == "show")
+        && fields(goal).iter().any(|field| field.shape == Shape::ReleaseVersion && matches!(field.word.as_str(), "version" | "tag"));
     // A goal that asks for several of something names it up front (`flights from Singapore to Tokyo`), even where the
     // caller left out a list's verb. It was read as a goal for one thing, so the page's own last piece
     // (`showfarefirst` at `/flights/showfarefirst`) was taken for the thing it names and the streamed answer rejected
@@ -104,7 +106,7 @@ pub fn wants_one(goal: &str) -> bool {
             && w.chars().any(|c| c.is_alphabetic())
     };
     let head = words.iter().find(|w| !lead.contains(&w.as_str()));
-    !words.iter().any(|w| lists.contains(&w.as_str())) && !head.is_some_and(|w| plural(w))
+    !words.iter().any(|w| lists.contains(&w.as_str()) && !(w == "show" && shows_one_release)) && !head.is_some_and(|w| plural(w))
 }
 
 /// The shape a field's word names. The word, not a site: what a price, a link or a date looks like is the same
@@ -463,7 +465,7 @@ fn page_shows_release(title: &str, text: &str) -> bool {
         if line.split_once(char::is_whitespace).is_some_and(|(subject, rest)| subject.eq_ignore_ascii_case(name) && labelled_release(rest)) {
             return true;
         }
-        if ["supported tags", "supported releases"].iter().any(|heading| line.get(..heading.len()).is_some_and(|start| start.eq_ignore_ascii_case(heading))) {
+        if primary_tag_heading(line, name) {
             tag_lines = 3;
             return false;
         }
@@ -474,6 +476,16 @@ fn page_shows_release(title: &str, text: &str) -> bool {
         tag_lines -= 1;
         let mut tags = line.split(',').map(str::trim);
         tags.next().is_some_and(release_version_token) && tags.any(|tag| tag.eq_ignore_ascii_case("latest"))
+    })
+}
+
+fn primary_tag_heading(line: &str, name: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    ["supported tags", "supported releases"].iter().any(|heading| {
+        line.strip_prefix(*heading).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(" and respective")
+                || rest.strip_prefix(" for ").is_some_and(|subject| subject.eq_ignore_ascii_case(name))
+        })
     })
 }
 
@@ -802,6 +814,14 @@ mod tests {
     }
 
     #[test]
+    fn showing_one_release_is_a_single_record_read() {
+        assert!(wants_one("show the latest published version of widget"));
+        assert!(!wants_one("show all published versions of widget"));
+        assert!(!wants_one("show the latest tags for images"));
+        assert!(!wants_one("show me the product listings"));
+    }
+
+    #[test]
     fn a_release_read_distinguishes_a_page_date_from_a_published_version() {
         let asked = fields("latest published version of the example package");
         for date in ["2026.11.26", "26.11.2026", "11.26.2026"] {
@@ -820,10 +840,10 @@ mod tests {
     #[test]
     fn a_release_read_requires_the_packages_own_version_on_a_rendered_page() {
         let ask = fields("latest published version of widget");
-        for text in ["No Widget releases have been published. Requires Python 3.11.2.", "No Widget releases have been published\nBuild dependencies\nPython\nLatest version: 3.11.2", "Examples\nInstall widget 2.33.0\nUpdated instructions for 2.34.2", "Changelog\n2.33.0\n2.32.0"] {
+        for text in ["No Widget releases have been published. Requires Python 3.11.2.", "No Widget releases have been published\nBuild dependencies\nPython\nLatest version: 3.11.2", "No Widget releases have been published\nSupported tags for Python\n3.11.2, latest", "Examples\nInstall widget 2.33.0\nUpdated instructions for 2.34.2", "Changelog\n2.33.0\n2.32.0"] {
             assert!(!page_holding(&serde_json::json!({"title":"Widget", "text":text}), &ask, &[]).has_shapes(), "{text}");
         }
-        for text in ["Widget 2.34.2\nRequires Python 3.11.2", "Supported tags\n2.34.2\n,\nstable\n,\nlatest", "Details\nWidget latest version: 2.34.2"] {
+        for text in ["Widget 2.34.2\nRequires Python 3.11.2", "Supported tags\n2.34.2\n,\nstable\n,\nlatest", "Supported tags for Widget\n2.34.2, latest", "Details\nWidget latest version: 2.34.2"] {
             assert!(page_holding(&serde_json::json!({"title":"Widget | Registry", "text":text}), &ask, &[]).has_shapes(), "{text}");
         }
     }

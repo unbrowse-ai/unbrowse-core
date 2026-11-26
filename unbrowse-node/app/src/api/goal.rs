@@ -1163,8 +1163,9 @@ pub(super) fn said_with_another_value<'a>(routes: &'a [store::Route], goal: &str
 pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
     use unbrowse_learn::goal::{self, Shape};
 
+    let read = goal::only_reads(goal);
     let release = goal::fields(goal).iter().any(|field| field.shape == Shape::ReleaseVersion);
-    let reads = if release { release_read(goal) } else { goal::only_reads(goal) };
+    let reads = if release { release_read(goal) } else { read };
     if !reads {
         return Vec::new();
     }
@@ -1175,15 +1176,27 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
         .filter(|r| !r.write && r.fetched.is_none() && !r.judged.named && fits(r, url))
         .filter(|r| !release || page.as_ref().is_some_and(|page| url::Url::parse(&r.root).is_ok_and(|root| &root == page)))
         .filter_map(|r| {
-            let document = release && r.graph.steps.last().is_some_and(|step| step.reads_page
-                && step.url.split_once('?').map(|(_, query)| query) == page.as_ref().and_then(url::Url::query))
-                && calls_the_page_itself(r, url);
-            let shared = if release { 0 } else { goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count() };
+            let step = r.graph.steps.last();
+            let document = release && step.zip(page.as_ref()).is_some_and(|(step, page)| reads_document_at(step, page));
+            if release && step.is_some_and(|step| step.reads_page) && !document {
+                return None;
+            }
+            let shared = if read { goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count() } else { 0 };
             (document || shared > 0).then_some(((document, shared), r))
         })
         .collect();
     found.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
     found.into_iter().map(|(_, r)| r).collect()
+}
+
+/// A document's GET must account for every requested query pair and send no extra ones.
+fn reads_document_at(step: &unbrowse_learn::Step, page: &url::Url) -> bool {
+    let query_count = step.url.split_once('?').map_or(0, |(_, query)| url::form_urlencoded::parse(query.as_bytes()).count());
+    step.reads_page
+        && step.method == "GET"
+        && step.url.split_once("://").is_some_and(|(scheme, _)| scheme == page.scheme())
+        && query_count == page.query_pairs().count()
+        && call_inputs(step, page).is_some()
 }
 
 /// A release document can answer an explicit read or a noun phrase beginning with the release qualifier.
@@ -1769,7 +1782,7 @@ pub(super) fn route_can_reuse_for_url(route: &store::Route, url: &str) -> bool {
     let has_query_value = unbrowse_learn::trace::asked_pairs(&page).iter().any(|(_, v)| !v.is_empty());
     !has_query_value || !route.inputs.is_empty()
         || (!route.write && url::Url::parse(&route.root).is_ok_and(|root| root == page)
-            && route.graph.steps.last().is_some_and(|step| step.reads_page && step.method == "GET" && url::Url::parse(&step.url).is_ok_and(|sent| sent == page)))
+            && route.graph.steps.last().is_some_and(|step| reads_document_at(step, &page)))
 }
 
 /// What a plain request for `url` says (`learn::learn_plain`): a route when the page answers with data itself.
