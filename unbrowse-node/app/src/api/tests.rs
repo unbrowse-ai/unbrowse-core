@@ -1547,10 +1547,9 @@ fn a_first_call_behind_the_reply_that_didnt_answer_keeps_the_route_from_serving_
     // exposed it asked for "stories on the front page", no read word in it, and its reply waited for the call.
     let mut front = route("front", "news.example", "stories on the front page", &[]);
     assert!(!unbrowse_learn::goal::only_reads(&front.what), "the goal names no read word");
-    assert!(goal::takes_the_walks_answer(&front, &HashMap::new()), "its call writes nothing");
-    assert!(!goal::takes_the_walks_answer(&front, &HashMap::from([("warehouse".into(), "east".into())])), "the route must send the explicit filter");
+    assert!(goal::takes_the_walks_answer(&front), "its call writes nothing");
     front.write = true;
-    assert!(!goal::takes_the_walks_answer(&front, &HashMap::new()), "a call that writes is made");
+    assert!(!goal::takes_the_walks_answer(&front), "a call that writes is made");
     let _ = std::fs::remove_dir_all(&home);
 }
 

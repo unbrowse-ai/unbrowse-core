@@ -19,6 +19,8 @@ python3 -I scripts/memory.py --scope work remember
 
 Send the request on stdin. If using a file, protect it with owner-only permissions and discard it after import. Keep only fields the user wants remembered. Use nonsecret labels, goals and source parameters. Use names from the route for the inputs to your read. Put credentials in the node's own authentication flow. Ask the original route for the selected response fields when necessary.
 
+If a route marks an input secret, the helper only accepts a root source URL. A stored URL path could carry the input's value. When a keyed record is missing a selected detail, the checkpoint retains the key and marks coverage partial.
+
 For a shared route (`how: network`), call `unbrowse_inspect` with the reply's `entry.id` as `route_id` and include its JSON as `inspection`. This reads the body held on your node and checks which entry and content produced the answer. If that body is unavailable, report that the result couldn't be saved with a route reference.
 
 ```json

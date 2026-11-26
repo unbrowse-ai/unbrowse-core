@@ -65,10 +65,23 @@ pub struct Confirmation {
 }
 
 /// Data and the actual captured response that supplied it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WalkedAnswer {
     pub data: serde_json::Value,
     pub url: url::Url,
+    pub sent: Vec<unbrowse_learn::slots::Slot>,
+}
+
+impl std::fmt::Debug for WalkedAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalkedAnswer").finish_non_exhaustive()
+    }
+}
+
+impl WalkedAnswer {
+    fn from_exchange(data: serde_json::Value, exchange: &Exchange) -> Self {
+        Self { data, url: exchange.url.clone(), sent: unbrowse_learn::slots::slots(exchange) }
+    }
 }
 
 /// Whether `route` stands on one sighting: the site has not yet been seen to answer it for a second value (no word
@@ -105,7 +118,7 @@ pub fn walks_answer(route: &Route, trace: &Trace, given: &HashMap<String, String
     let j = its_call(route, trace)?;
     let exchange = &trace.exchanges[j];
     let data = as_the_route_reads(route, exchange, &asked_of(route, given))?;
-    Some(WalkedAnswer { data, url: exchange.url.clone() })
+    Some(WalkedAnswer::from_exchange(data, exchange))
 }
 
 /// The call of `trace` that is `route`'s target, answered: the last request the step would send, with a 2xx reply.
@@ -786,7 +799,7 @@ fn the_whole(data: Option<serde_json::Value>, cut: Option<&crate::run::Truncated
 fn the_browsers_answer(earlier: Option<&Trace>, first: &Route, learned: &Route, second: &Trace, given: &HashMap<String, String>) -> Option<WalkedAnswer> {
     let own = its_call(learned, second).and_then(|j| Some((j, as_the_route_reads(learned, &second.exchanges[j], &asked_of(learned, &HashMap::new()))?)));
     let beside = walks_call(earlier, first, second, given).and_then(|j| Some((j, as_the_route_reads(first, &second.exchanges[j], &asked_of(first, given))?)));
-    let observed = |(j, data): &(usize, serde_json::Value)| WalkedAnswer { data: data.clone(), url: second.exchanges[*j].url.clone() };
+    let observed = |(j, data): &(usize, serde_json::Value)| WalkedAnswer::from_exchange(data.clone(), &second.exchanges[*j]);
     // The call the ask was for held records on its first walk and holds none now: the walk found nothing, and that
     // call's own answer says so, whatever else the walk learned (a page's shell says nothing of the search).
     if let Some(answer) = beside.as_ref().filter(|_| sighting_found_nothing(earlier, first, second, given)) {

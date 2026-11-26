@@ -135,6 +135,8 @@ class UnbrowseMemorySkill(unittest.TestCase):
         add_secret(aliased)
         aliased["source"]["inputs"] = {"lookup": aliased["source"]["inputs"]["pin"]}
         self.assertIn("could be an alias for a secret input", self.cli("remember", request=aliased, succeeds=False)["error"])
+        aliased["source"].update(inputs={}, url="https://example.com/issues/test-only-canary")
+        self.assertIn("secret route input in its path", self.cli("remember", request=aliased, succeeds=False)["error"])
         self.assertNotIn(b"test-only-canary", (Path(self.tmp.name) / "work.sqlite3").read_bytes())
         reject(lambda r: r.update(fields=["/accessToken"]), "credential field")
         reject(lambda r: r["source"].update(url="https://example.com/issues?accessToken=canary"), "credential parameter")
@@ -291,6 +293,20 @@ class UnbrowseMemorySkill(unittest.TestCase):
         linked = self.cli("graph", "order-product")
         self.assertEqual(linked["records"][0]["status"], "linked")
         self.assertEqual(linked["coverage"], "partial")
+
+    def test_collection_keeps_keys_when_selected_details_are_missing(self):
+        orders, products, rule = self.graph_views()
+        self.cli("remember", request=orders)
+        self.cli("link", request=rule)
+        products["fields"] = ["/recalled"]
+        products["reply"]["result"]["data"]["items"][0].pop("recalled")
+        products["reply"]["result"]["data"]["items"].append({"id": 92, "recalled": True})
+        recorded = self.cli("remember", request=products)["observation_id"]
+        data = self.cli("get", recorded)
+        self.assertEqual(data["response_coverage"], "partial")
+        self.assertEqual([(r["key"], r["fields"]) for r in data["records"]], [(91, {}), (92, {"/recalled": True})])
+        graph = self.cli("graph", "order-product")
+        self.assertEqual((graph["coverage"], graph["records"][0]["status"]), ("partial", "linked"))
 
     def test_codex_bundle_installs_memory_and_discovers_it_from_the_main_skill(self):
         home = Path(self.tmp.name) / "home"

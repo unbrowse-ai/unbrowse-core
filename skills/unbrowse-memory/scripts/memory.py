@@ -145,6 +145,8 @@ def source_for(source, input_flags=None):
         check_input(key)
         require(not sensitive_name(key) and isinstance(value, str), "only nonsecret string inputs may be kept")
         clean_value(value)
+    require(not secret_inputs or parsed.path in ("", "/"),
+            "the source URL could carry a secret route input in its path")
 
     source_fields = source.get("fields", [])
     require(isinstance(source_fields, list) and len(source_fields) <= MAX_FIELDS, "invalid requested fields")
@@ -248,7 +250,7 @@ def project(data, binding):
             value = select(row, path)
             if value is not MISSING:
                 fields[path] = clean_value(value)
-        require(fields, "a record has none of the selected fields")
+        require(fields or binding["key"] is not None, "the response contains none of the selected fields")
         records[identifier] = fields
         locations[identifier] = binding["rows"] if binding["key"] is None else f'{binding["rows"]}/{index}'
     require(len(encoded(records)) <= MAX_SNAPSHOT, "selected response exceeds the checkpoint budget")
@@ -302,7 +304,8 @@ def remember(db, request):
             "supply expected as null for a new view or its current observation ID")
     binding, result, api_origin = binding_for(request, request["reply"])
     records, locations = project(result["data"], binding)
-    partial = bool(result.get("more") or (binding["key"] is not None and result.get("browser") is True))
+    partial = bool(result.get("more") or (binding["key"] is not None and result.get("browser") is True)
+                   or any(len(values) < len(binding["fields"]) for values in records.values()))
     with db:
         db.execute("BEGIN IMMEDIATE")
         now = datetime.now(timezone.utc)
