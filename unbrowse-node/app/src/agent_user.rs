@@ -317,6 +317,19 @@ pub fn run_windows_script() -> String {
     )
 }
 
+pub fn windows_launch_command() -> std::process::Command {
+    let mut command = std::process::Command::new("powershell");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &run_windows_script()]);
+    command.stdin(std::process::Stdio::piped());
+    command
+}
+
+pub fn write_windows_launch_input(mut pipe: impl std::io::Write, password: &[u8], program: &[String]) -> std::io::Result<()> {
+    pipe.write_all(password)?;
+    pipe.write_all(b"\n")?;
+    writeln!(pipe, "{}", run_windows_payload(program))
+}
+
 /// What the agent user must never read: the node's folder and the secrets in it.
 pub fn owner_secrets(data: &Path) -> Vec<PathBuf> {
     let mut paths = vec![data.to_path_buf()];
@@ -573,12 +586,24 @@ mod tests {
     #[test]
     fn a_long_windows_agent_command_fits_the_logon_api() {
         let program = ["powershell".into(), "-Command".into(), "Write-Output 'still one argument'; ".repeat(120)];
-        let payload = run_windows_payload(&program);
-        let script = run_windows_script();
+        let command = windows_launch_command();
+        assert_eq!(command.get_program(), "powershell");
+        let parts: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(&parts[..3], ["-NoProfile", "-NonInteractive", "-Command"]);
+        let script = parts[3];
+        let mut input = Vec::new();
+        write_windows_launch_input(&mut input, b"test-password", &program).unwrap();
+        let input = String::from_utf8(input).unwrap();
+        let mut lines = input.lines();
+        assert_eq!(lines.next(), Some("test-password"));
+        let payload = lines.next().unwrap();
+        assert_eq!(payload, run_windows_payload(&program));
+        assert_eq!(lines.next(), None);
+        assert!(input.ends_with('\n'));
         let args = script.split("$i.Arguments = '").nth(1).unwrap().split('\'').next().unwrap();
         let wide = "powershell.exe ".encode_utf16().count() + args.encode_utf16().count();
         assert!(wide < 1024, "CreateProcessWithLogonW accepts up to 1024 characters, got {wide}");
-        assert!(payload.len() > 1024 && !script.contains(&payload));
+        assert!(payload.len() > 1024 && !script.contains(payload));
         assert!(script.contains("$r.StandardInput.BaseStream") && script.contains("[Text.Encoding]::ASCII.GetBytes($payload + [char]10)"));
     }
 

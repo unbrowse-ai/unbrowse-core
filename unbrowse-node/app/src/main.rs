@@ -2726,17 +2726,9 @@ fn agent_user_run(program: &[String]) -> i32 {
                 return 1;
             }
         };
-        let payload = agent_user::run_windows_payload(program);
-        let child = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &agent_user::run_windows_script()])
-            .stdin(std::process::Stdio::piped())
-            .spawn();
-        child.and_then(|mut c| {
-            use std::io::Write;
-            if let Some(mut pipe) = c.stdin.take() {
-                pipe.write_all(&password)?;
-                pipe.write_all(b"\n")?;
-                writeln!(pipe, "{payload}")?;
+        agent_user::windows_launch_command().spawn().and_then(|mut c| {
+            if let Some(pipe) = c.stdin.take() {
+                agent_user::write_windows_launch_input(pipe, &password, program)?;
             }
             c.wait()
         })
