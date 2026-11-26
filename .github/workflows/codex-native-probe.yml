@@ -1,0 +1,85 @@
+name: Native Codex OAuth proof
+
+on:
+  push:
+    branches: [test/native-codex-ci-2026-11-27]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    name: Codex through the CI OAuth broker
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - name: Install Codex 0.172.0
+        run: npm install --silent --no-audit --no-fund --ignore-scripts --prefix "$RUNNER_TEMP/native-codex" @openai/codex@0.172.0
+      - name: Run Codex with a short-lived ChatGPT grant
+        env:
+          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
+          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+        run: |
+          python3 -I - <<'PY'
+          import importlib.util
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import tempfile
+
+          spec = importlib.util.spec_from_file_location('agent_cli', '.github/scripts/agent_cli.py')
+          cli = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(cli)
+          try:
+              access = cli.subscription_access()
+          except cli.Refused as error:
+              raise SystemExit(f'CI OAuth broker did not issue a usable grant. {error}') from None
+          print('CI OAuth broker issued a current ChatGPT plan grant.', flush=True)
+
+          executable = Path(os.environ['RUNNER_TEMP']) / 'native-codex/node_modules/.bin/codex'
+          env = {name: os.environ[name] for name in ('PATH', 'HOME', 'USER', 'LOGNAME') if name in os.environ}
+          env['UNBROWSE_CODEX_PLAN_ACCESS'] = access
+          config = (
+              'model_provider="chatgpt_plan"',
+              'model_providers.chatgpt_plan.name="ChatGPT plan"',
+              'model_providers.chatgpt_plan.base_url="https://api.openai.com/v1"',
+              'model_providers.chatgpt_plan.env_key="UNBROWSE_CODEX_PLAN_ACCESS"',
+              'model_providers.chatgpt_plan.wire_api="responses"',
+              'model_providers.chatgpt_plan.requires_openai_auth=false',
+              'model_providers.chatgpt_plan.supports_websockets=false',
+              'model_reasoning_effort="high"',
+              'web_search="disabled"',
+          )
+          with tempfile.TemporaryDirectory(prefix='unbrowse-native-codex-') as workspace:
+              args = [str(executable), '-a', 'never', 'exec', '--json', '--ephemeral', '--ignore-user-config',
+                      '--skip-git-repo-check', '--disable', 'hooks', '--disable', 'shell_tool', '-s', 'read-only',
+                      '-m', 'gpt-6.2-sol', '-C', workspace]
+              for setting in config:
+                  args.extend(('-c', setting))
+              args.append('Reply with exactly READY. Use no tools.')
+              result = subprocess.run(args, cwd=workspace, env=env, text=True, capture_output=True,
+                                      stdin=subprocess.DEVNULL, timeout=150)
+
+          events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
+          replies = [event['item']['text'].strip() for event in events
+                     if event.get('type') == 'item.completed' and event.get('item', {}).get('type') == 'agent_message']
+          if result.returncode == 0 and 'READY' in replies and any(event['type'] == 'turn.completed' for event in events):
+              print('CODEX_OAUTH_PROOF_OK native=gpt-6.2-sol answer=READY')
+          else:
+              diagnostics = (result.stdout + result.stderr).casefold()
+              for category, markers in (
+                  ('quota refusal', ('usage limit', 'rate limit', 'quota', '429')),
+                  ('authentication refusal', ('unauthorized', 'authentication', '401', '403')),
+                  ('model unavailable', ('model_not_found', 'model does not exist', 'model is not supported')),
+              ):
+                  if any(marker in diagnostics for marker in markers):
+                      raise SystemExit(f'CODEX_OAUTH_PROOF_FAILED {category}')
+              raise SystemExit(f'CODEX_OAUTH_PROOF_FAILED exit={result.returncode} events={[e.get("type") for e in events]}')
+          PY
