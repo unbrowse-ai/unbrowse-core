@@ -132,20 +132,30 @@ def run_guest(scratch, program, args):
     os.execve("/usr/bin/sudo", [*user_switch(home, build), *command], SUDO_ENV)
 
 
-def qa_mcp_config(scratch, port, token):
+def unbrowse_mcp(scratch, port, token, node_home):
     """Make the server command on the trusted side of the boundary."""
     if not NODE_TOKEN.fullmatch(token):
         raise ValueError("the QA node did not produce a valid agent key")
-    home = scratch / "guest"
-    runtime = {
-        "UNBROWSE_HOME": str(home / "node"),
-        "UNBROWSE_NODE": f"http://127.0.0.1:{port}",
-        "UNBROWSE_AGENT_TOKEN": token,
+    return {
+        "command": sys.executable,
+        "args": ["-I", str(Path(__file__).resolve()), "run", str(scratch), "unb", "mcp"],
+        "env": {
+            "UNBROWSE_HOME": str(node_home),
+            "UNBROWSE_NODE": f"http://127.0.0.1:{port}",
+            "UNBROWSE_AGENT_TOKEN": token,
+        },
     }
-    command = ["-I", str(Path(__file__).resolve()), "run", str(scratch)]
+
+
+def qa_mcp_config(scratch, port, token):
+    unbrowse = unbrowse_mcp(scratch, port, token, scratch / "guest/node")
+    qa = {
+        "command": unbrowse["command"],
+        "args": [*unbrowse["args"][:-2], "qa_tools"],
+        "env": {**unbrowse["env"], **qa_runtime(scratch)},
+    }
     return {"mcpServers": {
-        "unbrowse": {"command": sys.executable, "args": [*command, "unb", "mcp"], "env": runtime},
-        "qa": {"command": sys.executable, "args": [*command, "qa_tools"], "env": {**runtime, **qa_runtime(scratch)}},
+        "unbrowse": unbrowse, "qa": qa,
     }}
 
 
@@ -160,11 +170,15 @@ def qa_runtime(scratch):
     }
 
 
+def check_port(port):
+    if not 1024 <= port <= 65533 or port in (7787, 7788):
+        raise ValueError("the QA port must leave room for its devnet and avoid the owner's node")
+
+
 def start_qa(scratch, port, output, sdk_package=None):
     """Run the existing QA bootstrap as the guest and keep its files out of the runner's environment."""
     scratch = checked_scratch(scratch)
-    if not 1024 <= port <= 65533 or port in (7787, 7788):
-        raise ValueError("the QA port must leave room for its devnet and avoid the owner's node")
+    check_port(port)
     kit = scratch / "kit"
     kit.mkdir(mode=0o755)
     sources = Path(__file__).resolve().parent
@@ -218,6 +232,40 @@ def start_qa(scratch, port, output, sdk_package=None):
 
 def owner_only(path, flags):
     return os.open(path, flags, 0o600)
+
+
+def start_gate(scratch, port, output):
+    """Start a bank scratch node and construct its model-facing MCP config on the runner."""
+    scratch = checked_scratch(scratch)
+    check_port(port)
+    kit = scratch / "kit"
+    kit.mkdir(mode=0o755, exist_ok=True)
+    bootstrap = kit / "scratch-node.sh"
+    if not bootstrap.exists():
+        source = Path(__file__).resolve().parents[2] / "test-banks/popular-sites/scratch-node.sh"
+        shutil.copyfile(source, bootstrap)
+        bootstrap.chmod(0o644)
+        (scratch / "debug").symlink_to(scratch / "build", target_is_directory=True)
+    node = shutil.which("node")
+    if not node:
+        raise ValueError("the gate needs Node.js for its signing sandbox")
+    home = scratch / "guest"
+    folder = home / f"gate-{port}"
+    switch = user_switch(home, scratch / "build", {
+        "PORT": str(port),
+        "NODE": str(scratch / "debug/unbrowse-node"),
+        "BROWSER_PROGRAM": str(scratch / "build/agent-browser"),
+        "SIGNING_PROGRAM": str(Path(node).resolve()),
+    })
+    log = scratch / f"gate-{port}.log"
+    with open(log, "xb", opener=owner_only) as evidence:
+        subprocess.run([*switch, "/bin/sh", str(bootstrap), str(folder)],
+                       cwd=scratch, env=SUDO_ENV, stdout=evidence, stderr=evidence, check=True, timeout=820)
+    token = subprocess.check_output([*switch, "/usr/bin/head", "-c", "64", str(folder / "token")],
+                                    cwd=scratch, env=SUDO_ENV, text=True, timeout=10).strip()
+    config = {"mcpServers": {"unbrowse": unbrowse_mcp(scratch, port, token, folder / "home/node")}}
+    with open(output, "x", opener=owner_only) as path:
+        json.dump(config, path)
 
 
 def take_artifact(directory, member, destination):
@@ -292,6 +340,10 @@ def main():
     starting.add_argument("port", type=int)
     starting.add_argument("mcp_config", type=Path)
     starting.add_argument("--sdk-package", type=Path)
+    gate = subcommands.add_parser("start-gate")
+    gate.add_argument("scratch", type=Path)
+    gate.add_argument("port", type=int)
+    gate.add_argument("mcp_config", type=Path)
     artifact = subcommands.add_parser("take-artifact")
     artifact.add_argument("directory", type=Path)
     artifact.add_argument("member", choices=("node-build.tar", "pr-npm.tgz"))
@@ -311,6 +363,8 @@ def main():
             run_guest(options.scratch, options.program, options.args)
         elif options.operation == "start-qa":
             print(json.dumps(start_qa(options.scratch, options.port, options.mcp_config, options.sdk_package)))
+        elif options.operation == "start-gate":
+            start_gate(options.scratch, options.port, options.mcp_config)
         elif options.operation == "take-artifact":
             take_artifact(options.directory, options.member, options.destination)
         elif options.operation == "copy-picture":
