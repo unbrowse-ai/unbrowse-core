@@ -90,18 +90,6 @@ class PoolState(unittest.TestCase):
 
 
 class Place(unittest.TestCase):
-    def test_subscription_jobs_queue_only_on_runners_with_their_own_sign_in(self):
-        requests = [("qa1", "mac"), ("qa2", "mac")]
-        labels = MAC + [pj.SUBSCRIPTION_LABEL]
-        placed, _ = pj.place_subscription(requests, {"mac": MAC}, {"mac": (0, "")},
-                                          False, runners(("online", True, labels)), REPO)
-        self.assertEqual(placed, {"qa1": labels, "qa2": labels})
-        with self.assertRaisesRegex(ValueError, "no online mac runner"):
-            pj.place_subscription(requests, {"mac": MAC}, {"mac": (1, "")},
-                                  False, runners(("online", False, MAC)), REPO)
-        with self.assertRaisesRegex(ValueError, "a fork"):
-            pj.place_subscription(requests, {"mac": MAC}, {}, True, None, REPO)
-
     def test_one_free_mac_takes_the_first_job_asked_and_the_rest_go_to_blacksmith(self):
         placed, _ = pj.place([("qa", "mac"), ("check", "mac"), ("slice", "mac")], {"mac": MAC}, {"mac": (1, "")}, False)
         self.assertEqual(placed, {"qa": MAC, "check": pj.FALLBACK["mac"], "slice": pj.FALLBACK["mac"]})

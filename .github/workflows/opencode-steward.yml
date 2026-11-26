@@ -74,7 +74,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
-          SUBSCRIPTION_JOBS: fix
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
         run: python3 -I .github/scripts/place_jobs.py fix=linux
 
@@ -238,13 +237,14 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/opencode-home
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENCODE_CHATGPT_SESSION: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_SESSION || '' }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           # The CLI the switch names, through agent_cli.py, as every model step asks: on claude the pinned Claude Code CLI
           # with these flags as they are; on opencode the same flags carried over. The agent reads anywhere in the
           # checkout, edits only under pr/, runs no shell, fetches nothing and reads no .env.
-          perl -e 'alarm shift; exec @ARGV' 2100 python3 -I .github/scripts/agent_cli.py \
+          timeout 35m python3 -I .github/scripts/agent_cli.py \
             -p "Read pr/.autofix/run.md and do what it asks, as your instructions say." \
             --append-system-prompt "$(awk 'NR==1 && /^---$/ {f=1; next} f && /^---$/ {f=0; next} !f' .github/opencode/agents/steward.md)" \
             --output-format stream-json --verbose --strict-mcp-config --setting-sources project --no-session-persistence \

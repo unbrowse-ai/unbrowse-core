@@ -59,7 +59,6 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import pwd
 import shutil
 import subprocess
 import sys
@@ -71,7 +70,6 @@ BILLED_TOKENS_DEFAULT = 2_000_000
 # 2026 QA ran on a flash model nobody had chosen for it).
 DEFAULT_MODEL = "opencode-go/deepseek-v4-pro"
 SUBSCRIPTION_MODEL = "openai/gpt-6.2-sol#ultrafast-high"
-SUBSCRIPTION_STORE = ".local/state/unbrowse-ci-opencode/data"
 MODEL_KEYS = ("OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
 CLAUDE_FAMILIES = ("claude", "sonnet", "opus", "haiku", "fable")
 
@@ -392,26 +390,33 @@ def announce(lines: list[str]) -> None:
             f.writelines(f"- agent_cli: {line}\n" for line in lines)
 
 
-def subscription_store() -> str:
-    # Some jobs use an isolated HOME for OpenCode configuration. Resolve the runner account's home independently.
-    directory = os.environ.get("OPENCODE_SUBSCRIPTION_DATA_HOME") or os.path.join(
-        pwd.getpwuid(os.getuid()).pw_dir, SUBSCRIPTION_STORE
-    )
-    if not os.path.isabs(directory):
-        raise Refused("the OpenCode ChatGPT data directory must be an absolute path")
-    if not os.path.isfile(os.path.join(directory, "opencode", "opencode.db")):
-        raise Refused("the runner has no OpenCode ChatGPT sign-in in its subscription data directory")
-    return directory
+def subscription_session(raw: str) -> list[dict]:
+    """Only accept an unexpired OpenCode export with its refresh credential removed."""
+    try:
+        accounts = json.loads(raw)
+        if not isinstance(accounts, list) or len(accounts) != 1:
+            raise ValueError
+        account = accounts[0]
+        value = account["value"]
+        if account["active"] is not True or account["integrationID"] != "openai":
+            raise ValueError
+        if value["type"] != "oauth" or not isinstance(value["access"], str) or not value["access"]:
+            raise ValueError
+        if value["refresh"] != "" or not isinstance(value["expires"], int) or value["expires"] <= time.time() * 1000:
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        raise Refused("expected an unexpired, access-only OpenCode ChatGPT session") from None
+    return accounts
 
 
-def run_opencode(args: dict, workspace: str) -> int:
-    subscription = subscription_store() if os.environ.get("AGENT_AUTH") == "chatgpt" else None
+def run_opencode(args: dict, workspace: str, session: list[dict] | None = None) -> int:
+    subscription = tempfile.TemporaryDirectory(prefix="agent-cli-subscription-") if session else None
     model, notes = pick_model(args["model"], os.environ)
     print(f"agent_cli: opencode runs {model}", file=sys.stderr, flush=True)
     announce(notes)
     prompt = args["prompt"] if not args["system"] else f"{args['system']}\n\n{args['prompt']}"
     servers = mcp_servers(args)
-    written = opencode_config(args, servers, model, subscription)
+    written = opencode_config(args, servers, model, subscription.name if subscription else None)
     # A private server (`--standalone`): 2.x otherwise serves every run on the machine from one background service,
     # and a run gets what that service holds.
     argv = ["opencode", "--standalone", "run", "--format", "json", "-m", model, "--archived", prompt]
@@ -421,7 +426,7 @@ def run_opencode(args: dict, workspace: str) -> int:
     env = dict(os.environ)
     env["OPENCODE_CONFIG"] = written
     if subscription:
-        env["XDG_DATA_HOME"] = subscription
+        env["XDG_DATA_HOME"] = subscription.name
     home = None
     if "--strict-mcp-config" in args["passive"]:
         # The Mac runner still discovered the owner's .opencode as project config with a private HOME. That config
@@ -450,6 +455,16 @@ def run_opencode(args: dict, workspace: str) -> int:
         # The child's own words are kept: a run that dies before it says anything — a missing provider, a flag this
         # version doesn't know, a config it rejects — is exactly the run someone has to diagnose. Anything that isn't
         # one of its JSON events goes to our stderr, which the workflow's log keeps.
+        if subscription:
+            # The login material is used only by OpenCode, and never reaches the model or an MCP subprocess.
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=subscription.name) as credentials:
+                json.dump(session, credentials)
+                credentials.flush()
+                imported = subprocess.run(["opencode", "--standalone", "auth", "import", credentials.name],
+                                          cwd=workspace, env=env, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, timeout=30)
+            if imported.returncode:
+                raise Refused("OpenCode did not accept the ChatGPT session")
         lock = first_start_lock(env)
         child = subprocess.Popen(argv, cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                  env=env)
@@ -525,6 +540,8 @@ def run_opencode(args: dict, workspace: str) -> int:
         shutil.rmtree(os.path.dirname(written), ignore_errors=True)
         if home:
             shutil.rmtree(home, ignore_errors=True)
+        if subscription:
+            subscription.cleanup()
     if stopped:
         print(f"agent_cli: stopped at {stopped}", file=sys.stderr, flush=True)
     result = {
@@ -691,6 +708,7 @@ def main(argv: list[str]) -> int:
         announce(notes)
         print(model)
         return 0
+    access_only = os.environ.pop("OPENCODE_CHATGPT_SESSION", "")
     if os.environ.get("AGENT_AUTH") == "chatgpt":
         for key in MODEL_KEYS:
             os.environ.pop(key, None)
@@ -704,7 +722,8 @@ def main(argv: list[str]) -> int:
         print("agent_cli: AGENT_CLI=opencode but no `opencode` on PATH", file=sys.stderr)
         return 127
     try:
-        return run_opencode(args, workspace)
+        session = subscription_session(access_only) if os.environ.get("AGENT_AUTH") == "chatgpt" else None
+        return run_opencode(args, workspace, session)
     except Refused as e:
         print(f"::error::agent_cli: refused: {e}", file=sys.stderr)
         return 2

@@ -34,7 +34,6 @@ from datetime import datetime, timezone
 
 FALLBACK = {"mac": "blacksmith-6vcpu-macos-latest", "linux": "blacksmith-2vcpu-ubuntu-2404"}
 DEFAULT_SLOTS = {"mac": 1, "linux": 4}
-SUBSCRIPTION_LABEL = "opencode-chatgpt"
 MAX_RUNS_READ = 40
 
 
@@ -120,33 +119,6 @@ def place(requests, pools, states, fork):
     return placed, why
 
 
-def place_subscription(requests, pools, states, fork, runner_get, repo):
-    """Only runner accounts with their own OpenCode sign-in can inherit a subscription job."""
-    if not requests:
-        return {}, {}
-    if fork:
-        raise ValueError("a fork cannot run a job using a ChatGPT sign-in")
-    placed, why = {}, {}
-    runners = runner_get(f"/repos/{repo}/actions/runners?per_page=100").get("runners", []) if runner_get else None
-    for job, kind in requests:
-        pool = pools.get(kind)
-        if not pool or "self-hosted" not in {label.lower() for label in pool}:
-            raise ValueError(f"{job}: configure the self-hosted {kind} pool for ChatGPT sign-in")
-        labels = [*pool, SUBSCRIPTION_LABEL]
-        state = states[kind]
-        if runners is not None and not any(
-            runner.get("status") == "online" and
-            _runner_is_pool([label["name"] for label in runner.get("labels", [])], labels)
-            for runner in runners
-        ):
-            raise ValueError(f"{job}: no online {kind} runner has a ChatGPT sign-in")
-        if runners is None and state[0] == 0 and "asleep" in state[1]:
-            raise ValueError(f"{job}: the {kind} runner pool is not accepting jobs")
-        placed[job] = labels
-        why[job] = "a runner with its own OpenCode ChatGPT sign-in"
-    return placed, why
-
-
 def _http(token):
     def get(path):
         req = urllib.request.Request(
@@ -167,11 +139,6 @@ def main(argv, env):
             raise SystemExit(f"usage: place_jobs.py <job>=<mac|linux> ...  (got {arg!r})")
         requests.append((job, kind))
     fork = env.get("FORK", "false") == "true"
-    subscribed = set(env.get("SUBSCRIPTION_JOBS", "").split()) if env.get("AGENT_AUTH") == "chatgpt" else set()
-    # The subscription account is provisioned on the Mac pool. Linux-preferred model jobs use portable
-    # scripts and the same pinned OpenCode CLI, so they can run there with the Mac-only QA jobs.
-    subscription_requests = [(job, "mac") for job, _ in requests if job in subscribed]
-    usual_requests = [(job, kind) for job, kind in requests if job not in subscribed]
     pools, states = {}, {}
     try:
         pools = {"mac": _labels(env.get("MAC_POOL", "")),
@@ -180,7 +147,7 @@ def main(argv, env):
         get = _http(env["GH_TOKEN"])
         runner_get = _http(env["RUNNER_READ_TOKEN"]) if env.get("RUNNER_READ_TOKEN") else None
         now = datetime.now(timezone.utc)
-        for kind in sorted({k for _, k in usual_requests + subscription_requests}):
+        for kind in sorted({k for _, k in requests}):
             if pools.get(kind) is None or fork:
                 states[kind] = (0, "not read")
                 continue
@@ -188,18 +155,9 @@ def main(argv, env):
             states[kind] = pool_state(pools[kind], get, repo, this_run, now, runner_get, slots,
                                       float(env.get("STALE_MINUTES", "10")))
     except Exception as error:  # noqa: BLE001: anything unread sends the job to Blacksmith, said in the summary
-        if subscription_requests:
-            raise SystemExit(f"Cannot place a ChatGPT subscription job: {error}") from error
         print(f"::warning::Could not read the local runners ({type(error).__name__}: {error}); every job goes to Blacksmith")
         pools, states = {}, {}
-    placed, why = place(usual_requests, pools, states, fork)
-    if subscription_requests:
-        try:
-            subscription, reasons = place_subscription(subscription_requests, pools, states, fork, runner_get, repo)
-        except ValueError as error:
-            raise SystemExit(str(error)) from error
-        placed.update(subscription)
-        why.update(reasons)
+    placed, why = place(requests, pools, states, fork)
     out = env.get("GITHUB_OUTPUT")
     lines = [f"{job}={json.dumps(placed[job])}" for job, _ in requests]
     if out:
