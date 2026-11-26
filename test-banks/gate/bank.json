@@ -54,15 +54,15 @@
   {
    "id": "u6:patent-analyst-1",
    "source": "unbrowse6",
-   "url": "https://patents.google.com/",
+   "url": "https://patents.google.com/?q=cyclonic+separation&assignee=Dyson&country=US&status=GRANT&after=grant:20200101",
    "task": "List 10 granted US patents assigned to 'Dyson' mentioning 'cyclonic separation' since 2020",
    "check": "count>=10:patent_number"
   },
   {
    "id": "u6:airline-revenue-4",
    "source": "unbrowse6",
-   "url": "https://www.flightradar24.com/",
-   "task": "Current live status of flight SQ321 (Singapore–London): scheduled, en route or landed, and its departure time",
+   "url": "https://www.flightradar24.com/data/flights/sq321",
+   "task": "Current live status of flight SQ321 (London Heathrow to Singapore): scheduled, en route or landed, and its departure time",
    "check": "regex:(?i)en route|landed|scheduled"
   },
   {
