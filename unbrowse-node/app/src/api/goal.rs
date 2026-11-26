@@ -489,6 +489,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     first_call_behind(node, a, &route, &inputs, &body.fields, &url, &subject);
                     break Ok((route, BY_THE_WALK, r));
                 }
+                #[cfg(test)]
+                walk_call_tests::drop_if_marked(&url, &route.id);
                 let mut called = do_call_as_seen(node, a, route.id.clone(), inputs.clone(), body.fields.clone(), Some(route.write)).await;
                 if came_back_empty(&called, &route, &url) && !learn::own_asks::held_at(learn::own_asks::Ask::Again, "api::goal::came_back_empty") {
                     called = do_call_as_seen(node, a, route.id.clone(), inputs, body.fields.clone(), Some(route.write)).await;
@@ -673,30 +675,6 @@ fn walk_call_failed(status: StatusCode, e: String, route: &store::Route) -> Stri
         return e;
     }
     format!("the walk kept a {} route for {}, but the node could not find it when it tried to answer. Ask for the page again or drive it with unbrowse_browse.", route.method, route.site)
-}
-
-#[cfg(test)]
-mod walk_call_tests {
-    use super::*;
-
-    /// Explain the missing route with its method and site and keep any other call error.
-    #[test]
-    fn a_walks_call_that_is_gone_is_said_of_the_page() {
-        let route: store::Route = serde_json::from_value(json!({
-            "id": "13783ce17916d15e", "site": "mastodon.social", "what": "search Mastodon posts and people", "method": "GET",
-            "path": "/api/v2/search?private=sample-private-value", "root": "https://mastodon.social/search?q=linux", "inputs": [],
-            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1, "graph": { "provisional": false, "steps": [] }
-        }))
-        .unwrap();
-        let said = walk_call_failed(StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into(), &route);
-        assert!(!said.contains("no such route"), "{said}");
-        assert!(said.contains("GET route for mastodon.social") && said.contains("Ask for the page again"), "{said}");
-        assert!(!said.contains("sample-private-value"), "{said}");
-        let missing_card = "the named payment card is missing";
-        assert_eq!(walk_call_failed(StatusCode::NOT_FOUND, missing_card.into(), &route), missing_card);
-        let other = walk_call_failed(StatusCode::BAD_GATEWAY, "step 1 answered 403".into(), &route);
-        assert_eq!(other, "step 1 answered 403");
-    }
 }
 
 /// Whether a read is worth one more call before anything else is tried: a page's own state sometimes ships without its
@@ -2045,3 +2023,38 @@ pub(crate) mod slow {
 #[cfg(test)]
 #[path = "goal_cov_tests.rs"]
 mod goal_cov_tests;
+
+#[cfg(test)]
+pub(super) mod walk_call_tests {
+    use super::*;
+
+    pub(crate) static LOST_ROUTE_URL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    pub(super) fn drop_if_marked(url: &str, route_id: &str) {
+        let mut marked = LOST_ROUTE_URL.locked();
+        if marked.as_deref() == Some(url) {
+            marked.take();
+            drop(marked);
+            store::delete_route(route_id).expect("the fixture deletes the route the node just kept");
+        }
+    }
+
+    /// Explain the missing route with its method and site and keep any other call error.
+    #[test]
+    fn a_walks_call_that_is_gone_is_said_of_the_page() {
+        let route: store::Route = serde_json::from_value(json!({
+            "id": "13783ce17916d15e", "site": "mastodon.social", "what": "search Mastodon posts and people", "method": "GET",
+            "path": "/api/v2/search?private=sample-private-value", "root": "https://mastodon.social/search?q=linux", "inputs": [],
+            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1, "graph": { "provisional": false, "steps": [] }
+        }))
+        .unwrap();
+        let said = walk_call_failed(StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into(), &route);
+        assert!(!said.contains("no such route"), "{said}");
+        assert!(said.contains("GET route for mastodon.social") && said.contains("Ask for the page again"), "{said}");
+        assert!(!said.contains("sample-private-value"), "{said}");
+        let missing_card = "the named payment card is missing";
+        assert_eq!(walk_call_failed(StatusCode::NOT_FOUND, missing_card.into(), &route), missing_card);
+        let other = walk_call_failed(StatusCode::BAD_GATEWAY, "step 1 answered 403".into(), &route);
+        assert_eq!(other, "step 1 answered 403");
+    }
+}
