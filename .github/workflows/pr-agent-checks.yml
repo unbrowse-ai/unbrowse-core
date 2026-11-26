@@ -52,7 +52,7 @@ permissions: {}
 env:
   AGENT_CLI: ${{ vars.AGENT_CLI }}
   AGENT_MODEL: ${{ vars.AGENT_MODEL }}
-  AGENT_AUTH: ${{ vars.AGENT_AUTH }}
+  AGENT_AUTH: ${{ vars.AGENT_AUTH == 'chatgpt' && 'chatgpt' || vars.AGENT_AUTH }}
 
 jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
@@ -315,10 +315,11 @@ jobs:
         if: matrix.choice
         continue-on-error: true
         env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          OPENCODE_CHATGPT_SESSION: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_SESSION || '' }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
+          OPENCODE_CHATGPT_RELAY_URL: ${{ vars.OPENCODE_CHATGPT_RELAY_URL }}
+          OPENCODE_CHATGPT_RELAY_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_RELAY_KEY || '' }}
+          ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
           cli="$GITHUB_WORKSPACE/.github/scripts/agent_cli.py"
           out="$RUNNER_TEMP/tool-choice"
@@ -348,10 +349,11 @@ jobs:
       - name: QA
         id: claude
         env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          OPENCODE_CHATGPT_SESSION: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_SESSION || '' }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
+          OPENCODE_CHATGPT_RELAY_URL: ${{ vars.OPENCODE_CHATGPT_RELAY_URL }}
+          OPENCODE_CHATGPT_RELAY_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_RELAY_KEY || '' }}
+          ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
           PROMPT: 'Read .github/qa/checklist.md and do what it says. CHECKS: ${{ matrix.checks }}. VAULT_READY: ${{ env.VAULT_READY }}. SHOTS: ${{ github.workspace }}/qa-shots. WORK: ${{ github.workspace }}/qa-work. FIXTURES: ${{ env.QA_FIXTURES }}'
         run: |
           echo "execution_file=$RUNNER_TEMP/qa-execution.jsonl" >> "$GITHUB_OUTPUT"
@@ -450,6 +452,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the subscription relay
+        if: vars.AGENT_AUTH == 'chatgpt'
+        env:
+          OPENCODE_CHATGPT_RELAY_URL: ${{ vars.OPENCODE_CHATGPT_RELAY_URL }}
+          OPENCODE_CHATGPT_RELAY_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_RELAY_KEY || '' }}
+        run: python3 -I .github/scripts/agent_cli.py --check-subscription
       # As in qa.yml: when a run on staging with the same skills, queries, scripts, CLI and workflows already passed,
       # its pass is kept as an empty cache entry under their hash, and the sessions are not run again here. Looked up,
       # never saved: nothing a pull request did is remembered, so a pull request that changes a skill asks the model
@@ -509,10 +517,11 @@ jobs:
         if: steps.passed.outputs.cache-hit != 'true'
         continue-on-error: true
         env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          OPENCODE_CHATGPT_SESSION: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_SESSION || '' }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
+          OPENCODE_CHATGPT_RELAY_URL: ${{ vars.OPENCODE_CHATGPT_RELAY_URL }}
+          OPENCODE_CHATGPT_RELAY_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_RELAY_KEY || '' }}
+          ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
           cli="$GITHUB_WORKSPACE/.github/scripts/agent_cli.py"
           out="$RUNNER_TEMP/skill-runs"
@@ -624,10 +633,11 @@ jobs:
         run: sh test-banks/gate/start-rounds.sh "$GATE/runs" n 17810
       - name: The clients
         env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          OPENCODE_CHATGPT_SESSION: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_SESSION || '' }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
+          OPENCODE_CHATGPT_RELAY_URL: ${{ vars.OPENCODE_CHATGPT_RELAY_URL }}
+          OPENCODE_CHATGPT_RELAY_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_RELAY_KEY || '' }}
+          ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
           # Each node's round: its cold asks one at a time (each learns alone), then its warm asks all at once (each asks a
           # route a cold ask just learned). The nodes run side by side. Lewis, 25 Nov 2026: "make it do cold calls in
@@ -659,10 +669,11 @@ jobs:
           echo "$n answer(s) to judge"
       - name: The judges
         env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          OPENCODE_CHATGPT_SESSION: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_SESSION || '' }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
+          OPENCODE_CHATGPT_RELAY_URL: ${{ vars.OPENCODE_CHATGPT_RELAY_URL }}
+          OPENCODE_CHATGPT_RELAY_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_RELAY_KEY || '' }}
+          ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
           for f in "$GATE/runs/judge"/*.args; do
             [ -e "$f" ] || continue

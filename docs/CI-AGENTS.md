@@ -51,10 +51,17 @@ This includes PR and staging QA, skill triggers, the task bank, Code Review, PR 
 Writes, and SDK polish. The selected ChatGPT account must have Ultrafast access. The model step ignores API keys
 in this mode.
 
-The model step takes a short-lived OpenCode OpenAI OAuth access grant in `OPENCODE_CHATGPT_SESSION`. It rejects
-expired grants and grants with a refresh credential, imports the access grant into a temporary OpenCode store,
-then removes the store at the end of the invocation. Keep the refresh credential on the machine that owns the
-authorization. CI's runner placement stays independent of the model authorization.
+The model steps send requests to an HTTPS relay configured by `OPENCODE_CHATGPT_RELAY_URL`. They authenticate with
+`OPENCODE_CHATGPT_RELAY_KEY`, a GitHub Actions secret limited to the relay's health and inference endpoints. The
+relay accepts streaming requests for GPT-6.2 Sol with High reasoning and Ultrafast. OpenCode rotates the subscription
+login on the relay host. CI only receives the relay key.
+
+Run the relay under a dedicated OS account that the CI runner cannot access. Its state directory and relay key file
+must be private to that account. Sign in using OpenCode's **Sign in with ChatGPT** option with `XDG_DATA_HOME` set to
+`<state>/data` and `XDG_CONFIG_HOME` set to `<state>/config`. Run `subscription_relay.py` with the absolute path to the
+pinned OpenCode CLI and state directory, the relay key file, a loopback port, and the maximum concurrent requests.
+Expose the port through the relay host's HTTPS ingress. Check the authenticated `/health` endpoint before switching
+`AGENT_AUTH` and verify a model job with the subscription active.
 
 ## When each one runs
 

@@ -15,7 +15,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -433,39 +432,31 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertIn({"id": "ultrafast-high", "settings": {"reasoningEffort": "high"},
                            "body": {"service_tier": "ultrafast"}}, variants)
 
-    def test_chatgpt_auth_imports_only_an_access_token_and_removes_its_store(self):
+    def test_chatgpt_uses_the_inference_relay_and_ignores_model_api_keys(self):
         with tempfile.TemporaryDirectory() as directory:
             d = pathlib.Path(directory)
             fake(d, "opencode",
-                 'if [ "$2 $3" = "auth import" ]; then\n'
-                 f'  [ -z "$OPENCODE_CHATGPT_SESSION" ] && test -s "$4" || exit 1\n'
-                 f'  touch "{d / "imported"}"\n'
-                 '  exit 0\n'
-                 'fi\n'
-                 'printf "%s\\n" "$XDG_DATA_HOME" "$OPENCODE_API_KEY$OPENAI_API_KEY" > '
-                 f'"{d / "auth.txt"}"\n'
+                 f'cp "$OPENCODE_CONFIG" "{d / "config.json"}"\n'
+                 'printf "%s\\n" "$OPENAI_API_KEY" "$OPENCODE_API_KEY" "$OPENCODE_CHATGPT_RELAY_KEY" > '
+                 f'"{d / "keys.txt"}"\n'
                  "printf '%s\\n' '{\"type\":\"text\",\"part\":{\"text\":\"ok\"}}'\n")
-            env = self.env(d, AGENT_AUTH="chatgpt", AGENT_CLI="claude", AGENT_MODEL="opencode/wrong",
-                           OPENCODE_CHATGPT_SESSION="", OPENCODE_API_KEY="wrong", OPENAI_API_KEY="wrong")
+            env = self.env(d, AGENT_AUTH="ChatGPT", AGENT_CLI="claude", AGENT_MODEL="opencode/wrong",
+                           OPENCODE_CHATGPT_RELAY_URL="https://relay.example", OPENCODE_CHATGPT_RELAY_KEY="",
+                           OPENCODE_API_KEY="wrong", OPENAI_API_KEY="wrong")
             args = ["-p", "x", "--output-format", "json", "--strict-mcp-config"]
-            result = run(env, args, cwd=d)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("expected an unexpired, access-only", result.stderr)
-            value = {"type": "oauth", "access": "test-only", "refresh": "test-only",
-                     "expires": int(time.time() * 1000) + 60_000}
-            account = {"active": True, "integrationID": "openai", "value": value}
-            env["OPENCODE_CHATGPT_SESSION"] = json.dumps([account])
-            result = run(env, args, cwd=d)
-            self.assertIn("expected an unexpired, access-only", result.stderr)
-            self.assertFalse((d / "imported").exists())
-            value["refresh"] = ""
-            env["OPENCODE_CHATGPT_SESSION"] = json.dumps([account])
+            refused = run(env, args, cwd=d)
+            self.assertEqual(refused.returncode, 2)
+            self.assertIn("set the HTTPS subscription relay origin and its inference key", refused.stderr)
+            self.assertFalse((d / "config.json").exists())
+            env["OPENCODE_CHATGPT_RELAY_KEY"] = "test-relay-key"
+            env["OPENCODE_CHATGPT_RELAY_URL"] = "http://relay.example"
+            self.assertEqual(run(env, args, cwd=d).returncode, 2)
+            env["OPENCODE_CHATGPT_RELAY_URL"] = "https://relay.example"
             result = run(env, args, cwd=d)
             self.assertEqual(result.returncode, 0, result.stderr)
-            store, keys = (d / "auth.txt").read_text().splitlines()
-            self.assertTrue((d / "imported").exists())
-            self.assertEqual(keys, "")
-            self.assertFalse(pathlib.Path(store).exists())
+            self.assertEqual((d / "keys.txt").read_text().splitlines(), ["test-relay-key", "", ""])
+            provider = json.loads((d / "config.json").read_text())["providers"]["openai"]
+            self.assertEqual(provider["settings"]["baseURL"], "https://relay.example/v1")
             self.assertEqual(json.loads(result.stdout)["agent_cli"]["model"], "openai/gpt-6.2-sol#ultrafast-high")
 
     def test_the_system_prompt_reaches_the_model(self):

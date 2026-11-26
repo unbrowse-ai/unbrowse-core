@@ -44,7 +44,7 @@ jobs:
       shards: ${{ inputs.shards || '25' }}
     secrets:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-      OPENCODE_CHATGPT_SESSION: ${{ secrets.OPENCODE_CHATGPT_SESSION }}
+      OPENCODE_CHATGPT_RELAY_KEY: ${{ secrets.OPENCODE_CHATGPT_RELAY_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       CLAUDE_CODE_OAUTH_TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
