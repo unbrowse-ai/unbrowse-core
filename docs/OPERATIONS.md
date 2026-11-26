@@ -164,12 +164,16 @@ To prove the keys sign in a repository or environment before anything ships ther
 with `dry_run`: every job up to the publish runs with the keys, npm lacking a package is a warning, and nothing goes to
 npm or a GitHub release: `gh workflow run release.yml --repo unbrowse-ai/unbrowse --ref staging -f dry_run=true`.
 
-The public repository `unbrowse-ai/unbrowse` gets core's tree as one squashed commit per sync, through a pull request,
+The public repository `unbrowse-ai/unbrowse` gets an approved core tree as one squashed commit per sync, through a pull request,
 without the paths in `.github/public-tree-exclude`. Today that is `unbrowse-settlement/`: the contracts' sources,
 tests and deploy scripts stay private, in `unbrowse-ai/unbrowse-settlement` and here. The node's compiled contracts
 (`unbrowse-node/app/contracts/`) stay in the public tree, since the node deploys and checks deployments from them.
 The contracts' CI jobs run only in unbrowse-core, and `papers/params_check.py` reports their sites as PRIVATE where
 the folder is absent.
+
+Core builds, signs and verifies release packages in its own Actions artifacts. The public repository builds the
+approved mirror tree again and is the npm trusted publisher. Its existing branch, installer, and production promotion
+checks still govern publication. npm can attest a public repository, so the public workflow keeps `--provenance`.
 
 | Job | Runner | Does |
 |---|---|---|
@@ -178,7 +182,8 @@ the folder is absent.
 | `sdks` | `blacksmith-2vcpu-ubuntu-2404` | signs `manifest.json` (checked against `update.rs`'s key), packs the npm packages and Python wheels (a prerelease's in PEP 440's form, `13.19.0rc7`, `13.20.0.dev9`), and but for staging writes and signs the update metadata (`updates.mjs release`), checked against the root nodes trust |
 | `installers` | `blacksmith-2vcpu-ubuntu-2404` | a production release's, and a dry run's: the Windows setup and the Linux packages, packed from the archives `programs` made (`package-windows-installer.sh`, `package-linux-deb.sh`), and each file's hash recorded |
 | `installer-device-test` | a fresh Mac, Windows machine and Ubuntu (`installers-device-test.yml`) | each installer installed and opened as a person does, the node it starts answering MCP (`DEVICE_TEST_OK`); npm publishes nothing until all three pass |
-| `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>`, then `unbrowse`, under the ref's dist-tag, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has with the same bytes is skipped, so a rerun finishes the job, and one it has with other bytes fails the run |
+| `verify-packages` | `ubuntu-24.04` | verifies the uploaded archives against their signed inventory for core builds and rehearsals |
+| `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | in `unbrowse-ai/unbrowse`, verifies and publishes each `@unbrowse/<platform>`, then `unbrowse`, under the ref's dist-tag, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has with the same bytes is skipped, and one it has with other bytes fails the run |
 | `release` | `blacksmith-2vcpu-ubuntu-2404` | a tag's alone, last, once npm has everything: `gh release create v$VERSION --verify-tag --latest`, with `SHA256SUMS` and every installer at a name that stays (`releases/latest/download/{Unbrowse-macos-arm64.dmg,Unbrowse-windows-x64-setup.exe,unbrowse_amd64.deb,unbrowse_arm64.deb}`) |
 
 **One release is the whole download page.** A production release carries the Mac disk image, the Windows setup and the
@@ -888,8 +893,8 @@ Read from the live services on 30 October 2026.
     npmjs.com, so a package npm doesn't have can't have one, and its OIDC exchange fails. npm then publishes with the
     `.npmrc` token `setup-node`'s `registry-url` wrote, a placeholder, and the registry answers 404. The `@unbrowse` org
     itself exists.
-  - `unbrowse@12.5.0` was published by trusted publishing from `unbrowse-ai/unbrowse`'s `release.yml`; the releases now
-    run in `unbrowse-ai/unbrowse-core`.
+  - `unbrowse@12.5.0` was published by trusted publishing from `unbrowse-ai/unbrowse`'s `release.yml`. That public
+    workflow remains the publisher so npm can generate provenance.
   - The packages carried no `repository`, which trusted publishing needs to match the workflow's repository.
 
   The workflow now sets `repository` from the repository it runs in, drops `registry-url` so a failed exchange says it
@@ -904,7 +909,7 @@ Read from the live services on 30 October 2026.
      `package.json`; nodes read exact versions, and `@unbrowse/updates`' first real version is `1.0.1`).
      `node .github/scripts/npm-preflight.mjs` says what is left.
   2. On npmjs.com, give each of those and `unbrowse` a trusted publisher: GitHub Actions, organization `unbrowse-ai`,
-     repository `unbrowse-core`, workflow `release.yml`, environment `release`; and for `@unbrowse/updates` a second
+     repository `unbrowse`, workflow `release.yml`, environment `release`; and for `@unbrowse/updates` a second
      one, the same with workflow `updates.yml`. A new one must publish within 2 days or it expires.
   3. Run the Release workflow by hand, or let the next release run. A trusted publisher can't be read from outside, so
      one left out shows only when `npm-publish.sh` is refused.
@@ -918,7 +923,7 @@ Read from the live services on 30 October 2026.
   each SHA is reachable from an upstream branch or tag. Configure the CI status check as required for protected
   branches in GitHub settings; a workflow cannot make its own check required.
 - **Package provenance.** The release workflow publishes npm tarballs with `--provenance`. In npm package settings,
-  enable trusted publishing for `unbrowse-ai/unbrowse-core`, workflow `.github/workflows/release.yml`, environment
+  enable trusted publishing for `unbrowse-ai/unbrowse`, workflow `release.yml`, environment
   `release`, and keep `--provenance` enabled. Browser downloads by the node are authenticated through the signed
   targets metadata and npm tarball integrity; npm postinstall no longer downloads a GitHub release binary. There is
   no PyPI publication job: wheels are attached to the GitHub release only. Before adding one, create a PyPI Trusted
