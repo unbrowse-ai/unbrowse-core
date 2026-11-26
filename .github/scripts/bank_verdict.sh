@@ -69,7 +69,8 @@ if [ "$status" = 0 ] && grep -qx 'PROMOTION_OK' "$gate/verdict.md" 2>/dev/null; 
   echo "GATE_OK scope=$scope tree=${tree::12}"
   exit 0
 fi
-said=$(grep -m1 -o 'PROMOTION_REFUSED.*' "$gate/verdict.md" 2>/dev/null || echo "the gate exited $status with no verdict")
+said=$(grep -m1 '^PROMOTION_REFUSED' "$gate/verdict.md" 2>/dev/null ||
+  grep -m1 '^REFUSE task bank:' "$gate/verdict.md" 2>/dev/null || echo "the gate exited $status with no verdict")
 echo "::error title=Gate bank ($scope) refused::$said"
 [ "$status" != 0 ] || status=1
 exit "$status"

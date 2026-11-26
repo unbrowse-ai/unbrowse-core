@@ -18,8 +18,8 @@ run with the same inputs finds it and asks no model again (UNB-166); the nightly
 drifts is still seen within a day.
 
 The credentialed step runs only the locked CLI over plan.jsonl's lines (`record`, `prompt`); this script never holds
-a credential. Writes skill-trigger.json and skill-trigger.md into <folder>. Exits 1 when it couldn't tell (a session
-without the Skill tool or the skills), 0 otherwise: `pass` in skill-trigger.json is the verdict.
+a credential. Writes skill-trigger.json and skill-trigger.md into <folder>. Exits 1 if a session lacks the Skill tool
+or a successful final answer. Otherwise `pass` in skill-trigger.json is the verdict.
 """
 import argparse
 import hashlib
@@ -85,6 +85,17 @@ def had_skills(lines):
     return False
 
 
+def completed(lines):
+    final = None
+    for event in events(lines):
+        if event.get("type") == "result":
+            final = event
+    if final is None or final.get("subtype") != "success" or final.get("is_error") is not False:
+        return False
+    answer = final.get("result")
+    return isinstance(answer, str) and bool(answer.strip())
+
+
 def judge(task, lines, ours):
     called = tools_called(lines)
     opened = skills_opened(lines)
@@ -144,6 +155,9 @@ def main(argv=None):
         return 0
     plan = json.loads(args.evals.read_text())
     trials = args.trials or int(plan.get("trials", 1))
+    if not plan["tasks"] or trials < 1:
+        print("the skill plan has no trials", file=sys.stderr)
+        return 1
     if args.plan:
         args.plan.parent.mkdir(parents=True, exist_ok=True)
         with args.plan.open("w") as out:
@@ -154,16 +168,18 @@ def main(argv=None):
     ours = {p.parent.name for p in args.skills.glob("*/SKILL.md")}
     results, spent = [], []
     for task in plan["tasks"]:
-        found = records(args.score, task["id"])
-        if not found:
-            print(f"{task['id']}: no session record", file=sys.stderr)
-            return 1
-        for record in found:
+        for record in records(args.score, task["id"], trials):
+            if not record.is_file():
+                print(f"{record.name}: missing planned session record", file=sys.stderr)
+                return 1
             text = record.read_text(errors="replace")
             spent.append((record.stem, cost_of(text)))
             lines = text.splitlines()
             if not had_skills(lines):
                 print(f"{record.name}: the session had no Skill tool, so it says nothing of what triggers", file=sys.stderr)
+                return 1
+            if not completed(lines):
+                print(f"{record.name}: the model did not complete the skill trial", file=sys.stderr)
                 return 1
             results.append(judge(task, lines, ours))
     result = verdict(results, plan["passes_at"])

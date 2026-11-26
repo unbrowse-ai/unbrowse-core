@@ -553,16 +553,18 @@ class ARegressionIsBisected(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("no LINEAR_API_KEY", p.stdout)
 
-    def test_subscription_runner_checks_the_subject_before_building_it(self):
-        steps = workflow("qa-runner.yml")["jobs"]["judge"]["steps"]
-        require_staging = next(s for s in steps if s.get("name") == "Require staging for subscription QA")
-        require_subject = next(s for s in steps if s.get("name") == "Require a trusted subject for subscription QA")
+    def test_credentialed_runner_checks_the_subject_before_building_it(self):
+        runner = workflow("qa-runner.yml")
+        self.assertNotIn("push", runner["on"])
+        steps = runner["jobs"]["judge"]["steps"]
+        require_staging = next(s for s in steps if s.get("name") == "Require the staging runner")
+        require_subject = next(s for s in steps if s.get("name") == "Require a trusted subject")
         build = next(s for s in steps if s.get("name") == "Build the node and its browser at the commit under test")
         self.assertLess(steps.index(require_staging), steps.index(require_subject))
         self.assertLess(steps.index(require_subject), steps.index(build))
         self.assertEqual(steps[0]["with"]["fetch-depth"], 0)
         for step in (require_staging, require_subject):
-            self.assertEqual(step["if"], "vars.AGENT_AUTH == 'chatgpt'")
+            self.assertNotIn("if", step)
         for ref, expected in (("refs/heads/staging", 0), ("refs/heads/qa-runner/test", 1)):
             p = subprocess.run(["bash", "-e", "-c", require_staging["run"]],
                                env=dict(os.environ, GITHUB_REF=ref), capture_output=True)
@@ -580,6 +582,17 @@ class ARegressionIsBisected(unittest.TestCase):
             self.assertEqual(denied.returncode, 1)
             self.assertIn(b"only run commits already in staging", denied.stdout)
 
+    def test_the_runner_accepts_the_slices_phase_suffixes(self):
+        steps = workflow("qa-runner.yml")["jobs"]["judge"]["steps"]
+        target = next(s for s in steps if s.get("id") == "target")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, ASKED="staging", IDS="phases:booking.com#warm,phases:parabank#authed",
+                       TASKS="bank", GITHUB_OUTPUT=str(pathlib.Path(tmp) / "out"), GITHUB_ENV=str(pathlib.Path(tmp) / "env"),
+                       RUNNER_TEMP=tmp)
+            accepted = subprocess.run(["bash", "-e", "-c", target["run"]], env=env, capture_output=True, text=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+            self.assertIn(env["IDS"], pathlib.Path(env["GITHUB_ENV"]).read_text())
+
     def test_a_red_bank_on_staging_starts_the_bisect_and_the_bisect_runs_the_qa_runner(self):
         watch = workflow("regression-watch.yml")
         names = {workflow(n)["name"] for n in ("qa.yml", "gate-bank.yml")}
@@ -593,6 +606,7 @@ class ARegressionIsBisected(unittest.TestCase):
         bisect = workflow("qa-bisect.yml")
         self.assertEqual(bisect["jobs"]["judge"]["uses"], "./.github/workflows/qa-runner.yml")
         self.assertEqual(bisect["jobs"]["judge"]["with"]["ref"], "${{ matrix.c.sha }}")
+        self.assertEqual(bisect["jobs"]["judge"]["with"]["tasks"], "bank")
         steps = " ".join(str(s.get("run", "")) for s in bisect["jobs"]["verdict"]["steps"])
         self.assertIn("regression_bisect.py verdict", steps)
         self.assertIn("regression_bisect.py comment", steps)

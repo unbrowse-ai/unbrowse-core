@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import qa_runner as qr  # noqa: E402
@@ -54,6 +55,9 @@ class OnlyTheNodesRightAnswerIsRight(unittest.TestCase):
 
     def test_an_answer_with_no_call_to_the_node_is_never_right(self):
         self.assertEqual(judged("right", [])["class"], "infra")
+
+    def test_a_provider_stop_after_a_node_reply_is_infrastructure(self):
+        self.assertEqual(judged("error", [("mcp__unbrowse__unbrowse_do", reply())])["class"], "infra")
 
     def test_the_mask_in_the_answer_is_wrong_whatever_the_judge_said(self):
         res = judged("right", [("mcp__unbrowse__unbrowse_do", reply())], answer=f"Flat in Sumida-ku {MASKED_LINK}")
@@ -126,7 +130,7 @@ class OnlyTheNodesRightAnswerIsRight(unittest.TestCase):
         self.assertIs(res["props"]["browser_last"], True)
 
     def test_a_rule_never_raises_a_verdict(self):
-        for outcome, cls in (("confidently_wrong", "wrong"), ("honest_fail", "wrong"), ("error", "wrong"),
+        for outcome, cls in (("confidently_wrong", "wrong"), ("honest_fail", "wrong"), ("error", "infra"),
                              ("unfinished", "wrong"), ("set_aside", "blocked"), ("infra", "infra")):
             self.assertEqual(judged(outcome, [("mcp__unbrowse__unbrowse_do", reply())])["class"], cls, outcome)
 
@@ -175,12 +179,38 @@ class TheTaskList(unittest.TestCase):
                 self.assertIsInstance(t["expect"]["steve_msg"], int, t["id"])
                 self.assertIs(t.get("answer_by_route"), True, t["id"])
                 self.assertIn("inferred", t["check"], t["id"])
-        # A warm twin (`after`) runs only on the node its cold ask learned on, which run_gate.py arranges and this
-        # runner, one task at a time, does not: the slice's other tasks are all in the runner's list.
+        # The standalone task list carries the slice's unpaired tasks. The workflow's bisect uses the canonical bank.
         with open(os.path.join(qr.ROOT, "test-banks/gate/bank.json")) as f:
             twins = {t["id"] for t in json.load(f)["tasks"] if t.get("after")}
         with open(os.path.join(qr.ROOT, "test-banks/gate/slice.json")) as f:
             self.assertTrue(set(json.load(f)["ids"]) - twins <= set(ids), "the gate slice is in the runner's own list")
+
+    def test_preparing_a_warm_regression_also_prepares_its_cold_task_on_the_same_node(self):
+        bank = str(Path(qr.ROOT) / "test-banks/gate/bank.json")
+        cold, warm = "phases:booking.com", "phases:booking.com#warm"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(qr.main(["prepare", "--dir", tmp, "--tasks", bank, "--ids", warm,
+                                          "--mcp", "the-same-node.json"]), 0)
+            round_dir = root / "round-0"
+            for task_id, folder, how in ((cold, round_dir, "learned"), (warm, round_dir / "warm", "called")):
+                self.assertEqual(json.loads((folder / "000.task.json").read_text())["id"], task_id)
+                self.assertIn(b"the-same-node.json", (folder / "000.args").read_bytes())
+                node_reply = reply(browser=how == "learned")
+                node_reply["how"] = how
+                node_reply["route"]["id"] = "the-paired-route"
+                raw = stream(("mcp__unbrowse__unbrowse_do", node_reply))
+                (folder / "000.out").write_text("\n".join(raw))
+                trace, _, _ = qr.rg.parse_stream(raw)
+                row = dict(id=task_id, outcome="right", trace=trace, phase="cold" if task_id == cold else "warm")
+                if task_id == warm:
+                    row["after"] = cold
+                (folder / "000.res.json").write_text(json.dumps(row))
+            out = str(root / "results.jsonl")
+            self.assertEqual(qr.main(["collect", "--dir", tmp, "--tasks", bank, "--out", out]), 0)
+            self.assertEqual([(row["id"], row["class"]) for row in qr.rg.load_results(out).values()],
+                             [(cold, "right"), (warm, "right")])
 
 
 class TheClientReachesTheNodeAsThatCommitsAgentsDid(unittest.TestCase):

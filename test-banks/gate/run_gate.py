@@ -708,22 +708,27 @@ def cmd_judges(args):
     return 0
 
 
-def cmd_collect(args):
+def collected(dir, require_cold_browser=False):
     final = {}  # each result's last outcome by task id: a round's cold folder is read before its warm one (`_folders`)
-    for folder in _folders(args.dir):
-        base = os.path.join(args.dir, folder)
+    for folder in _folders(dir):
+        base = os.path.join(dir, folder)
         for name in sorted(f for f in os.listdir(base) if f.endswith(".res.json")):
+            stem = name.removesuffix(".res.json")
             with open(os.path.join(base, name)) as f:
                 res = json.load(f)
-            if args.require_cold_browser and res.get("phase") == "cold":
-                stem = os.path.join(base, name.removesuffix(".res.json"))
-                res["chrome_launches"] = _chrome_launches(stem + ".chrome-launches.txt")
+            if require_cold_browser and res.get("phase") == "cold":
+                res["chrome_launches"] = _chrome_launches(os.path.join(base, stem + ".chrome-launches.txt"))
             if res["outcome"] is None:
-                out = os.path.join(args.dir, "judge", f"{folder.replace('/', '-')}-{name[:-len('.res.json')]}.out")
+                out = os.path.join(dir, "judge", f"{folder.replace('/', '-')}-{stem}.out")
                 res["outcome"] = judged_outcome(res, *read_verdict(_read_lines(out)))
             res["outcome"] = twin_outcome(res, final.get(res.get("after")))
             final[res["id"]] = res
-            write_result(res, args.out)
+            yield res, os.path.join(base, stem)
+
+
+def cmd_collect(args):
+    for res, _ in collected(args.dir, args.require_cold_browser):
+        write_result(res, args.out)
     return 0
 
 

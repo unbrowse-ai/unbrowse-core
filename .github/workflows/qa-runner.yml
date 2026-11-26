@@ -6,10 +6,7 @@
 # exactly as a new one is. Each task ends right, wrong, blocked, infra or not_run; only right is right, an answer not
 # from the node's tools is infra, and the run is red unless every task is right.
 #
-#   by hand          gh workflow run qa-runner.yml -f ref=<commit or branch> [-f ids=a,b]   (once this file is on staging)
-#   push             a branch named qa-runner/<commit or branch>, made from a commit that carries this runner, judges
-#                    <commit or branch> (how a runner not yet on the default branch runs, and how many commits run at
-#                    once: one branch each)
+#   by hand          gh workflow run qa-runner.yml --ref staging -f ref=<staging commit> [-f ids=a,b]
 #
 # The model's credential sits only on the two steps that run the model, as in gate-bank.yml: they run the locked CLI
 # on argument files a step without it wrote, and a step without it reads what came back.
@@ -26,8 +23,6 @@ on:
         description: task ids, comma-separated (empty = every task in qa-runner/tasks.json)
         type: string
         default: ""
-  push:
-    branches: ["qa-runner/**"]
   # The regression bisect (qa-bisect.yml, UNB-300 (g)) judges each commit of a range with this runner, one call a
   # commit; a bank task the runner's own list lacks is read from the gate bank (`tasks: bank`).
   workflow_call:
@@ -86,11 +81,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Require staging for subscription QA
-        if: vars.AGENT_AUTH == 'chatgpt'
+      - name: Require the staging runner
         run: |
           if [ "$GITHUB_REF" != refs/heads/staging ]; then
-            echo "::error::Subscription QA must run the runner from staging"
+            echo "::error::Credentialed QA must run the runner from staging"
             exit 1
           fi
       - name: The commit under test
@@ -105,9 +99,9 @@ jobs:
             bank) echo "QA_TASKS=test-banks/gate/bank.json" >> "$GITHUB_ENV" ;;
             *) echo "::error::tasks is runner or bank, not $TASKS"; exit 1 ;;
           esac
-          target=${ASKED:-${GITHUB_REF_NAME#qa-runner/}}
+          target=$ASKED
           printf '%s' "$target" | grep -Eq '^[A-Za-z0-9._/-]+$' || { echo "::error::not a commit or branch name: $target"; exit 1; }
-          case "$IDS" in *[!A-Za-z0-9._:,/-]*) echo "::error::not a list of task ids: $IDS"; exit 1 ;; esac
+          case "$IDS" in *[!A-Za-z0-9._:,/#-]*) echo "::error::not a list of task ids: $IDS"; exit 1 ;; esac
           echo "ref=$target" >> "$GITHUB_OUTPUT"
           echo "QA_IDS=$IDS" >> "$GITHUB_ENV"
           echo "GATE=$RUNNER_TEMP/qa" >> "$GITHUB_ENV"
@@ -116,13 +110,12 @@ jobs:
           persist-credentials: false
           ref: ${{ steps.target.outputs.ref }}
           path: sut
-      # The built subject and the model sessions share a runner. Only code already in staging may run alongside OAuth.
-      - name: Require a trusted subject for subscription QA
-        if: vars.AGENT_AUTH == 'chatgpt'
+      # The subject and model sessions share a runner. Check the subject before its build scripts can run.
+      - name: Require a trusted subject
         run: |
           subject=$(git -C sut rev-parse HEAD)
           if ! git merge-base --is-ancestor "$subject" HEAD; then
-            echo "::error::Subscription QA can only run commits already in staging"
+            echo "::error::Credentialed QA can only run commits already in staging"
             exit 1
           fi
       - name: What is judged, by what
@@ -238,12 +231,15 @@ jobs:
         run: |
           r=0
           while [ -d "$GATE/runs/round-$r" ]; do
-            for f in "$GATE/runs/round-$r"/*.args; do
-              while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 2; done
-              perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
-                1200 "$CLAUDE_BIN" "$f" < /dev/null > "${f%.args}.out" 2> "${f%.args}.err" &
+            for wave in "$GATE/runs/round-$r" "$GATE/runs/round-$r/warm"; do
+              for f in "$wave"/*.args; do
+                [ -f "$f" ] || continue
+                while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 2; done
+                perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
+                  1200 "$CLAUDE_BIN" "$f" < /dev/null > "${f%.args}.out" 2> "${f%.args}.err" &
+              done
+              wait
             done
-            wait
             kill "$(cat "$RUNNER_TEMP/n$r/node.pid")" 2>/dev/null || true
             echo "round $r done"
             r=$((r + 1))
@@ -301,5 +297,6 @@ jobs:
             ${{ env.GATE }}/n*-node.log
             ${{ env.GATE }}/n*-guard.log
             ${{ env.GATE }}/runs/round-*/*.out
+            ${{ env.GATE }}/runs/round-*/warm/*.out
           if-no-files-found: ignore
           retention-days: 90
