@@ -816,6 +816,17 @@ class TheBenchGate(unittest.TestCase):
         problems, _, _ = self.check(self.as_floor(), meta={})
         self.assertTrue(any("does not say which runner" in p for p in problems), problems)
 
+    def test_an_incomplete_existing_floor_refuses_even_a_complete_candidate(self):
+        for verdict in (None, "error"):
+            with self.subTest(verdict=verdict):
+                floor = dict(self.FLOOR, verdicts=dict(self.FLOOR["verdicts"]))
+                if verdict is None:
+                    del floor["verdicts"]["top1k:b#warm"]
+                else:
+                    floor["verdicts"]["top1k:b#warm"] = verdict
+                problems, _, _ = self.check(self.as_floor(), floor=floor)
+                self.assertTrue(any("floor has 1 of 4 tasks missing or unmeasured" in p for p in problems), problems)
+
     def test_no_floor_refuses(self):
         problems, _, _ = self.check(self.as_floor(), floor={})
         self.assertTrue(any("no floor recorded" in p for p in problems), problems)
@@ -915,6 +926,22 @@ class TheBenchCommands(unittest.TestCase):
         self.assertIn("REFUSE bench: no results at", text)
         code, text = self.run_gate("check", "--top1k-only")
         self.assertEqual(code, 1, text)
+
+    def test_a_partial_or_unmeasured_run_cannot_replace_the_floor(self):
+        # UNB-307: run 45750120438 left 1,970 tasks unmeasured after reruns.
+        sites, results, meta, floor = self.files("sites.json", "results.jsonl", "meta.json", "floor.json")
+        previous = pathlib.Path(floor)
+        previous.write_text("previous floor")
+        for verdict in (None, "error", "infra", "unknown"):
+            with self.subTest(verdict=verdict):
+                outcomes = {"top1k:a": "right", "top1k:a#warm": "right", "top1k:b": "honest_fail"}
+                if verdict is not None:
+                    outcomes["top1k:b#warm"] = ["error", verdict]
+                self.write(outcomes)
+                with self.assertRaisesRegex(SystemExit, "1 of 4 tasks .*unmeasured"):
+                    self.run_gate("record-1k", "--top1k-results", results, "--top1k-meta", meta,
+                                  "--top1k-sites", sites, "--build", "v13.18.1", "--out", floor)
+                self.assertEqual(previous.read_text(), "previous floor")
 
     def test_a_floor_must_say_where_it_was_taken(self):
         (self.dir / "meta.json").write_text("{}")
