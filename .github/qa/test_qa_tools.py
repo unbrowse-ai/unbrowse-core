@@ -38,6 +38,7 @@ def setUpModule():
     (TMP / "bin").mkdir()
     (TMP / "fixtures").mkdir()
     (TMP / "home").mkdir()
+    qa_tools.SHOTS.mkdir(parents=True)
     (TMP / "fixtures/cookies.txt").write_text("x")
     (TMP / "home/owner.token").write_text("owner-token-zyxwvu987\n")
     for name, text in (("bin/unb", PROGRAM), ("bin/unbrowse-node", PROGRAM), ("chrome", CHROME)):
@@ -209,7 +210,8 @@ class Window(unittest.TestCase):
         self.assertTrue(drawn.endswith("--nanoui-script=live:3;live:9"), drawn)
 
     def test_a_delayed_picture_can_warm_up_before_the_next_call(self):
-        call("window", {"action": "open", "wait_s": 0.2})
+        error, reply = call("window", {"action": "open", "wait_s": 0.2})
+        self.assertFalse(error, reply)
         with patch.object(qa_tools.time, "sleep") as wait:
             error, reply = call("window", {"action": "shot", "after_s": 20, "warmup_s": 12, "name": "ask"})
         self.assertFalse(error, reply)
