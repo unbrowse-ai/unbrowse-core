@@ -2043,14 +2043,14 @@ pub(super) mod walk_call_tests {
     #[test]
     fn a_walks_call_that_is_gone_is_said_of_the_page() {
         let route: store::Route = serde_json::from_value(json!({
-            "id": "13783ce17916d15e", "site": "mastodon.social", "what": "search Mastodon posts and people", "method": "GET",
-            "path": "/api/v2/search?private=sample-private-value", "root": "https://mastodon.social/search?q=linux", "inputs": [],
+            "id": "13783ce17916d15e", "site": "search.example", "what": "search posts and people", "method": "GET",
+            "path": "/api/v2/search?private=sample-private-value", "root": "https://search.example/search?q=linux", "inputs": [],
             "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1, "graph": { "provisional": false, "steps": [] }
         }))
         .unwrap();
         let said = walk_call_failed(StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into(), &route);
         assert!(!said.contains("no such route"), "{said}");
-        assert!(said.contains("GET route for mastodon.social") && said.contains("Ask for the page again"), "{said}");
+        assert!(said.contains("GET route for search.example") && said.contains("Ask for the page again"), "{said}");
         assert!(!said.contains("sample-private-value"), "{said}");
         let missing_card = "the named payment card is missing";
         assert_eq!(walk_call_failed(StatusCode::NOT_FOUND, missing_card.into(), &route), missing_card);
