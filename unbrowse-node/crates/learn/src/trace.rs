@@ -224,8 +224,7 @@ impl Exchange {
         if let Some(v) = self.own_json() {
             return Some(v);
         }
-        let embedded = embedded_json_like(self.response_body.as_deref()?, like)?;
-        serde_json::from_str(&embedded).ok()
+        embedded_json_value_like(self.response_body.as_deref()?, like)
     }
 
     /// The answer's own JSON, however the site wrapped it: the body itself, the body inside the name its address
@@ -287,7 +286,7 @@ impl Exchange {
         if let Some(v) = event_stream_json(body) {
             return vec![v];
         }
-        json_blobs(body).into_iter().filter_map(|c| serde_json::from_str(c).ok()).collect()
+        json_blobs(body).map(|(_, value)| value).collect()
     }
 
     pub fn request_header(&self, name: &str) -> Option<&str> {
@@ -613,36 +612,39 @@ pub fn guarded_json(body: &str) -> Option<serde_json::Value> {
 }
 
 pub fn embedded_json_like(body: &str, like: Option<&serde_json::Value>) -> Option<String> {
-    let keys: Vec<&String> = like.and_then(|l| l.as_object()).map(|o| o.keys().collect()).unwrap_or_default();
-    if !keys.is_empty() {
-        let shared = |c: &str| serde_json::from_str::<serde_json::Value>(c).ok().and_then(|v| v.as_object().map(|o| keys.iter().filter(|k| o.contains_key(k.as_str())).count())).unwrap_or(0);
-        let best = json_blobs(body).into_iter().map(|c| (shared(c), c.len(), c)).filter(|(n, _, _)| *n > 0).max_by_key(|(n, len, _)| (*n, *len));
-        if let Some((_, _, c)) = best {
-            return Some(c.to_string());
-        }
-    }
-    json_blobs(body).into_iter().max_by_key(|c| c.len()).map(String::from)
+    pick_json_blob(body, like).map(|(text, _)| text.to_string())
+}
+
+pub(crate) fn embedded_json_value_like(body: &str, like: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    pick_json_blob(body, like).map(|(_, value)| value)
+}
+
+fn pick_json_blob<'a>(body: &'a str, like: Option<&serde_json::Value>) -> Option<(&'a str, serde_json::Value)> {
+    let like = like.and_then(serde_json::Value::as_object);
+    json_blobs(body).max_by_key(|(text, value)| {
+        let shared = like.zip(value.as_object()).map_or(0, |(wanted, held)| wanted.keys().filter(|key| held.contains_key(*key)).count());
+        (shared, text.len())
+    })
 }
 
 /// Each script on the page whose tag says it holds JSON, and that parses, in the page's order.
-fn json_blobs(body: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+fn json_blobs(body: &str) -> impl Iterator<Item = (&str, serde_json::Value)> {
     let mut from = 0;
-    while let Some(start) = body[from..].find("<script") {
+    std::iter::from_fn(move || loop {
+        let start = body[from..].find("<script")?;
         let tag_start = from + start;
-        let Some(tag_len) = body[tag_start..].find('>') else { break };
+        let tag_len = body[tag_start..].find('>')?;
         let attrs = body[tag_start..tag_start + tag_len].to_ascii_lowercase();
         let content_start = tag_start + tag_len + 1;
-        let Some(rel_end) = body[content_start..].find("</script>") else { break };
+        let rel_end = body[content_start..].find("</script>")?;
         // A state blob's tag says it holds JSON, whatever else it carries (`id="__NEXT_DATA__"` before or after).
         let json = attrs.contains(r#"type="application/json""#) || attrs.contains("type='application/json'");
         let candidate = &body[content_start..content_start + rel_end];
-        if json && serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
-            out.push(candidate);
-        }
         from = content_start + rel_end;
-    }
-    out
+        if let Some(value) = json.then(|| serde_json::from_str(candidate).ok()).flatten() {
+            return Some((candidate, value));
+        }
+    })
 }
 
 /// Whether `v` has at least half the top-level keys of `like`: the same kind of answer, as a replay weighs it.
@@ -1917,10 +1919,12 @@ mod tests {
         let blob = |attrs: &str, v: serde_json::Value| format!("<script type=\"application/json\" {attrs}>{v}</script>");
         let settings = serde_json::json!({ "locale": "en", "featureFlags": (0..200).map(|i| format!("flag_{i}")).collect::<Vec<_>>() });
         let state = |results: Vec<serde_json::Value>| serde_json::json!({ "payload": { "results": results, "query": "x" }, "title": "Search", "meta": {} });
-        let empty = format!("<html><body>{}{}</body></html>", blob("id=\"env\"", settings.clone()), blob("data-target=\"app\"", state(vec![])));
+        let invalid = format!("<script type=\"application/json\">{}</script>", "broken".repeat(400));
+        let empty = format!("<html><body>{}{}{invalid}</body></html>", blob("id=\"env\"", settings.clone()), blob("data-target=\"app\"", state(vec![])));
         let recorded = serde_json::json!({ "payload": { "results": [{ "name": "string" }], "query": "string" }, "title": "string", "meta": {} });
         let read: serde_json::Value = serde_json::from_str(&embedded_json_like(&empty, Some(&recorded)).unwrap()).unwrap();
         assert_eq!(read["payload"]["results"], serde_json::json!([]), "the empty search's state, not the settings: {read}");
+        assert_eq!(super::embedded_json_value_like(&empty, Some(&recorded)), Some(read));
         let largest: serde_json::Value = serde_json::from_str(&embedded_json(&empty).unwrap()).unwrap();
         assert!(largest.get("featureFlags").is_some(), "with nothing recorded, the largest blob stands");
         // A recording no blob resembles reads the largest, as before.

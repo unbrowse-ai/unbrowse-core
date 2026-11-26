@@ -4388,18 +4388,17 @@ fn is_the_page_itself(e: &Exchange, page: &str) -> bool {
     e.is_main_document() && e.url.host_str() == page.host_str() && e.url.path().trim_end_matches('/') == page.path().trim_end_matches('/')
 }
 
+/// A short main document that says it wants a person is a check. A long page can mention it among its records.
+fn page_asks_for_person(e: &Exchange) -> bool {
+    e.is_main_document() && e.response_body.as_deref().filter(|b| unbrowse_learn::page::is_markup(&e.response_mime, b)).is_some_and(|b| {
+        let read = unbrowse_learn::page::read(b, &e.url);
+        read["text"].as_str().is_some_and(|t| t.chars().count() < 4000 && crate::challenge::wants_a_person(t))
+    })
+}
+
 fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &str, trace: &Trace) -> Option<String> {
-    // A page that says it wants a person is the site's check, wherever the walk's browser was sent to meet it: never
-    // the page that was asked for, and never a route. Only a short page: a long one that mentions the word among its
-    // results is a page about it. The same reading a call's answer is held to (`challenge::wants_a_person`).
-    if e.is_main_document() {
-        let asks = e.response_body.as_deref().filter(|b| unbrowse_learn::page::is_markup(&e.response_mime, b)).is_some_and(|b| {
-            let read = unbrowse_learn::page::read(b, &e.url);
-            read["text"].as_str().is_some_and(|t| t.chars().count() < 4000 && crate::challenge::wants_a_person(t))
-        });
-        if asks {
-            return Some("the page asks for a person: it is the site's check, not the page that was asked for".into());
-        }
+    if page_asks_for_person(e) {
+        return Some("the page asks for a person: it is the site's check, not the page that was asked for".into());
     }
     // A page that links nowhere and says nothing of what was asked is a check or a wall: read back, it fails the call
     // (`page::a_check_not_the_page`), so it is never kept as the route that answers. A page as served that says none of
@@ -6220,9 +6219,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // The walk's browser ended on a page that asks for a person: that is what stood between the walk and an answer,
     // and the caller is told so, not that the page needs typing.
     let checked = walks.0.locked().get(&view.walk).is_some_and(|w| {
-        w.trace.exchanges.iter().rev().find(|e| e.is_main_document() && e.main_frame != Some(false) && e.response_body.is_some()).is_some_and(|e| {
-            fails_goal(e, goal, url, &[], "", &w.trace).is_some_and(|why| why.starts_with("the page asks for a person"))
-        })
+        w.trace.exchanges.iter().rev().find(|e| e.is_main_document() && e.main_frame != Some(false) && e.response_body.is_some()).is_some_and(page_asks_for_person)
     });
     if checked {
         let why = "the site sent the page to its check for a person, so the walk read no answer: someone on the page may pass it".to_string();

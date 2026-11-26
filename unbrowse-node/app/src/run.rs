@@ -1592,8 +1592,13 @@ const JAR_SECRET_LEN: usize = 12;
 /// in its place (`jar:<name>`).
 fn jar_secrets(graph: &unbrowse_learn::Graph) -> Vec<(String, String)> {
     let Some(host) = unbrowse_learn::client::jar_name(graph) else { return Vec::new() };
+    let public_site = unbrowse_learn::identity::is_public_name(&host).then(|| unbrowse_learn::identity::site_of(&host));
     let jar: HashMap<String, String> = store::read_json(&store::jar_path(&host), &unbrowse_files::JAR);
-    jar.into_iter().filter(|(_, v)| v.chars().count() >= JAR_SECRET_LEN).map(|(name, v)| (v, format!("jar:{name}"))).collect()
+    jar.into_iter().filter(|(_, value)| {
+        // An exact copy of the route's public hostname or registrable domain is already present in its URL.
+        value.chars().count() >= JAR_SECRET_LEN
+            && public_site.as_deref().is_none_or(|site| value.as_str() != host.as_str() && value.as_str() != site)
+    }).map(|(name, v)| (v, format!("jar:{name}"))).collect()
 }
 
 /// The inputs that read on from `answer` to the list's next page, never worked out from a secret: None when the route
@@ -2416,6 +2421,32 @@ mod tests {
         assert!(!out.contains("cookieValue"), "{out}");
         assert!(out.contains("jar:c7") && out.contains("jar:c39") && out.contains("jar:c1"), "{out}");
         assert!(Scrub::of(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_jars_public_hostname_does_not_rewrite_the_page_links() {
+        let _home = store::scratch_home("jar-public-host");
+        let host = "www.marketplace-example.com";
+        let domain = "marketplace-example.com";
+        let secret = "JAR-SESSION-fixture-8720";
+        let lookalike = "..MARKETPLACE-EXAMPLE.COM..";
+        let mut route = route();
+        route.site = host.into();
+        route.root = format!("https://{host}/search");
+        route.graph.steps.push(serde_json::from_value(serde_json::json!({
+            "exchange":0,"method":"GET","status":200,"url":route.root,"fields":[],"needs_browser":false
+        })).unwrap());
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        store::write_json(&store::jar_path(host), &unbrowse_files::JAR, &HashMap::from([
+            ("origin", domain), ("full_host", host), ("sid", secret), ("lookalike", lookalike),
+        ])).unwrap();
+        let scrub = Scrub::of_route(&route, Vec::new());
+        let url = format!("https://{host}/listing/19");
+        let data = serde_json::json!({"url":url,"echo":secret,"other":lookalike});
+        let said = scrub.json(data);
+        assert_eq!(said["url"], url);
+        assert_eq!(said["echo"], "jar:sid");
+        assert_eq!(said["other"], "jar:lookalike");
     }
 
     /// A value's size is the bytes `serde_json` writes for it, counted without writing them anywhere.
