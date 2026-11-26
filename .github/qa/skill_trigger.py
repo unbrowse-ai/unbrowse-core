@@ -102,7 +102,8 @@ def judge(task, lines, ours):
         ok, why = False, f"reached for {first} first"
     else:
         ok, why = first_skill == task["wants"], f"opened {first_skill} first"
-    return {"id": task["id"], "wants": task["wants"], "first": first_skill if first == "Skill" else first, "pass": ok, "why": why}
+    return {"id": task["id"], "wants": task["wants"], "first": first_skill if first in SKILL_OPENERS else first,
+            "pass": ok, "why": why}
 
 
 def verdict(results, passes_at):
