@@ -658,6 +658,7 @@
    "url": "https://www.walmart.com/search?q=headphones",
    "task": "On walmart.com, search for \"headphones\", then for \"coffee maker\", and list the first 5 coffee maker results (name, price and link of each). Ask the two searches in two separate calls to the node, the first and then the second, never both in one call.",
    "check": "count>=5:Walmart coffee maker listing, each with its name, its price and a link to it, none of them reading {session} where a value of the site's stood",
+   "second_value_browserless": true,
    "known": "UNB-300"
   },
   {
@@ -721,6 +722,7 @@
    "url": "https://openlibrary.org/search?q=dune",
    "task": "On openlibrary.org, search for \"dune\", then for \"foundation asimov\", and list the first 5 results of the second search (title, author and first publish year of each). Ask the two searches in two separate calls to the node, the first and then the second, never both in one call.",
    "check": "count>=5:Open Library result for foundation asimov, each with its title, its author and its first publish year.",
+   "second_value_browserless": true,
    "known": "UNB-300"
   },
   {
@@ -729,6 +731,7 @@
    "url": "https://github.com/search?q=tokio&type=repositories",
    "task": "On github.com, search repositories for \"tokio\", then for \"serde\", and list the first 5 repositories of the second search (full name, star count and link of each). Ask the two searches in two separate calls to the node, the first and then the second, never both in one call.",
    "check": "count>=5:GitHub repository matching serde, each with its full name, its star count and a link to it.",
+   "second_value_browserless": true,
    "known": "UNB-300"
   },
   {
@@ -737,6 +740,7 @@
    "url": "https://www.amazon.com/s?k=usb+c+cable",
    "task": "On amazon.com, search for \"usb c cable\", then for \"mechanical keyboard\", and list the first 5 results of the second search (name, price and link of each). Ask the two searches in two separate calls to the node, the first and then the second, never both in one call.",
    "check": "count>=5:Amazon mechanical keyboard listing, each with its name, its price and a link to it.",
+   "second_value_browserless": true,
    "known": "UNB-300"
   },
   {
