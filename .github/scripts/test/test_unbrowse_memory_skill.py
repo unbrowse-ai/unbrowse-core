@@ -162,6 +162,9 @@ class UnbrowseMemorySkill(unittest.TestCase):
     def test_graph_uses_typed_references_and_exact_historical_citations(self):
         orders, products, rule = self.graph_views()
         order = self.cli("remember", request=orders)["observation_id"]
+        filtered = copy.deepcopy(rule)
+        filtered["to"]["source"]["inputs"] = {"lookup": "unverified-argument"}
+        self.assertIn("remember the filtered target", self.cli("link", request=filtered, succeeds=False)["error"])
         self.cli("link", request=rule)
         self.assertEqual(self.cli("links")["links"][0]["name"], "order-product")
         missing = self.cli("graph", "order-product")
@@ -254,6 +257,8 @@ class UnbrowseMemorySkill(unittest.TestCase):
 
     def test_network_receipt_uses_matching_inspection_and_joins_local_records(self):
         orders, products, rule = self.graph_views()
+        orders["reply"]["result"]["data"]["items"][0]["product_id"] = "OPEN"
+        products["reply"]["result"]["data"]["items"][0]["id"] = "OPEN"
         self.cli("remember", request=orders)
         self.cli("link", request=rule)
         entry = "0x" + "a" * 64

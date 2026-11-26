@@ -792,7 +792,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // as" line): the agent reads the jar entry's name in its place. A value too short to be a session is left alone.
     secrets.extend(jar_secrets(&route.graph));
     let scrub = Scrub::of(&secrets);
-    let answer_origin = answer_origin.filter(|origin| scrub.text(origin) == *origin);
+    let answer_origin = answer_origin.filter(|origin| !origin_has_secret(origin, &secrets));
     let mut truncated = None;
     let mut shown = None;
     // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
@@ -1601,7 +1601,11 @@ pub(crate) fn observed_walk_origin(route: &store::Route, inputs: &HashMap<String
     secrets.extend(route.owners_own().into_iter().filter(|(_, value)| !value.is_empty()).map(|(name, value)| (value, name)));
     secrets.extend(route.inputs.iter().filter(|i| i.secret).filter_map(|i| Some((inputs.get(&i.name)?.clone(), i.name.clone()))));
     let origin = url.origin().ascii_serialization();
-    (Scrub::of(&secrets).text(&origin) == origin).then_some(origin)
+    (!origin_has_secret(&origin, &secrets)).then_some(origin)
+}
+
+fn origin_has_secret(origin: &str, secrets: &[(String, String)]) -> bool {
+    secrets.iter().any(|(value, _)| unbrowse_learn::trace::Written::of(value).carries(origin))
 }
 
 /// The values the jar of `graph`'s site holds that a call may send as a session, each with the name the reply shows
