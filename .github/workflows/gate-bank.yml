@@ -75,6 +75,9 @@ on:
         required: false
       ANTHROPIC_API_KEY:
         required: false
+      # A gated router's model (OrcaRouter's OrcaCyber) is not in the public registry: the run declares it from this key.
+      ORCAROUTER_API_KEY:
+        required: false
       CLAUDE_CODE_OAUTH_TOKEN:
         required: false
       CLAUDE_CODE_OAUTH_TOKEN_2:
@@ -110,6 +113,10 @@ on:
         default: ""
       node_ref:
         description: "top1k: build the node from this ref (a release tag) with this commit's bench: the floor's run"
+        type: string
+        default: ""
+      model:
+        description: "the model to ask (provider/model), when it is not the repository's AGENT_MODEL"
         type: string
         default: ""
 
@@ -214,6 +221,9 @@ jobs:
       # Every run execs CLAUDE_BIN by hand, and it is this wrapper: the switch decides at run time whether that is
       # opencode or the pinned claude CLI, so the bank's Claude argv files work on either, translated where needed.
       CLAUDE_BIN: ${{ github.workspace }}/.github/scripts/agent_cli.py
+      # The model this run asks: the run's own `model` (a gated router model is not in the public registry opencode
+      # resolves a name against), else the repository's AGENT_MODEL. QA and the PR checks never pass it.
+      AGENT_MODEL: ${{ inputs.model || vars.AGENT_MODEL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -341,6 +351,18 @@ jobs:
         run: |
           cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
           cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
+          # node_ref: the node and its browser are the tag's, the client's MCP server is this bench's. A tag older than
+          # `unb mcp` (v13.18.1 has none) leaves every client with no node tool and the run measures nothing (26 Nov
+          # 2026: 2,000 tasks off_node). Two binaries, each built from the code that has it.
+          if [ -n "${NODE_REF:-}" ]; then
+            git worktree add --detach "$RUNNER_TEMP/bench" HEAD
+            cargo build --locked --manifest-path "$RUNNER_TEMP/bench/unbrowse-node/Cargo.toml" --bin unb
+            cp "$RUNNER_TEMP/bench/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unb-bench"
+            echo "UNB_MCP=$RUNNER_TEMP/unb-bench" >> "$GITHUB_ENV"
+            echo "the client's MCP server is this commit's unb; the node and its browser are $NODE_REF's"
+          fi
+        env:
+          NODE_REF: ${{ inputs.node_ref }}
       - name: Save the build's folders before anything else runs
         if: ${{ !inputs.build_digest && steps.build-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -371,30 +393,54 @@ jobs:
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}
           ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
-          # Each node's round: its cold asks one at a time (each learns alone), then its warm asks all at once (each asks a
-          # route a cold ask just learned). The nodes run side by side. Lewis, 25 Nov 2026: "make it do cold calls in
-          # sequence then warm calls in parallel".
-          # A client that ends non-zero (its alarm, a refused credential) is said and the round goes on: under the step's
-          # `bash -e` it would otherwise stop the round, skip its other asks and leave its node running.
+          runs="$RUNS"
+          nodes="$NODES"
+          scope="$SCOPE"
+
           one() {
+            # Keep the round going when a client times out or its provider refuses it.
             perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
               1200 "$CLAUDE_BIN" "$1" < /dev/null > "${1%.args}.out" 2> "${1%.args}.err" \
               || echo "::warning::the client on $1 exited $?: its result reads what it left"
           }
-          r=0
-          while [ -d "$RUNS/round-$r" ]; do
+
+          chrome_count() {
+            local count
+            [ -f "$1" ] || return 0
+            count=$(awk '/^chrome_(headless|headed)_launch([[:space:]]|$)/ { n++ } END { print n+0 }' "$1") || return 0
+            echo "$count"
+          }
+
+          record_launches() {
+            local after count=missing
+            after=$(chrome_count "$guard")
+            if [[ "$1" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then count=$((after - $1)); fi
+            echo "$count" > "$2"
+          }
+
+          round=0
+          while [ -d "$runs/round-$round" ]; do
             (
-              for f in "$RUNS/round-$r"/*.args; do one "$f"; done
-              if [ -d "$RUNS/round-$r/warm" ]; then
-                for f in "$RUNS/round-$r/warm"/*.args; do one "$f" & done
+              folder="$runs/round-$round"
+              guard="$RUNNER_TEMP/$nodes$round/guard.log"
+              for f in "$folder"/*.args; do
+                if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
+                one "$f"
+                if [ "$scope" = slice ]; then record_launches "$before" "${f%.args}.chrome-launches.txt"; fi
+              done
+              if [ -d "$folder/warm" ]; then
+                if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
+                for f in "$folder"/warm/*.args; do one "$f" & done
                 wait
+                if [ "$scope" = slice ]; then record_launches "$before" "$folder/warm/chrome-launches.txt"; fi
               fi
-              kill "$(cat "$RUNNER_TEMP/$NODES$r/node.pid")" 2>/dev/null || true
-              echo "round $r done"
+              kill "$(cat "$RUNNER_TEMP/$nodes$round/node.pid")" 2>/dev/null || true
+              echo "round $round done"
             ) &
-            r=$((r + 1))
+            round=$((round + 1))
           done
           wait
 
@@ -411,6 +457,7 @@ jobs:
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}
           ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
           for f in "$RUNS/judge"/*.args; do
@@ -423,7 +470,10 @@ jobs:
 
       - name: Collect the clients' and the judges' verdicts
         if: ${{ !cancelled() }}
-        run: python3 -I test-banks/gate/run_gate.py collect --dir "$GATE/runs" --out "$GATE/results.jsonl"
+        run: |
+          flags=()
+          if [ "$SCOPE" = slice ]; then flags+=(--require-cold-browser); fi
+          python3 -I test-banks/gate/run_gate.py collect "${flags[@]}" --dir "$GATE/runs" --out "$GATE/results.jsonl"
 
       # top1k: a verdict that measured nothing (infra, error) or is not the floor's is run once more before it counts
       # (Lewis, 25 Nov 2026), with its twin, on nodes that never saw the first run; the second verdict is the one
@@ -450,30 +500,54 @@ jobs:
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}
           ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
-          # Each node's round: its cold asks one at a time (each learns alone), then its warm asks all at once (each asks a
-          # route a cold ask just learned). The nodes run side by side. Lewis, 25 Nov 2026: "make it do cold calls in
-          # sequence then warm calls in parallel".
-          # A client that ends non-zero (its alarm, a refused credential) is said and the round goes on: under the step's
-          # `bash -e` it would otherwise stop the round, skip its other asks and leave its node running.
+          runs="$RUNS"
+          nodes="$NODES"
+          scope="$SCOPE"
+
           one() {
+            # Keep the round going when a client times out or its provider refuses it.
             perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
               1200 "$CLAUDE_BIN" "$1" < /dev/null > "${1%.args}.out" 2> "${1%.args}.err" \
               || echo "::warning::the client on $1 exited $?: its result reads what it left"
           }
-          r=0
-          while [ -d "$RUNS/round-$r" ]; do
+
+          chrome_count() {
+            local count
+            [ -f "$1" ] || return 0
+            count=$(awk '/^chrome_(headless|headed)_launch([[:space:]]|$)/ { n++ } END { print n+0 }' "$1") || return 0
+            echo "$count"
+          }
+
+          record_launches() {
+            local after count=missing
+            after=$(chrome_count "$guard")
+            if [[ "$1" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then count=$((after - $1)); fi
+            echo "$count" > "$2"
+          }
+
+          round=0
+          while [ -d "$runs/round-$round" ]; do
             (
-              for f in "$RUNS/round-$r"/*.args; do one "$f"; done
-              if [ -d "$RUNS/round-$r/warm" ]; then
-                for f in "$RUNS/round-$r/warm"/*.args; do one "$f" & done
+              folder="$runs/round-$round"
+              guard="$RUNNER_TEMP/$nodes$round/guard.log"
+              for f in "$folder"/*.args; do
+                if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
+                one "$f"
+                if [ "$scope" = slice ]; then record_launches "$before" "${f%.args}.chrome-launches.txt"; fi
+              done
+              if [ -d "$folder/warm" ]; then
+                if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
+                for f in "$folder"/warm/*.args; do one "$f" & done
                 wait
+                if [ "$scope" = slice ]; then record_launches "$before" "$folder/warm/chrome-launches.txt"; fi
               fi
-              kill "$(cat "$RUNNER_TEMP/$NODES$r/node.pid")" 2>/dev/null || true
-              echo "round $r done"
+              kill "$(cat "$RUNNER_TEMP/$nodes$round/node.pid")" 2>/dev/null || true
+              echo "round $round done"
             ) &
-            r=$((r + 1))
+            round=$((round + 1))
           done
           wait
 
@@ -492,6 +566,7 @@ jobs:
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}
           ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
           for f in "$RUNS/judge"/*.args; do
@@ -526,6 +601,9 @@ jobs:
           python3 -I test-banks/gate/run_gate.py score --out "$GATE/results.jsonl" $pick --md "$GATE/score.md" > /dev/null
           status=0
           python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$GATE/results.jsonl" $pick --md "$GATE/verdict.md" || status=$?
+          if [ "$SCOPE" = slice ]; then
+            python3 -I test-banks/gate/run_gate.py browser-verdict --dir "$GATE/runs" --results "$GATE/results.jsonl" >> "$GATE/verdict.md" || status=$?
+          fi
           { echo "### Gate bank ($SCOPE), tree \`$tree\`"; cat "$GATE/verdict.md"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
           [ "$status" = 0 ] && echo "GATE_OK scope=$SCOPE tree=${tree::12}"
           # Either scope's run is red when its verdict refuses. The whole bank's run once stayed green on a refusal

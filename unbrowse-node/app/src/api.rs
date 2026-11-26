@@ -583,12 +583,13 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/routes/{id}/call",
         renamed: &[("id", "route_id")],
-        description: "Call a route by id; the site's JSON at once. Only a call carrying a vault card waits, always, for the owner's yes (a route binds no amount or currency to its request; 5 min; a no is the error); they see the route and its non-secret inputs. Network routes (remote: true): the node fetches the body from a holder, pays the fee once itself, runs it here under the owner's session and reuses it free while it works; reply network: entry, server, cached. A fee over the owner's per-fetch max is refused, naming both, unpaid. A site that opted out (robots: a User-agent: Unbrowse group disallowing the path): 403 naming it, unpaid, not the route's failure. Inputs by the route's names, fields as in unbrowse_do; a file input is a path in the file root (~/.agent-browser/files, or AGENT_BROWSER_FILE_ROOT; relative from there), uploaded with a new upload id each call. Names no step sends aren't sent: ignored_inputs, beside the route's inputs. A failed write is never resent: read possible_commit; retry as_is (nothing reached the site), check_first (may have landed; look first), never (landed).",
+        description: "Replay a route by id. Inputs use the route's names. Unused inputs appear in ignored_inputs. Fields as in unbrowse_do. Files use paths under AGENT_BROWSER_FILE_ROOT (default ~/.agent-browser/files) and a fresh upload id. A vault card requires the owner's confirmation of the route and non-secret inputs within 5 min. The node pays once per network route, runs with the owner's session and caches the body. The reply's network object gives entry, server and cached. Fees above the owner's limit and robots opt-outs are refused unpaid. Failed writes are never resent automatically. Read possible_commit and retry (as_is, check_first, never) before retrying.",
         schema: || json!({
             "type": "object",
             "properties": {
                 "route_id": { "type": "string" },
                 "inputs": { "type": "object", "additionalProperties": { "type": "string" } },
+                "browser": { "type": "string", "enum": ["auto", "never"], "description": "Use never for replay only. Default auto allows browser fallback." },
                 "fields": { "type": "array", "items": { "type": "string" } }
             },
             "required": ["route_id"]
@@ -596,7 +597,14 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || r("CallResult"),
         sdk: &["call"],
         cli: "call",
-        run: |node, a, args| plainly(async move { do_call_when_settled(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields")).await }),
+        run: |node, a, args| plainly(async move {
+            let shut = match args.get("browser").map(Value::as_str) {
+                None | Some(Some("auto")) => false,
+                Some(Some("never")) => true,
+                _ => return Err((StatusCode::BAD_REQUEST, "browser must be auto or never".into())),
+            };
+            call::with_the_browser_shut(shut, do_call_when_settled(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields"))).await
+        }),
     },
     Primitive {
         tool: "unbrowse_inspect",
@@ -675,7 +683,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
             plainly(async move {
                 let browser = tokio::task::spawn_blocking(crate::browsers::state).await.unwrap_or("missing");
                 let owner = crate::hands::owner_reach(node.events.watchers(), crate::browsers::headless_only());
-                Ok(json!({ "agent": a.name, "address": a.address, "node": node.info.name, "browser": browser, "browser_fetch": crate::browsers::fetch_allowed(), "owner": owner }))
+                Ok(json!({ "agent": a.name, "address": a.address, "node": node.info.name, "browser": browser, "browser_fetch": crate::browsers::fetch_allowed(), "call_browser": true, "owner": owner }))
             })
         },
     },
@@ -818,6 +826,12 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
 /// is set when the request is dropped before it is answered (the agent hung up); the reply of a tool that names its
 /// outcome names the ask (`ask`); and the ask's reply is written to its log, with what came of it.
 async fn run_as_ask(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Value, counted_as: &str, ask: Arc<asks::Ask>) -> Result<Value, Failed> {
+    let collected = args.get("ask").and_then(Value::as_str).map(str::trim).filter(|id| !id.is_empty());
+    let named = match collected {
+        Some(id) if p.tool == "unbrowse_do" => asks::fields_of(&a.name, id),
+        _ => list_arg(&args, "fields"),
+    };
+    ask.keep_fields(named);
     let replying = asks::Replying(ask.clone());
     let unanswered = StopsUnlessAnswered(Some(ask.stop.clone()));
     let mut r = asks::within(ask.clone(), run_primitive(p, node, a, args, counted_as)).await;
@@ -826,7 +840,7 @@ async fn run_as_ask(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Va
         asks::put(&ask.id, &mut r);
         // The reply an agent is handed is never over the ceiling, however much the reply around its answer says.
         if let Ok(v) = &mut r {
-            crate::run::held_to_ceiling(v);
+            crate::run::held_to_ceiling(v, ask.fields());
         }
     }
     ask.replied(asks::outcome_word(&r).as_deref());

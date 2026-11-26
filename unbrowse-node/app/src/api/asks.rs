@@ -16,7 +16,7 @@
 //! (`Ask::adopt`), collected alone by its id, and joined by a later do of that page.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -51,6 +51,8 @@ pub(crate) struct Ask {
     so_far: Mutex<Option<Value>>,
     /// The words its caller asked with (`session_held::callers_words`): what an answer collected later leaves as it is.
     words: Mutex<Vec<String>>,
+    /// Explicit field paths retained for the final byte limit, including when the reply is collected later.
+    fields: OnceLock<Vec<String>>,
 }
 
 /// How long `unbrowse_do` waits for its work before it answers still working, when the call says no `wait_ms`:
@@ -104,6 +106,7 @@ impl Ask {
             children: Mutex::default(),
             so_far: Mutex::default(),
             words: Mutex::default(),
+            fields: OnceLock::new(),
         });
         ask.write(json!({ "event": "started", "tool": tool }));
         LIVE.locked().push(ask.clone());
@@ -183,6 +186,14 @@ impl Ask {
     /// The words its callers asked with.
     pub(crate) fn words(&self) -> Vec<String> {
         self.words.locked().clone()
+    }
+
+    pub(crate) fn keep_fields(&self, fields: Vec<String>) {
+        let _ = self.fields.set(fields);
+    }
+
+    pub(crate) fn fields(&self) -> &[String] {
+        self.fields.get().map_or(&[], Vec::as_slice)
     }
 
     /// `child` is the ask of a page this batch's work asked for: it replies when the batch does, if not before. It
@@ -488,6 +499,11 @@ pub(crate) fn words_of(agent: &str, id: &str) -> Vec<String> {
     DOING.locked().iter().find(|d| d.ask.id == id && d.agent == agent).map(|d| d.ask.words()).unwrap_or_default()
 }
 
+/// The fields of the original request, used when the same agent collects its reply by ask ID.
+pub(crate) fn fields_of(agent: &str, id: &str) -> Vec<String> {
+    DOING.locked().iter().find(|d| d.ask.id == id && d.agent == agent).map(|d| d.ask.fields().to_vec()).unwrap_or_default()
+}
+
 /// The answer kept for the ask `id` of `agent`, waited for within `wait` while its work goes on.
 pub(crate) async fn collect(agent: &str, id: &str, wait: std::time::Duration) -> Result<Value, crate::outcome::Failed> {
     forget_kept(std::time::Instant::now());
@@ -607,6 +623,16 @@ pub(crate) mod tests {
             assert!(words_of("agent-a", id).contains(&"b550m".to_string()), "{id}");
             assert!(words_of("agent-b", id).is_empty(), "another agent's ask gives none: {id}");
         }
+    }
+
+    #[test]
+    fn the_reply_budget_uses_the_original_fields_when_its_owner_collects() {
+        let home = crate::store::scratch_home("asks-fields");
+        crate::store::use_home(&home);
+        let asked = enlist("field-owner", "do|requested fields".to_string(), || Ask::begin("unbrowse_do"));
+        asked.ask.keep_fields(vec!["results[].name".into()]);
+        assert_eq!(fields_of("field-owner", &asked.ask.id), ["results[].name"]);
+        assert!(fields_of("field-stranger", &asked.ask.id).is_empty());
     }
 
     /// The run that exposed it: two asks of one page at once wrote their lines into each other, a character at a time,
