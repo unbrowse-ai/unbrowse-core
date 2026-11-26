@@ -195,6 +195,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 Err((_, e)) => e,
             };
             eprintln!("   [confirm] {}: in doubt by its own call for the value: {doubt}", route.id);
+            refused_first.get_or_insert_with(|| doubt.clone());
             if calls_the_page_itself(&route, &url) {
                 failed = failed.or(fail(json!(format!("its call for this value does not stand on its own: {doubt}"))));
                 continue;
@@ -208,7 +209,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         // answer nor a call of the route that stands, which is noted beside it. A walk that learns nothing passes the
         // route over.
         if learn::own_asks::confirms_by_use() && !url.is_empty() && (browsed || learn::confirm::served_by_the_browser(&route, &inputs)) {
-            ready(node, crate::browsers::Need::Confirm, browser).await?;
+            ready(node, crate::browsers::Need::Confirm, browser).await
+                .map_err(|(status, why)| (status, tried_first(why, refused_first.as_deref())))?;
             let began = std::time::Instant::now();
             let (n, who, page, wanted, first, given) = (node.clone(), a.name.clone(), url.clone(), goal.clone(), route.clone(), inputs.clone());
             // The browser's walk for the value ends on the ask's stop flag, as a learn's does.
