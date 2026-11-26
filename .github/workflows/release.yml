@@ -44,27 +44,54 @@ on:
         description: Only move npm's next tag up to this shipped version (e.g. 13.0.0)
         type: string
         default: ""
+      sha:
+        description: Release only this commit on the branch (set by the hand-over from CI)
+        type: string
+        default: ""
 
 # One release at a time, each reading the tags the last one made.
 concurrency:
-  group: release
+  group: ${{ github.event_name == 'workflow_run' && github.repository == 'unbrowse-ai/unbrowse' && format('release-dispatch-{0}', github.event.workflow_run.head_branch) || 'release' }}
   cancel-in-progress: false
 
 permissions: {}
 
 jobs:
+  # In the public repo a workflow_run uses the default branch's deployment ref. Dispatch from the checked branch
+  # so GitHub evaluates the existing release environment policy for the actual source.
+  hand-over:
+    name: Hand the release to its branch
+    if: >-
+      github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false' &&
+      github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the exact checked source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REF: ${{ github.event.workflow_run.head_branch }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          case "$SOURCE_REF" in staging | release/*) ;; *) echo '::error::not a release branch'; exit 1 ;; esac
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::CI did not provide a commit SHA'; exit 1; }
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$SOURCE_REF" -f sha="$SOURCE_SHA"
+
   version:
     permissions:
       contents: read
       # The promotion gate reads the coverage and task-bank artifacts CI kept for the tree it ships.
       actions: read
     name: Version
-    # A CI run that passed for a push to staging or a release branch (not one for a pull request from a branch of that
-    # name, nor a push from a fork), a release tag pushed, or a run by hand; release-version.sh refuses any other ref.
+    # Core builds a successful CI push directly. Public branch releases arrive by dispatch on the source ref, and
+    # public tags arrive by push. release-version.sh refuses refs outside the release branches and tags.
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.next_to == '' || github.event_name == 'push' ||
       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.repository != 'unbrowse-ai/unbrowse' || toJSON(github.event.repository.private) != 'false')
     runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
       version: ${{ steps.free.outputs.version }}
@@ -74,10 +101,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ inputs.sha || github.event.workflow_run.head_sha || github.sha }}
           # Every branch and tag: the version counts from them, and a tag is checked against main and its release branch.
           fetch-depth: 0
           persist-credentials: false
+      - name: The commit is the branch's
+        if: inputs.sha != ''
+        env:
+          WANT: ${{ inputs.sha }}
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$WANT" ] || ! git merge-base --is-ancestor "$WANT" "$GITHUB_SHA"; then
+            echo '::error::the checked commit is not on the dispatch branch'
+            exit 1
+          fi
       - id: next
         env:
           REF: ${{ github.event_name == 'workflow_run' && format('refs/heads/{0}', github.event.workflow_run.head_branch) || github.ref }}
