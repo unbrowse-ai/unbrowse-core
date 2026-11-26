@@ -809,6 +809,78 @@ class RunAgain(Fixture):
             run_gate.main(["left", "--out", str(self.out), "--bank", self.sites])
         self.assertEqual(plain.getvalue().strip(), "0", "without --again a finished task is not run")
 
+    def test_the_promoted_node_gets_its_scratch_settings_version(self):
+        import subprocess
+        import yaml
+        workflow = HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml"
+        steps = yaml.safe_load(workflow.read_text())["jobs"]["bank"]["steps"]
+        prepare = next(step for step in steps if step.get("name") == "Build the node of node_ref")
+        for ref, expected in [("v13.18.1", "SCRATCH_SETTINGS_VERSION=2"), ("staging", "")]:
+            with self.subTest(ref=ref), tempfile.TemporaryDirectory() as directory:
+                temp = pathlib.Path(directory)
+                for project in ("unbrowse-node", "unbrowse-browser"):
+                    (temp / "node-ref" / project).mkdir(parents=True)
+                env_file = temp / "github-env"
+                env_file.touch()
+                subprocess.run(["sh", "-ec", prepare["run"]], cwd=temp,
+                               env={**os.environ, "NODE_REF": ref, "GITHUB_ENV": str(env_file),
+                                    "GIT_DIR": subprocess.check_output(["git", "rev-parse", "--absolute-git-dir"], cwd=HERE, text=True).strip()}, check=True,
+                               stdout=subprocess.DEVNULL)
+                self.assertEqual(env_file.read_text().strip(), expected)
+
+    def test_historical_mcp_passes_tools_and_keeps_the_session(self):
+        import http.server
+        import subprocess
+        import threading
+
+        requests = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, self.headers["Authorization"], self.headers["Mcp-Session-Id"]))
+                if "id" not in message:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                if message["method"] == "initialize":
+                    self.send_header("Mcp-Session-Id", "test-session")
+                self.end_headers()
+                self.wfile.write(json.dumps({"id": message["id"], "result": {"tools": [{"name": "unbrowse_do"}]}}).encode())
+
+            def log_message(self, *_):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                messages = [{"id": 1, "method": "initialize"}, {"method": "notifications/initialized"},
+                            {"id": 2, "method": "tools/list"}]
+                run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
+                                     input="".join(json.dumps(message) + "\n" for message in messages),
+                                     text=True, capture_output=True, check=True, timeout=10,
+                                     env={**os.environ, "UNBROWSE_AGENT_TOKEN": "fixture",
+                                          "UNBROWSE_NODE": f"http://127.0.0.1:{server.server_port}"})
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(requests, [("/mcp", "Bearer fixture", sid) for sid in (None, "test-session", "test-session")])
+        self.assertEqual([json.loads(line)["id"] for line in run.stdout.splitlines()], [1, 2])
+        self.assertEqual(json.loads(run.stdout.splitlines()[-1])["result"]["tools"], [{"name": "unbrowse_do"}])
+
+    def test_historical_resume_downloads_the_tagged_shard(self):
+        import yaml
+        workflow = HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml"
+        steps = yaml.safe_load(workflow.read_text())["jobs"]["bank"]["steps"]
+        restore = next(step["with"] for step in steps if step.get("with", {}).get("run-id") == "${{ inputs.resume_run }}")
+        upload = next(step["with"] for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+        node_suffix = "${{ inputs.node_ref && format('-node-{0}', inputs.node_ref) || '' }}"
+        self.assertTrue(upload["name"].endswith(node_suffix))
+        self.assertTrue(restore["pattern"].endswith(node_suffix), restore["pattern"])
+        self.assertIn("${{ steps.tree.outputs.tree }}-${{ matrix.shard.i }}of${{ matrix.shard.n }}", restore["pattern"])
+
     def test_the_workflow_runs_again_on_fresh_nodes_and_collects_both_runs(self):
         import yaml
         wf = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())
