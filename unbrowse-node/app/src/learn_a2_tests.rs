@@ -302,7 +302,7 @@ fn the_walk_of_a_local_shop(base: &str) -> (Walks, String) {
     let page = seen("GET", &url, r#"<html><body><input name="q" value="lamp"><ul><li>Desk lamp model 0</li></ul></body></html>"#, true);
     let search = seen("GET", &format!("{base}/api/search?q=lamp"), &lamp_records("lamp"), false);
     let walks = Walks::default();
-    walks.0.locked().insert("w1".to_string(), Walk { url: url.clone(), trace: Trace { exchanges: vec![page, search], inputs: Vec::new() }, probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
+    walks.0.locked().insert("w1".to_string(), Walk { url: url.clone(), trace: Trace { exchanges: vec![page, search], inputs: Vec::new() }.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
     (walks, url)
 }
 
