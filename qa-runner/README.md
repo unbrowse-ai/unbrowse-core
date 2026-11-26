@@ -7,9 +7,10 @@ under test.
 
 ## Run it
 
-CI (Blacksmith, `blacksmith-8vcpu-ubuntu-2404`), workflow `qa-runner.yml`:
+CI runs `qa-runner.yml` on Blacksmith `blacksmith-8vcpu-ubuntu-2404`. With ChatGPT subscription authentication,
+dispatch from staging and use a commit already in staging's history. The node and model sessions share a runner.
 
-- Before this file is on staging (workflow_dispatch only runs from the default branch): push a branch named
+- With legacy model authentication, before this file is on staging, push a branch named
   `qa-runner/<commit or branch>` made from a commit that carries the runner. One branch per commit; they run side by
   side.
 
@@ -17,7 +18,7 @@ CI (Blacksmith, `blacksmith-8vcpu-ubuntu-2404`), workflow `qa-runner.yml`:
   git push origin <runner-commit>:refs/heads/qa-runner/<full-sha-under-test>
   gh run list --workflow qa-runner.yml --branch qa-runner/<full-sha-under-test>
   ```
-- Once on staging: `gh workflow run qa-runner.yml -f ref=<commit or branch> [-f ids=a,b]`.
+- Once on staging: `gh workflow run qa-runner.yml --ref staging -f ref=<commit or branch> [-f ids=a,b]`.
 - From another workflow (`workflow_call`, inputs `ref`, `ids`, `tasks: runner|bank`): the regression bisect
   (`qa-bisect.yml`, started by `regression-watch.yml` when a bank on staging goes red) judges each commit of a range
   this way, a bank task the runner's list lacks read from `test-banks/gate/bank.json`. By hand:
