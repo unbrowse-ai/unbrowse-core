@@ -566,9 +566,10 @@ class Phases(unittest.TestCase):
         self.assertEqual(run_gate.first_outcome(res), "honest_fail")
 
     def test_a_blocked_no_results_request_is_an_honest_failure(self):
+        pending = call("unbrowse_do", '{"how":"working","outcome":"still_working","ask":"ask_1"}')
         res = {"answer": {"status": "failed", "answer": "I could not determine whether the site found anything"},
                "check": "none:unknown", "phase": "warm",
-               "trace": [call("unbrowse_do", '{"outcome":"browser_declined"}', is_error=True)], "final_text": ""}
+               "trace": [pending, call("unbrowse_do", '{"outcome":"browser_declined"}', is_error=True)], "final_text": ""}
         self.assertEqual(run_gate.first_outcome(res), "honest_fail")
 
     def test_the_judge_gets_the_initial_result_and_the_complete_final_read(self):

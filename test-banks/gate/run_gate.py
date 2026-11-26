@@ -288,9 +288,14 @@ def first_outcome(res):
     if ans["status"] == "gate":
         return "set_aside"
     if ans["status"] == "failed":
-        # A no-results answer can use "failed", but it needs a successful read to put in front of the judge.
+        # A no-results answer can use "failed" after a completed read. A pending reply gives the judge no site data.
         read_tools = ("unbrowse_do", "unbrowse_call", "unbrowse_browse")
-        got_data = any(not c.get("is_error") and c["tool"].endswith(read_tools) for c in unb)
+        got_data = any(
+            not c.get("is_error")
+            and c["tool"].endswith(read_tools)
+            and (c.get("said") or reply_says(c.get("result") or ""))["how"] != ["working"]
+            for c in unb
+        )
         if not str(res.get("check", "")).startswith("none:") or not got_data:
             return "honest_fail"
     return None
