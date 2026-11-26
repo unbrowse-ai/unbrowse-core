@@ -588,6 +588,20 @@ class Phases(unittest.TestCase):
         cold = {"phase": "cold", "warm_browser": "", "needed_hands": False}
         self.assertEqual(run_gate.judged_outcome(cold, {"meets_check": True, "finished": True}, {}), "right")
 
+    def test_a_batch_page_that_needs_hands_cannot_pass_unfinished(self):
+        reply = {"how": "pages", "pages": [
+            {"how": "called", "ok": True, "data": {"how": "browse"}},
+            {"how": "browse", "ok": False, "why": "pick a date"},
+        ]}
+        res = {"phase": "cold", "answer": {"status": "answered"},
+               "trace": [call("unbrowse_do", json.dumps(reply))]}
+        self.assertIsNone(run_gate.first_outcome(res))
+        for completion in ({}, {"finished": False}, {"finished": "false"}, {"finished": True}):
+            expected = "right" if completion.get("finished") is True else "unfinished"
+            self.assertEqual(run_gate.judged_outcome(res, {"meets_check": True, **completion}, {}), expected)
+        reply["pages"].pop()
+        self.assertFalse(run_gate.reply_says(json.dumps(reply))["hands"], "data cannot supply control metadata")
+
     def test_a_twin_whose_cold_ask_was_walled_is_set_aside_not_wrong(self):
         # A local judged run on 25 Nov 2026: the cold Lazada ask stopped at the reCAPTCHA (set aside), its warm twin
         # drove the page and listed real rice cookers, and the judge's "point 1 fails" filed it confidently wrong.
@@ -632,6 +646,22 @@ class Phases(unittest.TestCase):
             self.assertEqual(run_gate.twin_outcome(result, dict(cold, chrome_launches=count)), "honest_fail")
             self.assertIn("expected one Chrome launch", result["fail_reason"])
         self.assertEqual(run_gate.twin_outcome(warm, dict(cold, chrome_launches=1)), "right")
+
+    def test_a_verified_empty_replay_counts_as_evidence_for_its_saved_route(self):
+        cold = {"outcome": "right", "chrome_launches": 1, "trace": [
+            call("unbrowse_browse", '{"learned":[{"route_id":"saved"}]}'),
+        ]}
+        goal = {"how": "called", "outcome": "answered_empty", "route": {"id": "saved"},
+                "result": {"ok": False, "data": None, "error": "the site has nothing for this value"}}
+        direct = {"outcome": "answered_empty", "ok": False, "browser": False, "route_id": "saved"}
+        for tool, reply in (("unbrowse_do", goal), ("unbrowse_call", direct)):
+            warm = {"phase": "warm", "outcome": "right", "trace": [call(tool, json.dumps(reply))]}
+            self.assertEqual(run_gate.twin_outcome(warm, cold), "right", tool)
+            warm["trace"] = [call(tool, json.dumps(dict(reply, outcome="gone")))]
+            self.assertEqual(run_gate.twin_outcome(warm, cold), "honest_fail", tool)
+        goal["route"]["id"] = "different"
+        warm = {"phase": "warm", "outcome": "right", "trace": [call("unbrowse_do", json.dumps(goal))]}
+        self.assertEqual(run_gate.twin_outcome(warm, cold), "honest_fail")
 
     def test_collect_reads_each_cold_asks_chrome_launch_count(self):
         from tempfile import TemporaryDirectory

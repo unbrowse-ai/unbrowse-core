@@ -61,7 +61,7 @@ pub struct Confirmation {
     pub sent_beside: u64,
     /// What the browser's walk for the new value answered the agent's ask with (`the_browsers_answer`): the reply to
     /// the ask, whatever route stands. None where the walk made no call of either route.
-    pub answer: Option<serde_json::Value>,
+    pub answer: Option<crate::run::WholeAnswer>,
 }
 
 /// Whether `route` stands on one sighting: the site has not yet been seen to answer it for a second value (no word
@@ -98,12 +98,16 @@ pub fn walks_answer(route: &Route, trace: &Trace, given: &HashMap<String, String
     let j = its_call(route, trace)?;
     let exchange = &trace.exchanges[j];
     let data = as_the_route_reads(route, exchange, &asked_of(route, given))?;
+    Some(answer_with_walk_links(route, exchange, data))
+}
+
+fn answer_with_walk_links(route: &Route, exchange: &Exchange, data: serde_json::Value) -> crate::run::WholeAnswer {
     let content_type = exchange.response_header("content-type").unwrap_or(&exchange.response_mime);
     let links = exchange.response_body.as_deref()
         .filter(|body| unbrowse_learn::page::is_markup(content_type, body))
         .map(|body| unbrowse_learn::page::links_beside_state(body, &exchange.url, &data))
         .unwrap_or_default();
-    Some(crate::run::WholeAnswer::from_walk(route, data, links))
+    crate::run::WholeAnswer::from_walk(route, data, links)
 }
 
 /// The call of `trace` that is `route`'s target, answered: the last request the step would send, with a 2xx reply.
@@ -827,11 +831,12 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
     } else {
         None
     };
-    let place = browsers.as_ref().filter(|_| !nothing).and_then(|v| match witness {
+    let place = browsers.as_ref().filter(|_| !nothing).map(|answer| &answer.data).and_then(|v| match witness {
         Some(place) => stable_list_at(v, place).and_then(serde_json::Value::as_array)
             .filter(|rows| !rows.is_empty()).map(|_| place.to_string()),
         None => records_place(v, &telling),
     });
+    let browsers = browsers.map(|read| read.into_answer(&first, &standing, given));
     let saw_records = place.is_some();
     let standing = if may_stand_in(&verdict, saw_records, &first, &standing) || (standing.id == first.id && verdict == Confirmed::Agreed && saw_records) {
         match &verdict {
@@ -876,24 +881,45 @@ fn the_whole(data: Option<serde_json::Value>, cut: Option<&crate::run::Truncated
 /// each read as that route reads its answer (`as_the_route_reads`). Of those whose request sends the new value, the
 /// one with records for it (`found_nothing` false) answers; where neither holds any, the walk found nothing, and the
 /// first that sends the value says so, never a call that does not send it (the page's own settings). Nothing is asked of the site: the browser already got it. None where the walk made neither call.
-fn the_browsers_answer(earlier: Option<&Trace>, first: &Route, learned: &Route, second: &Trace, given: &HashMap<String, String>) -> Option<serde_json::Value> {
+fn the_browsers_answer<'a>(earlier: Option<&Trace>, first: &'a Route, learned: &'a Route, second: &'a Trace, given: &HashMap<String, String>) -> Option<ConfirmingRead<'a>> {
     let own = its_call(learned, second).and_then(|j| Some((j, as_the_route_reads(learned, &second.exchanges[j], &asked_of(learned, &HashMap::new()))?)));
     let beside = walks_call(earlier, first, second, given).and_then(|j| Some((j, as_the_route_reads(first, &second.exchanges[j], &asked_of(first, given))?)));
     // The call the ask was for held records on its first walk and holds none now: the walk found nothing, and that
     // call's own answer says so, whatever else the walk learned (a page's shell says nothing of the search).
-    if let Some((_, v)) = beside.as_ref().filter(|_| sighting_found_nothing(earlier, first, second, given)) {
-        return Some(v.clone());
+    if let Some((_, data)) = beside.as_ref().filter(|_| sighting_found_nothing(earlier, first, second, given)) {
+        return Some(ConfirmingRead { route: first, with_links: None, data: data.clone() });
     }
-    let read: Vec<(usize, serde_json::Value)> = [own, beside].into_iter().flatten().collect();
+    let read: Vec<_> = [(learned, own), (first, beside)].into_iter()
+        .filter_map(|(route, answer)| answer.map(|(j, data)| (route, j, data))).collect();
     // A call that answers the ask sends the value asked: a call of the page's own (its server's name and settings)
     // that a walk which found nothing learned is no answer to it.
     let now: Vec<String> = moved(first, given).iter().map(|(_, _, now)| now.to_lowercase()).collect();
     let sends = |j: usize| now.is_empty() || unbrowse_learn::slots::slots(&second.exchanges[j]).iter().any(|s| now.iter().any(|v| s.value.to_lowercase().contains(v.as_str())));
-    read.iter()
-        .find(|(j, v)| sends(*j) && !found_nothing(&second.exchanges[*j], v, &asked_of(learned, given), None))
-        .or_else(|| read.iter().find(|(j, _)| sends(*j)))
+    let records = read.iter()
+        .find(|(_, j, v)| sends(*j) && !found_nothing(&second.exchanges[*j], v, &asked_of(learned, given), None));
+    records
+        .or_else(|| read.iter().find(|(_, j, _)| sends(*j)))
         .or(read.first())
-        .map(|(_, v)| v.clone())
+        .map(|(route, j, data)| ConfirmingRead { route, with_links: records.map(|_| &second.exchanges[*j]), data: data.clone() })
+}
+
+/// The selected exchange's unredacted answer is used to judge what the walk saw. Only the reply leaves the node.
+struct ConfirmingRead<'a> {
+    route: &'a Route,
+    with_links: Option<&'a Exchange>,
+    data: serde_json::Value,
+}
+
+impl ConfirmingRead<'_> {
+    fn into_answer(self, first: &Route, learned: &Route, given: &HashMap<String, String>) -> crate::run::WholeAnswer {
+        let whole = match self.with_links {
+            Some(exchange) => answer_with_walk_links(self.route, exchange, self.data),
+            None => crate::run::WholeAnswer::from_walk(self.route, self.data, Vec::new()),
+        };
+        let sent: Vec<&str> = given.values().map(String::as_str).collect();
+        let scrub = |value| crate::api::said_to_an_agent_who_sent(learned, crate::api::said_to_an_agent_who_sent(first, value, &sent), &sent);
+        crate::run::WholeAnswer { data: scrub(whole.data), rendered_links: whole.rendered_links.map(scrub), ..whole }
+    }
 }
 
 /// Where the confirming browse's walk found nothing (`sighting_found_nothing`), the route learned from it beside the
@@ -1341,14 +1367,71 @@ mod tests {
         // The route that stood is the counts call; the route learned from the browser's walk is the search call.
         let (by_counts, learned) = (on("by-counts", "0", "brass"), on("learned", "20", "glass"));
         let answer = the_browsers_answer(Some(&first), &by_counts, &learned, &second, &glass()).expect("the browser got an answer");
-        assert_eq!(answer, records("glass"), "the records the browser got for the word, not the counts");
-        assert_eq!(the_browsers_answer(Some(&first), &learned, &by_counts, &second, &glass()), Some(records("glass")), "whichever of the two is which");
+        assert_eq!(answer.data, records("glass"), "the records the browser got for the word, not the counts");
+        assert_eq!(the_browsers_answer(Some(&first), &learned, &by_counts, &second, &glass()).map(|answer| answer.data), Some(records("glass")), "whichever of the two is which");
         // The walk found nothing: its own answer, which says so, is the reply.
         let word = "qzxvorb";
         let asked = HashMap::from([("q".to_string(), word.to_string())]);
-        assert_eq!(the_browsers_answer(Some(&first), &by_counts, &on("learned", "20", word), &searched(word, false), &asked), Some(nothing_found(word)));
+        assert_eq!(the_browsers_answer(Some(&first), &by_counts, &on("learned", "20", word), &searched(word, false), &asked).map(|answer| answer.data), Some(nothing_found(word)));
         // The walk made neither call: no answer of the browser's, and the route that stands is called.
-        assert_eq!(the_browsers_answer(Some(&first), &by_counts, &learned, &walk("glass", false), &glass()), None);
+        assert!(the_browsers_answer(Some(&first), &by_counts, &learned, &walk("glass", false), &glass()).is_none());
+    }
+
+    #[test]
+    fn the_confirming_browse_keeps_links_beside_its_structured_records() {
+        let mut first = route();
+        first.what = "List the first five results with a title and link".into();
+        first.path = "/search?q={q}".into();
+        first.graph.steps[0].url = "https://shop.example/search?q={q}".into();
+        first.heard.records_at = Some("results".into());
+        first.heard.document_records = true;
+        let mut learned = first.clone();
+        learned.inputs[0].default = Some("glass".into());
+        let document = |word: &str, data: serde_json::Value, query: &str| {
+            let links = data["results"].as_array().unwrap().iter().enumerate()
+                .map(|(i, row)| format!("<a href='/item/{word}/{i}{query}'>{}</a>", row["title"].as_str().unwrap()))
+                .collect::<String>();
+            let mut e = call(&format!("https://shop.example/search?q={word}"), &format!(
+                "<html><head><script type='application/json'>{data}</script></head><body><main>{links}</main><nav><a href='/collections'>Collections</a></nav></body></html>"
+            ));
+            e.response_mime = "text/html".into();
+            e.resource_type = Some("Document".into());
+            Trace { exchanges: vec![e], inputs: Vec::new() }
+        };
+        let given = glass();
+        let original = document("brass", records("brass"), "");
+        let newer = document("glass", records("glass"), "");
+        let captured = the_browsers_answer(Some(&original), &first, &learned, &newer, &given).unwrap();
+        let reply = crate::run::as_a_reply(&learned, &given, &[], captured.into_answer(&first, &learned, &given), 42, true);
+        assert_eq!(reply["browser"], true);
+        assert_eq!(reply["data"]["links"][0]["url"], "https://shop.example/item/glass/0", "{reply}");
+        assert_eq!(reply["data"]["links"][4]["url"], "https://shop.example/item/glass/4", "{reply}");
+
+        let empty = document("glass", serde_json::json!({"query":"glass", "results":[], "recommendations":records("brass")["results"]}), "");
+        assert!(sighting_found_nothing(Some(&original), &first, &empty, &given));
+        let captured = the_browsers_answer(Some(&original), &first, &learned, &empty, &given).unwrap().into_answer(&first, &learned, &given);
+        assert_eq!(captured.data["results"], serde_json::json!([]));
+        assert!(captured.rendered_links.is_none(), "navigation links cannot answer an empty search");
+
+        let fallback = document("glass", serde_json::json!({"query":"glass", "results":[]}), "");
+        let earlier_api = route();
+        let captured = the_browsers_answer(None, &earlier_api, &learned, &fallback, &given).unwrap()
+            .into_answer(&earlier_api, &learned, &given);
+        assert_eq!(captured.data["results"], serde_json::json!([]));
+        assert!(captured.rendered_links.is_none(), "an empty newly discovered page cannot contribute navigation links");
+
+        let owner_value = "private-owner-collection-2468";
+        let mut other = first.clone();
+        let mut input = other.inputs[0].clone();
+        input.name = "collection".into();
+        input.default = Some(owner_value.into());
+        other.session_gave = true;
+        other.given.push(input.name.clone());
+        other.inputs.push(input);
+        let private = document("glass", records("glass"), &format!("?collection={owner_value}"));
+        let captured = the_browsers_answer(Some(&original), &other, &learned, &private, &given).unwrap();
+        let reply = crate::run::as_a_reply(&learned, &given, &[], captured.into_answer(&other, &learned, &given), 42, true);
+        assert_eq!(reply["data"]["links"][0]["url"], "https://shop.example/item/glass/0?collection={collection}", "{reply}");
     }
 
     /// A walk of the shop's slots page for the day `iso`, whose call sends it day first (`sent`), answered with that
@@ -1618,7 +1701,7 @@ mod tests {
         learned.graph.steps[0].url = "https://shop.example/api/settings".into();
         learned.graph.steps[0].fields.clear();
         let asked = HashMap::from([("q".to_string(), word.to_string())]);
-        assert_eq!(the_browsers_answer(Some(&walk("brass", true)), &route(), &learned, &second, &asked), Some(nothing_found(word)));
+        assert_eq!(the_browsers_answer(Some(&walk("brass", true)), &route(), &learned, &second, &asked).map(|answer| answer.data), Some(nothing_found(word)));
     }
 
     /// A confirming browse agreed: the route of two sightings stands confirmed, and the route of one it confirmed is not
@@ -1656,7 +1739,7 @@ mod tests {
         page.graph.steps[0].url = "https://shop.example/search?q={q}".into();
         page.graph.steps[0].exchange = 0;
         let asked = HashMap::from([("q".to_string(), word.to_string())]);
-        assert_eq!(the_browsers_answer(Some(&walk("brass", true)), &route(), &page, &second, &asked), Some(nothing_found(word)));
+        assert_eq!(the_browsers_answer(Some(&walk("brass", true)), &route(), &page, &second, &asked).map(|answer| answer.data), Some(nothing_found(word)));
     }
 
     /// A feed served as one line of XML: the route's answer and the browser's are its items, which say the new value

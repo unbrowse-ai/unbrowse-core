@@ -252,16 +252,19 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let standing = confirmation.standing;
             // The browser's own answer for the value is the reply: the route that stands is noted beside it, and
             // called only where the walk made neither route's call.
-            let answered = match confirmation.answer {
-                Some(data) => {
+            let given = inputs_for(&standing, &url, body.inputs.clone());
+            let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &given };
+            let whole = confirmation.answer.as_ref();
+            let answered = match whole {
+                Some(answer) => {
                     crate::run::served_by_the_browser(&standing, true, began.elapsed().as_millis() as u64, None);
-                    Ok(crate::run::as_a_reply(&standing, &inputs_for(&standing, &url, body.inputs.clone()), &body.fields, data.into(), began.elapsed().as_millis() as u64, true))
+                    Ok(crate::run::as_a_reply(&standing, &given, &body.fields, answer.clone(), began.elapsed().as_millis() as u64, true))
                 }
-                None => do_call_fields(node, a, standing.id.clone(), inputs_for(&standing, &url, body.inputs.clone()), body.fields.clone()).await,
+                None => do_call_fields(node, a, standing.id.clone(), given.clone(), body.fields.clone()).await,
             };
             match answered {
                 Ok(r) => {
-                    let mut reply = json!({ "how": "learned", "picked_by": "the browser, for this value", "route": route_json(&standing), "result": own_records(r, &subject, &body.fields) });
+                    let mut reply = json!({ "how": "learned", "picked_by": "the browser, for this value", "route": route_json(&standing), "result": records_for_ask(r, &standing, &ask, &body.fields, whole) });
                     reply["route"]["verdict"] = json!(confirmation.verdict.word());
                     reply["route"]["why"] = json!(confirmation.verdict.why());
                     if standing.id != route.id {
