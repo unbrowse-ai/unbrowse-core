@@ -82,6 +82,7 @@ class AgentGuide(unittest.TestCase):
         self.assertNotIn("needs Lewis's countersign", guide)
         self.assertNotIn("countersigns it", guide)
         policy = json.loads((ROOT / ".github/self-merge.json").read_text())
+        self.assertEqual(policy.get("countersign_paths"), [])
         self.assertNotIn("countersign_paths_extra", policy)
 
 
