@@ -1,6 +1,6 @@
 ---
 name: unbrowse-memory
-description: Remember and recall what an Unbrowse route returned, find a previously seen web view across local agent sessions, and compare a fresh authorized read with what the user saw earlier. Use to remember a web result, explain what changed since a prior look, or join related records across responses from one API.
+description: Remember and recall what an Unbrowse route returned, find a previously seen web view across local agent sessions, and compare a fresh authorized read with what the user saw earlier. Use when someone wants to remember a web result, asks what changed since a prior look, or asks a question that needs related records from the same API, such as which open orders contain recalled products.
 ---
 
 # Unbrowse memory
@@ -52,9 +52,11 @@ For a single record, use `"rows": ""` for the root or point to a nested object, 
 
 For an ambiguous query, local MiniLM can add one dense candidate alongside lexical results. With FastEmbed and the MiniLM model already cached locally, run `recall "…" --semantic 0.45` in that Python environment. The score is a retrieval cutoff. The agent judges which returned evidence answers the question. Explicit route reads still go through Unbrowse.
 
-## Join two views from one API
+## Answer questions about related records
 
-Use this for a question that needs evidence from two responses, such as “Which open orders contain recalled products?” Ask the owner to confirm a relationship when the API's documentation or an explicit reference cannot establish it. Use the same local account scope and HTTPS API origin for both reads. For a one-off comparison, set `UNBROWSE_MEMORY_HOME` to a private temporary directory for the whole workflow and remove that directory afterward.
+For “Which of my open orders contain recalled products?”, work out which reads show open orders, product IDs and recall status. Use a relevant saved relationship if available. Otherwise, use the API's documentation or explicit response references to establish the relationship. Resolve the view names, field selectors and helper arguments internally. If an essential detail is ambiguous, ask about that detail in the user's terms. If the relationship can't be verified, describe which records you found and where the evidence runs out.
+
+For a one-off answer, keep both reads in the same authorized account and HTTPS API origin. Use a private temporary directory as `UNBROWSE_MEMORY_HOME` with a scope you choose, such as `session`, then clean up that directory. For an explicitly remembered view, use the matching saved account scope. Summarize the result the user asked for with source links and any relevant gaps.
 
 Remember the source first. Its selected fields must include the reference, such as `/product_id`. A target such as `products` can use its record key `/id` or a selected scalar field. Register the relationship by passing JSON on stdin to `python3 -I scripts/memory.py --scope work link`:
 
@@ -77,4 +79,4 @@ Remember the source first. Its selected fields must include the reference, such 
 
 Run `links` to find existing rules and `graph order-product` to follow one rule. Use `--key` with a JSON integer or quoted string to select one source record. For a historical answer, include both `--source <observation_id>` and `--target <observation_id>`. Cite the observation ID, timestamp and response pointer on each side. Pointers locate values in the original `unbrowse_do` result's `data` as received by the skill. `get` can inspect the retained fields at those pointers.
 
-Read `linked` rows as observed matches. Missing, incompatible, or ambiguous results leave the relationship unresolved. Pass `next_read.args` to the normal Unbrowse tool only when the user has asked for the related live evidence. Then remember that result with the exact declared target arguments and query the graph again. An older checkpoint without response pointers needs a fresh observation. Treat dates and coverage as part of the answer, including partial results caused by pagination or limits.
+Read `linked` rows as observed matches. Missing, incompatible, or ambiguous results leave the relationship unresolved. When the user's question calls for a current answer, pass `next_read.args` to the normal Unbrowse tool if that read is needed and authorized. For a question about what was previously seen, use its recorded evidence. Then remember that result with the exact declared target arguments and query the graph again. An older checkpoint without response pointers needs a fresh observation. Treat dates and coverage as part of the answer, including partial results caused by pagination or limits.
