@@ -74,7 +74,24 @@ fn keep_walk(walks: &mut HashMap<String, Walk>, id: String, walk: Walk) {
 
 /// The walks the owner is choosing from, and the last pictures of the walks (`frames`).
 #[derive(Default)]
-pub struct Walks(pub Mutex<HashMap<String, Walk>>, pub crate::frames::Frames);
+pub struct Walks(pub Mutex<HashMap<String, Walk>>, pub crate::frames::Frames, Mutex<HashMap<String, Vec<(String, String)>>>);
+
+impl Walks {
+    fn remember_companion(&self, walk: &str, route: &str, companion: String) {
+        let walks = self.0.locked();
+        let mut companions = self.2.locked();
+        companions.retain(|id, _| walks.contains_key(id));
+        let kept = companions.entry(walk.to_string()).or_default();
+        if !kept.iter().any(|(primary, other)| primary == route && *other == companion) {
+            kept.push((route.to_string(), companion));
+        }
+    }
+
+    pub(crate) fn companions(&self, walk: &str, route: &str) -> Vec<String> {
+        self.2.locked().get(walk).into_iter().flatten()
+            .filter(|(primary, _)| primary == route).map(|(_, other)| other.clone()).collect()
+    }
+}
 
 /// One of the site's own calls the walk saw: a candidate route.
 #[derive(Clone, Serialize)]
@@ -6443,7 +6460,10 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             });
             if let Some(opening) = opening {
                 match keep_as(walks, &view.walk, opening, goal, &in_path, who, false) {
-                    Ok(page) => eprintln!("   [route] opening document {} kept beside {} for its own results", page.id, route.id),
+                    Ok(page) => {
+                        eprintln!("   [route] opening document {} kept beside {} for its own results", page.id, route.id);
+                        walks.remember_companion(id, &route.id, page.id);
+                    }
                     Err(why) => eprintln!("   [route] opening document could not be kept beside {}: {why}", route.id),
                 }
             }
@@ -9413,6 +9433,8 @@ mod tests {
         let opening = routes.iter().find(|r| r.method == "GET").expect("the opening document supplies an independent answer");
         assert_eq!(opening.what, what);
         assert_eq!(opening.graph.steps.len(), 1);
+        assert_eq!(walks.companions("opening", &primary.id), vec![opening.id.clone()]);
+        assert!(walks.companions("another-walk", &primary.id).is_empty());
         assert!(opening.inputs.iter().any(|i| i.default.as_deref() == Some("lamp")));
         let records = opening.heard.records_at.as_deref().expect("the cold document showed a search result list");
         assert!(records.ends_with("/results"), "{records}");

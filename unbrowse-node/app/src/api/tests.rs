@@ -5229,6 +5229,51 @@ fn a_browserless_search_serves_the_opening_pages_completed_empty_results() {
 }
 
 #[test]
+fn an_empty_document_reply_uses_the_exact_page_and_keeps_owner_values_private() {
+    let private = "owner's private lookup";
+    let (port, _) = hearing_site("{}".into());
+    let root = format!("http://127.0.0.1:{port}/find?q=desk");
+    let mut route = a_lamps_route_on("private-empty", port);
+    route.root = root.clone();
+    route.graph.steps[0].url = format!("http://127.0.0.1:{port}/find?q={{q}}");
+    route.inputs[0].default = Some(private.into());
+    route.session_gave = true;
+    route.given = vec!["q".into()];
+    route.heard.records_at = Some("search/listingCards".into());
+    route.heard.document_records = true;
+    let given = HashMap::from([("q".into(), "desk".into())]);
+    let ask = Asked { url: &root, goal: "search listings", subject: &[], reworded: false, sibling: false, given: &given };
+    let r = json!({"ok":true,"browser":false,"records":0,"data":{"recent":"{q}"}});
+    let data = json!({"search":{"query":"desk","listingCards":[],"resultCount":0,"pending":false},"recent":private});
+    let fields = vec!["recent".into()];
+    let reply = goal::empty_page_reply(&r, &route, &ask, &data, &fields, Some(goal::MISSING_RECORDS)).unwrap();
+    assert_eq!(reply["result"]["data"]["recent"], "{q}");
+    route.graph.steps[0].url = format!("http://127.0.0.1:{port}/Find?q={{q}}");
+    assert!(goal::empty_page_reply(&r, &route, &ask, &data, &fields, Some(goal::MISSING_RECORDS)).is_none());
+}
+
+#[test]
+fn a_direct_document_call_preserves_the_learned_querys_completed_empty_result() {
+    let (home, rt, node, agent, _) = node_and_site("direct-empty-learned-query", vec![(200, "{}")]);
+    let state = json!({"query":"lamps","listingCards":[],"resultCount":0,"loading":false});
+    let (port, _) = hearing_site(json!({"search":state}).to_string());
+    let mut route = a_lamps_route_on("same-query-empty", port);
+    route.root = format!("http://127.0.0.1:{port}/find?q=lamps");
+    route.graph.steps[0].url = format!("http://127.0.0.1:{port}/find?q={{q}}");
+    route.heard.records_at = Some("search/listingCards".into());
+    route.heard.document_records = true;
+    store::save_route(&route).unwrap();
+    let reply = rt.block_on(call::with_the_browser_shut(true, call::do_call_when_settled(
+        &node, &agent, route.id, Default::default(), vec![]))).unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["browser"], false);
+    assert_eq!(reply["records"], 0);
+    assert_eq!(reply["outcome"], "answered_empty");
+    assert_eq!(reply["data"]["search"], state);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn a_pending_search_list_cannot_be_confirmed_by_other_records_on_its_page() {
     let (home, rt, node, agent, _) = node_and_site("pending-recorded-list", vec![(200, "{}")]);
     let catalog: Vec<_> = (1..=5).map(|n| json!({"name":format!("Desk catalog model {n}"),"price":"$30.00","url":format!("/catalog/{n}")})).collect();

@@ -141,6 +141,9 @@ export type CallResult = {
   records?: number | null;
   bounties?: BountyAsks;
   browser?: boolean;
+  route_id?: string;
+  replaced?: string;
+  learned_again?: string;
   outcome?: Outcome;
   outcome_from?: string;
   next?: Next;
@@ -226,6 +229,7 @@ export type DoResult =
       route: Route;
       result: CallResult;
       picked_by?: string;
+      learned_routes?: string[];
       outcome?: Outcome;
       outcome_from?: string;
       next?: Next;

@@ -581,12 +581,14 @@ class Phases(unittest.TestCase):
 
     def test_warm_success_requires_the_route_saved_by_the_paired_cold_ask(self):
         cold = {"outcome": "right", "trace": [
-            call("unbrowse_do", '{"how":"learned","route":{"id":"saved"},"result":{"ok":true}}'),
+            call("unbrowse_do", '{"how":"learned","route":{"id":"saved"},"learned_routes":["opening"],"result":{"ok":true}}'),
             call("unbrowse_browse", '{"learned":[{"route_id":"picked-by-hand"}]}'),
         ]}
         direct = dict(call("unbrowse_call", '{"ok":true,"browser":false}'), input={"route_id": "picked-by-hand"})
         warm = {"phase": "warm", "outcome": "right", "trace": [direct]}
         self.assertEqual(run_gate.twin_outcome(warm, cold), "right")
+        opening = dict(direct, input={"route_id": "opening"})
+        self.assertEqual(run_gate.twin_outcome(dict(warm, trace=[opening]), cold), "right")
         for trace in (
             [call("unbrowse_do", '{"how":"called","route":{"id":"other"},"result":{"ok":true}}')],
             [dict(direct, input={"route_id": "other"})],

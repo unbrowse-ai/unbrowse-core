@@ -785,6 +785,15 @@
         "browser": {
           "type": "boolean"
         },
+        "route_id": {
+          "type": "string"
+        },
+        "replaced": {
+          "type": "string"
+        },
+        "learned_again": {
+          "type": "string"
+        },
         "outcome": {
           "$ref": "#/types/Outcome"
         },
@@ -1268,6 +1277,12 @@
             },
             "picked_by": {
               "type": "string"
+            },
+            "learned_routes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "outcome": {
               "$ref": "#/types/Outcome"
