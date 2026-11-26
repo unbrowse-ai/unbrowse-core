@@ -834,10 +834,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             let v = result_record_view(&route, v, asked_for);
             // Results a call hands back drawn already, markup in a field, are read as a page is before the fields a
             // reply shows are chosen: what it lists is in that markup. A caller who names fields gets them as sent.
-            let (v, drawn) = match (asked_for.is_empty(), url::Url::parse(&route.root)) {
-                (true, Ok(base)) => unbrowse_learn::fields::with_markup_read_at(v, &base),
-                _ => (v, Vec::new()),
-            };
+            let wanted = unbrowse_learn::goal::fields(&route.what);
+            let (v, links_drawn) = read_reply_markup(&route, v, asked_for, &wanted);
             // Fields chosen from an answer of another shape than this one (the page's state, before the page answered
             // with what it renders) name nothing here: they are chosen again. One a value's answer happens to lack (a
             // search's category, for a word that has none) is no other shape, and what an agent is shown stays the same.
@@ -852,7 +850,6 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                 || route.stats.fields_rule < unbrowse_learn::fields::DEFAULTS_RULE;
             // What the call drew is what it answers with: the links of the markup it carried are the defaults,
             // whatever was chosen from the flags and notes around it, unless an agent said which fields are.
-            let links_drawn: Vec<String> = drawn.iter().flat_map(|at| [format!("{at}.links[].text"), format!("{at}.links[].url")]).collect();
             let defaults = if !route.judged.fields && !links_drawn.is_empty() {
                 if route.fields != links_drawn {
                     learned_fields = Some(links_drawn.clone());
@@ -1717,13 +1714,23 @@ pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Valu
 /// `answered_by` the schema never published, and left out `ms`, `paid_usdc`, `paid_unb`, `possible_commit` and
 /// `retry`: every learned `unbrowse_do` broke its schema (QA's MCP check, UNB-235).
 pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], mut answer: WholeAnswer, ms: u64, browser: bool) -> serde_json::Value {
-    answer.data = result_record_view(route, answer.data, asked_for);
+    use unbrowse_learn::goal;
+    let data = result_record_view(route, answer.data, asked_for);
+    let wanted = goal::fields(&route.what);
+    let (data, links_drawn) = if wanted.iter().any(|field| field.shape == goal::Shape::Link) {
+        read_reply_markup(route, data, asked_for, &wanted)
+    } else {
+        (data, Vec::new())
+    };
+    answer.data = data;
     let all = unbrowse_learn::fields::paths(&answer.data);
     let held = !route.fields.is_empty()
         && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len()
         && !unbrowse_learn::fields::misses_the_records(&route.fields, &all)
         && !unbrowse_learn::fields::records_gone(&route.fields, &all);
-    let defaults = if held {
+    let defaults = if !route.judged.fields && !links_drawn.is_empty() {
+        links_drawn
+    } else if held {
         route.fields.clone()
     } else {
         let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
@@ -1735,6 +1742,24 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
     let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
     let truncated = cut.map(|cut| Truncated::of(&route.id, cut, None));
     serde_json::json!({ "ok": true, "ms": ms, "data": v, "error": null, "paid_usdc": null, "paid_unb": null, "possible_commit": false, "retry": null, "truncated": truncated, "fields": shown, "browser": browser })
+}
+
+fn read_reply_markup(route: &store::Route, data: serde_json::Value, asked_for: &[String], wanted: &[unbrowse_learn::goal::Field]) -> (serde_json::Value, Vec<String>) {
+    let (true, Ok(base)) = (asked_for.is_empty(), url::Url::parse(&route.root)) else { return (data, Vec::new()) };
+    use unbrowse_learn::goal;
+    if wanted.iter().any(|field| field.shape == goal::Shape::Link) {
+        let holding = if goal::wants_one(&route.what) {
+            goal::holding_for_goal(&data, wanted, &[], &route.what)
+        } else {
+            goal::list_holding_for_goal(&data, wanted, &[], &route.what)
+        };
+        if holding.has_shapes() && holding.has_record_fields(&route.what, wanted) {
+            return (data, Vec::new());
+        }
+    }
+    let (data, drawn) = unbrowse_learn::fields::with_markup_read_at(data, &base);
+    let fields = drawn.iter().flat_map(|at| [format!("{at}.links[].text"), format!("{at}.links[].url")]).collect();
+    (data, fields)
 }
 
 fn result_record_view(route: &store::Route, answer: serde_json::Value, asked_for: &[String]) -> serde_json::Value {

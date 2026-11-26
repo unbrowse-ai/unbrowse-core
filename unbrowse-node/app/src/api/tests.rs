@@ -3278,6 +3278,43 @@ fn a_goal_can_validate_links_in_markup_before_projecting_the_reply() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[test]
+fn a_reworded_goal_keeps_the_links_read_from_markup() {
+    let mut saved = route("markup-links", "shop.example", "list article titles", &[]);
+    saved.root = "https://shop.example/articles".into();
+    let goal = "list article titles and links";
+    let inputs = HashMap::new();
+    let ask = Asked { url: &saved.root, goal, subject: &[], reworded: true, sibling: false, given: &inputs };
+    let cards = (1..=5).map(|id| format!("<li><a href='/articles/{id}'>Article {id} {}</a></li>", "related reading ".repeat(55))).collect::<String>();
+    let whole = crate::run::WholeAnswer::from(json!({"homeLink":"/home","searchResults":format!("<ul>{cards}</ul>")}));
+    let reply = goal::records_for_ask(json!({"ok":true,"ms":22,"browser":false}), &saved, &ask, &[], Some(&whole));
+    let links = reply["data"]["searchResults"]["links"].as_array().expect("the markup was read before projection");
+    assert_eq!(links.len(), 5);
+    assert_eq!(links[0]["url"], "https://shop.example/articles/1");
+    assert_eq!(reply["ms"], 22);
+    assert_eq!(reply["browser"], false);
+}
+
+#[test]
+fn help_links_do_not_replace_the_structured_records_of_a_reworded_goal() {
+    let mut saved = route("articles-with-help", "shop.example", "list article titles", &[]);
+    saved.root = "https://shop.example/articles".into();
+    let goal = "list articles with the title, price and link of each result";
+    let inputs = HashMap::new();
+    let ask = Asked { url: &saved.root, goal, subject: &[], reworded: true, sibling: false, given: &inputs };
+    let results: Vec<_> = (1..=5).map(|id| json!({"title":format!("Article {id}"),"price":"$5.00","url":format!("https://shop.example/articles/{id}")})).collect();
+    let help = (1..=5).map(|id| format!("<li><a href='/help/{id}'>Help topic {id} {}</a></li>", "help text ".repeat(65))).collect::<String>();
+    let whole = crate::run::WholeAnswer::from(json!({"results":results,"support":format!("<ul>{help}</ul>")}));
+    let reply = goal::records_for_ask(json!({"ok":true,"ms":22,"browser":false}), &saved, &ask, &[], Some(&whole));
+    assert_eq!(reply["data"]["results"].as_array().map(Vec::len), Some(5));
+    assert_eq!(reply["data"]["results"][0]["url"], "https://shop.example/articles/1");
+
+    saved.what = "list articles with the title and price of each result".into();
+    let no_links = crate::run::as_a_reply(&saved, &inputs, &[], whole, 22, false);
+    assert_eq!(no_links["data"]["results"].as_array().map(Vec::len), Some(5));
+    assert_eq!(no_links["data"]["results"][0]["price"], "$5.00");
+}
+
 /// A call whose answer says the walk's search and nothing of the one asked answered the walk, whatever its status: some
 /// value of the walk's rode along where no input reaches it (a next-page cursor that carries the old search).
 #[test]
@@ -5385,8 +5422,10 @@ fn recent_searches_do_not_make_the_observed_result_list_stale() {
     stale["data"]["results"][0]["name"] = json!("Reading light");
     stale["data"]["query"] = json!("lamps");
     assert_eq!(goal::unanswered(&stale, &route, &ask), Some(json!("it answered what the walk asked, not what this page asks")));
-    let applied = json!({"query":"chairs", "results":[{"name":"Retro seats with matching lamps"}]});
-    assert!(!goal::replay_answers_the_walk(&route, &given, &applied, &applied));
+    let relabelled = json!({"query":"chairs", "results":[{"name":"Reading lamps"}]});
+    assert!(goal::replay_answers_the_walk(&route, &given, &relabelled, &relabelled), "the label changed but the records still name the old query");
+    let current = json!({"query":"chairs", "results":[{"name":"Chaise Longue"}],"recent_searches":[{"value":"lamps"}]});
+    assert!(!goal::replay_answers_the_walk(&route, &given, &current, &current));
     let mut nested = route.clone();
     nested.heard.records_at = Some("search/payload/results".into());
     let stale_nested = json!({"search":{"query":"lamps","payload":{"results":stale["data"]["results"]}}});
