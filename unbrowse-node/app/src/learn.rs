@@ -3232,6 +3232,16 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     // Read from the whole walk, its scripts included: the lean trace the graph was built from sets them aside.
     route.page_made = page_made(&route.graph, walked, root);
     route.walk_without_fragment = walk_without_fragment(root, visited, walked);
+    if target.is_main_document() && !route.write && goal::only_reads(&route.what) && !wants_one(&route.what)
+        && goal::fields(&route.what).iter().any(|field| field.shape == goal::Shape::Link)
+    {
+        let values: Vec<String> = route.inputs.iter().filter(|input| !input.secret && !input.optional)
+            .filter_map(|input| input.default.as_ref()).filter(|value| a_word(value) && !address_setting(value)).cloned().collect();
+        if let Some(term) = values.iter().max_by_key(|value| (value.split_whitespace().count(), value.len())) {
+            route.heard.records_at = confirm::as_the_route_reads(&route, &target, &values)
+                .and_then(|answer| confirm::observed_search_list(&answer, term));
+        }
+    }
     // Both judged now, by this build's rules: a route judged by others is read as unjudged.
     route.read_by = Some(store::ReadBy::current());
     Ok(route)
@@ -6322,12 +6332,14 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         // first stands marked deaf: it answers this page, and an ask for another value walks that page.
         match &settled {
             Some((_, names)) => {
-                route.heard = store::Heard { probed: true, deaf: names.clone(), ..Default::default() };
+                route.heard.probed = true;
+                route.heard.deaf.clone_from(names);
                 let _ = store::save_route(&route);
             }
             None if stands_deaf => {
                 eprintln!("   [second walk] no call on the page hears the caller: {} {} stands for this page alone", route.method, route.site);
-                route.heard = store::Heard { probed: true, deaf: deaf_names.clone(), ..Default::default() };
+                route.heard.probed = true;
+                route.heard.deaf.clone_from(&deaf_names);
                 let _ = store::save_route(&route);
             }
             // The page was asked a word and the route has no slot for it (the word reached its call as something
@@ -6368,13 +6380,15 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                         unheard.push((index, names));
                         continue;
                     }
-                    route.heard = store::Heard { probed: true, deaf: names, ..Default::default() };
+                    route.heard.probed = true;
+                    route.heard.deaf = names;
                     let _ = store::save_route(&route);
                 }
                 Hears::Yes => {
                     let walked = walked_text(walks, &view.walk, &view.site);
                     route = read_on_by_trial_for(spaced_as_the_site_writes(held_where_the_site_hears(the_calls_address(route)), &walked), second.as_ref().map(|s| s.word.as_str()), !experiment);
-                    route.heard = store::Heard { probed: true, deaf: Vec::new(), ..Default::default() };
+                    route.heard.probed = true;
+                    route.heard.deaf.clear();
                     let _ = store::save_route(&route);
                 }
                 Hears::Unasked(why) => eprintln!("   [hears] not asked: {why}"),
@@ -7749,10 +7763,11 @@ fn learn_from_flow(
     // The owner's own session gave them, not a caller's word: the route is held to the fragment guard's sources.
     route.session_gave = !route.given.is_empty();
     // The route is named for the agent's goal only when something tied it to the goal: it sent what was typed, or the
-    // decision model said it answers it. The rule's pick is the page's best call by score and by the goal's words, which
+    // decision model said it answers it, or a cold document showed the queried records at a stable place. The rule's
+    // pick alone is the page's best call by score and by the goal's words, which
     // a feed the page polls by itself can match: named for the goal, it would answer that goal from then on. It is named
     // from its own call, as with no goal stated.
-    let tied_to_the_goal = matches!(by, "what was typed" | "the decision model");
+    let tied_to_the_goal = matches!(by, "what was typed" | "the decision model") || route.heard.records_at.is_some();
     if goal.is_none_or(|g| g.trim().is_empty()) || !tied_to_the_goal {
         route.what = name_of(target, route.write);
     }
@@ -9371,6 +9386,10 @@ mod tests {
         assert_eq!(opening.what, what);
         assert_eq!(opening.graph.steps.len(), 1);
         assert!(opening.inputs.iter().any(|i| i.default.as_deref() == Some("lamp")));
+        let records = opening.heard.records_at.as_deref().expect("the cold document showed a search result list");
+        assert!(records.ends_with("/results"), "{records}");
+        let a_different_list = serde_json::json!({"catalog": {"results": cards}});
+        assert!(confirm::lacks_its_records(opening, &a_different_list));
     }
 
     /// A network block that answers 200 with a title and one line: read back, the call fails, so it is never kept. A

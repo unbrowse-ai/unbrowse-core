@@ -319,7 +319,7 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
         return Err("its answer says nothing".into());
     }
     let telling = telling_words(&now, &was);
-    let place = records_place(&read, &telling);
+    let place = route.heard.records_at.clone().or_else(|| records_place(&read, &telling));
     let set = |v: &[String]| v.iter().cloned().collect::<std::collections::BTreeSet<String>>();
     let first_rows = kept.as_ref().map(|h| set(&h.rows)).unwrap_or_default();
     // Said back by the records, never by the page's lines: a results page says the value back in its heading, its
@@ -525,6 +525,24 @@ pub(crate) fn records_place(v: &serde_json::Value, words: &[String]) -> Option<S
     let fields = v.as_object().map_or(0, |o| o.values().filter(|x| x.is_string() || x.is_number() || x.is_boolean()).count());
     let whole = || (fields >= 2 && words.iter().any(|w| said_lines(v, &[]).iter().any(|l| l.contains(w.as_str())))).then(|| WHOLE.to_string());
     best.map(|(_, place)| place).or_else(whole)
+}
+
+/// A cold search document identifies its result list when most of its records name the search value, under stable
+/// keys. The other lists a page happens to include cannot stand in for this one on the next call.
+pub(crate) fn observed_search_list(data: &serde_json::Value, term: &str) -> Option<String> {
+    let words = [term.to_lowercase()];
+    let place = records_place(data, &words).filter(|p| p != WHOLE)?;
+    let mut value = data;
+    for key in place.split('/').filter(|key| !key.is_empty()) {
+        let object = value.as_object()?;
+        if object.keys().filter(|name| key_name(name) == key).count() != 1 {
+            return None;
+        }
+        value = object.get(key)?;
+    }
+    let rows = value.as_array()?;
+    let named = rows.iter().filter(|row| row.is_object() && names_one(row, &words)).count();
+    (named >= 3 && named * 2 >= rows.len()).then_some(place)
 }
 
 /// The records place of an answer that is one record ([`records_place`]): the answer whole.
