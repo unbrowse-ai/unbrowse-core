@@ -58,7 +58,6 @@ assert "window is open" in repr(reply)
 shots = Path(runtime["QA_SHOTS"]) / "steps"
 files = subprocess.check_output([*sudo, "/bin/ls", str(shots)], text=True)
 picture = next(name for name in files.splitlines() if name.endswith("-window-open.png"))
-with open(output, "wb") as destination:
-    subprocess.run([*sudo, "/bin/cat", str(shots / picture)], stdout=destination, check=True)
+subprocess.run([*command, "copy-picture", str(scratch), f"steps/{picture}", output], check=True)
 assert Path(output).stat().st_size > 10_000
 print("ISOLATED_QA_OK real QA bootstrap, signed app MCP, terminal MCP, and native window MCP all crossed the guest boundary")
