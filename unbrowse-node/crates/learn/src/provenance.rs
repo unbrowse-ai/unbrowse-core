@@ -1056,25 +1056,24 @@ fn pointer_volatile(pointer: &str) -> bool {
 /// keeps its page-view id beside each listing); two values under one name say nothing about which is the value's, so
 /// such a name is not read.
 fn unique_leaf_named<'v>(docs: &'v [Value], name: &str) -> Option<&'v Value> {
-    fn walk<'v>(v: &'v Value, name: &str, found: &mut Vec<&'v Value>) {
+    fn agrees<'v>(v: &'v Value, name: &str, found: &mut Option<&'v Value>) -> bool {
         match v {
-            Value::Object(m) => {
-                for (k, val) in m {
-                    if k == name && !matches!(val, Value::Object(_) | Value::Array(_) | Value::Null) && !found.contains(&val) {
-                        found.push(val);
-                    }
-                    walk(val, name, found);
+            Value::Object(fields) => fields.iter().all(|(key, value)| {
+                if key == name && !matches!(value, Value::Object(_) | Value::Array(_) | Value::Null) {
+                    *found.get_or_insert(value) == value
+                } else {
+                    agrees(value, name, found)
                 }
-            }
-            Value::Array(a) => a.iter().for_each(|val| walk(val, name, found)),
-            _ => {}
+            }),
+            Value::Array(items) => items.iter().all(|value| agrees(value, name, found)),
+            _ => true,
         }
     }
-    let mut found = Vec::new();
-    docs.iter().for_each(|d| walk(d, name, &mut found));
-    match found.as_slice() {
-        [one] => Some(*one),
-        _ => None,
+    let mut found = None;
+    if docs.iter().all(|doc| agrees(doc, name, &mut found)) {
+        found
+    } else {
+        None
     }
 }
 
