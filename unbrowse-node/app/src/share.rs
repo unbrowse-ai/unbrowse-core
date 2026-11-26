@@ -655,10 +655,6 @@ async fn release_within(node: &Node, from: PeerId, content_id: &str, payment: &[
         return Err("the entry is another contributor's".into());
     }
     network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units, seen, &head).await?;
-    let body = std::str::from_utf8(&bytes).map_err(|_| "the route body is not UTF-8")?;
-    crate::vault::check_route_sharing(node.keys.as_ref(), &[body]).map_err(|_| "this node doesn't serve that body")?;
-    // A body callers pay for is one the store keeps longest.
-    recipe::used_body(content_id, std::time::SystemTime::now());
     #[cfg(test)]
     {
         let hook = BEFORE_RESERVE.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -672,9 +668,14 @@ async fn release_within(node: &Node, from: PeerId, content_id: &str, payment: &[
     // give can carry the release past the voucher's closing epoch after it was judged open.
     // -- last chain read --
     network::still_open_now(&node.chain, v.epoch, &head).await?;
+    if ours.contains(&e.contributor) {
+        let body = serde_json::from_slice(&bytes).map_err(|_| "this node doesn't serve that body")?;
+        crate::vault::check_route_sharing(node.keys.as_ref(), &body, &[]).map_err(|_| "this node doesn't serve that body")?;
+    }
     // The line's place in the books, reserved before the body goes out (R7-CHAIN-1): refused, nothing is released.
     // Old notes go only by a witnessed epoch (R7-CHAIN-2), read with the voucher just now (`verify_body_voucher`).
     network::reserve_served(me, &v, seen.is_some())?;
+    recipe::used_body(content_id, std::time::SystemTime::now());
     store::log_activity(&store::Activity {
         at: store::now(),
         who: format!("peer:{from}"),
@@ -2384,7 +2385,9 @@ mod tests {
         let after = &after[after.find("still_open_now").unwrap()..];
         let after = &after[after.find('\n').unwrap()..];
         assert!(!after.contains(".await"), "an await after the expiry check: {after}");
-        assert!(after.contains("reserve_served") && after.contains("Ok(bytes)"));
+        let checked = after.find("check_route_sharing").expect("check the current vault after the final chain read");
+        let reserved = after.find("reserve_served").expect("reserve the voucher before returning the body");
+        assert!(checked < reserved && after.contains("Ok(bytes)"));
     }
 
     /// R9-CHAIN-1 and R10-CHAIN-1, through a whole release: the honest second RPC is the devnet itself, and the first

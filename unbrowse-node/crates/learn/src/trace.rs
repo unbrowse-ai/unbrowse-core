@@ -929,6 +929,9 @@ impl Written {
     /// past its own limits), each form is looked for on its own: slower, never a reading that found nothing because it
     /// didn't run.
     pub fn carries(&self, text: &str) -> bool {
+        if self.long && self.forms.first().is_some_and(|(literal, _)| text.contains(literal)) {
+            return true;
+        }
         let counts = |r: &str, at: usize, end: usize, within: bool| {
             let before = r[..at].chars().next_back();
             let after = r[end..].chars().next();

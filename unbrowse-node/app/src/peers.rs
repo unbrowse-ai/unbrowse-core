@@ -257,6 +257,7 @@ impl Listings for ServedListings {
     async fn site(&self, site: &str) -> Vec<Listing> {
         let Ok(me) = chain::owner_address(self.0.keys.as_ref()) else { return vec![] };
         let mut out: Vec<Listing> = self.own(me).await.into_iter().filter(|l| l.site == site).collect();
+        let own_count = out.len();
         // When holding is on, also serve the routes this node holds for others (§6 serving role), each as its
         // contributor signed it: a seeker keeps only signed listings, so a held route whose listing this node hasn't
         // checked itself isn't offered.
@@ -280,8 +281,16 @@ impl Listings for ServedListings {
                 out.push(l);
             }
         }
-        let Ok(safe) = crate::vault::route_sharing_guard(self.0.keys.as_ref()) else { return vec![] };
-        out.retain(|listing| serde_json::to_string(listing).is_ok_and(|payload| safe(&payload)));
+        let foreign = out.split_off(own_count);
+        if !out.is_empty() {
+            let safe = crate::vault::route_sharing_guard(self.0.keys.as_ref());
+            out.retain(|listing| {
+                safe.as_ref().is_ok_and(|safe| {
+                    serde_json::to_value(listing).is_ok_and(|payload| crate::vault::route_payload_is_safe(&payload, safe))
+                })
+            });
+        }
+        out.extend(foreign);
         out
     }
 }
