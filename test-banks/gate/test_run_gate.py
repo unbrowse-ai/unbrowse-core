@@ -1213,9 +1213,10 @@ class RunAgain(Fixture):
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
+                nested = "[" * 2000 + "]" * 2000
                 messages = [json.dumps({"id": 1, "method": "initialize"}), "",
                             json.dumps({"method": "notifications/initialized"}), "{malformed",
-                            "[]", json.dumps({"id": 2, "method": "tools/list"})]
+                            nested, "[]", json.dumps({"id": 2, "method": "tools/list"})]
                 run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
                                      input="\n".join(messages) + "\n",
                                      text=True, capture_output=True, check=True, timeout=10,
@@ -1226,8 +1227,14 @@ class RunAgain(Fixture):
                 worker.join()
         self.assertEqual(requests, [("/mcp", "Bearer fixture", sid) for sid in (None, "test-session", "test-session")])
         replies = [json.loads(line) for line in run.stdout.splitlines()]
-        self.assertEqual([reply["id"] for reply in replies], [1, None, None, 2])
-        self.assertEqual([reply["error"]["code"] for reply in replies[1:3]], [-32700, -32600])
+        self.assertEqual([reply["id"] for reply in replies], [1, None, None, None, 2])
+        try:
+            json.loads(nested)
+        except RecursionError:
+            nested_code = -32700
+        else:
+            nested_code = -32600  # This decoder accepts the JSON array, which is not a request object.
+        self.assertEqual([reply["error"]["code"] for reply in replies[1:-1]], [-32700, nested_code, -32600])
         self.assertEqual(replies[-1]["result"]["tools"], [{"name": "unbrowse_do"}])
 
     def test_historical_mcp_isolates_transport_failures_and_does_not_block_unrelated_requests(self):
@@ -1237,6 +1244,8 @@ class RunAgain(Fixture):
 
         slow_started = threading.Event()
         quick_arrived = threading.Event()
+        notification_done = threading.Event()
+        notification_overlapped = threading.Event()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
@@ -1244,6 +1253,12 @@ class RunAgain(Fixture):
                 method = message["method"]
                 if method == "drop":
                     self.close_connection = True
+                    return
+                if method == "notifications/initialized":
+                    slow_started.set()
+                    if quick_arrived.wait(2):
+                        notification_overlapped.set()
+                    notification_done.set()
                     return
                 result = True
                 if method == "slow":
@@ -1266,6 +1281,19 @@ class RunAgain(Fixture):
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
+                messages = [{"id": 1, "method": "initialize"}, {"method": "notifications/initialized"},
+                            {"id": 2, "method": "quick"}]
+                run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
+                                     input="".join(json.dumps(message) + "\n" for message in messages),
+                                     text=True, capture_output=True, check=True, timeout=10,
+                                     env={**os.environ, "UNBROWSE_AGENT_TOKEN": "fixture",
+                                          "UNBROWSE_NODE": f"http://127.0.0.1:{server.server_port}"})
+                self.assertTrue(notification_done.wait(2))
+                self.assertTrue(notification_overlapped.is_set(),
+                                "a notification with no HTTP response must not hold up the next request")
+                replies = {reply["id"]: reply for reply in map(json.loads, run.stdout.splitlines())}
+                self.assertEqual(set(replies), {1, 2})
+                self.assertTrue(replies[2]["result"])
                 for methods in (("slow", "quick"), ("slow",) * 33 + ("quick",), ("drop", "tools/list")):
                     with self.subTest(first=methods[0], count=len(methods)):
                         slow_started.clear()

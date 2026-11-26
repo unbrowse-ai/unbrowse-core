@@ -14,15 +14,17 @@ def send(output_lock, reply):
 
 
 def forward(url, headers, line, message, output_lock):
-    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=330)
+    wants_reply = "id" in message
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=330 if wants_reply else 2)
     session = None
     problem = None
     try:
         conn.request("POST", "/mcp", body=line.encode(), headers=headers)
+        # Only initialize provides the session ID. Notifications have no MCP reply.
+        if not wants_reply:
+            return None
         response = conn.getresponse()
         body = response.read()
-        if "id" not in message:
-            return response.getheader("mcp-session-id")
         if response.status == 200:
             answer = json.loads(body)
             session = response.getheader("mcp-session-id")
@@ -34,7 +36,7 @@ def forward(url, headers, line, message, output_lock):
         problem = "historical MCP returned invalid JSON"
     finally:
         conn.close()
-    if "id" in message:
+    if wants_reply:
         if problem:
             answer = {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32001, "message": problem}}
         send(output_lock, answer)
@@ -57,7 +59,7 @@ def main():
                 continue
             try:
                 message = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 send(output_lock, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "not JSON"}})
                 continue
             if not isinstance(message, dict):
