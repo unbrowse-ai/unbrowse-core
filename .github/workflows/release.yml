@@ -51,7 +51,7 @@ on:
 
 # One release at a time, each reading the tags the last one made.
 concurrency:
-  group: ${{ github.event_name == 'workflow_run' && github.repository == 'unbrowse-ai/unbrowse' && format('release-dispatch-{0}', github.event.workflow_run.head_branch) || 'release' }}
+  group: release
   cancel-in-progress: false
 
 permissions: {}
