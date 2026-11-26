@@ -54,7 +54,8 @@ in this mode.
 The model steps send requests to an HTTPS relay configured by `OPENCODE_CHATGPT_RELAY_URL`. They authenticate with
 `OPENCODE_CHATGPT_RELAY_KEY`, a GitHub Actions secret limited to the relay's health and inference endpoints. The
 relay accepts streaming requests for GPT-6.2 Sol with High reasoning and Ultrafast. OpenCode rotates the subscription
-login on the relay host. CI only receives the relay key.
+login on the relay host. CI only receives the relay key. The relay sends the OAuth access token to the documented
+[ChatGPT plan inference endpoint](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference).
 
 Run the relay under a dedicated OS account that the CI runner cannot access. Its state directory and relay key file
 must be private to that account. Sign in using OpenCode's **Sign in with ChatGPT** option with `XDG_DATA_HOME` set to
