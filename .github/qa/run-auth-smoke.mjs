@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import worker, { ActionsRunBudget } from '../ci-oauth/worker.mjs';
 
 const environment = process.env;
+const calledRef = environment.GITHUB_REPOSITORY + '/' + environment.TRUSTED_WORKFLOW_PATH + '@' + environment.GITHUB_REF;
 const records = new Map();
 const state = {
   get: key => records.get(key),
@@ -20,8 +21,8 @@ const fixture = {
     repository_id: environment.GITHUB_REPOSITORY_ID,
     owner_id: environment.GITHUB_REPOSITORY_OWNER_ID,
     workflows: [{
-      ref: environment.GITHUB_WORKFLOW_REF,
-      sha: environment.GITHUB_WORKFLOW_SHA,
+      ref: calledRef,
+      sha: environment.GITHUB_SHA,
       events: ['workflow_dispatch'],
       token_budget: 100,
     }],
@@ -58,10 +59,14 @@ const exchange = (identity, tokens) => worker.fetch(new Request('https://fixture
 
 assert.equal((await exchange('fixture-legacy-key', 60)).status, 401);
 const first = mintIdentity();
+const admittedWorkflow = fixture.ACTIONS_BROKER_POLICY.workflows[0];
+admittedWorkflow.ref = environment.GITHUB_WORKFLOW_REF;
+assert.equal((await exchange(first, 60)).status, 401, 'a trusted caller cannot replace the called workflow pin');
+admittedWorkflow.ref = calledRef;
 const granted = await exchange(first, 60);
 assert.equal(granted.status, 200, 'the real GitHub assertion and job must be valid');
 assert.deepEqual(await granted.json(), { access_token: 'synthetic-provider-access' });
 assert.equal((await exchange(first, 1)).status, 409);
 assert.equal((await exchange(mintIdentity(), 41)).status, 429);
 assert.equal(issues, 1);
-console.log('RUN_AUTH_OK live GitHub job authenticated; replay and run-budget excess refused');
+console.log('RUN_AUTH_OK live reusable job authenticated; caller substitution, replay and run-budget excess refused');

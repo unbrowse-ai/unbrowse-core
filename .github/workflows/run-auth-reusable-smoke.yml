@@ -1,0 +1,21 @@
+name: Reusable run authorization probe
+on: workflow_call
+permissions: {}
+
+jobs:
+  authorize:
+    name: Check the reusable workflow identity
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: node .github/qa/run-auth-smoke.mjs
+        env:
+          OPENCODE_CHATGPT_GITHUB_JOB_TOKEN: ${{ github.token }}
+          TRUSTED_WORKFLOW_PATH: .github/workflows/run-auth-reusable-smoke.yml

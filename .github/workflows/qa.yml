@@ -93,19 +93,11 @@ jobs:
   run-auth-smoke:
     name: Verify real GitHub run authorization with a fixture
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/codex-run-auth-smoke'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 5
     permissions:
       contents: read
       actions: read
       id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: node .github/qa/run-auth-smoke.mjs
-        env:
-          OPENCODE_CHATGPT_GITHUB_JOB_TOKEN: ${{ github.token }}
+    uses: ./.github/workflows/run-auth-reusable-smoke.yml
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
   # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
   # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
