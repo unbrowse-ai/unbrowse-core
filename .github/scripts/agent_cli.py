@@ -7,10 +7,14 @@ same lines streaming, tool calls included), so every reader of it (`qa/costs.py`
 `qa/skill_trigger.py`, `test-banks/gate/run_gate.py`, the workflows' `jq`, the dashboards) is unchanged.
 
     AGENT_CLI=claude    (default) try the pinned Claude CLI with the argv untouched. When its answer is the
-                        account refusing — a short `is_error` that spent no tokens and names a weekly limit, a
-                        credit balance or usage credits, or those words with no JSON — the same argv runs through
-                        opencode on AGENT_MODEL (or DEFAULT_MODEL). A real answer, and a real error that spent
-                        tokens, stays Claude's. The log names the refusal and the model opencode runs.
+                        account refusing before work, or the CLI cannot launch, the same argv runs through
+                        opencode on AGENT_MODEL (or DEFAULT_MODEL). An answer or error from a started task stays
+                        Claude's. The log names the refusal and the model opencode runs.
+    AGENT_AUTH=chatgpt run through OpenCode using the subscription. An unusable access grant or an account
+                        refusal before any model work retries once through OpenCode Console on AGENT_MODEL.
+                        If the Console credit balance refuses an unused request, retry on the OpenCode Go default.
+    AGENT_CLI=codex     run an MCP-only job through the Codex app server on a scoped ChatGPT grant.
+                        An unavailable runner before work begins falls back to OpenCode with its configured key.
     AGENT_CLI=opencode  run the same job through `opencode run`, with the things the Claude CLI takes as flags but
                         opencode has none for enforced here instead, because dropping them would loosen a check:
 
@@ -73,7 +77,9 @@ BILLED_TOKENS_DEFAULT = 2_000_000
 # 2026 QA ran on a flash model nobody had chosen for it).
 DEFAULT_MODEL = "opencode-go/deepseek-v4-pro"
 SUBSCRIPTION_MODEL = "openai/gpt-6.2-sol#ultrafast-high"
-MODEL_KEYS = ("OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+CODEX_MODEL = "gpt-6.2-sol"
+CODEX_ACCESS = "UNBROWSE_CODEX_PLAN_ACCESS"
+MODEL_KEYS = ("OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", CODEX_ACCESS)
 CLAUDE_FAMILIES = ("claude", "sonnet", "opus", "haiku", "fable")
 
 # Claude's tool name to opencode 2.x's permission action. 2.x folds write and patch into `edit`, calls bash `shell`
@@ -279,11 +285,10 @@ def opencode_config(args: dict, servers: dict, model: str) -> str:
         cfg["agents"] = {"title": {"disabled": True}, "compaction": {"model": model}}
     mcp_servers = {}
     for name, server in servers.items():
-        environment = server.get("env", {})
+        environment = {key: value for key, value in server.get("env", {}).items() if key not in MODEL_KEYS}
         command = [server["command"], *server.get("args", [])]
-        if model == SUBSCRIPTION_MODEL and "OPENAI_API_KEY" not in environment:
-            # OpenCode's local MCP launcher inherits the model process's environment.
-            command = ["/usr/bin/env", "-u", "OPENAI_API_KEY", *command]
+        # OpenCode's local MCP launcher inherits the model process's environment.
+        command = ["/usr/bin/env", "-u", "OPENAI_API_KEY", "-u", "OPENCODE_API_KEY", *command]
         mcp_servers[name] = {"type": "local", "command": command, "environment": environment, "enabled": True}
     cfg["mcp"] = {"servers": mcp_servers}
     permission = rules(args)
@@ -308,8 +313,10 @@ def mcp_tools(servers: dict, said: list[str]) -> list[str]:
     ]) + "\n"
     for name, d in servers.items():
         try:
+            requested = dict(os.environ, **d.get("env", {}))
+            environment = {key: value for key, value in requested.items() if key not in MODEL_KEYS}
             p = subprocess.run([d["command"], *d.get("args", [])], input=ask, capture_output=True, text=True,
-                               timeout=20, env=dict(os.environ, **d.get("env", {})))
+                               timeout=20, env=environment)
         except (OSError, subprocess.TimeoutExpired) as e:
             line = f"agent_cli: MCP server {name} did not answer tools/list ({e})"
             said.append(line)
@@ -436,9 +443,201 @@ def subscription_access() -> str:
     raise Refused("expected a current OpenCode ChatGPT OAuth access token with plan usage enabled")
 
 
-def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
+class SubscriptionRefused(Refused):
+    """The primary account refused before any answer, tool call or token use."""
+
+
+def codex_servers(args: dict, workspace: str) -> tuple[dict, list[str]]:
+    """Codex checks have a closed MCP tool list, with no built-in shell or filesystem tools."""
+    sources = mcp_servers(args)
+    allowed = args["allowed"] or []
+    denied = args["disallowed"] or []
+    if args["tools"] or any(not name.startswith("mcp__") or "(" in name for name in allowed):
+        raise Refused("Codex requires an MCP-only tool set")
+    if sources and (args["allowed"] is None or "--strict-mcp-config" not in args["passive"]):
+        raise Refused("Codex requires a strict MCP configuration and an explicit allowlist")
+    wanted = {name.split("__")[1] for name in allowed if name.count("__") >= 1}
+    selected = {name: source for name, source in sources.items() if name in wanted}
+    if set(selected) != wanted:
+        raise Refused("a server named in the Codex allowlist is missing")
+    if any(name.startswith("mcp__") and "(" in name for name in denied):
+        raise Refused("Codex does not support resource patterns on MCP deny rules")
+    tools = mcp_tools(selected, [])
+    config = {}
+    visible = []
+    for name, source in selected.items():
+        prefix = f"mcp__{name}"
+        accepts = [tool for tool in tools if tool.startswith(prefix + "__")
+                   and (prefix in allowed or tool in allowed) and prefix not in denied and tool not in denied]
+        if not accepts:
+            raise Refused(f"MCP server {name} supplied none of its allowlisted tools")
+        visible.extend(accepts)
+        config[name] = {
+            "command": "/usr/bin/env",
+            "args": ["-u", CODEX_ACCESS, source["command"], *source.get("args", [])],
+            "cwd": workspace,
+            "env": {key: value for key, value in source.get("env", {}).items() if key not in MODEL_KEYS},
+            "enabled_tools": [tool.removeprefix(prefix + "__") for tool in accepts],
+            "default_tools_approval_mode": "approve",
+            "required": True,
+        }
+    return config, visible
+
+
+def run_codex(args: dict, workspace: str, access: str) -> int:
+    servers, tools = codex_servers(args, workspace)
+    executable = shutil.which("codex")
+    if not executable:
+        raise Refused("the Codex CLI is unavailable")
+    provider = {"name": "ChatGPT plan", "base_url": "https://api.openai.com/v1", "env_key": CODEX_ACCESS,
+                "wire_api": "responses", "requires_openai_auth": False, "supports_websockets": False}
+    started = time.monotonic()
+    began = False
+    init = {"type": "system", "subtype": "init", "tools": tools}
+
+    def emit(event: dict) -> None:
+        nonlocal init
+        if args["stream"]:
+            if init:
+                print(json.dumps(init), flush=True)
+                init = None
+            print(json.dumps(event), flush=True)
+
+    with tempfile.TemporaryDirectory(prefix="unbrowse-codex-ci-") as directory, tempfile.TemporaryFile(mode="w+") as err:
+        env = {name: os.environ[name] for name in ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR") if name in os.environ}
+        env.update({"CODEX_HOME": directory, CODEX_ACCESS: access})
+        command = [executable, "app-server", "--listen", "stdio://", "--disable", "shell_tool", "--disable", "hooks",
+                   "--disable", "multi_agent_v2", "-c", 'web_search="disabled"']
+        proc = subprocess.Popen(command, cwd=directory, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=err, text=True)
+
+        def send(method: str, params: dict, ident: int | None = None) -> None:
+            payload = {"jsonrpc": "2.0", "method": method, "params": params}
+            if ident is not None:
+                payload["id"] = ident
+            print(json.dumps(payload), file=proc.stdin, flush=True)
+
+        def events():
+            for line in proc.stdout:
+                event = json.loads(line)
+                if "id" in event and "method" in event:
+                    rejected = {"jsonrpc": "2.0", "id": event["id"],
+                                "error": {"code": -32601, "message": "interactive requests are disabled in CI"}}
+                    print(json.dumps(rejected), file=proc.stdin, flush=True)
+                    continue
+                yield event
+
+        replies = events()
+
+        def receive(ident: int) -> dict:
+            for event in replies:
+                if event.get("id") == ident:
+                    if "error" in event:
+                        raise Refused(event["error"].get("message", "Codex initialization failed"))
+                    return event["result"]
+            raise Refused("Codex stopped before initializing")
+
+        turns = 0
+        usage = {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+        final = ""
+        failure = "Codex stopped before reporting a result"
+        try:
+            send("initialize", {"clientInfo": {"name": "unbrowse-ci", "version": "1"}}, 1)
+            receive(1)
+            send("initialized", {})
+            send("thread/start", {"model": CODEX_MODEL, "cwd": directory, "ephemeral": True,
+                                  "approvalPolicy": "never", "sandbox": "read-only", "modelProvider": "chatgpt_plan",
+                                  "config": {"mcp_servers": servers, "model_providers": {"chatgpt_plan": provider}}}, 2)
+            thread = receive(2)["thread"]["id"]
+            prompt = f"{args['system']}\n\n{args['prompt']}" if args["system"] else args["prompt"]
+            send("turn/start", {"threadId": thread, "effort": "high", "serviceTier": "ultrafast",
+                                "input": [{"type": "text", "text": prompt, "textElements": []}]}, 3)
+            receive(3)
+            for event in replies:
+                method, params = event.get("method"), event.get("params", {})
+                item = params.get("item", {})
+                kind = item.get("type")
+                if method == "item/started" and kind == "mcpToolCall":
+                    began = True
+                    emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": item["id"],
+                          "name": f"mcp__{item['server']}__{item['tool']}", "input": item.get("arguments") or {}}]}})
+                elif method == "item/completed" and kind == "mcpToolCall":
+                    began = True
+                    result = item.get("result") or {}
+                    content = "\n".join(block.get("text", "") for block in result.get("content", [])
+                                        if block.get("type") == "text")
+                    emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": item["id"],
+                          "content": content or (item.get("error") or {}).get("message", ""),
+                          "is_error": item.get("status") != "completed" or bool(result.get("isError"))}]}})
+                elif method in ("item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta"):
+                    began = True
+                elif method == "item/started" and kind == "reasoning":
+                    began = True
+                elif method == "item/completed" and kind == "agentMessage":
+                    final = item.get("text", "")
+                    began |= bool(final)
+                    emit({"type": "assistant", "message": {"content": [{"type": "text", "text": final}]}})
+                elif method == "thread/tokenUsage/updated":
+                    turns += 1
+                    total = params["tokenUsage"]["total"]
+                    cached = total.get("cachedInputTokens", 0)
+                    usage = {"input_tokens": max(0, total.get("inputTokens", 0) - cached),
+                             "output_tokens": total.get("outputTokens", 0), "cache_read_input_tokens": cached,
+                             "cache_creation_input_tokens": total.get("cacheWriteInputTokens", 0)}
+                    began |= any(usage.values())
+                    if args["max_turns"] is not None and turns > args["max_turns"]:
+                        failure = f"Codex exceeded the turn cap ({args['max_turns']})"
+                        break
+                    billed = usage["input_tokens"] + usage["output_tokens"] + usage["cache_creation_input_tokens"]
+                    if args["tokens"] is not None and billed > args["tokens"]:
+                        failure = f"Codex exceeded the token cap ({args['tokens']})"
+                        break
+                elif method == "turn/completed":
+                    turn = params["turn"]
+                    if turn["status"] == "completed":
+                        failure = "" if final.strip() else "Codex completed without a final answer"
+                    else:
+                        failure = (turn.get("error") or {}).get("message", turn["status"])
+                    break
+        except (OSError, ValueError) as error:
+            failure = f"Codex's event stream stopped: {error}"
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    if failure and not began:
+        raise Refused(failure)
+    if failure:
+        print(f"agent_cli: {failure}", file=sys.stderr, flush=True)
+    result = {"type": "result", "subtype": "error" if failure else "success", "is_error": bool(failure),
+              "result": failure or final, "total_cost_usd": 0.0, "num_turns": turns, "usage": usage,
+              "duration_ms": int((time.monotonic() - started) * 1000),
+              "agent_cli": {"cli": "codex", "model": CODEX_MODEL, "used_fallback": False}}
+    if args["stream"]:
+        emit(result)
+    else:
+        print(json.dumps(result), flush=True)
+    return int(bool(failure))
+
+
+def run_opencode(args: dict, workspace: str, access: str | None = None, *,
+                 console_key: str = "", fallback_reason: str = "", model_override: str | None = None) -> int:
+    original_args = args
+    args = args.copy()
     subscription = tempfile.TemporaryDirectory(prefix="agent-cli-subscription-") if access else None
-    model, notes = pick_model(args["model"], os.environ)
+    if fallback_reason and not access and (os.environ.get("AGENT_AUTH") or "").casefold() == "chatgpt":
+        model, notes = pick_model(model_override, dict(os.environ, AGENT_AUTH="key"))
+    else:
+        model, notes = pick_model(model_override or args["model"], os.environ)
+    if fallback_reason:
+        provider = "OpenCode Go" if model_override else ("OpenCode Console" if console_key else "OpenCode")
+        notes.insert(0, f"{fallback_reason}. Retrying through {provider} with {model}")
+    go_key = console_key or os.environ.get("OPENCODE_API_KEY", "")
+    can_use_go = bool(go_key) and not access and model.startswith("opencode/")
     print(f"agent_cli: opencode runs {model}", file=sys.stderr, flush=True)
     announce(notes)
     prompt = args["prompt"] if not args["system"] else f"{args['system']}\n\n{args['prompt']}"
@@ -451,11 +650,15 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
     if not permission:
         argv.insert(-1, "--auto")
     env = dict(os.environ)
+    env.pop("ANTHROPIC_API_KEY", None)
+    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     env["OPENCODE_CONFIG"] = written
     if subscription:
         env["XDG_DATA_HOME"] = subscription.name
         # OpenCode's Responses transport sends this variable as the bearer. The token carries ChatGPT plan scope.
         env["OPENAI_API_KEY"] = access
+    elif console_key:
+        env["OPENCODE_API_KEY"] = console_key
     home = None
     if "--strict-mcp-config" in args["passive"]:
         # The Mac runner still discovered the owner's .opencode as project config with a private HOME. That config
@@ -471,14 +674,22 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
     turns = 0
     stopped = None
     last_error = None
+    refused_account = False
     said: list[str] = []
+    work_started = False
+    init = {"type": "system", "subtype": "init", "tools": init_tools(args, servers, said)} if args["stream"] else None
+    if init is not None and not ((access and console_key) or can_use_go):
+        print(json.dumps(init), flush=True)
+        init = None
 
     def emit(event: dict) -> None:
+        nonlocal init
         if args["stream"]:
+            if init is not None:
+                print(json.dumps(init), flush=True)
+                init = None
             print(json.dumps(event), flush=True)
 
-    if args["stream"]:
-        emit({"type": "system", "subtype": "init", "tools": init_tools(args, servers, said)})
     lock = None
     try:
         # The child's own words are kept: a run that dies before it says anything — a missing provider, a flag this
@@ -503,7 +714,10 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
                 text = event.get("part", {}).get("text", "")
                 texts.append(text)
                 emit({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+            elif kind == "reasoning":
+                work_started = True
             elif kind == "tool_use":
+                work_started = True
                 part = event.get("part", {})
                 state = part.get("state") or {}
                 name = claude_name(part.get("tool", ""), servers)
@@ -524,7 +738,10 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
                      "is_error": state.get("status") == "error"}]}})
             elif kind == "error":
                 error = event.get("error") or {}
-                message = error.get("message") or json.dumps(error)
+                data = error.get("data") or {}
+                message = error.get("message") or data.get("message") or json.dumps(error)
+                refused_account = (error.get("name") == "ProviderAuthError"
+                                   or data.get("statusCode") in (401, 403, 429))
                 last_error = message
                 said.append(f"opencode: {message}")
                 print(f"opencode: {message}", file=sys.stderr, flush=True)
@@ -536,6 +753,7 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
             elif kind == "step_finish":
                 part = event.get("part", {})
                 t = part.get("tokens") or {}
+                work_started = work_started or bool(_tokens(t))
                 cache = t.get("cache") or {}
                 usage["input_tokens"] += int(t.get("input") or 0)
                 usage["output_tokens"] += int(t.get("output") or 0)
@@ -561,6 +779,14 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
             shutil.rmtree(home, ignore_errors=True)
         if subscription:
             subscription.cleanup()
+    before_work = stopped is not None and not texts and not work_started
+    refusal = last_error or " ".join(said)
+    if before_work and access and console_key and (refused_account or _account_sentence(refusal)):
+        raise SubscriptionRefused("ChatGPT refused the model request before work began")
+    if before_work and can_use_go and "insufficient balance" in refusal.casefold():
+        # The retry uses the same credential on the Go provider. A Go refusal cannot enter this branch again.
+        return run_opencode(original_args, workspace, console_key=go_key, model_override=DEFAULT_MODEL,
+                            fallback_reason="OpenCode Models credits were exhausted before work began")
     if stopped:
         print(f"agent_cli: stopped at {stopped}", file=sys.stderr, flush=True)
     result = {
@@ -572,9 +798,13 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
         "num_turns": turns,
         "duration_ms": int((time.time() - started) * 1000),
         "usage": usage,
-        "agent_cli": {"cli": "opencode", "model": model, "fallback": notes, "said": said[-6:]},
+        "agent_cli": {"cli": "opencode", "model": model, "used_fallback": bool(fallback_reason),
+                      "fallback": notes, "said": said[-6:]},
     }
-    print(json.dumps(result), flush=True)
+    if args["stream"]:
+        emit(result)
+    else:
+        print(json.dumps(result), flush=True)
     return 0 if stopped is None else 1
 
 
@@ -608,7 +838,10 @@ def release(lock) -> None:
 
 
 # The account's own sentence, not a task that failed. A long answer that happens to quote one of these is not it.
-REFUSAL_PHRASES = ("weekly limit", "credit balance", "usage credits")
+REFUSAL_PHRASES = ("weekly limit", "credit balance", "usage credits", "usage limit reached",
+                   "rate limit reached", "not logged in", "invalid api key", "invalid bearer token",
+                   "authentication failed", "token has expired", "please run /login",
+                   "native binary not installed")
 REFUSAL_CHARS = 400
 
 
@@ -625,30 +858,50 @@ def _tokens(value) -> int:
     return 0
 
 
-def _result_event(stdout: str) -> dict | None:
-    """The last `type: result` event: one JSON line, or the whole stdout when that is the one object."""
-    last = None
-    for line in (stdout or "").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict) and event.get("type") == "result":
-            last = event
-    if last is not None:
-        return last
-    text = (stdout or "").strip()
-    if text.startswith("{") and text.endswith("}"):
-        try:
-            event = json.loads(text)
-        except ValueError:
-            return None
-        if isinstance(event, dict) and event.get("type") == "result":
-            return event
-    return None
+def _claude_events(stdout: str):
+    """Claude writes one JSON result or one event per line."""
+    try:
+        event = json.loads(stdout)
+    except ValueError:
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                yield event
+    else:
+        if isinstance(event, dict):
+            yield event
+
+
+def _claude_generated_block(block) -> bool:
+    if not isinstance(block, dict):
+        return False
+    field = {"text": "text", "text_delta": "text", "thinking": "thinking", "thinking_delta": "thinking",
+             "redacted_thinking": "data", "signature_delta": "signature"}.get(block.get("type"))
+    return bool(field and block.get(field))
+
+
+def _claude_generated_output(event: dict) -> bool:
+    if event.get("type") == "assistant":
+        message = event.get("message")
+        if not isinstance(message, dict):
+            return False
+        if _tokens(message.get("usage")):
+            return True
+        # Claude Code also emits its provider error as an assistant message with an explicit error field.
+        blocks = message.get("content")
+        return not event.get("error") and isinstance(blocks, list) and any(_claude_generated_block(b) for b in blocks)
+    if event.get("type") == "stream_event":
+        stream = event.get("event")
+        if not isinstance(stream, dict):
+            return False
+        message = stream.get("message")
+        if _tokens(stream.get("usage")) or (isinstance(message, dict) and _tokens(message.get("usage"))):
+            return True
+        return _claude_generated_block(stream.get("delta") or stream.get("content_block"))
+    return False
 
 
 def _account_sentence(text: str) -> str | None:
@@ -663,29 +916,46 @@ def _account_sentence(text: str) -> str | None:
     return None
 
 
-def account_refused(stdout: str, stderr: str) -> str | None:
+def account_refused(stdout: str, stderr: str, returncode: int) -> str | None:
     """The account refusing, or None when Claude answered.
 
-    A result event decides it: only a short `is_error` that spent no tokens and names a weekly limit, a credit
-    balance or usage credits. Usage missing counts as nothing spent. A result that is not that is Claude's, even
-    when stderr says the words. With no result JSON, the whole reply has to be that short sentence.
+    A result event decides it: only a short `is_error` naming an account refusal, with no generated text,
+    tool calls or tokens spent. With no result JSON, the CLI must have failed and the whole reply must be
+    that short sentence.
     """
-    event = _result_event(stdout)
-    if event is not None:
-        if event.get("is_error") is not True or _tokens(event.get("usage")) != 0:
+    if '"tool_use"' in stdout or '"tool_result"' in stdout:
+        return None
+    result = None
+    for event in _claude_events(stdout):
+        if _claude_generated_output(event):
             return None
-        return _account_sentence(event.get("result"))
+        if event.get("type") == "result":
+            result = event
+    if result is not None:
+        if result.get("is_error") is not True or _tokens(result.get("usage")) != 0:
+            return None
+        return _account_sentence(result.get("result"))
+    if returncode == 0:
+        return None
     return _account_sentence((stdout or "") + (stderr or ""))
 
 
 def run_claude(argv: list[str]) -> int:
     """Claude Code, argv untouched. A refusal of the account runs the same argv through opencode."""
     real = claude_bin()
-    if not os.access(real, os.X_OK):
-        print(f"agent_cli: {real} is not there (set CLAUDE_BIN, or AGENT_CLI=opencode)", file=sys.stderr)
-        return 127
-    child = subprocess.run([real, *argv], capture_output=True, text=True, encoding="utf-8", errors="replace")
-    reason = account_refused(child.stdout, child.stderr)
+    env = {key: value for key, value in os.environ.items() if key != "OPENCODE_API_KEY"}
+    try:
+        child = subprocess.run([real, *argv], env=env, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+    except OSError:
+        child = subprocess.CompletedProcess(argv, 127, "", f"agent_cli: {real} is not there or cannot start\n")
+        reason = "the Claude CLI could not start"
+    else:
+        formats = [arg.split("=", 1)[1] if "=" in arg else argv[i + 1]
+                   for i, arg in enumerate(argv) if arg.startswith("--output-format=")
+                   or (arg == "--output-format" and i + 1 < len(argv))]
+        structured = bool(formats) and formats[-1] in ("json", "stream-json")
+        reason = account_refused(child.stdout, child.stderr, child.returncode) if child.returncode or structured else None
     if reason is None:
         sys.stdout.write(child.stdout)
         sys.stderr.write(child.stderr)
@@ -710,7 +980,7 @@ def run_claude(argv: list[str]) -> int:
         sys.stderr.write(child.stderr)
         return child.returncode or 1
     try:
-        return run_opencode(args, os.getcwd())
+        return run_opencode(args, os.getcwd(), fallback_reason="Claude Code was unavailable before work began")
     except Refused as e:
         print(f"::error::agent_cli: refused: {e}", file=sys.stderr)
         return 2
@@ -718,6 +988,9 @@ def run_claude(argv: list[str]) -> int:
 
 def main(argv: list[str]) -> int:
     if argv[:1] == ["--which-model"]:
+        if (os.environ.get("AGENT_CLI") or "").casefold() == "codex":
+            print(CODEX_MODEL)
+            return 0
         # For a workflow that runs opencode itself (opencode-review.yml): the same choice and the same refusal.
         try:
             model, notes = pick_model(argv[1] if len(argv) > 1 else None, os.environ)
@@ -727,8 +1000,25 @@ def main(argv: list[str]) -> int:
         announce(notes)
         print(model)
         return 0
+    if (os.environ.get("AGENT_CLI") or "").casefold() == "codex":
+        args = parse(argv)
+        console_key = os.environ.get("OPENCODE_API_KEY", "")
+        for key in MODEL_KEYS:
+            os.environ.pop(key, None)
+        try:
+            access = subscription_access()
+            print(f"agent_cli: codex runs {CODEX_MODEL}", file=sys.stderr, flush=True)
+            return run_codex(args, os.getcwd(), access)
+        except (Refused, OSError) as error:
+            if not console_key or not shutil.which("opencode"):
+                print(f"::error::agent_cli: Codex could not start: {error}", file=sys.stderr, flush=True)
+                return 2
+            print(f"::warning::agent_cli: Codex could not start: {error}", file=sys.stderr, flush=True)
+            return run_opencode(args, os.getcwd(), console_key=console_key, fallback_reason="Codex was unavailable before work began")
     use_subscription = (os.environ.get("AGENT_AUTH") or "").casefold() == "chatgpt"
+    console_key = ""
     if use_subscription:
+        console_key = os.environ.get("OPENCODE_API_KEY", "")
         for key in MODEL_KEYS:
             os.environ.pop(key, None)
     elif (os.environ.get("AGENT_CLI") or "claude") == "claude":
@@ -749,7 +1039,18 @@ def main(argv: list[str]) -> int:
         return 127
     try:
         if use_subscription:
-            return run_opencode(args, workspace, subscription_access())
+            try:
+                access = subscription_access()
+            except Refused:
+                if not console_key:
+                    raise
+                reason = "ChatGPT could not supply a usable access grant"
+            else:
+                try:
+                    return run_opencode(args, workspace, access, console_key=console_key)
+                except SubscriptionRefused as error:
+                    reason = str(error)
+            return run_opencode(args, workspace, console_key=console_key, fallback_reason=reason)
         return run_opencode(args, workspace)
     except Refused as e:
         print(f"::error::agent_cli: refused: {e}", file=sys.stderr)
