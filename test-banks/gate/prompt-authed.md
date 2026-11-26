@@ -15,6 +15,7 @@ Rules:
 - Otherwise read-only: never buy, book, pay, add to cart, post, message anyone, or change anything but this one new account's sign-up.
 - If a bot check or CAPTCHA stops you, pass it through the node itself: unbrowse_challenge (look, then click, drag, hold or type as its picture shows) until it no longer asks. Report a gate only when the node could not pass it, or the site asks for a phone number or anything else you do not have.
 - Use at most {max_steps} tool calls. Do not guess: only report data you actually saw in a tool result.
+- After the site confirms account creation, use up to five extra calls if the signed-in check still needs them. Use those calls only to dismiss a visible interstitial and read the signed-in result.
 - If the tool offers a one-call "run" or learned-tool path, you may use it. If it offers a browser, use the site's own pages.
 
 When you finish, end your reply with exactly one JSON object in a ```json code block, and nothing after it:
