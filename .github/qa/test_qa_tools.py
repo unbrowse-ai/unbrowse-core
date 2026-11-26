@@ -156,6 +156,7 @@ class Window(unittest.TestCase):
     """The window draws itself: no screen is read, no key reaches another app, on a person's own Mac or anywhere."""
 
     def setUp(self):
+        (TMP / "shots").mkdir(exist_ok=True)
         path = TMP / "bin/unbrowse-window"
         path.write_text(WINDOW)
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
@@ -185,6 +186,8 @@ class Window(unittest.TestCase):
         err, text = call("window", {"action": "click", "text": "Nope", "wait_s": 0.1})
         self.assertTrue(err)
         self.assertIn("TextNotFound", text)
+        self.assertIn("current picture: ", text)
+        self.assertTrue(qa_tools.is_png(Path(text.rsplit("current picture: ", 1)[1])))
         call("window", {"action": "click", "text": "Add a card", "wait_s": 0.1})
         self.assertIn("--nanoui-script=live:3;click:Vault;live:2;click:Add a card;live:2", self.runs()[-1])
         call("window", {"action": "click", "text": "Money", "wait_s": 0.1})

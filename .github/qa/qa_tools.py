@@ -399,9 +399,14 @@ def window(args):
             # Each picture is a new run of the window from where it opens, the steps so far done again. A step that
             # changed the node (Open my node on the terms) is gone from where it opens now: the new step alone, then.
             fresh = render(target, [step, "live:2"], wait) is None
-        log_step({"n": n, "tool": "window", "action": f"{action} {step.split(':', 1)[1]}", "name": label, "alive": window_alive(), "picture": target.name if fresh or not why else None})
-        if why and not fresh:
-            return True, f"{action} didn't happen: {why}"
+        failed = why is not None and not fresh
+        pictured = not failed
+        if failed and action == "click" and "TextNotFound" in why:
+            pictured = picture_now(target, list(script), wait) is None
+        log_step({"n": n, "tool": "window", "action": f"{action} {step.split(':', 1)[1]}", "name": label, "alive": window_alive(),
+                  "picture": target.name if pictured else None, "why": why if failed else None})
+        if failed:
+            return True, f"{action} didn't happen: {why}" + (f"; current picture: {target}" if pictured else "")
         if fresh:
             script.clear()
         script.extend([step, "live:2"])
