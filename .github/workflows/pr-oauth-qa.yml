@@ -305,10 +305,12 @@ jobs:
           { echo "### Gate bank (slice), tree \`$TREE\`"; cat "$GATE/verdict.md"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
           [ "$status" = 0 ] && echo "GATE_OK scope=slice tree=${TREE:0:12}"
           exit "$status"
+      # The PR build and the pinned test workflow can come from different trees.
+      # Staging only reuses slice artifacts whose tests came from its own tree.
       - if: ${{ !cancelled() && steps.gate.outputs.tree != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gate-bank-slice-${{ steps.gate.outputs.tree }}
+          name: gate-bank-slice-${{ steps.gate.outputs.tree }}-pr-oauth
           path: |
             ${{ runner.temp }}/gate/results.jsonl
             ${{ runner.temp }}/gate/score.md
