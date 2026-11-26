@@ -93,6 +93,14 @@ fn actions_for(role: &str) -> Vec<&'static str> {
     }
 }
 
+fn site_for_browse_result(result: Result<&str, &str>, previous: impl FnOnce() -> Option<String>) -> Option<String> {
+    match result {
+        Ok(site) => Some(site.into()),
+        Err(agent_browser_core::session::STOPPED) => None,
+        Err(_) => previous(),
+    }
+}
+
 pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String, named: &str) -> Result<Value, Fail> {
     // A command whose words came as one item is the agent's to resend, said before any browser starts.
     if let Some(said) = crate::browse::words_run_together(&args) {
@@ -346,10 +354,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     node.events.emit("activity", ());
     // A command that timed out may still have done its work (a page that never goes quiet still loaded): the node
     // learns from what the browser did either way.
-    let on = match &out {
-        Ok((on, ..)) => Some(on.clone()),
-        Err(_) => crate::browse::last_site(&session),
-    };
+    let on = site_for_browse_result(out.as_ref().map(|(on, ..)| on.as_str()).map_err(String::as_str), || crate::browse::last_site(&session));
     if let (true, Some(on)) = (leaves && !learning, &on) {
         crate::browse::set_goal(on, &session, &goal);
     }
@@ -1040,6 +1045,14 @@ pub(super) async fn do_challenge(
 #[cfg(test)]
 mod observe_tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_navigation_does_not_supply_a_site_for_its_new_goal() {
+        let previous = || Some("before.example".to_string());
+        assert_eq!(site_for_browse_result(Err(agent_browser_core::session::STOPPED), previous), None);
+        assert_eq!(site_for_browse_result(Err("the browser timed out"), previous).as_deref(), Some("before.example"));
+        assert_eq!(site_for_browse_result(Ok("after.example"), previous).as_deref(), Some("after.example"));
+    }
 
     /// Loom's library, opened signed in, was told "a check that asks for a person, not the page asked for": its first
     /// HTML is an app's shell with a check's widget in it. At the address asked, a page that renders its own controls

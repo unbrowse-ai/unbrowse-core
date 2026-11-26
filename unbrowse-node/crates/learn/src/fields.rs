@@ -465,7 +465,8 @@ fn keys(path: &str) -> Vec<&str> {
 /// alike in every field they hold, not their top keys alone: a cache of different answers in one wrapping is not a list;
 /// and an answer's parts share the fields read, so a big early part can't keep its records from being read (2026-11-18).
 /// 8: a goal for one thing hands back the thing's own record, not the richest list beside it (2026-11-25).
-pub const DEFAULTS_RULE: u32 = 8;
+/// 9: release reads keep fields whose names and values carry a release version (2026-11-26).
+pub const DEFAULTS_RULE: u32 = 9;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
 /// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the

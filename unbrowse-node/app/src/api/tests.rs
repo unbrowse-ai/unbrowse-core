@@ -1193,6 +1193,31 @@ fn a_release_read_finds_the_saved_document_without_a_read_verb() {
 }
 
 #[test]
+fn a_release_read_keeps_the_requested_channel() {
+    let page = "https://registry.example/images/widget";
+    let beta = format!("{page}?channel=beta");
+    let mut document = route("document", "registry.example", "Read widget on registry.example", &[]);
+    document.root = beta.clone();
+    let mut step = step_of("GET", &beta, json!([]));
+    step["reads_page"] = json!(true);
+    document.graph.steps = vec![serde_json::from_value(step).unwrap()];
+    let ask = "latest published version of Widget";
+    assert!(page_routes(std::slice::from_ref(&document), ask, page).is_empty());
+    assert_eq!(page_routes(std::slice::from_ref(&document), ask, &beta).len(), 1);
+}
+
+#[test]
+fn a_release_read_does_not_answer_a_publish_request() {
+    let page = "https://registry.example/images/widget";
+    let mut document = route("document", "registry.example", "Read widget on registry.example", &[]);
+    document.root = page.into();
+    let mut step = step_of("GET", page, json!([]));
+    step["reads_page"] = json!(true);
+    document.graph.steps = vec![serde_json::from_value(step).unwrap()];
+    assert!(page_routes(&[document], "Publish the latest version of Widget", page).is_empty());
+}
+
+#[test]
 fn a_fixed_route_is_not_reused_for_a_new_query_value() {
     // A search route learned from ?search=planet with no input for it can only fetch planet; a new value relearns (#23).
     let mut fixed = route("w", "en.wikipedia.org", "search wikipedia", &[]);

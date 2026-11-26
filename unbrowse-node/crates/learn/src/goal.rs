@@ -251,7 +251,7 @@ pub fn page_holding(page: &Value, fields: &[Field], asked: &[String]) -> Holding
             Shape::Money => written.iter().filter(|l| money(l)).count(),
             Shape::Date => written.iter().filter(|l| date(l)).count(),
             Shape::Link => links,
-            Shape::ReleaseVersion => usize::from(has_release_version(text) || page["title"].as_str().is_some_and(has_release_version)),
+            Shape::ReleaseVersion => usize::from(page_shows_release(page["title"].as_str().unwrap_or_default(), text)),
             Shape::Plain => 0,
         };
         let needed = if f.shape == Shape::ReleaseVersion { 1 } else { FEWEST };
@@ -443,11 +443,29 @@ impl Read {
     }
 }
 
-/// A literal dotted release in the page's readable content, including a tag with a suffix such as `1.2.3-slim`.
-fn has_release_version(text: &str) -> bool {
-    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_')
-        .map(|word| word.trim_matches('.'))
-        .any(|word| release_parts(word).is_some_and(|parts| word.starts_with(['v', 'V']) || !dotted_day(parts)))
+/// A page can show its release in its heading, under an explicit version label, or in a tag row with the `latest` alias.
+fn page_shows_release(title: &str, text: &str) -> bool {
+    let name = title.split_whitespace().next().unwrap_or_default();
+    let heading = |line: &str| {
+        line.trim().split_once(char::is_whitespace).is_some_and(|(subject, version)| {
+            let version = version.trim();
+            subject.eq_ignore_ascii_case(name)
+                && release_parts(version).is_some_and(|parts| version.starts_with(['v', 'V']) || !dotted_day(parts))
+        })
+    };
+    if heading(title) || text.lines().find(|line| !line.trim().is_empty()).is_some_and(heading) {
+        return true;
+    }
+    // A rendered tag list may put its comma separators on separate lines.
+    text.replace("\n,\n", ", ").lines().any(|line| {
+        let mut tags = line.split(',').map(str::trim);
+        if tags.next().is_some_and(release_version_token) && tags.any(|tag| tag.eq_ignore_ascii_case("latest")) {
+            return true;
+        }
+        let Some((label, value)) = line.trim().split_once(':').or_else(|| line.trim().rsplit_once(char::is_whitespace)) else { return false };
+        matches!(label.trim().to_ascii_lowercase().as_str(), "latest version" | "latest release" | "latest tag" | "current version" | "current release" | "current tag")
+            && release_version_token(value.trim().trim_end_matches('.'))
+    })
 }
 
 fn release_version_token(value: &str) -> bool {
@@ -633,7 +651,7 @@ pub fn asks_a_change(goal: &str) -> bool {
 }
 
 /// The words that ask for a change (`asks_a_change`, `opens_with_a_change`).
-const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
+const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "publish", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
 
 /// Whether `goal` opens by asking for a change ("submit the order", "register an account", "check out", "log in"):
 /// its first word is the change it asks for. Loading a page changes nothing, so no call a page sends by itself as it
@@ -773,12 +791,25 @@ mod tests {
         for date in ["2026.11.26", "26.11.2026", "11.26.2026"] {
             let page = serde_json::json!({"title":"Example library", "text":format!("Last updated: {date}. No releases have been published.")});
             assert!(!page_holding(&page, &asked, &[]).has_shapes(), "{date}");
+            let page = serde_json::json!({"title":"Widget", "text":format!("Widget {date}")});
+            assert!(!page_holding(&page, &asked, &[]).has_shapes(), "{date}");
         }
         for version in ["2.34.2", "v2026.11.26"] {
             let page = serde_json::json!({"title":"Example library", "text":format!("Last updated: 2026.11.26\nLatest version {version}")});
             assert!(page_holding(&page, &asked, &[]).has_shapes(), "{version}");
         }
         assert!(holding(&serde_json::json!({"latest_version":"2026.11.26"}), &asked, &[]).has_shapes());
+    }
+
+    #[test]
+    fn a_release_read_requires_the_packages_own_version_on_a_rendered_page() {
+        let ask = fields("latest published version of widget");
+        for text in ["No Widget releases have been published. Requires Python 3.11.2.", "Examples\nInstall widget 2.33.0\nUpdated instructions for 2.34.2", "Changelog\n2.33.0\n2.32.0"] {
+            assert!(!page_holding(&serde_json::json!({"title":"Widget", "text":text}), &ask, &[]).has_shapes(), "{text}");
+        }
+        for text in ["Widget 2.34.2\nRequires Python 3.11.2", "Supported tags\n2.34.2\n,\nstable\n,\nlatest", "Details\nLatest version: 2.34.2"] {
+            assert!(page_holding(&serde_json::json!({"title":"Widget | Registry", "text":text}), &ask, &[]).has_shapes(), "{text}");
+        }
     }
 
     #[test]

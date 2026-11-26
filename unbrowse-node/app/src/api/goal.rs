@@ -1169,9 +1169,11 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
         return Vec::new();
     }
     let asked = asked_of(goal, url);
+    let page = url::Url::parse(url).ok();
     let mut found: Vec<_> = routes
         .iter()
         .filter(|r| !r.write && r.fetched.is_none() && !r.judged.named && fits(r, url))
+        .filter(|r| !release || page.as_ref().is_some_and(|page| url::Url::parse(&r.root).is_ok_and(|root| &root == page)))
         .filter_map(|r| {
             let document = release && r.graph.steps.last().is_some_and(|step| step.reads_page) && calls_the_page_itself(r, url);
             let shared = if read { goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count() } else { 0 };
