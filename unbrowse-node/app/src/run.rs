@@ -786,12 +786,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // Nothing the call hands back, or keeps, says a secret the vault filled in: it says the reference. Nor one the
     // node typed on the route's site, or the vault holds for it: a page that shows a password shows it in the answer
     // of the call that read it too.
-    let mut secrets = filled.secrets.clone();
-    secrets.extend(crate::browse::secrets_of(&unbrowse_learn::identity::site_of(&route.site)));
     // Nor a session the site's jar filled in at call time, which a site may say back (a debug block, a "signed in
     // as" line): the agent reads the jar entry's name in its place. A value too short to be a session is left alone.
-    secrets.extend(jar_secrets(&route.graph));
-    let scrub = Scrub::of(&secrets);
+    let scrub = Scrub::of_route(&route, filled.secrets.clone());
     let mut truncated = None;
     let mut shown = None;
     // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
@@ -1624,6 +1621,12 @@ struct Scrub {
 }
 
 impl Scrub {
+    fn of_route(route: &store::Route, mut secrets: Vec<(String, String)>) -> Self {
+        secrets.extend(crate::browse::secrets_of(&unbrowse_learn::identity::site_of(&route.site)));
+        secrets.extend(jar_secrets(&route.graph));
+        Self::of(&secrets)
+    }
+
     fn of(secrets: &[(String, String)]) -> Scrub {
         let mut forms: Vec<String> = Vec::new();
         let mut names: Vec<String> = Vec::new();
@@ -1933,10 +1936,17 @@ fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: 
 }
 
 /// The unprojected data and rendered links of a reply. Confirmation compares the data.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WholeAnswer {
     pub data: serde_json::Value,
-    rendered_links: Option<serde_json::Value>,
+    pub rendered_links: Option<serde_json::Value>,
+}
+
+impl WholeAnswer {
+    pub(crate) fn from_walk(route: &store::Route, data: serde_json::Value, links: Vec<serde_json::Value>) -> Self {
+        let rendered_links = (!links.is_empty()).then(|| Scrub::of_route(route, Vec::new()).json(serde_json::Value::Array(links)));
+        Self { data, rendered_links }
+    }
 }
 
 impl From<serde_json::Value> for WholeAnswer {

@@ -1620,8 +1620,8 @@ impl RouteClient {
             if let (true, Some(page)) = (run.target.status >= 400, answer.as_object_mut()) {
                 page.insert("status".into(), Value::from(run.target.status));
             }
-            if let Some(links) = self.rendered_links.as_mut().filter(|_| !read && answer.is_object() && answer.get("links").is_none()) {
-                *links = crate::page::rendered_links(body, &run.target.url);
+            if let Some(links) = self.rendered_links.as_mut().filter(|_| !read) {
+                *links = crate::page::links_beside_state(body, &run.target.url, &answer);
             }
             return (Ok(answer), ledger);
         }

@@ -18,6 +18,7 @@
   "api::tests::a_read_that_errors_goes_on_wherever_it_stood_in_the_order",
   "api::tests::each_search_gets_its_own_listings_not_an_empty_strip_beside_them",
   "api::tests::every_reply_carries_its_ask_id",
+  "api::tests::a_document_walk_and_its_replay_keep_the_links_to_their_structured_records",
   "api::tests::concurrent_aliased_calls_keep_their_own_unprojected_answers",
   "api::tests::every_do_reply_names_one_outcome",
   "api::tests::an_error_over_mcp_keeps_its_outcome",

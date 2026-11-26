@@ -115,7 +115,7 @@ fn a_walks_answer_is_its_own_call_read_as_the_route_reads_it() {
     let route = keep_candidate(&walks, "w1", strong, "search shop items", "You").unwrap();
     let given = HashMap::from([("q".to_string(), "lamp".to_string())]);
     let answer = walks_answer(&walks, "w1", &route, &given).expect("the walk made the call");
-    assert_eq!(things_in(&answer), 8, "{answer}");
+    assert_eq!(things_in(&answer.data), 8, "{}", answer.data);
     assert!(walks_answer(&walks, "w2", &route, &given).is_none());
 }
 

@@ -316,6 +316,15 @@ pub(crate) fn rendered_links(body: &str, base: &url::Url) -> Vec<Value> {
     std::mem::take(page["links"].as_array_mut().expect("a page read has links"))
 }
 
+/// The links from a document whose structured answer does not already carry a link view.
+pub fn links_beside_state(body: &str, base: &url::Url, state: &Value) -> Vec<Value> {
+    if state.is_object() && state.get("links").is_none() {
+        rendered_links(body, base)
+    } else {
+        Vec::new()
+    }
+}
+
 /// The fewest lines with a price that make a page's text a price list.
 const FEWEST_PRICES: usize = 3;
 

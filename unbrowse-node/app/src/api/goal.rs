@@ -154,7 +154,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 Ok((r, Some(whole))) if r["ok"].as_bool() == Some(true) => {
                     let reply = crate::run::as_a_reply(&route, &inputs, &body.fields, whole.clone(), began.elapsed().as_millis() as u64, r["browser"].as_bool() == Some(true));
                     let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &inputs };
-                    let held = unanswered_on(&reply, &route, &ask, &whole.data).map(|w| w.as_str().unwrap_or("its answer is not this page's").to_string());
+                    let held = unanswered_from(&r, &route, &ask, Some(&whole)).map(|w| w.as_str().unwrap_or("its answer is not this page's").to_string());
                     if let Some(out) = empty_page_reply(&r, &route, &ask, &whole.data, &body.fields, held.as_deref()) {
                         return Ok(out);
                     }
@@ -283,7 +283,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         }
         let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &asked };
         let this = match called {
-            Ok(r) => match unanswered_on(&r, &route, &ask, whole.as_ref().map(|answer| &answer.data).unwrap_or(&r["data"])) {
+            Ok(r) => match unanswered_from(&r, &route, &ask, whole.as_deref()) {
                 None => {
                     // A route whose call found the site drifted was learned again from its plan, and answered by the new one.
                     let again = r.get("learned_again").and_then(|v| v.as_str()).and_then(store::load_route);
@@ -503,11 +503,12 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     (called, whole) = call::with_call_answer(do_call_as_seen(node, a, route.id.clone(), inputs, body.fields.clone(), Some(route.write))).await;
                 }
                 match called {
-                    Ok(r) => match unanswered_on(&r, &route, &ask, whole.as_ref().map(|answer| &answer.data).unwrap_or(&r["data"])) {
+                    Ok(r) => match unanswered_from(&r, &route, &ask, whole.as_deref()) {
                         None => Ok((route, by, r)),
                         Some(why) => {
                             let said = why.as_str().unwrap_or("its call failed").to_string();
                             if r["ok"].as_bool() == Some(true) {
+                                eprintln!("   [goal] {} {} was called and its answer not taken: {}", route.method, route.site, said.chars().take(200).collect::<String>());
                                 not_this_page = Some((route.id.clone(), said.clone()));
                             }
                             failed = failed.or(Some(json!({ "route_id": route.id, "error": why })));
@@ -815,13 +816,14 @@ pub(super) fn empty_page_reply(r: &Value, route: &store::Route, ask: &Asked, dat
 /// however it went: it may have landed. With no page to go on to, so does any answer.
 #[cfg(test)]
 pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option<Value> {
-    unanswered_on(r, route, ask, &r["data"])
+    unanswered_from(r, route, ask, None)
 }
 
-fn unanswered_on(r: &Value, route: &store::Route, ask: &Asked, data: &Value) -> Option<Value> {
+fn unanswered_from(r: &Value, route: &store::Route, ask: &Asked, whole: Option<&crate::run::WholeAnswer>) -> Option<Value> {
     if route.write {
         return None;
     }
+    let data = whole.map(|answer| &answer.data).unwrap_or(&r["data"]);
     let ok = r["ok"].as_bool() == Some(true);
     let page = !ask.url.is_empty();
     if ok && page && not_this_page(data, ask.subject) {
@@ -831,6 +833,13 @@ fn unanswered_on(r: &Value, route: &store::Route, ask: &Asked, data: &Value) -> 
     let holds = || *held_goal.get_or_init(|| {
         if holds_goal(data, ask.goal) {
             return true;
+        }
+        if let Some(links) = whole.and_then(|answer| answer.rendered_links.as_ref()).and_then(Value::as_array) {
+            let records = route.heard.records_at.as_deref().map_or(Some(data), |place| learn::confirm::stable_list_at(data, place));
+            let fields = unbrowse_learn::goal::fields(ask.goal);
+            if records.and_then(|rows| unbrowse_learn::goal::holding_with_rendered_links(rows, links, &fields, &[], ask.goal)).is_some() {
+                return true;
+            }
         }
         let Ok(base) = url::Url::parse(&route.root) else { return false };
         let (read, drawn) = unbrowse_learn::fields::with_markup_read_at(data.clone(), &base);
@@ -1914,9 +1923,9 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
 /// The reply a learn's first answer makes when the walk answered (`learn::walks_answer`, `whole` as the site sent it):
 /// shaped as a call's (`run::as_a_reply`), with `records` counted on the whole answer where the route's records were
 /// seen (`run::records_where_seen`), as a call's reply carries it, so `unanswered` reads it alike.
-pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &Value, ms: u64) -> Value {
-    let mut r = crate::run::as_a_reply(route, inputs, fields, whole.clone().into(), ms, true);
-    if let Some(records) = crate::run::records_where_seen(route, whole) {
+pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &crate::run::WholeAnswer, ms: u64) -> Value {
+    let mut r = crate::run::as_a_reply(route, inputs, fields, whole.clone(), ms, true);
+    if let Some(records) = crate::run::records_where_seen(route, &whole.data) {
         r["records"] = json!(records);
     }
     r
@@ -1926,12 +1935,12 @@ pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>
 /// answer would (`unanswered`): the reply (`walk_served`), and the route's first answer written whole as a call's
 /// sighting is (`sighted::called`, as `run.rs` writes one): the answer a later value's own call is held against (calls
 /// first, `confirm::by_its_call`). None, and nothing written, where it doesn't answer.
-pub(super) fn take_the_walks_answer(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &Value, ask: &Asked, ms: u64) -> Option<Value> {
+pub(super) fn take_the_walks_answer(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &crate::run::WholeAnswer, ask: &Asked, ms: u64) -> Option<Value> {
     let r = walk_served(route, inputs, fields, whole, ms);
-    if unanswered_on(&r, route, ask, whole).is_some() {
+    if unanswered_from(&r, route, ask, Some(whole)).is_some() {
         return None;
     }
-    learn::sighted::called(route, &HashMap::new(), Some(whole), true, 0, 0);
+    learn::sighted::called(route, &HashMap::new(), Some(&whole.data), true, 0, 0);
     Some(r)
 }
 
@@ -1962,7 +1971,7 @@ fn first_call_behind(node: &Arc<Node>, a: &Agent, route: &store::Route, inputs: 
         let (called, whole) = rt.block_on(call::with_the_browser_shut(true, call::with_call_answer(do_call_as_seen(&n, &a, route.id.clone(), inputs.clone(), fields, Some(route.write)))));
         let ask = Asked { url: &url, goal: &route.what, subject: &subject, reworded: false, sibling: false, given: &inputs };
         let why = match &called {
-            Ok(r) => unanswered_on(r, &route, &ask, whole.as_ref().map(|answer| &answer.data).unwrap_or(&r["data"])).map(|w| w.as_str().unwrap_or("its answer is not the page's").to_string()),
+            Ok(r) => unanswered_from(r, &route, &ask, whole.as_deref()).map(|w| w.as_str().unwrap_or("its answer is not the page's").to_string()),
             Err((_, e)) => Some(e.clone()),
         };
         eprintln!("   [confirm] {}: its first call, behind the reply: {}", route.id, why.as_deref().map_or("answered on its own".to_string(), |w| format!("didn't answer on its own: {w}")));

@@ -149,7 +149,7 @@ fn the_walks_own_answer_is_a_replys_records_counted_where_they_were_seen() {
     store::use_home(&home);
     let mut route = search_route("goal-cov-walks-answer", 1, "kettle", &[]);
     route.heard.records_at = Some("results".into());
-    let whole: Value = serde_json::from_str(&kettle_body()).unwrap();
+    let whole = serde_json::from_str::<Value>(&kettle_body()).unwrap().into();
     let inputs = HashMap::from([("q".to_string(), "kettle".to_string())]);
     let reply = walk_served(&route, &inputs, &[], &whole, 12);
     assert_eq!(reply["records"], json!(6), "counted at the place the records were seen: {reply}");
