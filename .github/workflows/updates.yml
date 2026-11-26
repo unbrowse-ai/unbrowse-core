@@ -193,9 +193,7 @@ jobs:
   updates:
     name: Update metadata
     needs: package
-    if: >-
-      github.ref == 'refs/heads/staging' &&
-      github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false'
+    if: github.ref == 'refs/heads/staging'
     runs-on: ubuntu-24.04
     environment: release
     permissions:

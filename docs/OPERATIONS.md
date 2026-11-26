@@ -909,8 +909,8 @@ Read from the live services on 30 October 2026.
      `package.json`; nodes read exact versions, and `@unbrowse/updates`' first real version is `1.0.1`).
      `node .github/scripts/npm-preflight.mjs` says what is left.
   2. On npmjs.com, give each of those and `unbrowse` a trusted publisher: GitHub Actions, organization `unbrowse-ai`,
-     repository `unbrowse`, workflow `release.yml`, environment `release`; and for `@unbrowse/updates` a second
-     one, the same with workflow `updates.yml`. A new one must publish within 2 days or it expires.
+     repository `unbrowse`, workflow `release.yml`, environment `release`. The daily update maintenance workflow
+     has its own trusted publisher configuration for `@unbrowse/updates`. A new publisher must publish within two days or it expires.
   3. Run the Release workflow by hand, or let the next release run. A trusted publisher can't be read from outside, so
      one left out shows only when `npm-publish.sh` is refused.
 - **GitHub settings are external to this repository.** The workflows place signing and publishing jobs in the `release`
