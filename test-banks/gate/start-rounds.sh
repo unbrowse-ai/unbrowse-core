@@ -87,7 +87,7 @@ while [ "$r" -lt "$rounds" ]; do
   echo "round $r on 127.0.0.1:$got"
   token=$(cat "$dir/token")
   echo "::add-mask::$token"
-  jq -n --arg unb "${UNB_MCP:-$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb}" --arg token "$token" --arg node "http://127.0.0.1:$got" \
+  jq -n --arg unb "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" --arg token "$token" --arg node "http://127.0.0.1:$got" \
     '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: $node, UNBROWSE_AGENT_TOKEN: $token}}}}' > "$dir/mcp.json"
   rm -f "$dir/token"
   mcps="$mcps --mcp $dir/mcp.json"
