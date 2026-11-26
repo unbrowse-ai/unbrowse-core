@@ -590,6 +590,8 @@ class Phases(unittest.TestCase):
         for trace in (
             [call("unbrowse_do", '{"how":"called","route":{"id":"other"},"result":{"ok":true}}')],
             [dict(direct, input={"route_id": "other"})],
+            [dict(call("unbrowse_call", '{"ok":true,"browser":false,"route_id":"other","replaced":"saved"}'), input={"route_id": "saved"})],
+            [call("unbrowse_do", '{"how":"called","route":{"id":"saved"},"result":{"ok":true,"route_id":"other"}}')],
             [call("unbrowse_do", '{"how":"working","ask":"ask_1"}')],
         ):
             self.assertEqual(run_gate.twin_outcome(dict(warm, trace=trace), cold), "honest_fail")

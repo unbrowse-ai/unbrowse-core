@@ -5002,8 +5002,8 @@ fn a_document_walk_and_its_replay_keep_the_links_to_their_structured_records() {
     })).collect();
     let page = |related| {
         let anchors = (0..5).map(|i| {
-            let label = if related { format!("Brass Desk Lamp {i} $25") } else { format!("Shop information {i}") };
-            format!("<a href='/item/{i}'>{label}</a><a href='/item/{i}?map=1'>Show on map {i}</a>")
+            let label = if related { format!("Brass Desk Lamp {i}<span>$25</span>") } else { format!("Shop information {i}") };
+            format!("<a href='/item/{i}'>{label}</a><a href='/item/{i}?map=1'>Show on map</a>")
         }).collect::<String>();
         let titles = (0..5).map(|i| format!("<p>Brass Desk Lamp {i}</p>")).collect::<String>();
         let promotions: Vec<_> = (0..5).map(|i| {
@@ -5014,7 +5014,7 @@ fn a_document_walk_and_its_replay_keep_the_links_to_their_structured_records() {
             row
         }).collect();
         format!("<html><head><title>Desk lamps</title><script type='application/json'>{}</script></head><body><main>{titles}{anchors}</main></body></html>",
-            json!({"searchResults": {"listings": items}, "promotions": promotions}))
+            json!({"searchResults": {"listings": items}, "promotions": promotions, "labels": {"map": "Show on map"}}))
     };
     let body = page(true);
     let (home, rt, node, agent, port) = node_and_site("walked-rendered-links", vec![(200, Box::leak(body.clone().into_boxed_str()))]);
@@ -5037,10 +5037,11 @@ fn a_document_walk_and_its_replay_keep_the_links_to_their_structured_records() {
     assert_eq!(walked.data["searchResults"]["listings"].as_array().unwrap().len(), 5);
     let cold = goal::take_the_walks_answer(&route, &given, &[], &walked, &ask, 42).expect("the document names and links its five rows");
     assert_eq!(cold["browser"], true);
+    assert!(cold["data"].get("promotions").is_none());
     let first_links = cold["data"]["links"].as_array().unwrap();
     assert_eq!(first_links[..5].iter().map(|link| link["url"].as_str().unwrap()).collect::<Vec<_>>(),
         (0..5).map(|i| format!("http://127.0.0.1:{port}/item/{i}")).collect::<Vec<_>>());
-    assert_eq!(first_links[5]["text"], "Show on map 0");
+    assert_eq!(first_links[5]["text"], "Show on map");
     let mut title_route = route.clone();
     title_route.what = "list the results with the title and price".into();
     let priced = crate::run::as_a_reply(&title_route, &given, &[], walked.clone(), 42, false);
@@ -5208,6 +5209,7 @@ fn a_browserless_search_serves_the_opening_pages_completed_empty_results() {
         if confirmed {
             page.heard.said_back = Some("chairs".into());
             page.heard.records_at = Some("search/listingCards".into());
+            page.heard.document_records = true;
         }
         store::save_route(&page).unwrap();
         let ask = DoBody {

@@ -142,7 +142,9 @@ def reply_says(text):
     meta = [reply, result] if isinstance(result, dict) else [reply]
     notes = (part.get(key) for part in meta for key in ("why", "error", "note"))
     route = reply.get("route")
-    route_id = route.get("id") if isinstance(route, dict) else None
+    route_id = meta[-1].get("learned_again") or meta[-1].get("route_id") or reply.get("route_id")
+    if route_id is None and isinstance(route, dict):
+        route_id = route.get("id")
     learned = reply.get("learned")
     return {"how": [how] if isinstance(how, str) else [],
             "browser": any(part.get("browser") is True for part in meta),
@@ -197,8 +199,9 @@ def route_evidence(trace, *, cold):
             seen.add(said["route"])
         if not cold and tool.endswith("unbrowse_call") and said.get("ok"):
             args = call.get("input")
-            if isinstance(args, dict) and isinstance(args.get("route_id"), str):
-                seen.add(args["route_id"])
+            actual = said.get("route") or (args.get("route_id") if isinstance(args, dict) else None)
+            if isinstance(actual, str):
+                seen.add(actual)
     return seen
 LOCK = threading.Lock()
 RSS_CAP_MB = 2560

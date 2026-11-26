@@ -655,8 +655,8 @@ jobs:
               || echo "::warning::the client on $1 exited $?: its result reads what it left"
           }
           chrome_count() {
-            if [ -f "$1" ]; then awk '/^chrome_(headless|headed)_launch / { n++ } END { print n+0 }' "$1"
-            else echo 0; fi
+            [ -f "$1" ] || { echo missing; return; }
+            awk '/^chrome_(headless|headed)_launch([[:space:]]|$)/ { n++ } END { print n+0 }' "$1"
           }
           r=0
           while [ -d "$GATE/runs/round-$r" ]; do
@@ -668,7 +668,9 @@ jobs:
                 for f in "$GATE/runs/round-$r/warm"/*.args; do one "$f" & done
                 wait
                 after=$(chrome_count "$guard")
-                echo "$((after - before))" > "$GATE/runs/round-$r/warm/chrome-launches.txt"
+                count=missing
+                if [[ "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then count=$((after - before)); fi
+                echo "$count" > "$GATE/runs/round-$r/warm/chrome-launches.txt"
               fi
               kill "$(cat "$RUNNER_TEMP/n$r/node.pid")" 2>/dev/null || true
               echo "round $r done"
