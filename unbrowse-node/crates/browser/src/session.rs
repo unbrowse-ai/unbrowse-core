@@ -402,6 +402,31 @@ mod tests {
         assert_eq!(browse_move(&open, ready, Some(ready + NUDGE_EVERY), 1, ready + NUDGE_EVERY + QUIET), Move::Wait);
     }
 
+    #[test]
+    fn an_unanswered_cross_site_fetch_does_not_hold_a_quiet_nudge() {
+        let page = "https://packages.example/search/?q=geospatial";
+        let ready = tokio::time::Instant::now();
+        let mut open = Open::default();
+        let mut request = serde_json::json!({
+            "method": "Network.requestWillBeSent",
+            "params": {"requestId": "status", "type": "Fetch", "documentURL": page,
+                       "request": {"url": "https://status.example.net/api/v2/status.json"}}
+        });
+        open.note(&request, page, &asked_of(page), ready);
+        let nudged = ready + NUDGE_EVERY;
+        assert_eq!(browse_move(&open, ready, Some(nudged), 1, nudged + QUIET), Move::End);
+
+        let mut streaming = open.clone();
+        let response = serde_json::json!({"method": "Network.responseReceived", "params": {"requestId": "status"}});
+        streaming.note(&response, page, &asked_of(page), nudged);
+        assert_eq!(browse_move(&streaming, ready, Some(nudged), 1, nudged + QUIET), Move::Wait);
+
+        request["params"]["requestId"] = "results".into();
+        request["params"]["request"]["url"] = "https://search.example.net/v2/list?q=geospatial".into();
+        open.note(&request, page, &asked_of(page), ready);
+        assert_eq!(browse_move(&open, ready, Some(nudged), 1, nudged + QUIET), Move::Wait);
+    }
+
     /// What the browser's own pages ask for (its new-tab page's bar: a call and a script that never come back) never
     /// holds the walk past its settle time; the same requests made by the walked page do.
     #[test]
@@ -1917,8 +1942,8 @@ fn after_capture_deadline(now: tokio::time::Instant, waiting: bool, queued: bool
 /// answered, or its scripts had not all arrived and it was never sent.
 #[derive(Default, Clone)]
 struct Open {
-    /// Every data call sent and not yet finished.
-    calls: std::collections::HashSet<String>,
+    /// Every data call sent and not yet finished, with whether it went to the page's host or a related host.
+    calls: std::collections::HashMap<String, bool>,
     /// Of what is open, what says the page is still asking: a data call that sends what the page's address was asked
     /// (the page asking for its answer), and a data call whose answer has begun and is still arriving (a stream). A
     /// call that sends the page's whole address is reporting the page, not asking for it.
@@ -1949,7 +1974,7 @@ impl Open {
             // waited for while it is on its way, as any call, but sending it is not the page reading on, and an answer
             // to it that carries nothing (`REPORT_ANSWER`) has the page acting on nothing.
             "Network.requestWillBeSent" if reports(v, page) => {
-                self.calls.insert(id.clone());
+                self.calls.insert(id.clone(), false);
                 self.reporting.insert(id);
             }
             "Network.requestWillBeSent" => {
@@ -1960,7 +1985,7 @@ impl Open {
                 self.note_sent(v, kind, id, page, asked);
             }
             // An answer that has begun: until it ends, it is arriving.
-            "Network.responseReceived" if self.calls.contains(&id) && !self.reporting.contains(&id) => {
+            "Network.responseReceived" if self.calls.contains_key(&id) && !self.reporting.contains(&id) => {
                 self.asking.insert(id);
             }
             "Network.loadingFinished" | "Network.loadingFailed" => {
@@ -1978,11 +2003,15 @@ impl Open {
     fn note_sent(&mut self, v: &serde_json::Value, kind: Option<&str>, id: String, page: &str, asked: &[String]) {
         match kind {
             Some("XHR" | "Fetch") => {
-                let sent = format!("{} {}", v.pointer("/params/request/url").and_then(|u| u.as_str()).unwrap_or_default(), v.pointer("/params/request/postData").and_then(|p| p.as_str()).unwrap_or_default());
+                let url = v.pointer("/params/request/url").and_then(|u| u.as_str()).unwrap_or_default();
+                let sent = format!("{url} {}", v.pointer("/params/request/postData").and_then(|p| p.as_str()).unwrap_or_default());
                 if carries_what_was_asked(&sent, asked) && !reports_the_page(&sent, page) {
                     self.asking.insert(id.clone());
                 }
-                self.calls.insert(id);
+                let related = url::Url::parse(page).ok().zip(url::Url::parse(url).ok()).is_some_and(|(page, call)| {
+                    page.host_str().zip(call.host_str()).is_some_and(|(page, call)| sent_to(page, call) || sent_to(call, page))
+                });
+                self.calls.insert(id, related);
             }
             Some("Script") if v.pointer("/params/request/url").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("http")) => {
                 self.scripts.insert(id);
@@ -1999,10 +2028,15 @@ impl Open {
     }
 
     /// Whether a nudge made at `nudged` left the page doing nothing: it sent nothing since, in any context, and nothing
-    /// it asked is still open or just answered. A reader who scrolls to the end and sees nothing come has read the page.
+    /// it asked is still open or just answered. A pending call to the page's own host can still bring its data. A
+    /// request to an unrelated host needs evidence that it carries the question or that its answer has begun.
     fn did_nothing_since(&self, nudged: tokio::time::Instant, now: tokio::time::Instant) -> bool {
         let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
-        self.last_sent.is_none_or(|at| at < nudged) && self.calls.is_empty() && self.scripts.is_empty() && !acting
+        self.last_sent.is_none_or(|at| at < nudged)
+            && self.asking.is_empty()
+            && !self.calls.values().any(|related| *related)
+            && self.scripts.is_empty()
+            && !acting
     }
 
     /// Whether the walk waits on, `past` its settle time: for what the page is still asking, and a moment after each

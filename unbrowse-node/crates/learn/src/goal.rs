@@ -648,8 +648,15 @@ pub fn money(s: &str) -> bool {
 /// Whether a string is an address: absolute, or a path on the site.
 pub fn link(s: &str) -> bool {
     let s = s.trim();
-    (s.starts_with("https://") || s.starts_with("http://") || (s.starts_with('/') && !s.starts_with("//") && s.len() > 1))
-        && !s.contains(char::is_whitespace)
+    if s.contains(char::is_whitespace) {
+        return false;
+    }
+    if let Some(relative) = s.strip_prefix("//") {
+        return relative.split_once('/').is_some_and(|(host, path)| !host.is_empty() && !path.is_empty());
+    }
+    s.starts_with("https://") || s.starts_with("http://")
+        || s.starts_with('/') && s.len() > 1
+        || s.strip_prefix("../").or_else(|| s.strip_prefix("./")).is_some_and(|path| !path.is_empty())
 }
 
 const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
@@ -905,6 +912,7 @@ mod tests {
             assert!(!money(no), "{no}");
         }
         assert!(link("https://shop.example/item/1") && link("/item/1"));
+        assert!(link("../products/lamp") && link("./products/lamp") && link("//shop.example/products/lamp"));
         assert!(!link("a title") && !link("//cdn") && !link("/"));
         for yes in ["2026-10-28T10:00:00Z", "28 Oct 2026", "October 28, 2026", "Sat, 1 Nov"] {
             assert!(date(yes), "{yes}");

@@ -146,12 +146,14 @@ def reply_says(text):
     if route_id is None and isinstance(route, dict):
         route_id = route.get("id")
     learned = reply.get("learned")
+    companions = reply.get("learned_routes")
     return {"how": [how] if isinstance(how, str) else [],
             "browser": any(part.get("browser") is True for part in meta),
             "hands": how == "browse" or any(HANDS.search(note) for note in notes if isinstance(note, str)),
             "route": route_id if isinstance(route_id, str) else None,
             "learned": [row["route_id"] for row in learned if isinstance(row, dict) and isinstance(row.get("route_id"), str)]
                        if isinstance(learned, list) else [],
+            "companions": [route for route in companions if isinstance(route, str)] if isinstance(companions, list) else [],
             "ok": meta[-1].get("ok") is True}
 
 
@@ -197,6 +199,8 @@ def route_evidence(trace, *, cold):
         how = "learned" if cold else "called"
         if tool.endswith("unbrowse_do") and how in said["how"] and said.get("ok") and said.get("route"):
             seen.add(said["route"])
+            if cold:
+                seen.update(said.get("companions") or ())
         if not cold and tool.endswith("unbrowse_call") and said.get("ok"):
             args = call.get("input")
             actual = said.get("route") or (args.get("route_id") if isinstance(args, dict) else None)

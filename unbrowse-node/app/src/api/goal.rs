@@ -561,7 +561,12 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             for old in superseded(&routes, &goal, &url, &route) {
                 let _ = store::retire_route_for(&old.id, &route.id);
             }
-            json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) })
+            let mut reply = json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) });
+            let companions = walked.as_deref().map(|walk| node.walks.companions(walk, &route.id)).unwrap_or_default();
+            if !companions.is_empty() {
+                reply["learned_routes"] = json!(companions);
+            }
+            reply
         }
         // Nothing done on the page changes these: the agent hears why, as for a plain request refused above.
         Err(Unlearned::Unwalkable(why)) => return Err(Failed::new(StatusCode::BAD_REQUEST, why, Said::new(Outcome::NotAllowed, "learn.unwalkable"))),
@@ -774,7 +779,7 @@ pub(super) fn calls_the_page_itself(route: &store::Route, url: &str) -> bool {
     let theirs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     page.origin() == call.origin()
         && pieces.len() == theirs.len()
-        && pieces.iter().zip(&theirs).all(|(a, b)| b.contains('{') || a.eq_ignore_ascii_case(b))
+        && pieces.iter().zip(&theirs).all(|(a, b)| b.contains('{') || percent_encoding::percent_decode_str(a).eq(percent_encoding::percent_decode_str(b)))
 }
 
 /// What `unanswered` says of an answer without what the goal asks for.
@@ -799,22 +804,28 @@ pub(super) fn empty_page_reply(r: &Value, route: &store::Route, ask: &Asked, dat
         || !calls_the_page_itself(route, ask.url) {
         return None;
     }
-    let mut changed = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| {
-        let now = ask.given.get(&i.name)?;
-        i.default.as_ref().is_some_and(|was| was != now).then_some(now.as_str())
-    });
-    let term = changed.next()?;
-    if changed.any(|v| v != term) {
-        return None;
-    }
     let witness = if route.heard.document_records {
         Some(learn::confirm::stable_list_at(data, route.heard.records_at.as_deref()?)?)
     } else {
         None
     };
+    let mut changed = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| {
+        let now = ask.given.get(&i.name)?;
+        i.default.as_ref().is_some_and(|was| was != now).then_some(now.as_str())
+    });
+    let evidence = match changed.next() {
+        Some(term) if changed.any(|v| v != term) => return None,
+        Some(term) => unbrowse_learn::answer::empty_search_fields(data, term, witness),
+        None if witness.is_some() => route.inputs.iter().filter(|i| !i.secret && !i.file)
+            .filter_map(|i| ask.given.get(&i.name).or(i.default.as_ref()))
+            .find_map(|term| unbrowse_learn::answer::empty_search_fields(data, term, witness)),
+        None => None,
+    }?;
     let mut wanted = fields.to_vec();
-    wanted.extend(unbrowse_learn::answer::empty_search_fields(data, term, witness)?);
+    wanted.extend(evidence);
     let mut view = crate::run::as_a_reply(route, ask.given, &wanted, data.clone().into(), 0, false);
+    let sent: Vec<&str> = ask.given.values().map(String::as_str).collect();
+    view = super::said_to_an_agent_who_sent(route, view, &sent);
     let mut result = r.clone();
     for key in ["data", "fields", "truncated"] {
         result[key] = view[key].take();
@@ -1328,6 +1339,8 @@ pub(super) fn records_for_ask(mut reply: Value, route: &store::Route, ask: &Aske
         view_route.fields.clear();
         let mut view = crate::run::as_a_reply(&view_route, ask.given, fields, whole.clone(),
             reply["ms"].as_u64().unwrap_or_default(), reply["browser"] == true);
+        let sent: Vec<&str> = ask.given.values().map(String::as_str).collect();
+        view = super::said_to_an_agent_who_sent(route, view, &sent);
         for field in ["data", "fields", "truncated"] {
             reply[field] = view[field].take();
         }

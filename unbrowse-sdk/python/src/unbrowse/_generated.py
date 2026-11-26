@@ -280,6 +280,9 @@ class CallResult(_CallResultRequired, total=False):
     """How many records the answer holds where a confirming browse saw this route's records, read on the answer whole before the reply chose its fields or cut it: 0 is the site finding nothing, null an answer without that place. Absent where no place was seen."""
     bounties: BountyAsks
     browser: bool
+    route_id: str
+    replaced: str
+    learned_again: str
     outcome: Outcome
     outcome_from: str
     next: Next
@@ -507,6 +510,7 @@ class _DoResultCalledRequired(TypedDict):
 
 class DoResultCalled(_DoResultCalledRequired, total=False):
     picked_by: str
+    learned_routes: List[str]
     outcome: Outcome
     outcome_from: str
     next: Next
