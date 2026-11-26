@@ -4938,6 +4938,40 @@ fn another_stored_read_is_called_before_browser_confirmation() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[test]
+fn a_browserless_search_serves_the_opening_pages_completed_empty_results() {
+    let (home, rt, node, agent, _) = node_and_site("completed-empty-search", vec![(200, "{}")]);
+    let state = json!({"context":{"query":"zqxv"},"listingCards":[],"numberOfResults":0,"pending":false,"error":null});
+    let (port, heard) = hearing_site(json!({"search":state,"chrome":{"theme":"light","script":"y".repeat(64_000)}}).to_string());
+    let goal = "search product listings with names and prices";
+    let mut page = a_lamps_route_on("opening-page", port);
+    page.what = goal.into();
+    page.root = format!("http://127.0.0.1:{port}/find?q=lamps");
+    page.path = "/find?q={q}".into();
+    page.graph.steps[0].url = format!("http://127.0.0.1:{port}/find?q={{q}}");
+
+    for confirmed in [false, true] {
+        if confirmed {
+            page.heard.said_back = Some("chairs".into());
+            page.heard.records_at = Some("search/listingCards".into());
+        }
+        store::save_route(&page).unwrap();
+        let ask = DoBody {
+            goal: goal.into(), url: format!("http://127.0.0.1:{port}/find?q=zqxv"), browser: "never".into(),
+            inputs: HashMap::new(), session: String::new(), fields: vec!["chrome.theme".into()], many: true, budget_usdc: None,
+        };
+        let reply = rt.block_on(do_goal(&node, &agent, ask)).expect("the completed empty result answers the ask");
+        assert_eq!(reply["outcome"], "answered_empty", "{reply}");
+        assert_eq!(reply["outcome_from"], "goal.empty_page_search", "{reply}");
+        assert_eq!(reply["result"]["browser"], false, "{reply}");
+        assert_eq!(reply["result"]["records"], 0, "{reply}");
+        assert_eq!(reply["result"]["data"]["search"], state, "{reply}");
+        assert_eq!(reply["result"]["data"]["chrome"]["theme"], "light", "{reply}");
+    }
+    assert_eq!(*heard.lock().unwrap(), ["/find?q=zqxv", "/find?q=zqxv"]);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A second value on a learned search route is answered by that route's own call, the same route, and no page is
 /// walked, where the answer is a page read whole: its results sit among the links of the site's frame, a hundred
 /// links both values' pages hold. Before, fewer than half the links naming the new value put the call in doubt, the
