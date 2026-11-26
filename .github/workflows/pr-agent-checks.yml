@@ -143,7 +143,7 @@ jobs:
     name: OpenCode subscription checks
     needs: [security, build]
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (github.ref == format('refs/pull/{0}/merge', github.event.pull_request.number))
-    uses: unbrowse-ai/unbrowse-core/.github/workflows/pr-oauth-qa.yml@bc7a326b0a680ef93338b189f532b38241201282 # PR OAuth QA
+    uses: unbrowse-ai/unbrowse-core/.github/workflows/pr-oauth-qa.yml@42bd69c08a3e376e50aed8f063acf58c58ba08d3 # PR OAuth QA
     permissions:
       actions: read
       contents: read
