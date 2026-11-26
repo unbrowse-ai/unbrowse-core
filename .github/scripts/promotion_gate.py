@@ -617,7 +617,7 @@ TOP1K_FLOOR = "test-banks/gate/promoted-1k.json"
 NOT_MEASURED = ("infra", "error")
 # Outcomes the judge read an answer for: the confidently wrong rate's denominator.
 ANSWERED = ("right", "confidently_wrong", "unfinished", "warm_browsed")
-OUTCOMES = ANSWERED + ("set_aside", "honest_fail") + NOT_MEASURED
+MEASURED = ANSWERED + ("set_aside", "honest_fail")
 # The verdict line's order, the slice's ("right N, set aside N, confidently wrong N, honest fail N, error N"): the
 # dashboard's parseVerdict reads it by that shape.
 COUNTED_IN_ORDER = ("right", "set_aside", "confidently_wrong", "honest_fail", "error", "unfinished", "warm_browsed",
@@ -655,6 +655,10 @@ def top1k_counts(final):
     return stats
 
 
+def unmeasured_top1k_count(ids, verdicts):
+    return sum(verdicts.get(tid) not in MEASURED for tid in ids)
+
+
 def _rate(n, d):
     return Fraction(n, d) if d else Fraction(0)
 
@@ -682,7 +686,7 @@ def check_top1k(ids, attempts, floor, meta):
                             "why": str((res.get("judge") or {}).get("why") or res.get("fail_reason") or "")[:300]})
     stats = top1k_counts(final)
     stats["not_run"], stats["not_rerun"], stats["rereads"] = len(missing), len(unrerun), len(rereads)
-    unmeasured = sorted(t for t, o in final.items() if o not in OUTCOMES or o in NOT_MEASURED)
+    unmeasured = sorted(t for t, o in final.items() if o not in MEASURED)
 
     def few(xs):
         return ", ".join(xs[:12]) + (" …" if len(xs) > 12 else "")
@@ -699,6 +703,10 @@ def check_top1k(ids, attempts, floor, meta):
     if not verdicts or floor.get("right") is None:
         problems.append(f"bench: no floor recorded ({TOP1K_FLOOR}). Run the bench on the last promoted build and record "
                         f"it (promotion_gate.py record-1k) before the first promotion")
+        return problems, stats, rereads
+    unmeasured_floor = unmeasured_top1k_count(ids, verdicts)
+    if unmeasured_floor:
+        problems.append(f"bench: floor has {unmeasured_floor} of {len(ids)} tasks missing or unmeasured")
         return problems, stats, rereads
     if not meta.get("runner"):
         problems.append("bench: NOT MEASURED: the run does not say which runner it ran on (meta.json), so it cannot be "
@@ -747,13 +755,18 @@ def cmd_record_1k(a):
     meta = _load_json(a.top1k_meta, {}) or {}
     if not meta.get("runner"):
         raise SystemExit("record-1k: the run's meta.json names no runner; a floor must say where it was taken")
-    verdicts = {i: attempts[i][-1]["outcome"] for i in top1k_ids(cases) if i in attempts}
+    ids = top1k_ids(cases)
+    verdicts = {i: attempts[i][-1]["outcome"] for i in ids if i in attempts}
+    unmeasured = unmeasured_top1k_count(ids, verdicts)
+    if not ids or unmeasured:
+        raise SystemExit(f"record-1k: refusing an incomplete floor: {unmeasured} of {len(ids)} tasks "
+                         "missing or unmeasured")
     stats = top1k_counts(verdicts)
     record = {"build": a.build, "recorded": time.strftime("%Y-%m-%d", time.gmtime()), "runner": meta["runner"],
               "tree": meta.get("tree"), "commit": meta.get("commit"), "node_ref": meta.get("node_ref"),
               "run": meta.get("run"), "right": stats["right"], "answered": stats["answered"],
               "confidently_wrong": stats["confidently_wrong"], "set_aside": stats["set_aside"],
-              "not_measured": stats["not_measured"] + len(top1k_ids(cases)) - len(verdicts), "verdicts": verdicts}
+              "not_measured": stats["not_measured"], "verdicts": verdicts}
     with open(a.out, "w") as f:
         json.dump(record, f, indent=1, sort_keys=True)
         f.write("\n")
