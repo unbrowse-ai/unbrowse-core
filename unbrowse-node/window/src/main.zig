@@ -113,5 +113,10 @@ pub fn main(init: std.process.Init) !void {
     links.listen(app, &state);
     // Linux and Windows hand a link to a new process as an argument; a Mac sends it to the running app.
     for (args) |arg| if (links.isLink(arg)) state.openLink(arg);
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--qa-window-session") and app.flags.hidden) {
+            return @import("qa_session.zig").run(init.io, gpa, state.window.?);
+        }
+    }
     try app.run();
 }

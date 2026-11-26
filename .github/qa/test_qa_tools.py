@@ -129,101 +129,109 @@ class TerminalTest(unittest.TestCase):
         self.assertIn("no window is open", text)
 
 
-# A stand-in for the window: hidden, it stays up; with --nanoui-snapshot it draws a PNG unless its script clicks a text
-# that isn't drawn ("Nope"). Every run's words go to a log.
-WINDOW = """#!/bin/sh
-echo "$HOME | $*" >> "$(dirname "$0")/window-runs.log"
-gone="$(cat "$(dirname "$0")/gone" 2>/dev/null)"
-if [ -n "$gone" ]; then
-  for a in "$@"; do case $a in --nanoui-script=*"$gone;live:2;"*) echo "error: TextNotFound" >&2; exit 1 ;; esac; done
-fi
-for a in "$@"; do
-  case $a in
-    --nanoui-hidden) exec sleep 60 ;;
-    --nanoui-script=*click:Nope*) echo "error: TextNotFound" >&2; exit 1 ;;
-  esac
-done
-for a in "$@"; do
-  case $a in --nanoui-snapshot=*) { printf '\\211PNG\\r\\n\\032\\n'; head -c 20000 /dev/zero; } > "${a#--nanoui-snapshot=}" ;; esac
-done
+# A fresh window starts at Welcome until it persists the terms. Its next screen lives in the process.
+WINDOW = """import os
+import sys
+import time
+from pathlib import Path
+
+root = Path(__file__).parent
+terms = root / "terms-accepted"
+screen = "agents" if terms.exists() else "welcome"
+moves = {
+    ("welcome", "click:Get started"): "terms",
+    ("terms", "click:Agree and continue"): "sign-in",
+    ("sign-in", "click:Skip for now"): "apps",
+    ("apps", "click:Next"): "web",
+    ("web", "click:Not now"): "done",
+    ("done", "click:Open Unbrowse"): "agents",
+    ("agents", "click:Vault"): "vault",
+}
+
+def draw(target, script):
+    global screen
+    with (root / "window-runs.log").open("a") as log:
+        print(f"{os.getpid()} | {script}", file=log)
+    for step in script.split(";"):
+        if step.startswith("live:") or step == "key:escape":
+            continue
+        next_screen = moves.get((screen, step))
+        if not next_screen:
+            return False
+        screen = next_screen
+        if screen == "sign-in":
+            terms.touch()
+    Path(target).write_bytes(bytes.fromhex("89504e470d0a1a0a") + bytes(20000))
+    return True
+
+with (root / "window-runs.log").open("a") as log:
+    print(f"{Path.home()} | {' '.join(sys.argv[1:])}", file=log)
+if "--qa-window-session" in sys.argv:
+    for request in sys.stdin:
+        target, script = request.rstrip(chr(10)).split(chr(9), 1)
+        print("ok" if draw(target, script) else "error: TextNotFound", flush=True)
+elif "--nanoui-hidden" in sys.argv:
+    time.sleep(60)
+else:
+    flags = dict(arg.split("=", 1) for arg in sys.argv[1:])
+    if not draw(flags["--nanoui-snapshot"], flags["--nanoui-script"]):
+        print("error: TextNotFound", file=sys.stderr)
+        sys.exit(1)
 """
 
 
 class Window(unittest.TestCase):
-    """The window draws itself: no screen is read, no key reaches another app, on a person's own Mac or anywhere."""
+    """The hidden window keeps its transient view across clicks and pictures."""
 
     def setUp(self):
         path = TMP / "bin/unbrowse-window"
-        path.write_text(WINDOW)
+        path.write_text(f"#!{sys.executable}\n{WINDOW}")
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
         (TMP / "bin/window-runs.log").unlink(missing_ok=True)
+        (TMP / "bin/terms-accepted").unlink(missing_ok=True)
         os.environ["QA_WINDOW"] = str(path)
+        qa_tools.SHOTS.mkdir(parents=True, exist_ok=True)
         self.addCleanup(lambda: call("window", {"action": "close"}))
 
     def runs(self):
         return (TMP / "bin/window-runs.log").read_text().splitlines()
 
-    def test_open_keeps_a_hidden_window_on_this_node_and_pictures_it(self):
-        err, text = call("window", {"action": "open", "wait_s": 0.2, "wait": 0})
-        self.assertFalse(err, text)
-        self.assertTrue(qa_tools.window_alive())
-        hidden, drawn = self.runs()[0], self.runs()[1]
-        self.assertIn("--nanoui-hidden", hidden)
-        self.assertIn("--nanoui-snapshot=", drawn)
-        home = Path(drawn.split(" | ")[0])
+    def test_window_keeps_onboarding_state_across_pictures(self):
+        error, reply = call("window", {"action": "open", "wait_s": 0.1})
+        self.assertFalse(error, reply)
+        home = Path(self.runs()[0].split(" | ")[0])
         self.assertEqual((home / ".unbrowse").resolve(), (TMP / "home").resolve())
-        self.assertTrue(qa_tools.is_png(Path(text.rsplit(": ", 1)[1])))
 
-    def test_each_click_replays_the_steps_before_it_and_a_missing_text_is_an_error(self):
-        call("window", {"action": "open", "wait_s": 0.2})
-        err, text = call("window", {"action": "click", "text": "Vault", "wait_s": 0.1})
-        self.assertFalse(err, text)
-        self.assertIn("--nanoui-script=live:3;click:Vault;live:2", self.runs()[-1])
-        err, text = call("window", {"action": "click", "text": "Nope", "wait_s": 0.1})
-        self.assertTrue(err)
-        self.assertIn("TextNotFound", text)
-        call("window", {"action": "click", "text": "Add a card", "wait_s": 0.1})
-        self.assertIn("--nanoui-script=live:3;click:Vault;live:2;click:Add a card;live:2", self.runs()[-1])
-        call("window", {"action": "click", "text": "Money", "wait_s": 0.1})
-        self.assertIn("--nanoui-script=live:3;click:Vault;live:2;click:Add a card;live:2;click:Money;live:2", self.runs()[-1])
+        for label in ("Get started", "Agree and continue", "Skip for now", "Next", "Not now", "Open Unbrowse", "Vault"):
+            with self.subTest(label=label):
+                error, reply = call("window", {"action": "click", "text": label, "wait_s": 0.1})
+                self.assertFalse(error, reply)
+                self.assertTrue(qa_tools.is_png(Path(reply.rsplit(": ", 1)[1])))
+        self.assertIn("--nanoui-hidden --qa-window-session", self.runs()[0])
+        actions = self.runs()[1:]
+        self.assertEqual(len(actions), 8)
+        self.assertEqual(len({line.split(" | ")[0] for line in actions}), 1)
+        self.assertEqual(sum("click:Agree and continue" in line for line in actions), 1)
 
-    def test_a_walk_through_the_sidebar_is_not_walked_again_for_each_picture(self):
-        walk = ["click:Skip for now", "live:2", "click:Live", "live:2", "click:Browser", "live:2", "click:Vault", "live:2",
-                "click:Add a card", "live:2", "click:Money", "live:2", "click:Node", "live:2"]
-        self.assertEqual(qa_tools.replay(walk), ["click:Skip for now", "live:2", "click:Vault", "live:2", "click:Add a card",
-                                                 "live:2", "click:Node", "live:2"])
-        self.assertEqual(qa_tools.replay([]), [])
+    def test_missing_text_is_an_error_and_the_same_window_stays_open(self):
+        call("window", {"action": "open", "wait_s": 0.1})
+        error, reply = call("window", {"action": "click", "text": "Nope", "wait_s": 0.1})
+        self.assertTrue(error)
+        self.assertIn("TextNotFound", reply)
+        self.assertTrue(qa_tools.window_alive())
+        error, reply = call("window", {"action": "click", "text": "Get started", "wait_s": 0.1})
+        self.assertFalse(error, reply)
 
-    def test_a_picture_after_some_seconds_is_drawn_that_long_after_the_call(self):
-        call("window", {"action": "open", "wait_s": 0.2})
-        for name in ("Live", "Browser", "Money", "Settings", "Node"):
-            call("window", {"action": "click", "text": name, "wait_s": 0.1})
-        err, text = call("window", {"action": "shot", "after_s": 12, "name": "ask"})
-        self.assertFalse(err, text)
-        deadline = time.time() + 5
-        while time.time() < deadline and "window-ask" not in self.runs()[-1]:
+    def test_delayed_picture_drives_the_current_window_in_the_background(self):
+        call("window", {"action": "open", "wait_s": 0.1})
+        error, reply = call("window", {"action": "shot", "after_s": 12, "name": "ask"})
+        self.assertFalse(error, reply)
+        target = Path(reply.split(", at ")[1].split(": carry on")[0])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not qa_tools.is_png(target):
             time.sleep(0.05)
-        drawn = self.runs()[-1]
-        self.assertIn("--nanoui-wait=0 ", drawn)
-        self.assertTrue(drawn.endswith("--nanoui-script=live:3;live:9"), drawn)
-
-    def test_a_step_that_changed_the_node_is_not_done_again(self):
-        call("window", {"action": "open", "wait_s": 0.2})
-        gone = TMP / "bin/gone"  # after the first click, the terms are gone from where the window opens
-        gone.write_text("click:Open my node")
-        self.addCleanup(gone.unlink, missing_ok=True)
-        self.assertFalse(call("window", {"action": "click", "text": "Open my node", "wait_s": 0.1})[0])
-        err, text = call("window", {"action": "click", "text": "Vault", "wait_s": 0.1})
-        self.assertFalse(err, text)
-        self.assertIn("earlier steps changed the node", text)
-        self.assertTrue(self.runs()[-1].endswith("--nanoui-script=live:3;click:Vault;live:2"), self.runs()[-1])
-        err, text = call("window", {"action": "click", "text": "Money", "wait_s": 0.1})
-        self.assertIn("--nanoui-script=live:3;click:Money;live:2", self.runs()[-1])
-        call("window", {"action": "click", "text": "Add a card", "wait_s": 0.1})
-        gone.write_text("click:Money")  # a picture now: the steps so far no longer apply, so the window as it opens
-        err, text = call("window", {"action": "shot", "wait_s": 0.1})
-        self.assertFalse(err, text)
-        self.assertTrue(self.runs()[-1].endswith("--nanoui-script=live:3;live:2"), self.runs()[-1])
+        self.assertTrue(qa_tools.is_png(target), reply)
+        self.assertTrue(self.runs()[-1].endswith(" | live:12"), self.runs()[-1])
 
     def test_only_keys_and_one_line_texts_are_taken(self):
         call("window", {"action": "open", "wait_s": 0.2})
