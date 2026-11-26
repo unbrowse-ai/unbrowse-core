@@ -56,6 +56,11 @@ class ReleaseOrder(unittest.TestCase):
         self.assertEqual(checks["steps"], self.jobs["npm"]["steps"][:-2])
         self.assertNotIn("npm-publish.sh", "\n".join(s.get("run", "") for s in checks["steps"]))
 
+    def test_the_runbook_dispatches_publication_in_the_public_repository(self):
+        operations = (RELEASE.parents[2] / "docs/OPERATIONS.md").read_text()
+        self.assertIn("gh workflow run release.yml --repo unbrowse-ai/unbrowse --ref release/X.Y", operations)
+        self.assertNotIn("gh workflow run release.yml --repo unbrowse-ai/unbrowse-core --ref release/X.Y", operations)
+
     def test_every_published_file_is_checked_against_the_job_that_made_it(self):
         # The program archives and browser programs are recorded by `platforms`, which runs nothing from a package
         # registry and finishes before `sdks` runs third-party build code; every file `sdks` hands on is recorded there.
