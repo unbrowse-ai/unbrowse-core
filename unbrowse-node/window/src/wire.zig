@@ -171,6 +171,8 @@ pub const CallResult = struct {
     retry: ?Retry = null,
     truncated: ?Truncated = null,
     fields: ?Fields = null,
+    /// Origin of the HTTP response that answered the call, after redirects, when observed.
+    answer_origin: []const u8 = "",
     ignored_inputs: []const []const u8 = &.{},
     inputs: []const []const u8 = &.{},
     also_sends: []const RouteStep = &.{},

@@ -742,6 +742,10 @@
             }
           ]
         },
+        "answer_origin": {
+          "type": "string",
+          "description": "Origin of the HTTP response that answered the call, after redirects, when observed."
+        },
         "ignored_inputs": {
           "type": "array",
           "items": {

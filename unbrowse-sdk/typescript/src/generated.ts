@@ -132,6 +132,8 @@ export type CallResult = {
   retry: Retry | null;
   truncated: Truncated | null;
   fields?: Fields | null;
+  /** Origin of the HTTP response that answered the call, after redirects, when observed. */
+  answer_origin?: string;
   ignored_inputs?: string[];
   inputs?: string[];
   also_sends?: RouteStep[];

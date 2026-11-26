@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -21,7 +22,8 @@ def answer(items, expected=None):
         "source": {"url": "https://example.com/issues?state=open", "goal": "Read open release issues",
                    "inputs": {"state": "open"}, "fields": ["items[].id", "items[].title", "items[].state"]},
         "rows": "/items", "key": "/id", "fields": ["/title", "/state"],
-        "reply": {"how": "learned", "route": {"id": "route-a", "site": "example.com", "write": False},
+        "reply": {"how": "learned", "route": {"id": "route-a", "site": "example.com", "write": False,
+                                               "inputs": [{"name": "state", "secret": False}]},
                   "result": {"ok": True, "data": {"items": items, "internal": "excluded-canary"}}},
     }
 
@@ -34,6 +36,8 @@ def inspect(request, endpoint, **metadata):
     route = request["reply"]["route"]
     request["inspection"] = {"route": {**route, "inputs": route.get("inputs", []), **metadata},
                              "steps": [{"method": "GET", "url": endpoint}]}
+    url = urlsplit(endpoint)
+    request["reply"]["result"]["answer_origin"] = f"{url.scheme}://{url.netloc}"
 
 
 class UnbrowseMemorySkill(unittest.TestCase):
@@ -103,9 +107,15 @@ class UnbrowseMemorySkill(unittest.TestCase):
         reject(lambda r: r["source"]["inputs"].update(state="closed"), "binding changed")
         def add_secret(r):
             r["source"]["inputs"]["pin"] = "test-only-canary"
-            r["reply"]["route"]["inputs"] = [{"name": "pin", "secret": True}]
+            r["reply"]["route"]["inputs"].append({"name": "pin", "secret": True})
 
         reject(add_secret, "route marks an input as secret")
+        self.assertNotIn(b"test-only-canary", (Path(self.tmp.name) / "work.sqlite3").read_bytes())
+        aliased = answer([issue(7, "Workspace chooser loops")])
+        aliased.update(view="aliased")
+        add_secret(aliased)
+        aliased["source"]["inputs"] = {"lookup": aliased["source"]["inputs"]["pin"]}
+        self.assertIn("could be an alias for a secret input", self.cli("remember", request=aliased, succeeds=False)["error"])
         self.assertNotIn(b"test-only-canary", (Path(self.tmp.name) / "work.sqlite3").read_bytes())
         reject(lambda r: r.update(fields=["/accessToken"]), "credential field")
         reject(lambda r: r["source"].update(url="https://example.com/issues?accessToken=canary"), "credential parameter")
@@ -204,7 +214,7 @@ class UnbrowseMemorySkill(unittest.TestCase):
         foreign["to"]["view"] = "foreign-products"
         cross_origin = copy.deepcopy(products)
         cross_origin["view"] = "foreign-products"
-        inspect(cross_origin, "https://api.example.com:9443/products")
+        cross_origin["reply"]["result"]["answer_origin"] = "https://api.example.com:9443"
         self.cli("link", request=foreign)
         self.cli("remember", request=cross_origin)
         edge, = self.cli("graph", "foreign-product")["records"]
@@ -240,6 +250,21 @@ class UnbrowseMemorySkill(unittest.TestCase):
         joined = self.cli("graph", "order-product")
         self.assertEqual(joined["records"][0]["status"], "linked")
         self.assertEqual(joined["to"]["route_id"], "route-products")
+
+    def test_browser_collection_partial_and_missing_runtime_origin_cannot_join(self):
+        orders, products, rule = self.graph_views()
+        self.cli("remember", request=orders)
+        self.cli("link", request=rule)
+        products["reply"]["result"]["browser"] = True
+        origin = products["reply"]["result"].pop("answer_origin")
+        first = self.cli("remember", request=products)["observation_id"]
+        self.assertEqual(self.cli("graph", "order-product")["records"][0]["status"], "target_needs_origin")
+        products["expected"] = first
+        products["reply"]["result"]["answer_origin"] = origin
+        self.cli("remember", request=products)
+        linked = self.cli("graph", "order-product")
+        self.assertEqual(linked["records"][0]["status"], "linked")
+        self.assertEqual(linked["coverage"], "partial")
 
     def test_codex_bundle_installs_memory_and_discovers_it_from_the_main_skill(self):
         home = Path(self.tmp.name) / "home"
