@@ -244,9 +244,11 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             // The browser's own answer for the value is the reply: the route that stands is noted beside it, and
             // called only where the walk made neither route's call.
             let answered = match confirmation.answer {
-                Some(data) => {
+                Some(answer) => {
                     crate::run::served_by_the_browser(&standing, true, began.elapsed().as_millis() as u64, None);
-                    Ok(crate::run::as_a_reply(&standing, &inputs_for(&standing, &url, body.inputs.clone()), &body.fields, data.into(), began.elapsed().as_millis() as u64, true))
+                    let inputs = inputs_for(&standing, &url, body.inputs.clone());
+                    let reply = walk_served(&standing, &inputs, &body.fields, &answer.data, began.elapsed().as_millis() as u64);
+                    Ok(with_walk_origin(reply, &standing, &inputs, &answer.url))
                 }
                 None => do_call_fields(node, a, standing.id.clone(), inputs_for(&standing, &url, body.inputs.clone()), body.fields.clone()).await,
             };
@@ -480,7 +482,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     .as_deref()
                     .filter(|_| takes_the_walks_answer(&route))
                     .and_then(|w| learn::walks_answer(&node.walks, w, &route, &inputs))
-                    .and_then(|whole| take_the_walks_answer(&route, &inputs, &body.fields, &whole, &ask, ask_began.elapsed().as_millis() as u64));
+                    .and_then(|answer| {
+                        take_the_walks_answer(&route, &inputs, &body.fields, &answer.data, &ask, ask_began.elapsed().as_millis() as u64)
+                            .map(|reply| with_walk_origin(reply, &route, &inputs, &answer.url))
+                    });
                 if let Some(r) = from_the_walk {
                     first_call_behind(node, a, &route, &inputs, &body.fields, &url, &subject);
                     break Ok((route, BY_THE_WALK, r));
@@ -1849,6 +1854,21 @@ pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>
         r["records"] = json!(records);
     }
     r
+}
+
+fn with_walk_origin(mut reply: Value, route: &store::Route, inputs: &HashMap<String, String>, url: &url::Url) -> Value {
+    let (bound, mut ignored) = bind_inputs(route, inputs.clone());
+    ignored.extend(unreached(route, &bound));
+    ignored.sort();
+    ignored.dedup();
+    if !ignored.is_empty() {
+        reply["ignored_inputs"] = json!(ignored);
+        reply["inputs"] = json!(route.inputs.iter().map(|i| &i.name).collect::<Vec<_>>());
+    }
+    if let Some(origin) = crate::run::observed_walk_origin(route, &bound, url) {
+        reply["answer_origin"] = json!(origin);
+    }
+    reply
 }
 
 /// A learn's first reply from the walk's own answer (`whole`, as the site sent it), when it answers the ask as a call's

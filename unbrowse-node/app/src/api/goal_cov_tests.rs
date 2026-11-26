@@ -168,6 +168,21 @@ fn the_walks_own_answer_is_a_replys_records_counted_where_they_were_seen() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[test]
+fn a_walk_reply_reports_its_actual_origin_without_secret_hosts() {
+    let home = store::scratch_home("goal-cov-origin-metadata");
+    store::use_home(&home);
+    let mut route = search_route("origin-metadata", 1, "kettle", &[]);
+    route.inputs[0].secret = true;
+    let inputs = HashMap::from([("q".into(), "private-test-value".into())]);
+    let answer = json!({"ok": true});
+    let public = "https://catalog.example:9443/records?x=1".parse().unwrap();
+    let sensitive = "https://private-test-value.catalog.example/records".parse().unwrap();
+    assert_eq!(with_walk_origin(answer.clone(), &route, &inputs, &public)["answer_origin"], "https://catalog.example:9443");
+    assert!(with_walk_origin(answer, &route, &inputs, &sensitive).get("answer_origin").is_none());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// With learning turned off by the owner, a page no route does is not learned or walked: the ask is refused and says so.
 #[test]
 fn a_node_whose_owner_turned_learning_off_refuses_a_page_no_route_does() {

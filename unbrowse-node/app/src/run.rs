@@ -792,6 +792,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // as" line): the agent reads the jar entry's name in its place. A value too short to be a session is left alone.
     secrets.extend(jar_secrets(&route.graph));
     let scrub = Scrub::of(&secrets);
+    let answer_origin = answer_origin.filter(|origin| scrub.text(origin) == *origin);
     let mut truncated = None;
     let mut shown = None;
     // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
@@ -1589,6 +1590,19 @@ pub fn failure_variant(e: &unbrowse_learn::ReplayError, steps: usize) -> String 
 /// The shortest jar value read as a session: shorter ones (`en`, `1`, a currency) are a site's settings, and taking them
 /// out of an answer would change what it says.
 const JAR_SECRET_LEN: usize = 12;
+
+/// A captured browser response's origin, when exposing it would expose no session or input value.
+pub(crate) fn observed_walk_origin(route: &store::Route, inputs: &HashMap<String, String>, url: &url::Url) -> Option<String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let mut secrets = crate::browse::secrets_of(&unbrowse_learn::identity::site_of(&route.site));
+    secrets.extend(jar_secrets(&route.graph));
+    secrets.extend(route.owners_own().into_iter().filter(|(_, value)| !value.is_empty()).map(|(name, value)| (value, name)));
+    secrets.extend(route.inputs.iter().filter(|i| i.secret).filter_map(|i| Some((inputs.get(&i.name)?.clone(), i.name.clone()))));
+    let origin = url.origin().ascii_serialization();
+    (Scrub::of(&secrets).text(&origin) == origin).then_some(origin)
+}
 
 /// The values the jar of `graph`'s site holds that a call may send as a session, each with the name the reply shows
 /// in its place (`jar:<name>`).
