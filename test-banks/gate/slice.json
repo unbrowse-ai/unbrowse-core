@@ -23,7 +23,7 @@
   "phases:parabank#authed"
  ],
  "reference": {
-  "build": "staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet); the phase tasks: staging 804627cd (25 Nov 2026, debug), driven by hand one site at a time, the data read: booking.com cold learned with the browser (Tokyo hotels with yen prices), its warm twin called the same route with no browser (Osaka hotels with prices); Lazada's warm twin met its punish page (set aside); IMDb and Hacker News: PR #927 f73e0194b, QA runs 45459644193 and 45459913864, right in both. The Expand Testing Notes authenticated case was right in PR gate run 45741959787. New tasks have no reference verdict yet.",
+  "build": "staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet); the phase tasks: staging 804627cd (25 Nov 2026, debug), driven by hand one site at a time, the data read: booking.com cold learned with the browser (Tokyo hotels with yen prices), its warm twin called the same route with no browser (Osaka hotels with prices); Lazada's warm twin met its punish page (set aside); IMDb and Hacker News: PR #927 f73e0194b, QA runs 45459644193 and 45459913864, right in both. The Expand Testing Notes authenticated case was right in PR gate run 45741959787. Ticketmaster's warm twin returned the site's ordered events from the cold route by ID, with browser false, on the 885eb4fce PR build driven through MCP on 26 Nov 2026. Remaining new tasks have no reference verdict yet.",
   "verdicts": {
    "u6:customs-broker-1": "right",
    "lundy:pypi.org": "right",
@@ -39,7 +39,7 @@
    "phases:booking.com#warm": "right",
    "criteria:carousell.sg#warm": "new",
    "criteria:carousell.sg#none": "new",
-   "criteria:ticketmaster.com#warm": "new",
+   "criteria:ticketmaster.com#warm": "right",
    "steve:imdb-user-rating": "right",
    "steve:hn-second-search": "right",
    "phases:automation-exercise#authed": "new",

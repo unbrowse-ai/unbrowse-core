@@ -12441,6 +12441,11 @@ $(document).ready(function() {
         let form = format!("<html><head><title>Bank | Register for Free Online Account Access</title></head><body><h1>Signing up is easy!</h1><p>If you have an account with us you can sign-up for free instant online access. You will have to provide some personal information.</p><form><label>First Name:</label><input name='customer.firstName'/><label>Last Name:</label><input name='customer.lastName'/><label>Username:</label><input name='customer.username'/><label>Password:</label><input type='password' name='customer.password'/><button>Register</button></form><ul>{links}</ul></body></html>");
         let page = walked("GET", "https://bank.example/bank/register.htm", &form, true);
         assert!(picked_full("https://bank.example/bank/register.htm", "register a new customer account", vec![page.clone()]).is_err());
+        assert!(picked_full(
+            "https://bank.example/bank/register.htm",
+            "On the demo bank, register a fresh account, then read Accounts Overview.",
+            vec![page.clone()],
+        ).is_err());
         // The same page answers a goal that reads it.
         assert!(picked_full("https://bank.example/bank/register.htm", "read the bank's services page", vec![page]).is_ok());
     }

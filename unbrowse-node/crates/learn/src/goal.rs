@@ -609,11 +609,18 @@ pub fn asks_a_change(goal: &str) -> bool {
 const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
 
 /// Whether `goal` opens by asking for a change ("submit the order", "register an account", "check out", "log in"):
-/// its first word is the change it asks for. Loading a page changes nothing, so no call a page sends by itself as it
-/// loads does what such a goal asks: someone has to take the step on it. A goal that only names a change further on
-/// ("track my order", "latest blog post") opens with something else and is not one.
+/// its command starts with the change it asks for, after any opening location clause ("On the demo site, register").
+/// Loading a page changes nothing, so no call it sends by itself as it loads does what such a goal asks.
+/// A goal that only names a change further on ("track my order", "latest blog post") is not one.
 pub fn opens_with_a_change(goal: &str) -> bool {
-    let mut words = goal.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase());
+    let command = goal
+        .split_once(',')
+        .and_then(|(context, command)| {
+            let first = context.split_whitespace().next()?;
+            ["on", "in", "at"].iter().any(|word| first.eq_ignore_ascii_case(word)).then_some(command)
+        })
+        .unwrap_or(goal);
+    let mut words = command.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase());
     let first = words.next().unwrap_or_default();
     let second = words.next().unwrap_or_default();
     (first == "check" && second == "out") || (first == "log" && matches!(second.as_str(), "in" | "out" | "on")) || WRITES.contains(&first.as_str())
@@ -674,6 +681,14 @@ mod tests {
         for goal in ["track my order", "read the latest blog post", "search orders", "check guest access", "list comments", "top stories", ""] {
             assert!(!opens_with_a_change(goal), "{goal:?} opens with no change");
         }
+    }
+
+    #[test]
+    fn an_opening_site_context_does_not_hide_the_command() {
+        assert!(opens_with_a_change("On the demo bank, register a fresh account, then read Accounts Overview."));
+        assert!(opens_with_a_change("In the test store, log in and check the account."));
+        assert!(!opens_with_a_change("On the demo bank, read the registration instructions, then list the fields."));
+        assert!(!opens_with_a_change("Read the help page, register an account is one of the links."));
     }
 
     #[test]
