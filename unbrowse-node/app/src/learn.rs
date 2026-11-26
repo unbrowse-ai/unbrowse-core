@@ -5590,7 +5590,7 @@ fn heard_after(first: &store::Heard, second: &store::Heard) -> store::Heard {
 
 /// What the walk `id` that taught `route` answered the ask with, for the values `given` (`confirm::walks_answer`):
 /// None where the walk is gone or made no answered call of the route.
-pub fn walks_answer(walks: &Walks, id: &str, route: &Route, given: &HashMap<String, String>) -> Option<serde_json::Value> {
+pub fn walks_answer(walks: &Walks, id: &str, route: &Route, given: &HashMap<String, String>) -> Option<confirm::WalkedAnswer> {
     let guard = walks.0.locked();
     let walk = guard.get(id)?;
     confirm::walks_answer(route, &walk.trace, given)

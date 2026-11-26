@@ -3,7 +3,7 @@
 
 import argparse
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -303,46 +303,49 @@ def remember(db, request):
     binding, result, api_origin = binding_for(request, request["reply"])
     records, locations = project(result["data"], binding)
     partial = bool(result.get("more") or (binding["key"] is not None and result.get("browser") is True))
-    now = datetime.now(timezone.utc).isoformat()
     with db:
         db.execute("BEGIN IMMEDIATE")
+        now = datetime.now(timezone.utc)
         existing = db.execute("SELECT * FROM views WHERE view = ?", (view,)).fetchone()
         if existing is None:
             require(expected is None, "view unavailable")
             require(db.execute("SELECT count(*) FROM views").fetchone()[0] < MAX_VIEWS, "scope view limit reached")
-            db.execute("INSERT INTO views VALUES (?, ?, ?, NULL, ?)", (view, label, encoded(binding), now))
+            db.execute("INSERT INTO views VALUES (?, ?, ?, NULL, ?)", (view, label, encoded(binding), now.isoformat()))
             before = {}
         else:
-            require(expected == existing["head"], "view has advanced; recall again and get a fresh reply")
+            require(expected == existing["head"] and request.get("expected_checked_at") == existing["checked_at"],
+                    "view has advanced; recall again and get a fresh reply")
+            now = max(now, datetime.fromisoformat(existing["checked_at"]) + timedelta(microseconds=1))
             require(existing["binding"] == encoded(binding) and existing["label"] == label,
                     "view binding changed; use a new view for another route, input set or projection")
             before = json.loads(db.execute("SELECT records FROM observations WHERE id = ?", (expected,)).fetchone()[0])
             previous = db.execute("""
-                SELECT partial, origin FROM response_locations LEFT JOIN answer_origins USING (observation_id)
+                SELECT partial, pointers, origin FROM response_locations LEFT JOIN answer_origins USING (observation_id)
                 WHERE observation_id = ?
             """, (expected,)).fetchone()
             if previous is not None and previous["origin"] is not None:
                 require(api_origin == previous["origin"], "use matching route inspection for the view's API origin")
             if (encoded(before) == encoded(records) and previous is not None
-                    and previous["partial"] == partial and previous["origin"] == api_origin):
-                db.execute("UPDATE views SET checked_at = ? WHERE view = ?", (now, view))
-                return {"view": view, "observation_id": expected, "status": "unchanged", "checked_at": now}
+                    and previous["partial"] == partial and previous["origin"] == api_origin
+                    and previous["pointers"] == encoded(locations)):
+                db.execute("UPDATE views SET checked_at = ? WHERE view = ?", (now.isoformat(), view))
+                return {"view": view, "observation_id": expected, "status": "unchanged", "checked_at": now.isoformat()}
         require(db.execute("SELECT count(*) FROM observations WHERE view = ?", (view,)).fetchone()[0] < MAX_REVISIONS,
                 "view checkpoint limit reached")
         identifier = db.execute(
-            "INSERT INTO observations(view, recorded_at, records) VALUES (?, ?, ?)", (view, now, encoded(records)),
+            "INSERT INTO observations(view, recorded_at, records) VALUES (?, ?, ?)", (view, now.isoformat(), encoded(records)),
         ).lastrowid
         db.execute("INSERT INTO response_locations VALUES (?, ?, ?)", (identifier, encoded(locations), partial))
         if api_origin is not None:
             db.execute("INSERT INTO answer_origins VALUES (?, ?)", (identifier, api_origin))
-        db.execute("UPDATE views SET head = ?, checked_at = ? WHERE view = ?", (identifier, now, view))
+        db.execute("UPDATE views SET head = ?, checked_at = ? WHERE view = ?", (identifier, now.isoformat(), view))
         db.execute("DELETE FROM recall WHERE view = ?", (view,))
         parts = [view, binding["site"], binding["source"]["goal"]]
         for record_key, fields in records.items():
             parts.append(str(json.loads(record_key)))
             parts.extend(str(value) for value in fields.values() if value is not None)
         db.execute("INSERT INTO recall VALUES (?, ?, ?)", (view, label, " ".join(parts)))
-    return {"view": view, "observation_id": identifier, "previous": expected,
+    return {"view": view, "observation_id": identifier, "previous": expected, "checked_at": now.isoformat(),
             "status": "baseline" if expected is None else "updated", "changes": difference(before, records)}
 
 

@@ -18,7 +18,8 @@ HELPER = ROOT / "skills" / "unbrowse-memory" / "scripts" / "memory.py"
 
 def answer(items, expected=None):
     return {
-        "view": "release", "label": "Open release issues", "expected": expected,
+        "view": "release", "label": "Open release issues",
+        **(expected_check(expected) if expected else {"expected": None}),
         "source": {"url": "https://example.com/issues?state=open", "goal": "Read open release issues",
                    "inputs": {"state": "open"}, "fields": ["items[].id", "items[].title", "items[].state"]},
         "rows": "/items", "key": "/id", "fields": ["/title", "/state"],
@@ -26,6 +27,10 @@ def answer(items, expected=None):
                                                "inputs": [{"name": "state", "secret": False}]},
                   "result": {"ok": True, "data": {"items": items, "internal": "excluded-canary"}}},
     }
+
+
+def expected_check(receipt):
+    return {"expected": receipt["observation_id"], "expected_checked_at": receipt["checked_at"]}
 
 
 def issue(key, title, state="open"):
@@ -55,6 +60,16 @@ class UnbrowseMemorySkill(unittest.TestCase):
         self.assertEqual(result.returncode, 0 if succeeds else 1, result.stderr)
         return json.loads(result.stdout if succeeds else result.stderr)
 
+    def test_an_unchanged_read_invalidates_an_overlapping_refresh(self):
+        request = answer([issue(7, "Open issue")])
+        self.cli("remember", request=request)
+        view, = self.cli("recall", "release")["views"]
+        request.update(expected=view["observation_id"], expected_checked_at=view["checked_at"])
+        stale = copy.deepcopy(request)
+        stale["reply"]["result"]["data"]["items"][0]["state"] = "closed"
+        self.assertEqual(self.cli("remember", request=request)["status"], "unchanged")
+        self.assertIn("view has advanced", self.cli("remember", request=stale, succeeds=False)["error"])
+
     def test_remember_recall_and_compare_across_processes(self):
         first = self.cli("remember", request=answer([issue(7, "Workspace chooser loops"), issue("7", "Another issue")]))
         initial = first["observation_id"]
@@ -72,9 +87,13 @@ class UnbrowseMemorySkill(unittest.TestCase):
         self.assertNotIn("excluded-canary", json.dumps(pinned))
         self.assertNotIn(b"excluded-canary", (Path(self.tmp.name) / "work.sqlite3").read_bytes())
 
-        same = self.cli("remember", request=answer([issue("7", "Another issue"), issue(7, "Workspace chooser loops")], initial))
+        same = self.cli("remember", request=answer([issue(7, "Workspace chooser loops"), issue("7", "Another issue")], first))
         self.assertEqual((same["status"], same["observation_id"]), ("unchanged", initial))
-        next_item = self.cli("remember", request=answer([issue(7, "Workspace chooser loops", "closed"), issue(8, "Third")], initial))
+        reordered = self.cli("remember", request=answer([issue("7", "Another issue"), issue(7, "Workspace chooser loops")], same))
+        self.assertNotEqual(reordered["observation_id"], initial)
+        self.assertEqual(reordered["changes"], {"newly_observed": [], "updated": [], "absent_from_latest_response": []})
+        self.assertEqual(self.cli("get", reordered["observation_id"])["records"][1]["response_pointer"], "/items/1")
+        next_item = self.cli("remember", request=answer([issue(7, "Workspace chooser loops", "closed"), issue(8, "Third")], reordered))
         latest = next_item["observation_id"]
         self.assertEqual(next_item["changes"], {
             "newly_observed": [8], "updated": [{"key": 7, "fields": ["/state"]}],
@@ -90,11 +109,11 @@ class UnbrowseMemorySkill(unittest.TestCase):
 
     def test_rejects_uncertain_replies_sensitive_fields_and_stale_writes(self):
         request = answer([issue(7, "Workspace chooser loops")])
-        baseline = self.cli("remember", request=request)["observation_id"]
+        baseline = self.cli("remember", request=request)
 
         def reject(change, message):
             candidate = copy.deepcopy(request)
-            candidate["expected"] = baseline
+            candidate.update(expected_check(baseline))
             change(candidate)
             self.assertIn(message, self.cli("remember", request=candidate, succeeds=False)["error"])
 
@@ -121,8 +140,8 @@ class UnbrowseMemorySkill(unittest.TestCase):
         reject(lambda r: r["source"].update(url="https://example.com/issues?accessToken=canary"), "credential parameter")
         reject(lambda r: r["reply"]["result"]["data"]["items"][0].update(title="vault:session:canary"), "credential reference")
         reject(lambda r: r["reply"]["result"]["data"]["items"].append(issue(7, "Duplicate")), "duplicate record key")
-        reject(lambda r: r.update(expected=baseline + 1), "view has advanced")
-        self.assertEqual(self.cli("recall", "release")["views"][0]["observation_id"], baseline)
+        reject(lambda r: r.update(expected=baseline["observation_id"] + 1), "view has advanced")
+        self.assertEqual(self.cli("recall", "release")["views"][0]["observation_id"], baseline["observation_id"])
 
 
     def graph_views(self):
@@ -154,11 +173,12 @@ class UnbrowseMemorySkill(unittest.TestCase):
         self.assertEqual(other["status"], "baseline")
         self.assertEqual(self.cli("graph", "order-product")["records"][0]["status"], "target_unobserved")
         products["reply"]["result"]["data"]["items"][0]["id"] = "91"
-        wrong_type = self.cli("remember", request=products)["observation_id"]
+        wrong_type = self.cli("remember", request=products)
         self.assertEqual(self.cli("graph", "order-product")["records"][0]["status"], "target_not_matched")
-        products["expected"] = wrong_type
+        products.update(expected_check(wrong_type))
         products["reply"]["result"]["data"]["items"][0]["id"] = 91
-        product = self.cli("remember", request=products)["observation_id"]
+        saved = self.cli("remember", request=products)
+        product = saved["observation_id"]
 
         edge, = self.cli("graph", "order-product")["records"]
         self.assertEqual(edge["status"], "linked")
@@ -168,7 +188,7 @@ class UnbrowseMemorySkill(unittest.TestCase):
         self.assertEqual(edge["to"]["fields"]["/recalled"], {"pointer": "/items/0/recalled", "value": True})
         self.assertEqual(self.cli("get", product)["api_origin"], "https://api.example.com")
 
-        products["expected"] = product
+        products.update(expected_check(saved))
         products["reply"]["result"]["data"]["items"].insert(0, {"id": 88, "sku": "a-88", "recalled": False})
         products["reply"]["result"]["data"]["items"][1]["recalled"] = False
         latest = self.cli("remember", request=products)["observation_id"]
@@ -183,7 +203,8 @@ class UnbrowseMemorySkill(unittest.TestCase):
 
     def test_graph_reobserves_legacy_checkpoints_and_reports_partial_coverage(self):
         orders, products, rule = self.graph_views()
-        initial = self.cli("remember", request=orders)["observation_id"]
+        first = self.cli("remember", request=orders)
+        initial = first["observation_id"]
         db = sqlite3.connect(Path(self.tmp.name) / "work.sqlite3")
         try:
             with db:
@@ -193,7 +214,7 @@ class UnbrowseMemorySkill(unittest.TestCase):
         self.cli("link", request=rule)
         self.assertEqual(self.cli("graph", "order-product")["records"][0]["status"], "source_needs_receipt")
         self.assertNotIn("response_pointer", self.cli("get", initial)["records"][0])
-        orders["expected"] = initial
+        orders.update(expected_check(first))
         orders["reply"]["result"]["more"] = {"page": 2}
         new = self.cli("remember", request=orders)["observation_id"]
         self.assertNotEqual(initial, new)
@@ -257,9 +278,9 @@ class UnbrowseMemorySkill(unittest.TestCase):
         self.cli("link", request=rule)
         products["reply"]["result"]["browser"] = True
         origin = products["reply"]["result"].pop("answer_origin")
-        first = self.cli("remember", request=products)["observation_id"]
+        first = self.cli("remember", request=products)
         self.assertEqual(self.cli("graph", "order-product")["records"][0]["status"], "target_needs_origin")
-        products["expected"] = first
+        products.update(expected_check(first))
         products["reply"]["result"]["answer_origin"] = origin
         self.cli("remember", request=products)
         linked = self.cli("graph", "order-product")
