@@ -54,6 +54,19 @@ class SkillTriggerTest(unittest.TestCase):
         self.assertEqual(result["tasks"]["q"], {"trials": 2, "passed": 1, "pass_at_k": True, "pass_all_k": False})
         self.assertTrue(result["pass"])
 
+    def test_a_fallback_skill_pass_is_not_cached_as_the_primary_models_pass(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            evals = out / "evals.json"
+            evals.write_text(json.dumps({"passes_at": 1, "tasks": [{"id": "q", "wants": "unbrowse", "prompt": "p"}]}))
+            for used_fallback in (False, True):
+                result_event = json.dumps({"type": "result", "agent_cli": {"used_fallback": used_fallback}})
+                (out / "q.jsonl").write_text("\n".join([INIT, use("Skill", skill="unbrowse"), result_event]))
+                self.assertEqual(skill_trigger.main(["--evals", str(evals), "--score", str(out)]), 0)
+                result = json.loads((out / "skill-trigger.json").read_text())
+                self.assertTrue(result["pass"])
+                self.assertEqual(result["cacheable"], not used_fallback)
+
     def test_a_session_without_the_skill_tool_says_nothing(self):
         tmp = Path(tempfile.mkdtemp())
         evals = tmp / "evals.json"

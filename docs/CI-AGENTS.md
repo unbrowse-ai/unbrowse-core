@@ -53,6 +53,8 @@ Writes, and SDK polish. The selected ChatGPT account must have Ultrafast access.
 usable grant, or the account refuses before the model generates text, spends tokens or calls a tool, it retries once
 through OpenCode Console using `OPENCODE_API_KEY` and `AGENT_MODEL` (or the wrapper's default model). The job log
 records the switch.
+Skill-trigger trials that use a fallback still score on that run. A staging cache entry requires every trial to have
+used its configured primary route.
 
 OpenCode sends model requests directly to OpenAI with a delegated **Sign in with ChatGPT** access token. The
 wrapper checks plan permission, audience and expiry. It keeps the bearer out of the inherited MCP environment.

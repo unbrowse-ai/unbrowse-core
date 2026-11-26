@@ -125,6 +125,15 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
         self.assertEqual(install.get("if"), picker.get("if"))
         self.assertIn("vars.AGENT_CLI != 'opencode'", install["if"])
 
+    def test_a_claude_install_failure_allows_the_opencode_step(self):
+        installs = 0
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for job, step, _ in steps_of(yaml.safe_load(path.read_text()) or {}):
+                if step.get("name") == "Install the pinned Claude CLI":
+                    installs += 1
+                    self.assertIs(step.get("continue-on-error"), True, (path.name, job))
+        self.assertGreater(installs, 0)
+
     def test_all_model_steps_receive_only_a_step_scoped_oauth_grant(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             doc = yaml.safe_load(path.read_text()) or {}

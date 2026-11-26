@@ -160,6 +160,7 @@ jobs:
         with:
           node-version: 26
       - name: Install the pinned Claude CLI
+        continue-on-error: true
         if: vars.AGENT_AUTH != 'chatgpt' && steps.plan.outputs.act == 'true' && vars.AGENT_CLI != 'opencode'
         run: |
           npm ci --ignore-scripts --prefix .github/tools/claude-cli
