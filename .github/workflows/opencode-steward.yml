@@ -15,7 +15,7 @@
 #   web, no GitHub token, no MCP server, and a home of its own, so the pull request's config and AGENTS.md load nothing.
 # - `autofix.py guard`, from staging, refuses a fix that changes what only a person changes, switches a check off, or
 #   takes assertions out of a test. A fix that passes is one commit, pushed without force (a newer push by the author
-#   wins), with an `Autofix-Run:` trailer; CI and Coverage start on it. It merges only through the self-merge gate.
+#   wins), with an `Autofix-Run:` trailer; CI and Coverage start on it. It merges only through the merge checks in AGENTS.md.
 # - A conflict with staging is reported in the comment, never merged here.
 #
 # Knobs: var AGENT_CLI (claude, the default: the pinned Claude Code CLI on CLAUDE_CODE_OAUTH_TOKEN(_2); opencode:

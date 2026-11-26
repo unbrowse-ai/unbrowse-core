@@ -5,6 +5,7 @@ the merge scorecard"). A row he later replaces is marked SUPERSEDED, never delet
 
 | Date | Lewis's words | Source | Behaviour | Test that holds it |
 |---|---|---|---|---|
+| 2026-11-26 | "remoce the need for pr gate" | chat | Authorized agents use the guarded GitHub CLI to merge the reviewed, green head. The branch, review, scorecard and CI requirements are still enforced. | `.github/scripts/test/test_agent_guide.py` (`test_authorized_agent_merges_use_the_github_guard_on_the_verified_head`) |
 | 2026-11-26 | "staging is green" | PR #975, run 45777818287 | The no-window QA check opens its own browser session, independently of the preceding safety checks. It still requires the no-window error and a subsequent working snapshot. | `.github/qa/test_merge_shards.py` (`test_no_window_check_uses_a_fresh_browser_session`) |
 | 2026-11-26 | "staging is green" | independent review of PR #975 | Route confirmation receives the unprojected data from the request that produced the reply. Other concurrent calls cannot replace or evict it. | `unbrowse-node/app/src/api/tests.rs` (`concurrent_aliased_calls_keep_their_own_unprojected_answers`) |
 | 2026-11-26 | "staging is green" | staging recovery QA 45772995736 | The live gate judge receives browser operation names and their results in order, with the action evidence retained when its input is cut. Typed input values are not copied into the judge prompt. The judge sees the tail of a short trace's final reply, including late result rows. | `test-banks/gate/test_run_gate.py` (`JudgeEvidence`) |
