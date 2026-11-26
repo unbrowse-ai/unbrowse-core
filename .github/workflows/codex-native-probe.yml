@@ -54,3 +54,14 @@ jobs:
           jq -e -s 'any(.[]; .message.content[]? | .type == "tool_result" and .content == "receipt orchid-483") and
             (last | .agent_cli.cli == "codex" and .is_error == false and (.result | contains("orchid-483")))'             "$RUNNER_TEMP/codex-proof.jsonl"
           echo "CODEX_CI_MCP_PROOF_OK"
+      - name: Drive the native web alternative
+        env:
+          AGENT_CLI: codex
+          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
+          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+        run: |
+          export PATH="$RUNNER_TEMP/native-codex/node_modules/.bin:$PATH"
+          python3 -I .github/scripts/agent_cli.py -p "Use the native web tool to open https://example.com and report the page title."             --output-format stream-json --tools WebFetch,WebSearch --allowedTools WebFetch,WebSearch             --max-turns 6 --no-session-persistence > "$RUNNER_TEMP/codex-web-proof.jsonl"
+          jq -e -s 'any(.[]; .message.content[]? | .type == "tool_use" and (.name == "WebFetch" or .name == "WebSearch")) and
+            (last | .agent_cli.cli == "codex" and .is_error == false and (.result | contains("Example Domain")))'             "$RUNNER_TEMP/codex-web-proof.jsonl"
+          echo "CODEX_CI_WEB_PROOF_OK"

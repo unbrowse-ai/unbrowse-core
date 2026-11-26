@@ -13,7 +13,7 @@ same lines streaming, tool calls included), so every reader of it (`qa/costs.py`
     AGENT_AUTH=chatgpt run through OpenCode using the subscription. An unusable access grant or an account
                         refusal before any model work retries once through OpenCode Console on AGENT_MODEL.
                         If the Console credit balance refuses an unused request, retry on the OpenCode Go default.
-    AGENT_CLI=codex     run an MCP-only job through the Codex app server on a scoped ChatGPT grant.
+    AGENT_CLI=codex     run an allowlisted job through the Codex app server on a scoped ChatGPT grant.
                         An unavailable runner before work begins falls back to OpenCode with its configured key.
     AGENT_CLI=opencode  run the same job through `opencode run`, with the things the Claude CLI takes as flags but
                         opencode has none for enforced here instead, because dropping them would loosen a check:
@@ -79,7 +79,28 @@ DEFAULT_MODEL = "opencode-go/deepseek-v4-pro"
 SUBSCRIPTION_MODEL = "openai/gpt-6.2-sol#ultrafast-high"
 CODEX_MODEL = "gpt-6.2-sol"
 CODEX_ACCESS = "UNBROWSE_CODEX_PLAN_ACCESS"
+CODEX_WEB_TOOLS = frozenset(("WebFetch", "WebSearch"))
 MODEL_KEYS = ("OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", CODEX_ACCESS)
+# A gated model is not in the public registry opencode resolves a name against: OrcaRouter gives a key 229 models and the
+# world 213, and its security models (OrcaCyber Zero 1.5) are among the gated ones, so opencode says "Model unavailable"
+# before it sends anything. Declare the router and the model in the config this script writes, with the key the step
+# holds, and the name runs. `baseURL` is the router's OpenAI-compatible endpoint.
+ROUTERS = {
+    "orcarouter": {
+        "name": "OrcaRouter",
+        "npm": "@ai-sdk/openai-compatible",
+        "baseURL": "https://api.orcarouter.ai/v1",
+        "key": "ORCAROUTER_API_KEY",
+        "models": {
+            "orca/orcacyber-zero-1.5": {
+                "name": "OrcaCyber Zero 1.5 (OrcaRouter)",
+                "limit": {"context": 1_000_000, "output": 32_768},
+                "tool_call": True,
+                "reasoning": True,
+            },
+        },
+    },
+}
 CLAUDE_FAMILIES = ("claude", "sonnet", "opus", "haiku", "fable")
 
 # Claude's tool name to opencode 2.x's permission action. 2.x folds write and patch into `edit`, calls bash `shell`
@@ -283,6 +304,14 @@ def opencode_config(args: dict, servers: dict, model: str) -> str:
         # The Responses endpoint accepts a delegated OAuth bearer for ChatGPT plan usage.
         cfg["providers"]["openai"]["settings"] = {"baseURL": "https://api.openai.com/v1"}
         cfg["agents"] = {"title": {"disabled": True}, "compaction": {"model": model}}
+    router = ROUTERS.get(model.split("/", 1)[0])
+    if router and model.split("/", 1)[1] in router["models"]:
+        cfg.setdefault("providers", {})[model.split("/", 1)[0]] = {
+            "npm": router["npm"],
+            "name": router["name"],
+            "settings": {"baseURL": router["baseURL"], "apiKey": "{env:" + router["key"] + "}"},
+            "models": {model.split("/", 1)[1]: router["models"][model.split("/", 1)[1]]},
+        }
     mcp_servers = {}
     for name, server in servers.items():
         environment = {key: value for key, value in server.get("env", {}).items() if key not in MODEL_KEYS}
@@ -447,13 +476,20 @@ class SubscriptionRefused(Refused):
     """The primary account refused before any answer, tool call or token use."""
 
 
-def codex_servers(args: dict, workspace: str) -> tuple[dict, list[str]]:
-    """Codex checks have a closed MCP tool list, with no built-in shell or filesystem tools."""
+def codex_servers(args: dict, workspace: str) -> tuple[dict, list[str], bool]:
+    """Translate the closed MCP allowlist and the optional native web tool."""
     sources = mcp_servers(args)
     allowed = args["allowed"] or []
     denied = args["disallowed"] or []
-    if args["tools"] or any(not name.startswith("mcp__") or "(" in name for name in allowed):
-        raise Refused("Codex requires an MCP-only tool set")
+    web = CODEX_WEB_TOOLS.intersection(allowed)
+    builtin = set(args["tools"] or ())
+    if builtin - CODEX_WEB_TOOLS or any((not name.startswith("mcp__") and name not in CODEX_WEB_TOOLS)
+                                        or "(" in name for name in allowed):
+        raise Refused("Codex supports an explicit MCP allowlist and the native web tool")
+    if (args["tools"] is not None and builtin != web) or (
+        web and (web != CODEX_WEB_TOOLS or any(name.partition("(")[0] in web for name in denied))
+    ):
+        raise Refused("Codex's native web tool requires both WebFetch and WebSearch")
     if sources and (args["allowed"] is None or "--strict-mcp-config" not in args["passive"]):
         raise Refused("Codex requires a strict MCP configuration and an explicit allowlist")
     wanted = {name.split("__")[1] for name in allowed if name.count("__") >= 1}
@@ -481,14 +517,14 @@ def codex_servers(args: dict, workspace: str) -> tuple[dict, list[str]]:
             "default_tools_approval_mode": "approve",
             "required": True,
         }
-    return config, visible
+    return config, visible + sorted(web), bool(web)
 
 
 def run_codex(args: dict, workspace: str, access: str) -> int:
-    servers, tools = codex_servers(args, workspace)
     executable = shutil.which("codex")
     if not executable:
         raise Refused("the Codex CLI is unavailable")
+    servers, tools, web = codex_servers(args, workspace)
     provider = {"name": "ChatGPT plan", "base_url": "https://api.openai.com/v1", "env_key": CODEX_ACCESS,
                 "wire_api": "responses", "requires_openai_auth": False, "supports_websockets": False}
     started = time.monotonic()
@@ -506,8 +542,9 @@ def run_codex(args: dict, workspace: str, access: str) -> int:
     with tempfile.TemporaryDirectory(prefix="unbrowse-codex-ci-") as directory, tempfile.TemporaryFile(mode="w+") as err:
         env = {name: os.environ[name] for name in ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR") if name in os.environ}
         env.update({"CODEX_HOME": directory, CODEX_ACCESS: access})
+        web_mode = "live" if web else "disabled"
         command = [executable, "app-server", "--listen", "stdio://", "--disable", "shell_tool", "--disable", "hooks",
-                   "--disable", "multi_agent_v2", "-c", 'web_search="disabled"']
+                   "--disable", "multi_agent_v2", "-c", f'web_search="{web_mode}"']
         proc = subprocess.Popen(command, cwd=directory, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=err, text=True)
 
@@ -533,7 +570,8 @@ def run_codex(args: dict, workspace: str, access: str) -> int:
             for event in replies:
                 if event.get("id") == ident:
                     if "error" in event:
-                        raise Refused(event["error"].get("message", "Codex initialization failed"))
+                        message = event["error"].get("message", "Codex initialization failed")
+                        raise Refused(message.replace(access, "[credential removed]"))
                     return event["result"]
             raise Refused("Codex stopped before initializing")
 
@@ -552,8 +590,10 @@ def run_codex(args: dict, workspace: str, access: str) -> int:
             prompt = f"{args['system']}\n\n{args['prompt']}" if args["system"] else args["prompt"]
             send("turn/start", {"threadId": thread, "effort": "high", "serviceTier": "ultrafast",
                                 "input": [{"type": "text", "text": prompt, "textElements": []}]}, 3)
-            receive(3)
             for event in replies:
+                if event.get("id") == 3 and "error" in event:
+                    failure = event["error"].get("message", "Codex turn could not start")
+                    break
                 method, params = event.get("method"), event.get("params", {})
                 item = params.get("item", {})
                 kind = item.get("type")
@@ -561,6 +601,12 @@ def run_codex(args: dict, workspace: str, access: str) -> int:
                     began = True
                     emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": item["id"],
                           "name": f"mcp__{item['server']}__{item['tool']}", "input": item.get("arguments") or {}}]}})
+                elif method == "item/started" and kind == "webSearch":
+                    began = True
+                    action = item.get("action") or {}
+                    name = "WebFetch" if action.get("type") in ("openPage", "findInPage") else "WebSearch"
+                    emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": item["id"],
+                          "name": name, "input": action or {"query": item.get("query", "")}}]}})
                 elif method == "item/completed" and kind == "mcpToolCall":
                     began = True
                     result = item.get("result") or {}
@@ -609,6 +655,7 @@ def run_codex(args: dict, workspace: str, access: str) -> int:
                 proc.kill()
                 proc.wait()
 
+    failure = failure.replace(access, "[credential removed]")
     if failure and not began:
         raise Refused(failure)
     if failure:
