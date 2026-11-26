@@ -129,6 +129,10 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
       ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
       : null,
     ...(r.bounties && { bounties: r.bounties }),
+    ...(typeof r.browser === "boolean" && { browser: r.browser }),
+    ...(typeof r.route_id === "string" && { routeId: r.route_id }),
+    ...(typeof r.replaced === "string" && { replaced: r.replaced }),
+    ...(typeof r.learned_again === "string" && { learnedAgain: r.learned_again }),
   };
 }
 
@@ -279,6 +283,7 @@ export class UnbrowseNode {
       ...(r.browser !== undefined && { browser: r.browser }),
       ...(typeof r.browser_fetch === "boolean" && { browserFetch: r.browser_fetch }),
       ...(r.owner !== undefined && { owner: r.owner }),
+      ...(typeof r.call_browser === "boolean" && { callBrowser: r.call_browser }),
     };
   }
 
@@ -294,11 +299,11 @@ export class UnbrowseNode {
   /**
    * What the node can do now: whether it has its browser (`present`, `missing`, `installing`, or `unknown` for a node
    * from before the browser was optional), whether it fetches it itself when a goal needs it, and whether it takes
-   * `do`'s `browser` option. Search and calls never need the browser; learning a page and driving one do.
+   * the `browser` option for `do` and, separately, for direct `call`s.
    */
   async capabilities(): Promise<Capabilities> {
     const w = await this.whoami();
-    return { browser: w.browser ?? "unknown", fetchesBrowser: w.browserFetch === true, browserOption: w.browser !== undefined };
+    return { browser: w.browser ?? "unknown", fetchesBrowser: w.browserFetch === true, browserOption: w.browser !== undefined, ...(typeof w.callBrowser === "boolean" && { callBrowser: w.callBrowser }) };
   }
 
   /**
@@ -418,7 +423,7 @@ export class UnbrowseNode {
       const entry = { id: String(e?.id ?? ""), contributor: e?.contributor ?? "", fee: Number(e?.fee ?? 0), listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" }, ...(e?.reputation && { reputation: toReputation(e.reputation) }) };
       return { how: "network", entry, result: toCall<T>(r.result), routeFailed, ...(r.explored === true && { explored: true }) };
     }
-    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
+    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), ...(Array.isArray(r.learned_routes) && { learnedRoutes: r.learned_routes }), routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
   }
 
   /**
@@ -468,7 +473,8 @@ export class UnbrowseNode {
   /**
    * Call a route and get the site's answer. Inputs go by the names in the route's `inputs`; values are sent as
    * strings. A call that doesn't pass resolves with `ok: false` rather than throwing: read `retry` before you run a
-   * write again. Nothing waits for the owner; a network route whose fee is over the owner's per-fetch maximum is
+   * write again. Use `browser: "never"` for replay only; the default `"auto"` allows browser fallback.
+   * A vault card requires owner confirmation. A network route whose fee is over the owner's per-fetch maximum is
    * refused (`payment_required`), naming both.
    */
   async call<T = Json>(routeId: string, inputs: Record<string, string | number | boolean> = {}, opts: CallOptions = {}): Promise<CallResult<T>> {

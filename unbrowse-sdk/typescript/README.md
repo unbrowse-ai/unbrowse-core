@@ -39,9 +39,9 @@ without one, and `Unbrowse.start()` starts it for you when none is running:
 import { Unbrowse, BrowserMissingError } from "unbrowse";
 
 const node = await Unbrowse.start(); // starts unbrowse-node with no window, waits, reads an agent token
-console.log(await node.capabilities()); // { browser: "missing", fetchesBrowser: true, browserOption: true }
+console.log(await node.capabilities()); // { browser: "missing", fetchesBrowser: true, browserOption: true, callBrowser: true }
 const [route] = await node.search("hn.algolia.com"); // other nodes' routes too, with their fee
-if (route) console.log((await node.call(route.id, { q: "rust" })).data); // a plain HTTP call: no browser
+if (route) console.log((await node.call(route.id, { q: "rust" }, { browser: "never" })).data);
 try {
   await node.do("list new arrivals", { url: "https://shop.example/new", browser: "never" });
 } catch (e) {
@@ -57,7 +57,7 @@ client brings the node back when it goes: one it started and that died, before t
 stopped, after the request that found it gone fails. Node.js
 only; a page in a browser talks to a node that's running.
 
-The browser is an add-on, needed only to learn a page (`do` with a `url` no route does yet) or to drive one by hand.
+The browser is an add-on, used to learn a page (`do` with a `url` no route does yet), drive one by hand, or fall back when a route needs it.
 The node fetches it the first time a goal needs it, unless its owner turned that off: the browser program from this
 release, checked against its signature, and Chrome for Testing when there's no Chromium on the machine. Or get it now:
 
@@ -124,7 +124,7 @@ can't keep a call off its browser, so `"never"` throws `unsupported` there befor
 |---|---|
 | `called` | A route already does this goal. It called it; `result` is the call's (tens to hundreds of milliseconds). |
 | `network` | Another contributor's route for the page's site does it. The node fetched it, paid its fee itself (up to the owner's per-fetch maximum) and ran it here; `entry` says whose. |
-| `learned` | No route did. Its browser walked `url` once, kept the call that answers the goal as a route, and called it. `pickedBy` says how it chose. |
+| `learned` | No route did. Its browser walked `url` once, kept the call that answers the goal as a route, and called it. `pickedBy` says how it chose; `learnedRoutes`, when present, lists other route ids learned on the same walk. |
 | `browse` | Loading the page doesn't answer the goal; it needs clicks or typing. The page is open in the node's browser: `site`, a snapshot in `page`, and `why`. |
 
 A route does a goal when what it does says the same words, in any order and case: keep using the words you started
@@ -136,6 +136,16 @@ names the route that broke. A write that fails is answered as it failed, never t
 
 `search(query)` and `call(routeId, inputs)` are there when you already hold a route id. `search` returns this node's
 routes first; when it has none, routes other nodes serve on the network, marked `remote: true` with a `fee` in USDC.
+
+### Direct route calls
+
+`call(id, inputs, { browser: "never" })` replays without browser fallback. The default, `"auto"`, allows fallback.
+Check `callBrowser` on the result of `await node.capabilities()` for direct-call support; `browserOption` describes `do`.
+If support isn't advertised, the SDK raises `unsupported` before sending a replay-only call.
+
+The result's `browser`, when present, says whether a browser was used. If a retired id was requested, `routeId`
+identifies the replacement that answered and `replaced` identifies the id requested. `learnedAgain`, when reported,
+names the new route learned after a failed read.
 
 ### Writes and retries
 
@@ -157,9 +167,10 @@ if (!r.ok && r.retry === "as_is") await node.call("post-listing", { title: "Desk
 
 ### Payments
 
-Nothing waits for the owner, and there is nothing to pass. Another contributor's route (`remote: true`) costs its fetch
-fee in USDC, which the node pays by itself, once, up to the owner's per-fetch maximum; later calls run the kept copy
-free. A route whose fee is over the maximum is skipped by `do` (`networkSkipped` on the answer says which and why),
+A call carrying a vault card requires the owner's confirmation; a network fetch fee does not. Another contributor's
+route (`remote: true`) costs its fetch fee in USDC, which the node pays by itself, once, up to the owner's per-fetch
+maximum; later calls run the kept copy free. A route whose fee is over the maximum is skipped by `do`
+(`networkSkipped` on the answer says which and why),
 marked `overMax` in `search`, and refused by `call` (`payment_required`, naming both numbers).
 
 ```ts
@@ -428,15 +439,15 @@ try {
 
 ## HTTP
 
-Each method is one request to the node's agent API, signed with the token (above). Request
+Methods use the node's agent API, signed with the token (above). Request
 bodies use the API's snake case; results come back camel-cased.
 
 | Method | Route |
 |---|---|
-| `whoami()` | `GET /v1/whoami` |
+| `whoami()`, `capabilities()` | `GET /v1/whoami` (`call_browser` advertises direct-call browser control) |
 | `search(query)` | `GET /v1/routes?q=` |
-| `do(goal, { url?, inputs? })` | `POST /v1/do` (`goal`, `url`, `inputs`) |
-| `call(id, inputs)` | `POST /v1/routes/:id/call` (`inputs`) |
+| `do(goal, { url?, inputs?, browser? })` | `POST /v1/do` (`goal`, `url`, `inputs`, `browser`); may return `learnedRoutes` |
+| `call(id, inputs?, { fields?, browser? })` | `POST /v1/routes/:id/call` (`inputs`, `fields`, `browser`); `"never"` first checks `whoami` |
 | `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal, session }`) |
 | `open(link)` | `GET /v1/open?q=` (what an `unbrowse://` link names; calls and pays nothing) |
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |

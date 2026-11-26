@@ -259,6 +259,14 @@ class CallResult:
     bounties: Optional[Dict[str, Any]] = None
     """What the node asks about your owner's bounties beside a passed call (spec ch. 8): ``confirm``, the entries you
     called that may do one, with ``next``; answer each with ``answer_bounty``. None when it asks nothing."""
+    browser: Optional[bool] = None
+    """Whether the node used its browser for this call, when reported."""
+    route_id: Optional[str] = None
+    """The replacement route that answered, when the requested id was retired."""
+    replaced: Optional[str] = None
+    """The retired route id that was requested."""
+    learned_again: Optional[str] = None
+    """The id of the new route when the node learned a failed read again."""
 
     @property
     def paid_unb(self) -> Optional[float]:
@@ -284,6 +292,10 @@ class CallResult:
             truncated=Truncated.of(d.get("truncated")),
             fields=AnswerFields.of(d.get("fields")),
             bounties=d.get("bounties") if isinstance(d.get("bounties"), dict) else None,
+            browser=d.get("browser"),
+            route_id=d.get("route_id"),
+            replaced=d.get("replaced"),
+            learned_again=d.get("learned_again"),
         )
 
 
@@ -471,6 +483,8 @@ class DoResult:
     """The ask this answers: what collects a still-working answer (``do("", ask=...)``)."""
     phase: str = ""
     """For ``"working"``: what the node is doing now."""
+    learned_routes: Optional[List[str]] = None
+    """The ids of any other routes learned on the same walk; None when not reported."""
 
     @property
     def still_working(self) -> bool:
@@ -510,6 +524,7 @@ class DoResult:
             network_skipped=skipped,
             network_offers=offers,
             payment_refused=refused,
+            learned_routes=d.get("learned_routes"),
         )
 
 
@@ -657,6 +672,8 @@ class Whoami:
     """Whether the owner can be asked on a page (browse's ``ask_owner``): ``watching`` (a window of theirs is open),
     ``can_open`` (none is, and the node opens one at the ask) or ``off`` (the owner keeps windows off this node, and
     an ask is refused at once). None from an older node."""
+    call_browser: Optional[bool] = None
+    """Whether the node supports ``call``'s ``browser`` option. None from an older node."""
 
 
 @dataclass
@@ -670,6 +687,8 @@ class Capabilities:
     """Whether the node fetches the browser itself the first time a goal needs it."""
     browser_option: bool
     """Whether the node takes ``do``'s ``browser`` option, and so honours ``"never"``."""
+    call_browser: Optional[bool] = None
+    """Whether the node supports ``call``'s ``browser`` option, independently of ``do``'s. None from an older node."""
 
 
 @dataclass
