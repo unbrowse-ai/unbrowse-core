@@ -44,13 +44,15 @@ def forward(url, headers, line, message, output_lock):
         body = response.read()
         if response.status == 200:
             answer = json.loads(body)
+            if not isinstance(answer, dict):
+                raise ValueError("MCP reply is not an object")
             session = response.getheader("mcp-session-id")
         else:
             problem = f"HTTP {response.status}"
     except (OSError, http.client.HTTPException):
         problem = "historical MCP transport failed"
-    except ValueError:
-        problem = "historical MCP returned invalid JSON"
+    except (ValueError, RecursionError):
+        problem = "historical MCP returned an invalid JSON response"
     finally:
         conn.close()
     if wants_reply:
