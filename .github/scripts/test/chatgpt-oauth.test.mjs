@@ -131,6 +131,7 @@ test('the broker accepts only a live job on the pinned workflow and shares its r
     }
     assert.match(url, new RegExp('/actions/jobs/(100|101)$'));
     assert.equal(options.headers.Authorization, 'Bearer fixture-job');
+    assert.equal(options.headers['Cache-Control'], 'no-cache');
     return Response.json({ id: Number(url.split('/').at(-1)), status, run_id: 789, run_attempt: githubAttempt });
   });
   let grants = 0;
@@ -173,4 +174,18 @@ test('the broker accepts only a live job on the pinned workflow and shares its r
   status = 'completed';
   assert.equal((await worker.fetch(exchange(await signed({ jti: 'job-ended', run_attempt: '2' }), 1), env)).status, 401);
   assert.equal(grants, 2);
+
+  status = 'in_progress';
+  let timer;
+  env.SESSION.get = () => ({ fetch: () => {
+    timer = t.mock.method(Date, 'now', () => (now + 300) * 1000);
+    return Response.json({ access_token: 'fixture-oauth' });
+  } });
+  try {
+    const delayed = await worker.fetch(exchange(await signed({ jti: 'ended-mid-exchange', run_attempt: '2' }), 1), env);
+    assert.equal(delayed.status, 401);
+    assert.deepEqual(await delayed.json(), { error: 'unauthorized' });
+  } finally {
+    timer?.mock.restore();
+  }
 });

@@ -95,6 +95,7 @@ export async function githubActionsGrant(headers, configuredPolicy) {
       {
         Authorization: 'Bearer ' + jobToken,
         Accept: 'application/vnd.github+json',
+        'Cache-Control': 'no-cache',
         'X-GitHub-Api-Version': '2022-11-28',
       },
     );

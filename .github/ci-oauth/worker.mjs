@@ -30,6 +30,7 @@ export default {
   async fetch(request, env) {
     if (new URL(request.url).pathname !== PATH) return reply({ error: 'not_found' }, 404);
     if (request.method !== 'POST') return reply({ error: 'method_not_allowed' }, 405);
+    let expires;
     if (env.ACTIONS_BROKER_POLICY !== undefined) {
       const grant = await githubActionsGrant(request.headers, env.ACTIONS_BROKER_POLICY);
       if (!grant) return reply({ error: 'unauthorized' }, 401);
@@ -39,12 +40,14 @@ export default {
         body: JSON.stringify(grant),
       });
       if (!reservation.ok) return reservation;
+      expires = grant.expires;
     } else if (!await matches(request.headers.get('Authorization'), env.CI_ACCESS_KEY)) {
       return reply({ error: 'unauthorized' }, 401);
     }
-    return env.SESSION.get(env.SESSION.idFromName('unbrowse-ci')).fetch(`https://oauth-state.invalid${PATH}`, {
+    const access = await env.SESSION.get(env.SESSION.idFromName('unbrowse-ci')).fetch('https://oauth-state.invalid' + PATH, {
       method: 'POST',
     });
+    return expires !== undefined && expires <= Date.now() ? reply({ error: 'unauthorized' }, 401) : access;
   },
 };
 
