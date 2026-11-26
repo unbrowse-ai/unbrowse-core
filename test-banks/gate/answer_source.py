@@ -23,9 +23,6 @@ LOADS_TOOLS = frozenset({"ToolSearch"})
 # The node's own server, and only it: "mcp__unbrowse" alone is also the start of another server's tools
 # (mcp__unbrowse-brain__*), which read no site.
 NODE_TOOL = "mcp__unbrowse__"
-# A reply's `route` is the node's account of the call, where {session} rightly stands for a value the jar supplies;
-# only its site and path are the site's. Everything else a reply carries came from the site or is read as its answer.
-NOT_THE_SITES = ("route",)
 ROUTE_HOWS = ("called", "learned", "network")
 
 
@@ -51,8 +48,11 @@ def address(path):
     return str(path or "").split("?", 1)[0].split("#", 1)[0]
 
 
-def _beyond_route(reply):
-    return {k: v for k, v in reply.items() if k not in NOT_THE_SITES}
+def _answer_fields(reply, tool):
+    # Route parameters describe what the jar supplies. Walk candidates describe observed requests, including
+    # transient values in unrelated traffic. A chosen route's site and path are checked separately in masks().
+    omitted = ("route", "candidates") if tool == NODE_TOOL + "unbrowse_walk" else ("route",)
+    return {key: value for key, value in reply.items() if key not in omitted}
 
 
 def node_calls(trace):
@@ -113,14 +113,14 @@ def node_replies(lines):
                         if isinstance(page, dict):
                             out.append({"tool": tool, "json": True, "how": page.get("how"), "site": None,
                                         "path": None, "ok": page.get("ok"), "browser": page.get("browser"),
-                                        "mask": carries_mask(_beyond_route(page))})
+                                        "mask": carries_mask(_answer_fields(page, tool))})
                     continue
                 route = reply.get("route") if isinstance(reply.get("route"), dict) else {}
                 result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
                 out.append({"tool": tool, "json": True, "how": reply.get("how"),
                             "site": route.get("site"), "path": route.get("path"),
                             "ok": result.get("ok"), "browser": result.get("browser"),
-                            "mask": carries_mask(_beyond_route(reply))})
+                            "mask": carries_mask(_answer_fields(reply, tool))})
     return out
 
 
