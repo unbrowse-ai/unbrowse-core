@@ -317,6 +317,24 @@ jobs:
             ${{ runner.temp }}/gate/score.md
             ${{ runner.temp }}/gate/verdict.md
       - if: failure() && steps.gate.outputs.scratch != ''
+        name: Collect gate node logs
+        run: |
+          umask 077
+          mkdir -p "$GATE/node-logs"
+          for port_file in "$RUNNER_TEMP"/n[0-9]*/port; do
+            [ -f "$port_file" ] || continue
+            port=$(cat "$port_file")
+            [[ "$port" =~ ^[1-9][0-9]{3,4}$ ]] || continue
+            python3 -I "$PR_GUEST_LAUNCHER" copy-node-log "$PR_GUEST" "$GATE/node-logs/gate-$port.log" --gate-port "$port" \
+              || echo "::warning::The gate node log on port $port was unavailable."
+          done
+      - if: failure() && steps.gate.outputs.scratch != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-node-logs
+          path: ${{ runner.temp }}/gate/node-logs/
+          if-no-files-found: ignore
+      - if: failure() && steps.gate.outputs.scratch != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gate-guest-bootstrap

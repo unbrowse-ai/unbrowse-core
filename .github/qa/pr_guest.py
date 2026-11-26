@@ -462,11 +462,14 @@ def copy_picture(scratch, name, destination):
         output.write(data)
 
 
-def copy_node_log(scratch, destination):
+def copy_node_log(scratch, destination, gate_port=None):
     scratch = checked_scratch(scratch)
     home = scratch / "guest"
+    if gate_port is not None:
+        check_port(gate_port)
+    directory = home / ("node" if gate_port is None else f"gate-{gate_port}")
     log = subprocess.check_output([
-        *user_switch(home, scratch / "build"), "/usr/bin/tail", "-c", "8388608", str(home / "node/node.log"),
+        *user_switch(home, scratch / "build"), "/usr/bin/tail", "-c", "8388608", str(directory / "node.log"),
     ], cwd=scratch, env=SUDO_ENV, timeout=20)
     with open(destination, "xb", opener=owner_only) as output:
         output.write(re.sub(rb"\bunb_[A-Za-z0-9_.-]+", b"[redacted]", log))
@@ -510,6 +513,7 @@ def main():
     logging = subcommands.add_parser("copy-node-log")
     logging.add_argument("scratch", type=Path)
     logging.add_argument("destination", type=Path)
+    logging.add_argument("--gate-port", type=int)
     reading = subcommands.add_parser("read-picture")
     reading.add_argument("root", type=Path)
     reading.add_argument("name")
@@ -534,7 +538,7 @@ def main():
         elif options.operation == "copy-picture":
             copy_picture(options.scratch, options.name, options.destination)
         elif options.operation == "copy-node-log":
-            copy_node_log(options.scratch, options.destination)
+            copy_node_log(options.scratch, options.destination, options.gate_port)
         else:
             sys.stdout.buffer.write(read_picture(options.root, options.name))
     except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError, zipfile.BadZipFile) as error:
