@@ -1733,6 +1733,7 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
 /// The links beside embedded state belong in the reply's view, after choosing the route's stored fields.
 fn add_rendered_links(route: &store::Route, answer: &mut serde_json::Value, fields: &mut Vec<unbrowse_learn::fields::Field>, defaults: &mut Vec<String>, links: Option<serde_json::Value>) {
     if let Some(links) = links {
+        let links = result_links_first(route, answer, links);
         let mut rendered = serde_json::json!({ "links": links });
         fields.extend(unbrowse_learn::fields::paths(&rendered));
         if !route.judged.fields && unbrowse_learn::goal::fields(&route.what).iter().any(|f| f.shape == unbrowse_learn::goal::Shape::Link) {
@@ -1740,6 +1741,26 @@ fn add_rendered_links(route: &store::Route, answer: &mut serde_json::Value, fiel
         }
         answer["links"] = rendered["links"].take();
     }
+}
+
+/// Put the rendered links of the actual result rows before the page's other anchors so the reply budget covers
+/// the first records. Keep the original URLs and order the extra links after the results.
+fn result_links_first(route: &store::Route, answer: &serde_json::Value, links: serde_json::Value) -> serde_json::Value {
+    use unbrowse_learn::goal;
+    let wanted = goal::fields(&route.what);
+    if !wanted.iter().any(|field| field.shape == goal::Shape::Link) {
+        return links;
+    }
+    let Some(anchors) = links.as_array() else { return links };
+    let records = if route.heard.document_records {
+        route.heard.records_at.as_deref().and_then(|place| crate::learn::confirm::stable_list_at(answer, place))
+    } else {
+        Some(answer)
+    };
+    let Some(matched) = records.and_then(|rows| goal::holding_with_rendered_links(rows, anchors, &wanted, &[], &route.what)) else { return links };
+    let urls: std::collections::HashSet<&str> = matched.links.iter().filter_map(|link| link["url"].as_str()).collect();
+    let ordered = matched.links.into_iter().chain(anchors.iter().filter(|link| link["url"].as_str().is_none_or(|url| !urls.contains(url))));
+    serde_json::Value::Array(ordered.cloned().collect())
 }
 
 /// `answer` as a reply of `route` shows it, its fields already read: its `defaults` and the fields the caller asked
