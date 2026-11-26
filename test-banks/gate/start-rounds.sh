@@ -87,11 +87,11 @@ while [ "$r" -lt "$rounds" ]; do
   echo "round $r on 127.0.0.1:$got"
   token=$(cat "$dir/token")
   echo "::add-mask::$token"
-  if [ "${SCRATCH_SETTINGS_VERSION:-5}" = 2 ]; then
+  if [ "${SETTINGS_V:-5}" = 2 ]; then
     mcp_command=$(command -v python3)
     mcp_args=$(jq -cn --arg script "$GITHUB_WORKSPACE/test-banks/gate/historical_mcp.py" '["-I", $script]')
   else
-    mcp_command="$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb"
+    mcp_command="${UNB_MCP:-$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb}"
     mcp_args='["mcp"]'
   fi
   jq -n --arg command "$mcp_command" --argjson args "$mcp_args" --arg token "$token" --arg node "http://127.0.0.1:$got" \
