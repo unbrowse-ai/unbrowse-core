@@ -284,10 +284,27 @@ def previous_results(folder, identity):
         raise SystemExit("existing QA results have no readable run identity") from exc
     if not isinstance(previous, dict) or any(previous.get(key) != value for key, value in identity.items()):
         raise SystemExit("existing QA results belong to a different build or runner configuration")
-    rows = rg.load_results(results)
-    if any(row.get("node_build") != identity["build"] for row in rows.values()):
-        raise SystemExit("existing QA results include a different build")
+    rows = {}
+    with open(results) as file:
+        for line in file:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row.get("node_build") != identity["build"]:
+                raise SystemExit("existing QA results include a different build")
+            rows[row["id"]] = row
     return rows
+
+
+def binaries_identity(bins):
+    hashes = {}
+    for name in ("unbrowse-node", "unb", "agent-browser"):
+        digest = hashlib.sha256()
+        with open(os.path.join(bins, name), "rb") as file:
+            for chunk in iter(lambda: file.read(1 << 20), b""):
+                digest.update(chunk)
+        hashes[name] = digest.hexdigest()
+    return hashes
 
 
 def cmd_local(a):
@@ -302,6 +319,7 @@ def cmd_local(a):
     with open(a.tasks, "rb") as file:
         manifest = hashlib.sha256(file.read()).hexdigest()
     identity = {"sha": sha, "runner": git("rev-parse", "HEAD"), "build": a.build, "tasks_sha256": manifest,
+                "binaries_sha256": binaries_identity(bins),
                 "model": a.model, "judge_model": a.judge_model, "max_steps": a.max_steps, "max_turns": a.max_turns}
     done = previous_results(a.out, identity)
     script, whose = scratch_script(sha, a.out)

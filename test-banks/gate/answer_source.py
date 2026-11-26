@@ -112,7 +112,7 @@ def node_replies(lines):
                     # the node says it.
                     for page in reply["pages"]:
                         if isinstance(page, dict):
-                            out.append({"tool": tool, "call_id": call_id, "json": True, "how": page.get("how"), "site": None,
+                            out.append({"tool": tool, "call_id": call_id, "json": True, "batch": True, "how": page.get("how"), "site": None,
                                         "path": None, "ok": page.get("ok") if not b.get("is_error") else False,
                                         "browser": page.get("browser"),
                                         "mask": carries_mask(_answer_fields(page, tool))})
@@ -126,6 +126,8 @@ def node_replies(lines):
                         result = reply
                 out.append({"tool": tool, "call_id": call_id, "json": True, "how": how,
                             "site": route.get("site"), "path": route.get("path"),
+                            "route_id": route.get("id") or reply.get("route_id"),
+                            "ask": reply.get("ask"), "ignored_inputs": result.get("ignored_inputs", []),
                             "ok": result.get("ok") if not b.get("is_error") else False, "browser": result.get("browser"),
                             "mask": carries_mask(_answer_fields(reply, tool))})
     return out

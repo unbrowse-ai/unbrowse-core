@@ -69,6 +69,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -303,7 +304,7 @@ def parse_stream(lines):
         if ev.get("type") == "assistant":
             for b in msg.get("content") or []:
                 if b.get("type") == "tool_use":
-                    pending[b["id"]] = {"tool": b["name"], "input": b.get("input")}
+                    pending[b["id"]] = {"call_id": b["id"], "tool": b["name"], "input": b.get("input")}
         elif ev.get("type") == "user":
             for b in msg.get("content") or []:
                 if b.get("type") == "tool_result" and b.get("tool_use_id") in pending:
@@ -375,6 +376,8 @@ def judge_prompt(task, res, cold=None):
                         check_words=describe_check(task["check"]), answer=json.dumps(res["answer"], indent=1),
                         seen=judge_evidence(res["trace"]) or "(no tool results)",
                         needed_hands="yes" if res["needed_hands"] else "no")
+    if task.get("repeat_search"):
+        text += "\nMatched search requests from the tool trace: " + json.dumps(res.get("repeat_evidence", []))
     if task.get("after"):
         text += (JUDGE_WARM_READ if task.get("kind") == "read" else JUDGE_WARM).format(cold_task=taskmod.fill_dates((cold or {}).get("task_text") or task["after"]),
                                   cold_answer=json.dumps((cold or {}).get("answer"), indent=1) if cold else
@@ -501,23 +504,75 @@ def judge_argv(args, task, res, cold=None):
     return claude_cmd(args, judge_prompt(task, res, cold), JUDGE_SYSTEM, args.judge_model)[1:]
 
 
+def repeat_evidence(case, url, calls, replies):
+    """Match a successful read to its requested value, even if it finished on an ask collection."""
+    expected = [value.casefold() for value in case["values"]]
+    key = case["key"]
+    expected_site = (urlsplit(url).hostname or "").removeprefix("www.")
+    first_route = None
+    route_tools = tuple(answer_source.NODE_TOOL + name for name in ("unbrowse_do", "unbrowse_call"))
+    by_id = {call["call_id"]: (number, call["tool"], call.get("input")) for number, call in enumerate(calls, 1)
+             if call["tool"] in route_tools}
+    asked, evidence = {}, []
+    for reply in replies:
+        if reply.get("batch"):
+            continue
+        number, tool, request = by_id.get(reply.get("call_id"), (0, None, None))
+        if not isinstance(request, dict):
+            continue
+        source = asked.get(request.get("ask"), request)
+        if reply.get("ask") and reply.get("how") == "working":
+            asked[reply["ask"]] = source
+        if key in (reply.get("ignored_inputs") or []):
+            continue
+        given_url = source.get("url") if tool == route_tools[0] else None
+        try:
+            address = urlsplit(given_url) if isinstance(given_url, str) else None
+        except ValueError:
+            continue
+        site = (address.hostname if address else reply.get("site")) or ""
+        if tool == route_tools[0]:
+            matches_site = site.removeprefix("www.") == expected_site
+        else:
+            matches_site = first_route is not None and source.get("route_id") == first_route
+        if not matches_site:
+            continue
+        inputs = source.get("inputs") or {}
+        value = inputs.get(key) if isinstance(inputs, dict) else None
+        if value is None and address:
+            values = parse_qs(address.query).get(key, [])
+            value = values[0] if len(values) == 1 else None
+        if not isinstance(value, str) or value.casefold() != expected[len(evidence)]:
+            continue
+        browser = True if reply.get("how") in ("browse", "learned") else reply.get("browser")
+        is_answer = reply.get("ok") is True and reply.get("how") in answer_source.ROUTE_HOWS
+        if is_answer or (evidence and browser is True):
+            if not evidence:
+                first_route = reply.get("route_id")
+            evidence.append({"call": number, "query": case["values"][len(evidence)], "browser": browser})
+            if len(evidence) == len(expected):
+                break
+    return evidence
+
+
 def client_result(task, args, lines, err, timed_out, wall_s):
     calls, final, meta = parse_stream(lines)
     if wall_s is None and meta.get("duration_ms"):
         wall_s = meta["duration_ms"] / 1000
     replies = answer_source.node_replies(lines)
+    matched = []
     second_problem = ""
-    if task.get("second_value_browserless"):
-        answered = answer_source.answered_values(replies)
-        calls_answered = {r["call_id"] for r in answered}
-        second_problem = answer_source.browserless_second(len(calls_answered), answered[-1].get("browser") if answered else None)
+    if task.get("repeat_search"):
+        matched = repeat_evidence(task["repeat_search"], task["url"], calls, replies)
+        second_problem = answer_source.browserless_second(len(matched), matched[-1]["browser"] if matched else None)
     return {"id": task["id"], "source": task["source"], "phase": task.get("phase", "cold"), "after": task.get("after"),
             "check": task["check"], "model": args.model,
             "judge_model": args.judge_model, "node_build": args.build, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "wall_s": round(wall_s or 0, 1), "timed_out": timed_out, "meta": meta,
             "task_text": task.get("task", ""), "final_text": SECRET.sub("[REDACTED]", final or "")[-4000:], "answer": last_json(final),
             "stderr": SECRET.sub("[REDACTED]", err or ""), "tool_calls": len(calls), "trace": calls,
-            "masks": answer_source.masks(last_json(final), replies), "second_value_problem": second_problem}
+            "masks": answer_source.masks(last_json(final), replies), "second_value_problem": second_problem,
+            "repeat_evidence": matched}
 
 
 def task_cost(res):

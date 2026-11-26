@@ -244,6 +244,25 @@ class LocalResume(unittest.TestCase):
             results.write_text(json.dumps({"id": "t", "node_build": "second debug"}) + "\n")
             with self.assertRaisesRegex(SystemExit, "include a different build"):
                 qr.previous_results(d, identity)
+            with results.open("a") as file:
+                file.write(json.dumps({"id": "t", "node_build": "first debug"}) + "\n")
+            with self.assertRaisesRegex(SystemExit, "include a different build"):
+                qr.previous_results(d, identity)
+
+    def test_replacing_a_binary_at_the_same_path_prevents_resume(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for name in ("unbrowse-node", "unb", "agent-browser"):
+                (root / name).write_bytes(name.encode())
+            before = qr.binaries_identity(d)
+            identity = {"build": "same ref", "binaries_sha256": before}
+            (root / "run.json").write_text(json.dumps(identity))
+            (root / "results.jsonl").write_text(json.dumps({"id": "t", "node_build": "same ref"}) + "\n")
+            (root / "unbrowse-node").write_bytes(b"a different build")
+            after = qr.binaries_identity(d)
+            self.assertEqual({name for name in before if before[name] != after[name]}, {"unbrowse-node"})
+            with self.assertRaisesRegex(SystemExit, "different build or runner"):
+                qr.previous_results(d, dict(identity, binaries_sha256=after))
 
 
 class TheClientReachesTheNodeAsThatCommitsAgentsDid(unittest.TestCase):
