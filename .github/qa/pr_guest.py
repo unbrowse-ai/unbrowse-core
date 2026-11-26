@@ -185,7 +185,7 @@ def start_qa(scratch, port, output, sdk_package=None):
 
     # Never stream guest stdout into a runner step's workflow command parser.
     log = scratch / "qa-bootstrap.log"
-    with log.open("xb", opener=owner_only) as bootstrap:
+    with open(log, "xb", opener=owner_only) as bootstrap:
         guest("/bin/mkdir", "-p", str(home / "shots"), stdout=bootstrap, stderr=bootstrap, timeout=30)
         if sdk_package:
             # The package is PR data. Feed it into a tar process that has already dropped to the guest user.
@@ -248,7 +248,7 @@ def copy_picture(scratch, name, destination):
         *user_switch(home, scratch / "build"), sys.executable, "-I", str(scratch / "kit/pr_guest.py"),
         "read-picture", str(home / "shots"), name,
     ], cwd=scratch, env=SUDO_ENV, timeout=20)
-    with destination.open("xb", opener=owner_only) as output:
+    with open(destination, "xb", opener=owner_only) as output:
         output.write(data)
 
 
