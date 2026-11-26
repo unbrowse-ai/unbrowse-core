@@ -388,7 +388,8 @@ def parse_stream(lines):
                     calls.append(c)
         elif ev.get("type") == "result":
             final = ev.get("result") or ""
-            meta = {k: ev.get(k) for k in ("duration_ms", "num_turns", "total_cost_usd", "is_error", "subtype")}
+            meta = {k: ev.get(k) for k in ("duration_ms", "num_turns", "total_cost_usd", "is_error", "subtype",
+                                            "agent_cli")}
     return calls, final, meta
 
 
@@ -596,6 +597,9 @@ def client_result(task, args, lines, err, timed_out, wall_s):
         wall_s = meta["duration_ms"] / 1000
     return {"id": task["id"], "source": task["source"], "phase": task.get("phase", "cold"), "after": task.get("after"),
             "check": task["check"], "model": args.model,
+            # What the wrapper says it ran (a switch can run another model than the argv's `--model`); None when the
+            # answer did not come from the wrapper. The floor and the candidate must answer with the same one.
+            "model_ran": (meta.get("agent_cli") or {}).get("model"),
             "judge_model": args.judge_model, "node_build": args.build, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "wall_s": round(wall_s or 0, 1), "timed_out": timed_out, "meta": meta,
             "task_text": task.get("task", ""), "final_text": SECRET.sub("[REDACTED]", final or "")[-4000:], "answer": last_json(final),
