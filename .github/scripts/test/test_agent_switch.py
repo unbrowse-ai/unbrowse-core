@@ -23,6 +23,7 @@ def load(name: str) -> dict:
 
 
 AUTH_MODE = "${{ vars.AGENT_AUTH == 'chatgpt' && 'chatgpt' || vars.AGENT_AUTH }}"
+JOB_TOKEN = "OPENCODE_CHATGPT_GITHUB_JOB_TOKEN"
 
 def steps_of(doc: dict):
     """Each step with its job and the env the runner would give it, the workflow's first."""
@@ -60,6 +61,9 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 asking += 1
                 where = f"{path.name}: job {job}, step {step.get('name')!r}"
                 self.assertIn("AGENT_CLI", env, f"{where} asks the model without AGENT_CLI: the wrapper would run claude")
+                if JOB_TOKEN in (step.get("env") or {}):
+                    self.assertEqual((env["AGENT_CLI"], env["AGENT_AUTH"]), ("opencode", "chatgpt"), where)
+                    continue
                 self.assertEqual(env["AGENT_CLI"], "${{ vars.AGENT_CLI }}", where)
                 self.assertIn("AGENT_MODEL", env, where)
                 self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, where)
@@ -129,15 +133,22 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             doc = yaml.safe_load(path.read_text()) or {}
             credentials = ("OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY")
-            for secret in credentials:
+            for secret in (*credentials, JOB_TOKEN):
                 self.assertNotIn(secret, doc.get("env") or {}, path.name)
             for job in (doc.get("jobs") or {}).values():
-                for secret in credentials:
+                for secret in (*credentials, JOB_TOKEN):
                     self.assertNotIn(secret, job.get("env") or {}, path.name)
             for job, step, env in steps_of(doc):
                 run = str(step.get("run") or "")
+                step_env = step.get("env") or {}
+                if JOB_TOKEN in step_env:
+                    self.assertEqual(step_env[JOB_TOKEN], "${{ github.token }}", (path.name, job))
+                    self.assertEqual(env["AGENT_AUTH"], "chatgpt", (path.name, job))
+                    self.assertTrue(all(secret not in env for secret in credentials), (path.name, job))
+                    self.assertIn("OPENCODE_CHATGPT_CREDENTIAL_URL", env, (path.name, job))
+                    continue
                 if not ("agent_cli.py" in run.replace("agent_cli.py --which-model", "") or
-                        '"$CLAUDE_BIN"' in run and "OPENCODE_API_KEY" in (step.get("env") or {})):
+                        '"$CLAUDE_BIN"' in run and "OPENCODE_API_KEY" in step_env):
                     continue
                 self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, (path.name, job))
                 for secret in credentials:
@@ -178,11 +189,11 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             for job, step, env in steps_of(yaml.safe_load(path.read_text()) or {}):
                 run = str(step.get("run") or "")
-                if "$CLAUDE_BIN" not in run:
+                if "$CLAUDE_BIN" not in run or "exec $b" not in run:
                     continue
                 if step.get("env"):
-                    self.assertIn("OPENCODE_API_KEY", step["env"],
-                                  f"{path.name}: job {job}, step {step.get('name')!r} runs the bank's CLI without the key")
+                    self.assertTrue({"OPENCODE_API_KEY", JOB_TOKEN} & step["env"].keys(),
+                                    f"{path.name}: job {job}, step {step.get('name')!r} runs the bank's CLI without the key")
 
     def test_a_model_session_keeps_the_words_of_one_that_dies(self):
         """A session's stderr is the only place a CLI that died says why: 'Credit balance is too low' lived in the
