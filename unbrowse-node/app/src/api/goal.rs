@@ -123,7 +123,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             n += 1;
         }
         if n > 1 && !browsed && (route.write || !unbrowse_learn::goal::only_reads(&goal)) {
-            break;
+            continue;
         }
         // A route that needs a value this ask doesn't give can't be called for it. With a page to go to, the page is what
         // the agent gets: a sign-in learned once takes a username and a password, and asking for it again names neither.

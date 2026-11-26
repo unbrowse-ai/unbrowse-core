@@ -100,17 +100,18 @@ pub(super) struct QueryRecords {
     pub place: String,
     argument: String,
     other_arguments: String,
-    rows: Vec<String>,
+    #[serde(default)]
+    titles: Vec<String>,
 }
 
 impl QueryRecords {
     pub(super) fn changed_from(&self, before: &Self) -> bool {
-        if self.place != before.place || self.argument != before.argument || self.other_arguments != before.other_arguments {
+        if before.titles.is_empty() || self.place != before.place || self.argument != before.argument || self.other_arguments != before.other_arguments {
             return false;
         }
-        let old: std::collections::HashSet<_> = before.rows.iter().collect();
-        let changed: std::collections::HashSet<_> = self.rows.iter().filter(|r| !old.contains(r)).collect();
-        changed.len() >= 2 && changed.len() * 10 > self.rows.len()
+        let old: std::collections::HashSet<_> = before.titles.iter().collect();
+        let changed: std::collections::HashSet<_> = self.titles.iter().filter(|r| !old.contains(r)).collect();
+        changed.len() >= 2 && changed.len() * 10 > self.titles.len()
     }
 }
 
@@ -436,7 +437,11 @@ pub(super) fn query_records(route: &crate::store::Route, data: &serde_json::Valu
         if lists.next().is_some() {
             return None;
         }
-        let records: Vec<_> = items.iter().take(200).map(Value::as_object).collect::<Option<_>>()?;
+        // Compare the records' own labels. A rotating id or a diagnostic value is no evidence the results changed.
+        let titles = items.iter().take(200).map(|row| {
+            ["title", "name"].into_iter().find_map(|key| row.get(key)?.as_str().filter(|s| !s.trim().is_empty()))
+                .map(|title| mark(&title.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()))
+        }).collect::<Option<Vec<_>>>()?;
         let mut other_arguments = args.clone();
         other_arguments.remove(argument);
         let mut other_arguments = Value::Object(other_arguments);
@@ -445,7 +450,7 @@ pub(super) fn query_records(route: &crate::store::Route, data: &serde_json::Valu
             place: format!("{operation}/data/{name}"),
             argument: argument.clone(),
             other_arguments: mark(&other_arguments.to_string()),
-            rows: row_marks(&records),
+            titles,
         })
     }
 
@@ -454,18 +459,22 @@ pub(super) fn query_records(route: &crate::store::Route, data: &serde_json::Valu
         if path.len() >= 16 {
             return;
         }
+        let mut names = HashMap::new();
+        for key in object.keys() {
+            *names.entry(super::confirm::key_name(key)).or_insert(0) += 1;
+        }
         for (key, child) in object {
+            let name = super::confirm::key_name(key);
+            if names.get(name) != Some(&1) {
+                continue;
+            }
             if let Some(mut records) = entry(key, child, goal_text, fields, values) {
-                let operation = super::confirm::key_name(key);
-                if object.keys().any(|other| other != key && super::confirm::key_name(other) == operation) {
-                    continue;
-                }
                 if !path.is_empty() {
                     records.place = format!("{}/{}", path.join("/"), records.place);
                 }
                 found.push(records);
             } else if child.is_object() {
-                path.push(super::confirm::key_name(key).to_string());
+                path.push(name.to_string());
                 find(child, goal_text, fields, values, path, found);
                 path.pop();
             }

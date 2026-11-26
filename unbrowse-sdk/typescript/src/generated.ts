@@ -943,7 +943,7 @@ export interface AgentPrimitives {
     args: {
       route_id: string;
       inputs?: Record<string, string>;
-      /** auto (default): permit a browser fallback. never: replay only, including if the site refuses a plain request. */
+      /** Use never for replay only. Default auto allows browser fallback. */
       browser?: "auto" | "never";
       fields?: string[];
     };
