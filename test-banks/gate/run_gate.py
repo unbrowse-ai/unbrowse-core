@@ -136,6 +136,23 @@ SECRET = re.compile(r"(unb_[A-Za-z0-9_.-]{8,}|sk-ant-[A-Za-z0-9_-]+|gh[pousr]_[A
 HANDS = re.compile(r'(?i)"how"\s*:\s*"browse"|needs (clicks|hands)|needs clicks or typing')
 NO_SERVER = re.compile(r"(?i)not (available|connected)|failed to connect|no .*tool")
 LOADS_TOOLS = {"ToolSearch"}
+# A model subscription that has spent its window, or a key that was refused, says so in its own words and says the same
+# thing to every task behind it. That is the run's infrastructure, never the site's verdict: on 26 Nov 2026 the bench
+# wrote 1,970 task "errors" in one run whose every ask was "ChatGPT usage limit reached", and the gate read them as sites
+# the node failed. The phrases are the providers' own, not a site's: no page's answer reaches here (this is read only
+# where the client gave no answer at all).
+CREDENTIAL_REFUSAL = re.compile(
+    r"(?i)(usage|weekly|monthly|rate) limit (?:reached|hit|exceeded)"
+    r"|credit balance is too low|insufficient[_ ]quota|exceeded your current quota"
+    r"|invalid (?:api key|x-api-key)|incorrect api key"
+    r"|credential (?:was )?refused|no (?:claude |model |opencode )?credential"
+    r"|oauth token (?:expired|revoked)|not (?:logged|signed) in to opencode")
+# Set when the credential refuses an ask: the wave in flight stops starting tasks, so one dead window costs one ask, not
+# every task behind it. A run that resumes retries each of them (infra).
+CREDENTIAL_STOP = threading.Event()
+# What the node said answered an ask: a route it called (`called`), or the page learned, walked or handed over.
+HOW = re.compile(r'"how"\s*:\s*"([a-z_]+)"')
+BROWSER_USED = re.compile(r'"browser"\s*:\s*true')
 TRACE_RESULT_LIMIT = 8_000
 JUDGE_TRACE_LIMIT = 20_000
 
@@ -388,6 +405,18 @@ def read_verdict(lines):
     return verdict, meta
 
 
+def credential_refusal(res):
+    """What the model's credential said when it refused the ask, or "" when it did not refuse.
+
+    Read only where the client gave no answer at all, and only for the providers' own words for a spent window or a
+    refused key: a site's 401 or a page's words are in a tool reply, never here."""
+    for text in (res.get("stderr") or "", res.get("final_text") or ""):
+        found = CREDENTIAL_REFUSAL.search(text)
+        if found:
+            return found.group(0)
+    return ""
+
+
 def first_outcome(res):
     """The outcome the client's run alone settles, or None when the answer goes to the judge."""
     ans, calls = res.get("answer"), res.get("trace") or []
@@ -411,6 +440,12 @@ def first_outcome(res):
         res["fail_reason"] = "off_node: " + (", ".join(other) if other else "an answer with no call to the node")
         return "infra"
     if not isinstance(ans, dict) or ans.get("status") not in ("answered", "gate", "failed"):
+        refused = credential_refusal(res)
+        if refused:
+            # The credential's refusal is the run's, not the site's: rerun it when the credential answers again, and
+            # stop the run at once (run_one) rather than write a thousand task errors behind it.
+            res["fail_reason"] = f"credential: {refused}"
+            return "infra"
         return "error"
     if ans["status"] == "gate":
         return "set_aside"
@@ -593,6 +628,12 @@ def run_one(task, args, watch=None):
     if task.get("after"):
         res["outcome"] = twin_outcome(res, load_results(args.out).get(task["after"]))
     write_result(res, args.out)
+    if str(res.get("fail_reason") or "").startswith("credential:"):
+        why = str(res["fail_reason"]).split(": ", 1)[-1]
+        CREDENTIAL_STOP.set()
+        raise SystemExit(f"run_gate: the model's credential refused the ask ({why}); stopped at {res['id']}. "
+                         f"Nothing about the site is measured: give the run a credential that answers and run it again "
+                         f"(the task is infra, and a rerun retries it).")
     return res
 
 
@@ -907,6 +948,7 @@ def cmd_run(args):
     if args.stop_file and os.path.exists(args.stop_file):
         print("stop file present; not starting")
         return 0
+    CREDENTIAL_STOP.clear()
     print(f"{len(todo)} to run, {len(done)} already in {args.out}", flush=True)
     watch = None
     if args.node_pid_file:
@@ -919,7 +961,7 @@ def cmd_run(args):
     for wave, jobs in ((cold, 1), (warm, max(1, len(warm)))):
         with cf.ThreadPoolExecutor(jobs) as ex:
             futs = [ex.submit(lambda t=t: None if (args.stop_file and os.path.exists(args.stop_file)) or (watch and watch.dead)
-                              else run_one(t, args, watch)) for t in wave]
+                              or CREDENTIAL_STOP.is_set() else run_one(t, args, watch)) for t in wave]
             for f in cf.as_completed(futs):
                 f.result()
     if watch:
