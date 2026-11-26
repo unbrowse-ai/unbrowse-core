@@ -467,7 +467,8 @@ def twin_outcome(res, cold):
 
 def client_argv(args, task, mcp, *, paired_cold=False):
     phase = task.get("phase")
-    signup_name = "unbrowseqa" + secrets.token_hex(8) if phase == "authed" else ""
+    # Some practice forms store usernames in a 20-character column. Keep all 64 random bits.
+    signup_name = "ubqa" + secrets.token_hex(8) if phase == "authed" else ""
     cold_rules = PAIRED_COLD_RULES if paired_cold else COLD_RULES
     prompt = (PROMPT_AUTHED if phase == "authed" else PROMPT).format(
         task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),

@@ -823,9 +823,12 @@ class Phases(unittest.TestCase):
             model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
         task = dict(TASK, phase="authed")
         clients = [" ".join(run_gate.client_argv(A(), task, "mcp.json")) for _ in range(2)]
-        accounts = [re.findall(r"unbrowseqa[0-9a-f]{16}@mailinator\.com", prompt) for prompt in clients]
+        accounts = [re.findall(r"\b([a-z][a-z0-9]+)@mailinator\.com", prompt) for prompt in clients]
         self.assertTrue(all(len(a) == 1 for a in accounts), accounts)
         self.assertNotEqual(accounts[0], accounts[1])
+        for names in accounts:
+            self.assertLessEqual(len(names[0]), 20, "the username must fit older practice forms")
+            self.assertRegex(names[0], r"[0-9a-f]{16}$")
 
     def test_a_created_account_gets_time_for_the_signed_in_check(self):
         class A:
