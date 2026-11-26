@@ -364,9 +364,10 @@ class WorkflowSecurityTest(unittest.TestCase):
                 self.assertNotRegex(step, r"(?m)^\s*run:.*(?:test-banks/|\.github/qa/|npm install)", str(workflow))
                 self.assertNotIn("npm install", step, str(workflow))
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
+        self.assertIn("npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli", qa)
         self.assertIn("name: Run tool choice sessions", qa)
         model_step = qa.split("      - name: Run tool choice sessions\n", 1)[1].split("      - name:", 1)[0]
-        self.assertIn("secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY", model_step)
+        self.assertIn("secrets.ANTHROPIC_API_KEY", model_step)
         self.assertNotIn("python3", model_step)
         self.assertNotIn("test-banks/", model_step)
 
@@ -781,14 +782,15 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertEqual(env["RESULTS"], "${{ toJSON(needs) }}")
 
     def test_pr_agent_checks_a_missing_credential_fails_rather_than_passes(self):
+        # qa.yml warns and passes with no credential; a required check that passed that way would prove nothing.
         jobs = self._pr_doc()["jobs"]
         for name in ("qa", "skills"):
-            steps = jobs[name]["steps"]
-            auth = next(step for step in steps if step.get("name") == "Check the subscription OAuth grant")
-            self.assertEqual(auth["run"], "python3 -I .github/scripts/agent_cli.py --check-subscription")
-            self.assertNotIn("if", auth)
-            self.assertFalse(auth.get("continue-on-error"))
-            self.assertEqual(steps.index(auth), 1, f"{name}: check the grant immediately after checkout")
+            auth = jobs[name]["steps"][0]
+            self.assertEqual(auth.get("id"), "auth")
+            self.assertIn("exit 1", str(auth["run"]), f"job {name}")
+            self.assertNotIn("::warning::", str(auth["run"]), f"job {name}")
+            for step in jobs[name]["steps"][1:]:
+                self.assertNotIn("steps.auth.outputs.ok", str(step.get("if", "")), f"job {name}: a step skipped for want of a credential")
 
     def test_no_fork_pull_request_reaches_a_local_pool_slot(self):
         # UNB-166. The repository is private, forking is off and fork pull requests run no workflow (repo settings,

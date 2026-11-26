@@ -1,20 +1,55 @@
-# CI agents and ChatGPT authentication
+# The agents on a pull request: OpenCode in CI, without the Claude organization
 
-Every model-backed CI job runs OpenCode with GPT-6.2 Sol, High reasoning and Ultrafast. The workflows set
-`AGENT_AUTH: chatgpt`. The selected ChatGPT account needs Ultrafast access. An unavailable or invalid OAuth grant
-stops the model invocation. CI also runs deterministic checks that need no model credential.
+**Which CLI runs them** (Lewis, 25 November 2026: "lets switch back to claude code then instead of opencode"): Code
+Review and PR Steward ask through `agent_cli.py`, as every other model step does, so the repository variable
+`AGENT_CLI` decides. `claude` (the default) runs the pinned Claude Code CLI (`.github/tools/claude-cli`) on
+`CLAUDE_CODE_OAUTH_TOKEN` / `_2`, picked by `claude-credential.sh`; `opencode` runs OpenCode on `OPENCODE_API_KEY`.
+Their limits are Claude Code tool rules: the reviewer reads (`Read,Grep,Glob`), the steward also edits `pr/**` and
+nothing else, neither runs a shell, fetches the web or reads a `.env`. What follows describes the OpenCode setup.
 
-| Job | What it does |
-|---|---|
-| [Code Review](../.github/workflows/opencode-review.yml) | Posts inline findings and the `Code review` check |
-| [PR Steward](../.github/workflows/opencode-steward.yml) | Proposes fixes for failed checks and review findings |
-| [Claude Approvals](../.github/workflows/opencode-approvals.yml) | Reads the repository's approval policy and reports who still needs to approve |
+Claude Ship is three agents Anthropic runs for you, on its own infrastructure, once an Owner turns them on in a Claude
+organization on Team or Enterprise. This repository does not use it. The same three are built here out of GitHub
+Actions and [OpenCode](https://opencode.ai), with one OpenCode Console key and no organization, no GitHub App, and no
+plan:
 
-The reviewer can read the checkout. The steward can also edit `pr/**`. Both are denied shell and web access.
-A credential-free [PR signal](../.github/workflows/pr-signal.yml) starts Code Review through `workflow_run`.
-See `test_workflow_security.py` for the rules governing credential use in pull request checks.
+| Claude Ship | Here | Holds a model key | What it does |
+|---|---|---|---|
+| Code Review | [`opencode-review.yml`](../.github/workflows/opencode-review.yml) | yes | reads a pull request's change, posts findings inline ranked 🔴 / 🟡 / 🟣, and writes the `Code review` check |
+| PR Steward | [`opencode-steward.yml`](../.github/workflows/opencode-steward.yml) | yes | fixes a red check, a review's Important finding, or a person's ask, as one commit on the pull request's branch |
+| Claude Approvals | [`opencode-approvals.yml`](../.github/workflows/opencode-approvals.yml) | no | reads `.claude/approvals.yml` and reports who still has to approve, as the `Claude Approvals` check |
+
+`pr-signal.yml` is the fourth piece: a credential-free workflow that fires on every pull request event and does
+nothing, so the two agents that do hold a key can start without a `pull_request` trigger. This repository refuses a
+`pull_request` trigger to any workflow that names a secret (`test_workflow_security.py`), and that rule is not bent
+here: the key lives only in a `workflow_run` and a person's dispatch.
+
+## Setting it up, once
+
+```sh
+# the model key: an OpenCode Console key (https://opencode.ai/console), paid by request
+gh secret set OPENCODE_API_KEY --repo unbrowse-ai/unbrowse-core
+
+# optional, per repository; the defaults are in brackets
+gh variable set OPENCODE_MODEL   --body opencode-go/deepseek-v4-pro  # [AGENT_MODEL, then agent_cli.py's DEFAULT_MODEL]
+gh variable set OPENCODE_REVIEW  --body push                          # [push] | manual | off
+gh variable set OPENCODE_STEWARD --body on                            # [on]   | manual | off
+```
+
+A Claude model is refused here (`agent_cli.py --which-model` stops the job): Claude models run through Claude Code
+only, never through opencode (UNB-248, 24 Nov 2026).
+
+The two agent jobs name an environment of their own (`opencode-review`, `opencode-steward`). Putting the key there
+instead of on the repository scopes it to those jobs; do **not** add required reviewers to them, or every review waits
+for a person. The secret may be on either; the workflow names the environment so a GitHub environment secret works.
+
+Nothing else is needed: no Claude organization, no GitHub App, no `/install-github-app`, no plan.
 
 ## ChatGPT subscription for CI
+
+Set `AGENT_AUTH=chatgpt` to run the model steps through OpenCode with GPT-6.2 Sol, High reasoning, and Ultrafast.
+This includes PR and staging QA, skill triggers, the task bank, Code Review, PR Steward, staging autofix, Bank
+Writes, and SDK polish. The selected ChatGPT account must have Ultrafast access. The model step ignores API keys
+in this mode.
 
 OpenCode sends model requests directly to OpenAI with a delegated **Sign in with ChatGPT** access token. The
 wrapper checks plan permission, audience and expiry. It keeps the bearer out of the inherited MCP environment.

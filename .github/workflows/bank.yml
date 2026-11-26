@@ -55,9 +55,13 @@ concurrency:
 
 permissions: {}
 
-# Model calls use ChatGPT subscription OAuth through agent_cli.py.
+# The switch between the CLIs that ask the model, carried to every step (as in qa.yml): agent_cli.py reads it. The
+# model step here called anthropics/claude-code-action directly, so it ran Claude whatever the switch said, and died on
+# a Claude credential with no use left (Bank 45325366642, Writes: is_error after 427 ms, one turn).
 env:
-  AGENT_AUTH: chatgpt
+  AGENT_CLI: ${{ vars.AGENT_CLI }}
+  AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+  AGENT_AUTH: ${{ vars.AGENT_AUTH == 'chatgpt' && 'chatgpt' || vars.AGENT_AUTH }}
 
 jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
@@ -579,18 +583,41 @@ jobs:
             '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: "http://127.0.0.1:17810", UNBROWSE_AGENT_TOKEN: $token}}}}' \
             > "$RUNNER_TEMP/mcp.json"
 
+      # The Claude CLI the credential is asked with: the locked one, its lifecycle scripts off, in a step with no secret.
+      - name: Install the pinned Claude CLI
+        if: vars.AGENT_AUTH != 'chatgpt'
+        run: |
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+          # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
+          # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
+          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
+          .github/tools/claude-cli/node_modules/.bin/claude --version
+      # A token that is set can still refuse (a weekly limit): the Writes use the first one that answers.
+      # The fallback CLI. Claude Code is tried first; a refusal (a weekly limit, a spent credit) runs this.
       - name: The model CLI (opencode)
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Pick the Claude credential that answers
+        if: vars.AGENT_AUTH != 'chatgpt'
+        id: credential
+        env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
 
       - name: Writes
         id: writes
         continue-on-error: true
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+          OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_ACCESS_TOKEN || '' }}
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}
+          ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
           PROMPT: 'Read .github/qa/writes.md and do what it says. RUN: ${{ github.run_id }}.'
         run: |
           "$GITHUB_WORKSPACE/.github/scripts/agent_cli.py" -p "$PROMPT" --output-format stream-json --verbose \

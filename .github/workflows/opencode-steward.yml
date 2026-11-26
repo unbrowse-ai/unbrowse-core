@@ -18,7 +18,9 @@
 #   wins), with an `Autofix-Run:` trailer; CI and Coverage start on it. It merges only through the merge checks in AGENTS.md.
 # - A conflict with staging is reported in the comment, never merged here.
 #
-# `OPENCODE_STEWARD` accepts `on`, `manual` (dispatch only), or `off`. The `no-steward` label skips a pull request.
+# Knobs: var AGENT_CLI (claude, the default: the pinned Claude Code CLI on CLAUDE_CODE_OAUTH_TOKEN(_2); opencode:
+# OpenCode on OPENCODE_API_KEY with AGENT_MODEL, never a Claude model, UNB-248); var OPENCODE_STEWARD
+# (`on`, `manual` = only a dispatch, `off`). Label `no-steward` keeps it off one pull request.
 name: PR Steward
 
 on:
@@ -37,9 +39,13 @@ concurrency:
 
 permissions: {}
 
-# Model calls use ChatGPT subscription OAuth through agent_cli.py.
+# The switch between the CLIs that ask the model, as every other model step reads it (agent_cli.py): `claude` (the
+# default) runs the pinned Claude Code CLI, `opencode` runs OpenCode. Lewis, 25 Nov 2026: "lets switch back to claude
+# code then instead of opencode".
 env:
-  AGENT_AUTH: chatgpt
+  AGENT_CLI: ${{ vars.AGENT_CLI }}
+  AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+  AGENT_AUTH: ${{ vars.AGENT_AUTH == 'chatgpt' && 'chatgpt' || vars.AGENT_AUTH }}
 
 jobs:
   place:
@@ -88,9 +94,26 @@ jobs:
       contents: write
       pull-requests: write
     steps:
+      - id: auth
+        env:
+          SWITCH: ${{ vars.AGENT_CLI }}
+          CLAUDE: ${{ secrets.ANTHROPIC_API_KEY || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          if [ "$AGENT_AUTH" = chatgpt ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${SWITCH:-claude}" = opencode ]; then held=$KEY; need="OPENCODE_API_KEY (an OpenCode Console key)"; else held=$CLAUDE; need="CLAUDE_CODE_OAUTH_TOKEN"; fi
+          if [ -n "$held" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::PR Steward didn't run: add $need as a repository secret"
+          fi
       # Which pull request, and which of the three asks this is.
       - name: The pull request
         id: who
+        if: steps.auth.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -181,6 +204,12 @@ jobs:
         with:
           node-version: 26
       # Both CLIs, lifecycle scripts off and proven before any key: Claude Code is tried first, a refusal runs opencode.
+      - name: Install the pinned Claude CLI
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.plan.outputs.act == 'true'
+        run: |
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
+          .github/tools/claude-cli/node_modules/.bin/claude --version
       - name: Install the pinned opencode CLI
         if: steps.plan.outputs.act == 'true'
         run: |
@@ -188,6 +217,15 @@ jobs:
           node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs
           .github/tools/opencode/node_modules/.bin/opencode --version
           echo "$GITHUB_WORKSPACE/.github/tools/opencode/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Pick the Claude credential that answers
+        id: credential
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.plan.outputs.act == 'true' && vars.AGENT_CLI != 'opencode'
+        env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
       - name: Place the agent's config
         if: steps.plan.outputs.act == 'true'
         run: |
@@ -198,11 +236,15 @@ jobs:
         if: steps.plan.outputs.act == 'true'
         env:
           HOME: ${{ runner.temp }}/opencode-home
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+          OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_ACCESS_TOKEN || '' }}
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}
+          ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
-          # The wrapper applies these permissions in OpenCode. The agent reads anywhere in the
+          # The CLI the switch names, through agent_cli.py, as every model step asks: on claude the pinned Claude Code CLI
+          # with these flags as they are; on opencode the same flags carried over. The agent reads anywhere in the
           # checkout, edits only under pr/, runs no shell, fetches nothing and reads no .env.
           timeout 35m python3 -I .github/scripts/agent_cli.py \
             -p "Read pr/.autofix/run.md and do what it asks, as your instructions say." \
@@ -276,7 +318,7 @@ jobs:
           } > "$RUNNER_TEMP/refused.md"
           gh pr comment "$PR" -R "$REPO" --body-file "$RUNNER_TEMP/refused.md"
       - name: Summary
-        if: always()
+        if: always() && steps.auth.outputs.ok == 'true'
         env:
           ACT: ${{ steps.plan.outputs.act || 'false' }}
           GUARD: ${{ steps.guard.outputs.ok || 'not run' }}
