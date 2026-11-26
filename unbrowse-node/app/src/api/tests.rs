@@ -1825,6 +1825,27 @@ fn an_input_the_route_does_not_take_is_said_never_silently_dropped() {
 }
 
 #[test]
+fn a_call_keeps_its_unprojected_answer_under_the_callers_input_alias() {
+    let body = r#"{"items":[{"title":"desk lamp"}]}"#;
+    let (_home, rt, node, agent, port) = node_and_site("answer-input-alias", vec![(200, body)]);
+    let root = format!("http://127.0.0.1:{port}/items?query=table");
+    let graph = serde_json::from_value(json!({ "provisional": true, "steps": [{
+        "exchange": 0, "method": "GET", "status": 200,
+        "url": format!("http://127.0.0.1:{port}/items?query={{query}}"),
+        "fields": [{ "loc": { "in": "query", "key": "query" }, "class": "input", "name": "q", "secret": false, "default": "table" }],
+        "needs_browser": false
+    }] })).unwrap();
+    let route = store::Route::from_graph("answer-input-alias".into(), "search for items".into(), root, graph).unwrap();
+    assert_eq!(route.inputs[0].name, "q");
+    store::save_route(&route).unwrap();
+    let given = HashMap::from([("query".to_string(), "lamp".to_string())]);
+    let reply = rt.block_on(do_call_fields(&node, &agent, route.id.clone(), given.clone(), Vec::new())).unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    let answer = crate::run::take_whole_here(&route.id, &given).expect("the answer is kept under the agent's ask");
+    assert_eq!(answer.data, serde_json::from_str::<Value>(body).unwrap());
+}
+
+#[test]
 fn a_fixed_redirect_route_cannot_replay_a_new_search_value() {
     let fixed = route("old", "en.example", "search articles", &[]);
     let bound = route("new", "en.example", "search articles", &["search"]);
