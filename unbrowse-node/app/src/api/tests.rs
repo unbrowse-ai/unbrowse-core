@@ -3154,6 +3154,22 @@ fn a_route_just_learned_answers_to_the_same_checks_as_a_stored_one() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A freshly kept route can disappear before the node asks it. Report which page went unanswered without giving
+/// the agent the stored endpoint or claiming the site refused its request.
+#[test]
+fn a_route_that_disappears_after_learning_is_reported_through_the_goal() {
+    let (home, rt, node, a, port) = node_and_site("learned-route-gone", vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#)]);
+    let url = format!("http://127.0.0.1:{port}/api/items");
+    *goal::walk_call_tests::LOST_ROUTE_URL.locked() = Some(url.clone());
+    let body = DoBody { goal: "list the items".into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
+    assert_eq!(r["how"], "browse", "{r}");
+    let error = r["route_failed"]["error"].as_str().expect("the goal says why the read failed");
+    assert!(error.contains("could not find it when it tried to answer"), "{error}");
+    assert!(!error.contains("/api/items"), "{error}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A read that came back an error changed nothing: the goal goes on, whether it was the first route tried or the second,
 /// and says what failed. Here the call is refused for a value only the agent's ask holds.
 #[test]
