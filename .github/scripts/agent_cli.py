@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import base64
 import fcntl
+import http.client
 import json
 import os
 import shutil
@@ -65,6 +66,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 BILLED_TOKENS_DEFAULT = 2_000_000
 # The repository variable AGENT_MODEL names the same model; a run without it says it fell back here (UNB-248: 23-24 Nov
@@ -393,8 +395,33 @@ def announce(lines: list[str]) -> None:
             f.writelines(f"- agent_cli: {line}\n" for line in lines)
 
 
+def fetch_subscription_access(url: str, key: str) -> str:
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme != "https" or not parts.hostname or parts.username is not None or
+                parts.path != "/v1/chatgpt-access" or parts.query or parts.fragment):
+            raise Refused("expected the HTTPS ChatGPT credential endpoint")
+        connection = http.client.HTTPSConnection(parts.netloc, timeout=40)
+    except ValueError:
+        raise Refused("expected the HTTPS ChatGPT credential endpoint") from None
+    try:
+        connection.request("POST", parts.path, headers={"Authorization": "Bearer " + key})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise Refused(f"ChatGPT credentials could not be issued (HTTP {response.status})")
+        return json.loads(response.read(16384))["access_token"]
+    except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError):
+        raise Refused("ChatGPT credentials could not be retrieved") from None
+    finally:
+        connection.close()
+
+
 def subscription_access() -> str:
     token = os.environ.pop("OPENCODE_CHATGPT_ACCESS_TOKEN", "")
+    key = os.environ.pop("OPENCODE_CHATGPT_CREDENTIAL_KEY", "")
+    url = os.environ.get("OPENCODE_CHATGPT_CREDENTIAL_URL", "")
+    if not token and key and url:
+        token = fetch_subscription_access(url, key)
     try:
         _, encoded, _ = token.split(".")
         claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))

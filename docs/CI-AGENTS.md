@@ -51,15 +51,20 @@ This includes PR and staging QA, skill triggers, the task bank, Code Review, PR 
 Writes, and SDK polish. The selected ChatGPT account must have Ultrafast access. The model step ignores API keys
 in this mode.
 
-The model steps call OpenAI directly with a delegated OAuth access token from OpenCode’s **Sign in with ChatGPT**
-connection. For a canary, supply the token through the model step’s `OPENCODE_CHATGPT_ACCESS_TOKEN` secret. The
-wrapper checks the grant’s plan permission, audience and expiry, then gives it to OpenCode’s Responses transport as
-an in-memory bearer. OpenAI validates the bearer and accounts for usage against the signed-in plan.
+OpenCode sends model requests directly to OpenAI with a delegated **Sign in with ChatGPT** access token. The
+wrapper checks plan permission, audience and expiry. It keeps the bearer out of the inherited MCP environment.
 [OpenAI’s ChatGPT plan inference docs](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
 
-The access token lasts one hour. Keep the refresh token in the trusted credential store that owns the OpenCode login.
-Continuous CI needs a renewed access token for new model invocations during long jobs. Leave the repository switch
-on its current mode until that source is available and the subscription path passes a GitHub run.
+CI obtains a current grant for each OpenCode invocation from `OPENCODE_CHATGPT_CREDENTIAL_URL` using the step’s
+`OPENCODE_CHATGPT_CREDENTIAL_KEY`. The Cloudflare Worker in `.github/ci-oauth` only handles credentials. One durable
+session stores and rotates the refresh credential. It gives CI a one-hour access token and renews with 20 minutes
+remaining, so long bank jobs can start new model invocations after earlier grants expire. A step-scoped
+`OPENCODE_CHATGPT_ACCESS_TOKEN` overrides the credential endpoint for a one-hour canary.
+
+To provision the credential Worker, use the staging config and set `CI_ACCESS_KEY` and `OPENAI_OAUTH_SEED` as
+Worker secrets. The seed contains `access`, `refresh`, `clientID`, `expiresAt` in milliseconds, and a unique
+`generation` from a dedicated OpenCode ChatGPT login. Use a new generation when reauthorizing a revoked login.
+Only the Worker holds the refresh credential. CI’s key can fetch a short-lived grant from `/v1/chatgpt-access`.
 
 ## When each one runs
 
