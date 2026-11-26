@@ -6,6 +6,9 @@ const decoder = new TextDecoder('utf-8', { fatal: true });
 const rsa = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' };
 const identifier = /^[1-9][0-9]{0,19}$/;
 const compact = /^[A-Za-z0-9_-]+$/;
+const commit = /^[a-f0-9]{40}$/;
+const branchRef = /^refs\/heads\/(main|staging|release\/[0-9]+\.[0-9]+)$/;
+const branchEvents = new Set(['push', 'schedule', 'workflow_dispatch', 'workflow_run']);
 
 let keySet;
 
@@ -55,9 +58,37 @@ function workflowPolicy(claims, policy) {
   const reusable = Object.hasOwn(claims, 'job_workflow_ref') || Object.hasOwn(claims, 'job_workflow_sha');
   const ref = reusable ? claims.job_workflow_ref : claims.workflow_ref;
   const sha = reusable ? claims.job_workflow_sha : claims.workflow_sha;
-  if (typeof ref !== 'string' || !/^[a-f0-9]{40}$/.test(sha)) return null;
-  return policy.workflows.find(rule =>
-    ref === rule.ref && sha === rule.sha && Array.isArray(rule.events) && rule.events.includes(claims.event_name));
+  if (typeof ref !== 'string' || !commit.test(sha)) return null;
+  const listens = rule => Array.isArray(rule.events) && rule.events.includes(claims.event_name);
+  const pinned = policy.workflows.find(rule => ref === rule.ref && sha === rule.sha && listens(rule));
+  if (pinned) return { rule: pinned };
+
+  // A configured post-merge rule follows the branch's accepted merges, not arbitrary code pushed to its ref.
+  const branch = branchRef.exec(claims.ref)?.[1];
+  if (!branch || claims.ref_type !== 'branch' || !branchEvents.has(claims.event_name) ||
+      claims.sha !== sha || claims.workflow_sha !== sha) return null;
+  const fromRepositoryBranch = value => typeof value === 'string' &&
+    value.startsWith(policy.repository + '/.github/workflows/') && value.endsWith('@' + claims.ref);
+  if (!fromRepositoryBranch(ref) || !fromRepositoryBranch(claims.workflow_ref)) return null;
+  const release = branch.startsWith('release/');
+  const releasePattern = release ? ref.slice(0, -claims.ref.length) + 'refs/heads/release/*' : null;
+  const merged = policy.workflows.find(rule => (rule.ref === ref || (release && rule.ref === releasePattern)) &&
+    listens(rule) && !Object.hasOwn(rule, 'sha') &&
+    Array.isArray(rule.merge_actors) && rule.merge_actors.length > 0 &&
+    rule.merge_actors.every(actor => typeof actor === 'string' && identifier.test(actor)));
+  return merged ? { rule: merged, mergeBases: release ? [branch, 'staging'] : [branch], sha } : null;
+}
+
+async function approvedMerge(api, headers, repositoryId, bases, sha, actors) {
+  const tracked = pull => pull.merge_commit_sha === sha && bases.includes(pull.base?.ref) &&
+    String(pull.base?.repo?.id) === repositoryId;
+  const associated = await readGitHub(api + '/commits/' + sha + '/pulls', headers);
+  if (!Array.isArray(associated)) return false;
+  const candidate = associated.find(pull => pull.merged_at && tracked(pull) && identifier.test(pull.number));
+  if (!candidate) return false;
+  const pull = await readGitHub(api + '/pulls/' + candidate.number, headers);
+  return pull?.merged === true && pull.number === candidate.number && tracked(pull) &&
+    actors.includes(String(pull.merged_by?.id));
 }
 
 export async function githubActionsGrant(headers, configuredPolicy) {
@@ -83,26 +114,28 @@ export async function githubActionsGrant(headers, configuredPolicy) {
         claims.exp <= claims.iat || claims.exp - claims.iat > 600 ||
         !identifier.test(claims.run_id) || !identifier.test(claims.run_attempt) || !identifier.test(claims.check_run_id) ||
         typeof claims.jti !== 'string' || !compact.test(claims.jti) || claims.jti.length > 128) return null;
-    const rule = workflowPolicy(claims, policy);
-    if (!Number.isSafeInteger(rule?.token_budget) || tokens > rule.token_budget) return null;
+    const source = workflowPolicy(claims, policy);
+    if (!Number.isSafeInteger(source?.rule.token_budget) || tokens > source.rule.token_budget) return null;
 
     const key = await signingKey(jwt.kid);
     if (!key || !await crypto.subtle.verify(rsa, key, decode(signature), encoder.encode(header + '.' + body))) return null;
 
     // GitHub revokes the job token when the job ends. The signed ID token alone can outlive its job.
-    const job = await readGitHub(
-      'https://api.github.com/repos/' + policy.repository + '/actions/jobs/' + claims.check_run_id,
-      {
-        Authorization: 'Bearer ' + jobToken,
-        Accept: 'application/vnd.github+json',
-        'Cache-Control': 'no-cache',
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
-    );
+    const api = 'https://api.github.com/repos/' + policy.repository;
+    const github = {
+      Authorization: 'Bearer ' + jobToken,
+      Accept: 'application/vnd.github+json',
+      'Cache-Control': 'no-cache',
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+    const job = await readGitHub(api + '/actions/jobs/' + claims.check_run_id, github);
     if (job?.status !== 'in_progress' || String(job.id) !== claims.check_run_id ||
         String(job.run_id) !== claims.run_id || String(job.run_attempt) !== claims.run_attempt ||
         claims.exp * 1000 <= Date.now()) return null;
-    return { runId: claims.run_id, nonce: claims.jti, tokens, budget: rule.token_budget, expires: claims.exp * 1000 };
+    if (source.mergeBases && !await approvedMerge(api, github, policy.repository_id, source.mergeBases, source.sha,
+                                                  source.rule.merge_actors)) return null;
+    if (claims.exp * 1000 <= Date.now()) return null;
+    return { runId: claims.run_id, nonce: claims.jti, tokens, budget: source.rule.token_budget, expires: claims.exp * 1000 };
   } catch {
     return null;
   }
