@@ -427,6 +427,18 @@ class TheCanary(unittest.TestCase):
         for kind in ("wrong", "masked", "zero_tool", "off_node", "forged_right", "unrun", "skipped_bank"):
             self.assertRegex(said, rf"(?m)^  {kind} +red ")
 
+    def test_the_slice_verdict_requires_the_warm_browser_launch_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planted = subprocess.run([sys.executable, "-I", str(SCRIPTS / "fake_green_canary.py"),
+                                      "plant", "control", tmp], cwd=ROOT, capture_output=True, text=True, check=True)
+            self.assertIn("bank_verdict.sh", planted.stdout)
+            (pathlib.Path(tmp) / "runs" / "round-0" / "warm" / "chrome-launches.txt").unlink()
+            verdict = subprocess.run(["bash", str(SCRIPTS / "bank_verdict.sh"), "slice", tmp], cwd=ROOT,
+                                     capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(verdict.returncode, 0)
+            self.assertNotIn("GATE_OK", verdict.stdout)
+            self.assertIn("expected zero warm Chrome launches", (pathlib.Path(tmp) / "verdict.md").read_text())
+
     def test_a_verdict_that_swallows_its_status_is_caught(self):
         with tempfile.TemporaryDirectory() as tmp:
             # The verdict step as the nightly bank had it before 24 Nov: the full bank exited 0 whatever it found.

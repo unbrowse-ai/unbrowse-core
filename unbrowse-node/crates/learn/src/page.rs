@@ -293,7 +293,7 @@ pub fn answer_asked(body: &str, base: &url::Url, asked: &[&str]) -> (Value, bool
 pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&str]) -> (Value, bool) {
     let page = read(body, base);
     let shaped = like.filter(|l| l.as_object().is_some_and(|o| !o.is_empty()));
-    let embedded = crate::trace::embedded_json_like(body, shaped).and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let embedded = crate::trace::embedded_json_value_like(body, shaped);
     let like_it = |state: &Value| shaped.is_some_and(|l| crate::trace::shares_top_keys(state, l));
     let said = format!("{}\n{}", page["title"].as_str().unwrap_or_default(), page["text"].as_str().unwrap_or_default());
     let drawn_from = |state: &Value| {
@@ -314,6 +314,15 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&
 pub(crate) fn rendered_links(body: &str, base: &url::Url) -> Vec<Value> {
     let mut page = read(body, base);
     std::mem::take(page["links"].as_array_mut().expect("a page read has links"))
+}
+
+/// The links from a document whose structured answer does not already carry a link view.
+pub fn links_beside_state(body: &str, base: &url::Url, state: &Value) -> Vec<Value> {
+    if state.is_object() && state.get("links").is_none() {
+        rendered_links(body, base)
+    } else {
+        Vec::new()
+    }
 }
 
 /// The fewest lines with a price that make a page's text a price list.

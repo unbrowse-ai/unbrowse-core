@@ -34,7 +34,11 @@ if [ "$scope" = top1k ] && [ -f "$gate/kept.jsonl" ]; then
   cat "$gate/kept.jsonl" > "$gate/results.jsonl"
 fi
 
-python3 -I test-banks/gate/run_gate.py collect --dir "$gate/runs" --out "$gate/results.jsonl" ||
+require_cold_browser=
+if [ "$scope" = slice ]; then
+  require_cold_browser=--require-cold-browser
+fi
+python3 -I test-banks/gate/run_gate.py collect --dir "$gate/runs" --out "$gate/results.jsonl" ${require_cold_browser:+"$require_cold_browser"} ||
   { echo "::error title=Gate bank ($scope) has no verdict::reading the runs failed"; exit 1; }
 # A changed verdict run again (gate-bank.yml, UNB-307) is read after the first run: a task's last line is its result.
 if [ -d "$gate/again" ]; then
@@ -53,6 +57,9 @@ fi
 status=0
 python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$gate/results.jsonl" "$@" \
   --md "$gate/verdict.md" || status=$?
+if [ "$scope" = slice ]; then
+  python3 -I test-banks/gate/run_gate.py browser-verdict --dir "$gate/runs" --results "$gate/results.jsonl" >> "$gate/verdict.md" || status=$?
+fi
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] ||
   { echo "### Gate bank ($scope), tree \`$tree\`"; cat "$gate/verdict.md" "$gate/score.md" 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
 

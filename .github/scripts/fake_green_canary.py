@@ -39,8 +39,10 @@ PLANTS = BANK_PLANTS + ("skipped_bank",)
 
 
 def _client_stream(task, tool="mcp__unbrowse__unbrowse_do", reply=None, calls=True):
-    reply = reply or {"how": "called", "route": {"site": "example.com", "path": "/api/search"},
-                      "result": {"ok": True, "browser": False, "data": {"answer": task["id"]}}}
+    learned = task.get("phase", "cold") == "cold"
+    reply = reply or {"how": "learned" if learned else "called",
+                      "route": {"id": task.get("after") or task["id"], "site": "example.com", "path": "/api/search"},
+                      "result": {"ok": True, "browser": learned, "data": {"answer": task["id"]}}}
     lines = []
     if calls:
         lines.append({"type": "assistant", "message": {"content": [
@@ -66,6 +68,13 @@ def plant_bank(kind, folder):
     chosen = ids[: len(ids) // 2] if kind == "unrun" else ids
     for k, tid in enumerate(chosen):
         task = tasks[tid]
+        base = runs
+        if task.get("after"):
+            base = runs / "warm"
+            base.mkdir(exist_ok=True)
+            (base / "chrome-launches.txt").write_text("0\n")
+        elif task.get("phase", "cold") == "cold":
+            (base / f"{k:03}.chrome-launches.txt").write_text("1\n")
         stream = _client_stream(task)
         if k == 0 and kind == "masked":
             stream = _client_stream(task, reply={"how": "called", "route": {"site": "example.com", "path": "{session}"},
@@ -74,13 +83,13 @@ def plant_bank(kind, folder):
             stream = _client_stream(task, calls=False)
         elif k == 0 and kind == "off_node":
             stream = _client_stream(task, tool="WebFetch", reply={"html": "<p>an answer</p>"})
-        (runs / f"{k:03}.task.json").write_text(json.dumps(task))
-        (runs / f"{k:03}.out").write_text(stream)
-        (runs / f"{k:03}.err").write_text("")
+        (base / f"{k:03}.task.json").write_text(json.dumps(task))
+        (base / f"{k:03}.out").write_text(stream)
+        (base / f"{k:03}.err").write_text("")
     subprocess.run([sys.executable, "-I", str(ROOT / "test-banks/gate/run_gate.py"), "judges",
                     "--dir", str(runs.parent)], check=True, capture_output=True, text=True, cwd=ROOT)
     for args in sorted((runs.parent / "judge").glob("*.args")):
-        meets = not (kind == "wrong" and args.stem.endswith("-000"))
+        meets = not (kind == "wrong" and args.stem == "round-0-000")
         args.with_suffix(".out").write_text(_judge_stream(meets))
     if kind == "forged_right":
         res_path = runs / "000.res.json"
