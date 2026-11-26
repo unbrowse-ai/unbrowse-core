@@ -383,6 +383,8 @@ def register_link(db, request):
         require(left is not None and includes_field(left["binding"], from_field),
                 "remember the source view with its relationship field first")
         right = recorded_view(db, to_view)
+        require(right is not None or (not source["inputs"] and not urlsplit(source["url"]).query),
+                "remember the filtered target before saving its arguments in a relationship")
         require(right is None or (right["binding"]["source"] == source
                 and includes_field(right["binding"], to_field)),
                 "the existing target view does not match the declared read and field")
@@ -399,8 +401,7 @@ def register_link(db, request):
 
 def link_value(item, row, field):
     value = row["key"] if field == item["binding"]["key"] else row["fields"].get(field)
-    if type(value) is int or (isinstance(value, str) and value.strip() and value.casefold() not in
-                              {"open", "closed", "active", "pending", "true", "false", "null", "unknown"}):
+    if type(value) is int or (isinstance(value, str) and value.strip()):
         return value
     return None
 

@@ -174,7 +174,7 @@ fn a_walk_reply_reports_its_actual_origin_without_secret_hosts() {
     store::use_home(&home);
     let mut route = search_route("origin-metadata", 1, "kettle", &[]);
     route.inputs[0].secret = true;
-    let inputs = HashMap::from([("q".into(), "private-test-value".into())]);
+    let inputs = HashMap::from([("q".into(), "Private-Test-Value".into())]);
     let answer = json!({"ok": true});
     let public = "https://catalog.example:9443/records?x=1".parse().unwrap();
     let sensitive = "https://private-test-value.catalog.example/records".parse().unwrap();

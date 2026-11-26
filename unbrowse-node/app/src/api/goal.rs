@@ -243,7 +243,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let standing = confirmation.standing;
             // The browser's own answer for the value is the reply: the route that stands is noted beside it, and
             // called only where the walk made neither route's call.
-            let answered = match confirmation.answer {
+            let answered = match confirmation.answer.filter(|_| takes_the_walks_answer(&standing, &body.inputs)) {
                 Some(answer) => {
                     crate::run::served_by_the_browser(&standing, true, began.elapsed().as_millis() as u64, None);
                     let inputs = inputs_for(&standing, &url, body.inputs.clone());
@@ -480,7 +480,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 // one sighting is confirmed by use. The reply says the browser answered, for this value.
                 let from_the_walk = walked
                     .as_deref()
-                    .filter(|_| takes_the_walks_answer(&route))
+                    .filter(|_| takes_the_walks_answer(&route, &body.inputs))
                     .and_then(|w| learn::walks_answer(&node.walks, w, &route, &inputs))
                     .and_then(|answer| {
                         take_the_walks_answer(&route, &inputs, &body.fields, &answer.data, &ask, ask_began.elapsed().as_millis() as u64)
@@ -1886,9 +1886,10 @@ pub(super) fn take_the_walks_answer(route: &store::Route, inputs: &HashMap<Strin
 
 /// Whether a learn's first reply may be the walk's own answer for the value: the route's call writes nothing, so the
 /// site answered it in the walk as it answers the call. Read from the route's call, never from the goal's wording: "the
-/// front page's stories" names no read word and reads all the same. A call that writes is made, as before.
-pub(super) fn takes_the_walks_answer(route: &store::Route) -> bool {
-    !route.write
+/// front page's stories" names no read word and reads all the same. Explicit inputs are sent by the route because
+/// the walk only opened the page URL and cannot establish whether it used those arguments.
+pub(super) fn takes_the_walks_answer(route: &store::Route, inputs: &HashMap<String, String>) -> bool {
+    !route.write && inputs.is_empty()
 }
 
 /// Who answered a learn's first reply when the walk did: the browser, for the value asked (`picked_by`, as a
