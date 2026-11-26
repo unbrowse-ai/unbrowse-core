@@ -3,6 +3,7 @@ import importlib.util
 import io
 import os
 import stat
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -153,6 +154,26 @@ class PrGuestTest(unittest.TestCase):
             tar.addfile(member)
         with self.assertRaisesRegex(ValueError, "bounded regular file"):
             guest.take_skills(self.archive, self.build)
+
+    def test_gate_mcp_adapter_uses_the_home_for_its_loopback_port(self):
+        mock_python = self.directory / "python3"
+        mock_python.write_text('#!/bin/sh\nprintf "%s\\n" "$UNBROWSE_HOME" "$@"\n')
+        mock_python.chmod(0o755)
+        adapter = Path(guest.__file__).with_name("pr_gate_unb.sh")
+        env = {
+            "PATH": str(self.directory),
+            "PR_GUEST": "/private/tmp/test",
+            "PR_GUEST_LAUNCHER": str(Path(guest.__file__)),
+            "UNBROWSE_NODE": "http://127.0.0.1:17810",
+        }
+        result = subprocess.run(["/bin/sh", str(adapter), "mcp"], env=env, check=True, capture_output=True, text=True)
+        self.assertEqual(result.stdout.splitlines(), [
+            "/private/tmp/test/guest/gate-17810/home/node", "-I", env["PR_GUEST_LAUNCHER"],
+            "run", "/private/tmp/test", "unb", "mcp",
+        ])
+        env["UNBROWSE_NODE"] = "https://example.org:17810"
+        result = subprocess.run(["/bin/sh", str(adapter), "mcp"], env=env, capture_output=True)
+        self.assertEqual(result.returncode, 2)
 
 
 if __name__ == "__main__":
