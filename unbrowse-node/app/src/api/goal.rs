@@ -758,15 +758,16 @@ pub(super) fn found_nothing_of_the_goal(
     !page_lists(&asked)
 }
 
-/// Whether `route`'s call is the page `url` itself: the same host and the same path, piece by piece, a piece the route
+/// Whether `route`'s call is the page `url` itself: the same origin and the same path, piece by piece, a piece the route
 /// fills from its caller standing for any. Such a page answers with data, and that data is the page.
 pub(super) fn calls_the_page_itself(route: &store::Route, url: &str) -> bool {
     let (Some(step), Ok(page)) = (route.graph.steps.last(), url::Url::parse(url)) else { return false };
     let address = step.url.split('?').next().unwrap_or_default();
-    let Some((host, path)) = address.split_once("://").and_then(|(_, rest)| rest.split_once('/').map(|(h, p)| (h.to_string(), p.to_string()))) else { return false };
+    let Ok(call) = url::Url::parse(&address.replace('{', "%7B").replace('}', "%7D")) else { return false };
+    let Some(path) = address.split_once("://").and_then(|(_, rest)| rest.split_once('/').map(|(_, p)| p)) else { return false };
     let pieces: Vec<&str> = page.path_segments().map(|s| s.filter(|p| !p.is_empty()).collect()).unwrap_or_default();
     let theirs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    page.host_str().is_some_and(|h| h.eq_ignore_ascii_case(&host))
+    page.origin() == call.origin()
         && pieces.len() == theirs.len()
         && pieces.iter().zip(&theirs).all(|(a, b)| b.contains('{') || a.eq_ignore_ascii_case(b))
 }
