@@ -16,7 +16,7 @@ permissions: {}
 jobs:
   qa:
     name: OpenCode QA (${{ matrix.shard }})
-    if: github.event_name == 'pull_request' && github.base_ref == 'staging' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.base_ref == 'staging' && github.ref == format('refs/pull/{0}/merge', github.event.pull_request.number) && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 45
     permissions:
@@ -184,7 +184,7 @@ jobs:
 
   slice:
     name: Gate bank (slice)
-    if: github.event_name == 'pull_request' && github.base_ref == 'staging' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.base_ref == 'staging' && github.ref == format('refs/pull/{0}/merge', github.event.pull_request.number) && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 60
     permissions:
@@ -216,33 +216,29 @@ jobs:
           name: pr-node-build
           path: ${{ runner.temp }}/node-build
           skip-decompress: true
-      - name: Start the gate nodes as the guest
+      - name: Start the scratch nodes and write the clients' runs
         id: gate
         env:
           DIGEST: ${{ inputs.build_digest }}
           GH_TOKEN: ${{ github.token }}
+          SCOPE: slice
         run: |
           umask 077
           mkdir "$GATE"
-          helper=.github/qa/pr_guest.py
-          bank=test-banks/gate/slice.json
-          driver=test-banks/gate/run_gate.py
+          export PR_GUEST_LAUNCHER="$GITHUB_WORKSPACE/.github/qa/pr_guest.py"
           archive="$GATE/node-build.tar"
           tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha)
           [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
-          python3 -I "$helper" take-artifact "$RUNNER_TEMP/node-build" node-build.tar "$archive"
-          scratch=$(python3 -I "$helper" stage "$archive" "$DIGEST")
-          left=$(python3 -I "$driver" left --out "$GATE/results.jsonl" --slice "$bank")
-          rounds=$(( (left + 5) / 6 ))
-          configs=()
-          for ((r=0; r<rounds; r++)); do
-            config="$GATE/mcp-$r.json"
-            python3 -I "$helper" start-gate "$scratch" "$((17810 + r * 2))" "$config"
-            configs+=(--mcp "$config")
-          done
-          python3 -I "$driver" prepare --dir "$GATE/runs" "${configs[@]}" --per 6 --slice "$bank" \
-            --out "$GATE/results.jsonl" --claude "$CLAUDE_BIN" --build "$GITHUB_SHA debug"
+          python3 -I "$PR_GUEST_LAUNCHER" take-artifact "$RUNNER_TEMP/node-build" node-build.tar "$archive"
+          PR_GUEST=$(python3 -I "$PR_GUEST_LAUNCHER" stage "$archive" "$DIGEST")
+          export PR_GUEST
+          printf 'PR_GUEST=%s\nPR_GUEST_LAUNCHER=%s\n' "$PR_GUEST" "$PR_GUEST_LAUNCHER" >> "$GITHUB_ENV"
+          client_kit="$GATE/client-kit"
+          mkdir -p "$client_kit/unbrowse-node/target/debug"
+          install -m 0755 .github/qa/pr_gate_unb.sh "$client_kit/unbrowse-node/target/debug/unb"
+          GITHUB_WORKSPACE="$client_kit" SCRATCH_NODE="$PWD/.github/qa/pr_gate_node.sh" \
+            sh test-banks/gate/start-rounds.sh "$GATE/runs" n 17810
       - name: The clients
         env:
           OPENCODE_CHATGPT_GITHUB_JOB_TOKEN: ${{ github.token }}
@@ -305,7 +301,7 @@ jobs:
 
   skills:
     name: Skill triggers
-    if: github.event_name == 'pull_request' && github.base_ref == 'staging' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.base_ref == 'staging' && github.ref == format('refs/pull/{0}/merge', github.event.pull_request.number) && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 25
     permissions:
