@@ -3,6 +3,7 @@ import { githubActionsGrant } from './actions-grant.mjs';
 
 const TOKEN_URL = 'https://auth.openai.com/api/accounts/oauth/token';
 const PATH = '/v1/chatgpt-access';
+const ACTIONS_PATH = '/v1/chatgpt-actions-access';
 const MIN_LIFETIME = 20 * 60 * 1000;
 const encoder = new TextEncoder();
 
@@ -28,10 +29,13 @@ async function matches(supplied, expected) {
 
 export default {
   async fetch(request, env) {
-    if (new URL(request.url).pathname !== PATH) return reply({ error: 'not_found' }, 404);
+    const path = new URL(request.url).pathname;
+    if (path !== PATH && path !== ACTIONS_PATH) return reply({ error: 'not_found' }, 404);
     if (request.method !== 'POST') return reply({ error: 'method_not_allowed' }, 405);
     let expires;
-    if (env.ACTIONS_BROKER_POLICY !== undefined) {
+    const signed = path === ACTIONS_PATH ||
+      (env.ACTIONS_BROKER_POLICY !== undefined && env.ENABLE_LEGACY_CI_KEY !== 'true');
+    if (signed) {
       const grant = await githubActionsGrant(request.headers, env.ACTIONS_BROKER_POLICY);
       if (!grant) return reply({ error: 'unauthorized' }, 401);
       const budget = env.RUN_BUDGET.get(env.RUN_BUDGET.idFromName(grant.runId));

@@ -154,6 +154,11 @@ test('the broker accepts only a live job on the pinned workflow and shares its r
     assert.equal((await worker.fetch(exchange(await signed(invalid)), env)).status, 401);
   }
   assert.equal((await worker.fetch(request(KEY), env)).status, 401);
+  const migration = { ...env, ENABLE_LEGACY_CI_KEY: 'true' };
+  const scoped = new Request(URL.replace('/chatgpt-access', '/chatgpt-actions-access'), {
+    method: 'POST', headers: { Authorization: 'Bearer ' + KEY },
+  });
+  assert.equal((await worker.fetch(scoped, migration)).status, 401);
   assert.equal(network.mock.callCount(), 0);
   const identity = await signed();
   const [header, body, signature] = identity.split('.');
@@ -161,7 +166,9 @@ test('the broker accepts only a live job on the pinned workflow and shares its r
   assert.equal((await worker.fetch(exchange(altered), env)).status, 401);
   assert.equal(network.mock.callCount(), 1);
 
-  const granted = await worker.fetch(exchange(identity, 70), env);
+  const reservation = exchange(identity, 70);
+  const signedEndpoint = URL.replace('/chatgpt-access', '/chatgpt-actions-access');
+  const granted = await worker.fetch(new Request(signedEndpoint, reservation), migration);
   assert.deepEqual(await granted.json(), { access_token: 'fixture-oauth' });
   assert.equal((await worker.fetch(exchange(identity, 5), env)).status, 409);
   const others = await Promise.all(['two', 'three'].map(async jti =>

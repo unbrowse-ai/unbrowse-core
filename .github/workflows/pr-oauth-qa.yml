@@ -36,7 +36,7 @@ jobs:
     env:
       AGENT_AUTH: chatgpt
       AGENT_CLI: opencode
-      OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
+      OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_ACTIONS_CREDENTIAL_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -181,7 +181,7 @@ jobs:
     env:
       AGENT_AUTH: chatgpt
       AGENT_CLI: opencode
-      OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
+      OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_ACTIONS_CREDENTIAL_URL }}
       CLAUDE_BIN: ${{ github.workspace }}/.github/scripts/agent_cli.py
       GATE: ${{ runner.temp }}/gate
     steps:
@@ -287,3 +287,73 @@ jobs:
             ${{ runner.temp }}/gate/results.jsonl
             ${{ runner.temp }}/gate/score.md
             ${{ runner.temp }}/gate/verdict.md
+
+  skills:
+    name: Skill triggers
+    if: github.event_name == 'pull_request' && github.base_ref == 'staging' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      AGENT_AUTH: chatgpt
+      AGENT_CLI: opencode
+      OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_ACTIONS_CREDENTIAL_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - name: Install the pinned OpenCode CLI
+        run: |
+          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
+          echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-skills
+          path: ${{ runner.temp }}/skill-input
+          skip-decompress: true
+      - name: Prepare the sessions from skill descriptions
+        run: |
+          umask 077
+          skills="$RUNNER_TEMP/skill-project/.claude/skills"
+          archive="$RUNNER_TEMP/pr-skills.tar"
+          mkdir -p "$skills" "$RUNNER_TEMP/skill-home"
+          python3 -I .github/qa/pr_guest.py take-artifact "$RUNNER_TEMP/skill-input" pr-skills.tar "$archive"
+          python3 -I .github/qa/pr_guest.py take-skills "$archive" "$skills"
+          python3 .github/qa/skill_trigger.py --plan "$RUNNER_TEMP/skill-runs/plan.jsonl"
+      - name: Run skill trigger sessions
+        working-directory: ${{ runner.temp }}/skill-project
+        env:
+          HOME: ${{ runner.temp }}/skill-home
+          OPENCODE_CHATGPT_GITHUB_JOB_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          out="$RUNNER_TEMP/skill-runs"
+          while IFS= read -r line; do
+            record=$(jq -r .record <<< "$line")
+            prompt=$(jq -r .prompt <<< "$line")
+            python3 -I "$GITHUB_WORKSPACE/.github/scripts/agent_cli.py" -p "$prompt" --output-format stream-json --verbose \
+              --setting-sources project --tools Skill,WebFetch,WebSearch --allowedTools Skill \
+              --max-turns 3 --no-session-persistence > "$out/$record" 2> "$out/$record.err" < /dev/null &
+            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 1; done
+          done < "$out/plan.jsonl"
+          wait
+      - name: Score
+        run: |
+          out="$RUNNER_TEMP/skill-runs"
+          python3 .github/qa/skill_trigger.py --score "$out" --skills "$RUNNER_TEMP/skill-project/.claude/skills"
+          cat "$out/skill-trigger.md" >> "$GITHUB_STEP_SUMMARY"
+          jq -e '.pass == true' "$out/skill-trigger.json" > /dev/null
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-skill-triggers
+          path: ${{ runner.temp }}/skill-runs/skill-trigger.*
+          if-no-files-found: ignore
