@@ -308,11 +308,15 @@ def last_json(text):
 
 def judge_evidence(trace):
     replies, actions = [], []
+    last_read = None
     for number, call in enumerate(trace, start=1):
         tool = call["tool"]
         result = call.get("result") or ""
         arguments = call.get("input") or {}
         words = arguments.get("do") if isinstance(arguments, dict) else None
+        if not call.get("is_error") and tool.endswith(("unbrowse_do", "unbrowse_call")):
+            if (call.get("said") or reply_says(result)).get("ok"):
+                last_read = len(replies)
         if tool.endswith("unbrowse_browse") and isinstance(words, list) and words:
             action = words[0]
             if action in ("open", "click", "fill", "type", "press", "eval", "get", "snapshot", "scroll"):
@@ -327,9 +331,15 @@ def judge_evidence(trace):
     action_summary = "\n".join(actions)[:2_000]
     summary = f"\nBrowser actions by call number:\n{action_summary}\n" if action_summary else ""
     remaining = JUDGE_TRACE_LIMIT - len(summary) - len(separator) * (len(replies) - 1)
+    other = list(range(len(replies)))
+    if last_read is not None:
+        # Earlier navigation and discovery can fill the trace while the final read holds the requested records.
+        replies[last_read] = limit_evidence(replies[last_read], max(0, min(remaining // 2, TRACE_RESULT_LIMIT + 128)))
+        remaining -= len(replies[last_read])
+        other.remove(last_read)
     # Short replies leave room for longer ones, and even middle replies retain an excerpt in time order.
-    for position, i in enumerate(sorted(range(len(replies)), key=lambda i: len(replies[i]))):
-        replies[i] = limit_evidence(replies[i], max(0, remaining // (len(replies) - position)))
+    for position, i in enumerate(sorted(other, key=lambda i: len(replies[i]))):
+        replies[i] = limit_evidence(replies[i], max(0, remaining // (len(other) - position)))
         remaining -= len(replies[i])
     return separator.join(replies) + summary
 
@@ -427,6 +437,10 @@ def twin_outcome(res, cold):
         return outcome
     if cold.get("outcome") == "right":
         if outcome == "right":
+            if "chrome_launches" in cold and cold["chrome_launches"] != 1:
+                count = cold["chrome_launches"]
+                res["fail_reason"] = f"expected one Chrome launch in the paired cold ask, saw {count if count is not None else 'missing evidence'}"
+                return "honest_fail"
             saved = route_evidence(cold.get("trace") or [], cold=True)
             replayed = route_evidence(res.get("trace") or [], cold=False)
             if not replayed or replayed - saved:
@@ -629,6 +643,15 @@ def _read_lines(path):
         return f.read().splitlines()
 
 
+def _chrome_launches(path):
+    try:
+        counts = _read_lines(path)
+    except OSError:
+        return None
+    count = counts[0] if len(counts) == 1 else ""
+    return int(count) if re.fullmatch(r"[0-9]+", count) else None
+
+
 def cmd_judges(args):
     os.makedirs(os.path.join(args.dir, "judge"), exist_ok=True)
     n = 0
@@ -662,6 +685,9 @@ def cmd_collect(args):
         for name in sorted(f for f in os.listdir(base) if f.endswith(".res.json")):
             with open(os.path.join(base, name)) as f:
                 res = json.load(f)
+            if args.require_cold_browser and res.get("phase") == "cold":
+                stem = os.path.join(base, name.removesuffix(".res.json"))
+                res["chrome_launches"] = _chrome_launches(stem + ".chrome-launches.txt")
             if res["outcome"] is None:
                 out = os.path.join(args.dir, "judge", f"{folder.replace('/', '-')}-{name[:-len('.res.json')]}.out")
                 res["outcome"] = judged_outcome(res, *read_verdict(_read_lines(out)))
@@ -669,6 +695,23 @@ def cmd_collect(args):
             final[res["id"]] = res
             write_result(res, args.out)
     return 0
+
+
+def cmd_browser_verdict(args):
+    status = 0
+    if not os.path.isdir(args.dir):
+        print("REFUSE task bank: missing the browser launch counts for the slice")
+        return 1
+    for folder in _folders(args.dir):
+        if not folder.endswith("/warm"):
+            continue
+        count = _chrome_launches(os.path.join(args.dir, folder, "chrome-launches.txt"))
+        round_name = folder.removesuffix("/warm")
+        print(f"{round_name} warm Chrome launches: {count if count is not None else 'missing'}")
+        if count != 0:
+            print(f"REFUSE task bank: expected zero warm Chrome launches in {round_name}")
+            status = 1
+    return status
 
 
 NOT_MEASURED = ("infra", "error")
@@ -938,6 +981,9 @@ def main(argv=None):
     co = sub.add_parser("collect", help="read the judges' runs, append every task's result")
     co.add_argument("--dir", required=True)
     co.add_argument("--out", required=True)
+    co.add_argument("--require-cold-browser", action="store_true", help="read per-task Chrome launch counts for paired cold asks")
+    browser = sub.add_parser("browser-verdict", help="check the slice's recorded warm Chrome launches")
+    browser.add_argument("--dir", required=True)
     left = sub.add_parser("left", help="how many tasks are not run yet (or only into infrastructure trouble)")
     left.add_argument("--out", required=True)
     left.add_argument("--slice")
@@ -965,7 +1011,7 @@ def main(argv=None):
         p.add_argument("--build", default="")
     a = ap.parse_args(argv)
     return {"run": cmd_run, "score": cmd_score, "left": cmd_left, "prepare": cmd_prepare, "judges": cmd_judges,
-            "collect": cmd_collect, "tasks": cmd_tasks, "again": cmd_again}[a.cmd](a)
+            "collect": cmd_collect, "tasks": cmd_tasks, "again": cmd_again, "browser-verdict": cmd_browser_verdict}[a.cmd](a)
 
 
 if __name__ == "__main__":

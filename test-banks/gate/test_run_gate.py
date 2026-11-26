@@ -462,6 +462,16 @@ def call(tool, result, is_error=False):
 
 
 class JudgeEvidence(unittest.TestCase):
+    def test_a_long_trace_keeps_the_middle_rows_of_the_final_site_read(self):
+        rows = "Earlier service\n" * 240 + "26 November departure 9:45 PM, departure estimated\n" + "Later service\n" * 200
+        read = call("unbrowse_do", json.dumps({"how":"learned", "result":{"ok":True,"data":{"text":rows}}}))
+        trace = [call("unbrowse_do", "earlier page " * 500) for _ in range(16)]
+        trace.extend([read, call("unbrowse_browse", "tab closed")])
+        evidence = run_gate.judge_evidence(trace)
+        self.assertIn("26 November departure 9:45 PM, departure estimated", evidence)
+        self.assertIn("tab closed", evidence)
+        self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_a_long_trace_keeps_the_browser_action_without_its_typed_input(self):
         # Staging recovery QA 45772995736: the judge could not identify the browser action in a long trace.
         trace = [{"tool": "mcp__unbrowse__unbrowse_do", "result": "page " * 1600} for _ in range(17)]
@@ -598,6 +608,60 @@ class Phases(unittest.TestCase):
         ):
             self.assertEqual(run_gate.twin_outcome(dict(warm, trace=trace), cold), "honest_fail")
 
+    def test_a_browserless_warm_pair_requires_exactly_one_measured_cold_launch(self):
+        cold = {"outcome": "right", "trace": [
+            call("unbrowse_do", '{"how":"learned","route":{"id":"saved"},"result":{"ok":true}}'),
+        ]}
+        warm = {"phase": "warm", "outcome": "right", "trace": [
+            call("unbrowse_do", '{"how":"called","route":{"id":"saved"},"result":{"ok":true,"browser":false}}'),
+        ]}
+        for count in (None, 0, 2):
+            result = dict(warm)
+            self.assertEqual(run_gate.twin_outcome(result, dict(cold, chrome_launches=count)), "honest_fail")
+            self.assertIn("expected one Chrome launch", result["fail_reason"])
+        self.assertEqual(run_gate.twin_outcome(warm, dict(cold, chrome_launches=1)), "right")
+
+    def test_collect_reads_each_cold_asks_chrome_launch_count(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        with TemporaryDirectory() as directory:
+            top = Path(directory)
+            round_dir = top / "round-0"
+            round_dir.mkdir()
+            for slot, evidence in enumerate(("1\n", "0\n", "1\n2\n", None)):
+                stem = round_dir / f"{slot:03}"
+                row = {"id": str(slot), "phase": "cold", "outcome": "right", "wall_s": 1,
+                       "tool_calls": 1, "needed_hands": False, "meta": {}}
+                stem.with_suffix(".res.json").write_text(json.dumps(row))
+                if evidence is not None:
+                    stem.with_suffix(".chrome-launches.txt").write_text(evidence)
+            out = top / "results.jsonl"
+            run_gate.cmd_collect(SimpleNamespace(dir=directory, out=str(out), require_cold_browser=True))
+            counts = [json.loads(line)["chrome_launches"] for line in out.read_text().splitlines()]
+            self.assertEqual(counts, [1, 0, None, None])
+
+    def test_the_slice_refuses_a_warm_wave_with_launches_or_missing_evidence(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        with TemporaryDirectory() as directory:
+            warm = Path(directory) / "round-0" / "warm"
+            warm.mkdir(parents=True)
+            report = warm / "chrome-launches.txt"
+            options = SimpleNamespace(dir=directory)
+            self.assertEqual(run_gate.cmd_browser_verdict(options), 1)
+            report.write_text("1\n")
+            self.assertEqual(run_gate.cmd_browser_verdict(options), 1)
+            report.write_text("0\n")
+            self.assertEqual(run_gate.cmd_browser_verdict(options), 0)
+
+    def test_the_authenticated_client_reads_values_on_the_signed_in_page(self):
+        self.assertIn('do: ["get", "value", "<ref>"]', run_gate.PROMPT_AUTHED)
+        self.assertIn("after the signup or login", run_gate.PROMPT_AUTHED)
+
     def test_collect_reads_a_twin_against_its_cold_asks_final_outcome(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
@@ -611,7 +675,7 @@ class Phases(unittest.TestCase):
             open(os.path.join(d, "judge", "round-0-warm-000.out"), "w").write(
                 json.dumps({"type": "result", "result": '```json\n{"meets_check": false, "finished": true, "why": "point 1 fails"}\n```'}) + "\n")
             out = os.path.join(d, "results.jsonl")
-            run_gate.cmd_collect(type("A", (), {"dir": d, "out": out})())
+            run_gate.cmd_collect(type("A", (), {"dir": d, "out": out, "require_cold_browser": False})())
             got = {r["id"]: r["outcome"] for r in map(json.loads, open(out))}
             self.assertEqual(got, {"c": "set_aside", "c#warm": "set_aside"})
 

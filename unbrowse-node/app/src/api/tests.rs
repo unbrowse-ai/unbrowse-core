@@ -3287,10 +3287,10 @@ fn an_answer_that_says_only_the_walks_search_answered_the_walk() {
     let asked = HashMap::from([("q".to_string(), "ipad mini".to_string())]);
     let stale = json!({"results": [{"title": "MacBook Air M2 13"}, {"title": "macbook air 2020"}]});
     let fresh = json!({"results": [{"title": "iPad Mini 6"}, {"title": "MacBook Air sleeve for iPad"}]});
-    assert!(goal::answers_the_walk(&r, &asked, &stale));
-    assert!(!goal::answers_the_walk(&r, &asked, &fresh));
+    assert!(goal::answers_the_walk(&r, &asked, &stale, None));
+    assert!(!goal::answers_the_walk(&r, &asked, &fresh, None));
     let same = HashMap::from([("q".to_string(), "macbook air".to_string())]);
-    assert!(!goal::answers_the_walk(&r, &same, &stale), "the walk's own value is no new ask");
+    assert!(!goal::answers_the_walk(&r, &same, &stale, None), "the walk's own value is no new ask");
 }
 
 /// A list that says no word of what the page asks for (a strip of featured cards, every one priced and none named)
@@ -3516,7 +3516,9 @@ fn a_browserless_page_replay_preserves_its_explicit_empty_search_evidence() {
     assert!(super::goal::empty_page_reply(&reply, &side_call, &ask, &data, &fields, reason).is_none());
     let mut browsed = reply.clone();
     browsed["browser"] = serde_json::json!(true);
-    assert!(super::goal::empty_page_reply(&browsed, &route, &ask, &data, &fields, reason).is_none());
+    let completed = super::goal::empty_page_reply(&browsed, &route, &ask, &data, &fields, reason).unwrap();
+    assert_eq!(completed["result"]["browser"], true);
+    assert_eq!(completed["result"]["records"], 0);
 }
 
 /// UNB-165. Carousell's search page lists dozens of MacBook Airs, and beside them calls its strip of certified
@@ -5327,11 +5329,75 @@ fn a_direct_document_call_preserves_the_learned_querys_completed_empty_result() 
     search.root = format!("http://127.0.0.1:{port}/find?q=lamps");
     search.graph.steps[0].url = format!("http://127.0.0.1:{port}/find?q={{q}}");
     search.heard.records_at = Some("results".into());
+    store::save_route(&search).unwrap();
+    let empty_api = rt.block_on(call::with_the_browser_shut(true, call::do_call_when_settled(
+        &node, &agent, search.id.clone(), HashMap::from([("q".into(), "chairs".into())]), vec![]))).unwrap();
+    assert_eq!(empty_api["ok"], true, "an API can return an empty list: {empty_api}");
+    assert_eq!(empty_api["records"], 0);
+    assert_eq!(empty_api["data"]["results"], json!([]));
+
+    let (missing_port, _) = hearing_site(json!({"metadata":"request received"}).to_string());
+    let mut missing = search.clone();
+    missing.root = format!("http://127.0.0.1:{missing_port}/find?q=lamps");
+    missing.graph.steps[0].url = format!("http://127.0.0.1:{missing_port}/find?q={{q}}");
+    store::save_route(&missing).unwrap();
+    let missing_api = rt.block_on(call::with_the_browser_shut(true, call::do_call_when_settled(
+        &node, &agent, missing.id, HashMap::from([("q".into(), "chairs".into())]), vec![]))).unwrap();
+    assert_eq!(missing_api["ok"], false, "the witnessed API result list is missing: {missing_api}");
+    assert_eq!(missing_api["error"], goal::MISSING_RECORDS);
+
     search.heard.document_records = true;
     store::save_route(&search).unwrap();
     let shell = rt.block_on(call::with_the_browser_shut(true, call::do_call_when_settled(
         &node, &agent, search.id, Default::default(), vec![]))).unwrap();
     assert_eq!(shell["ok"], false, "a bound search must show that the query completed: {shell}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn recent_searches_do_not_make_the_observed_result_list_stale() {
+    let (home, rt, node, agent, _) = node_and_site("previous-search-in-chrome", vec![(200, "{}")]);
+    let data = json!({
+        "results": [{"name":"Chaise Longue", "price":"$20.00", "link":"https://shop.example/chaise"}],
+        "recent_searches":[{"value":"lamps"}]
+    });
+    let (port, _) = hearing_site(data.to_string());
+    let what = "search items and list the name, price and link of each result";
+    let mut route = a_lamps_route_on("previous-search", port);
+    route.what = what.into();
+    route.root = format!("http://127.0.0.1:{port}/find?q=lamps");
+    route.graph.steps[0].url = format!("http://127.0.0.1:{port}/find?q={{q}}");
+    route.heard.records_at = Some("results".into());
+    route.heard.document_records = true;
+    route.judged.fields = true;
+    store::save_route(&route).unwrap();
+    let given = HashMap::from([("q".into(), "chairs".into())]);
+    let fields = vec!["results[].name".into()];
+    let (reply, url) = (json!({"ok":true,"browser":false,"records":1,"data":data}), route.root.clone());
+    let ask = Asked { url: &url, goal: what, subject: &[], reworded: false, sibling: false, given: &given };
+    assert_eq!(goal::unanswered(&reply, &route, &ask), None);
+    let direct = rt.block_on(call::with_the_browser_shut(true, call::do_call_when_settled(
+        &node, &agent, route.id.clone(), given.clone(), fields.clone()))).unwrap();
+    assert_eq!(direct["ok"], true, "{direct}");
+    assert_eq!(direct["data"]["results"][0]["name"], "Chaise Longue");
+
+    let mut stale = reply;
+    stale["data"]["results"][0]["name"] = json!("Reading light");
+    stale["data"]["query"] = json!("lamps");
+    assert_eq!(goal::unanswered(&stale, &route, &ask), Some(json!("it answered what the walk asked, not what this page asks")));
+    let applied = json!({"query":"chairs", "results":[{"name":"Retro seats with matching lamps"}]});
+    assert!(!goal::replay_answers_the_walk(&route, &given, &applied, &applied));
+    let mut nested = route.clone();
+    nested.heard.records_at = Some("search/payload/results".into());
+    let stale_nested = json!({"search":{"query":"lamps","payload":{"results":stale["data"]["results"]}}});
+    assert!(goal::replay_answers_the_walk(&nested, &given, &stale_nested, &stale_nested));
+    let (port, _) = hearing_site(stale["data"].to_string());
+    route.root = format!("http://127.0.0.1:{port}/find?q=lamps");
+    route.graph.steps[0].url = format!("http://127.0.0.1:{port}/find?q={{q}}");
+    store::save_route(&route).unwrap();
+    let direct = rt.block_on(call::with_the_browser_shut(true, call::do_call_when_settled(
+        &node, &agent, route.id, given, fields))).unwrap();
+    assert_eq!(direct["outcome_from"], "call.answers_the_walk", "{direct}");
     let _ = std::fs::remove_dir_all(&home);
 }
 

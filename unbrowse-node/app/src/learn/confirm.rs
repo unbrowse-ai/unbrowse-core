@@ -554,18 +554,29 @@ pub(crate) fn observed_search_list(data: &serde_json::Value, term: &str, coverag
 }
 
 pub(crate) fn stable_list_at<'a>(data: &'a serde_json::Value, place: &str) -> Option<&'a serde_json::Value> {
-    stable_list(data, place, |_| {})
+    stable_list(data, place, |_, _| {})
+}
+
+pub(crate) fn stable_list_with_query<'a>(data: &'a serde_json::Value, place: &str) -> Option<(&'a serde_json::Value, Option<&'a str>)> {
+    let mut query = None;
+    let list = stable_list(data, place, |_, object| {
+        if let Some(found) = object.get("query").and_then(serde_json::Value::as_str) {
+            query = Some(found);
+        }
+    })?;
+    Some((list, query))
 }
 
 pub(crate) fn stable_list_view(data: &serde_json::Value, place: &str) -> Option<serde_json::Value> {
     let mut path = Vec::new();
-    let rows = stable_list(data, place, |key| path.push(key))?;
+    let rows = stable_list(data, place, |key, _| path.push(key))?;
     Some(path.into_iter().rev().fold(rows.clone(), |nested, key| {
         serde_json::Value::Object(serde_json::Map::from_iter([(key.clone(), nested)]))
     }))
 }
 
-fn stable_list<'a>(data: &'a serde_json::Value, place: &str, mut key_at: impl FnMut(&'a String)) -> Option<&'a serde_json::Value> {
+fn stable_list<'a>(data: &'a serde_json::Value, place: &str,
+    mut key_at: impl FnMut(&'a String, &'a serde_json::Map<String, serde_json::Value>)) -> Option<&'a serde_json::Value> {
     let mut value = data;
     for key in place.split('/').filter(|key| !key.is_empty()) {
         let object = value.as_object()?;
@@ -574,7 +585,7 @@ fn stable_list<'a>(data: &'a serde_json::Value, place: &str, mut key_at: impl Fn
         if named.next().is_some() {
             return None;
         }
-        key_at(name);
+        key_at(name, object);
         value = child;
     }
     value.is_array().then_some(value)
@@ -1759,6 +1770,24 @@ mod tests {
         let telling = telling_words(&["zig compiler".into()], &["rust language".into()]);
         assert_eq!(telling, vec!["zig compiler", "zig", "compiler"]);
         assert_eq!(records_place(&answer, &telling).as_deref(), Some("records"));
+    }
+
+    #[test]
+    fn repeated_query_values_in_tracking_rows_do_not_win_the_result_list() {
+        let goal = "list the title, price and link of each result";
+        let fields = unbrowse_learn::goal::fields(goal);
+        let query = ["lamp".to_string()];
+        let answer = serde_json::json!({
+            "tracking": (0..6).map(|i| serde_json::json!({"query":"lamp","event":i})).collect::<Vec<_>>(),
+            "results": (0..5).map(|i| serde_json::json!({
+                "title":format!("Lamp {i}"),"price":"$15","url":format!("https://shop.example/items/{i}")
+            })).collect::<Vec<_>>()
+        });
+        let witnessed = observed_search_list(&answer, &query[0], |rows| {
+            let holding = unbrowse_learn::goal::holding_for_goal(rows, &fields, &query, goal);
+            (holding.has_shapes() && holding.has_record_fields(goal, &fields)).then_some(holding.covered.len())
+        });
+        assert_eq!(witnessed.as_deref(), Some("results"));
     }
 
     /// A word the asked value shares with the one the route was learned on tells nothing, and a list that names it is no
