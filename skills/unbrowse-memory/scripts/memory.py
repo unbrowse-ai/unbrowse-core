@@ -487,6 +487,13 @@ def graph(db, link, source_id, target_id, limit, key):
         else:
             edge.update(status="linked", to=citation(target, matches[0], right["field"], value))
         result["records"].append(edge)
+        if len(result["records"]) == 1 and len(encoded(result)) > MAX_GRAPH_BYTES - 64:
+            # Keep the match and its pointers. Full selected fields remain on the pinned observations.
+            for side in (edge["from"], edge.get("to", {})):
+                if side.get("fields"):
+                    side["fields_omitted"] = len(side.pop("fields"))
+            if len(encoded(result)) > MAX_GRAPH_BYTES - 64 and "next_read" in result:
+                result["next_read"].pop("args", None)
         if len(encoded(result)) > MAX_GRAPH_BYTES - 64:
             result["records"].pop()
             break

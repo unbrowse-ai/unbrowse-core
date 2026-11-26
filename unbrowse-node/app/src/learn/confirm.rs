@@ -81,18 +81,41 @@ impl std::fmt::Debug for WalkedAnswer {
 
 impl WalkedAnswer {
     fn from_exchange(data: serde_json::Value, trace: &Trace, target: usize, route: &Route) -> Self {
-        let mut sent = vec![Vec::new(); route.graph.steps.len()];
-        if let Some(slots) = sent.last_mut() {
-            *slots = unbrowse_learn::slots::slots(&trace.exchanges[target]);
-        }
-        let mut before = target;
-        for (index, step) in route.graph.steps.iter().enumerate().rev().skip(1) {
-            if let Some(found) = trace.exchanges[..before].iter().rposition(|exchange| {
+        use unbrowse_learn::{graph::Class, provenance::extract, slots::slots};
+
+        let steps = &route.graph.steps;
+        let mut calls = vec![None; steps.len()];
+        let mut sent = vec![Vec::new(); steps.len()];
+        let last = steps.len() - 1;
+        calls[last] = Some(target);
+        sent[last] = slots(&trace.exchanges[target]);
+        for (index, step) in steps[..last].iter().enumerate().rev() {
+            // A matching request is evidence only if its reply supplied a value the captured answer depended on.
+            let uses: Vec<_> = steps[index + 1..].iter().zip(&calls[index + 1..]).zip(&sent[index + 1..])
+                .filter_map(|((consumer, call), sent)| Some((consumer, (*call)?, sent)))
+                .flat_map(|(consumer, call, sent)| consumer.fields.iter().filter_map(move |field| {
+                    let Class::Derived { origin } = &field.class else { return None };
+                    (origin.exchange == step.exchange).then_some((call, origin, &field.loc, sent))
+                })).collect();
+            let Some(before) = uses.iter().map(|(call, ..)| *call).min() else { continue };
+            let mut producers = trace.exchanges[..before].iter().enumerate().filter(|(_, exchange)| {
                 (200..400).contains(&exchange.status)
                     && same_call(step, &exchange.method, &exchange.url, exchange.request_body.as_deref())
-            }) {
-                sent[index] = unbrowse_learn::slots::slots(&trace.exchanges[found]);
-                before = found;
+                    && uses.iter().all(|(_, origin, loc, sent)| {
+                        extract(exchange, &origin.at).is_some_and(|value| {
+                            let value = origin.wrap.as_ref().map_or(value.clone(), |(prefix, suffix)| format!("{prefix}{value}{suffix}"));
+                            let mut matching = sent.iter().filter(|slot| &slot.loc == *loc);
+                            matching.next().is_some_and(|slot| slot.value == value) && matching.all(|slot| slot.value == value)
+                        })
+                    })
+            });
+            if let Some((found, exchange)) = producers.next() {
+                let observed = slots(exchange);
+                // Repeated identical requests are fine. Distinct matching requests leave the producer ambiguous.
+                if producers.all(|(_, duplicate)| slots(duplicate) == observed) {
+                    calls[index] = Some(found);
+                    sent[index] = observed;
+                }
             }
         }
         Self { data, url: trace.exchanges[target].url.clone(), sent, route_id: route.id.clone() }
@@ -975,14 +998,27 @@ mod tests {
     fn a_browser_answer_keeps_slots_from_its_prerequisite_requests() {
         let mut route = route();
         let mut lookup = route.graph.steps[0].clone();
+        lookup.exchange = 0;
         lookup.url = "https://shop.example/api/lookup?q={q}".into();
+        let answer = &mut route.graph.steps[0];
+        answer.exchange = 1;
+        answer.url.push_str("&item={item}");
+        answer.fields.push(serde_json::from_value(serde_json::json!({
+            "loc": { "in": "query", "key": "item" }, "class": "derived",
+            "origin": { "exchange": 0, "url": "https://shop.example/api/lookup", "at": { "from": "json", "pointer": "/id" } }
+        })).unwrap());
         route.graph.steps.insert(0, lookup);
         let mut trace = walk("brass", true);
         let target = its_call(&route, &trace).unwrap();
-        trace.exchanges.insert(target, call("https://shop.example/api/lookup?q=brass", r#"{"id":7}"#));
-        trace.exchanges.push(call("https://shop.example/api/lookup?q=unrelated", r#"{"id":8}"#));
-        let answer = walks_answer(&route, &trace, &HashMap::from([("q".into(), "brass".into())])).unwrap();
+        trace.exchanges[target].url.query_pairs_mut().append_pair("item", "item-7");
+        trace.exchanges.insert(target, call("https://shop.example/api/lookup?q=brass", r#"{"id":"item-7"}"#));
+        trace.exchanges.insert(target + 1, call("https://shop.example/api/lookup?q=glass", r#"{"id":"item-8"}"#));
+        let given = HashMap::from([("q".into(), "brass".into())]);
+        let answer = walks_answer(&route, &trace, &given).unwrap();
         assert!(answer.sent[0].iter().any(|slot| slot.loc == unbrowse_learn::Loc::Query("q".into()) && slot.value == "brass"));
+        trace.exchanges[target + 1].response_body = Some(r#"{"id":"item-7"}"#.into());
+        let ambiguous = walks_answer(&route, &trace, &given).unwrap();
+        assert!(ambiguous.sent[0].is_empty(), "the recorded requests disagree about the filter that produced the reply");
     }
 
     /// The route answers the new value with the records the browser's walk got for it: the two agree, and the route is

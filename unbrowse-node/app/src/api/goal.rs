@@ -1901,7 +1901,29 @@ pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>
     r
 }
 
+/// Write a learned packed slot using its recorded layout, including the other inputs written into that slot.
+fn packed_value(step: &unbrowse_learn::Step, loc: &unbrowse_learn::Loc, seen: &str, name: &str, bound: &HashMap<String, String>) -> Option<String> {
+    let mut held = step.held.iter().filter(|held| &held.loc == loc).peekable();
+    let inside = held.peek()?.inside;
+    let mut expected = match inside {
+        Some(wrap) => wrap.open(seen)?,
+        None => seen.to_string(),
+    };
+    let mut carries = false;
+    for held in held {
+        if held.inside != inside || held.sits.is_empty() || !expected.contains(&held.sits) {
+            return None;
+        }
+        carries |= held.input == name;
+        if let Some(value) = bound.get(&held.input) {
+            expected = unbrowse_learn::graph::swapped(&expected, &held.sits, &held.written.write(value));
+        }
+    }
+    carries.then(|| match inside { Some(wrap) => wrap.close(&expected), None => expected })
+}
+
 pub(super) fn with_walk_evidence(mut reply: Value, route: &store::Route, inputs: &HashMap<String, String>, explicit: &HashMap<String, String>, answer: &learn::confirm::WalkedAnswer) -> Value {
+    use unbrowse_learn::Class;
     reply["answer_route_id"] = json!(answer.route_id);
     let (bound, mut ignored) = bind_inputs(route, inputs.clone());
     ignored.extend(unreached(route, &bound));
@@ -1910,13 +1932,19 @@ pub(super) fn with_walk_evidence(mut reply: Value, route: &store::Route, inputs:
     ignored.extend(explicit.into_iter().filter_map(|(name, value)| {
         let sent = same_route && route.graph.steps.iter().zip(&answer.sent).any(|(step, slots)| {
             step.fields.iter().any(|field| {
-                if !matches!(&field.class, unbrowse_learn::Class::Input { name: input, .. } if *input == name) {
-                    return false;
-                }
-                let mut values = slots.iter().filter(|slot| slot.loc == field.loc);
-                let matches = |slot: &unbrowse_learn::slots::Slot| {
-                    slot.value == value || unbrowse_learn::lab::forms::value_in_a_format(&value, &slot.value)
+                let expected = match &field.class {
+                    Class::Input { name: input, .. } if *input == name => None,
+                    Class::Constant { value: seen, .. } | Class::Unconfirmed { value: seen } => {
+                        let Some(expected) = packed_value(step, &field.loc, seen, &name, &bound) else { return false };
+                        Some(expected)
+                    }
+                    _ => return false,
                 };
+                let matches = |slot: &unbrowse_learn::slots::Slot| match expected.as_deref() {
+                    Some(expected) => slot.value == expected,
+                    None => slot.value == value || unbrowse_learn::lab::forms::value_in_a_format(&value, &slot.value),
+                };
+                let mut values = slots.iter().filter(|slot| slot.loc == field.loc);
                 values.next().is_some_and(matches) && values.all(matches)
             })
         });

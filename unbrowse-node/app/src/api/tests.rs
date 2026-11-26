@@ -4907,6 +4907,43 @@ fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_
     assert_eq!(first["answer_origin"], format!("http://127.0.0.1:{port}"));
     assert!(first.get("ignored_inputs").is_none(), "the first capture sent its input: {first}");
     assert!(first["data"].to_string().contains("brass desk lamp"), "{first}");
+    let mut packed = route.clone();
+    let mut lookup = packed.graph.steps[0].clone();
+    lookup.url = format!("http://127.0.0.1:{port}/api/lookup?variables={{variables}}");
+    lookup.fields = serde_json::from_value(json!([{
+        "loc": { "in": "query", "key": "variables" }, "class": "unconfirmed",
+        "value": r#"{"filter":{"id":"7731"},"tag":"preview"}"#
+    }])).unwrap();
+    lookup.held = vec![unbrowse_learn::Held {
+        loc: unbrowse_learn::Loc::Query("variables".into()), input: "id".into(),
+        sits: "7731".into(), written: unbrowse_learn::Written::Json, inside: None,
+    }];
+    let answer = &mut packed.graph.steps[0];
+    answer.exchange = lookup.exchange + 1;
+    answer.url = format!("http://127.0.0.1:{port}/api/item?ref={{ref}}");
+    answer.fields = serde_json::from_value(json!([{
+        "loc": { "in": "query", "key": "ref" }, "class": "derived",
+        "origin": { "exchange": lookup.exchange, "url": lookup.url, "at": { "from": "json", "pointer": "/ref" } }
+    }])).unwrap();
+    packed.graph.steps.insert(0, lookup);
+    let given = HashMap::from([("id".into(), "8842".into())]);
+    let captured = |variables: &str| {
+        let lookup = |variables: &str, body: &str| {
+            let mut url = url::Url::parse(&format!("http://127.0.0.1:{port}/api/lookup")).unwrap();
+            url.query_pairs_mut().append_pair("variables", variables);
+            walked("GET", url.as_str(), None, body, false)
+        };
+        let trace = unbrowse_learn::Trace { inputs: Vec::new(), exchanges: vec![
+            lookup(variables, r#"{"ref":"item-31"}"#),
+            lookup(r#"{"filter":{"id":"8842"},"tag":"preview"}"#, r#"{"ref":"item-42"}"#),
+            walked("GET", &format!("http://127.0.0.1:{port}/api/item?ref=item-31"), None, item("7731", "brass desk lamp", 40), false),
+        ] };
+        learn::confirm::walks_answer(&packed, &trace, &given).expect("the capture supplied the item")
+    };
+    let sent = captured(r#"{"filter":{"id":"8842"},"tag":"preview"}"#);
+    let wrong = captured(r#"{"filter":{"id":"7731"},"tag":"8842"}"#);
+    assert!(goal::with_walk_evidence(json!({}), &packed, &given, &given, &sent).get("ignored_inputs").is_none());
+    assert_eq!(goal::with_walk_evidence(json!({}), &packed, &given, &given, &wrong)["ignored_inputs"], json!(["id"]));
     // The walk's reply is a whole CallResult, as agent-api.json publishes it: every learned unbrowse_do broke its schema
     // when it said `answered_by` and left out ms, paid_usdc, paid_unb, possible_commit and retry (QA run 44691479204).
     crate::apischema::check(&crate::apischema::r("CallResult"), &first, &crate::apischema::types()).unwrap_or_else(|e| panic!("the walk's reply {first}: {e}"));

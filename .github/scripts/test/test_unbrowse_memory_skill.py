@@ -220,6 +220,24 @@ class UnbrowseMemorySkill(unittest.TestCase):
         self.assertEqual(self.cli("links")["links"], [])
         self.cli("graph", "order-product", succeeds=False)
 
+    def test_graph_keeps_the_match_when_details_exceed_the_reply_budget(self):
+        orders, products, rule = self.graph_views()
+        row = products["reply"]["result"]["data"]["items"][0]
+        for index in range(4):
+            field = f"detail{index}"
+            row[field] = "🧱" * 512
+            products["fields"].append(f"/{field}")
+        self.cli("remember", request=orders)
+        saved = self.cli("remember", request=products)
+        self.cli("link", request=rule)
+        graph = self.cli("graph", "order-product", "--key", 7, "--limit", 1)
+        edge, = graph["records"]
+        self.assertEqual(graph["omitted"], 0)
+        self.assertEqual((edge["status"], edge["from"]["pointer"], edge["to"]["pointer"]),
+                         ("linked", "/items/0/product_id", "/items/0/id"))
+        self.assertTrue(edge["to"]["fields_omitted"])
+        self.assertEqual(self.cli("get", saved["observation_id"])["records"][0]["fields"]["/detail0"], "🧱" * 512)
+
     def test_graph_reobserves_legacy_checkpoints_and_reports_partial_coverage(self):
         orders, products, rule = self.graph_views()
         first = self.cli("remember", request=orders)
