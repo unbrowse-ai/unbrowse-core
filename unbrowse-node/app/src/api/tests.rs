@@ -4538,6 +4538,25 @@ fn a_reply_is_never_over_the_ceiling() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A reply whose bulk is no answer's data is held to the ceiling too, through the agent's own door: here the goal the
+/// route carries back is the long text and the answer is small, as a browse reply's page snapshot is (PR 926's slice,
+/// 25 Nov 2026: Carousell's page after a Turnstile came back as 61 KB the client refused). The longest text keeps its
+/// start, and `texts_cut` says so.
+#[test]
+fn a_reply_with_no_answer_to_cut_is_held_to_the_ceiling_too() {
+    let (home, rt, node, headers) = node_with_a_token("ceiling-no-answer");
+    let site = crate::run::test_site(vec![("/api/one", 200, "application/json", json!({ "name": "one item" }).to_string())]);
+    let url = format!("http://127.0.0.1:{site}/api/one");
+    let goal = format!("read the item {}", "and say its name ".repeat(3_000));
+    let (bytes, r) = text_over_mcp(&rt, &node, &headers, 1, "unbrowse_do", json!({ "goal": goal, "url": url, "browser": "never" }));
+    assert!(bytes <= crate::run::REPLY_BUDGET, "{bytes} bytes");
+    let cut = &r["texts_cut"]["cuts"][0];
+    assert!(cut["total"].as_u64().is_some_and(|n| n > crate::run::REPLY_BUDGET as u64) && cut["unit"] == "chars", "{r}");
+    assert_eq!(r["result"]["ok"], true, "the answer itself is whole: {r}");
+    assert!(r.to_string().contains("one item"), "{r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A batch (`unbrowse_do` with `pages`) is one ask, and each of its pages an ask of its own. Answered within its
 /// caller's wait while a page is still being learned, the batch says `still_working` with the pages answered so far,
 /// in the order given, each naming its ask, the pending one `how: working` with the call that collects it alone; the

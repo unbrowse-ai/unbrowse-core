@@ -104,15 +104,11 @@ jobs:
           else
             echo "::warning::Code review didn't run: add $need as a repository secret"
           fi
-      # The script that answers it, from staging: a job starts with an empty work tree (run 45318046756: "can't open
-      # file .github/scripts/review_plan.py").
       - if: steps.auth.outputs.ok == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: staging
           persist-credentials: false
-          sparse-checkout: .github/scripts/review_plan.py
-          sparse-checkout-cone-mode: false
       # Which pull request, and whether it may be reviewed at all.
       - name: The pull request to review
         id: plan
@@ -129,12 +125,6 @@ jobs:
           else
             python3 -I .github/scripts/review_plan.py --repo "$REPO" --mode "$MODE" --run "$RUN_ID"
           fi
-      # staging's tree: the rules, the scripts, and the base the change is read against. The only code that runs.
-      - if: steps.plan.outputs.act == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: staging
-          persist-credentials: false
       # The pull request's own commit, as data, with its history so the merge base is here.
       - if: steps.plan.outputs.act == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -164,20 +154,16 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
-      # The pinned CLI, from the lockfile, its own install script linking the platform binary (the same rule as the
-      # Claude CLI in qa.yml), and `--version` proving it runs before any key is in reach.
-      # The CLI the switch names, installed from its lockfile with its lifecycle scripts off, in a step with no secret,
-      # and proven with --version before any key is in reach.
       - name: Install the pinned Claude CLI
         if: steps.plan.outputs.act == 'true' && vars.AGENT_CLI != 'opencode'
         run: |
-          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+          npm ci --ignore-scripts --prefix .github/tools/claude-cli
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
           .github/tools/claude-cli/node_modules/.bin/claude --version
       - name: Install the pinned opencode CLI
-        if: steps.plan.outputs.act == 'true' && vars.AGENT_CLI == 'opencode'
+        if: steps.plan.outputs.act == 'true'
         run: |
-          npm ci --silent --ignore-scripts --prefix .github/tools/opencode
+          npm ci --ignore-scripts --prefix .github/tools/opencode
           node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs
           .github/tools/opencode/node_modules/.bin/opencode --version
           echo "$GITHUB_WORKSPACE/.github/tools/opencode/node_modules/.bin" >> "$GITHUB_PATH"
@@ -222,9 +208,12 @@ jobs:
       - name: Read the answer
         id: render
         if: steps.plan.outputs.act == 'true'
-        run: python3 -I .github/scripts/code_review.py --events "$RUNNER_TEMP/review/events.jsonl" \
-          --diff review.diff --pr "${{ steps.plan.outputs.pr }}" --head "${{ steps.plan.outputs.head }}" \
-          --tree pr --out "$RUNNER_TEMP/review"
+        env:
+          PR: ${{ steps.plan.outputs.pr }}
+          HEAD: ${{ steps.plan.outputs.head }}
+        run: |
+          python3 -I .github/scripts/code_review.py --events "$RUNNER_TEMP/review/events.jsonl" \
+            --diff review.diff --pr "$PR" --head "$HEAD" --tree pr --out "$RUNNER_TEMP/review"
       - name: Post the review
         if: steps.plan.outputs.act == 'true'
         env:

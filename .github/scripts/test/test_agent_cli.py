@@ -52,6 +52,109 @@ class ClaudeIsTheDefault(unittest.TestCase):
         self.assertEqual(got.returncode, 127)
         self.assertIn("is not there", got.stderr)
 
+    def _stand_in(self, d: pathlib.Path, name: str, body: str) -> pathlib.Path:
+        return fake(d, name, body)
+
+    def test_a_weekly_limit_falls_back_to_opencode(self):
+        """The account refusing is not an answer: the captured sentence, is_error, no tokens spent. The same argv
+        runs through opencode on AGENT_MODEL, and a bare Claude alias is not what opencode is given."""
+        sentence = "You've hit your weekly limit · resets Nov 27 at 7am (Asia/Singapore)"
+        for code in (1, 0):
+            with self.subTest(exit=code):
+                self._refuses_and_falls_back(sentence, code, as_json=True)
+        self._refuses_and_falls_back("Your usage credits are exhausted", 1, as_json=True)
+
+    def test_a_spent_credit_on_stderr_falls_back_to_opencode(self):
+        """24 Nov 2026 the jobs died on this sentence with no JSON at all."""
+        self._refuses_and_falls_back("Credit balance is too low", 1, as_json=False)
+
+    def test_a_refusal_with_no_opencode_stands(self):
+        """No fallback binary: the sentence is still the answer, and the log says the refusal stands."""
+        sentence = "You've hit your weekly limit · resets Nov 27 at 7am (Asia/Singapore)"
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            said = d / "claude-out.json"
+            said.write_text(json.dumps({
+                "type": "result", "is_error": True, "result": sentence,
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+            }))
+            self._stand_in(d, "claude", f'cat "{said}"\nexit 1\n')
+            got = run(
+                {"CLAUDE_BIN": str(d / "claude"), "PATH": "/usr/bin:/bin",
+                 "AGENT_MODEL": "opencode-go/deepseek-v4-pro"},
+                ["-p", "review it", "--output-format", "json"],
+                cwd=d,
+            )
+            self.assertNotEqual(got.returncode, 0)
+            self.assertIn("weekly limit", got.stdout)
+            self.assertIn("no `opencode` on PATH", got.stderr)
+            self.assertIn("Claude Code refused", got.stderr)
+
+    def _refuses_and_falls_back(self, sentence: str, code: int, as_json: bool) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            seen = d / "opencode-argv.json"
+            if as_json:
+                said = d / "claude-out.json"
+                said.write_text(json.dumps({
+                    "type": "result", "subtype": "success", "is_error": True, "result": sentence,
+                    "total_cost_usd": 0, "num_turns": 1, "duration_ms": 362,
+                    "usage": {"input_tokens": 0, "output_tokens": 0,
+                              "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+                }))
+                claude_body = f'cat "{said}"\nexit {code}\n'
+            else:
+                said = d / "claude-err.txt"
+                said.write_text(sentence + "\n")
+                claude_body = f'cat "{said}" >&2\nexit {code}\n'
+            self._stand_in(d, "claude", claude_body)
+            self._stand_in(d, "opencode",
+                           f'python3 -c \'import json,sys; json.dump(sys.argv[1:], open("{seen}", "w"))\' "$@"\n'
+                           'printf \'{"type":"text","part":{"text":"the route answered"}}\\n\'\n')
+            got = run(
+                {"CLAUDE_BIN": str(d / "claude"), "PATH": f"{d}:{os.environ['PATH']}",
+                 "AGENT_MODEL": "opencode-go/deepseek-v4-pro"},
+                ["-p", "review it", "--output-format", "json", "--model", "sonnet"],
+                cwd=d,
+            )
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertIn("the route answered", got.stdout)
+            self.assertNotIn("weekly limit", got.stdout)
+            self.assertNotIn("Credit balance", got.stdout)
+            self.assertIn("Claude Code refused", got.stderr)
+            self.assertIn("opencode runs opencode-go/deepseek-v4-pro", got.stderr)
+            argv = json.loads(seen.read_text())
+            self.assertIn("opencode-go/deepseek-v4-pro", argv)
+            self.assertNotIn("sonnet", argv)
+
+    def test_a_real_error_stays_claudes(self):
+        """A failure that spent tokens, or that is not the account's sentence, is Claude's own answer."""
+        cases = [
+            {"type": "result", "is_error": True, "result": "found a bug",
+             "usage": {"input_tokens": 40, "output_tokens": 12, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}},
+            {"type": "result", "is_error": True, "result": "weekly limit reached after the review",
+             "usage": {"input_tokens": 40, "output_tokens": 12, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}},
+            {"type": "result", "is_error": True, "result": "the page returned 500",
+             "usage": {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}},
+        ]
+        for payload in cases:
+            with self.subTest(result=payload["result"]):
+                with tempfile.TemporaryDirectory() as d:
+                    d = pathlib.Path(d)
+                    marker = d / "opencode-ran"
+                    self._stand_in(d, "claude", f'printf \'%s\\n\' \'{json.dumps(payload)}\'\nexit 1\n')
+                    self._stand_in(d, "opencode", f'touch "{marker}"\n')
+                    got = run(
+                        {"CLAUDE_BIN": str(d / "claude"), "PATH": f"{d}:{os.environ['PATH']}",
+                         "AGENT_MODEL": "opencode-go/deepseek-v4-pro"},
+                        ["-p", "review it", "--output-format", "json"],
+                        cwd=d,
+                    )
+                    self.assertEqual(got.returncode, 1, got.stderr)
+                    self.assertIn(payload["result"], got.stdout)
+                    self.assertFalse(marker.exists(), "opencode ran for an answer that was Claude's")
+                    self.assertNotIn("opencode runs", got.stderr)
+
 
 class OpencodeCarriesTheSameJob(unittest.TestCase):
     def fake_opencode(self, d: pathlib.Path, events: list) -> pathlib.Path:
@@ -137,6 +240,7 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
         lines = "\\n".join(json.dumps(e).replace('"', '\\"') for e in events)
         body = (f'python3 -c \'import json, sys; json.dump(sys.argv[1:], open("{argv}", "w"))\' "$@"\n'
                 f'pwd > "{cwd}"\nprintf "%s" "$HOME" > "{home}"\n'
+                f'printf "%s" "${{OPENCODE_DISABLE_PROJECT_CONFIG:-}}" > "{d / "project-config-disabled.txt"}"\n'
                 f'cfg="${{OPENCODE_CONFIG:-opencode.json}}"; [ -f "$cfg" ] && cp "$cfg" "{config}"\n'
                 f'printf "{lines}\\n"\nexit {exit_code}\n')
         return fake(d, "opencode", body)
@@ -168,6 +272,37 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertIn({"action": "read", "resource": "/tmp/*", "effect": "deny"}, rules)
             self.assertLess(rules.index({"action": "shell", "resource": "*", "effect": "deny"}), len(rules))
             self.assertNotIn("--auto", self.argv(d), "a restricted run is not auto-approved")
+
+    def test_a_server_prefix_names_each_tool_the_server_lists(self):
+        """`mcp__unbrowse` is every tool of that server to Claude. opencode 2.4.1 keeps a prefix as `unbrowse_*`,
+        and the gate's clients on PR agent checks 45572219035 (25 Nov 2026) then saw no unbrowse tool once the
+        closed set also denied the shell and the skill. That run's QA job named each tool and called the node.
+        A server that answers tools/list is allowed by those exact names. A prefix with no server keeps the
+        wildcard, and the log says it listed nothing."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            server = d / "mcp.py"
+            server.write_text(
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    if msg.get('id') == 2:\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':2,'result':{'tools':["
+                "{'name':'unbrowse_do'},{'name':'unbrowse_call'}]}}), flush=True)\n"
+            )
+            mcp = d / "mcp.json"
+            mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": sys.executable, "args": [str(server)]}}}))
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--mcp-config", str(mcp),
+                                    "--allowedTools", "mcp__unbrowse,mcp__qa",
+                                    "--disallowedTools", "Bash,Skill"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            rules = json.loads((d / "config.json").read_text())["permissions"]
+            self.assertIn({"action": "unbrowse_unbrowse_do", "resource": "*", "effect": "allow"}, rules)
+            self.assertIn({"action": "unbrowse_unbrowse_call", "resource": "*", "effect": "allow"}, rules)
+            self.assertNotIn({"action": "unbrowse_*", "resource": "*", "effect": "allow"}, rules)
+            self.assertIn({"action": "qa_*", "resource": "*", "effect": "allow"}, rules)
+            self.assertIn("mcp__qa listed no tools", got.stderr)
 
     def test_the_skill_tool_speaks_the_readers_vocabulary(self):
         """skill_trigger.py reads the skill a session opened from Claude's Skill input (`skill`, `command` or
@@ -323,20 +458,24 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(os.path.realpath((d / "cwd.txt").read_text().strip()), os.path.realpath(d))
             self.assertTrue((d / "config.json").exists(), "the child was handed the run's config")
 
-    def test_strict_mcp_config_gives_the_child_a_home_of_its_own(self):
+    def test_strict_mcp_config_isolates_home_and_disables_project_config_discovery(self):
         """--strict-mcp-config means only the servers given: the global config's servers, skills and plugins must not
         leak in, so the child runs under a home of its own. Without the flag the caller's home is kept."""
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
             self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
-            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--strict-mcp-config"], cwd=d)
+            env = dict(self.env(d), OPENCODE_DISABLE_PROJECT_CONFIG="0")
+            got = run(env, ["-p", "x", "--output-format", "json", "--strict-mcp-config", "--setting-sources", "project"], cwd=d)
             self.assertEqual(got.returncode, 0, got.stderr)
             home = (d / "home.txt").read_text()
             self.assertNotEqual(home, os.environ["HOME"])
             self.assertFalse(pathlib.Path(home).exists(), "the scratch home is taken away again")
-            got = run(self.env(d), ["-p", "x", "--output-format", "json"], cwd=d)
+            disabled = d / "project-config-disabled.txt"
+            self.assertEqual(disabled.read_text(), "1")
+            got = run(env, ["-p", "x", "--output-format", "json"], cwd=d)
             self.assertEqual(got.returncode, 0, got.stderr)
             self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
+            self.assertEqual(disabled.read_text(), "0")
 
     def test_runs_side_by_side_on_a_cold_store_all_start(self):
         """opencode 2.4.1 sets up its data store on its first start; a second start on the same cold store meanwhile

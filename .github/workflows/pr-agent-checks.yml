@@ -229,9 +229,8 @@ jobs:
           # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
           .github/tools/claude-cli/node_modules/.bin/claude --version
-      # The model CLI, when the switch is on opencode: same runner, installed locally, on this job's path.
+      # The fallback CLI. Claude Code is tried first; a refusal (a weekly limit, a spent credit) runs this.
       - name: The model CLI (opencode)
-        if: vars.AGENT_CLI == 'opencode'
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
@@ -480,9 +479,9 @@ jobs:
           # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
           .github/tools/claude-cli/node_modules/.bin/claude --version
-      # The model CLI, when the switch is on opencode: same runner, installed locally, on this job's path.
+      # The fallback CLI. Claude Code is tried first; a refusal (a weekly limit, a spent credit) runs this.
       - name: The model CLI (opencode)
-        if: vars.AGENT_CLI == 'opencode'
+        if: steps.passed.outputs.cache-hit != 'true'
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
@@ -578,9 +577,8 @@ jobs:
           # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
           .github/tools/claude-cli/node_modules/.bin/claude --version
-      # The model CLI, when the switch is on opencode: same runner, installed locally, on this job's path.
+      # The fallback CLI. Claude Code is tried first; a refusal (a weekly limit, a spent credit) runs this.
       - name: The model CLI (opencode)
-        if: vars.AGENT_CLI == 'opencode'
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
@@ -611,28 +609,11 @@ jobs:
       # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
       - name: Stop what an earlier job left running
         run: sh .github/qa/stop-left-nodes.sh
+      # 17810 is where the search starts. A node already answering there is left alone. 7788 is never used.
       - name: Start the scratch nodes and write the clients' runs
-        run: |
-          mkdir -p "$GATE"
-          pick="--slice test-banks/gate/slice.json"; per=6
-          left=$(python3 -I test-banks/gate/run_gate.py left --out "$GATE/none.jsonl" $pick)
-          rounds=$(( (left + per - 1) / per ))
-          mcps=""
-          r=0
-          while [ "$r" -lt "$rounds" ]; do
-            dir="$RUNNER_TEMP/n$r"
-            PORT=$((17810 + r)) sh test-banks/popular-sites/scratch-node.sh "$dir" > "$GATE/node-$r.log" 2>&1 || { cat "$GATE/node-$r.log"; exit 1; }
-            token=$(cat "$dir/token")
-            echo "::add-mask::$token"
-            jq -n --arg unb "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" --arg token "$token" --arg node "http://127.0.0.1:$((17810 + r))" \
-              '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: $node, UNBROWSE_AGENT_TOKEN: $token}}}}' > "$dir/mcp.json"
-            rm -f "$dir/token"
-            mcps="$mcps --mcp $dir/mcp.json"
-            r=$((r + 1))
-          done
-          python3 -I test-banks/gate/run_gate.py prepare --dir "$GATE/runs" $mcps --per "$per" $pick \
-            --claude "$CLAUDE_BIN" --build "$GITHUB_SHA debug"
-          echo "$left task(s) in $rounds round(s)"
+        env:
+          SCOPE: slice
+        run: sh test-banks/gate/start-rounds.sh "$GATE/runs" n 17810
       - name: The clients
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
