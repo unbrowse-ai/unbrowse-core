@@ -870,6 +870,15 @@ pub struct Written {
     long: bool,
 }
 
+/// Whether an origin would reveal a known credential, including a short value embedded inside a hostname label.
+pub fn origin_carries_credential<'a>(origin: &str, values: impl IntoIterator<Item = &'a str>) -> bool {
+    let lower_origin = origin.to_lowercase();
+    values.into_iter().any(|value| {
+        let written = Written::of(value);
+        written.carries(origin) || written.forms().iter().any(|(form, _)| lower_origin.contains(&form.to_lowercase()))
+    })
+}
+
 /// The values a [`Written`] was built for lately; dropped whole when it grows past this.
 const WRITTEN_KEPT: usize = 1024;
 static WRITTEN: std::sync::Mutex<Option<std::collections::HashMap<String, std::sync::Arc<Written>>>> = std::sync::Mutex::new(None);

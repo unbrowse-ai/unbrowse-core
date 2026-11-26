@@ -1901,24 +1901,25 @@ pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>
     r
 }
 
-fn with_walk_evidence(mut reply: Value, route: &store::Route, inputs: &HashMap<String, String>, explicit: &HashMap<String, String>, answer: &learn::confirm::WalkedAnswer) -> Value {
+pub(super) fn with_walk_evidence(mut reply: Value, route: &store::Route, inputs: &HashMap<String, String>, explicit: &HashMap<String, String>, answer: &learn::confirm::WalkedAnswer) -> Value {
     reply["answer_route_id"] = json!(answer.route_id);
     let (bound, mut ignored) = bind_inputs(route, inputs.clone());
     ignored.extend(unreached(route, &bound));
     let (explicit, _) = bind_inputs(route, explicit.clone());
     let same_route = answer.route_id == route.id;
-    let step = route.graph.steps.last().filter(|_| same_route);
     ignored.extend(explicit.into_iter().filter_map(|(name, value)| {
-        let sent = step.is_some_and(|s| s.fields.iter().any(|field| {
-            if !matches!(&field.class, unbrowse_learn::Class::Input { name: input, .. } if *input == name) {
-                return false;
-            }
-            let mut values = answer.sent.iter().filter(|slot| slot.loc == field.loc);
-            let matches = |slot: &unbrowse_learn::slots::Slot| {
-                slot.value == value || unbrowse_learn::lab::forms::value_in_a_format(&value, &slot.value)
-            };
-            values.next().is_some_and(matches) && values.all(matches)
-        }));
+        let sent = same_route && route.graph.steps.iter().zip(&answer.sent).any(|(step, slots)| {
+            step.fields.iter().any(|field| {
+                if !matches!(&field.class, unbrowse_learn::Class::Input { name: input, .. } if *input == name) {
+                    return false;
+                }
+                let mut values = slots.iter().filter(|slot| slot.loc == field.loc);
+                let matches = |slot: &unbrowse_learn::slots::Slot| {
+                    slot.value == value || unbrowse_learn::lab::forms::value_in_a_format(&value, &slot.value)
+                };
+                values.next().is_some_and(matches) && values.all(matches)
+            })
+        });
         (!sent).then_some(name)
     }));
     ignored.sort();
@@ -1927,7 +1928,7 @@ fn with_walk_evidence(mut reply: Value, route: &store::Route, inputs: &HashMap<S
         reply["ignored_inputs"] = json!(ignored);
         reply["inputs"] = json!(route.inputs.iter().map(|i| &i.name).collect::<Vec<_>>());
     }
-    if let Some(origin) = same_route.then(|| crate::run::observed_walk_origin(route, &bound, &answer.url)).flatten() {
+    if let Some(origin) = same_route.then(|| crate::run::observed_walk_origin(route, &bound, answer)).flatten() {
         reply["answer_origin"] = json!(origin);
     }
     reply

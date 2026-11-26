@@ -792,7 +792,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // as" line): the agent reads the jar entry's name in its place. A value too short to be a session is left alone.
     secrets.extend(jar_secrets(&route.graph));
     let scrub = Scrub::of(&secrets);
-    let answer_origin = answer_origin.filter(|origin| !origin_has_secret(origin, &secrets));
+    let answer_origin = answer_origin.filter(|origin| {
+        !unbrowse_learn::trace::origin_carries_credential(origin, secrets.iter().map(|(value, _)| value.as_str()))
+    });
     let mut truncated = None;
     let mut shown = None;
     // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
@@ -1592,7 +1594,8 @@ pub fn failure_variant(e: &unbrowse_learn::ReplayError, steps: usize) -> String 
 const JAR_SECRET_LEN: usize = 12;
 
 /// A captured browser response's origin, when exposing it would expose no session or input value.
-pub(crate) fn observed_walk_origin(route: &store::Route, inputs: &HashMap<String, String>, url: &url::Url) -> Option<String> {
+pub(crate) fn observed_walk_origin(route: &store::Route, inputs: &HashMap<String, String>, answer: &crate::learn::confirm::WalkedAnswer) -> Option<String> {
+    let url = &answer.url;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
@@ -1600,16 +1603,16 @@ pub(crate) fn observed_walk_origin(route: &store::Route, inputs: &HashMap<String
     secrets.extend(jar_secrets(&route.graph));
     secrets.extend(route.owners_own().into_iter().filter(|(_, value)| !value.is_empty()).map(|(name, value)| (value, name)));
     secrets.extend(route.inputs.iter().filter(|i| i.secret).filter_map(|i| Some((inputs.get(&i.name)?.clone(), i.name.clone()))));
+    let captured = answer.sent.iter().flatten().filter_map(|slot| match &slot.loc {
+        unbrowse_learn::Loc::Cookie(_) => Some(slot.value.as_str()),
+        unbrowse_learn::Loc::Header(name) if name == "authorization" || name == "proxy-authorization" => {
+            slot.value.split_once(' ').map(|(_, value)| value).or(Some(slot.value.as_str()))
+        }
+        _ => None,
+    });
     let origin = url.origin().ascii_serialization();
-    (!origin_has_secret(&origin, &secrets)).then_some(origin)
-}
-
-fn origin_has_secret(origin: &str, secrets: &[(String, String)]) -> bool {
-    let lower_origin = origin.to_lowercase();
-    secrets.iter().any(|(value, _)| {
-        let written = unbrowse_learn::trace::Written::of(value);
-        written.carries(origin) || written.forms().iter().any(|(form, _)| lower_origin.contains(&form.to_lowercase()))
-    })
+    let candidates = secrets.iter().map(|(value, _)| value.as_str()).chain(captured);
+    (!unbrowse_learn::trace::origin_carries_credential(&origin, candidates)).then_some(origin)
 }
 
 /// The values the jar of `graph`'s site holds that a call may send as a session, each with the name the reply shows

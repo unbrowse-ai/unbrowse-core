@@ -4897,7 +4897,15 @@ fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_
     let inputs = goal::inputs_for(&route, &url, HashMap::new());
     let subject = crate::learn::subject_of(&url, "details of this item");
     let ask = Asked { url: &url, goal: "details of this item", subject: &subject, reworded: false, sibling: false, given: &inputs };
-    let first = goal::take_the_walks_answer(&route, &inputs, &[], &serde_json::from_str(item("7731", "brass desk lamp", 40)).unwrap(), &ask, 1234).expect("the walk's answer answers");
+    let trace = unbrowse_learn::Trace {
+        exchanges: vec![walked("GET", &url, None, item("7731", "brass desk lamp", 40), false)], inputs: Vec::new(),
+    };
+    let captured = learn::confirm::walks_answer(&route, &trace, &inputs).expect("the walk made the first call");
+    let first = goal::take_the_walks_answer(&route, &inputs, &[], &captured.data, &ask, 1234).expect("the walk's answer answers");
+    let first = goal::with_walk_evidence(first, &route, &inputs, &inputs, &captured);
+    assert_eq!(first["answer_route_id"], route.id);
+    assert_eq!(first["answer_origin"], format!("http://127.0.0.1:{port}"));
+    assert!(first.get("ignored_inputs").is_none(), "the first capture sent its input: {first}");
     assert!(first["data"].to_string().contains("brass desk lamp"), "{first}");
     // The walk's reply is a whole CallResult, as agent-api.json publishes it: every learned unbrowse_do broke its schema
     // when it said `answered_by` and left out ms, paid_usdc, paid_unb, possible_commit and retry (QA run 44691479204).
@@ -5039,8 +5047,7 @@ fn an_inspect_names_every_kind_of_value_a_route_holds() {
 
 #[test]
 fn inspect_identifies_the_held_body_of_a_network_read() {
-    let home = store::scratch_home("inspect-network-body");
-    store::use_home(&home);
+    let (home, rt, node, headers) = node_with_a_token("inspect-network-body");
     let entry = format!("{:#x}", chain::test_entry("inspect-network-body"));
     let mut kept = route("held-network-read", "shop.example", "read products", &[]);
     kept.graph = serde_json::from_value(json!({ "provisional": false, "steps": [step_of("GET", "https://shop.example:8443/api/products", json!([]))] })).unwrap();
@@ -5049,7 +5056,9 @@ fn inspect_identifies_the_held_body_of_a_network_read() {
         content_id: "test-body".into(), listed_as: "read products".into(), fetched_at: store::now(),
     });
     store::save_route(&kept).unwrap();
-    let said = super::call::do_inspect(entry.clone()).unwrap();
+    let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"unbrowse_inspect","arguments":{"route_id":entry}}});
+    let (_, Json(reply)) = rt.block_on(mcp_answer(node, &headers, msg));
+    let said: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().expect("inspection reply")).unwrap();
     assert_eq!(said["route"]["id"], kept.id);
     assert_eq!(said["route"]["entry_id"], entry);
     assert_eq!(said["route"]["content_id"], "test-body");

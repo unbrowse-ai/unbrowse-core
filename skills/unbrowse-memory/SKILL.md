@@ -70,21 +70,10 @@ Remember the source first. Its selected fields must include the reference, such 
 {
   "name": "order-product",
   "from": {"view": "orders", "field": "/product_id"},
-  "to": {
-    "view": "products",
-    "field": "/id",
-    "source": {
-      "url": "https://api.example.com/products",
-      "goal": "Read product IDs and recall status",
-      "inputs": {},
-      "fields": ["items[].id", "items[].recalled"]
-    }
-  }
+  "to": {"view": "products", "field": "/id"}
 }
 ```
 
-When the target read has query parameters or explicit inputs, remember its checked reply before registering the relationship. The target's route metadata is needed to check those arguments before saving them.
-
 Run `links` to find existing rules and `graph order-product` to follow one rule. Use `--key` with a JSON integer or quoted string to select one source record. For a historical answer, include both `--source <observation_id>` and `--target <observation_id>`. Cite the observation ID, timestamp and response pointer on each side. Pointers locate values in the original `unbrowse_do` result's `data` as received by the skill. `get` can inspect the retained fields at those pointers.
 
-Read `linked` rows as observed matches. Missing, incompatible, or ambiguous results leave the relationship unresolved. When the user's question calls for a current answer, pass `next_read.args` to the normal Unbrowse tool if that read is needed and authorized. Remember the result with the exact declared target arguments, and query the graph again. For a question about what was previously seen, use its recorded evidence. A checkpoint without an observed API origin or response pointers needs a fresh route read before it can support a join. Treat dates and coverage as part of the answer, including partial results caused by pagination, browser-returned collections, or limits.
+Read `linked` rows as observed matches. Missing, incompatible, or ambiguous results leave the relationship unresolved. For a current answer, `next_read` names the missing view and expected API origin. Use the site's documentation or the user's context to choose an authorized first read. A previously observed target can also supply `next_read.args` for a refresh. Remember the checked reply with the actual arguments and query the graph again. For a question about what was previously seen, use its recorded evidence. A checkpoint without an observed API origin or response pointers needs a fresh route read before it can support a join. Treat dates and coverage as part of the answer, including partial results caused by pagination, browser-returned collections, or limits.
