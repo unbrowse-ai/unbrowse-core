@@ -62,7 +62,7 @@
    "id": "u6:airline-revenue-4",
    "source": "unbrowse6",
    "url": "https://www.flightradar24.com/",
-   "task": "Current live status of flight SQ321 (Singapore–London): scheduled, en route or landed, and its departure time",
+   "task": "Current live status of flight SQ321 (London Heathrow to Singapore): scheduled, en route or landed, and its departure time",
    "check": "regex:(?i)en route|landed|scheduled"
   },
   {
