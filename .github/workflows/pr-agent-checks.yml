@@ -186,7 +186,7 @@ jobs:
       - name: Pack the PR SDK on the credential-free runner
         run: |
           ts=unbrowse-sdk/typescript
-          mkdir "$RUNNER_TEMP/pr-npm"
+          mkdir -p "$RUNNER_TEMP/pr-npm"
           cp -R skills/unbrowse "$ts/skill"
           (cd "$ts" && npm ci --silent --ignore-scripts && npm run build --silent &&
             npm pack --silent --pack-destination "$RUNNER_TEMP/pr-npm")
