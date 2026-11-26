@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -29,7 +29,7 @@ pub struct Walk {
     pub probes: Vec<unbrowse_learn::trace::Probe>,
     /// The walk as the recording reads it: the scripts by hash and what sent each call, so a learn by example can
     /// read the sender script's constants (`body_by_example`). None when the capture could not be read as one.
-    pub recording: Option<unbrowse_learn::recording::Recording>,
+    pub recording: Option<Arc<unbrowse_learn::recording::Recording>>,
     /// When it was walked: the oldest go first (`keep_walk`).
     pub at: std::time::Instant,
     /// Every address the walk's browser was at, fragment and all, when its capture recorded them
@@ -50,7 +50,7 @@ pub fn learn_kept_walk(capture: &std::path::Path, url: &str, goal: &str) -> Resu
         url: url.to_string(),
         trace,
         probes: unbrowse_learn::walk::probes_from_walk(dir, session),
-        recording: unbrowse_learn::recording::Recording::read(dir, session),
+        recording: unbrowse_learn::recording::Recording::read(dir, session).map(Arc::new),
         at: std::time::Instant::now(),
         addresses: unbrowse_learn::walk::owners_addresses_from_walk(dir, session),
     };
@@ -496,7 +496,7 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
         Some(at) => eprintln!("   [walk] {id}: its address record is whole ({} addresses)", at.len()),
         None => eprintln!("   [walk] {id}: its address record is not whole: read as a walk that may have been at an address with a fragment"),
     }
-    keep_walk(&mut walks.0.locked(), id.clone(), Walk { url: url.to_string(), trace, probes, recording, at: std::time::Instant::now(), addresses });
+    keep_walk(&mut walks.0.locked(), id.clone(), Walk { url: url.to_string(), trace, probes, recording: recording.map(Arc::new), at: std::time::Instant::now(), addresses });
     Ok(view)
 }
 
@@ -1357,37 +1357,51 @@ fn attach_a_decoder(route: &mut Route, trace: &Trace, recording: Option<&unbrows
 }
 
 fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)], who: &str, live: bool) -> Result<Route, String> {
-    let guard = walks.0.locked();
-    let w = guard.get(walk).ok_or("that walk has expired; walk the page again")?;
-    let mut trace = w.trace.clone();
-    trace.inputs = walk_inputs(&w.url, extra, &trace.exchanges);
+    let mut guard = walks.0.locked();
+    let url = &guard.get(walk).ok_or("that walk has expired; walk the page again")?.url;
     // A walk only loads the page: every call in it the page sent by itself.
-    let history = history_of(&guard, walk, &w.url);
+    let history = history_of(&guard, walk, url);
     // A learn by example reads the sender script's constants from this walk's recording (`the_sender_script`): set
     // for the route build, cleared after, so no other build reads a walk's recording that is not its own.
-    let stored = stored_of_others(&guard, walk, &w.url);
-    let mut route = with_the_recording(w.recording.clone(), || with_the_others_stored(stored, || route_of(&trace, index, what, &w.url, true, &w.probes, &history, w.addresses.as_deref())))?;
+    let stored = stored_of_others(&guard, walk, url);
+    let w = guard.get_mut(walk).expect("the walk is still held under the lock");
+    // Only the inputs differ for this build. Borrow the captured bodies and restore the inputs before releasing the walk.
+    struct RestoreInputs<'a> {
+        trace: &'a mut Trace,
+        prior: Vec<Input>,
+    }
+    impl Drop for RestoreInputs<'_> {
+        fn drop(&mut self) {
+            self.trace.inputs = std::mem::take(&mut self.prior);
+        }
+    }
+    let inputs = walk_inputs(&w.url, extra, &w.trace.exchanges);
+    let prior = std::mem::replace(&mut w.trace.inputs, inputs);
+    let build = RestoreInputs { trace: &mut w.trace, prior };
+    let trace: &Trace = build.trace;
+    let mut route = with_the_recording(w.recording.clone(), || with_the_others_stored(stored, || route_of(trace, index, what, &w.url, true, &w.probes, &history, w.addresses.as_deref())))?;
     // The answer is one only the site's own code reads (a ciphered or obfuscated reply): the decoder the page uses is
     // cut from the script that read it and carried on the route, so the call reads the answer as the page did. Built
     // from the one walk here (the site is the judge at call time); a second walk, where the learn gets one, holds it
     // to every reply (`lab::Lab::decoder`).
-    attach_a_decoder(&mut route, &trace, w.recording.as_ref());
+    attach_a_decoder(&mut route, trace, w.recording.as_deref());
     // The values a caller named for the walk through the API: a shared route carries none of them as a default, but they
     // are the caller's own word, not what the owner's browsing gave a page, so `session_gave` stays false.
     route.given = extra.iter().map(|(name, _)| name.trim().to_string()).filter(|n| !n.is_empty()).collect();
     // A cookie the walk's own later calls carried is the session's: put it in the jar and name it, so a one-time
     // bootstrap that set it need not run again. The later step then reads the jar, and the bootstrap is skippable.
-    mint_walked_cookies(&mut route, &trace);
+    mint_walked_cookies(&mut route, trace);
     // One live trial, at learn time: a route whose header the page's code makes is asked with the walk's own value on
     // a different call. A site that answers has not checked that value against the call, so the header is the
     // session's — kept in the jar by name, with no producer and no page. The answer is the proof, never the walk's
     // value matching.
     if live && !route.write {
-        route = mint_if_the_site_answers(route, &trace);
+        route = mint_if_the_site_answers(route, trace);
     }
     if unbrowse_learn::goal::opens_with_a_read(what) && route.write {
         return Err("the page's candidate changes state, so it cannot answer a read-only goal".into());
     }
+    drop(build);
     drop(guard);
     save_learned(route, who)
 }
@@ -2766,8 +2780,9 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
 
 thread_local! {
     /// The recording of the walk the route being built is of, set by `keep_as` around the build: `body_by_example`
-    /// reads the sender script's constants from it. None for every other build.
-    static THE_RECORDING: std::cell::RefCell<Option<unbrowse_learn::recording::Recording>> = const { std::cell::RefCell::new(None) };
+    /// reads the sender script's constants from it. Sharing the immutable recording keeps the captured scripts and
+    /// response bodies from being copied at the start of a build. None for every other build.
+    static THE_RECORDING: std::cell::RefCell<Option<Arc<unbrowse_learn::recording::Recording>>> = const { std::cell::RefCell::new(None) };
 }
 
 thread_local! {
@@ -2787,7 +2802,7 @@ fn stored_of_others(walks: &HashMap<String, Walk>, id: &str, url: &str) -> Vec<(
     walks
         .iter()
         .filter(|(k, _)| k.as_str() != id)
-        .filter_map(|(_, w)| Some((walked_as(&w.trace), unbrowse_learn::lab::compile::storage_when_called(w.recording.as_ref()?, url)?)))
+        .filter_map(|(_, w)| Some((walked_as(&w.trace), unbrowse_learn::lab::compile::storage_when_called(w.recording.as_deref()?, url)?)))
         .collect()
 }
 
@@ -2800,7 +2815,7 @@ fn with_the_others_stored<T>(stored: Vec<(String, unbrowse_learn::sandbox::Stora
 }
 
 /// `f`, with `recording` the walk's for the build it runs (`THE_RECORDING`), restored after.
-fn with_the_recording<T>(recording: Option<unbrowse_learn::recording::Recording>, f: impl FnOnce() -> T) -> T {
+fn with_the_recording<T>(recording: Option<Arc<unbrowse_learn::recording::Recording>>, f: impl FnOnce() -> T) -> T {
     let was = THE_RECORDING.with(|r| r.replace(recording));
     let out = f();
     THE_RECORDING.with(|r| *r.borrow_mut() = was);
@@ -3001,7 +3016,7 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
         };
         let others: Vec<&Trace> = sighted.iter().copied().filter(made_it).collect();
         let others_stored: Vec<Option<unbrowse_learn::sandbox::Storage>> = THE_OTHERS_STORED.with(|s| others.iter().map(|t| s.borrow().iter().find(|(k, _)| *k == walked_as(t)).map(|(_, v)| v.clone())).collect());
-        let learned = THE_RECORDING.with(|rec| body_by_example_stored(trace, root, &others, is_target, rec.borrow().as_ref(), &others_stored));
+        let learned = THE_RECORDING.with(|rec| body_by_example_stored(trace, root, &others, is_target, rec.borrow().as_deref(), &others_stored));
         match learned {
             Ok(learned) => {
                 // Where a graph says the body, the graph is the body, and every later pass edits it. The body is kept
@@ -5662,7 +5677,7 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
         let guard = walks.0.locked();
         guard.get(id).map(|w| {
             let site = url::Url::parse(&w.url).ok().and_then(|u| u.host_str().map(site_of)).unwrap_or_default();
-            unbrowse_learn::trace::DecodedGuard::set(decoded_overlay_of(&w.trace, w.recording.as_ref(), &site))
+            unbrowse_learn::trace::DecodedGuard::set(decoded_overlay_of(&w.trace, w.recording.as_deref(), &site))
         })
     };
     let verdict = pick_and_keep(walks, url, goal, who, id, &|_| {}, node, true);
@@ -6106,7 +6121,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // from the walk's recording; empty when no reply needs it.
     let _decoded = {
         let guard = walks.0.locked();
-        guard.get(&view.walk).map(|w| unbrowse_learn::trace::DecodedGuard::set(decoded_overlay_of(&w.trace, w.recording.as_ref(), &view.site)))
+        guard.get(&view.walk).map(|w| unbrowse_learn::trace::DecodedGuard::set(decoded_overlay_of(&w.trace, w.recording.as_deref(), &view.site)))
     };
     // The candidates were gathered before the reading was set (the walk had to run first to hold its recording): with
     // the reading in hand, gather them again, so a call whose reply only the page's own code reads is a candidate.
@@ -6308,7 +6323,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                     // No call answers. Where the walk holds a reply only the page's own code reads and this machine runs
                     // none, that is why: said so, not as a page that needs hands.
                     None => {
-                        let unread = guard.get(&view.walk).and_then(|w| left_to_page_code(&w.trace, w.recording.as_ref(), &view.site));
+                        let unread = guard.get(&view.walk).and_then(|w| left_to_page_code(&w.trace, w.recording.as_deref(), &view.site));
                         return Err(unread.map_or(Unlearned::Loading, |why| Unlearned::Runtime(format!("the page's answer is read only by the page's own code: {}", why.said()))));
                     }
                 },

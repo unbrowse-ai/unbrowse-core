@@ -284,10 +284,13 @@ fn the_walks_recording_and_storage_are_set_for_one_build_and_put_back() {
         r
     };
     assert!(THE_RECORDING.with(|r| r.borrow().is_none()));
-    let inside = with_the_recording(Some(rec("end")), || THE_RECORDING.with(|r| r.borrow().as_ref().map(|r| r.storage.len())));
-    assert_eq!(inside, Some(1));
+    let recording = Arc::new(rec("end"));
+    let inside = with_the_recording(Some(Arc::clone(&recording)), || {
+        THE_RECORDING.with(|r| r.borrow().as_ref().is_some_and(|held| Arc::ptr_eq(held, &recording)))
+    });
+    assert!(inside, "the build sees the walk's existing recording");
     assert!(THE_RECORDING.with(|r| r.borrow().is_none()), "put back");
-    let nested = with_the_recording(Some(rec("end")), || with_the_recording(None, || THE_RECORDING.with(|r| r.borrow().is_none())));
+    let nested = with_the_recording(Some(recording), || with_the_recording(None, || THE_RECORDING.with(|r| r.borrow().is_none())));
     assert!(nested);
 
     let stored = vec![("page#1".to_string(), unbrowse_learn::sandbox::Storage::default())];
@@ -300,9 +303,9 @@ fn the_walks_recording_and_storage_are_set_for_one_build_and_put_back() {
     let url = "https://shop.example/search?q=a";
     let trace = || Trace { exchanges: vec![walked("GET", url, "<html></html>", true)], inputs: Vec::new() };
     let mut mine = a_walk_in_memory(url, trace(), 0);
-    mine.recording = Some(rec("end"));
+    mine.recording = Some(Arc::new(rec("end")));
     let mut theirs = a_walk_in_memory(url, trace(), 1);
-    theirs.recording = Some(rec("settle"));
+    theirs.recording = Some(Arc::new(rec("settle")));
     walks.insert("me".into(), mine);
     walks.insert("them".into(), theirs);
     walks.insert("unrecorded".into(), a_walk_in_memory(url, trace(), 2));
@@ -379,7 +382,17 @@ fn a_call_chosen_from_a_walk_is_kept_as_a_route_and_told() {
         let (page, trace) = a_walk_of(&base, word);
         keep_walk(&mut walks.0.locked(), id.into(), a_walk_in_memory(&page, trace, age));
     }
+    walks.0.locked().get_mut("w1").unwrap().trace.inputs = vec![Input::new("recorded", "original")];
+    let assert_recorded_inputs = || {
+        let guard = walks.0.locked();
+        let inputs = &guard.get("w1").unwrap().trace.inputs;
+        assert_eq!(inputs.len(), 1);
+        assert_eq!((inputs[0].name.as_str(), inputs[0].value.as_str()), ("recorded", "original"));
+    };
+    assert!(keep_as(&walks, "w1", usize::MAX, "search the shop", &[], "an agent", false).is_err());
+    assert_recorded_inputs();
     let route = keep_candidate(&walks, "w1", 1, "search the shop", "an agent").expect("kept");
+    assert_recorded_inputs();
     assert_eq!((route.method.as_str(), route.what.as_str()), ("GET", "search the shop"));
     assert!(route.inputs.iter().any(|i| i.name == "q" && i.default.as_deref() == Some("lamp")), "{:?}", route.inputs);
     assert!(route.given.is_empty());
@@ -969,7 +982,7 @@ fn a_call_chosen_from_a_walk_with_a_ciphered_reply_is_kept_with_the_pages_decode
     let (trace, rec) = a_ciphered_walk("s1");
     let walks = Walks::default();
     let mut walk = a_walk_in_memory("https://shop.example/search?q=lamp", Trace { inputs: walk_inputs("https://shop.example/search?q=lamp", &[], &[]), ..trace }, 0);
-    walk.recording = Some(rec);
+    walk.recording = Some(Arc::new(rec));
     keep_walk(&mut walks.0.locked(), "w1".into(), walk);
     let route = keep_candidate(&walks, "w1", 1, "search the shop", "an agent").expect("kept");
     assert!(route.body.as_ref().is_some_and(|b| b.answer.decode.is_some()), "the decoder rides on the route");
