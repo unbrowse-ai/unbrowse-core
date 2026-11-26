@@ -26,6 +26,8 @@
   "api::tests::every_next_is_a_call_that_can_be_made_as_given",
   "api::tests::do_needs_a_goal_or_an_ask_and_the_listed_schema_takes_no_combinator",
   "api::tests::a_call_that_forbade_the_browser_says_it_was_declined_not_missing",
+  "api::tests::a_rejected_plain_learn_does_not_rewalk_when_the_browser_is_forbidden",
+  "api::tests::a_direct_call_rejects_a_malformed_browser_policy",
   "api::tests::a_walk_stopped_on_a_challenge_is_said_as_the_check_not_a_timeout",
   "api::tests::an_ask_answers_before_its_callers_wait_ends_and_finishes_in_its_scope",
   "api::tests::a_second_ask_of_the_same_page_joins_the_walk_in_flight",

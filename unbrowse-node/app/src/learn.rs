@@ -3240,6 +3240,7 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
         if let Some(term) = values.iter().max_by_key(|value| (value.split_whitespace().count(), value.len())) {
             route.heard.records_at = confirm::as_the_route_reads(&route, &target, &values)
                 .and_then(|answer| confirm::observed_search_list(&answer, term));
+            route.heard.document_records = route.heard.records_at.is_some();
         }
     }
     // Both judged now, by this build's rules: a route judged by others is read as unjudged.

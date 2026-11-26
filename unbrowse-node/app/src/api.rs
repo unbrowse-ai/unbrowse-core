@@ -598,9 +598,9 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         sdk: &["call"],
         cli: "call",
         run: |node, a, args| plainly(async move {
-            let shut = match text_arg(&args, "browser").as_str() {
-                "" | "auto" => false,
-                "never" => true,
+            let shut = match args.get("browser").map(Value::as_str) {
+                None | Some(Some("auto")) => false,
+                Some(Some("never")) => true,
                 _ => return Err((StatusCode::BAD_REQUEST, "browser must be auto or never".into())),
             };
             call::with_the_browser_shut(shut, do_call_when_settled(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields"))).await

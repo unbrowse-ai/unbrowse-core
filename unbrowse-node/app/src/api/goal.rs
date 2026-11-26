@@ -173,7 +173,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                             eprintln!("   [confirm] {}: agreed by its own call for the value, {} ms", route.id, began.elapsed().as_millis());
                             // The reply already made of the whole answer is this one: what the route is said to be
                             // now (confirmed, its records' place) is nothing a reply is shaped by.
-                            let mut out = json!({ "how": "called", "route": route_json(&standing), "result": own_records(reply, &subject, &body.fields) });
+                            let mut out = json!({ "how": "called", "route": route_json(&standing), "result": records_for_ask(reply, &standing, &ask, &body.fields, Some(&whole)) });
                             out["route"]["verdict"] = json!("agreed");
                             // What the call fell back on reaching this answer says is beside it, as a call's own reply
                             // says it: a step sent as the route builds it answered cheaper than the route says.
@@ -291,7 +291,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                         Some(new) => ("learned", new),
                         None => ("called", &route),
                     };
-                    return Ok(json!({ "how": how, "route": route_json(answered), "result": own_records(r, &subject, &body.fields) }));
+                    return Ok(json!({ "how": how, "route": route_json(answered), "result": records_for_ask(r, answered, &ask, &body.fields, whole.as_deref()) }));
                 }
                 Some(why) => {
                     if let Some(out) = empty_page_reply(&r, &route, &ask, whole.as_ref().map(|answer| &answer.data).unwrap_or(&r["data"]), &body.fields, why.as_str()) {
@@ -449,7 +449,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     // walked once more: the learner passes that call over and keeps its next pick.
     let mut learned = learned;
     // Walks a page is given after its first, once it is judged wrong: more only wake a site's guard.
-    let mut again = 1;
+    let mut again = usize::from(!matches!(browser, crate::browsers::Use::Never));
     let learned = loop {
         let deafened = match learned {
             // The site was asked at learn time and answered the same for a word nobody searches for: where that word
@@ -570,6 +570,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         Err(Unlearned::Runtime(why)) => unheld(&why, &url),
         // The agent gave up on this ask (cancelled it, or hung up): nothing more is opened for it.
         Err(why) if super::mcp::ask_stop().load(std::sync::atomic::Ordering::Relaxed) => return Err(stopped(&why, &url)),
+        Err(why) if matches!(browser, crate::browsers::Use::Never) => {
+            return Err(Failed::new(StatusCode::BAD_GATEWAY, why.to_string(), Said::new(Outcome::CallFailed, "goal.replay_only")));
+        }
         // Loading the page doesn't answer the goal by itself: it needs clicks or typing, a sign-in or a check stood in
         // the way, or the site's door held (`learn::stood_in_the_way`). The agent drives it from here, in the node's
         // browser, and every step it takes is learned from.
@@ -799,8 +802,13 @@ pub(super) fn empty_page_reply(r: &Value, route: &store::Route, ask: &Asked, dat
     if changed.any(|v| v != term) {
         return None;
     }
+    let witness = if route.heard.document_records {
+        Some(learn::confirm::stable_list_at(data, route.heard.records_at.as_deref()?)?)
+    } else {
+        None
+    };
     let mut wanted = fields.to_vec();
-    wanted.extend(unbrowse_learn::answer::empty_search_fields(data, term)?);
+    wanted.extend(unbrowse_learn::answer::empty_search_fields(data, term, witness)?);
     let mut view = crate::run::as_a_reply(route, ask.given, &wanted, data.clone().into(), 0, false);
     let mut result = r.clone();
     for key in ["data", "fields", "truncated"] {
@@ -831,18 +839,23 @@ fn unanswered_from(r: &Value, route: &store::Route, ask: &Asked, whole: Option<&
     }
     let held_goal = std::cell::OnceCell::new();
     let holds = || *held_goal.get_or_init(|| {
-        if holds_goal(data, ask.goal) {
+        let target = if route.heard.document_records {
+            let Some(rows) = route.heard.records_at.as_deref().and_then(|place| learn::confirm::stable_list_at(data, place)) else { return false };
+            rows
+        } else {
+            data
+        };
+        if holds_goal(target, ask.goal) {
             return true;
         }
         if let Some(links) = whole.and_then(|answer| answer.rendered_links.as_ref()).and_then(Value::as_array) {
-            let records = route.heard.records_at.as_deref().map_or(Some(data), |place| learn::confirm::stable_list_at(data, place));
             let fields = unbrowse_learn::goal::fields(ask.goal);
-            if records.and_then(|rows| unbrowse_learn::goal::holding_with_rendered_links(rows, links, &fields, &[], ask.goal)).is_some() {
+            if unbrowse_learn::goal::holding_with_rendered_links(target, links, &fields, &[], ask.goal).is_some() {
                 return true;
             }
         }
         let Ok(base) = url::Url::parse(&route.root) else { return false };
-        let (read, drawn) = unbrowse_learn::fields::with_markup_read_at(data.clone(), &base);
+        let (read, drawn) = unbrowse_learn::fields::with_markup_read_at(target.clone(), &base);
         !drawn.is_empty() && holds_goal(&read, ask.goal)
     });
     // A route found by its page, not its words, answers only when its answer holds what this goal asks for.
@@ -1300,6 +1313,21 @@ pub(super) fn own_records(mut r: Value, subject: &[String], fields: &[String]) -
         }
     }
     r
+}
+
+pub(super) fn records_for_ask(mut reply: Value, route: &store::Route, ask: &Asked, fields: &[String], whole: Option<&crate::run::WholeAnswer>) -> Value {
+    let asks_links = |goal| unbrowse_learn::goal::fields(goal).iter().any(|field| field.shape == unbrowse_learn::goal::Shape::Link);
+    if let Some(whole) = whole.filter(|_| fields.is_empty() && !route.judged.fields && asks_links(ask.goal) && !asks_links(&route.what)) {
+        let mut view_route = route.clone();
+        view_route.what = ask.goal.to_string();
+        view_route.fields.clear();
+        let mut view = crate::run::as_a_reply(&view_route, ask.given, fields, whole.clone(),
+            reply["ms"].as_u64().unwrap_or_default(), reply["browser"] == true);
+        for field in ["data", "fields", "truncated"] {
+            reply[field] = view[field].take();
+        }
+    }
+    own_records(reply, ask.subject, fields)
 }
 
 /// The values a page's address asks for that say something by themselves: its query's values and its path's pieces,

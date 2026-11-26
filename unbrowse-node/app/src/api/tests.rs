@@ -4327,6 +4327,34 @@ fn a_call_that_forbade_the_browser_says_it_was_declined_not_missing() {
 }
 
 #[test]
+fn a_rejected_plain_learn_does_not_rewalk_when_the_browser_is_forbidden() {
+    let listings = |link: &str| Box::leak(json!({"results": (0..5).map(|n| json!({
+        "title": format!("Desk lamp {n}"), "price": "$30", "url": format!("{link}{n}")
+    })).collect::<Vec<_>>()}).to_string().into_boxed_str());
+    let (home, rt, node, agent, port) = node_and_site("plain-replay-only", vec![(200, listings("/item/")), (200, listings("unavailable "))]);
+    let ask = DoBody { goal: "list the results with title, price and link of each".into(), url: format!("http://127.0.0.1:{port}/search"),
+        browser: "never".into(), inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
+    let failure = rt.block_on(goal::do_goal_said(&node, &agent, ask)).expect_err("the replay lacked the requested links");
+    let (_, body) = answer_of(&failure);
+    assert_eq!(body["outcome_from"], "goal.replay_only", "{body}");
+    assert!(body["error"].as_str().unwrap().contains(goal::LACKS_THE_GOAL), "{body}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_direct_call_rejects_a_malformed_browser_policy() {
+    let (home, rt, node, agent, _) = node_and_site("invalid-browser-policy", vec![(200, "{}")]);
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_call").unwrap();
+    for value in [json!(null), json!(false), json!(""), json!("other")] {
+        let args = json!({ "route_id": "not-present", "browser": value });
+        let failure = rt.block_on(run_primitive(p, &node, &agent, args, "unbrowse_call")).unwrap_err();
+        assert_eq!(answer_of(&failure).0, StatusCode::BAD_REQUEST);
+        assert_eq!(answer_of(&failure).1["error"], "browser must be auto or never");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn a_direct_route_call_can_decline_browser_fallback() {
     let (home, rt, node, agent, port) = node_and_site("direct-never", vec![(403, r#"{"error":"access refused"}"#)]);
     let mut route = a_lamps_route_on("direct-never", port);
@@ -4978,9 +5006,13 @@ fn a_document_walk_and_its_replay_keep_the_links_to_their_structured_records() {
             format!("<a href='/item/{i}'>{label}</a>")
         }).collect::<String>();
         let titles = (0..5).map(|i| format!("<p>Brass Desk Lamp {i}</p>")).collect::<String>();
-        let promotions: Vec<_> = (0..5).map(|i| json!({
-            "title": format!("Shop information {i}"), "price": "$25"
-        })).collect();
+        let promotions: Vec<_> = (0..5).map(|i| {
+            let mut row = json!({"title": format!("Shop information {i}"), "price": "$25"});
+            if !related {
+                row["url"] = format!("/promotion/{i}").into();
+            }
+            row
+        }).collect();
         format!("<html><head><title>Desk lamps</title><script type='application/json'>{}</script></head><body><main>{titles}{anchors}</main></body></html>",
             json!({"searchResults": {"listings": items}, "promotions": promotions}))
     };
@@ -4992,6 +5024,7 @@ fn a_document_walk_and_its_replay_keep_the_links_to_their_structured_records() {
     }] })).unwrap();
     let mut route = store::Route::from_graph("once".into(), goal_text.into(), url.clone(), graph).unwrap();
     route.heard.records_at = Some("searchResults/listings".into());
+    route.heard.document_records = true;
     store::save_route(&route).unwrap();
     let trace = |body: String| unbrowse_learn::Trace { inputs: Vec::new(), exchanges: vec![unbrowse_learn::Exchange {
         method: "GET".into(), url: url.parse().unwrap(), request_headers: Vec::new(), request_body: None,
@@ -5005,6 +5038,11 @@ fn a_document_walk_and_its_replay_keep_the_links_to_their_structured_records() {
     let cold = goal::take_the_walks_answer(&route, &given, &[], &walked, &ask, 42).expect("the document names and links its five rows");
     assert_eq!(cold["browser"], true);
     assert_eq!(cold["data"]["links"][0]["url"], format!("http://127.0.0.1:{port}/item/0"));
+    let mut title_route = route.clone();
+    title_route.what = "list the results with the title and price".into();
+    let priced = crate::run::as_a_reply(&title_route, &given, &[], walked.clone(), 42, false);
+    let linked = goal::records_for_ask(priced, &title_route, &ask, &[], Some(&walked));
+    assert_eq!(linked["data"]["links"], cold["data"]["links"]);
 
     let unrelated = crate::learn::confirm::walks_answer(&route, &trace(page(false)), &given).unwrap();
     assert_eq!(unrelated.data["promotions"].as_array().unwrap().len(), 5);
@@ -5198,6 +5236,7 @@ fn a_pending_search_list_cannot_be_confirmed_by_other_records_on_its_page() {
     page.path = "/find?q={q}".into();
     page.graph.steps[0].url = format!("http://127.0.0.1:{port}/find?q={{q}}");
     page.heard.records_at = Some("search/listingCards".into());
+    page.heard.document_records = true;
     page.heard.said_back = Some("chairs".into());
     store::save_route(&page).unwrap();
 

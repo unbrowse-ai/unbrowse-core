@@ -545,6 +545,9 @@ pub struct Heard {
     /// without that place holds no records for its value, whatever else it says (`confirm::lacks_its_records`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub records_at: Option<String>,
+    /// A stable list identified by the cold document. Other lists in that document cannot substitute for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub document_records: bool,
 }
 
 impl Heard {

@@ -654,13 +654,21 @@ jobs:
               1200 "$CLAUDE_BIN" "$1" < /dev/null > "${1%.args}.out" 2> "${1%.args}.err" \
               || echo "::warning::the client on $1 exited $?: its result reads what it left"
           }
+          chrome_count() {
+            if [ -f "$1" ]; then awk '/^chrome_(headless|headed)_launch / { n++ } END { print n+0 }' "$1"
+            else echo 0; fi
+          }
           r=0
           while [ -d "$GATE/runs/round-$r" ]; do
             (
               for f in "$GATE/runs/round-$r"/*.args; do one "$f"; done
               if [ -d "$GATE/runs/round-$r/warm" ]; then
+                guard="$RUNNER_TEMP/n$r/guard.log"
+                before=$(chrome_count "$guard")
                 for f in "$GATE/runs/round-$r/warm"/*.args; do one "$f" & done
                 wait
+                after=$(chrome_count "$guard")
+                echo "$((after - before))" > "$GATE/runs/round-$r/warm/chrome-launches.txt"
               fi
               kill "$(cat "$RUNNER_TEMP/n$r/node.pid")" 2>/dev/null || true
               echo "round $r done"
@@ -706,6 +714,16 @@ jobs:
           python3 -I test-banks/gate/run_gate.py score --out "$GATE/results.jsonl" $pick --md "$GATE/score.md" > /dev/null
           status=0
           python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$GATE/results.jsonl" $pick --md "$GATE/verdict.md" || status=$?
+          for warm in "$GATE/runs"/round-*/warm; do
+            [ -d "$warm" ] || continue
+            launches=$(cat "$warm/chrome-launches.txt" 2>/dev/null || echo missing)
+            round=${warm%/warm}
+            echo "${round##*/} warm Chrome launches: $launches" >> "$GATE/verdict.md"
+            if [ "$launches" != 0 ]; then
+              echo "REFUSE task bank: expected zero warm Chrome launches in ${round##*/}" >> "$GATE/verdict.md"
+              status=1
+            fi
+          done
           { echo "### Gate bank (slice), tree \`$tree\`"; cat "$GATE/verdict.md"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
           [ "$status" = 0 ] && echo "GATE_OK scope=slice tree=${tree::12}"
           exit "$status"

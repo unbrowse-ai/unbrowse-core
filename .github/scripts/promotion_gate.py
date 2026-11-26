@@ -804,9 +804,9 @@ def cmd_check(a):
         if a.slice:
             sl = _load_json(a.slice)
             bank_ids = [i for i in bank_ids if i in set(sl["ids"])]
-            if not any(i in (baseline.get("verdicts") or {}) for i in bank_ids):
-                baseline = {"build": sl.get("reference", {}).get("build"),
-                            "verdicts": sl.get("reference", {}).get("verdicts", {})}
+            reference = sl.get("reference") or {}
+            baseline = {**baseline, "build": baseline.get("build") or reference.get("build"),
+                        "verdicts": {**(reference.get("verdicts") or {}), **(baseline.get("verdicts") or {})}}
         results = load_results(a.bank_results) if a.bank_results and os.path.exists(a.bank_results) else {}
         tp, stats = check_tasks(bank_ids, results, baseline, rereads, slice_mode=bool(a.slice), known=known)
         problems += tp

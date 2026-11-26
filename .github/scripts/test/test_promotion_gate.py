@@ -696,12 +696,12 @@ class KnownFailing(unittest.TestCase):
         task = next(t for t in tasks if t["id"] == "u6:patent-analyst-1")
         self.assertIn("were granted on or after January 1, 2020", task["task"])
 
-    def slice_verdict(self, outcome):
+    def slice_verdict(self, outcome, overrides=None):
         """The slice's verdict, through the gate's own command line, on the real bank, slice and baseline."""
         ids = json.loads((ROOT / "test-banks/gate/slice.json").read_text())["ids"]
         with tempfile.TemporaryDirectory() as d:
             path = pathlib.Path(d) / "results.jsonl"
-            path.write_text("".join(json.dumps(result(i, outcome)) + "\n" for i in ids))
+            path.write_text("".join(json.dumps(result(i, (overrides or {}).get(i, outcome))) + "\n" for i in ids))
             out = io.StringIO()
             with redirect_stdout(out):
                 code = gate.main(["check", "--tasks-only", "--slice", str(ROOT / "test-banks/gate/slice.json"),
@@ -718,6 +718,12 @@ class KnownFailing(unittest.TestCase):
         code, text = self.slice_verdict("confidently_wrong")
         self.assertEqual(code, 1, text)
         self.assertNotIn("known failing", text.replace("known failing 0", ""), text)
+
+    def test_a_new_slice_reference_is_compared_alongside_promoted_cases(self):
+        code, text = self.slice_verdict("right", {"phases:booking.com#warm": "honest_fail"})
+        self.assertEqual(code, 1, text)
+        self.assertIn("changed 1", text)
+        self.assertIn("phases:booking.com#warm", text)
 
 
 def runs(*outcomes, tid="s"):
