@@ -626,7 +626,7 @@ pub fn not_an_answer_for(step: Judged, asked: &url::Url, got: &Exchange) -> Opti
     if step.writes {
         // A step that sends a secret and is answered with a page that asks for one again was refused: a site that
         // turns a wrong password away serves its sign-in form once more, and says 200 doing it.
-        if step.sends_a_secret && asks_for_a_password(got) {
+        if step.sends_a_secret && password_input_matches(got, |_| true) {
             return Some("the site answered with a page that asks for the password again: it did not sign in".into());
         }
         return None;
@@ -656,18 +656,37 @@ pub fn not_an_answer_for(step: Judged, asked: &url::Url, got: &Exchange) -> Opti
     None
 }
 
-/// Whether a read landed on another page than the one asked, and that page asks for a password: a site that answers a
-/// lost session with its sign-in page says 200, and only where it landed tells that from the page asked for.
+/// Whether a read landed on another page than the one asked, and that page asks for an existing password.
 pub fn sent_to_sign_in(asked: &url::Url, got: &Exchange) -> bool {
     let moved = asked.host_str() != got.url.host_str() || asked.path().trim_end_matches('/') != got.url.path().trim_end_matches('/');
-    moved && asks_for_a_password(got)
+    moved && password_input_matches(got, |input| !creates_a_password(input))
 }
 
-/// Whether an answer is a page with a field for a password on it.
-fn asks_for_a_password(got: &Exchange) -> bool {
+fn password_input_matches(got: &Exchange, check: impl FnMut(scraper::ElementRef<'_>) -> bool) -> bool {
     got.response_body.as_deref().is_some_and(|b| {
         let password = scraper::Selector::parse("input[type=password i]").expect("static selector");
-        crate::page::is_html(b) && scraper::Html::parse_document(b).select(&password).next().is_some()
+        crate::page::is_html(b) && scraper::Html::parse_document(b).select(&password).any(check)
+    })
+}
+
+/// A new password field belongs to the agent filling the form. Its autocomplete purpose takes precedence over
+/// the form's submit label, and a separate sign-in form on the same page still asks for an existing password.
+fn creates_a_password(input: scraper::ElementRef<'_>) -> bool {
+    let purpose = input.value().attr("autocomplete").and_then(|value| value.split_whitespace().last()).unwrap_or_default();
+    if purpose.eq_ignore_ascii_case("new-password") {
+        return true;
+    }
+    if purpose.eq_ignore_ascii_case("current-password") {
+        return false;
+    }
+    let Some(form) = input.ancestors().filter_map(scraper::ElementRef::wrap).find(|e| e.value().name() == "form") else { return false };
+    let submit = scraper::Selector::parse("button:not([type]), button[type=submit i], input[type=submit i]").expect("static selector");
+    form.select(&submit).any(|button| {
+        let tag = button.value();
+        let label = tag.attr("aria-label").or_else(|| tag.attr("value").filter(|_| tag.name() == "input"));
+        let label = label.map(str::to_owned).unwrap_or_else(|| button.text().collect::<Vec<_>>().join(" "));
+        let label = label.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        matches!(label.as_str(), "create account" | "create an account" | "register" | "sign up" | "signup")
     })
 }
 
@@ -780,6 +799,20 @@ mod tests {
         let mut inside = ex("POST", "https://club.example/secure", 200, "<html><body><h2>Secure Area</h2><a href=\"/logout\">Logout</a></body></html>");
         inside.response_mime = "text/html".into();
         assert_eq!(replayed_not_an_answer(&step, &asked, &inside), None);
+    }
+
+    #[test]
+    fn a_signup_form_does_not_mean_the_site_asked_for_an_existing_login() {
+        let asked = "https://shop.example/login".parse().unwrap();
+        let signup = "https://shop.example/signup";
+        let form = r#"<html><body><form method="post"><input type="hidden" name="email"><label>Password<input type="password" name="password" required></label><input name="address" required><button type="submit">Create Account</button></form></body></html>"#;
+        assert!(!sent_to_sign_in(&asked, &ex("POST", signup, 200, form)));
+        let with_login = form.replace("</body>", r#"<form><input name="email"><input type="password"><button>Sign in</button></form></body>"#);
+        assert!(sent_to_sign_in(&asked, &ex("POST", signup, 200, &with_login)));
+        let new_password = form.replace("type=\"password\"", "type=\"password\" autocomplete=\"section-signup new-password\"").replace("Create Account", "Continue");
+        assert!(!sent_to_sign_in(&asked, &ex("POST", signup, 200, &new_password)));
+        let current_password = form.replace("type=\"password\"", "type=\"password\" autocomplete=\"current-password\"");
+        assert!(sent_to_sign_in(&asked, &ex("POST", signup, 200, &current_password)));
     }
 
     /// A GraphQL answer with errors and no data failed, however much its extensions say; one with data answered, errors
