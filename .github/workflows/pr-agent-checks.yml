@@ -197,6 +197,14 @@ jobs:
           path: ${{ runner.temp }}/pr-npm.tgz
           retention-days: 3
           if-no-files-found: error
+      - name: Pack the PR skill descriptions
+        run: git archive --format=tar --output "$RUNNER_TEMP/pr-skills.tar" HEAD skills
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-skills
+          path: ${{ runner.temp }}/pr-skills.tar
+          retention-days: 3
+          if-no-files-found: error
 
   # Claude QA as qa.yml runs it, on the build above. A required check that passes with no credential would prove
   # nothing, so a missing one fails here where qa.yml warns.

@@ -137,6 +137,23 @@ class PrGuestTest(unittest.TestCase):
             guest.take_artifact(incoming, "node-build.tar", self.directory / "invalid")
         self.assertFalse((self.directory / "outside").exists())
 
+    def test_skill_project_contains_only_regular_skill_descriptions(self):
+        with tarfile.open(self.archive, "w") as tar:
+            for path in ("skills/alpha/SKILL.md", "skills/alpha/run.sh", "skills/alpha/opencode.json"):
+                member = tarfile.TarInfo(path)
+                member.size = 1
+                tar.addfile(member, io.BytesIO(b"a"))
+        guest.take_skills(self.archive, self.build)
+        self.assertEqual([p.relative_to(self.build).as_posix() for p in self.build.rglob("*")],
+                         ["alpha", "alpha/SKILL.md"])
+        with tarfile.open(self.archive, "w") as tar:
+            member = tarfile.TarInfo("skills/beta/SKILL.md")
+            member.type = tarfile.SYMTYPE
+            member.linkname = "alpha/SKILL.md"
+            tar.addfile(member)
+        with self.assertRaisesRegex(ValueError, "bounded regular file"):
+            guest.take_skills(self.archive, self.build)
+
 
 if __name__ == "__main__":
     unittest.main()

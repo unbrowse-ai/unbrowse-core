@@ -29,6 +29,12 @@ PROGRAMS = {
 MAX_PROGRAM_BYTES = 768 * 1024 * 1024
 MAX_BUILD_BYTES = len(PROGRAMS) * MAX_PROGRAM_BYTES
 MAX_SDK_BYTES = 64 * 1024 * 1024
+MAX_SKILL_BYTES = 256 * 1024
+ARTIFACT_BYTES = {
+    "node-build.tar": MAX_BUILD_BYTES,
+    "pr-npm.tgz": MAX_SDK_BYTES,
+    "pr-skills.tar": MAX_SDK_BYTES,
+}
 GUEST = "nobody"
 GUEST_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
 SUDO_ENV = {"PATH": GUEST_PATH}
@@ -270,7 +276,7 @@ def start_gate(scratch, port, output):
 
 def take_artifact(directory, member, destination):
     """Copy a single blob from an Actions artifact without extracting its paths or modes."""
-    expected_size = {"node-build.tar": MAX_BUILD_BYTES, "pr-npm.tgz": MAX_SDK_BYTES}[member]
+    expected_size = ARTIFACT_BYTES[member]
     archives = list(directory.iterdir())
     if len(archives) != 1 or not archives[0].is_file() or archives[0].is_symlink():
         raise ValueError("expected one raw Actions artifact blob")
@@ -285,6 +291,23 @@ def take_artifact(directory, member, destination):
             raise ValueError("the Actions artifact member must be a bounded regular file")
         with bundle.open(entry) as source, open(destination, "xb", opener=owner_only) as output:
             shutil.copyfileobj(source, output, length=1024 * 1024)
+
+
+def take_skills(archive, directory):
+    """Install only Markdown skill descriptions into an otherwise empty project."""
+    with tarfile.open(archive, mode="r:") as bundle:
+        for member in bundle:
+            match = re.fullmatch(r"skills/([a-z0-9][a-z0-9-]{0,63})/SKILL\.md", member.name)
+            if not match:
+                continue
+            if not member.isfile() or not 0 < member.size <= MAX_SKILL_BYTES or member.sparse is not None:
+                raise ValueError("a skill description must be a bounded regular file")
+            target = directory / match[1]
+            target.mkdir()
+            with bundle.extractfile(member) as source, open(target / "SKILL.md", "xb", opener=owner_only) as output:
+                shutil.copyfileobj(source, output)
+    if not any(directory.iterdir()):
+        raise ValueError("the pull request did not supply any skill descriptions")
 
 
 def read_picture(root, name):
@@ -346,8 +369,11 @@ def main():
     gate.add_argument("mcp_config", type=Path)
     artifact = subcommands.add_parser("take-artifact")
     artifact.add_argument("directory", type=Path)
-    artifact.add_argument("member", choices=("node-build.tar", "pr-npm.tgz"))
+    artifact.add_argument("member", choices=ARTIFACT_BYTES)
     artifact.add_argument("destination", type=Path)
+    skills = subcommands.add_parser("take-skills")
+    skills.add_argument("archive", type=Path)
+    skills.add_argument("directory", type=Path)
     copying = subcommands.add_parser("copy-picture")
     copying.add_argument("scratch", type=Path)
     copying.add_argument("name")
@@ -367,6 +393,8 @@ def main():
             start_gate(options.scratch, options.port, options.mcp_config)
         elif options.operation == "take-artifact":
             take_artifact(options.directory, options.member, options.destination)
+        elif options.operation == "take-skills":
+            take_skills(options.archive, options.directory)
         elif options.operation == "copy-picture":
             copy_picture(options.scratch, options.name, options.destination)
         else:

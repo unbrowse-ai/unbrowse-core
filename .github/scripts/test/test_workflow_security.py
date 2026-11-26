@@ -257,18 +257,20 @@ class WorkflowSecurityTest(unittest.TestCase):
         text = (ROOT / ".github/workflows/pr-oauth-qa.yml").read_text()
         workflow = yaml.safe_load(text)
         self.assertEqual(set(_triggers(workflow)), {"workflow_call"})
-        job = workflow["jobs"]["qa"]
-        self.assertEqual(job["runs-on"], "blacksmith-6vcpu-macos-latest")
-        self.assertEqual(job["permissions"], {"actions": "read", "contents": "read", "id-token": "write"})
         self.assertNotIn("secrets.", text)
-        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job["if"])
-        self.assertIn("github.event.pull_request.draft == false", job["if"])
-        checkout, *steps = job["steps"]
-        self.assertEqual(checkout["with"], {
-            "repository": "${{ job.workflow_repository }}",
-            "ref": "${{ job.workflow_sha }}",
-            "persist-credentials": False,
-        })
+        self.assertEqual(set(workflow["jobs"]), {"qa", "slice", "skills"})
+        for name, job in workflow["jobs"].items():
+            runner = "blacksmith-2vcpu-ubuntu-2404" if name == "skills" else "blacksmith-6vcpu-macos-latest"
+            self.assertEqual(job["runs-on"], runner)
+            self.assertEqual(job["permissions"], {"actions": "read", "contents": "read", "id-token": "write"})
+            self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job["if"])
+            self.assertIn("github.event.pull_request.draft == false", job["if"])
+            self.assertEqual(job["steps"][0]["with"], {
+                "repository": "${{ job.workflow_repository }}",
+                "ref": "${{ job.workflow_sha }}",
+                "persist-credentials": False,
+            })
+        _, *steps = workflow["jobs"]["qa"]["steps"]
         downloads = [s for s in steps if s.get("uses", "").startswith("actions/download-artifact@")]
         self.assertEqual({s["with"]["name"] for s in downloads}, {"pr-node-build", "pr-node-sdk"})
         self.assertTrue(all(s["with"].get("skip-decompress") is True for s in downloads))
