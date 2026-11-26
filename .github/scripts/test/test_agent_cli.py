@@ -514,7 +514,7 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             "OPENCODE_CHATGPT_ACCESS_TOKEN": "fallback-access",
             "OPENCODE_CHATGPT_CREDENTIAL_KEY": "fallback-key",
             "OPENCODE_CHATGPT_GITHUB_JOB_TOKEN": "job",
-            "OPENCODE_CHATGPT_CREDENTIAL_URL": "https://broker.example/v1/chatgpt-access",
+            "OPENCODE_CHATGPT_CREDENTIAL_URL": "https://broker.example/v1/chatgpt-actions-access",
             "ACTIONS_ID_TOKEN_REQUEST_URL": "https://fixture.actions.githubusercontent.com/idtoken?api-version=2",
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "issuer",
         }
@@ -529,7 +529,7 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             issuer.request.assert_called_once_with(
                 "GET", "/idtoken?api-version=2&audience=unbrowse-ci-chatgpt-access",
                 headers={"Authorization": "Bearer issuer"})
-            broker.request.assert_called_once_with("POST", "/v1/chatgpt-access", headers={
+            broker.request.assert_called_once_with("POST", "/v1/chatgpt-actions-access", headers={
                 "Authorization": "Bearer signed-run-id",
                 "X-GitHub-Job-Token": "job",
                 "X-Unbrowse-Reserved-Tokens": "4000",
