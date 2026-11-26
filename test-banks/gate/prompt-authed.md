@@ -7,8 +7,9 @@ Today's date: {today} (Asia/Singapore)
 This task is about a signed-in account, so it allows exactly one thing the other tasks do not: making one new account on this site and signing in with it.
 
 Rules:
-- Make the account with the node's vault: on the sign-up form, fill the password box with `vault:new:<site>:<account>` (unbrowse_browse: `fill <ref> vault:new:<site>:<account>`), where `<account>` is the email you sign up with. The node makes the password, types it and keeps the login. Never type a password yourself.
+- Make the account with the node's vault: on the sign-up form, fill the password box with `vault:new:<site>:<account>` (unbrowse_browse: `fill <ref> vault:new:<site>:<account>`), where `<account>` is the email or username you sign up with. The node makes the password, types it and keeps the login. If the form asks for confirmation, use the same vault entry. Never type a password yourself.
 - Sign up with a new, unused address at mailinator.com (for example `unbrowse-qa-<eight random letters and digits>@mailinator.com`). Its inbox is a public page (`https://www.mailinator.com/v4/public/inboxes.jsp?to=<name>`) you may read with the node's tools to get a code the site emails you.
+- For a public test site, use synthetic test values for required demo profile fields and skip optional subscriptions.
 - Otherwise read-only: never buy, book, pay, add to cart, post, message anyone, or change anything but this one new account's sign-up.
 - If a bot check or CAPTCHA stops you, pass it through the node itself: unbrowse_challenge (look, then click, drag, hold or type as its picture shows) until it no longer asks. Report a gate only when the node could not pass it, or the site asks for a phone number or anything else you do not have.
 - Use at most {max_steps} tool calls. Do not guess: only report data you actually saw in a tool result.

@@ -620,6 +620,15 @@ class TaskGate(unittest.TestCase):
         self.assertTrue(any("b" in p and "could not be measured" in p for p in problems), problems)
         self.assertFalse(any("re-read" in p for p in problems), problems)
 
+    def test_an_added_slice_task_without_a_model_answer_refuses(self):
+        for reference in ("new", "set_aside"):
+            with self.subTest(reference=reference):
+                baseline = {"verdicts": {"new-case": reference}}
+                problems, stats = gate.check_tasks(
+                    ["new-case"], [result("new-case", "error")], baseline, [], slice_mode=True)
+                self.assertEqual(stats["error"], 1)
+                self.assertTrue(any("could not be measured" in p and "new-case" in p for p in problems), problems)
+
     def test_a_bank_that_did_not_finish_refuses(self):
         problems, _ = self.check([result("a", "right"), result("b", "right"), result("c", "infra")])
         self.assertTrue(any("not run" in p and "c" in p for p in problems), problems)
