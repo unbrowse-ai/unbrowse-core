@@ -17,14 +17,14 @@ class PlanTest(unittest.TestCase):
         numbers = m.checklist_numbers(CHECKLIST)
         self.assertEqual(numbers, list(range(1, len(numbers) + 1)))
         self.assertGreaterEqual(len(numbers), 27)
-        for name in ("qa.yml", "pr-agent-checks.yml"):
+        for name in ("qa.yml", "pr-oauth-qa.yml"):
             with self.subTest(workflow=name):
                 shards = m.plan((WORKFLOWS / name).read_text())
                 self.assertGreaterEqual(len(shards), 3)
                 self.assertEqual(m.plan_problems(shards, numbers), [])
 
     def test_both_workflows_shard_the_same_way(self):
-        self.assertEqual(m.plan((WORKFLOWS / "qa.yml").read_text()), m.plan((WORKFLOWS / "pr-agent-checks.yml").read_text()))
+        self.assertEqual(m.plan((WORKFLOWS / "qa.yml").read_text()), m.plan((WORKFLOWS / "pr-oauth-qa.yml").read_text()))
 
     def test_no_window_check_uses_a_fresh_browser_session(self):
         # PR #975, run 45777818287: reusing check 6's tab hit its script safety guard.

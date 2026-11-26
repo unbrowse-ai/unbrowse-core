@@ -113,15 +113,21 @@ class Key(unittest.TestCase):
 class Workflows(unittest.TestCase):
     def setUp(self):
         self.qa = (WORKFLOWS / "qa.yml").read_text()
-        self.pr = (WORKFLOWS / "pr-agent-checks.yml").read_text()
+        self.pr = (WORKFLOWS / "pr-oauth-qa.yml").read_text()
 
     def test_both_workflows_look_the_same_key_up_before_any_session(self):
-        for name, text in (("qa.yml", self.qa), ("pr-agent-checks.yml", self.pr)):
+        for name, text in (("qa.yml", self.qa), ("pr-oauth-qa.yml", self.pr)):
             steps = jobs(text)["skills"]["steps"]
             with self.subTest(workflow=name):
                 key = next(i for i, s in enumerate(steps) if "id: inputs" in s)
                 look = next(i for i, s in enumerate(steps) if "id: passed" in s)
-                self.assertIn(KEY_STEP, steps[key])
+                if name == "pr-oauth-qa.yml":
+                    self.assertIn("KEY: ${{ inputs.skill_key }}", steps[key])
+                    caller = (WORKFLOWS / "pr-agent-checks.yml").read_text()
+                    self.assertIn(KEY_STEP, caller)
+                    self.assertIn("skill_key: ${{ needs.build.outputs.skill_key }}", caller)
+                else:
+                    self.assertIn(KEY_STEP, steps[key])
                 self.assertEqual(look, key + 1)
                 self.assertIn("uses: actions/cache/restore@", steps[look])
                 self.assertIn("path: .skill-triggers-passed", steps[look])
@@ -129,9 +135,9 @@ class Workflows(unittest.TestCase):
                 self.assertIn("lookup-only: true", steps[look])
                 self.assertNotIn("restore-keys", steps[look], "only an exact match is a pass")
                 preflight = [s for s in steps[1:key] if "name: Check the subscription OAuth grant" in s]
-                if name == "pr-agent-checks.yml":
+                if name == "pr-oauth-qa.yml":
                     self.assertEqual(len(preflight), 1)
-                    self.assertEqual(condition(preflight[0]), "vars.AGENT_AUTH == 'chatgpt'")
+                    self.assertEqual(condition(preflight[0]), "")
                     self.assertEqual(preflight[0].strip().splitlines()[-1].strip(),
                                      "run: python3 -I .github/scripts/agent_cli.py --check-subscription")
                 else:

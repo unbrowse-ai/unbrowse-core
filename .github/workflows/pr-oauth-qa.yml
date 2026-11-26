@@ -159,11 +159,20 @@ jobs:
             [ -f "$f" ] || continue
             perl -pi -e 's/\bunb_[A-Za-z0-9_.-]+/[redacted]/g; s/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/[redacted]/g; s/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/[redacted]/g' "$f"
           done
+          if [ -n "$SCRATCH" ]; then
+            python3 -I .github/qa/pr_guest.py copy-node-log "$SCRATCH" "$result/node.log" || true
+          fi
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qa-report-${{ matrix.shard }}
           path: ${{ runner.temp }}/qa-out/
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-node-log-${{ matrix.shard }}
+          path: ${{ runner.temp }}/qa/node.log
+          if-no-files-found: ignore
       - name: Verdict
         if: always()
         env:
@@ -250,6 +259,7 @@ jobs:
                 for f in "$round"/warm/*.args; do one "$f" & done
                 wait
               fi
+              echo "round ${round##*-} done"
             ) &
           done
           wait
