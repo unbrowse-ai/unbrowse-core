@@ -119,11 +119,15 @@ jobs:
           work=$(jq -r .QA_WORK "$result/runtime.json")
           fixtures=$(jq -r .QA_FIXTURES "$result/runtime.json")
           vault=$(jq -r .VAULT_READY "$result/runtime.json")
-          prompt="$(cat .github/qa/checklist.md)
+          prompt="$(sed '/^## Report$/,$d' .github/qa/checklist.md)
+          After completing the checks, return the verdict as your last message in a fenced JSON block.
+          Return every assigned check exactly once with the schema {"checks":[{"n":14,"result":"pass","note":"...","url":"https://...","shot":"/path/to/picture.png"}]}.
+          Valid results are pass, fail, blocked, and not run. For every result except pass, quote the reply that explains it in note.
+          Keep going after a failure. Omit shot when you took no picture. The runner writes the report from your reply.
           CHECKS: $CHECKS. VAULT_READY: $vault. SHOTS: $shots. WORK: $work. FIXTURES: $fixtures."
           python3 -I .github/scripts/agent_cli.py -p "$prompt" --output-format stream-json --verbose \
             --strict-mcp-config --mcp-config "$result/mcp.json" \
-            --tools Write --allowedTools "mcp__unbrowse__unbrowse_do,mcp__unbrowse__unbrowse_browse,mcp__unbrowse__unbrowse_search,mcp__unbrowse__unbrowse_call,mcp__unbrowse__unbrowse_judge,mcp__unbrowse__unbrowse_report,mcp__qa__terminal,mcp__qa__window,Write($GITHUB_WORKSPACE/qa-report.md),Write($GITHUB_WORKSPACE/qa-verdict.json)" \
+            --tools "" --allowedTools "mcp__unbrowse__unbrowse_do,mcp__unbrowse__unbrowse_browse,mcp__unbrowse__unbrowse_search,mcp__unbrowse__unbrowse_call,mcp__unbrowse__unbrowse_judge,mcp__unbrowse__unbrowse_report,mcp__qa__terminal,mcp__qa__window" \
             --max-turns 170 --no-session-persistence \
             > "$result/qa-execution.jsonl" 2> "$result/qa-execution.err" < /dev/null
       - name: Collect reports and pictures
@@ -131,14 +135,13 @@ jobs:
         env:
           SCRATCH: ${{ steps.guest.outputs.scratch }}
           TOOL_CHOICE: ${{ matrix.choice }}
+          CHECKS: ${{ matrix.checks }}
         run: |
           result="$RUNNER_TEMP/qa"
           out="$RUNNER_TEMP/qa-out"
           mkdir -p "$out/shots"
-          for f in qa-report.md qa-verdict.json; do
-            if [ -f "$f" ] && [ ! -L "$f" ]; then cp "$f" "$out/$f"; fi
-          done
           if [ -f "$result/qa-execution.jsonl" ]; then
+            python3 -I .github/qa/pr_qa_report.py "$result/qa-execution.jsonl" "$CHECKS" "$out" || true
             jq -sc '[.[] | select(.type == "result")][-1] | {type, subtype, is_error, total_cost_usd, num_turns, duration_ms, usage}' \
               "$result/qa-execution.jsonl" > "$out/qa-cost.json"
           fi
@@ -264,7 +267,12 @@ jobs:
                 for f in "$round"/warm/*.args; do one "$f" & done
                 wait
               fi
-              echo "round ${round##*-} done"
+              number=${round##*-}
+              portfile="$RUNNER_TEMP/n$number/port"
+              if [ -f "$portfile" ]; then
+                python3 -I "$PR_GUEST_LAUNCHER" stop-gate "$PR_GUEST" "$(cat "$portfile")" || true
+              fi
+              echo "round $number done"
             ) &
           done
           wait
