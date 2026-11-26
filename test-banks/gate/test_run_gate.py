@@ -142,6 +142,17 @@ class Runner(Fixture):
             self.run_bank({"tool_text": "rows", "final": "Credit balance is too low"}, ids="u6:t1,u6:t2")
         self.assertEqual(len([c for c in self.calls() if c["client"]]), 1, "the run went on behind a dead credential")
 
+    def test_a_dead_key_is_the_runs_infrastructure_and_stops_it(self):
+        # 26 Nov 2026, run 45834815854 (credits route, AGENT_AUTH=key): every client said the same sentence and died in
+        # under a second — "opencode: Reconnect OpenCode Console to continue." — and the run filed twelve task errors.
+        with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
+            self.run_bank({"tool_text": "rows", "final": "opencode: Reconnect OpenCode Console to continue."},
+                          ids="u6:t1,u6:t2")
+        res = run_gate.load_results(str(self.out))["u6:t1"]
+        self.assertEqual(res["outcome"], "infra")
+        self.assertTrue(res["fail_reason"].startswith("credential: "), res["fail_reason"])
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 1, "the run went on behind a dead key")
+
     def test_a_site_saying_401_is_still_the_sites_failure_not_the_credentials(self):
         # A page's words are in a tool reply; only a client that gave no answer at all is read for a refusal.
         res = self.run_bank({"tool_text": "401 Unauthorized", "final": "I ran out of turns"})

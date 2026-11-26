@@ -146,7 +146,7 @@ CREDENTIAL_REFUSAL = re.compile(
     r"|credit balance is too low|insufficient[_ ]quota|exceeded your current quota"
     r"|invalid (?:api key|x-api-key)|incorrect api key"
     r"|credential (?:was )?refused|no (?:claude |model |opencode )?credential"
-    r"|oauth token (?:expired|revoked)|not (?:logged|signed) in to opencode")
+    r"|oauth token (?:expired|revoked)|not (?:logged|signed) in to opencode|reconnect opencode")
 # The one refusal that answers later by itself. A rate limit is waited out and asked again, each wait twice the last
 # (UNB-307, Lewis 26 Nov 2026: "do retries exponential for rate limit"); a spent window or a refused key is not waited
 # for, because no wait brings it back.
