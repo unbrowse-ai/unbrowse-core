@@ -117,6 +117,9 @@ def door_said(l):
 def findings(l):
     """What the log itself says went wrong, as (finding id, more)."""
     out = []
+    failure = l.get('failed') or ''
+    if not l['saved'] and failure.startswith('the captured navigation did not reach the requested page'):
+        out.append(('browser-flow-landing', hush(failure, l['words'])))
     taken = door_said(l)
     if taken and (l.get('door') or {}).get('calls'):
         out.append(('door-took-calls' if l['saved'] else 'door-took-the-walk', taken))
