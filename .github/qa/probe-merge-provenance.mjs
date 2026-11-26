@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { githubActionsGrant } from '../ci-oauth/actions-grant.mjs';
 
 // Only the merge provenance queries use live GitHub data. The issuer, active job,
@@ -51,3 +52,4 @@ assert.equal((await grant(trustedSha, '3887946'))?.tokens, 1, 'GitHub must confi
 assert.equal(await grant(trustedSha, '1'), null, 'a merger outside the policy must be refused');
 assert.equal(await grant(process.env.GITHUB_SHA, '3887946'), null, 'a branch-only commit must be refused');
 console.log('GITHUB_MERGE_PROVENANCE_OK trusted squash merge admitted; wrong merger and unmerged commit refused');
+execFileSync('python3', ['-E', '.github/qa/probe-pr-skill-inputs.py'], { stdio: 'inherit' });
