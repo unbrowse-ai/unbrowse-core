@@ -4334,7 +4334,7 @@ fn a_rejected_plain_learn_does_not_rewalk_when_the_browser_is_forbidden() {
     })).collect::<Vec<_>>()}).to_string().into_boxed_str());
     let (home, rt, node, agent, port) = node_and_site("plain-replay-only", vec![(200, listings("/item/")), (200, listings("unavailable "))]);
     let ask = DoBody { goal: "list the results with title, price and link of each".into(), url: format!("http://127.0.0.1:{port}/search"),
-        browser: "never".into(), inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
+        browser: "never".into(), inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: false, budget_usdc: None };
     let failure = rt.block_on(goal::do_goal_said(&node, &agent, ask)).expect_err("the replay lacked the requested links");
     let (_, body) = answer_of(&failure);
     assert_eq!(body["outcome_from"], "goal.replay_only", "{body}");

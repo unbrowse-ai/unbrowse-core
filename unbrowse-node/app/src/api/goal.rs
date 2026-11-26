@@ -580,18 +580,18 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         Err(Unlearned::Runtime(why)) => unheld(&why, &url),
         // The agent gave up on this ask (cancelled it, or hung up): nothing more is opened for it.
         Err(why) if super::mcp::ask_stop().load(std::sync::atomic::Ordering::Relaxed) => return Err(stopped(&why, &url)),
-        Err(why) if matches!(browser, crate::browsers::Use::Never) => {
-            return Err(Failed::new(StatusCode::BAD_GATEWAY, why.to_string(), Said::new(Outcome::CallFailed, "goal.replay_only")));
-        }
         // Loading the page doesn't answer the goal by itself: it needs clicks or typing, a sign-in or a check stood in
         // the way, or the site's door held (`learn::stood_in_the_way`). The agent drives it from here, in the node's
-        // browser, and every step it takes is learned from.
+        // browser, and every step it takes is learned from. A page in a batch just describes that next step.
         Err(why) if body.many => {
             let said = hands_said(&why, &goal, &url, None, false);
             let mut reply = json!({ "how": "browse", "why": why.to_string(),
                 "note": "This page needs clicks or typing: ask unbrowse_do for it alone, with its url, and it opens in the node's browser." });
             said.put(&mut reply);
             reply
+        }
+        Err(why) if matches!(browser, crate::browsers::Use::Never) => {
+            return Err(Failed::new(StatusCode::BAD_GATEWAY, why.to_string(), Said::new(Outcome::CallFailed, "goal.replay_only")));
         }
         Err(unlearned) => {
             let why = unlearned.to_string();
