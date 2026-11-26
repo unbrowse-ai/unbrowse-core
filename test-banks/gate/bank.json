@@ -641,7 +641,7 @@
   {
    "id": "criteria:carousell.sg",
    "source": "criteria",
-   "url": "https://www.carousell.sg/search/nintendo%20switch",
+   "url": "https://www.carousell.sg/search/nintendo%20switch/?tab=marketplace",
    "task": "On carousell.sg, search Carousell listings for \"nintendo switch\" and list the first 5 results (title, price and link of each).",
    "check": "count>=5:Nintendo Switch listing, each with its title, its price and a link to it"
   },
@@ -714,7 +714,7 @@
    "source": "criteria",
    "phase": "warm",
    "after": "criteria:carousell.sg",
-   "url": "https://www.carousell.sg/search/ipad%20mini",
+   "url": "https://www.carousell.sg/search/ipad%20mini/?tab=marketplace",
    "task": "On carousell.sg, search Carousell listings for \"ipad mini\" and list the first 5 results (title, price and link of each).",
    "check": "count>=5:iPad mini listing, each with its title, its price and a link to it"
   },
@@ -723,7 +723,7 @@
    "source": "criteria",
    "phase": "warm",
    "after": "criteria:carousell.sg",
-   "url": "https://www.carousell.sg/search/zzqxvkwj",
+   "url": "https://www.carousell.sg/search/zzqxvkwj/?tab=marketplace",
    "task": "On carousell.sg, search Carousell listings for \"zzqxvkwj\" and list the first 5 results (title, price and link of each).",
    "check": "none:zzqxvkwj"
   },
