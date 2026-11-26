@@ -125,19 +125,19 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
         self.assertEqual(install.get("if"), picker.get("if"))
         self.assertIn("vars.AGENT_CLI != 'opencode'", install["if"])
 
-    def test_all_model_steps_receive_only_a_step_scoped_inference_key(self):
+    def test_all_model_steps_receive_only_a_step_scoped_oauth_grant(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             doc = yaml.safe_load(path.read_text()) or {}
-            self.assertNotIn("OPENCODE_CHATGPT_RELAY_KEY", doc.get("env") or {}, path.name)
+            self.assertNotIn("OPENCODE_CHATGPT_ACCESS_TOKEN", doc.get("env") or {}, path.name)
             for job in (doc.get("jobs") or {}).values():
-                self.assertNotIn("OPENCODE_CHATGPT_RELAY_KEY", job.get("env") or {}, path.name)
+                self.assertNotIn("OPENCODE_CHATGPT_ACCESS_TOKEN", job.get("env") or {}, path.name)
             for job, step, env in steps_of(doc):
                 run = str(step.get("run") or "")
                 if not ("agent_cli.py" in run.replace("agent_cli.py --which-model", "") or
                         '"$CLAUDE_BIN"' in run and "OPENCODE_API_KEY" in (step.get("env") or {})):
                     continue
                 self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, (path.name, job))
-                self.assertIn("secrets.OPENCODE_CHATGPT_RELAY_KEY", (step.get("env") or {}).get("OPENCODE_CHATGPT_RELAY_KEY", ""),
+                self.assertIn("secrets.OPENCODE_CHATGPT_ACCESS_TOKEN", (step.get("env") or {}).get("OPENCODE_CHATGPT_ACCESS_TOKEN", ""),
                               (path.name, job, step.get("name")))
 
     def test_every_opencode_install_is_the_cli_the_wrapper_targets(self):

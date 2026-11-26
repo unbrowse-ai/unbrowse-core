@@ -90,10 +90,8 @@ class Key(unittest.TestCase):
         with patch.dict(os.environ, {"AGENT_AUTH": "ChatGPT"}):
             subscription = skill_trigger.inputs_key(repo.root)
             self.assertNotEqual(subscription, console)
-            for path in (".github/scripts/agent_cli.py", ".github/scripts/subscription_relay.py"):
-                repo.write(path, "changed model or authorization settings")
-                self.assertNotEqual(repo.commit(), subscription)
-                subscription = skill_trigger.inputs_key(repo.root)
+            repo.write(".github/scripts/agent_cli.py", "changed model or authorization settings")
+            self.assertNotEqual(repo.commit(), subscription)
 
     def test_a_missing_input_is_an_error_never_a_shorter_key(self):
         repo = Repo()
@@ -130,7 +128,7 @@ class Workflows(unittest.TestCase):
                 self.assertIn("key: ${{ steps.inputs.outputs.key }}", steps[look])
                 self.assertIn("lookup-only: true", steps[look])
                 self.assertNotIn("restore-keys", steps[look], "only an exact match is a pass")
-                preflight = [s for s in steps[1:key] if "name: Check the subscription relay" in s]
+                preflight = [s for s in steps[1:key] if "name: Check the subscription OAuth grant" in s]
                 if name == "pr-agent-checks.yml":
                     self.assertEqual(len(preflight), 1)
                     self.assertEqual(condition(preflight[0]), "vars.AGENT_AUTH == 'chatgpt'")

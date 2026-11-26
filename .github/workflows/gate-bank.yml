@@ -69,7 +69,7 @@ on:
       # every task errors in under a second (QA 45316072080, the slice: 9 of 9 "error", 0.7 s each).
       OPENCODE_API_KEY:
         required: false
-      OPENCODE_CHATGPT_RELAY_KEY:
+      OPENCODE_CHATGPT_ACCESS_TOKEN:
         required: false
       ANTHROPIC_API_KEY:
         required: false
@@ -365,8 +365,7 @@ jobs:
           RUNS: ${{ env.GATE }}/runs
           NODES: n
           OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
-          OPENCODE_CHATGPT_RELAY_URL: ${{ vars.OPENCODE_CHATGPT_RELAY_URL }}
-          OPENCODE_CHATGPT_RELAY_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_RELAY_KEY || '' }}
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_ACCESS_TOKEN || '' }}
           ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
@@ -404,8 +403,7 @@ jobs:
         env:
           RUNS: ${{ env.GATE }}/runs
           OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
-          OPENCODE_CHATGPT_RELAY_URL: ${{ vars.OPENCODE_CHATGPT_RELAY_URL }}
-          OPENCODE_CHATGPT_RELAY_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_RELAY_KEY || '' }}
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_ACCESS_TOKEN || '' }}
           ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
@@ -442,8 +440,7 @@ jobs:
           RUNS: ${{ env.GATE }}/again
           NODES: a
           OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
-          OPENCODE_CHATGPT_RELAY_URL: ${{ vars.OPENCODE_CHATGPT_RELAY_URL }}
-          OPENCODE_CHATGPT_RELAY_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_RELAY_KEY || '' }}
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_ACCESS_TOKEN || '' }}
           ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
@@ -483,8 +480,7 @@ jobs:
         env:
           RUNS: ${{ env.GATE }}/again
           OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
-          OPENCODE_CHATGPT_RELAY_URL: ${{ vars.OPENCODE_CHATGPT_RELAY_URL }}
-          OPENCODE_CHATGPT_RELAY_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_RELAY_KEY || '' }}
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_ACCESS_TOKEN || '' }}
           ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |

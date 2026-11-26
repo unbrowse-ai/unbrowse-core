@@ -56,8 +56,8 @@ A flag that cannot be honoured exactly is refused by name, never quietly dropped
 """
 from __future__ import annotations
 
+import base64
 import fcntl
-import http.client
 import json
 import os
 import shutil
@@ -65,7 +65,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlsplit
 
 BILLED_TOKENS_DEFAULT = 2_000_000
 # The repository variable AGENT_MODEL names the same model; a run without it says it fell back here (UNB-248: 23-24 Nov
@@ -260,7 +259,7 @@ def name_each_server_tool(args: dict, servers: dict) -> None:
     args["allowed"] = out
 
 
-def opencode_config(args: dict, servers: dict, model: str, relay_url: str | None = None) -> str:
+def opencode_config(args: dict, servers: dict, model: str) -> str:
     """The config this run needs, in a folder of its own, handed to the child as `OPENCODE_CONFIG`. Runs side by side
     share the checkout they run in, so a config written there is another run's, or gone once the run that wrote it
     ends (the gate's slice runs three clients at once: they came up with no MCP tool at all, PR agent checks
@@ -271,16 +270,20 @@ def opencode_config(args: dict, servers: dict, model: str, relay_url: str | None
         cfg["providers"] = {"openai": {"models": {"gpt-6.2-sol": {"variants": [{
             "id": "ultrafast-high",
             "settings": {"reasoningEffort": "high"},
-            "body": {"service_tier": "ultrafast"},
+            "body": {"service_tier": "ultrafast", "store": False},
         }]}}}}
-        if relay_url:
-            cfg["providers"]["openai"]["settings"] = {"baseURL": relay_url}
+        # The Responses endpoint accepts a delegated OAuth bearer for ChatGPT plan usage.
+        cfg["providers"]["openai"]["settings"] = {"baseURL": "https://api.openai.com/v1"}
         cfg["agents"] = {"title": {"disabled": True}, "compaction": {"model": model}}
-    cfg["mcp"] = {"servers": {
-        name: {"type": "local", "command": [d["command"], *d.get("args", [])],
-               "environment": d.get("env", {}), "enabled": True}
-        for name, d in servers.items()
-    }}
+    mcp_servers = {}
+    for name, server in servers.items():
+        environment = server.get("env", {})
+        command = [server["command"], *server.get("args", [])]
+        if model == SUBSCRIPTION_MODEL and "OPENAI_API_KEY" not in environment:
+            # OpenCode's local MCP launcher inherits the model process's environment.
+            command = ["/usr/bin/env", "-u", "OPENAI_API_KEY", *command]
+        mcp_servers[name] = {"type": "local", "command": command, "environment": environment, "enabled": True}
+    cfg["mcp"] = {"servers": mcp_servers}
     permission = rules(args)
     if permission:
         cfg["permissions"] = permission
@@ -390,37 +393,30 @@ def announce(lines: list[str]) -> None:
             f.writelines(f"- agent_cli: {line}\n" for line in lines)
 
 
-def subscription_relay() -> tuple[str, str]:
-    # This credential is limited to one model on the relay. The ChatGPT OAuth session stays on the relay host.
-    endpoint = os.environ.get("OPENCODE_CHATGPT_RELAY_URL", "").rstrip("/")
-    key = os.environ.pop("OPENCODE_CHATGPT_RELAY_KEY", "")
-    parts = urlsplit(endpoint)
-    if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password or
-            parts.path or parts.query or parts.fragment or not key):
-        raise Refused("set the HTTPS subscription relay origin and its inference key")
-    return endpoint, key
-
-
-def check_subscription(endpoint: str, key: str) -> None:
-    relay = http.client.HTTPSConnection(urlsplit(endpoint).netloc, timeout=90)
+def subscription_access() -> str:
+    token = os.environ.pop("OPENCODE_CHATGPT_ACCESS_TOKEN", "")
     try:
-        relay.request("GET", "/health", headers={"Authorization": "Bearer " + key})
-        if relay.getresponse().status != 204:
-            raise Refused("the subscription relay refused the job or has no active ChatGPT authorization")
-    except (OSError, http.client.HTTPException):
-        raise Refused("the subscription relay could not be reached") from None
-    finally:
-        relay.close()
+        _, encoded, _ = token.split(".")
+        claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        if (claims["iss"].rstrip("/") == "https://auth.openai.com" and
+                claims["aud"] == "https://api.openai.com/v1" and
+                "chatgpt.tokens.use.direct" in claims["scope"].split() and
+                type(claims["exp"]) is int and type(claims["iat"]) is int and
+                time.time() < claims["exp"] and 0 < claims["exp"] - claims["iat"] <= 3660):
+            return token
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    raise Refused("expected a current OpenCode ChatGPT OAuth access token with plan usage enabled")
 
 
-def run_opencode(args: dict, workspace: str, relay_url: str | None = None, relay_token: str | None = None) -> int:
-    subscription = tempfile.TemporaryDirectory(prefix="agent-cli-subscription-") if relay_url else None
+def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
+    subscription = tempfile.TemporaryDirectory(prefix="agent-cli-subscription-") if access else None
     model, notes = pick_model(args["model"], os.environ)
     print(f"agent_cli: opencode runs {model}", file=sys.stderr, flush=True)
     announce(notes)
     prompt = args["prompt"] if not args["system"] else f"{args['system']}\n\n{args['prompt']}"
     servers = mcp_servers(args)
-    written = opencode_config(args, servers, model, relay_url)
+    written = opencode_config(args, servers, model)
     # A private server (`--standalone`): 2.x otherwise serves every run on the machine from one background service,
     # and a run gets what that service holds.
     argv = ["opencode", "--standalone", "run", "--format", "json", "-m", model, "--archived", prompt]
@@ -431,7 +427,8 @@ def run_opencode(args: dict, workspace: str, relay_url: str | None = None, relay
     env["OPENCODE_CONFIG"] = written
     if subscription:
         env["XDG_DATA_HOME"] = subscription.name
-        env["OPENAI_API_KEY"] = relay_token
+        # OpenCode's Responses transport sends this variable as the bearer. The token carries ChatGPT plan scope.
+        env["OPENAI_API_KEY"] = access
     home = None
     if "--strict-mcp-config" in args["passive"]:
         # The Mac runner still discovered the owner's .opencode as project config with a private HOME. That config
@@ -711,7 +708,7 @@ def main(argv: list[str]) -> int:
         return run_claude(argv)
     if use_subscription and argv == ["--check-subscription"]:
         try:
-            check_subscription(*subscription_relay())
+            subscription_access()
         except Refused as error:
             print(f"::error::agent_cli: {error}", file=sys.stderr)
             return 2
@@ -725,8 +722,7 @@ def main(argv: list[str]) -> int:
         return 127
     try:
         if use_subscription:
-            relay_url, relay_key = subscription_relay()
-            return run_opencode(args, workspace, relay_url + "/v1", relay_key)
+            return run_opencode(args, workspace, subscription_access())
         return run_opencode(args, workspace)
     except Refused as e:
         print(f"::error::agent_cli: refused: {e}", file=sys.stderr)
