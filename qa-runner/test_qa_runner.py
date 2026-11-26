@@ -18,12 +18,12 @@ import qa_runner as qr  # noqa: E402
 MASKED_LINK = "https://www.stays.example/s/Osaka/homes?place_id={session}"
 
 
-def stream(*calls):
+def stream(*calls, inputs=None):
     """A client's stream-json: each (tool, reply) a tool_use and its tool_result."""
     lines = []
     for k, (tool, reply) in enumerate(calls):
         lines.append(json.dumps({"type": "assistant", "message": {"content": [
-            {"type": "tool_use", "id": f"t{k}", "name": tool, "input": {}}]}}))
+            {"type": "tool_use", "id": f"t{k}", "name": tool, "input": inputs[k] if inputs else {}}]}}))
         text = reply if isinstance(reply, str) else json.dumps(reply)
         lines.append(json.dumps({"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": f"t{k}", "content": [{"type": "text", "text": text}]}]}}))
@@ -86,6 +86,24 @@ class OnlyTheNodesRightAnswerIsRight(unittest.TestCase):
         self.assertEqual((res["class"], res["props"]["values_answered"]), ("right", 2))
         calls[1][1]["browser"] = True
         self.assertEqual(judged("right", calls, task=task)["class"], "wrong")
+
+    def test_the_standalone_repeat_tasks_match_the_canonical_queries(self):
+        canonical = {task["id"]: task["repeat_search"] for task in
+                     qr.load_tasks(str(Path(qr.ROOT) / "test-banks/gate/bank.json")) if task.get("repeat_search")}
+        standalone = {task["id"]: task for task in qr.load_tasks()}
+        self.assertTrue(canonical)
+        self.assertEqual({key: standalone[key]["repeat_search"] for key in canonical}, canonical)
+
+        task = standalone["steve:github-second-search"]
+        args = qr.rg.argparse.Namespace(model="fixture", judge_model="fixture", build="fixture")
+        cold = dict(reply(site="github.com", browser=True), route={"site": "github.com", "id": "r1"})
+        called = {"ok": True, "browser": False}
+        calls = [("mcp__unbrowse__unbrowse_do", cold), ("mcp__unbrowse__unbrowse_call", called)]
+        for first, expected in (("tokio", "right"), ("serde", "wrong")):
+            lines = stream(*calls, inputs=[{"url": f"https://github.com/search?q={first}"},
+                                           {"route_id": "r1", "inputs": {"q": "serde"}}])
+            res = qr.rg.client_result(task, args, lines, "", False, 1)
+            self.assertEqual(qr.finish(dict(res, outcome="right"), task, lines)["class"], expected)
 
     def test_the_mask_in_the_nodes_own_answer_is_wrong_though_the_agent_rebuilt_the_value(self):
         # Run 45407169058, steve:airbnb-second-search: the node answered `"results":{"{session}":[…]}` and the agent

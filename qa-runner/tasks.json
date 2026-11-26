@@ -48,6 +48,7 @@
     "seen_on": "staging 6443f6129, UNB-300 / PR #919"
    },
    "second_value_browserless": true,
+   "repeat_search": {"key": "q", "values": ["headphones", "coffee maker"]},
    "answer_by_route": true
   },
   {
@@ -163,6 +164,7 @@
     "seen_on": "staging 6443f6129, UNB-300 / PR #919"
    },
    "second_value_browserless": true,
+   "repeat_search": {"key": "q", "values": ["dune", "foundation asimov"]},
    "answer_by_route": true
   },
   {
@@ -180,6 +182,7 @@
     "seen_on": "staging 6443f6129, UNB-300 / PR #919"
    },
    "second_value_browserless": true,
+   "repeat_search": {"key": "q", "values": ["tokio", "serde"]},
    "answer_by_route": true
   },
   {
@@ -197,6 +200,7 @@
     "seen_on": "staging 6443f6129, UNB-300 / PR #919"
    },
    "second_value_browserless": true,
+   "repeat_search": {"key": "k", "values": ["usb c cable", "mechanical keyboard"]},
    "answer_by_route": true
   },
   {

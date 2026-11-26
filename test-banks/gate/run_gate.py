@@ -295,7 +295,7 @@ def limit_evidence(text, limit):
 
 def parse_stream(lines):
     calls, pending, final, meta = [], {}, None, {}
-    for line in lines:
+    for event, line in enumerate(lines):
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
@@ -304,7 +304,7 @@ def parse_stream(lines):
         if ev.get("type") == "assistant":
             for b in msg.get("content") or []:
                 if b.get("type") == "tool_use":
-                    pending[b["id"]] = {"call_id": b["id"], "tool": b["name"], "input": b.get("input")}
+                    pending[b["id"]] = {"call_id": b["id"], "tool": b["name"], "input": b.get("input"), "sent": event}
         elif ev.get("type") == "user":
             for b in msg.get("content") or []:
                 if b.get("type") == "tool_result" and b.get("tool_use_id") in pending:
@@ -312,7 +312,7 @@ def parse_stream(lines):
                     content = b.get("content")
                     text = content if isinstance(content, str) else " ".join(
                         x.get("text", "") for x in (content or []) if isinstance(x, dict))
-                    c.update(is_error=bool(b.get("is_error")), result=trace_excerpt(text),
+                    c.update(received=event, is_error=bool(b.get("is_error")), result=trace_excerpt(text),
                              said=reply_says(text))
                     calls.append(c)
         elif ev.get("type") == "result":
@@ -510,29 +510,42 @@ def repeat_evidence(case, url, calls, replies):
     key = case["key"]
     expected_site = (urlsplit(url).hostname or "").removeprefix("www.")
     first_route = None
-    route_tools = tuple(answer_source.NODE_TOOL + name for name in ("unbrowse_do", "unbrowse_call"))
-    by_id = {call["call_id"]: (number, call["tool"], call.get("input")) for number, call in enumerate(calls, 1)
-             if call["tool"] in route_tools}
+    do_tool = answer_source.NODE_TOOL + "unbrowse_do"
+    call_tool = answer_source.NODE_TOOL + "unbrowse_call"
+    by_id = {call["call_id"]: (number, call) for number, call in enumerate(calls, 1)
+             if call["tool"] in (do_tool, call_tool)}
     asked, evidence = {}, []
+    previous_receipt = -1
     for reply in replies:
-        if reply.get("batch"):
+        entry = by_id.get(reply.get("call_id"))
+        if reply.get("batch") or entry is None:
             continue
-        number, tool, request = by_id.get(reply.get("call_id"), (0, None, None))
+        number, call = entry
+        request = call.get("input")
         if not isinstance(request, dict):
             continue
-        source = asked.get(request.get("ask"), request)
-        if reply.get("ask") and reply.get("how") == "working":
-            asked[reply["ask"]] = source
+        source, sent = request, call["sent"]
+        ask = request.get("ask")
+        if call["tool"] == do_tool and isinstance(ask, str) and ask.strip():
+            tracked = asked.get(ask.strip())
+            if tracked is None:
+                continue
+            source, sent = tracked
+        reply_ask = reply.get("ask")
+        if call["tool"] == do_tool and isinstance(reply_ask, str) and reply.get("how") == "working":
+            asked[reply_ask] = (source, sent)
+        if sent <= previous_receipt:
+            continue
         if key in (reply.get("ignored_inputs") or []):
             continue
-        given_url = source.get("url") if tool == route_tools[0] else None
+        given_url = source.get("url") if call["tool"] == do_tool else None
         try:
             address = urlsplit(given_url) if isinstance(given_url, str) else None
         except ValueError:
             continue
         site = (address.hostname if address else reply.get("site")) or ""
-        if tool == route_tools[0]:
-            matches_site = site.removeprefix("www.") == expected_site
+        if call["tool"] == do_tool:
+            matches_site = isinstance(site, str) and site.removeprefix("www.") == expected_site
         else:
             matches_site = first_route is not None and source.get("route_id") == first_route
         if not matches_site:
@@ -550,6 +563,7 @@ def repeat_evidence(case, url, calls, replies):
             if not evidence:
                 first_route = reply.get("route_id")
             evidence.append({"call": number, "query": case["values"][len(evidence)], "browser": browser})
+            previous_receipt = call["received"]
             if len(evidence) == len(expected):
                 break
     return evidence
