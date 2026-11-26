@@ -831,6 +831,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             };
             whole_answer = Some(std::sync::Arc::new(WholeAnswer { data: v.clone(), rendered_links: rendered_links.clone() }));
             more = next_page(&route, filled, &values, &v, &scrub);
+            let v = result_record_view(&route, v, asked_for);
             // Results a call hands back drawn already, markup in a field, are read as a page is before the fields a
             // reply shows are chosen: what it lists is in that markup. A caller who names fields gets them as sent.
             let (v, drawn) = match (asked_for.is_empty(), url::Url::parse(&route.root)) {
@@ -1710,7 +1711,8 @@ pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Valu
 /// the browser answered (a walk or a confirming browse) or the route's own call did. It once said that in an
 /// `answered_by` the schema never published, and left out `ms`, `paid_usdc`, `paid_unb`, `possible_commit` and
 /// `retry`: every learned `unbrowse_do` broke its schema (QA's MCP check, UNB-235).
-pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], answer: WholeAnswer, ms: u64, browser: bool) -> serde_json::Value {
+pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], mut answer: WholeAnswer, ms: u64, browser: bool) -> serde_json::Value {
+    answer.data = result_record_view(route, answer.data, asked_for);
     let all = unbrowse_learn::fields::paths(&answer.data);
     let held = !route.fields.is_empty()
         && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len()
@@ -1728,6 +1730,15 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
     let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
     let truncated = cut.map(|cut| Truncated::of(&route.id, cut, None));
     serde_json::json!({ "ok": true, "ms": ms, "data": v, "error": null, "paid_usdc": null, "paid_unb": null, "possible_commit": false, "retry": null, "truncated": truncated, "fields": shown, "browser": browser })
+}
+
+fn result_record_view(route: &store::Route, answer: serde_json::Value, asked_for: &[String]) -> serde_json::Value {
+    if route.heard.document_records && asked_for.is_empty() && !route.judged.fields {
+        if let Some(view) = route.heard.records_at.as_deref().and_then(|place| crate::learn::confirm::stable_list_view(&answer, place)) {
+            return view;
+        }
+    }
+    answer
 }
 
 /// The links beside embedded state belong in the reply's view, after choosing the route's stored fields.

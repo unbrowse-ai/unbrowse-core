@@ -4832,6 +4832,8 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
             read["links"].as_array().is_some_and(|links| links.iter().filter(|l| l["text"].as_str().is_some_and(said)).count() >= LISTS_IT)
         }
     });
+    let linked_document_answers = fields.iter().any(|field| field.shape == goal::Shape::Link)
+        && held.iter().any(|(h, _, i, _)| h.echoes && h.records >= LISTS_IT && is_the_page_itself(&trace.exchanges[*i], &view.url));
     // The one thing the page is about is the last piece of its address (`/title/tt0111161/`): the record that names it
     // is the thing's own, and a field it holds is the thing's (`thing_holding`).
     let thing = goal::thing_of(&view.url);
@@ -4877,7 +4879,10 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
             // it, the call lists something else than what the page shows for the word (a strip of the site's own
             // picks, beside the results). It took the word and answers with its records all the same, so it looked
             // like the search; it is a list at the side of it, and the page is the answer.
-            let beside = page_says_it_back && !e.is_main_document() && !markup(e) && !h.echoes;
+            // The document already shows a full list of linked records. A smaller neighbouring list cannot supply
+            // the requested list just because its cards mention the same search.
+            let beside = !e.is_main_document() && !markup(e)
+                && ((page_says_it_back && !h.echoes) || (linked_document_answers && h.records < LISTS_IT));
             (!beside, answers(i) || (names_goal(i) && !e.is_main_document() && !markup(e)), 0, !e.is_main_document() && !markup(e), names_goal(i), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), carried(i))
         }
     };
@@ -5626,11 +5631,16 @@ pub fn verification_begins(url: &str) {
 /// good deal by then gives every word the same page. Deaf stands where the first look never showed otherwise, and a
 /// second look that asked is otherwise the later word.
 fn heard_after(first: &store::Heard, second: &store::Heard) -> store::Heard {
-    match (first.probed && first.deaf.is_empty(), second.deaf.is_empty()) {
+    let mut heard = match (first.probed && first.deaf.is_empty(), second.deaf.is_empty()) {
         (true, false) => first.clone(),
         _ if second.probed => second.clone(),
         _ => first.clone(),
+    };
+    if first.document_records {
+        heard.records_at.clone_from(&first.records_at);
+        heard.document_records = true;
     }
+    heard
 }
 
 /// What the walk `id` that taught `route` answered the ask with, for the values `given` (`confirm::walks_answer`):
@@ -5712,7 +5722,7 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
         // refusal of the second trial is all that changed, and the route that answered is put back.
         Ok((route, _)) if needs_the_page(&route) && !needs_the_page(first) => {
             let mut kept = first.clone();
-            kept.heard = if route.heard.probed { route.heard.clone() } else { first.heard.clone() };
+            kept.heard = heard_after(&first.heard, &route.heard);
             let _ = store::save_route(&kept);
             eprintln!("   [verify] {} {} stands as first learned: plain, where the second look's trial was refused", first.method, first.site);
         }
@@ -9388,6 +9398,10 @@ mod tests {
         api.request_headers.push(("content-type".into(), "application/json".into()));
         api.request_body = Some(serde_json::json!({"query":"lamp","session":session}).to_string());
         let trace = Trace { exchanges: vec![main_page(200, rendered_url, &page), api], inputs: vec![] };
+        let mut fewer = trace.clone();
+        let mut short = fewer.exchanges[1].own_json().unwrap();
+        short["results"].as_array_mut().unwrap().truncate(4);
+        fewer.exchanges[1].response_body = Some(short.to_string());
         let walks = Walks::default();
         keep_walk(&mut walks.0.locked(), "opening".into(), Walk {
             url: url.into(), trace: trace.into(), probes: vec![], recording: None,
@@ -9404,6 +9418,12 @@ mod tests {
         assert!(records.ends_with("/results"), "{records}");
         let a_different_list = serde_json::json!({"catalog": {"results": cards}});
         assert!(confirm::lacks_its_records(opening, &a_different_list));
+        keep_walk(&mut walks.0.locked(), "short-strip".into(), Walk {
+            url: url.into(), trace: fewer.into(), probes: vec![], recording: None,
+            at: std::time::Instant::now(), addresses: None,
+        });
+        let (complete, _) = pick_and_keep(&walks, url, what, "You", "short-strip", &|_| {}, None, true).expect("the complete list is on the document");
+        assert_eq!(complete.method, "GET", "a shorter strip of related results cannot outrank the complete linked list");
     }
 
     /// A network block that answers 200 with a title and one line: read back, the call fails, so it is never kept. A

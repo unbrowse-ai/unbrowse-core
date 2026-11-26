@@ -152,7 +152,12 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let called = call::do_call_with_whole(node, a, route.id.clone(), inputs.clone()).await;
             let (status, doubt) = match called {
                 Ok((r, Some(whole))) if r["ok"].as_bool() == Some(true) => {
-                    let reply = crate::run::as_a_reply(&route, &inputs, &body.fields, whole.clone(), began.elapsed().as_millis() as u64, r["browser"].as_bool() == Some(true));
+                    let mut reply = crate::run::as_a_reply(&route, &inputs, &body.fields, whole.clone(), began.elapsed().as_millis() as u64, r["browser"].as_bool() == Some(true));
+                    for key in ["route_id", "replaced", "learned_again"] {
+                        if let Some(value) = r.get(key) {
+                            reply[key] = value.clone();
+                        }
+                    }
                     let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &inputs };
                     let held = unanswered_from(&r, &route, &ask, Some(&whole)).map(|w| w.as_str().unwrap_or("its answer is not this page's").to_string());
                     if let Some(out) = empty_page_reply(&r, &route, &ask, &whole.data, &body.fields, held.as_deref()) {
@@ -163,7 +168,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                             let standing = store::update_route(&route.id, |r| {
                                 r.provisional = false;
                                 r.heard.said_back = Some(said.clone());
-                                if place.is_some() {
+                                if place.is_some() && !r.heard.document_records {
                                     r.heard.records_at = place.clone();
                                 }
                             })

@@ -545,14 +545,28 @@ pub(crate) fn observed_search_list(data: &serde_json::Value, term: &str) -> Opti
 }
 
 pub(crate) fn stable_list_at<'a>(data: &'a serde_json::Value, place: &str) -> Option<&'a serde_json::Value> {
+    stable_list(data, place, |_| {})
+}
+
+pub(crate) fn stable_list_view(data: &serde_json::Value, place: &str) -> Option<serde_json::Value> {
+    let mut path = Vec::new();
+    let rows = stable_list(data, place, |key| path.push(key))?;
+    Some(path.into_iter().rev().fold(rows.clone(), |nested, key| {
+        serde_json::Value::Object(serde_json::Map::from_iter([(key.clone(), nested)]))
+    }))
+}
+
+fn stable_list<'a>(data: &'a serde_json::Value, place: &str, mut key_at: impl FnMut(&'a String)) -> Option<&'a serde_json::Value> {
     let mut value = data;
     for key in place.split('/').filter(|key| !key.is_empty()) {
         let object = value.as_object()?;
-        let mut named = object.iter().filter(|(name, _)| key_name(name) == key).map(|(_, value)| value);
-        value = named.next()?;
+        let mut named = object.iter().filter(|(name, _)| key_name(name) == key);
+        let (name, child) = named.next()?;
         if named.next().is_some() {
             return None;
         }
+        key_at(name);
+        value = child;
     }
     value.is_array().then_some(value)
 }
@@ -780,7 +794,18 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
     // Where the records are is read by the words that tell the value from the one the route was learned on: a search
     // that reads it word by word lists records saying some of its words.
     let telling = telling_words(&word.iter().cloned().collect::<Vec<_>>(), &moved(&first, given).iter().map(|(_, was, _)| was.to_string()).collect::<Vec<_>>());
-    let place = (!nothing).then(|| browsers.as_ref().and_then(|v| records_place(v, &telling))).flatten();
+    let witness = if standing.id == first.id && first.heard.document_records {
+        first.heard.records_at.as_deref()
+    } else if standing.heard.document_records {
+        standing.heard.records_at.as_deref()
+    } else {
+        None
+    };
+    let place = browsers.as_ref().filter(|_| !nothing).and_then(|v| match witness {
+        Some(place) => stable_list_at(v, place).and_then(serde_json::Value::as_array)
+            .filter(|rows| !rows.is_empty()).map(|_| place.to_string()),
+        None => records_place(v, &telling),
+    });
     let saw_records = place.is_some();
     let standing = if may_stand_in(&verdict, saw_records, &first, &standing) || (standing.id == first.id && verdict == Confirmed::Agreed && saw_records) {
         match &verdict {
@@ -789,6 +814,7 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
                     r.provisional = false;
                     r.heard.said_back = word.clone();
                     r.heard.records_at = place.clone();
+                    r.heard.document_records |= witness.is_some();
                 })
                 .ok()
                 .flatten()
