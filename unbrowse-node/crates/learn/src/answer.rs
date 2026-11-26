@@ -420,7 +420,7 @@ pub fn lists_nothing(data: &Value, asked: &[&str]) -> bool {
 pub fn empty_search_fields(data: &Value, asked: &str) -> Option<Vec<String>> {
     fn result_list(name: &str) -> bool {
         let words = crate::goal::key_words(name);
-        matches!(words.last().map(String::as_str), Some("results" | "listings")) || words == ["listing", "cards"]
+        matches!(words.last().map(String::as_str), Some("results" | "listings" | "hits")) || words == ["listing", "cards"]
     }
 
     fn result_count(name: &str) -> bool {
@@ -813,6 +813,9 @@ mod tests {
         let mut section = complete.clone();
         section["page"]["sections"] = json!([{"results":[{"title":"A result"}]}]);
         assert!(empty_search_fields(&section, "zqxv").is_none(), "results inside an array also veto an empty search");
+        let mut hits = complete.clone();
+        hits["page"]["hits"] = json!([{"title":"A result"}]);
+        assert!(empty_search_fields(&hits, "zqxv").is_none(), "a nonempty hits list also vetoes an empty search");
         let mut inconsistent = complete.clone();
         inconsistent["search"]["resultCount"] = json!(5);
         assert!(empty_search_fields(&inconsistent, "zqxv").is_none(), "the counts disagree");

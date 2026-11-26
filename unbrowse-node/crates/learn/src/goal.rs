@@ -148,8 +148,8 @@ pub struct Holding {
     pub echoes: bool,
     /// How many records (1 for a single object).
     pub records: usize,
-    /// These records were read from a list, even if it only held one.
-    from_list: bool,
+    /// The same records supplied a plain field and the shaped fields.
+    linked_records: bool,
 }
 
 impl Holding {
@@ -163,7 +163,7 @@ impl Holding {
     }
 
     fn has_linked_records(&self) -> bool {
-        self.from_list && self.covered.len() > self.shaped
+        self.linked_records
     }
 
     /// In words, for the owner's window.
@@ -374,7 +374,10 @@ fn held(records: &[&Value], fields: &[Field], asked: &[String], depth: usize) ->
     }
     h.echoes = reads.len() >= 3 && !asked.is_empty() && half(reads.iter().filter(|r| asked.iter().any(|w| says(&r.text, w))).count());
     h.records = reads.len();
-    h.from_list = true;
+    h.linked_records = half(reads.iter().filter(|r| {
+        fields.iter().any(|f| f.shape == Shape::Plain && r.carries(f))
+            && fields.iter().filter(|f| f.shape != Shape::Plain).all(|f| r.carries(f))
+    }).count());
     h
 }
 
@@ -671,6 +674,8 @@ mod tests {
         }
         let shell = serde_json::json!({"title":"Home","url":"/","articles":[]});
         assert!(!holding_for_goal(&shell, &fields, &[], goal).has_record_fields(goal, &fields));
+        let split = serde_json::json!([{"title":"Article A"},{"url":"/articles/b"}]);
+        assert!(!holding_for_goal(&split, &fields, &[], goal).has_record_fields(goal, &fields));
     }
 
     /// A storefront grid keeps each price as a numeric minor-unit amount with a sibling currency

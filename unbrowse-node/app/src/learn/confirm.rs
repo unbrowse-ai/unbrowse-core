@@ -1758,6 +1758,12 @@ mod tests {
         let (place, said) = by_its_call(&route, &glass(), &page("glass", "fulfilled", &new)).expect("the completed query's event records changed");
         assert_eq!((place.as_deref(), said.as_str()), (Some("state/queries/searchEvents/data/events"), "glass"));
         assert!(by_its_call(&route, &glass(), &page("glass", "fulfilled", &old)).is_err(), "a new cache key cannot confirm stale records");
+        let mut tracking = page("glass", "fulfilled", &old);
+        let entry = tracking["state"]["queries"].as_object_mut().unwrap().values_mut().next().unwrap();
+        for (i, event) in entry["data"]["events"].as_array_mut().unwrap().iter_mut().enumerate() {
+            event["trackingId"] = serde_json::json!(format!("new-tracking-{i}"));
+        }
+        assert!(by_its_call(&route, &glass(), &tracking).is_err(), "rotating tracking fields cannot confirm old records");
         assert!(by_its_call(&route, &glass(), &page("glass", "pending", &new)).is_err(), "an in-flight entry cannot confirm");
         assert!(by_its_call(&route, &glass(), &page("brass", "fulfilled", &new)).is_err(), "a different query cannot confirm");
         let mut mixed = page("glass", "fulfilled", &new);
@@ -1765,6 +1771,11 @@ mod tests {
         mixed["state"]["queries"].as_object_mut().unwrap()
             .extend(earlier["state"]["queries"].as_object().unwrap().clone());
         assert!(by_its_call(&route, &glass(), &mixed).is_err(), "the records place would also carry a different query's cached results");
+        let mut ambiguous = page("glass", "fulfilled", &new);
+        let matching = ambiguous.as_object_mut().unwrap().remove("state").unwrap();
+        ambiguous["state(main)"] = matching;
+        ambiguous["state(sidebar)"] = earlier["state"].clone();
+        assert!(by_its_call(&route, &glass(), &ambiguous).is_err(), "normalizing the parent path must not merge two caches");
     }
 
     /// A page's state says its menus, its footer and its translations again for every value: thousands of values beside

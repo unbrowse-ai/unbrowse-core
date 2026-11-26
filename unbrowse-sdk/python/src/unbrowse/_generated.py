@@ -252,7 +252,7 @@ class _CallArgsRequired(TypedDict):
 class CallArgs(_CallArgsRequired, total=False):
     inputs: Dict[str, str]
     browser: Literal["auto", "never"]
-    """auto (default): permit a browser fallback. never: replay only, including if the site refuses a plain request."""
+    """Use never for replay only. Default auto allows browser fallback."""
     fields: List[str]
 
 

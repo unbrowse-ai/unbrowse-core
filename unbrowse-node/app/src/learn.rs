@@ -6669,7 +6669,7 @@ pub fn note_setups(site: &str) {
 /// sent what was typed is learned as soon as it lands. When the agent leaves a page (`until`: the moment it opened
 /// the next one, or closed the browser), the flow ends: a page that was only read is learned from the call that
 /// answered with the page's own inputs, or that answers the goal the agent gave for it, and typing that left by no recorded call is noted. What the node already
-/// knows isn't learned twice. One at a time; a learn already running leaves this one to the next command. With the
+/// knows isn't learned twice. A closing flow waits behind a running learn while its own ask is active. With the
 /// route comes the time the call it was learned from went out, so the node can tell whose step set it off.
 pub fn learn_auto(site: &str, session: &str, until: Option<f64>, who: &str, eye: Sink) -> Option<(Route, f64)> {
     learn_with(site, session, until, who, eye, false)
@@ -6681,15 +6681,18 @@ pub fn learn_now(site: &str, session: &str, who: &str, eye: Sink) -> Option<(Rou
     learn_with(site, session, None, who, eye, true)
 }
 
+static LEARNING_FROM_BROWSING: Mutex<()> = Mutex::new(());
+
 fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Sink, patient: bool) -> Option<(Route, f64)> {
-    static RUNNING: Mutex<()> = Mutex::new(());
     let since = std::time::Instant::now();
     let _one = loop {
-        match RUNNING.try_lock() {
+        match LEARNING_FROM_BROWSING.try_lock() {
             Ok(one) => break one,
             // A learn that failed partway holds nothing the next one needs: the lock only keeps them one at a time.
             Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
-            Err(_) if patient && since.elapsed() < std::time::Duration::from_secs(5) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(_) if !unbrowse_learn::mint::asked_to_stop() && (until.is_some() || (patient && since.elapsed() < std::time::Duration::from_secs(5))) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             Err(_) => {
                 eprintln!("   [learn] {site}: another learn is running; this one is skipped");
                 return None;
@@ -9067,6 +9070,28 @@ mod tests {
         let read = a_long_page_of_browsing(site, 24);
         let (_, held) = crate::test_alloc::peak_of(|| learn_auto(site, "1:a", None, "agent", &|_| {}));
         assert!(held < read * 3 / 2, "a learn over {} MB of browsing held {} MB at once", read >> 20, held >> 20);
+    }
+
+    #[test]
+    fn an_ending_flow_waits_for_background_learning() {
+        let home = store::scratch_home("ending-flow-waits");
+        let busy = LEARNING_FROM_BROWSING.lock().unwrap();
+        let (begin, began) = std::sync::mpsc::sync_channel(0);
+        let (finish, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                store::use_home(&home);
+                begin.send(()).unwrap();
+                let _ = learn_auto("shop.example", "1:a", Some(2.0), "agent", &|_| {});
+                finish.send(()).unwrap();
+            });
+            began.recv().unwrap();
+            let returned_while_busy = finished.recv_timeout(std::time::Duration::from_millis(300)).is_ok();
+            drop(busy);
+            assert!(!returned_while_busy, "the departing tab cannot retry a skipped learn on its next command");
+            finished.recv_timeout(std::time::Duration::from_secs(5)).expect("the closing learn runs after the background learn");
+        });
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A learn reads the marks, works, and writes them. The owner taking the page meanwhile moved them on, and that cut

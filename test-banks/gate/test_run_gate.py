@@ -463,6 +463,11 @@ class Phases(unittest.TestCase):
     """Cold, warm and authed (Lewis, 25 Nov 2026): a warm twin runs after its cold task on the node that learned it,
     is judged against the cold answer, and fails when anything but the learned route answered it."""
 
+    def test_a_completed_cold_browser_read_is_closed_for_learning(self):
+        self.assertIn('do: ["close"]', run_gate.COLD_RULES)
+        self.assertIn("after you have collected the evidence", run_gate.COLD_RULES)
+        self.assertNotIn('do: ["close"]', run_gate.WARM_RULES)
+
     def test_a_warm_ask_the_route_answered_is_not_browsed(self):
         said = '{"how":"called","route":{"id":"r1"},"result":{"ok":true,"browser":false,"data":[1]}}'
         self.assertEqual(run_gate.warm_browser([call("unbrowse_do", said)]), "")

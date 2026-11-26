@@ -2669,7 +2669,7 @@ fn the_tool_list_stays_small_and_keeps_every_argument() {
         ("unbrowse_observe", &["goal", "session", "site"], &[]),
         ("unbrowse_logins", &[], &[]),
         ("unbrowse_open", &["link"], &["link"]),
-        ("unbrowse_call", &["fields", "inputs", "route_id"], &["route_id"]),
+        ("unbrowse_call", &["browser", "fields", "inputs", "route_id"], &["route_id"]),
         ("unbrowse_inspect", &["route_id"], &["route_id"]),
         ("unbrowse_judge", &["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], &["route_id", "verdict"]),
         ("unbrowse_whoami", &[], &[]),
@@ -4278,13 +4278,26 @@ fn a_call_that_forbade_the_browser_says_it_was_declined_not_missing() {
 #[test]
 fn a_direct_route_call_can_decline_browser_fallback() {
     let (home, rt, node, agent, port) = node_and_site("direct-never", vec![(403, r#"{"error":"access refused"}"#)]);
-    let route = a_lamps_route_on("direct-never", port);
+    let mut route = a_lamps_route_on("direct-never", port);
+    route.graph.steps[0].fields.push(unbrowse_learn::graph::Field {
+        loc: unbrowse_learn::Loc::Cookie("branch".into()),
+        class: unbrowse_learn::graph::Class::Minted { name: "branch".into() },
+    });
+    store::save_route(&route).unwrap();
+    let choice: unbrowse_learn::setup::Setup = serde_json::from_value(json!({
+        "kind":"choice","page":"not a URL","earns":["branch"],"steps":[]
+    })).unwrap();
+    let setups = home.join("setups");
+    std::fs::create_dir_all(&setups).unwrap();
+    std::fs::write(setups.join("127.0.0.1.json"), unbrowse_files::SETUPS.to_vec_pretty(&vec![choice]).unwrap()).unwrap();
+    assert_eq!(crate::setups::load("127.0.0.1").len(), 1);
     let primitive = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_call").unwrap();
     let args = json!({"route_id":route.id,"browser":"never"});
     let reply = rt.block_on(run_primitive(primitive, &node, &agent, args, "unbrowse_call")).unwrap();
     assert_eq!(reply["browser"], false, "{reply}");
     assert_eq!(reply["ok"], false, "{reply}");
     assert!(reply["error"].as_str().is_some_and(|error| error.contains("403")), "{reply}");
+    assert!(!home.join("setup-rests.json").exists(), "the call never attempted to make the site's choice in a browser");
     let invalid = json!({"route_id":route.id,"browser":"always"});
     let failure = rt.block_on(run_primitive(primitive, &node, &agent, invalid, "unbrowse_call")).unwrap_err();
     assert_eq!(failure.plain().0, StatusCode::BAD_REQUEST);
@@ -5009,6 +5022,30 @@ fn another_stored_read_is_called_before_browser_confirmation() {
     assert_eq!(reply["result"]["browser"], false, "{reply}");
     assert!(reply["result"]["data"].to_string().contains("chairs model 2"), "{reply}");
     assert_eq!(*calls.lock().unwrap(), ["/api/items?q=chairs", "/find?q=chairs"]);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_skipped_alternative_leaves_the_first_routes_browser_confirmation_queued() {
+    let (home, rt, node, agent, _) = node_and_site("deferred-confirmation", vec![(200, "{}")]);
+    let port = a_site_answering_by_its_request(|target| {
+        let word = if target.starts_with("/find?") { "chairs" } else { "lamps" };
+        let results: Vec<_> = (0..5).map(|id| json!({"title":format!("{word} {id}")})).collect();
+        (200, json!({"query":word,"results":results}).to_string())
+    });
+    let goal = "show my order history";
+    assert!(!unbrowse_learn::goal::only_reads(goal));
+    for (i, id) in ["old-orders", "new-orders"].into_iter().enumerate() {
+        let mut route = a_lamps_route_on(id, port);
+        route.what = goal.into();
+        route.root = format!("http://127.0.0.1:{port}/find?q=lamps");
+        route.learned_at = i as u64 + 1;
+        store::save_route(&route).unwrap();
+    }
+    let ask = DoBody { goal: goal.into(), url: format!("http://127.0.0.1:{port}/find?q=chairs"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let (status, why) = rt.block_on(do_goal(&node, &agent, ask)).expect_err("the first route still needs browser confirmation");
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{why}");
+    assert!(why.contains("served by the node's browser"), "{why}");
     let _ = std::fs::remove_dir_all(&home);
 }
 

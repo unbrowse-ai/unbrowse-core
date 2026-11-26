@@ -180,7 +180,7 @@ export type DoOptions = Omit<CallOptions, "browser"> & {
 /** One page of several asked at once (`doPages`): a url, or a url with its own goal and inputs. */
 export type PageAsk = string | { url: string; goal?: string; inputs?: Record<string, string | number | boolean> };
 
-export type DoPagesOptions = CallOptions & {
+export type DoPagesOptions = Omit<CallOptions, "browser"> & {
   /** Values by the routes' input names, for every page; a page's own win over them. */
   inputs?: Record<string, string | number | boolean>;
   /** As `DoOptions.browser`. */

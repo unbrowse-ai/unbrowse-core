@@ -92,6 +92,9 @@ COLD_RULES = (
     'If it offers a browser, use the site\'s own search, filters and pagination.\n'
     '- If a required link appears in a snapshot without its URL, read the href using its actual reference. '
     'For example, send ["get", "attr", "@e2", "href"] to unbrowse_browse. Resolve relative URLs against the page.\n'
+    '- After completing a read by hand, if the node did not return a saved route for that read, close the tab with '
+    'unbrowse_browse using do: ["close"], the browser site, and the full Task text as goal. This finishes learning '
+    'from the traffic you already read. Close only after you have collected the evidence.\n'
     '- If a bot check or CAPTCHA stops you, pass it through the node itself using unbrowse_challenge until it '
     'no longer asks, then go on. Report a gate only when the node could not pass it. Never get around a paywall or a login.'
 )
