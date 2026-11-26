@@ -1,4 +1,6 @@
 // Issue short-lived OpenCode access grants to GitHub Actions. Only this storage object holds the renewable session.
+import { githubActionsGrant } from './actions-grant.mjs';
+
 const TOKEN_URL = 'https://auth.openai.com/api/accounts/oauth/token';
 const PATH = '/v1/chatgpt-access';
 const MIN_LIFETIME = 20 * 60 * 1000;
@@ -28,7 +30,16 @@ export default {
   async fetch(request, env) {
     if (new URL(request.url).pathname !== PATH) return reply({ error: 'not_found' }, 404);
     if (request.method !== 'POST') return reply({ error: 'method_not_allowed' }, 405);
-    if (!await matches(request.headers.get('Authorization'), env.CI_ACCESS_KEY)) {
+    if (env.ACTIONS_BROKER_POLICY !== undefined) {
+      const grant = await githubActionsGrant(request.headers, env.ACTIONS_BROKER_POLICY);
+      if (!grant) return reply({ error: 'unauthorized' }, 401);
+      const budget = env.RUN_BUDGET.get(env.RUN_BUDGET.idFromName(grant.runId));
+      const reservation = await budget.fetch('https://run-budget.invalid/reserve', {
+        method: 'POST',
+        body: JSON.stringify(grant),
+      });
+      if (!reservation.ok) return reservation;
+    } else if (!await matches(request.headers.get('Authorization'), env.CI_ACCESS_KEY)) {
       return reply({ error: 'unauthorized' }, 401);
     }
     return env.SESSION.get(env.SESSION.idFromName('unbrowse-ci')).fetch(`https://oauth-state.invalid${PATH}`, {
@@ -36,6 +47,35 @@ export default {
     });
   },
 };
+
+export class ActionsRunBudget {
+  constructor(ctx) {
+    this.storage = ctx.storage;
+  }
+
+  async fetch(request) {
+    const { nonce, tokens, budget, expires } = await request.json();
+    const status = await this.storage.transaction(async transaction => {
+      if (expires <= Date.now()) return 401;
+      const used = (await transaction.get('reserved')) ?? 0;
+      if (await transaction.get('nonce:' + nonce)) return 409;
+      if (tokens > budget - used) return 429;
+      await transaction.put('reserved', used + tokens);
+      await transaction.put('nonce:' + nonce, true);
+      return 200;
+    });
+    if (status === 401) return reply({ error: 'unauthorized' }, status);
+    if (status === 409) return reply({ error: 'reservation_used' }, status);
+    if (status === 429) return reply({ error: 'run_budget_exhausted' }, status);
+    // The record must outlive any GitHub run (maximum lifetime 35 days, including queue time).
+    await this.storage.setAlarm(Date.now() + 36 * 24 * 60 * 60 * 1000);
+    return reply({ authorized: true });
+  }
+
+  async alarm() {
+    await this.storage.deleteAll();
+  }
+}
 
 export class ChatGPTSession {
   constructor(ctx, env) {

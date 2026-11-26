@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import worker, { ChatGPTSession } from '../../ci-oauth/worker.mjs';
+import worker, { ActionsRunBudget, ChatGPTSession } from '../../ci-oauth/worker.mjs';
 
 const URL = 'https://example.com/v1/chatgpt-access';
 const KEY = 'fixture-access-key';
@@ -66,4 +66,111 @@ test('a temporary exchange failure preserves the current grant only while it is 
   assert.equal(expired.status, 503);
   assert.equal(expired.headers.get('X-ChatGPT-OAuth-Status'), 'exchange_transport');
   assert.deepEqual(await expired.json(), { error: 'chatgpt_authorization_unavailable' });
+});
+
+function budgetObject() {
+  const state = storage();
+  let pending = Promise.resolve();
+  return new ActionsRunBudget({ storage: {
+    async setAlarm() {},
+    transaction(fn) {
+      const next = pending.then(() => fn(state));
+      pending = next.catch(() => {});
+      return next;
+    },
+  } });
+}
+
+test('the broker accepts only a live job on the pinned workflow and shares its run budget', async (t) => {
+  const rsa = { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048,
+    publicExponent: Uint8Array.from([1, 0, 1]), hash: 'SHA-256' };
+  const keys = await crypto.subtle.generateKey(rsa, true, ['verify', 'sign']);
+  const publicKey = await crypto.subtle.exportKey('jwk', keys.publicKey);
+  const signingKey = { ...publicKey, kid: 'fixture-key', use: 'sig' };
+  const repo = 'example/unbrowse-core';
+  const workflow = repo + '/.github/workflows/trusted.yml@refs/heads/staging';
+  const sha = 'a'.repeat(40);
+  const now = Math.floor(Date.now() / 1000);
+  const claims = {
+    iss: 'https://token.actions.githubusercontent.com',
+    aud: 'unbrowse-ci-chatgpt-access',
+    iat: now - 1, nbf: now - 1, exp: now + 299,
+    repository: repo, repository_id: '123', repository_owner_id: '456',
+    workflow_ref: repo + '/.github/workflows/untrusted.yml@refs/pull/10/merge',
+    workflow_sha: 'b'.repeat(40),
+    job_workflow_ref: workflow, job_workflow_sha: sha,
+    event_name: 'pull_request',
+    run_id: '789', run_attempt: '1', check_run_id: '100', jti: 'entry-one',
+  };
+  const policy = JSON.stringify({
+    repository: repo, repository_id: '123', owner_id: '456',
+    workflows: [{ ref: workflow, sha, events: ['pull_request'], token_budget: 100 }],
+  });
+  async function signed(overrides = {}) {
+    const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+    const parts = encode({ alg: 'RS256', kid: signingKey.kid }) + '.' + encode({ ...claims, ...overrides });
+    const signature = await crypto.subtle.sign(rsa, keys.privateKey, new TextEncoder().encode(parts));
+    return parts + '.' + Buffer.from(signature).toString('base64url');
+  }
+  const exchange = (identity, tokens = 10, jobToken = 'fixture-job') => new Request(URL, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + identity,
+      'X-GitHub-Job-Token': jobToken,
+      'X-Unbrowse-Reserved-Tokens': String(tokens),
+    },
+  });
+
+  let status = 'in_progress';
+  let githubAttempt = 1;
+  const network = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.redirect, 'manual');
+    if (url === claims.iss + '/.well-known/jwks') {
+      assert.equal(options.headers.Authorization, undefined);
+      return Response.json({ keys: [signingKey] });
+    }
+    assert.match(url, new RegExp('/actions/jobs/(100|101)$'));
+    assert.equal(options.headers.Authorization, 'Bearer fixture-job');
+    return Response.json({ id: Number(url.split('/').at(-1)), status, run_id: 789, run_attempt: githubAttempt });
+  });
+  let grants = 0;
+  const budget = budgetObject();
+  const env = {
+    ACTIONS_BROKER_POLICY: policy,
+    CI_ACCESS_KEY: KEY,
+    RUN_BUDGET: { idFromName: id => id, get: id => {
+      assert.equal(id, '789');
+      return { fetch: (url, options) => budget.fetch(new Request(url, options)) };
+    } },
+    SESSION: { idFromName: id => id, get: () => ({ fetch: () => {
+      grants += 1;
+      return Response.json({ access_token: 'fixture-oauth' });
+    } }) },
+  };
+
+  for (const invalid of [{ exp: now - 1 }, { aud: 'wrong' }, { repository_id: '1234' },
+    { job_workflow_sha: 'c'.repeat(40) }, { event_name: 'push' }, { run_id: '../789' }]) {
+    assert.equal((await worker.fetch(exchange(await signed(invalid)), env)).status, 401);
+  }
+  assert.equal((await worker.fetch(request(KEY), env)).status, 401);
+  assert.equal(network.mock.callCount(), 0);
+  const identity = await signed();
+  const [header, body, signature] = identity.split('.');
+  const altered = [header, body, (signature[0] === 'a' ? 'b' : 'a') + signature.slice(1)].join('.');
+  assert.equal((await worker.fetch(exchange(altered), env)).status, 401);
+  assert.equal(network.mock.callCount(), 1);
+
+  const granted = await worker.fetch(exchange(identity, 70), env);
+  assert.deepEqual(await granted.json(), { access_token: 'fixture-oauth' });
+  assert.equal((await worker.fetch(exchange(identity, 5), env)).status, 409);
+  const others = await Promise.all(['two', 'three'].map(async jti =>
+    worker.fetch(exchange(await signed({ jti, check_run_id: '101' }), 20), env)));
+  assert.deepEqual(others.map(r => r.status).sort(), [200, 429]);
+
+  githubAttempt = 2;
+  assert.equal((await worker.fetch(exchange(await signed({ jti: 'old-attempt' }), 1), env)).status, 401);
+  assert.equal((await worker.fetch(exchange(await signed({ jti: 'over-budget', run_attempt: '2' }), 11), env)).status, 429);
+  status = 'completed';
+  assert.equal((await worker.fetch(exchange(await signed({ jti: 'job-ended', run_attempt: '2' }), 1), env)).status, 401);
+  assert.equal(grants, 2);
 });

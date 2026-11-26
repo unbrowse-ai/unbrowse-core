@@ -66,7 +66,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 BILLED_TOKENS_DEFAULT = 2_000_000
 # The repository variable AGENT_MODEL names the same model; a run without it says it fell back here (UNB-248: 23-24 Nov
@@ -395,7 +395,31 @@ def announce(lines: list[str]) -> None:
             f.writelines(f"- agent_cli: {line}\n" for line in lines)
 
 
-def fetch_subscription_access(url: str, key: str) -> str:
+def fetch_actions_identity(url: str, key: str) -> str:
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme != "https" or not parts.hostname or not parts.hostname.endswith(".actions.githubusercontent.com")
+                or parts.port not in (None, 443) or parts.username is not None or parts.fragment):
+            raise ValueError
+        fields = [(name, value) for name, value in parse_qsl(parts.query) if name != "audience"]
+        fields.append(("audience", "unbrowse-ci-chatgpt-access"))
+        connection = http.client.HTTPSConnection(parts.netloc, timeout=40)
+    except ValueError:
+        raise Refused("expected the GitHub Actions identity endpoint") from None
+    try:
+        connection.request("GET", (parts.path or "/") + "?" + urlencode(fields),
+                           headers={"Authorization": "Bearer " + key})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise Refused(f"GitHub Actions identity could not be issued (HTTP {response.status})")
+        return json.loads(response.read(16384))["value"]
+    except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError):
+        raise Refused("GitHub Actions identity could not be retrieved") from None
+    finally:
+        connection.close()
+
+
+def fetch_subscription_access(url: str, key: str, *, job_token: str = "", tokens: int = 1) -> str:
     try:
         parts = urlsplit(url)
         if (parts.scheme != "https" or not parts.hostname or parts.username is not None or
@@ -405,7 +429,10 @@ def fetch_subscription_access(url: str, key: str) -> str:
     except ValueError:
         raise Refused("expected the HTTPS ChatGPT credential endpoint") from None
     try:
-        connection.request("POST", parts.path, headers={"Authorization": "Bearer " + key})
+        headers = {"Authorization": "Bearer " + key}
+        if job_token:
+            headers.update({"X-GitHub-Job-Token": job_token, "X-Unbrowse-Reserved-Tokens": str(tokens)})
+        connection.request("POST", parts.path, headers=headers)
         response = connection.getresponse()
         if response.status != 200:
             raise Refused(f"ChatGPT credentials could not be issued (HTTP {response.status})")
@@ -416,11 +443,19 @@ def fetch_subscription_access(url: str, key: str) -> str:
         connection.close()
 
 
-def subscription_access() -> str:
+def subscription_access(tokens: int = 1) -> str:
     token = os.environ.pop("OPENCODE_CHATGPT_ACCESS_TOKEN", "")
     key = os.environ.pop("OPENCODE_CHATGPT_CREDENTIAL_KEY", "")
+    job_token = os.environ.pop("OPENCODE_CHATGPT_GITHUB_JOB_TOKEN", "")
+    identity_url = os.environ.pop("ACTIONS_ID_TOKEN_REQUEST_URL", "")
+    identity_key = os.environ.pop("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
     url = os.environ.get("OPENCODE_CHATGPT_CREDENTIAL_URL", "")
-    if not token and key and url:
+    if job_token:
+        if not url or not identity_url or not identity_key or tokens < 1:
+            raise Refused("expected a GitHub Actions job identity and a positive model token reservation")
+        identity = fetch_actions_identity(identity_url, identity_key)
+        token = fetch_subscription_access(url, identity, job_token=job_token, tokens=tokens)
+    elif not token and key and url:
         token = fetch_subscription_access(url, key)
     try:
         _, encoded, _ = token.split(".")
@@ -749,7 +784,9 @@ def main(argv: list[str]) -> int:
         return 127
     try:
         if use_subscription:
-            return run_opencode(args, workspace, subscription_access())
+            if os.environ.get("OPENCODE_CHATGPT_GITHUB_JOB_TOKEN") and args["tokens"] is None:
+                args["tokens"] = BILLED_TOKENS_DEFAULT
+            return run_opencode(args, workspace, subscription_access(args["tokens"] if args["tokens"] is not None else 1))
         return run_opencode(args, workspace)
     except Refused as e:
         print(f"::error::agent_cli: refused: {e}", file=sys.stderr)
