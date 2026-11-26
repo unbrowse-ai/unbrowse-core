@@ -300,7 +300,9 @@ def twin_outcome(res, cold):
 
 COLD_ROUTE_RULES = (
     "- If a bot check or CAPTCHA stops you, pass it through the node itself, as an agent using Unbrowse is told to: unbrowse_challenge (look, then click, drag, hold or type as its picture shows) until it no longer asks, then go on. Report a gate only when the node could not pass it. Never get around a paywall or a login.\n"
-    "- If the tool offers a one-call \"run\" or learned-tool path, you may use it. If it offers a browser, use the site's own search, filters and pagination."
+    "- If the tool offers a one-call \"run\" or learned-tool path, you may use it. If it offers a browser, use the site's own search, filters and pagination.\n"
+    '- If a required link appears in a snapshot without a URL, read its href with unbrowse_browse. For example, '
+    'send ["get", "attr", "@e2", "href"] using the actual link reference. Resolve a relative href against the page URL.'
 )
 WARM_ROUTE_RULES = (
     "- Find the route learned by the cold task using unbrowse_search with an empty query to list local routes. "

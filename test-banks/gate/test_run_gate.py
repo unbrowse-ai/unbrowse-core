@@ -601,6 +601,15 @@ class Phases(unittest.TestCase):
         self.assertNotIn("unbrowse_challenge", prompt)
         self.assertNotIn("If it offers a browser", prompt)
 
+    def test_cold_read_explains_how_to_read_a_snapshot_link(self):
+        class A:
+            model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
+        command = '["get", "attr", "@e2", "href"]'
+        cold = " ".join(run_gate.client_argv(A(), TASK, "mcp.json"))
+        warm = " ".join(run_gate.client_argv(A(), dict(TASK, phase="warm", after="cold"), "mcp.json"))
+        self.assertIn(command, cold)
+        self.assertNotIn(command, warm)
+
     def test_a_bot_check_is_passed_through_the_node_before_it_is_a_gate(self):
         # Lewis, 25 Nov 2026: "figure out how to solve the captcha and blockers"; "wire it in". The node's own tool for
         # a check a person could pass by eye is unbrowse_challenge; the slice's agent uses it, as the browse tool tells
