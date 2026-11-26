@@ -1292,6 +1292,14 @@ class RunAgain(Fixture):
         import threading
 
         requests = []
+        malformed_replies = {
+            0: b"null",
+            -1: b"{}",
+            -2: b'{"jsonrpc":"2.0","id":99,"result":null}',
+            -3: b'{"jsonrpc":"2.0","id":-3,"result":null,"error":{"code":1,"message":"error"}}',
+            -4: b'{"jsonrpc":"2.0","id":-4,"error":{"code":"bad","message":"error"}}',
+            -5: b'{"jsonrpc":"2.0","id":-5,"result":1e999}',
+        }
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
@@ -1303,13 +1311,14 @@ class RunAgain(Fixture):
                     return
                 self.send_response(200)
                 if message["method"] == "initialize":
-                    session_id = "bad-session" if message["id"] == 0 else "test-session"
+                    session_id = "bad-session" if message["id"] in malformed_replies else "test-session"
                     self.send_header("Mcp-Session-Id", session_id)
                 self.end_headers()
-                if message["id"] == 0:
-                    self.wfile.write(b"null")
+                if message["id"] in malformed_replies:
+                    self.wfile.write(malformed_replies[message["id"]])
                     return
-                self.wfile.write(json.dumps({"id": message["id"], "result": {"tools": [{"name": "unbrowse_do"}]}}).encode())
+                self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": message["id"],
+                                             "result": {"tools": [{"name": "unbrowse_do"}]}}).encode())
 
             def log_message(self, *_):
                 pass
@@ -1320,8 +1329,9 @@ class RunAgain(Fixture):
             try:
                 nested = "[" * 2000 + "]" * 2000
                 oversized_integer = "9" * 5000
-                messages = ['{"jsonrpc":"2.0","id":0,"method":"initialize"}',
-                            '{"jsonrpc":"2.0","id":1,"method":"initialize"}', "",
+                messages = [json.dumps({"jsonrpc": "2.0", "id": request_id, "method": "initialize"})
+                            for request_id in malformed_replies]
+                messages += ['{"jsonrpc":"2.0","id":1,"method":"initialize"}', "",
                             '{"jsonrpc":"2.0","method":"notifications/initialized"}', "{malformed",
                             '{"jsonrpc":"2.0","method":"ping","params":[NaN]}',
                             nested, oversized_integer, "[]", "{}", '{"method":7}',
@@ -1337,11 +1347,12 @@ class RunAgain(Fixture):
             finally:
                 server.shutdown()
                 worker.join()
-        self.assertEqual(requests, [("/mcp", "Bearer fixture", sid)
-                                    for sid in (None, None, "test-session", "test-session")])
+        invalid_count = len(malformed_replies)
+        sessions = [None] * (invalid_count + 1) + ["test-session", "test-session"]
+        self.assertEqual(requests, [("/mcp", "Bearer fixture", sid) for sid in sessions])
         replies = [json.loads(line) for line in run.stdout.splitlines()]
-        self.assertEqual([reply["id"] for reply in replies], [0, 1] + [None] * 11 + [2])
-        self.assertEqual(replies[0]["error"]["code"], -32001)
+        self.assertEqual([reply["id"] for reply in replies], [*malformed_replies, 1] + [None] * 11 + [2])
+        self.assertEqual([reply["error"]["code"] for reply in replies[:invalid_count]], [-32001] * invalid_count)
         expected = [-32700, -32700]
         for value in (nested, oversized_integer):
             try:
@@ -1350,7 +1361,7 @@ class RunAgain(Fixture):
                 expected.append(-32700)
             else:
                 expected.append(-32600)  # This decoder parsed JSON that is not a request object.
-        self.assertEqual([reply["error"]["code"] for reply in replies[2:-1]], expected + [-32600] * 7)
+        self.assertEqual([reply["error"]["code"] for reply in replies[invalid_count + 1:-1]], expected + [-32600] * 7)
         self.assertEqual(replies[-1]["result"]["tools"], [{"name": "unbrowse_do"}])
 
     def test_historical_mcp_isolates_transport_failures_and_does_not_block_unrelated_requests(self):
@@ -1385,7 +1396,7 @@ class RunAgain(Fixture):
                     quick_arrived.set()
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(json.dumps({"id": message["id"], "result": result}).encode())
+                self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode())
 
             def log_message(self, *_):
                 pass

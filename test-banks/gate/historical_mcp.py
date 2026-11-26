@@ -18,6 +18,17 @@ def reject_constant(value):
     raise ValueError(f"{value} is not a JSON value")
 
 
+def finite_float(value):
+    number = float(value)
+    if not isfinite(number):
+        raise ValueError("number is outside the finite float range")
+    return number
+
+
+def read_json(value):
+    return json.loads(value, parse_constant=reject_constant, parse_float=finite_float)
+
+
 def valid_request(message):
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
         return False
@@ -26,8 +37,19 @@ def valid_request(message):
     if "params" in message and not isinstance(message["params"], (dict, list)):
         return False
     request_id = message.get("id")
-    return (request_id is None or type(request_id) in (str, int)
-            or (type(request_id) is float and isfinite(request_id)))
+    return request_id is None or type(request_id) in (str, int, float)
+
+
+def valid_reply(answer, request_id):
+    if not isinstance(answer, dict) or answer.get("jsonrpc") != "2.0" or "id" not in answer:
+        return False
+    if type(answer["id"]) is bool or answer["id"] != request_id:
+        return False
+    if "result" in answer:
+        return "error" not in answer
+    error = answer.get("error")
+    return (isinstance(error, dict) and type(error.get("code")) is int
+            and isinstance(error.get("message"), str))
 
 
 def forward(url, headers, line, message, output_lock):
@@ -43,10 +65,11 @@ def forward(url, headers, line, message, output_lock):
         response = conn.getresponse()
         body = response.read()
         if response.status == 200:
-            answer = json.loads(body)
-            if not isinstance(answer, dict):
-                raise ValueError("MCP reply is not an object")
-            session = response.getheader("mcp-session-id")
+            answer = read_json(body)
+            if not valid_reply(answer, message["id"]):
+                raise ValueError("MCP reply has an invalid response envelope")
+            if "result" in answer:
+                session = response.getheader("mcp-session-id")
         else:
             problem = f"HTTP {response.status}"
     except (OSError, http.client.HTTPException):
@@ -77,7 +100,7 @@ def main():
             if not line.strip():
                 continue
             try:
-                message = json.loads(line, parse_constant=reject_constant)
+                message = read_json(line)
             except (ValueError, RecursionError):
                 send(output_lock, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "not JSON"}})
                 continue
