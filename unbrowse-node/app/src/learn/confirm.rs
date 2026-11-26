@@ -506,47 +506,50 @@ pub(crate) fn records_place(v: &serde_json::Value, words: &[String]) -> Option<S
     // its own record: the whole. A title alone is the page's, not a record.
     let fields = v.as_object().map_or(0, |o| o.values().filter(|x| x.is_string() || x.is_number() || x.is_boolean()).count());
     let whole = || (fields >= 2 && words.iter().any(|w| said_lines(v, &[]).iter().any(|l| l.contains(w.as_str())))).then(|| WHOLE.to_string());
-    best_record_list(v, &words, |_, _, _| true).or_else(whole)
+    best_record_list(v, &words, |_, _, _| Some(0)).or_else(whole)
 }
 
-fn best_record_list(v: &serde_json::Value, words: &[String], mut qualifies: impl FnMut(&serde_json::Value, &[String], usize) -> bool) -> Option<String> {
-    let mut best: Option<(usize, String)> = None;
-    fn walk(v: &serde_json::Value, at: &mut Vec<String>, words: &[String], best: &mut Option<(usize, String)>,
-            qualifies: &mut impl FnMut(&serde_json::Value, &[String], usize) -> bool) {
+fn best_record_list(v: &serde_json::Value, words: &[String], mut coverage: impl FnMut(&serde_json::Value, &[String], usize) -> Option<usize>) -> Option<String> {
+    fn walk(v: &serde_json::Value, at: &mut Vec<String>, words: &[String], best: &mut Option<((usize, usize), String)>,
+            coverage: &mut impl FnMut(&serde_json::Value, &[String], usize) -> Option<usize>) {
         match v {
             serde_json::Value::Array(a) => {
                 let naming = a.iter().filter(|row| names_one(row, words)).count();
-                if naming >= 2 && best.as_ref().is_none_or(|(n, _)| naming > *n) && qualifies(v, at, naming) {
-                    *best = Some((naming, at.join("/")));
+                let rank = (naming >= 2).then(|| coverage(v, at, naming)).flatten().map(|fields| (fields, naming));
+                if let Some(rank) = rank.filter(|rank| best.as_ref().is_none_or(|(old, _)| rank > old)) {
+                    *best = Some((rank, at.join("/")));
                 }
                 at.push("[]".into());
                 for x in a {
-                    walk(x, at, words, best, qualifies);
+                    walk(x, at, words, best, coverage);
                 }
                 at.pop();
             }
             serde_json::Value::Object(o) => {
                 for (k, x) in o {
                     at.push(key_name(k).to_string());
-                    walk(x, at, words, best, qualifies);
+                    walk(x, at, words, best, coverage);
                     at.pop();
                 }
             }
             _ => {}
         }
     }
-    walk(v, &mut Vec::new(), words, &mut best, &mut qualifies);
+    let mut best = None;
+    walk(v, &mut Vec::new(), words, &mut best, &mut coverage);
     best.map(|(_, place)| place)
 }
 
 /// A cold search document identifies its result list by stable keys, records that name the search value, and the
 /// fields those records have to carry. A longer list of suggestions can mention the value without answering the goal.
-pub(crate) fn observed_search_list(data: &serde_json::Value, term: &str, answers: impl Fn(&serde_json::Value) -> bool) -> Option<String> {
+pub(crate) fn observed_search_list(data: &serde_json::Value, term: &str, coverage: impl Fn(&serde_json::Value) -> Option<usize>) -> Option<String> {
     let words = [term.to_lowercase()];
     best_record_list(data, &words, |list, path, named| {
-        named >= 3 && list.as_array().is_some_and(|rows| named * 2 >= rows.len())
-            && stable_list_at(data, &path.join("/")).is_some_and(|recorded| std::ptr::eq(recorded, list))
-            && answers(list)
+        if named < 3 || list.as_array().is_none_or(|rows| named * 2 < rows.len())
+            || stable_list_at(data, &path.join("/")).is_none_or(|recorded| !std::ptr::eq(recorded, list)) {
+            return None;
+        }
+        coverage(list)
     })
 }
 

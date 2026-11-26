@@ -4534,6 +4534,16 @@ fn a_second_ask_of_the_same_page_joins_the_walk_in_flight() {
     assert_ne!(again["ask"], first["ask"]);
     let (other, _) = do_over_mcp(&rt, &node, &headers, 4, json!({ "goal": "count the items", "url": page, "wait_ms": 3000 }));
     assert_eq!((other["outcome"].as_str(), slow.started.load(std::sync::atomic::Ordering::SeqCst)), (Some("answered"), 3), "another goal is work of its own");
+    let (auto, never) = rt.block_on(async {
+        let auto = tokio::spawn(call(5, args.clone()));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut strict = args.clone();
+        strict["browser"] = json!("never");
+        let never = call(6, strict).await;
+        (auto.await.unwrap(), never)
+    });
+    assert_ne!(auto["ask"], never["ask"], "a replay-only request cannot collect an auto request's work");
+    assert_eq!(slow.started.load(std::sync::atomic::Ordering::SeqCst), 5);
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -5265,6 +5275,8 @@ fn an_empty_document_reply_uses_the_exact_page_and_keeps_owner_values_private() 
     route.graph.steps[0].url = format!("http://127.0.0.1:{port}/find/{{q}}/");
     assert!(goal::calls_the_page_itself(&route, &format!("http://127.0.0.1:{port}/find/desk")));
     assert!(!goal::calls_the_page_itself(&route, &format!("http://127.0.0.1:{port}/find//desk")));
+    route.heard.document_records = false;
+    assert!(goal::calls_the_page_itself(&route, &format!("http://127.0.0.1:{port}/find/desk")));
     route.root.push('/');
     assert!(!goal::calls_the_page_itself(&route, &format!("http://127.0.0.1:{port}/find/desk")));
 }
@@ -5292,18 +5304,34 @@ fn a_direct_document_call_preserves_the_learned_querys_completed_empty_result() 
     let mut saved = a_lamps_route_on("saved-items-empty", port);
     saved.what = "read my saved items".into();
     saved.root = format!("http://127.0.0.1:{port}/list");
+    saved.path = "/list".into();
     saved.graph.steps[0].url = saved.root.clone();
     saved.graph.steps[0].fields.clear();
     saved.inputs.clear();
     saved.heard.records_at = Some("results".into());
     store::save_route(&saved).unwrap();
     let empty = rt.block_on(call::with_the_browser_shut(true, call::do_call_when_settled(
-        &node, &agent, saved.id, Default::default(), vec![]))).unwrap();
+        &node, &agent, saved.id.clone(), Default::default(), vec![]))).unwrap();
     assert_eq!(empty["ok"], true, "{empty}");
     assert_eq!(empty["browser"], false);
     assert_eq!(empty["records"], 0);
     assert_eq!(empty["outcome"], "answered_empty");
     assert_eq!(empty["data"]["results"], json!([]));
+    let ask = DoBody { goal: saved.what, url: saved.root, browser: "never".into(), inputs: HashMap::new(),
+        session: String::new(), fields: Vec::new(), many: false, budget_usdc: None };
+    let empty = rt.block_on(goal::do_goal_said(&node, &agent, ask)).unwrap();
+    assert_eq!(empty["outcome"], "answered_empty", "{empty}");
+    assert_eq!(empty["result"]["browser"], false);
+
+    let mut search = a_lamps_route_on("empty-search-shell", port);
+    search.root = format!("http://127.0.0.1:{port}/find?q=lamps");
+    search.graph.steps[0].url = format!("http://127.0.0.1:{port}/find?q={{q}}");
+    search.heard.records_at = Some("results".into());
+    search.heard.document_records = true;
+    store::save_route(&search).unwrap();
+    let shell = rt.block_on(call::with_the_browser_shut(true, call::do_call_when_settled(
+        &node, &agent, search.id, Default::default(), vec![]))).unwrap();
+    assert_eq!(shell["ok"], false, "a bound search must show that the query completed: {shell}");
     let _ = std::fs::remove_dir_all(&home);
 }
 

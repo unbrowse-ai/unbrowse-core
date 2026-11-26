@@ -139,9 +139,6 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
             if let Some(mut empty) = whole.as_ref().and_then(|answer| goal::empty_page_reply(reply, &route, &ask, &answer.data, &fields, Some(goal::MISSING_RECORDS))) {
                 *reply = empty["result"].take();
                 crate::outcome::Said::new(crate::outcome::Outcome::AnsweredEmpty, "call.empty_page_search").put(reply);
-            } else if whole.as_ref().is_some_and(|answer| goal::explicit_unchanged_empty(&route, &asked, &answer.data)) {
-                reply["records"] = json!(0);
-                crate::outcome::Said::new(crate::outcome::Outcome::AnsweredEmpty, "call.empty_witnessed_list").put(reply);
             } else {
                 reply["ok"] = json!(false);
                 reply["error"] = json!(goal::MISSING_RECORDS);

@@ -238,7 +238,10 @@ pub fn holding_with_rendered_links<'a>(answer: &Value, links: &'a [Value], field
                 let mut labels = Vec::new();
                 record_labels(record, 0, &mut labels);
                 let mut matching = anchors.iter().filter(|(anchor, _, _)| labels.iter().any(|label| {
-                    anchor == label || anchor.strip_prefix(label.as_str()).is_some_and(|rest| rest.starts_with(' '))
+                    anchor.match_indices(label.as_str()).any(|(start, sound)| {
+                        (start == 0 || anchor[..start].ends_with(' '))
+                            && (start + sound.len() == anchor.len() || anchor[start + sound.len()..].starts_with(' '))
+                    })
                 }));
                 if let Some((_, _, anchor)) = matching.next().filter(|(_, address, _)| matching.next().is_none() && used.insert(*address)) {
                     read.link = true;
@@ -804,7 +807,7 @@ mod tests {
             "price": "$36"
         })).collect::<Vec<_>>()});
         let anchors: Vec<_> = (0..5).map(|i| serde_json::json!({
-            "text": format!("Meadow Room {i} $36"), "url": format!("/property/{i}")
+            "text": format!("Top rated Meadow Room {i} $36"), "url": format!("/property/{i}")
         })).collect();
         assert!(holding_with_rendered_links(&answer, &anchors, &fields(goal), &[], goal).is_some());
         let duplicate_address: Vec<_> = anchors.iter().cloned().map(|mut anchor| {
@@ -817,6 +820,10 @@ mod tests {
             anchor
         })).collect();
         assert!(holding_with_rendered_links(&answer, &ambiguous, &fields(goal), &[], goal).is_none());
+        let partial: Vec<_> = (0..5).map(|i| serde_json::json!({
+            "text": format!("Top rated Meadow Room {i}0 $36"), "url": format!("/property/{i}0")
+        })).collect();
+        assert!(holding_with_rendered_links(&answer, &partial, &fields(goal), &[], goal).is_none());
         assert!(holding_with_rendered_links(&answer, &anchors, &fields("name and price"), &[], "name and price").is_none());
     }
 
