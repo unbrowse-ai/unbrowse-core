@@ -31,6 +31,11 @@ scored). A credential's refusal (`usage limit reached`, a spent balance, a refus
 task is `infra`, and `run` stops at the first one naming it, so a spent window costs one ask instead of every task behind
 it (26 Nov 2026: run 45750120438 filed 1,970 task errors whose every ask was the same refusal).
 
+A **rate limit** (`429`, `too many requests`, `overloaded`) is the one refusal a wait fixes, so the ask is waited out and
+asked again, each wait twice the last to a 300 s cap: `GATE_RETRY_TRIES` (default 4) and `GATE_RETRY_BASE_S` (default 5)
+set it. An ask still limited after every wait is `infra` — a rerun retries it — and the run goes on, because one lane's
+congestion is not the next lane's verdict.
+
 Where it runs:
 
 - `.github/workflows/gate-bank.yml`: the slice on every push to staging and main (called by QA, `qa.yml`, so its verdict

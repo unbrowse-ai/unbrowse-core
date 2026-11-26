@@ -33,6 +33,14 @@ FAKE = textwrap.dedent(r'''
         sc = json.loads(os.environ["FAKE_CLIENT"])
         if "This warm task" in prompt and "warm_tool_text" in sc:
             sc["tool_text"] = sc["warm_tool_text"]
+        limit = sc.get("rate_limited_first") or 0
+        if limit:
+            count = os.environ["FAKE_COUNT"]
+            n = int(open(count).read()) if os.path.exists(count) else 0
+            open(count, "w").write(str(n + 1))
+            if n < limit:
+                print("429 Too Many Requests: try again in 1s", file=sys.stderr)
+                sys.exit(1)
         if sc.get("tool_text") is not None:
             say({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1",
                  "name": sc.get("tool", "mcp__unbrowse__unbrowse_do"), "input": {"url": "https://example.com"}}]}})
@@ -138,6 +146,34 @@ class Runner(Fixture):
         # A page's words are in a tool reply; only a client that gave no answer at all is read for a refusal.
         res = self.run_bank({"tool_text": "401 Unauthorized", "final": "I ran out of turns"})
         self.assertEqual(res["u6:t1"]["outcome"], "error")
+
+    def test_a_rate_limited_ask_is_waited_out_and_asked_again(self):
+        # A per-minute window is the provider asking for time, not a verdict: the same ask comes back with an answer.
+        os.environ.update(FAKE_COUNT=str(self.log.parent / "count"), GATE_RETRY_BASE_S="0")
+        self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("FAKE_COUNT", "GATE_RETRY_BASE_S")])
+        res = self.run_bank({"tool_text": "rows", "answer": ANSWERED, "rate_limited_first": 1})
+        self.assertEqual(res["u6:t1"]["outcome"], "right")
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 2, "the limited ask was not asked again")
+
+    def test_an_ask_still_rate_limited_after_every_wait_is_rerun_not_errored_or_stopped(self):
+        # Waited out and still limited: `infra` (a rerun retries it), and the next task is still asked — one lane's
+        # congestion is not the next lane's.
+        os.environ.update(FAKE_COUNT=str(self.log.parent / "count"), GATE_RETRY_BASE_S="0", GATE_RETRY_TRIES="2")
+        self.addCleanup(lambda: [os.environ.pop(k, None)
+                                 for k in ("FAKE_COUNT", "GATE_RETRY_BASE_S", "GATE_RETRY_TRIES")])
+        res = self.run_bank({"tool_text": "rows", "rate_limited_first": 99}, ids="u6:t1,u6:t2")
+        self.assertEqual(res["u6:t1"]["outcome"], "infra")
+        self.assertTrue(res["u6:t1"]["fail_reason"].startswith("rate_limited: "), res["u6:t1"]["fail_reason"])
+        self.assertEqual(res["u6:t2"]["outcome"], "infra")
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 4, "the waits or the second task did not run")
+
+    def test_a_spent_usage_window_is_not_waited_for(self):
+        # "usage limit reached" is not a rate limit: no wait brings the window back, so it is asked once.
+        os.environ.update(FAKE_COUNT=str(self.log.parent / "count"), GATE_RETRY_BASE_S="0")
+        self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("FAKE_COUNT", "GATE_RETRY_BASE_S")])
+        with self.assertRaises(SystemExit):
+            self.run_bank({"tool_text": "rows", "final": "opencode: ChatGPT usage limit reached"})
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 1)
 
     def test_a_judge_without_a_verdict_is_rerun_not_scored(self):
         res = self.run_bank({"tool_text": "rows", "answer": ANSWERED}, "I think it is fine")
