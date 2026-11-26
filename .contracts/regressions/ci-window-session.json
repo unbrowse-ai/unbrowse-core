@@ -1,0 +1,9 @@
+{
+  "claim": "Agent QA stays in one native window across onboarding and reports missing controls as errors",
+  "test": [
+    "python3",
+    "-I",
+    ".github/qa/test_qa_tools.py",
+    "Window"
+  ]
+}

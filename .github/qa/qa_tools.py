@@ -21,9 +21,8 @@ Environment (set in the MCP config the workflow writes): QA_PROGRAMS (folder wit
 write to), QA_FIXTURES, QA_CHROME, UNBROWSE_HOME, UNBROWSE_NODE, UNBROWSE_AGENT_TOKEN.
 
 The window never comes in front of anyone and nothing reads the screen: it runs hidden, and each picture is drawn by the
-window itself (nanoui's --nanoui-snapshot: the window program runs on this node, does the steps so far as a person does
-them, and draws its window to a PNG). So on a person's own Mac QA needs no screen-recording or accessibility
-permission, never pictures their screen and never presses a key in their apps.
+window itself. The window keeps its view between tool calls, and draws it offscreen to PNG. On a person's own Mac,
+QA needs no screen-recording or accessibility permission and keeps its input inside that window.
 Standard library only; run with python3 -I.
 """
 
@@ -31,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import select
 import signal
 import subprocess
 import sys
@@ -44,7 +44,8 @@ WORK = Path(ENV.get("QA_WORK", "qa-work"))
 FIXTURES = Path(ENV.get("QA_FIXTURES", Path(__file__).resolve().parent / "fixtures"))
 PNG = b"\x89PNG\r\n\x1a\n"
 LOCK = threading.Lock()
-STATE = {"seq": 0, "window": None, "script": []}
+STATE = {"seq": 0, "window": None}
+WINDOW_IO = threading.RLock()
 
 # What QA's terminal runs: program -> {command: rule}. A rule is a function of the words after the command that says
 # what is wrong with them, or None. Anything not here is refused, naming what is.
@@ -257,9 +258,7 @@ def window_program():
     return program if program and Path(program).is_file() else None
 
 
-# A step of the window's own test script (nanoui's --nanoui-script): what a person does in it, one at a time.
 KEYS = {"escape", "enter", "tab", "up", "down", "left", "right", "home", "end", "page_up", "page_down", "backspace"}
-MAX_STEPS = 40
 
 
 def step_of(args):
@@ -269,30 +268,9 @@ def step_of(args):
         keys = str(args.get("keys") or "").strip().lower()
         return (f"key:{keys}", None) if keys in KEYS else (None, f"refused: {keys!r} isn't a key here ({', '.join(sorted(KEYS))})")
     text = str(args.get("text") or "")
-    if not text or len(text) > 200 or ";" in text or "\n" in text:
+    if not text or len(text) > 200 or ";" in text or "\n" in text or "\r" in text:
         return None, f"refused: {action} takes text, one line under 200 characters, without ';'"
     return f"{action}:{text}", None
-
-
-# The window's sidebar (unbrowse-node/window/src/app.zig screen_labels): a click on one only changes which screen shows.
-SCREENS = {"Node", "Live", "Browser", "My routes", "Money", "Vault", "Agents", "Activity", "Leaderboard", "Settings"}
-
-
-def replay(script):
-    """The steps so far, to do again from where the window opens: a sidebar click whose screen the next step leaves for
-    another sidebar screen is dropped with its wait, so walking every screen doesn't make each later picture wait for
-    the whole walk (check 27's ask was over before its picture was drawn, QA 44912147606)."""
-    steps, out = list(script), []
-    for i, step in enumerate(steps):
-        if step.startswith("live:") and out and out[-1] is None:
-            continue
-        if step.startswith("click:") and step[6:] in SCREENS:
-            rest = [s for s in steps[i + 1:] if not s.startswith("live:")]
-            if rest and rest[0].startswith("click:") and rest[0][6:] in SCREENS:
-                out.append(None)
-                continue
-        out.append(step)
-    return [s for s in out if s is not None]
 
 
 def render(target, script, wait):
@@ -324,32 +302,70 @@ def window_alive():
     return proc is not None and proc.poll() is None
 
 
+def draw_window(target, script, wait, expected_window=None):
+    path = str(target.resolve())
+    if any(separator in path for separator in ("\t", "\r", "\n")):
+        return "the picture path must be on one line and contain no tab"
+    with WINDOW_IO:
+        proc = STATE["window"]
+        if not window_alive() or (expected_window is not None and proc is not expected_window):
+            return "the window is closed"
+        try:
+            proc.stdin.write(f"{path}\t{script}\n")
+            proc.stdin.flush()
+            if not select.select([proc.stdout], [], [], wait + 30)[0]:
+                stop_window()
+                return "the window didn't draw in time"
+            answer = proc.stdout.readline().strip()
+        except OSError as error:
+            return f"the window connection failed: {error}"
+        if answer != "ok":
+            return answer or "the window exited before drawing; see window.log"
+        if not is_png(target) or target.stat().st_size <= 10000:
+            return "the window returned an incomplete picture"
+    return None
+
+
+def stop_window():
+    proc = STATE["window"]
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=20)
+    with WINDOW_IO:
+        if STATE["window"] is proc:
+            proc.stdin.close()
+            proc.stdout.close()
+            STATE["window"] = None
+
+
 def window(args):
     action = args.get("action")
     label = re.sub(r"[^A-Za-z0-9-]+", "-", str(args.get("name") or action or "window"))[:40]
-    wait = min(float(args.get("wait_s") or 4), 60)
+    wait = min(max(float(args.get("wait_s") or 2), 0), 60)
     if action == "open":
         if window_alive():
             return True, "the window is already open"
         program = window_program()
         if not program:
             return True, f"the window isn't built on this runner ({ENV.get('QA_WINDOW')})"
-        # The window open on this node, as the owner keeps it open: watching the node's events, so an agent's ask
-        # reaches it. Hidden: on a person's own Mac nothing comes in front of them. Pictures are drawn apart (render).
-        log = open(SHOTS.parent / "window.log", "ab")
-        STATE["window"] = subprocess.Popen([program, "--nanoui-hidden"], env={**child_env(), "HOME": str(owner_home())},
-                                           stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)  # fmt: skip
-        STATE["script"] = []
-        time.sleep(min(float(args.get("wait_s") or 8), 60))
-        if not window_alive():
-            return True, f"the window exited (code {STATE['window'].returncode}); see window.log"
-        return shot(label, "window open", wait)
+        stop_window()
+        with open(SHOTS.parent / "window.log", "ab") as log:
+            STATE["window"] = subprocess.Popen(
+                [program, "--nanoui-hidden", "--qa-window-session"],
+                env={**child_env(), "HOME": str(owner_home())}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=log, text=True, start_new_session=True,
+            )
+        return shot(label, "window open", max(wait, 3))
     if action == "close":
-        STATE["script"] = []
         if not window_alive():
+            stop_window()
             return False, "no window was open"
-        os.killpg(STATE["window"].pid, signal.SIGTERM)
-        STATE["window"].wait(timeout=20)
+        stop_window()
         return False, "the window is closed"
     if action in ("click", "key", "type"):
         if not window_alive():
@@ -357,54 +373,31 @@ def window(args):
         step, why = step_of(args)
         if why:
             return True, why
-        script = STATE.setdefault("script", [])
-        if len(script) >= MAX_STEPS:
-            return True, f"refused: {MAX_STEPS} steps in one window; close it and open it again"
         n, target = step_file(f"window-{label}")
-        why = render(target, replay([*script, step, "live:2"]), wait)
-        fresh = False
-        if why and script:
-            # Each picture is a new run of the window from where it opens, the steps so far done again. A step that
-            # changed the node (Open my node on the terms) is gone from where it opens now: the new step alone, then.
-            fresh = render(target, [step, "live:2"], wait) is None
-        log_step({"n": n, "tool": "window", "action": f"{action} {step.split(':', 1)[1]}", "name": label, "alive": window_alive(), "picture": target.name if fresh or not why else None})
-        if why and not fresh:
-            return True, f"{action} didn't happen: {why}"
-        if fresh:
-            script.clear()
-        script.extend([step, "live:2"])
-        return False, f"done: {step}" + (" (from the window as it opens now: the earlier steps changed the node)" if fresh else "") + f"; picture: {target}"
+        why = draw_window(target, f"{step};live:{wait:g}", wait)
+        log_step({"n": n, "tool": "window", "action": f"{action} {step.split(':', 1)[1]}", "name": label,
+                  "alive": window_alive(), "picture": None if why else target.name})
+        return (True, f"{action} failed: {why}") if why else (False, f"done: {step}; picture: {target}")
     if action == "shot":
         after = min(float(args.get("after_s") or 0), 120)
         if after > 0:
-            # Drawn `after` seconds from now by a window that opens now and watches the node all along, so what reaches
-            # it meanwhile (an agent's ask: a note naming the agent and the site, a count by Browser) is in the picture.
-            # The steps so far are not done again: done again they took longer than the ask lasted, and when one no
-            # longer applied the window started over later still (check 27, PR #792's run 44921378042).
             n, target = step_file(f"window-{label}")
+            expected_window = STATE["window"]
+
             def later():
-                why = render(target, [f"live:{max(after - 3, 1):g}"], 0)
-                log_step({"n": n, "tool": "window", "action": "shot", "name": label, "alive": window_alive(), "picture": None if why else target.name, "why": why})
+                why = draw_window(target, f"live:{after:g}", after, expected_window)
+                log_step({"n": n, "tool": "window", "action": "shot", "name": label, "alive": window_alive(),
+                          "picture": None if why else target.name, "why": why})
+
             threading.Thread(target=later, daemon=True).start()
             return False, f"the window will be pictured in {after:g} s, at {target}: carry on, then read that path's name in your note"
         return shot(label, "now", wait)
     return True, "action is open, click, key, type, shot or close"
 
 
-def picture_now(target, script, wait):
-    """The window as it is now: the steps so far done again, or, when they no longer apply (a step changed the node),
-    the window as it opens now, and the steps so far are dropped."""
-    why = render(target, replay(script), wait)
-    tail = [s for s in script[-1:] if s.startswith("live:")]
-    if why and script and render(target, tail, wait) is None:
-        STATE["script"] = []
-        return None
-    return why
-
-
 def shot(label, what, wait):
     n, target = step_file(f"window-{label}")
-    why = picture_now(target, list(STATE.get("script") or []), wait)
+    why = draw_window(target, f"live:{wait:g}", wait)
     log_step({"n": n, "tool": "window", "action": what, "name": label, "alive": window_alive(), "picture": None if why else target.name})
     if why:
         return True, f"the window couldn't be pictured ({what}): {why}; the window is {'open' if window_alive() else 'not open'}"
@@ -454,8 +447,7 @@ def main():
         if reply is not None:
             sys.stdout.write(json.dumps(reply) + "\n")
             sys.stdout.flush()
-    if window_alive():
-        os.killpg(STATE["window"].pid, signal.SIGTERM)
+    stop_window()
 
 
 if __name__ == "__main__":
