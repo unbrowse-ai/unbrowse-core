@@ -1064,8 +1064,8 @@ def main(argv: list[str]) -> int:
             if not console_key or not shutil.which("opencode"):
                 print(f"::error::agent_cli: Codex could not start: {error}", file=sys.stderr, flush=True)
                 return 2
-            print(f"::warning::agent_cli: Codex could not start: {error}", file=sys.stderr, flush=True)
-            return run_opencode(args, os.getcwd(), console_key=console_key, fallback_reason="Codex was unavailable before work began")
+            reason = f"Codex was unavailable before work began ({error})"
+            return run_opencode(args, os.getcwd(), console_key=console_key, fallback_reason=reason)
     use_subscription = (os.environ.get("AGENT_AUTH") or "").casefold() == "chatgpt"
     console_key = ""
     if use_subscription:
