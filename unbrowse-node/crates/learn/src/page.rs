@@ -307,9 +307,13 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&
         Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => state,
         _ => return (page, true),
     };
-    let rendered_links = page.get_mut("links").filter(|links| links.as_array().is_some_and(|links| !links.is_empty()));
+    let rendered_links = page.get_mut("links").and_then(Value::as_array_mut).filter(|links| !links.is_empty());
     if let (Some(object), Some(links)) = (state.as_object_mut(), rendered_links) {
-        object.entry("links").or_insert_with(|| links.take());
+        object.entry("links").or_insert_with(|| {
+            let mut seen = std::collections::HashSet::new();
+            links.retain(|link| link["url"].as_str().is_some_and(|url| seen.insert(url.to_owned())));
+            Value::Array(std::mem::take(links))
+        });
     }
     (state, false)
 }
@@ -724,7 +728,8 @@ mod tests {
     fn a_page_answer_keeps_links_alongside_its_embedded_state() {
         let html = r#"<html><head><title>Packages</title></head><body>
             <nav><a href="/login">Sign in</a></nav>
-            <main><a href="/packages/playwright">playwright</a></main>
+            <main><a href="/packages/playwright">playwright</a><a href="/packages/playwright">Read more</a>
+                <a href="/packages/playwright?tab=versions">Versions</a></main>
             <script type="application/json">{"items":[{"name":"playwright","version":"1.56.0"}]}</script>
             </body></html>"#;
         let base = url::Url::parse("https://www.example.com/search?q=playwright").unwrap();
@@ -732,7 +737,10 @@ mod tests {
         let (replayed, is_page) = answer_like(html, &base, Some(&shape), &["playwright"]);
         assert!(!is_page);
         assert_eq!(replayed["items"], shape["items"]);
-        assert_eq!(replayed["links"], json!([{ "text": "playwright", "url": "https://www.example.com/packages/playwright" }]));
+        assert_eq!(replayed["links"], json!([
+            { "text": "playwright", "url": "https://www.example.com/packages/playwright" },
+            { "text": "Versions", "url": "https://www.example.com/packages/playwright?tab=versions" }
+        ]));
 
         let html = html.replace(r#"{"items":"#, r#"{"links":["/packages/docs"],"items":"#);
         let (replayed, _) = answer_like(&html, &base, Some(&shape), &["playwright"]);
