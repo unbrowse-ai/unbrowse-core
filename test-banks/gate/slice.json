@@ -23,7 +23,7 @@
   "phases:parabank#authed"
  ],
  "reference": {
-  "build": "staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet); the phase tasks: staging 804627cd (25 Nov 2026, debug), driven by hand one site at a time, the data read: booking.com cold learned with the browser (Tokyo hotels with yen prices), its warm twin called the same route with no browser (Osaka hotels with prices); Lazada's warm twin met its punish page (set aside); IMDb and Hacker News: PR #927 f73e0194b, QA runs 45459644193 and 45459913864, right in both. The Expand Testing Notes authenticated case was right in PR gate run 45741959787. Ticketmaster's warm twin returned the site's ordered events from the cold route by ID, with browser false, on the 885eb4fce PR build driven through MCP on 26 Nov 2026. Carousell's warm iPad mini search returned the site's listings, prices and links from the cold Nintendo Switch route with browser false on the 779f60e5d build from PR agent checks 45748554390, driven through MCP on 26 Nov 2026. Automation Exercise signup visibly showed the fresh test username in the header on the same build driven through MCP on 26 Nov 2026. Remaining new tasks have no reference verdict yet.",
+  "build": "staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet); the phase tasks: staging 804627cd (25 Nov 2026, debug), driven by hand one site at a time, the data read: booking.com cold learned with the browser (Tokyo hotels with yen prices), its warm twin called the same route with no browser (Osaka hotels with prices); Lazada's warm twin met its punish page (set aside); IMDb and Hacker News: PR #927 f73e0194b, QA runs 45459644193 and 45459913864, right in both. The Expand Testing Notes authenticated case was right in PR gate run 45741959787. Ticketmaster's warm twin returned the site's ordered events from the cold route by ID, with browser false, on the 885eb4fce PR build driven through MCP on 26 Nov 2026. Carousell's warm iPad mini search returned the site's listings, prices and links from the cold Nintendo Switch route with browser false on the 779f60e5d build from PR agent checks 45748554390, driven through MCP on 26 Nov 2026. Automation Exercise signup visibly showed the fresh test username in the header on the same build driven through MCP on 26 Nov 2026. ParaBank confirmed creation, signed in under the newly registered synthetic name, and showed an account number and balance in Accounts Overview on the same build driven through MCP on 26 Nov 2026. The no-results task has no reference verdict yet.",
   "verdicts": {
    "u6:customs-broker-1": "right",
    "lundy:pypi.org": "right",
@@ -44,7 +44,7 @@
    "steve:hn-second-search": "right",
    "phases:automation-exercise#authed": "right",
    "phases:expandtesting-notes#authed": "right",
-   "phases:parabank#authed": "new"
+   "phases:parabank#authed": "right"
   }
  }
 }
