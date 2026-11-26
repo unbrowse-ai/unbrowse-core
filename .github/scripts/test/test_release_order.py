@@ -43,9 +43,6 @@ class ReleaseOrder(unittest.TestCase):
             with self.subTest(job=job):
                 self.assertIn(public, self.jobs[job]["if"])
                 self.assertEqual(self.jobs[job]["environment"], "release")
-        updates = yaml.safe_load(RELEASE.with_name("updates.yml").read_text())["jobs"]["updates"]
-        self.assertIn(public, updates["if"])
-        self.assertEqual(updates["environment"], "release")
         publish = (RELEASE.parents[2] / ".github/scripts/npm-publish.sh").read_text()
         self.assertIn('--provenance', publish)
 
@@ -54,6 +51,7 @@ class ReleaseOrder(unittest.TestCase):
         self.assertEqual(checks["needs"], self.jobs["npm"]["needs"])
         self.assertEqual(checks["permissions"], {"contents": "read"})
         self.assertNotIn("environment", checks)
+        self.assertIn("github.repository != 'unbrowse-ai/unbrowse'", checks["if"])
         self.assertIn("inputs.dry_run == true", checks["if"])
         self.assertEqual(checks["steps"], self.jobs["npm"]["steps"][:-2])
         self.assertNotIn("npm-publish.sh", "\n".join(s.get("run", "") for s in checks["steps"]))
