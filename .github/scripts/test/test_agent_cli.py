@@ -321,6 +321,8 @@ for line in sys.stdin:
                     self.assertEqual(sum(event["type"] == "system" for event in stream), 1)
                     self.assertEqual(stream[-1]["agent_cli"]["cli"], "opencode" if outcome == "quota" else "codex")
                     self.assertEqual((d / "fallback").exists(), outcome == "quota")
+                    if outcome == "quota":
+                        self.assertTrue(any("quota limit" in note for note in stream[-1]["agent_cli"]["fallback"]))
                     if outcome == "quota after web call":
                         self.assertEqual(stream[1]["message"]["content"][0]["name"], "WebFetch")
                     if outcome == "ready":
