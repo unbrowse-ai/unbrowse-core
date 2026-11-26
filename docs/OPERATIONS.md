@@ -50,7 +50,8 @@ Cargo features, all off by default (`unbrowse-node/app/Cargo.toml`):
 
 ### The release repository variables
 
-`release.yml` passes three repository variables to the build (`programs` job, `env`):
+`release.yml` reads build variables from the repository running it (`programs` job, `env`). Configure these in
+`unbrowse-ai/unbrowse` for published artifacts. Core's repository variables apply to its own build runs.
 
 ```yaml
 UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-testnet' }}
@@ -60,17 +61,20 @@ UNBROWSE_SHARE_DEFAULT: ${{ vars.UNBROWSE_SHARE_DEFAULT }}
 
 and reads one more, `MACOS_NOTARIZED` (`true` changes the release notes' Mac text).
 
-| Variable | Set now (read 30 Oct 2026) | What it should be |
+| Variable | Core setting on 30 October 2026 | Public release setting |
 |---|---|---|
 | `UNBROWSE_SITE` | the landing Worker's `workers.dev` address | the landing site, until it serves at unbrowse.ai (§5) |
 | `UNBROWSE_DEFAULT_CHAIN` | unset: releases now start on `arc-testnet`, the workflow's fallback | unset or `arc-testnet` for the testnet launch, `arc-mainnet` for mainnet |
 | `UNBROWSE_SHARE_DEFAULT` | unset, so `used` | `used` unless decided otherwise |
 
 ```sh
-gh variable set UNBROWSE_DEFAULT_CHAIN --repo unbrowse-ai/unbrowse-core --body arc-testnet
-gh variable set UNBROWSE_SITE --repo unbrowse-ai/unbrowse-core --body "https://unbrowse-landing.<account>.workers.dev"
-gh variable list --repo unbrowse-ai/unbrowse-core
+gh variable set UNBROWSE_DEFAULT_CHAIN --repo unbrowse-ai/unbrowse --body arc-testnet
+gh variable set UNBROWSE_SITE --repo unbrowse-ai/unbrowse --body "https://unbrowse-landing.<account>.workers.dev"
+gh variable list --repo unbrowse-ai/unbrowse
 ```
+
+The example selects testnet. For a mainnet release, set `UNBROWSE_DEFAULT_CHAIN` to `arc-mainnet` and confirm
+the public repository's site and signing environment before tagging.
 
 `UNBROWSE_SITE` matters while unbrowse.ai is still the centralised app: a node built without it tries
 `https://unbrowse.ai/link/` first, which isn't this site's page.
@@ -87,7 +91,8 @@ place. On the owner's Mac, `NOTARY_PROFILE` names a profile `xcrun notarytool st
 
 ## 2. Cutting a release
 
-[`release.yml`](../.github/workflows/release.yml) releases three refs, each to its own place (the branches are in
+[`release.yml`](../.github/workflows/release.yml) publishes from the approved tree in `unbrowse-ai/unbrowse`.
+Core keeps signed and verified build artifacts in Actions. The public repo publishes three kinds of refs (see
 [CONTRIBUTING.md](../CONTRIBUTING.md), "Branches and releases"):
 
 | Ref | When | Version | Goes to |
@@ -101,13 +106,15 @@ run has a version npm hasn't seen. A tag releases only from a commit on `main` w
 ships is what pre-production ran. No release is below 13.0.0, because npm already has `unbrowse@12.5.0`. A prerelease's
 programs (the dmgs among them) are its run's artifacts; only a tag makes a GitHub release.
 
-So to ship a release:
+To ship from the public release repository:
 
-1. Set the repository variables (§1) for the network the release is for.
+1. Verify the public release repository's variables and `release` environment against the intended network (§1).
 2. Raise [`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (now `13.0.0`) in a change on the release branch if
    older nodes must leave the network: it goes into the signed manifest and, once stable runs that version, into the
    update targets as `min_version` (below).
-3. Squash-merge the pull request from `release/X.Y` into `main`, then tag its commit and push the tag:
+3. After promotion approval, sync the approved core tree through the public mirror's pull request, applying
+   `.github/public-tree-exclude` as described below. In a checkout of `unbrowse-ai/unbrowse`, squash-merge the
+   `release/X.Y` pull request into `main`, then tag its commit and push the tag:
 
    ```sh
    git fetch origin && git tag vX.Y.Z origin/main && git push origin vX.Y.Z
@@ -154,8 +161,8 @@ its score still reads. `gate-1k.yml` itself starts by hand only once it is on ma
 branch's files); gate-bank.yml is there already. Cost, from the 20-site pilot (run 45550694686): $0.166 a task with its
 judge, so about $330 a run of 2,000 before reruns (extrapolated, not measured at 2,000).
 
-To release a ref again (a new run, so a new prerelease number), run it by hand on that ref:
-`gh workflow run release.yml --repo unbrowse-ai/unbrowse-core --ref release/X.Y`.
+To publish an already approved public release branch again (a new run and a new prerelease number), dispatch the
+workflow in the public repository with `gh workflow run release.yml --repo unbrowse-ai/unbrowse --ref release/X.Y`.
 
 A pull request that changes the release workflow or its scripts gets a dry run: everything is built and packed, and
 nothing is published.
@@ -164,12 +171,20 @@ To prove the keys sign in a repository or environment before anything ships ther
 with `dry_run`: every job up to the publish runs with the keys, npm lacking a package is a warning, and nothing goes to
 npm or a GitHub release: `gh workflow run release.yml --repo unbrowse-ai/unbrowse --ref staging -f dry_run=true`.
 
-The public repository `unbrowse-ai/unbrowse` gets core's tree as one squashed commit per sync, through a pull request,
+The public repository `unbrowse-ai/unbrowse` gets an approved core tree as one squashed commit per sync, through a pull request,
 without the paths in `.github/public-tree-exclude`. Today that is `unbrowse-settlement/`: the contracts' sources,
 tests and deploy scripts stay private, in `unbrowse-ai/unbrowse-settlement` and here. The node's compiled contracts
 (`unbrowse-node/app/contracts/`) stay in the public tree, since the node deploys and checks deployments from them.
 The contracts' CI jobs run only in unbrowse-core, and `papers/params_check.py` reports their sites as PRIVATE where
 the folder is absent.
+
+Core builds, signs and verifies release packages in its own Actions artifacts. The public repository builds the
+approved mirror tree again and is the npm trusted publisher. Its existing branch, installer, and production promotion
+checks still govern publication. npm can attest a public repository, so the public workflow keeps `--provenance`.
+When CI passes on public `staging` or a public release branch, a job with workflow-dispatch permission starts the
+release on that branch with the checked commit SHA. GitHub evaluates the signing environment against that branch.
+The release stops before checkout if its GitHub event SHA differs from the checked commit. npm uses the event SHA
+for the provenance attestation, so the checkout and attestation name the same source.
 
 | Job | Runner | Does |
 |---|---|---|
@@ -178,15 +193,17 @@ the folder is absent.
 | `sdks` | `blacksmith-2vcpu-ubuntu-2404` | signs `manifest.json` (checked against `update.rs`'s key), packs the npm packages and Python wheels (a prerelease's in PEP 440's form, `13.19.0rc7`, `13.20.0.dev9`), and but for staging writes and signs the update metadata (`updates.mjs release`), checked against the root nodes trust |
 | `installers` | `blacksmith-2vcpu-ubuntu-2404` | a production release's, and a dry run's: the Windows setup and the Linux packages, packed from the archives `programs` made (`package-windows-installer.sh`, `package-linux-deb.sh`), and each file's hash recorded |
 | `installer-device-test` | a fresh Mac, Windows machine and Ubuntu (`installers-device-test.yml`) | each installer installed and opened as a person does, the node it starts answering MCP (`DEVICE_TEST_OK`); npm publishes nothing until all three pass |
-| `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>`, then `unbrowse`, under the ref's dist-tag, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has with the same bytes is skipped, so a rerun finishes the job, and one it has with other bytes fails the run |
+| `verify-packages` | `ubuntu-24.04` | verifies the uploaded archives against their signed inventory for core builds and rehearsals |
+| `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | in `unbrowse-ai/unbrowse`, verifies and publishes each `@unbrowse/<platform>`, then `unbrowse`, under the ref's dist-tag, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has with the same bytes is skipped, and one it has with other bytes fails the run |
 | `release` | `blacksmith-2vcpu-ubuntu-2404` | a tag's alone, last, once npm has everything: `gh release create v$VERSION --verify-tag --latest`, with `SHA256SUMS` and every installer at a name that stays (`releases/latest/download/{Unbrowse-macos-arm64.dmg,Unbrowse-windows-x64-setup.exe,unbrowse_amd64.deb,unbrowse_arm64.deb}`) |
 
 **One release is the whole download page.** A production release carries the Mac disk image, the Windows setup and the
 Linux packages, and the site, the README and the SDKs link the names that stay (`releases/latest/download/…`), so a
 download link never names a build that stops being the newest one. There is no second, installer-only family of
 releases to keep in step with it, and no draft to publish by hand: a branch that needs the installers proven before a
-tag runs `release.yml` with `dry_run` on its release branch (`gh workflow run release.yml --ref release/X.Y -f
-dry_run=true`), which packs them, installs all three on fresh machines, and publishes nothing.
+tag runs `release.yml` with `dry_run` on the public release branch (`gh workflow run release.yml --repo
+unbrowse-ai/unbrowse --ref release/X.Y -f dry_run=true`). It packs them, installs all three on fresh machines,
+and publishes nothing.
 
 **Every published file is the one its job made.** The job that makes a file records its SHA-256 as a job output, which
 no later job can change (`artifact-hashes.py record-files`): `platforms` records each program archive, disk image and
@@ -855,7 +872,8 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 2. `unbrowse-node chain arc-testnet`, then `unbrowse-node chain deploy --pool <usdc> <unb>` (§3).
 3. Put the printed file in `unbrowse-node/app/networks/arc-testnet.json`; commit through a pull request.
 4. Landing: `npm run deploy`; nothing on it names the deployment.
-5. Repository variables: `UNBROWSE_SITE` the landing URL (§1); `UNBROWSE_DEFAULT_CHAIN` unset or `arc-testnet`.
+5. In `unbrowse-ai/unbrowse`, verify that `UNBROWSE_SITE` names the landing URL and `UNBROWSE_DEFAULT_CHAIN`
+   is unset or `arc-testnet` for this testnet release (§1).
 6. Release (§2). Check npm took it (§10).
 7. On a fresh machine: install, learn and call a route with no account, then `unbrowse-node sign-in`, send the node
    the few cents `unbrowse-node wallet` asks for, and see the identity register and a route list.
@@ -888,8 +906,8 @@ Read from the live services on 30 October 2026.
     npmjs.com, so a package npm doesn't have can't have one, and its OIDC exchange fails. npm then publishes with the
     `.npmrc` token `setup-node`'s `registry-url` wrote, a placeholder, and the registry answers 404. The `@unbrowse` org
     itself exists.
-  - `unbrowse@12.5.0` was published by trusted publishing from `unbrowse-ai/unbrowse`'s `release.yml`; the releases now
-    run in `unbrowse-ai/unbrowse-core`.
+  - `unbrowse@12.5.0` was published by trusted publishing from `unbrowse-ai/unbrowse`'s `release.yml`. That public
+    workflow remains the publisher so npm can generate provenance.
   - The packages carried no `repository`, which trusted publishing needs to match the workflow's repository.
 
   The workflow now sets `repository` from the repository it runs in, drops `registry-url` so a failed exchange says it
@@ -904,8 +922,8 @@ Read from the live services on 30 October 2026.
      `package.json`; nodes read exact versions, and `@unbrowse/updates`' first real version is `1.0.1`).
      `node .github/scripts/npm-preflight.mjs` says what is left.
   2. On npmjs.com, give each of those and `unbrowse` a trusted publisher: GitHub Actions, organization `unbrowse-ai`,
-     repository `unbrowse-core`, workflow `release.yml`, environment `release`; and for `@unbrowse/updates` a second
-     one, the same with workflow `updates.yml`. A new one must publish within 2 days or it expires.
+     repository `unbrowse`, workflow `release.yml`, environment `release`. The daily update maintenance workflow
+     has its own trusted publisher configuration for `@unbrowse/updates`. A new publisher must publish within two days or it expires.
   3. Run the Release workflow by hand, or let the next release run. A trusted publisher can't be read from outside, so
      one left out shows only when `npm-publish.sh` is refused.
 - **GitHub settings are external to this repository.** The workflows place signing and publishing jobs in the `release`
@@ -918,11 +936,11 @@ Read from the live services on 30 October 2026.
   each SHA is reachable from an upstream branch or tag. Configure the CI status check as required for protected
   branches in GitHub settings; a workflow cannot make its own check required.
 - **Package provenance.** The release workflow publishes npm tarballs with `--provenance`. In npm package settings,
-  enable trusted publishing for `unbrowse-ai/unbrowse-core`, workflow `.github/workflows/release.yml`, environment
+  enable trusted publishing for `unbrowse-ai/unbrowse`, workflow `release.yml`, environment
   `release`, and keep `--provenance` enabled. Browser downloads by the node are authenticated through the signed
   targets metadata and npm tarball integrity; npm postinstall no longer downloads a GitHub release binary. There is
   no PyPI publication job: wheels are attached to the GitHub release only. Before adding one, create a PyPI Trusted
-  Publisher with owner `unbrowse-ai`, repository `unbrowse-core`, workflow `release.yml`, environment `release`, and
+  Publisher with owner `unbrowse-ai`, repository `unbrowse`, workflow `release.yml`, environment `release`, and
   grant that job `id-token: write`; do not add a PyPI registry token.
 - **v13.4.2 was never published.** Its run built every platform, then `gh release create` got HTTP 500; the latest
   release is v13.4.1.
