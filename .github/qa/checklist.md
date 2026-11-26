@@ -180,8 +180,9 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     Journeys: window-screens.
 27. **an agent that needs the owner asks in the window.** `window` `open` first if no window is open (this check runs
     in a shard of its own, apart from 25 and 26): then `unbrowse_browse` in session `qa-w`
-    with `["open", "https://the-internet.herokuapp.com/login"]`, then `window` `shot` with `after_s` `20` and `name`
-    `ask` (drawn twenty seconds on, while the ask waits), then at once `unbrowse_browse` in `qa-w` with `["ask_owner", "qa: please sign in (no one will answer)",
+    with `["open", "https://the-internet.herokuapp.com/login"]`, then `window` `shot` with `warmup_s` `12`, `after_s`
+    `20`, and `name` `ask` (the snapshot window starts before the tool returns and draws while the ask waits). After
+    the shot tool returns, call `unbrowse_browse` in `qa-w` with `["ask_owner", "qa: please sign in (no one will answer)",
     "--timeout", "30"]`. The ask reaches the window: its reply is `owner: no_answer` after about thirty seconds (no one
     pressed anything), not check 7's "no Unbrowse window is open". The picture taken while it waited shows the window
     with the agent's ask: a note naming the agent and the site (`qa needs you on the-internet.herokuapp.com`). Then `["close"]` in `qa-w` and `window` `close`.

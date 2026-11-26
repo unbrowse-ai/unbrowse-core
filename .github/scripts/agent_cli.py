@@ -61,6 +61,7 @@ A flag that cannot be honoured exactly is refused by name, never quietly dropped
 from __future__ import annotations
 
 import base64
+import contextlib
 import fcntl
 import http.client
 import json
@@ -541,12 +542,17 @@ def run_codex(args: dict, workspace: str, access: str) -> int:
                 init = None
             print(json.dumps(event), flush=True)
 
-    with tempfile.TemporaryDirectory(prefix="unbrowse-codex-ci-") as directory, tempfile.TemporaryFile(mode="w+") as err:
+    with contextlib.ExitStack() as cleanup:
+        directory = tempfile.mkdtemp(prefix="unbrowse-codex-ci-")
+        # Cleanup follows the turn and cannot turn a completed reply into a provider retry.
+        cleanup.callback(shutil.rmtree, directory, ignore_errors=True)
+        err = cleanup.enter_context(tempfile.TemporaryFile(mode="w+"))
         env = {name: os.environ[name] for name in ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR") if name in os.environ}
         env.update({"CODEX_HOME": directory, CODEX_ACCESS: access})
         web_mode = "live" if web else "disabled"
         command = [executable, "app-server", "--listen", "stdio://", "--disable", "shell_tool", "--disable", "hooks",
-                   "--disable", "multi_agent_v2", "-c", f'web_search="{web_mode}"']
+                   "--disable", "multi_agent_v2", "--disable", "plugins", "--disable", "apps",
+                   "-c", f'web_search="{web_mode}"']
         if web:
             command.extend(("--enable", "standalone_web_search"))
         proc = subprocess.Popen(command, cwd=directory, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

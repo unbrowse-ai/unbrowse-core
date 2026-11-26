@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 TMP = Path(tempfile.mkdtemp())
 os.environ.update({"QA_SHOTS": str(TMP / "shots"), "QA_WORK": str(TMP / "work"), "QA_FIXTURES": str(TMP / "fixtures"),
@@ -206,6 +207,18 @@ class Window(unittest.TestCase):
         drawn = self.runs()[-1]
         self.assertIn("--nanoui-wait=0 ", drawn)
         self.assertTrue(drawn.endswith("--nanoui-script=live:3;live:9"), drawn)
+
+    def test_a_delayed_picture_can_warm_up_before_the_next_call(self):
+        call("window", {"action": "open", "wait_s": 0.2})
+        with patch.object(qa_tools.time, "sleep") as wait:
+            error, reply = call("window", {"action": "shot", "after_s": 20, "warmup_s": 12, "name": "ask"})
+        self.assertFalse(error, reply)
+        wait.assert_called_once_with(12)
+        self.assertIn("in 20 s", reply)
+        deadline = time.time() + 5
+        while time.time() < deadline and "window-ask" not in self.runs()[-1]:
+            time.sleep(0.05)
+        self.assertTrue(self.runs()[-1].endswith("--nanoui-script=live:3;live:29"), self.runs()[-1])
 
     def test_a_step_that_changed_the_node_is_not_done_again(self):
         call("window", {"action": "open", "wait_s": 0.2})
