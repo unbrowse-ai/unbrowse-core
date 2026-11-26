@@ -43,7 +43,6 @@ INPUTS = (
     ".github/qa/costs.py",
     ".github/qa/tool_choice.py",
     ".github/scripts/agent_cli.py",
-    ".github/scripts/subscription_relay.py",
     ".github/tools/claude-cli",
     ".github/tools/opencode",
     ".github/workflows/qa.yml",

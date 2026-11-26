@@ -51,18 +51,15 @@ This includes PR and staging QA, skill triggers, the task bank, Code Review, PR 
 Writes, and SDK polish. The selected ChatGPT account must have Ultrafast access. The model step ignores API keys
 in this mode.
 
-The model steps send requests to an HTTPS relay configured by `OPENCODE_CHATGPT_RELAY_URL`. They authenticate with
-`OPENCODE_CHATGPT_RELAY_KEY`, a GitHub Actions secret limited to the relay's health and inference endpoints. The
-relay accepts streaming requests for GPT-6.2 Sol with High reasoning and Ultrafast. OpenCode rotates the subscription
-login on the relay host. CI only receives the relay key. The relay sends the OAuth access token to the documented
-[ChatGPT plan inference endpoint](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference).
+The model steps call OpenAI directly with a delegated OAuth access token from OpenCode’s **Sign in with ChatGPT**
+connection. For a canary, supply the token through the model step’s `OPENCODE_CHATGPT_ACCESS_TOKEN` secret. The
+wrapper checks the grant’s plan permission, audience and expiry, then gives it to OpenCode’s Responses transport as
+an in-memory bearer. OpenAI validates the bearer and accounts for usage against the signed-in plan.
+[OpenAI’s ChatGPT plan inference docs](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
 
-Run the relay under a dedicated OS account that the CI runner cannot access. Its state directory and relay key file
-must be private to that account. Sign in using OpenCode's **Sign in with ChatGPT** option with `XDG_DATA_HOME` set to
-`<state>/data` and `XDG_CONFIG_HOME` set to `<state>/config`. Run `subscription_relay.py` with the absolute path to the
-pinned OpenCode CLI and state directory, the relay key file, a loopback port, and the maximum concurrent requests.
-Expose the port through the relay host's HTTPS ingress. Check the authenticated `/health` endpoint before switching
-`AGENT_AUTH` and verify a model job with the subscription active.
+The access token lasts one hour. Keep the refresh token in the trusted credential store that owns the OpenCode login.
+Continuous CI needs a renewed access token for new model invocations during long jobs. Leave the repository switch
+on its current mode until that source is available and the subscription path passes a GitHub run.
 
 ## When each one runs
 
