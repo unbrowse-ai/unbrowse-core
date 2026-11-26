@@ -22,6 +22,8 @@ def load(name: str) -> dict:
     return yaml.safe_load((WORKFLOWS / name).read_text())
 
 
+AUTH_MODE = "${{ vars.AGENT_AUTH == 'chatgpt' && 'chatgpt' || vars.AGENT_AUTH }}"
+
 def steps_of(doc: dict):
     """Each step with its job and the env the runner would give it, the workflow's first."""
     wf_env = doc.get("env") or {}
@@ -60,7 +62,7 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 self.assertIn("AGENT_CLI", env, f"{where} asks the model without AGENT_CLI: the wrapper would run claude")
                 self.assertEqual(env["AGENT_CLI"], "${{ vars.AGENT_CLI }}", where)
                 self.assertIn("AGENT_MODEL", env, where)
-                self.assertEqual(env.get("AGENT_AUTH"), "${{ vars.AGENT_AUTH }}", where)
+                self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, where)
         self.assertGreater(asking, 0, "no workflow asks through the wrapper any more; say why, not silence")
 
     def test_a_job_that_asks_installs_opencode_whatever_the_switch_says(self):
@@ -123,19 +125,19 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
         self.assertEqual(install.get("if"), picker.get("if"))
         self.assertIn("vars.AGENT_CLI != 'opencode'", install["if"])
 
-    def test_all_model_steps_receive_only_a_step_scoped_subscription_session(self):
+    def test_all_model_steps_receive_only_a_step_scoped_inference_key(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             doc = yaml.safe_load(path.read_text()) or {}
-            self.assertNotIn("OPENCODE_CHATGPT_SESSION", doc.get("env") or {}, path.name)
+            self.assertNotIn("OPENCODE_CHATGPT_RELAY_KEY", doc.get("env") or {}, path.name)
             for job in (doc.get("jobs") or {}).values():
-                self.assertNotIn("OPENCODE_CHATGPT_SESSION", job.get("env") or {}, path.name)
+                self.assertNotIn("OPENCODE_CHATGPT_RELAY_KEY", job.get("env") or {}, path.name)
             for job, step, env in steps_of(doc):
                 run = str(step.get("run") or "")
                 if not ("agent_cli.py" in run.replace("agent_cli.py --which-model", "") or
                         '"$CLAUDE_BIN"' in run and "OPENCODE_API_KEY" in (step.get("env") or {})):
                     continue
-                self.assertEqual(env.get("AGENT_AUTH"), "${{ vars.AGENT_AUTH }}", (path.name, job))
-                self.assertIn("secrets.OPENCODE_CHATGPT_SESSION", (step.get("env") or {}).get("OPENCODE_CHATGPT_SESSION", ""),
+                self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, (path.name, job))
+                self.assertIn("secrets.OPENCODE_CHATGPT_RELAY_KEY", (step.get("env") or {}).get("OPENCODE_CHATGPT_RELAY_KEY", ""),
                               (path.name, job, step.get("name")))
 
     def test_every_opencode_install_is_the_cli_the_wrapper_targets(self):
