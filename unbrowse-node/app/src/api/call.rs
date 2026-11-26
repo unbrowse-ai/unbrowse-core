@@ -149,8 +149,9 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
 }
 
 pub(super) async fn do_call_with_whole(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>) -> Result<(Value, Option<run::WholeAnswer>), Fail> {
-    WHOLE_CALL.scope(std::cell::Cell::new(None), async {
-        let reply = do_call_fields(node, a, id, inputs, Vec::new()).await?;
+    let call = Box::pin(do_call_fields(node, a, id, inputs, Vec::new()));
+    WHOLE_CALL.scope(std::cell::Cell::new(None), async move {
+        let reply = call.await?;
         let whole = WHOLE_CALL.with(std::cell::Cell::take).map(Arc::unwrap_or_clone);
         Ok((reply, whole))
     }).await
