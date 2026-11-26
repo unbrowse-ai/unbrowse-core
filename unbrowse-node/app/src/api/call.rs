@@ -123,7 +123,7 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
         }
     }
     let asked = inputs.clone();
-    let mut called = do_call_fields(node, a, id.clone(), inputs, fields).await;
+    let (mut called, whole) = with_call_answer(do_call_fields(node, a, id.clone(), inputs, fields.clone())).await;
     // An answer that says the walked value and no word of the one this call gave answered the walk, whatever the
     // site's status says: handed back as ok, the caller reads another search's results as its own. A read only.
     if let (Ok(reply), Some(route)) = (called.as_mut(), store::load_route(&id).filter(|r| !r.write)) {
@@ -134,6 +134,17 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
             reply["error"] = json!("the site answered with a page that asks for a person, not the page asked for");
             let page = json!({ "action": "look", "site": route.site, "url": route.root });
             crate::outcome::Said::new(crate::outcome::Outcome::Challenge, "call.asks_a_person").then("unbrowse_challenge", page).put(reply);
+        } else if reply["ok"].as_bool() == Some(true) && goal::document_list_unready(reply, &route, &route.root) {
+            let ask = goal::Asked { url: &route.root, goal: &route.what, subject: &[], reworded: false, sibling: false, given: &asked };
+            if let Some(mut empty) = whole.as_ref().and_then(|answer| goal::empty_page_reply(reply, &route, &ask, &answer.data, &fields, Some(goal::MISSING_RECORDS))) {
+                *reply = empty["result"].take();
+                crate::outcome::Said::new(crate::outcome::Outcome::AnsweredEmpty, "call.empty_page_search").put(reply);
+            } else {
+                reply["ok"] = json!(false);
+                reply["error"] = json!(goal::MISSING_RECORDS);
+                reply["data"] = Value::Null;
+                crate::outcome::Said::new(crate::outcome::Outcome::CallFailed, "call.missing_page_records").put(reply);
+            }
         } else if reply["ok"].as_bool() == Some(true) && goal::answers_the_walk(&route, &asked, &reply["data"]) {
             reply["ok"] = json!(false);
             reply["error"] = json!("it answered what the route was learned on, not what this call asked: the value did not reach the site");

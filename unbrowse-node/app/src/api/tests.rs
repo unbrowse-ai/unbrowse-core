@@ -5134,6 +5134,33 @@ fn a_browserless_search_serves_the_opening_pages_completed_empty_results() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[test]
+fn a_pending_search_list_cannot_be_confirmed_by_other_records_on_its_page() {
+    let (home, rt, node, agent, _) = node_and_site("pending-recorded-list", vec![(200, "{}")]);
+    let catalog: Vec<_> = (1..=5).map(|n| json!({"name":format!("Desk catalog model {n}"),"price":"$30.00","url":format!("/catalog/{n}")})).collect();
+    let state = json!({"search":{"query":"desk","listingCards":[],"numberOfResults":0,"pending":true},"catalog":{"results":catalog}});
+    let (port, _) = hearing_site(state.to_string());
+    let what = "search listings and list the name, price and link of each";
+    let mut page = a_lamps_route_on("recorded-page", port);
+    page.what = what.into();
+    page.root = format!("http://127.0.0.1:{port}/find?q=lamps");
+    page.path = "/find?q={q}".into();
+    page.graph.steps[0].url = format!("http://127.0.0.1:{port}/find?q={{q}}");
+    page.heard.records_at = Some("search/listingCards".into());
+    page.heard.said_back = Some("chairs".into());
+    store::save_route(&page).unwrap();
+
+    let ask = DoBody { goal: what.into(), url: format!("http://127.0.0.1:{port}/find?q=desk"), browser: "never".into(),
+        inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
+    let failure = rt.block_on(do_goal(&node, &agent, ask)).expect_err("the pending list has no answer yet");
+    assert!(failure.1.contains(goal::MISSING_RECORDS), "{failure:?}");
+    let direct = rt.block_on(call::with_the_browser_shut(true, call::do_call_when_settled(&node, &agent, page.id,
+        HashMap::from([("q".into(), "desk".into())]), vec![]))).expect("the reply says the call failed");
+    assert_eq!((direct["ok"].clone(), direct["browser"].clone(), direct["data"].clone()), (json!(false), json!(false), Value::Null), "{direct}");
+    assert_eq!(direct["error"], goal::MISSING_RECORDS);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A second value on a learned search route is answered by that route's own call, the same route, and no page is
 /// walked, where the answer is a page read whole: its results sit among the links of the site's frame, a hundred
 /// links both values' pages hold. Before, fewer than half the links naming the new value put the call in doubt, the

@@ -770,7 +770,13 @@ pub(super) fn calls_the_page_itself(route: &store::Route, url: &str) -> bool {
 
 /// What `unanswered` says of an answer without what the goal asks for.
 pub(super) const LACKS_THE_GOAL: &str = "its answer doesn't hold what this goal asks for";
-const MISSING_RECORDS: &str = "its answer holds no records where the browser saw this route's records";
+pub(super) const MISSING_RECORDS: &str = "its answer holds no records where the browser saw this route's records";
+
+/// A zero in a document's recorded result list can be pending or beside another list. It goes through the
+/// completed-empty check before it can be served as an answer.
+pub(super) fn document_list_unready(r: &Value, route: &store::Route, url: &str) -> bool {
+    r.get("records").is_some_and(|n| n.is_null() || n.as_u64() == Some(0)) && calls_the_page_itself(route, url)
+}
 
 /// A page's own browserless read declares that the changed query completed with zero results. Return the fields
 /// that say so when the ordinary projection would surface only the page around them. A side request cannot stand
@@ -846,7 +852,7 @@ fn unanswered_on(r: &Value, route: &store::Route, ask: &Asked, data: &Value) -> 
     // value asked (the page's title, its chrome, the session's earlier searches), whatever else it says.
     // Read by the call on its answer whole (`run::records_where_seen`), never on `data`: the reply's fields and its cut
     // may leave the place out of a right answer.
-    if ok && page && r.get("records").is_some_and(Value::is_null) {
+    if ok && page && (r.get("records").is_some_and(Value::is_null) || document_list_unready(r, route, ask.url)) {
         return Some(json!(MISSING_RECORDS));
     }
     if ok && page && answers_the_walk(route, ask.given, data) {
