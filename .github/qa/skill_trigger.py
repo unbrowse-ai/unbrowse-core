@@ -126,6 +126,8 @@ def report(result):
         mine = [r for r in result["results"] if r["id"] == task_id]
         firsts = ", ".join((r["first"] or "nothing") + ("" if r["pass"] else f" (fail: {r['why']})") for r in mine)
         out.append(f"| {task_id} | {mine[0]['wants']} | {t['passed']}/{t['trials']} | {'yes' if t['pass_at_k'] else 'no'} | {'yes' if t['pass_all_k'] else 'no'} | {firsts} |")
+    if any(row.get("used_fallback") for row in result["results"]):
+        out.extend(["", "At least one trial used the fallback model. This result is kept in this run's report."])
     return "\n".join(out) + "\n"
 
 
@@ -165,8 +167,13 @@ def main(argv=None):
             if not had_skills(lines):
                 print(f"{record.name}: the session had no Skill tool, so it says nothing of what triggers", file=sys.stderr)
                 return 1
-            results.append(judge(task, lines, ours))
+            row = judge(task, lines, ours)
+            row["used_fallback"] = any(event.get("type") == "result" and
+                                       (event.get("agent_cli") or {}).get("used_fallback") is True
+                                       for event in events(lines))
+            results.append(row)
     result = verdict(results, plan["passes_at"])
+    result["cacheable"] = result["pass"] and not any(row["used_fallback"] for row in results)
     cost_md, result["cost"] = table("skill trigger sessions", spent)
     (args.score / "skill-trigger.json").write_text(json.dumps(result, indent=2) + "\n")
     (args.score / "skill-trigger.md").write_text(report(result) + "\n" + cost_md)

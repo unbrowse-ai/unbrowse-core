@@ -585,6 +585,7 @@ jobs:
 
       # The Claude CLI the credential is asked with: the locked one, its lifecycle scripts off, in a step with no secret.
       - name: Install the pinned Claude CLI
+        continue-on-error: true
         if: vars.AGENT_AUTH != 'chatgpt'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli

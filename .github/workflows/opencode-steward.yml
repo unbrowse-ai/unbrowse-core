@@ -205,6 +205,7 @@ jobs:
           node-version: 26
       # Both CLIs, lifecycle scripts off and proven before any key: Claude Code is tried first, a refusal runs opencode.
       - name: Install the pinned Claude CLI
+        continue-on-error: true
         if: vars.AGENT_AUTH != 'chatgpt' && steps.plan.outputs.act == 'true'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli

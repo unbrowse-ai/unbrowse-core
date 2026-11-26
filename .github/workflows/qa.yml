@@ -434,6 +434,7 @@ jobs:
       # A token that is set can still refuse (a weekly limit): the job runs on the first one that answers.
       # The Claude CLI the credential is asked with: the locked one, its lifecycle scripts off, in a step with no secret.
       - name: Install the pinned Claude CLI
+        continue-on-error: true
         if: vars.AGENT_AUTH != 'chatgpt' && steps.auth.outputs.ok == 'true'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
@@ -698,6 +699,7 @@ jobs:
     outputs:
       key: ${{ steps.inputs.outputs.key }}
       pass: ${{ steps.score.outputs.pass }}
+      cacheable: ${{ steps.score.outputs.cacheable }}
     steps:
       - id: auth
         env:
@@ -743,6 +745,7 @@ jobs:
         with:
           node-version: 26
       - name: Install the pinned Claude CLI
+        continue-on-error: true
         if: vars.AGENT_AUTH != 'chatgpt' && steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
@@ -804,6 +807,7 @@ jobs:
         run: |
           python3 .github/qa/skill_trigger.py --score "$RUNNER_TEMP/skill-runs"
           echo "pass=$(jq -r .pass "$RUNNER_TEMP/skill-runs/skill-trigger.json")" >> "$GITHUB_OUTPUT"
+          echo "cacheable=$(jq -r .cacheable "$RUNNER_TEMP/skill-runs/skill-trigger.json")" >> "$GITHUB_OUTPUT"
       - name: Summary
         if: always() && steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
         run: |
@@ -827,7 +831,7 @@ jobs:
   skills-passed:
     name: Skill triggers, remembered
     needs: skills
-    if: needs.skills.outputs.pass == 'true' && needs.skills.outputs.key != ''
+    if: needs.skills.outputs.pass == 'true' && needs.skills.outputs.cacheable == 'true' && needs.skills.outputs.key != ''
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions: {}

@@ -225,6 +225,7 @@ jobs:
         with:
           node-version: 26
       - name: Install the pinned Claude CLI
+        continue-on-error: true
         if: vars.AGENT_AUTH != 'chatgpt'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
@@ -494,6 +495,7 @@ jobs:
         with:
           node-version: 26
       - name: Install the pinned Claude CLI
+        continue-on-error: true
         if: vars.AGENT_AUTH != 'chatgpt' && steps.passed.outputs.cache-hit != 'true'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
@@ -596,6 +598,7 @@ jobs:
         with:
           node-version: 26
       - name: Install the pinned Claude CLI
+        continue-on-error: true
         if: vars.AGENT_AUTH != 'chatgpt'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli

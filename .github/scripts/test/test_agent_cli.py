@@ -493,7 +493,7 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout)["agent_cli"]["model"], "openai/gpt-6.2-sol#ultrafast-high")
 
     def test_chatgpt_account_refusal_uses_key_without_replaying_work(self):
-        for primary in ("missing grant", "quota", "quota after tool"):
+        for primary in ("missing grant", "quota", "structured auth", "quota after tool"):
             with self.subTest(primary=primary), tempfile.TemporaryDirectory() as directory:
                 d = pathlib.Path(directory)
                 fake(d, "opencode", """printf '%s|%s|%s\n' "$OPENAI_API_KEY" "$OPENCODE_API_KEY" "$OPENCODE_CHATGPT_ACCESS_TOKEN" >> attempts
@@ -501,7 +501,12 @@ if [ -n "$OPENAI_API_KEY" ]; then
     if [ "$FIXTURE_PRIMARY" = 'quota after tool' ]; then
         printf '%s\n' '{"type":"tool_use","part":{"id":"once","tool":"edit","state":{"output":"done"}}}'
     fi
-    printf '%s\n' '{"type":"step_start"}' '{"type":"error","error":{"message":"ChatGPT usage limit reached. Check ChatGPT Settings → Usage for details."}}'
+    printf '%s\n' '{"type":"step_start"}'
+    if [ "$FIXTURE_PRIMARY" = 'structured auth' ]; then
+        printf '%s\n' '{"type":"error","error":{"name":"APIError","data":{"statusCode":401,"message":"Unauthorized"}}}'
+    else
+        printf '%s\n' '{"type":"error","error":{"message":"ChatGPT usage limit reached. Check ChatGPT Settings → Usage for details."}}'
+    fi
     exit 1
 fi
 [ "$OPENCODE_API_KEY" = console-fixture ] || exit 2
@@ -523,6 +528,7 @@ printf '%s\n' '{"type":"text","part":{"text":"key route answered"}}'
                 events = [json.loads(line) for line in got.stdout.splitlines()]
                 self.assertEqual(sum(event["type"] == "system" for event in events), 1)
                 self.assertEqual(events[-1]["is_error"], after_tool)
+                self.assertEqual(events[-1]["agent_cli"]["used_fallback"], not after_tool)
                 if not after_tool:
                     self.assertEqual(events[-1]["result"], "key route answered")
                     self.assertEqual(events[-1]["agent_cli"]["model"], "opencode/fixture")

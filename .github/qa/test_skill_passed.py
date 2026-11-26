@@ -176,11 +176,12 @@ class Workflows(unittest.TestCase):
         block = self.qa.split("\n  skills-passed:\n", 1)[1].split("\n    steps:\n", 1)[0]
         self.assertIn("    needs: skills\n", block)
         cond = re.search(r"(?m)^    if: (.*)$", block).group(1)
-        self.assertEqual(cond, "needs.skills.outputs.pass == 'true' && needs.skills.outputs.key != ''")
-        passed = {"needs": {"skills": {"outputs": {"pass": "true", "key": "passed-skill-triggers-abc"}}}}
+        self.assertEqual(cond, "needs.skills.outputs.pass == 'true' && needs.skills.outputs.cacheable == 'true' && needs.skills.outputs.key != ''")
+        passed = {"needs": {"skills": {"outputs": {"pass": "true", "cacheable": "true", "key": "passed-skill-triggers-abc"}}}}
         self.assertTrue(evaluate(cond, passed))
-        for pass_, key in (("false", "k"), ("", "k"), ("true", "")):
-            self.assertFalse(evaluate(cond, {"needs": {"skills": {"outputs": {"pass": pass_, "key": key}}}}), (pass_, key))
+        for pass_, cacheable, key in (("false", "true", "k"), ("", "true", "k"), ("true", "true", ""), ("true", "false", "k")):
+            proof = {"needs": {"skills": {"outputs": {"pass": pass_, "cacheable": cacheable, "key": key}}}}
+            self.assertFalse(evaluate(cond, proof), (pass_, cacheable, key))
         outputs = self.qa.split("\n  skills:\n", 1)[1].split("\n    steps:\n", 1)[0]
         self.assertIn("      key: ${{ steps.inputs.outputs.key }}\n      pass: ${{ steps.score.outputs.pass }}", outputs)
 

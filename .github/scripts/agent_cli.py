@@ -449,11 +449,13 @@ def run_opencode(args: dict, workspace: str, access: str | None = None, *,
                  console_key: str = "", fallback_reason: str = "") -> int:
     args = args.copy()
     subscription = tempfile.TemporaryDirectory(prefix="agent-cli-subscription-") if access else None
-    if fallback_reason:
+    if fallback_reason and not access and (os.environ.get("AGENT_AUTH") or "").casefold() == "chatgpt":
         model, notes = pick_model(None, dict(os.environ, AGENT_AUTH="key"))
-        notes.insert(0, f"{fallback_reason}. Retrying through OpenCode Console with {model}")
     else:
         model, notes = pick_model(args["model"], os.environ)
+    if fallback_reason:
+        provider = "OpenCode Console" if console_key else "OpenCode"
+        notes.insert(0, f"{fallback_reason}. Retrying through {provider} with {model}")
     print(f"agent_cli: opencode runs {model}", file=sys.stderr, flush=True)
     announce(notes)
     prompt = args["prompt"] if not args["system"] else f"{args['system']}\n\n{args['prompt']}"
@@ -490,9 +492,13 @@ def run_opencode(args: dict, workspace: str, access: str | None = None, *,
     turns = 0
     stopped = None
     last_error = None
+    refused_account = False
     said: list[str] = []
     used_tool = False
     init = {"type": "system", "subtype": "init", "tools": init_tools(args, servers, said)} if args["stream"] else None
+    if init is not None and not (access and console_key):
+        print(json.dumps(init), flush=True)
+        init = None
 
     def emit(event: dict) -> None:
         nonlocal init
@@ -548,7 +554,10 @@ def run_opencode(args: dict, workspace: str, access: str | None = None, *,
                      "is_error": state.get("status") == "error"}]}})
             elif kind == "error":
                 error = event.get("error") or {}
-                message = error.get("message") or json.dumps(error)
+                data = error.get("data") or {}
+                message = error.get("message") or data.get("message") or json.dumps(error)
+                refused_account = (error.get("name") == "ProviderAuthError"
+                                   or data.get("statusCode") in (401, 403, 429))
                 last_error = message
                 said.append(f"opencode: {message}")
                 print(f"opencode: {message}", file=sys.stderr, flush=True)
@@ -586,7 +595,7 @@ def run_opencode(args: dict, workspace: str, access: str | None = None, *,
         if subscription:
             subscription.cleanup()
     if (stopped and access and console_key and not texts and not used_tool
-            and not _tokens(usage) and _account_sentence(last_error or " ".join(said))):
+            and not _tokens(usage) and (refused_account or _account_sentence(last_error or " ".join(said)))):
         raise SubscriptionRefused("ChatGPT refused the model request before work began")
     if stopped:
         print(f"agent_cli: stopped at {stopped}", file=sys.stderr, flush=True)
@@ -599,7 +608,8 @@ def run_opencode(args: dict, workspace: str, access: str | None = None, *,
         "num_turns": turns,
         "duration_ms": int((time.time() - started) * 1000),
         "usage": usage,
-        "agent_cli": {"cli": "opencode", "model": model, "fallback": notes, "said": said[-6:]},
+        "agent_cli": {"cli": "opencode", "model": model, "used_fallback": bool(fallback_reason),
+                      "fallback": notes, "said": said[-6:]},
     }
     if args["stream"]:
         emit(result)
@@ -748,7 +758,7 @@ def run_claude(argv: list[str]) -> int:
         sys.stderr.write(child.stderr)
         return child.returncode or 1
     try:
-        return run_opencode(args, os.getcwd())
+        return run_opencode(args, os.getcwd(), fallback_reason="Claude Code was unavailable before work began")
     except Refused as e:
         print(f"::error::agent_cli: refused: {e}", file=sys.stderr)
         return 2
