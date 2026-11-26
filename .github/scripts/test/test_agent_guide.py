@@ -91,6 +91,9 @@ class AgentGuide(unittest.TestCase):
         self.assertIn("--match-head-commit", merge)
         self.assertIn("every check", merge)
         self.assertIn("independent review", merge)
+        self.assertIn("independent PASS", merge)
+        self.assertIn("Agents do not approve PRs", merge)
+        self.assertIn("Missing or unreadable evidence blocks the merge", merge)
         self.assertNotIn("pr-gate", merge)
 
 

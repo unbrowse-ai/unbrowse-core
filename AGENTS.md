@@ -460,18 +460,19 @@ CONTRIBUTING.md ("Branches and releases") says how each branch releases.
 ## Self-merging PRs
 
 Agents may merge a pull request when Lewis authorized the work and the checks below pass. Use the guarded GitHub CLI
-installed at `~/.local/bin/gh`. It refuses failed, cancelled, unfinished, missing, and stale PR checks.
+installed at `~/.local/bin/gh`. When it can read GitHub, it refuses failed, cancelled, unfinished, missing, and stale PR
+checks. Missing or unreadable evidence blocks the merge.
 
 - Confirm the PR is ready and in scope. Its base is `staging`, or `release/*` for a fix. A `no-self-merge` label, a
   conflict, a requested review, or an unresolved review thread stops the merge.
 - Check the current merge tree and verified head. If staging moved and the changed base touches the PR's files or
   changes its checks, refresh the branch and rerun the whole scorecard. Use `gh pr checks <number> --watch` and confirm
   that the required workflows ran and every check is green.
-- Record Verification and Scorecard in the PR, with an independent review of the exact patch (`git patch-id`) by an
-  agent who ran the change. New behaviour over 300 lines of code takes three independent reviews. Keep the merge
+- Record Verification and Scorecard in the PR. Require an independent PASS on the exact patch (`git patch-id`) from
+  an agent who ran the change. New behaviour over 300 lines of code takes three independent reviews. Keep the merge
   scorecard, regression and code-comment rules above.
 - When these checks hold, run `gh pr merge <number> --squash --match-head-commit <verified-head>`. Use the guarded
-  command for the merge. Agents do not approve their own PRs, edit branch rules, or override a red merge guard.
+  command for the merge. Agents do not approve PRs, edit branch rules, or override a red merge guard.
 - `.github/self-merge.json` records the performance goals. Measure them with `scripts/goals/measure.py` on a scratch
   node from the tree. Show the baseline and treatment for any change intended to move a goal.
 
