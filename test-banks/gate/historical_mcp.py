@@ -8,6 +8,11 @@ from threading import Lock, Thread
 from urllib.parse import urlsplit
 
 
+def send(output_lock, reply):
+    with output_lock:
+        print(json.dumps(reply), flush=True)
+
+
 def forward(url, headers, line, message, output_lock):
     conn = http.client.HTTPConnection(url.hostname, url.port, timeout=330)
     session = None
@@ -32,8 +37,7 @@ def forward(url, headers, line, message, output_lock):
     if "id" in message:
         if problem:
             answer = {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32001, "message": problem}}
-        with output_lock:
-            print(json.dumps(answer), flush=True)
+        send(output_lock, answer)
     return session
 
 
@@ -49,7 +53,16 @@ def main():
     workers = []
     try:
         for line in sys.stdin:
-            message = json.loads(line)
+            if not line.strip():
+                continue
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                send(output_lock, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "not JSON"}})
+                continue
+            if not isinstance(message, dict):
+                send(output_lock, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "expected a request object"}})
+                continue
             if message.get("method") in ("initialize", "notifications/initialized"):
                 if session := forward(url, headers, line, message, output_lock):
                     headers["Mcp-Session-Id"] = session
