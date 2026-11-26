@@ -274,8 +274,8 @@ pub fn headings(body: &str) -> Vec<String> {
 }
 
 /// A page's answer, as a route that targets it answers: the JSON state it embeds in a `application/json` script
-/// (`__NEXT_DATA__`) when that state holds what the page shows, else the page read (`read`). An embedded object
-/// also carries the rendered links when it has no `links` field. `true` beside it says it is the page read.
+/// (`__NEXT_DATA__`) when that state holds what the page shows, else the page read (`read`). `true` beside it says
+/// it is the page read.
 pub fn answer(body: &str, base: &url::Url) -> (Value, bool) {
     answer_like(body, base, None, &[])
 }
@@ -290,7 +290,7 @@ pub fn answer_asked(body: &str, base: &url::Url, asked: &[&str]) -> (Value, bool
 /// The same, for a route that recorded its answer's shape (`like`): the state blob shaped like it, which stands as
 /// the answer even when it holds little of the page (a search with no results is still that search's state).
 pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&str]) -> (Value, bool) {
-    let mut page = read(body, base);
+    let page = read(body, base);
     let shaped = like.filter(|l| l.as_object().is_some_and(|o| !o.is_empty()));
     let embedded = crate::trace::embedded_json_like(body, shaped).and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let like_it = |state: &Value| shaped.is_some_and(|l| crate::trace::shares_top_keys(state, l));
@@ -299,23 +299,23 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&
         let state = state.to_string();
         asked.iter().filter(|v| v.trim().chars().count() >= 3 && !crate::slots::is_flag(v)).any(|v| crate::trace::carries_text(&state, v) && !says_most_of(&said, v))
     };
-    let mut state = match embedded {
-        Some(state) if like_it(&state) => state,
+    match embedded {
+        Some(state) if like_it(&state) => (state, false),
         // A reader sees the page's prices. A state that holds the page's words and none of the prices its text shows is
         // the frame the page drew them in, and the text answers.
-        Some(state) if prices_only_in_text(&state, page["text"].as_str().unwrap_or_default()) => return (page, true),
-        Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => state,
-        _ => return (page, true),
-    };
-    let rendered_links = page.get_mut("links").and_then(Value::as_array_mut).filter(|links| !links.is_empty());
-    if let (Some(object), Some(links)) = (state.as_object_mut(), rendered_links) {
-        object.entry("links").or_insert_with(|| {
-            let mut seen = std::collections::HashSet::new();
-            links.retain(|link| link["url"].as_str().is_some_and(|url| seen.insert(url.to_owned())));
-            Value::Array(std::mem::take(links))
-        });
+        Some(state) if prices_only_in_text(&state, page["text"].as_str().unwrap_or_default()) => (page, true),
+        Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => (state, false),
+        _ => (page, true),
     }
-    (state, false)
+}
+
+/// The links the received markup actually rendered. Preserve distinct query strings and the first text for a URL.
+pub(crate) fn rendered_links(body: &str, base: &url::Url) -> Vec<Value> {
+    let mut page = read(body, base);
+    let mut links = std::mem::take(page["links"].as_array_mut().expect("a page read has links"));
+    let mut seen = std::collections::HashSet::new();
+    links.retain(|link| link["url"].as_str().is_some_and(|url| seen.insert(url.to_owned())));
+    links
 }
 
 /// The fewest lines with a price that make a page's text a price list.
@@ -725,6 +725,23 @@ mod tests {
     }
 
     #[test]
+    fn rendered_links_do_not_change_the_structured_answer() {
+        let base = url::Url::parse("https://shop.example/search?q=desk").unwrap();
+        let html = |state: &str, link: &str| format!(r#"<html><body><main><a href="{link}">Browse catalog</a></main><script type="application/json">{state}</script></body></html>"#);
+        let initial = json!({ "items": [{"name": "desk"}], "total": 1 });
+        let state = initial.to_string();
+        let (first, _) = answer_asked(&html(&state, "/catalog?view=a"), &base, &["desk"]);
+        let (second, _) = answer_like(&html(&state, "/catalog?view=b"), &base, Some(&initial), &["desk"]);
+        assert_eq!(first, initial);
+        assert_eq!(first, second);
+        let empty = json!({ "items": [] });
+        let (reply, _) = answer_like(&html(&empty.to_string(), "/catalog"), &base, Some(&initial), &["desk"]);
+        assert_eq!(reply, empty);
+        assert!(crate::answer::lists_nothing(&reply, &["desk"]));
+        assert!(crate::replay::answers_like(&crate::graph::shape(&first), &crate::graph::shape(&empty)));
+    }
+
+    #[test]
     fn a_page_answer_keeps_links_alongside_its_embedded_state() {
         let html = r#"<html><head><title>Packages</title></head><body>
             <nav><a href="/login">Sign in</a></nav>
@@ -737,7 +754,7 @@ mod tests {
         let (replayed, is_page) = answer_like(html, &base, Some(&shape), &["playwright"]);
         assert!(!is_page);
         assert_eq!(replayed["items"], shape["items"]);
-        assert_eq!(replayed["links"], json!([
+        assert_eq!(Value::Array(rendered_links(html, &base)), json!([
             { "text": "playwright", "url": "https://www.example.com/packages/playwright" },
             { "text": "Versions", "url": "https://www.example.com/packages/playwright?tab=versions" }
         ]));
