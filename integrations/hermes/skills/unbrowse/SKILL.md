@@ -103,6 +103,10 @@ your goal's come back in `network_offers`, each with what it does: if one does w
 `entry_id` (as the `route_id`). A write that fails is never retried for you: read
 `result.retry` (`as_is`, `check_first`, `never`) before sending it again.
 
+## Remember or connect results
+
+When the user asks to remember a result, compare it with a previous answer, or follow a relationship across API responses, use the `unbrowse-memory` companion when it is available. Use the normal Unbrowse tools for each live read and the companion for saved evidence and joins. Save a response only when the user asks to retain it.
+
 ## Links
 
 A link like `unbrowse://example.com/0x…` names a route. `unbrowse_open` (`unb open <link>`) shows what it names and

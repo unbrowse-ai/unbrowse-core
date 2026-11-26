@@ -1,6 +1,6 @@
 ---
 name: unbrowse-memory
-description: Remember and recall what an Unbrowse route returned, find a previously seen web view across local agent sessions, and compare a fresh authorized read with what the user saw earlier. Use for requests to remember a web result or explain what changed since a prior look.
+description: Remember and recall what an Unbrowse route returned, find a previously seen web view across local agent sessions, and compare a fresh authorized read with what the user saw earlier. Use to remember a web result, explain what changed since a prior look, or join related records across responses from one API.
 ---
 
 # Unbrowse memory
@@ -48,6 +48,33 @@ For a single record, use `"rows": ""` for the root or point to a nested object, 
 1. Run `python3 -I scripts/memory.py --scope work recall "release blockers"`. Use an exact view name when you have it. Open a result with `get <observation_id>` in the same scope. Its `binding` holds the route ID and the original arguments.
 2. For a current comparison, get a fresh successful `unbrowse_do` reply using that binding under the owner's normal authorization. Recall the head **before** the site call, then submit the new reply with that head as `expected`. A changed route binding needs a new view. Use `compare <before-id> <after-id>` to compare any two retained checkpoints for the same view. A record absent from a response might still exist on the site.
 3. Cite the checkpoint IDs, recording times and source when explaining a difference. If the fresh read fails, report it and cite the last recorded observation. `checked_at` records local confirmation time. A repeated identical result advances that time and keeps the original observation ID.
-4. Use `forget <view> <current-id>` when the owner asks to remove that view and its history from the store.
+4. Use `forget <view> <current-id>` when the owner asks to remove that view, its history, and its relationship rules from the store.
 
 For an ambiguous query, local MiniLM can add one dense candidate alongside lexical results. With FastEmbed and the MiniLM model already cached locally, run `recall "…" --semantic 0.45` in that Python environment. The score is a retrieval cutoff. The agent judges which returned evidence answers the question. Explicit route reads still go through Unbrowse.
+
+## Join two views from one API
+
+Use this for a question that needs evidence from two responses, such as “Which open orders contain recalled products?” Ask the owner to confirm a relationship when the API's documentation or an explicit reference cannot establish it. Use the same local account scope and HTTPS API origin for both reads. For a one-off comparison, set `UNBROWSE_MEMORY_HOME` to a private temporary directory for the whole workflow and remove that directory afterward.
+
+Remember the source first. Its selected fields must include the reference, such as `/product_id`. A target such as `products` can use its record key `/id` or a selected scalar field. Register the relationship by passing JSON on stdin to `python3 -I scripts/memory.py --scope work link`:
+
+```json
+{
+  "name": "order-product",
+  "from": {"view": "orders", "field": "/product_id"},
+  "to": {
+    "view": "products",
+    "field": "/id",
+    "source": {
+      "url": "https://api.example.com/products",
+      "goal": "Read product IDs and recall status",
+      "inputs": {},
+      "fields": ["items[].id", "items[].recalled"]
+    }
+  }
+}
+```
+
+Run `links` to find existing rules and `graph order-product` to follow one rule. Use `--key` with a JSON integer or quoted string to select one source record. For a historical answer, include both `--source <observation_id>` and `--target <observation_id>`. Cite the observation ID, timestamp and response pointer on each side. Pointers locate values in the original `unbrowse_do` result's `data` as received by the skill. `get` can inspect the retained fields at those pointers.
+
+Read `linked` rows as observed matches. Missing, incompatible, or ambiguous results leave the relationship unresolved. Pass `next_read.args` to the normal Unbrowse tool only when the user has asked for the related live evidence. Then remember that result with the exact declared target arguments and query the graph again. An older checkpoint without response pointers needs a fresh observation. Treat dates and coverage as part of the answer, including partial results caused by pagination or limits.

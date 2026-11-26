@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Copies the unbrowse skill (skills/unbrowse/SKILL.md) into the plugins that can't link it.
+"""Copies the Unbrowse skills into the plugins that bundle them.
 
 Claude Code links skills/unbrowse. Codex skips symlinks when it installs a plugin, and OpenClaw and Hermes install a
 plugin's folder alone, so each carries a copy. A copy is the root skill with its "## Connect (once)" section replaced
 by the platform's own, the sections that don't apply to it dropped, and the platform's front matter added. Everything
-else is the root skill's, word for word.
+else is the root skill's, word for word. The Codex plugin also carries the complete memory companion.
 
     python3 integrations/sync-skills.py           # write the copies
     python3 integrations/sync-skills.py --check   # write nothing; fail, naming each stale copy
@@ -12,7 +12,7 @@ else is the root skill's, word for word.
 unbrowse-sdk/codegen/generate.py writes the same copies with everything else the manifest and the skill imply (CI
 runs its --check).
 
-Run it after changing skills/unbrowse, and commit what it writes. Python 3.9+, nothing else.
+Run it after changing either skill, and commit what it writes. Python 3.9+, nothing else.
 """
 
 from __future__ import annotations
@@ -22,6 +22,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parent / "skills" / "unbrowse" / "SKILL.md"
+CODEX_SKILLS = HERE / "codex" / "plugins" / "unbrowse" / "skills"
+MEMORY_SOURCE = HERE.parent / "skills" / "unbrowse-memory"
 
 CODEX_CONNECT = """## Connect (once)
 
@@ -73,7 +75,7 @@ metadata:
 # Where each copy goes, the front matter it adds, its Connect section, and the root skill's sections it leaves out:
 # OpenClaw and Hermes call the node through their own tools, so the shell and SDK sections aren't theirs.
 TARGETS = [
-    (HERE / "codex" / "plugins" / "unbrowse" / "skills" / "unbrowse" / "SKILL.md", "", CODEX_CONNECT, ()),
+    (CODEX_SKILLS / "unbrowse" / "SKILL.md", "", CODEX_CONNECT, ()),
     (
         HERE / "openclaw" / "skills" / "unbrowse" / "SKILL.md",
         OPENCLAW_META,
@@ -122,12 +124,18 @@ def copy_for(source: str, meta: str, connect: str, drop: tuple) -> str:
     return f"---\n{front}{meta}---\n{''.join(kept)}"
 
 
+def copies():
+    source = SOURCE.read_text(encoding="utf-8")
+    for path, meta, connect, drop in TARGETS:
+        yield path, copy_for(source, meta, connect, drop)
+    for relative in ("SKILL.md", "scripts/memory.py"):
+        yield CODEX_SKILLS / "unbrowse-memory" / relative, (MEMORY_SOURCE / relative).read_text(encoding="utf-8")
+
+
 def main(argv: list) -> int:
     check = "--check" in argv
-    source = SOURCE.read_text(encoding="utf-8")
     stale = []
-    for path, meta, connect, drop in TARGETS:
-        want = copy_for(source, meta, connect, drop)
+    for path, want in copies():
         have = path.read_text(encoding="utf-8") if path.exists() else None
         if have == want:
             continue
@@ -139,7 +147,7 @@ def main(argv: list) -> int:
             path.write_text(want, encoding="utf-8")
             print(f"wrote {rel}")
     if stale:
-        print("sync-skills: these copies of skills/unbrowse are stale; run python3 integrations/sync-skills.py:", file=sys.stderr)
+        print("sync-skills: these skill copies are stale; run python3 integrations/sync-skills.py:", file=sys.stderr)
         for s in stale:
             print(f"  {s}", file=sys.stderr)
         return 1
