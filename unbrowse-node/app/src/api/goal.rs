@@ -505,11 +505,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                             Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {said}")))
                         }
                     },
+                    Err(e) if ends_the_goal(&route, &url) => return Err(Failed::of_call(e)),
                     Err((status, e)) => {
                         let e = walk_call_failed(status, e, &route);
-                        if ends_the_goal(&route, &url) {
-                            return Err(Failed::of_call((status, e)));
-                        }
                         failed = failed.or(Some(json!({ "route_id": route.id, "error": e })));
                         Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {e}")))
                     }
