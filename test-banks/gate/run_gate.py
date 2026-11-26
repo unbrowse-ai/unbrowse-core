@@ -115,6 +115,10 @@ WARM_RULES = (
     '- This warm task measures replay of a route learned by the preceding task on this node. '
     'Start with unbrowse_do using the Start page as url, the full Task text as goal, and browser: "never". '
     'If the node is still working, collect the same ask by its ID.\n'
+    '- If replay meets a person check (the reply says a challenge, or next: unbrowse_challenge), pass it through the '
+    'node before giving up: unbrowse_challenge (look, then click, drag, hold or type as its picture shows) until it no '
+    'longer asks, then replay the same ask. That is the only browser step a warm ask may take; report a gate only when '
+    'the node could not pass it.\n'
     '- If goal lookup misses, use unbrowse_search with an empty query to list local routes. Inspect a saved route '
     'for the same site and operation, then use unbrowse_call with browser: "never" and the current task\'s values.\n'
     '- Use the order and fields of the site records returned by replay. Use the saved route for any additional '
@@ -136,6 +140,32 @@ SECRET = re.compile(r"(unb_[A-Za-z0-9_.-]{8,}|sk-ant-[A-Za-z0-9_-]+|gh[pousr]_[A
 HANDS = re.compile(r'(?i)"how"\s*:\s*"browse"|needs (clicks|hands)|needs clicks or typing')
 NO_SERVER = re.compile(r"(?i)not (available|connected)|failed to connect|no .*tool")
 LOADS_TOOLS = {"ToolSearch"}
+# A model subscription that has spent its window, or a key that was refused, says so in its own words and says the same
+# thing to every task behind it. That is the run's infrastructure, never the site's verdict: on 26 Nov 2026 the bench
+# wrote 1,970 task "errors" in one run whose every ask was "ChatGPT usage limit reached", and the gate read them as sites
+# the node failed. The phrases are the providers' own, not a site's: no page's answer reaches here (this is read only
+# where the client gave no answer at all).
+CREDENTIAL_REFUSAL = re.compile(
+    r"(?i)(usage|weekly|monthly) limit (?:reached|hit|exceeded)"
+    r"|credit balance is too low|insufficient[_ ]quota|exceeded your current quota|insufficient balance"
+    r"|out of credits|insufficient credits?|add credits to keep going|top up at"
+    r"|invalid (?:api key|x-api-key)|incorrect api key"
+    r"|credential (?:was )?refused|no (?:claude |model |opencode )?credential"
+    r"|oauth token (?:expired|revoked)|not (?:logged|signed) in to opencode|reconnect opencode")
+# The one refusal that answers later by itself. A rate limit is waited out and asked again, each wait twice the last
+# (UNB-307, Lewis 26 Nov 2026: "do retries exponential for rate limit"); a spent window or a refused key is not waited
+# for, because no wait brings it back.
+RATE_LIMIT = re.compile(r"(?i)rate limit|too many requests|\b429\b|overloaded|try again in \d+\s*(?:ms|s|sec|seconds)"
+                        r"|temporarily unavailable")
+RETRY_TRIES_DEFAULT = 4
+RETRY_BASE_S_DEFAULT = 5.0
+RETRY_CAP_S = 300.0
+# Set when the credential refuses an ask: the wave in flight stops starting tasks, so one dead window costs one ask, not
+# every task behind it. A run that resumes retries each of them (infra).
+CREDENTIAL_STOP = threading.Event()
+# What the node said answered an ask: a route it called (`called`), or the page learned, walked or handed over.
+HOW = re.compile(r'"how"\s*:\s*"([a-z_]+)"')
+BROWSER_USED = re.compile(r'"browser"\s*:\s*true')
 TRACE_RESULT_LIMIT = 8_000
 JUDGE_TRACE_LIMIT = 20_000
 
@@ -274,6 +304,56 @@ def run_claude(cmd, timeout):
             return out.splitlines(), "timeout", True
 
 
+def rate_limit_words(lines, err):
+    """What the provider said when it asked to be asked again later, or "" when it did not.
+
+    A rate limit is the one refusal a wait fixes: a per-minute window, a burst of 12 parallel asks, an `overloaded`. A
+    spent usage window (`usage limit reached`) matches nothing here and is not waited for — no wait brings it back.
+    """
+    text = "\n".join((lines or [])[-20:]) + "\n" + (err or "")
+    found = RATE_LIMIT.search(text)
+    return found.group(0) if found else ""
+
+
+def retry_settings(env=None):
+    """How many asks, and the first wait: `GATE_RETRY_TRIES` and `GATE_RETRY_BASE_S`, or the defaults.
+
+    Read per call so a test, and a workflow that wants a longer first wait, both say so in the environment.
+    """
+    env = os.environ if env is None else env
+    try:
+        tries = max(1, int(env.get("GATE_RETRY_TRIES") or RETRY_TRIES_DEFAULT))
+    except ValueError:
+        tries = RETRY_TRIES_DEFAULT
+    try:
+        base = max(0.0, float(env.get("GATE_RETRY_BASE_S") or RETRY_BASE_S_DEFAULT))
+    except ValueError:
+        base = RETRY_BASE_S_DEFAULT
+    return tries, base
+
+
+def run_model(cmd, timeout, say=print):
+    """`run_claude`, and when the provider says it is rate limited, wait and ask again: each wait twice the last, capped.
+
+    A rate limit is the provider asking for time, not a verdict on a site. Without this a burst of parallel asks turns a
+    wave of tasks into `error`: on 26 Nov 2026 the 1k bench filed rate-limited asks as task errors, and a resume skipped
+    them as done. With it, the ask that was only told to wait comes back with an answer, and the record is the answer.
+    An ask still limited after every wait is `infra` (a rerun retries it) and does not stop the run: one lane's
+    congestion is not the next lane's.
+    """
+    tries, delay = retry_settings()
+    lines, err, timed_out = [], "", False
+    for attempt in range(1, tries + 1):
+        lines, err, timed_out = run_claude(cmd, timeout)
+        words = "" if timed_out else rate_limit_words(lines, err)
+        if not words or attempt == tries:
+            return lines, err, timed_out
+        say(f"  rate limited ({words}); waiting {delay:.0f}s and asking again ({attempt}/{tries})")
+        time.sleep(delay)
+        delay = min(delay * 2, RETRY_CAP_S)
+    return lines, err, timed_out
+
+
 def trace_excerpt(text):
     return limit_evidence(SECRET.sub("[REDACTED]", text), TRACE_RESULT_LIMIT)
 
@@ -313,7 +393,8 @@ def parse_stream(lines):
                     calls.append(c)
         elif ev.get("type") == "result":
             final = ev.get("result") or ""
-            meta = {k: ev.get(k) for k in ("duration_ms", "num_turns", "total_cost_usd", "is_error", "subtype")}
+            meta = {k: ev.get(k) for k in ("duration_ms", "num_turns", "total_cost_usd", "is_error", "subtype",
+                                            "agent_cli", "usage")}
     return calls, final, meta
 
 
@@ -388,6 +469,18 @@ def read_verdict(lines):
     return verdict, meta
 
 
+def credential_refusal(res):
+    """What the model's credential said when it refused the ask, or "" when it did not refuse.
+
+    Read only where the client gave no answer at all, and only for the providers' own words for a spent window or a
+    refused key: a site's 401 or a page's words are in a tool reply, never here."""
+    for text in (res.get("stderr") or "", res.get("final_text") or ""):
+        found = CREDENTIAL_REFUSAL.search(text)
+        if found:
+            return found.group(0)
+    return ""
+
+
 def first_outcome(res):
     """The outcome the client's run alone settles, or None when the answer goes to the judge."""
     ans, calls = res.get("answer"), res.get("trace") or []
@@ -397,6 +490,9 @@ def first_outcome(res):
         for c in unb
     )
     res["browsed"] = any(c["tool"].endswith("unbrowse_browse") for c in unb)
+    # Whether the client took a check through the node's own tool (unbrowse_challenge), or gave up without it: a gate is
+    # the node's wall, and the record says whether the client asked it to pass one. It never changes the outcome.
+    res["challenged"] = any(c["tool"].endswith("unbrowse_challenge") for c in unb)
     if res.get("phase") == "warm":
         res["warm_browser"] = warm_browser(unb)
     if not unb and NO_SERVER.search(res.get("final_text") or ""):
@@ -411,6 +507,18 @@ def first_outcome(res):
         res["fail_reason"] = "off_node: " + (", ".join(other) if other else "an answer with no call to the node")
         return "infra"
     if not isinstance(ans, dict) or ans.get("status") not in ("answered", "gate", "failed"):
+        refused = credential_refusal(res)
+        if refused:
+            # The credential's refusal is the run's, not the site's: rerun it when the credential answers again, and
+            # stop the run at once (run_one) rather than write a thousand task errors behind it.
+            res["fail_reason"] = f"credential: {refused}"
+            return "infra"
+        limited = rate_limit_words([res.get("final_text") or ""] if not calls else [], res.get("stderr") or "")
+        if limited:
+            # Still limited after every wait (run_model): a rerun retries it, and the run goes on, because one lane's
+            # congestion is not the next lane's verdict.
+            res["fail_reason"] = f"rate_limited: {limited}"
+            return "infra"
         return "error"
     if ans["status"] == "gate":
         return "set_aside"
@@ -497,6 +605,9 @@ def client_result(task, args, lines, err, timed_out, wall_s):
         wall_s = meta["duration_ms"] / 1000
     return {"id": task["id"], "source": task["source"], "phase": task.get("phase", "cold"), "after": task.get("after"),
             "check": task["check"], "model": args.model,
+            # What the wrapper says it ran (a switch can run another model than the argv's `--model`); None when the
+            # answer did not come from the wrapper. The floor and the candidate must answer with the same one.
+            "model_ran": (meta.get("agent_cli") or {}).get("model"),
             "judge_model": args.judge_model, "node_build": args.build, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "wall_s": round(wall_s or 0, 1), "timed_out": timed_out, "meta": meta,
             "task_text": task.get("task", ""), "final_text": SECRET.sub("[REDACTED]", final or "")[-4000:], "answer": last_json(final),
@@ -577,7 +688,7 @@ def run_one(task, args, watch=None):
     t0 = time.time()
     if watch:
         watch.start(task["id"])
-    lines, err, timed_out = run_claude([args.claude] + client_argv(args, task, args.mcp), args.timeout)
+    lines, err, timed_out = run_model([args.claude] + client_argv(args, task, args.mcp), args.timeout)
     res = client_result(task, args, lines, err, timed_out, time.time() - t0)
     if watch:
         res["node_peak_rss_mb"], killed = watch.end(task["id"])
@@ -588,11 +699,17 @@ def run_one(task, args, watch=None):
     res["outcome"] = first_outcome(res)
     if res["outcome"] is None:
         cold = load_results(args.out).get(task["after"]) if task.get("after") else None
-        jlines, _, _ = run_claude([args.claude] + judge_argv(args, task, res, cold), 300)
+        jlines, _, _ = run_model([args.claude] + judge_argv(args, task, res, cold), 300)
         res["outcome"] = judged_outcome(res, *read_verdict(jlines))
     if task.get("after"):
         res["outcome"] = twin_outcome(res, load_results(args.out).get(task["after"]))
     write_result(res, args.out)
+    if str(res.get("fail_reason") or "").startswith("credential:"):
+        why = str(res["fail_reason"]).split(": ", 1)[-1]
+        CREDENTIAL_STOP.set()
+        raise SystemExit(f"run_gate: the model's credential refused the ask ({why}); stopped at {res['id']}. "
+                         f"Nothing about the site is measured: give the run a credential that answers and run it again "
+                         f"(the task is infra, and a rerun retries it).")
     return res
 
 
@@ -907,6 +1024,7 @@ def cmd_run(args):
     if args.stop_file and os.path.exists(args.stop_file):
         print("stop file present; not starting")
         return 0
+    CREDENTIAL_STOP.clear()
     print(f"{len(todo)} to run, {len(done)} already in {args.out}", flush=True)
     watch = None
     if args.node_pid_file:
@@ -919,7 +1037,7 @@ def cmd_run(args):
     for wave, jobs in ((cold, 1), (warm, max(1, len(warm)))):
         with cf.ThreadPoolExecutor(jobs) as ex:
             futs = [ex.submit(lambda t=t: None if (args.stop_file and os.path.exists(args.stop_file)) or (watch and watch.dead)
-                              else run_one(t, args, watch)) for t in wave]
+                              or CREDENTIAL_STOP.is_set() else run_one(t, args, watch)) for t in wave]
             for f in cf.as_completed(futs):
                 f.result()
     if watch:
