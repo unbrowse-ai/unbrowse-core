@@ -94,9 +94,16 @@ pub fn served_by_the_browser(route: &Route, given: &HashMap<String, String>) -> 
 /// (`its_call`), read as the route reads its answer (`as_the_route_reads`) for the values asked (`given`). The first
 /// reply of a learn is this answer, the browser's for this value; the route's own first call confirms it behind the
 /// reply. None where the walk made no answered call of the route.
-pub fn walks_answer(route: &Route, trace: &Trace, given: &HashMap<String, String>) -> Option<serde_json::Value> {
+pub fn walks_answer(route: &Route, trace: &Trace, given: &HashMap<String, String>) -> Option<crate::run::WholeAnswer> {
     let j = its_call(route, trace)?;
-    as_the_route_reads(route, &trace.exchanges[j], &asked_of(route, given))
+    let exchange = &trace.exchanges[j];
+    let data = as_the_route_reads(route, exchange, &asked_of(route, given))?;
+    let content_type = exchange.response_header("content-type").unwrap_or(&exchange.response_mime);
+    let links = exchange.response_body.as_deref()
+        .filter(|body| unbrowse_learn::page::is_markup(content_type, body))
+        .map(|body| unbrowse_learn::page::links_beside_state(body, &exchange.url, &data))
+        .unwrap_or_default();
+    Some(crate::run::WholeAnswer::from_walk(route, data, links))
 }
 
 /// The call of `trace` that is `route`'s target, answered: the last request the step would send, with a 2xx reply.
@@ -532,17 +539,22 @@ pub(crate) fn records_place(v: &serde_json::Value, words: &[String]) -> Option<S
 pub(crate) fn observed_search_list(data: &serde_json::Value, term: &str) -> Option<String> {
     let words = [term.to_lowercase()];
     let place = records_place(data, &words).filter(|p| p != WHOLE)?;
+    let rows = stable_list_at(data, &place)?.as_array()?;
+    let named = rows.iter().filter(|row| row.is_object() && names_one(row, &words)).count();
+    (named >= 3 && named * 2 >= rows.len()).then_some(place)
+}
+
+pub(crate) fn stable_list_at<'a>(data: &'a serde_json::Value, place: &str) -> Option<&'a serde_json::Value> {
     let mut value = data;
     for key in place.split('/').filter(|key| !key.is_empty()) {
         let object = value.as_object()?;
-        if object.keys().filter(|name| key_name(name) == key).count() != 1 {
+        let mut named = object.iter().filter(|(name, _)| key_name(name) == key).map(|(_, value)| value);
+        value = named.next()?;
+        if named.next().is_some() {
             return None;
         }
-        value = object.get(key)?;
     }
-    let rows = value.as_array()?;
-    let named = rows.iter().filter(|row| row.is_object() && names_one(row, &words)).count();
-    (named >= 3 && named * 2 >= rows.len()).then_some(place)
+    value.is_array().then_some(value)
 }
 
 /// The records place of an answer that is one record ([`records_place`]): the answer whole.
@@ -957,8 +969,8 @@ mod tests {
     #[test]
     fn a_learns_first_answer_is_the_walks_own_call_read_as_the_route_reads() {
         let brass = HashMap::from([("q".to_string(), "brass".to_string())]);
-        assert_eq!(walks_answer(&route(), &walk("brass", true), &brass), Some(records("brass")));
-        assert_eq!(walks_answer(&route_with_its_pages(), &walk_and_its_next_page("brass"), &brass), Some(records("brass")), "the route's own call, not the page's next page");
+        assert_eq!(walks_answer(&route(), &walk("brass", true), &brass).map(|answer| answer.data), Some(records("brass")));
+        assert_eq!(walks_answer(&route_with_its_pages(), &walk_and_its_next_page("brass"), &brass).map(|answer| answer.data), Some(records("brass")), "the route's own call, not the page's next page");
         assert_eq!(walks_answer(&route(), &walk("brass", false), &brass), None, "the walk made no call of the route");
     }
 
@@ -1025,7 +1037,7 @@ mod tests {
         route.graph.steps[0].url = first.into();
         route.graph.steps[0].fields.clear();
         let trace = Trace { exchanges: vec![call(first, &records("first").to_string()), call(second, &records("second").to_string())], inputs: Vec::new() };
-        assert_eq!(walks_answer(&route, &trace, &HashMap::new()), Some(records("first")));
+        assert_eq!(walks_answer(&route, &trace, &HashMap::new()).map(|answer| answer.data), Some(records("first")));
     }
 
     /// An answer that holds the walk's records but never says the new value back is the site answering something else

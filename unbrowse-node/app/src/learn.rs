@@ -4640,7 +4640,16 @@ fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String], goal: &str
         let values: Vec<&str> = asked.iter().map(String::as_str).collect();
         return match unbrowse_learn::page::answer_asked(body, &e.url, &values) {
             (page, true) => goal::page_holding(&page, fields, asked),
-            (state, false) => goal::holding_for_goal(&state, fields, asked, goal),
+            (state, false) => {
+                let held = goal::holding_for_goal(&state, fields, asked, goal);
+                if (!held.has_shapes() || !held.has_record_fields(goal, fields)) && fields.iter().any(|f| f.shape == goal::Shape::Link) {
+                    let links = unbrowse_learn::page::links_beside_state(body, &e.url, &state);
+                    if let Some(linked) = goal::holding_with_rendered_links(&state, &links, fields, asked, goal) {
+                        return linked;
+                    }
+                }
+                held
+            }
         };
     }
     if let Some(v) = e.json_body() {
@@ -5625,7 +5634,7 @@ fn heard_after(first: &store::Heard, second: &store::Heard) -> store::Heard {
 
 /// What the walk `id` that taught `route` answered the ask with, for the values `given` (`confirm::walks_answer`):
 /// None where the walk is gone or made no answered call of the route.
-pub fn walks_answer(walks: &Walks, id: &str, route: &Route, given: &HashMap<String, String>) -> Option<serde_json::Value> {
+pub fn walks_answer(walks: &Walks, id: &str, route: &Route, given: &HashMap<String, String>) -> Option<crate::run::WholeAnswer> {
     let guard = walks.0.locked();
     let walk = guard.get(id)?;
     confirm::walks_answer(route, &walk.trace, given)
@@ -9363,14 +9372,18 @@ mod tests {
         let cards: Vec<_> = (1..=6).map(|n| serde_json::json!({
             "title": format!("Desk lamp model {n}"),
             "price": "$36.00",
-            "url": format!("https://shop.example/products/{n}")
+            "photo": format!("https://shop.example/photos/{n}.jpg")
         })).collect();
         let state = serde_json::json!({"search":{"session":session,"results":cards}});
         let offers: String = (1..=6).map(|n| format!(
             "<article><a href='/products/{n}'>Desk lamp model {n}</a><span>$36.00</span></article>"
         )).collect();
         let page = format!("<html><body>{offers}<script type='application/json'>{state}</script></body></html>");
-        let mut api = walked("POST", "https://shop.example/api/search", &serde_json::json!({"results":cards}).to_string(), false);
+        let api_cards: Vec<_> = cards.iter().cloned().enumerate().map(|(i, mut card)| {
+            card["url"] = format!("https://shop.example/products/{}", i + 1).into();
+            card
+        }).collect();
+        let mut api = walked("POST", "https://shop.example/api/search", &serde_json::json!({"results":api_cards}).to_string(), false);
         api.request_headers.push(("content-type".into(), "application/json".into()));
         api.request_body = Some(serde_json::json!({"query":"lamp","session":session}).to_string());
         let trace = Trace { exchanges: vec![main_page(200, rendered_url, &page), api], inputs: vec![] };

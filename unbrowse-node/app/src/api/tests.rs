@@ -4890,7 +4890,8 @@ fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_
     let inputs = goal::inputs_for(&route, &url, HashMap::new());
     let subject = crate::learn::subject_of(&url, "details of this item");
     let ask = Asked { url: &url, goal: "details of this item", subject: &subject, reworded: false, sibling: false, given: &inputs };
-    let first = goal::take_the_walks_answer(&route, &inputs, &[], &serde_json::from_str(item("7731", "brass desk lamp", 40)).unwrap(), &ask, 1234).expect("the walk's answer answers");
+    let whole = serde_json::from_str::<Value>(item("7731", "brass desk lamp", 40)).unwrap().into();
+    let first = goal::take_the_walks_answer(&route, &inputs, &[], &whole, &ask, 1234).expect("the walk's answer answers");
     assert!(first["data"].to_string().contains("brass desk lamp"), "{first}");
     // The walk's reply is a whole CallResult, as agent-api.json publishes it: every learned unbrowse_do broke its schema
     // when it said `answered_by` and left out ms, paid_usdc, paid_unb, possible_commit and retry (QA run 44691479204).
@@ -4962,6 +4963,56 @@ fn a_walk_and_its_replay_return_the_same_saved_records() {
     assert_eq!(warm["result"]["browser"], false);
     assert_eq!(cold["data"], warm["result"]["data"]);
     assert_eq!(cold["data"]["items"][0]["title"], "Lamp");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_document_walk_and_its_replay_keep_the_links_to_their_structured_records() {
+    let goal_text = "List the first five results: each title, price and link";
+    let items: Vec<_> = (0..5).map(|i| json!({
+        "title": format!("Brass Desk Lamp {i}"), "price": "$25", "photo": format!("/photos/{i}.jpg")
+    })).collect();
+    let page = |related| {
+        let anchors = (0..5).map(|i| {
+            let label = if related { format!("Brass Desk Lamp {i} $25") } else { format!("Shop information {i}") };
+            format!("<a href='/item/{i}'>{label}</a>")
+        }).collect::<String>();
+        let titles = (0..5).map(|i| format!("<p>Brass Desk Lamp {i}</p>")).collect::<String>();
+        let promotions: Vec<_> = (0..5).map(|i| json!({
+            "title": format!("Shop information {i}"), "price": "$25"
+        })).collect();
+        format!("<html><head><title>Desk lamps</title><script type='application/json'>{}</script></head><body><main>{titles}{anchors}</main></body></html>",
+            json!({"searchResults": {"listings": items}, "promotions": promotions}))
+    };
+    let body = page(true);
+    let (home, rt, node, agent, port) = node_and_site("walked-rendered-links", vec![(200, Box::leak(body.clone().into_boxed_str()))]);
+    let url = format!("http://127.0.0.1:{port}/search");
+    let graph = serde_json::from_value(json!({ "provisional": false, "steps": [{
+        "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false
+    }] })).unwrap();
+    let mut route = store::Route::from_graph("once".into(), goal_text.into(), url.clone(), graph).unwrap();
+    route.heard.records_at = Some("searchResults/listings".into());
+    store::save_route(&route).unwrap();
+    let trace = |body: String| unbrowse_learn::Trace { inputs: Vec::new(), exchanges: vec![unbrowse_learn::Exchange {
+        method: "GET".into(), url: url.parse().unwrap(), request_headers: Vec::new(), request_body: None,
+        status: 200, response_headers: Vec::new(), response_body: Some(body), response_mime: "text/html".into(),
+        resource_type: Some("Document".into()), main_frame: Some(true),
+    }] };
+    let given = HashMap::new();
+    let ask = Asked { url: &url, goal: goal_text, subject: &[], reworded: false, sibling: false, given: &given };
+    let walked = crate::learn::confirm::walks_answer(&route, &trace(body), &given).unwrap();
+    assert_eq!(walked.data["searchResults"]["listings"].as_array().unwrap().len(), 5);
+    let cold = goal::take_the_walks_answer(&route, &given, &[], &walked, &ask, 42).expect("the document names and links its five rows");
+    assert_eq!(cold["browser"], true);
+    assert_eq!(cold["data"]["links"][0]["url"], format!("http://127.0.0.1:{port}/item/0"));
+
+    let unrelated = crate::learn::confirm::walks_answer(&route, &trace(page(false)), &given).unwrap();
+    assert_eq!(unrelated.data["promotions"].as_array().unwrap().len(), 5);
+    assert!(goal::take_the_walks_answer(&route, &given, &[], &unrelated, &ask, 42).is_none());
+    let next = DoBody { goal: goal_text.into(), url, inputs: given, session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let warm = rt.block_on(do_goal(&node, &agent, next)).unwrap();
+    assert_eq!(warm["result"]["browser"], false);
+    assert_eq!(warm["result"]["data"]["links"], cold["data"]["links"]);
     let _ = std::fs::remove_dir_all(&home);
 }
 

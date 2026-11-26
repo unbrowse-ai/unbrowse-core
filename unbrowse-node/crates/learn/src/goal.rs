@@ -204,6 +204,65 @@ pub fn holding_for_goal(answer: &Value, fields: &[Field], asked: &[String], goal
     holding_ranked(answer, fields, asked, linked_records_required(goal, fields))
 }
 
+/// Embedded records can carry prices and names while the same document renders their links in its markup.
+/// An anchor supplies a field only when its label names the record and its address is unique to that match.
+pub fn holding_with_rendered_links(answer: &Value, links: &[Value], fields: &[Field], asked: &[String], goal: &str) -> Option<Holding> {
+    if links.is_empty() || !fields.iter().any(|f| f.shape == Shape::Link) {
+        return None;
+    }
+    let anchors: Vec<_> = links.iter().filter_map(|anchor| {
+        let address = anchor["url"].as_str().filter(|address| link(address))?;
+        Some((anchor["text"].as_str().map(link_label)?, address))
+    }).collect();
+    let mut sets = Vec::new();
+    if let Some(records) = answer.as_array() {
+        let records: Vec<&Value> = records.iter().filter(|value| value.is_object()).collect();
+        if !records.is_empty() {
+            sets.push(records);
+        }
+    } else {
+        lists(answer, 0, true, &mut sets);
+    }
+    let asked = asked_words(asked);
+    sets.into_iter().map(|records| {
+        let mut used = std::collections::HashSet::new();
+        let reads: Vec<_> = records.into_iter().map(|record| {
+            let mut read = Read::of(record, RECORD_DEPTH);
+            if !read.link {
+                let mut labels = Vec::new();
+                record_labels(record, 0, &mut labels);
+                let mut matching = anchors.iter().filter(|(anchor, _)| labels.iter().any(|label| {
+                    anchor == label || anchor.strip_prefix(label.as_str()).is_some_and(|rest| rest.starts_with(' '))
+                })).map(|(_, address)| *address);
+                if let Some(address) = matching.next().filter(|_| matching.next().is_none()) {
+                    read.link = used.insert(address);
+                }
+            }
+            read
+        }).collect();
+        held_reads(&reads, fields, &asked)
+    }).filter(|holding| holding.has_shapes() && holding.has_record_fields(goal, fields)).max_by_key(rank)
+}
+
+fn link_label(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+fn record_labels(record: &Value, depth: usize, labels: &mut Vec<String>) {
+    let Some(object) = record.as_object().filter(|_| depth < 4) else { return };
+    for (key, value) in object {
+        if key_words(key).iter().any(|word| matches!(word.as_str(), "name" | "title")) {
+            if let Some(text) = value.as_str().or_else(|| value.get("text").and_then(Value::as_str)) {
+                let label = link_label(text);
+                if label.chars().count() >= 5 {
+                    labels.push(label);
+                }
+            }
+        }
+        record_labels(value, depth + 1, labels);
+    }
+}
+
 fn holding_ranked(answer: &Value, fields: &[Field], asked: &[String], prefer_records: bool) -> Holding {
     let asked = asked_words(asked);
     let mut sets: Vec<Vec<&Value>> = Vec::new();
@@ -363,6 +422,10 @@ fn held_one(answer: &Value, fields: &[Field], _asked: &[String]) -> Holding {
 /// search repeated).
 fn held(records: &[&Value], fields: &[Field], asked: &[String], depth: usize) -> Holding {
     let reads: Vec<Read> = records.iter().map(|r| Read::of(r, depth)).collect();
+    held_reads(&reads, fields, asked)
+}
+
+fn held_reads(reads: &[Read], fields: &[Field], asked: &[String]) -> Holding {
     let half = |n: usize| n * 2 >= reads.len();
     let includes_images = fields.iter().any(|f| image_word(&f.word));
     let mut h = empty(fields);
@@ -716,6 +779,30 @@ mod tests {
         }
         let held = holding_for_goal(&answer, &requested, &[], goal);
         assert!(held.has_shapes() && held.has_record_fields(goal, &requested));
+    }
+
+    #[test]
+    fn rendered_links_must_identify_distinct_records() {
+        let goal = "list results with name, price and link of each";
+        let answer = serde_json::json!({"results": (0..5).map(|i| serde_json::json!({
+            "property": {"displayName": {"text": format!("Meadow Room {i}")}},
+            "price": "$36"
+        })).collect::<Vec<_>>()});
+        let anchors: Vec<_> = (0..5).map(|i| serde_json::json!({
+            "text": format!("Meadow Room {i} $36"), "url": format!("/property/{i}")
+        })).collect();
+        assert!(holding_with_rendered_links(&answer, &anchors, &fields(goal), &[], goal).is_some());
+        let duplicate_address: Vec<_> = anchors.iter().cloned().map(|mut anchor| {
+            anchor["url"] = "/property".into();
+            anchor
+        }).collect();
+        assert!(holding_with_rendered_links(&answer, &duplicate_address, &fields(goal), &[], goal).is_none());
+        let ambiguous: Vec<_> = anchors.iter().cloned().chain(anchors.iter().cloned().map(|mut anchor| {
+            anchor["url"] = format!("{}?other=1", anchor["url"].as_str().unwrap()).into();
+            anchor
+        })).collect();
+        assert!(holding_with_rendered_links(&answer, &ambiguous, &fields(goal), &[], goal).is_none());
+        assert!(holding_with_rendered_links(&answer, &anchors, &fields("name and price"), &[], "name and price").is_none());
     }
 
     /// A storefront grid keeps each price as a numeric minor-unit amount with a sibling currency
