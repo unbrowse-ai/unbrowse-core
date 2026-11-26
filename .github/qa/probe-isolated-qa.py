@@ -29,8 +29,10 @@ def call(server, name, args, canary):
 
 helper = Path(__file__).with_name("pr_guest.py").resolve()
 command = [sys.executable, "-I", str(helper)]
-archive, output = sys.argv[1:]
+incoming, package, output = sys.argv[1:]
 digest = "710e566c9eba38db76a58e5c3895da0b283162cc6ecdba0e8706a934b53bf81c"
+archive = Path(incoming).parent / "verified-build.tar"
+subprocess.run([*command, "take-artifact", incoming, "node-build.tar", str(archive)], check=True)
 scratch = Path(subprocess.check_output([*command, "stage", archive, digest], text=True).strip())
 private = scratch / "runner"
 private.mkdir(mode=0o700)
@@ -43,7 +45,10 @@ assert subprocess.run([*sudo, "/bin/test", "-w", str(scratch / "build/unb")]).re
 
 config_path = private / "mcp.json"
 try:
-    raw = subprocess.check_output([*command, "start-qa", str(scratch), "17963", str(config_path)], text=True, timeout=540)
+    raw = subprocess.check_output(
+        [*command, "start-qa", str(scratch), "17963", str(config_path), "--sdk-package", package],
+        text=True, timeout=540,
+    )
 except subprocess.SubprocessError:
     log = scratch / "qa-bootstrap.log"
     if log.is_file():
@@ -60,4 +65,17 @@ files = subprocess.check_output([*sudo, "/bin/ls", str(shots)], text=True)
 picture = next(name for name in files.splitlines() if name.endswith("-window-open.png"))
 subprocess.run([*command, "copy-picture", str(scratch), f"steps/{picture}", output], check=True)
 assert Path(output).stat().st_size > 10_000
-print("ISOLATED_QA_OK real QA bootstrap, signed app MCP, terminal MCP, and native window MCP all crossed the guest boundary")
+sdk = call(config["qa"], "terminal", {"program": "unbrowse", "args": ["where"], "timeout": 30}, canary)
+assert "exit 0" in repr(sdk), repr(sdk)[:700]
+print("ISOLATED_QA_OK real QA bootstrap, signed app MCP, terminal MCP, SDK, and native window MCP crossed the guest boundary", flush=True)
+
+gate = private / "gate.json"
+try:
+    subprocess.run([*command, "start-gate", str(scratch), "17970", str(gate)], check=True, timeout=540)
+except subprocess.SubprocessError:
+    log = scratch / "gate-17970.log"
+    if log.is_file():
+        print(log.read_text()[-3000:])
+    raise
+assert call(json.loads(gate.read_text())["mcpServers"]["unbrowse"], "unbrowse_whoami", {}, canary)
+print("ISOLATED_GATE_OK the existing gate bootstrap opened its bank MCP under the guest identity")
