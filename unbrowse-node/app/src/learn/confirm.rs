@@ -68,7 +68,7 @@ pub struct Confirmation {
 #[derive(Clone)]
 pub struct WalkedAnswer {
     pub data: serde_json::Value,
-    pub url: url::Url,
+    pub answer_origin: Option<String>,
     pub sent: Vec<Vec<unbrowse_learn::slots::Slot>>,
     pub route_id: String,
 }
@@ -118,7 +118,8 @@ impl WalkedAnswer {
                 }
             }
         }
-        Self { data, url: trace.exchanges[target].url.clone(), sent, route_id: route.id.clone() }
+        let answer_origin = trace.exchanges[target].response_origin(&trace.exchanges[..target]);
+        Self { data, answer_origin, sent, route_id: route.id.clone() }
     }
 }
 
@@ -989,7 +990,7 @@ mod tests {
         let brass = HashMap::from([("q".to_string(), "brass".to_string())]);
         let answer = walks_answer(&route(), &walk("brass", true), &brass).expect("the walk answered");
         assert_eq!(answer.data, records("brass"));
-        assert_eq!(answer.url.origin().ascii_serialization(), "https://shop.example");
+        assert_eq!(answer.answer_origin.as_deref(), Some("https://shop.example"));
         assert_eq!(walks_answer(&route_with_its_pages(), &walk_and_its_next_page("brass"), &brass).map(|a| a.data), Some(records("brass")), "the route's own call, not the page's next page");
         assert!(walks_answer(&route(), &walk("brass", false), &brass).is_none(), "the walk made no call of the route");
     }
@@ -1320,7 +1321,7 @@ mod tests {
         let answer = the_browsers_answer(Some(&first), &by_counts, &learned, &second, &glass()).expect("the browser got an answer");
         assert_eq!(answer.data, records("glass"), "the records the browser got for the word, not the counts");
         assert_eq!(answer.route_id, "learned");
-        assert!(answer.url.as_str().contains("per_page=20"), "the origin belongs to the same captured response");
+        assert_eq!(answer.answer_origin.as_deref(), Some("https://shop.example"));
         assert_eq!(the_browsers_answer(Some(&first), &learned, &by_counts, &second, &glass()).map(|a| a.data), Some(records("glass")), "whichever of the two is which");
         // The walk found nothing: its own answer, which says so, is the reply.
         let word = "qzxvorb";

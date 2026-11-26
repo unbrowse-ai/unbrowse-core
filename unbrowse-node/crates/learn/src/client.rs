@@ -1592,8 +1592,7 @@ impl RouteClient {
             Err(e) => return (Err(e), ledger),
         };
         self.made.answered(run.rungs.clone());
-        let origin = matches!(run.target.url.scheme(), "http" | "https")
-            .then(|| run.target.url.origin().ascii_serialization());
+        let origin = run.answer_origin;
         // A reply the site's own code unpacks was turned into its answer by the replay (`replay::run`), which counts the
         // decoder's rung on the answer's step: the target here is already what the page read.
         let body = run.target.response_body.as_deref().unwrap_or_default();
@@ -7351,6 +7350,36 @@ mod client_state_tests {
         assert_eq!(client.take_answer_origin().as_deref(), Some("https://shop.example.com:9443"));
         client.answer_origin = Some("https://tenant563918.shop.example.com".into());
         client.borrowed.insert("session".into(), "563918".into());
+        assert!(client.take_answer_origin().is_none());
+    }
+
+    #[test]
+    fn an_answer_origin_omits_authorization_issued_during_the_read() {
+        struct AuthorizedRedirect;
+        impl Answer for AuthorizedRedirect {
+            fn answer(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                if req.url.path() == "/authenticate" {
+                    return Reply(200, "application/json", r#"{"token":"Fresh739251"}"#).answer(req);
+                }
+                assert!(req.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == "Bearer Fresh739251"));
+                let mut reply = Reply(200, "application/json", r#"{"items":[1]}"#).answer(req)?;
+                reply.request_headers.clone_from(&req.headers);
+                reply.url.set_host(Some("tenantfresh739251.shop.example.com")).unwrap();
+                Ok(reply)
+            }
+        }
+        let auth = step(0, "/authenticate");
+        let mut target = step(1, "/search");
+        target.fields.push(crate::graph::Field {
+            loc: Loc::Header("authorization".into()),
+            class: Class::Derived { origin: crate::provenance::Origin {
+                exchange: auth.exchange, url: auth.url.clone(), at: crate::provenance::At::Json { pointer: "/token".into() },
+                wrap: Some(("Bearer ".into(), String::new())),
+            } },
+        });
+        let mut client = RouteClient::new(Graph { steps: vec![auth, target], ..Graph::default() });
+        client.wire = Some(|| Box::new(AuthorizedRedirect));
+        assert_eq!(client.call(&HashMap::new()).unwrap()["items"][0], 1);
         assert!(client.take_answer_origin().is_none());
     }
 

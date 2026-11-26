@@ -4902,7 +4902,7 @@ fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_
     };
     let captured = learn::confirm::walks_answer(&route, &trace, &inputs).expect("the walk made the first call");
     let first = goal::take_the_walks_answer(&route, &inputs, &[], &captured.data, &ask, 1234).expect("the walk's answer answers");
-    let first = goal::with_walk_evidence(first, &route, &inputs, &inputs, &captured);
+    let first = goal::with_walk_evidence(first, &route, &inputs, &captured);
     assert_eq!(first["answer_route_id"], route.id);
     assert_eq!(first["answer_origin"], format!("http://127.0.0.1:{port}"));
     assert!(first.get("ignored_inputs").is_none(), "the first capture sent its input: {first}");
@@ -4926,7 +4926,8 @@ fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_
         "origin": { "exchange": lookup.exchange, "url": lookup.url, "at": { "from": "json", "pointer": "/ref" } }
     }])).unwrap();
     packed.graph.steps.insert(0, lookup);
-    let given = HashMap::from([("id".into(), "8842".into())]);
+    let given = goal::inputs_for(&packed, &format!("http://127.0.0.1:{port}/browse?id=8842"), HashMap::new());
+    assert_eq!(given.get("id").map(String::as_str), Some("8842"));
     let captured = |variables: &str| {
         let lookup = |variables: &str, body: &str| {
             let mut url = url::Url::parse(&format!("http://127.0.0.1:{port}/api/lookup")).unwrap();
@@ -4942,8 +4943,8 @@ fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_
     };
     let sent = captured(r#"{"filter":{"id":"8842"},"tag":"preview"}"#);
     let wrong = captured(r#"{"filter":{"id":"7731"},"tag":"8842"}"#);
-    assert!(goal::with_walk_evidence(json!({}), &packed, &given, &given, &sent).get("ignored_inputs").is_none());
-    assert_eq!(goal::with_walk_evidence(json!({}), &packed, &given, &given, &wrong)["ignored_inputs"], json!(["id"]));
+    assert!(goal::with_walk_evidence(json!({}), &packed, &given, &sent).get("ignored_inputs").is_none());
+    assert_eq!(goal::with_walk_evidence(json!({}), &packed, &given, &wrong)["ignored_inputs"], json!(["id"]));
     // The walk's reply is a whole CallResult, as agent-api.json publishes it: every learned unbrowse_do broke its schema
     // when it said `answered_by` and left out ms, paid_usdc, paid_unb, possible_commit and retry (QA run 44691479204).
     crate::apischema::check(&crate::apischema::r("CallResult"), &first, &crate::apischema::types()).unwrap_or_else(|e| panic!("the walk's reply {first}: {e}"));

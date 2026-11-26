@@ -176,30 +176,30 @@ fn a_walk_reply_reports_its_actual_origin_without_secret_hosts() {
     route.inputs[0].secret = true;
     let inputs = HashMap::from([("q".into(), "Private-Test-Value".into())]);
     let mut answer = learn::confirm::WalkedAnswer {
-        data: json!({"items": [1]}), url: "https://catalog.example:9443/records?x=1".parse().unwrap(), sent: vec![Vec::new()],
+        data: json!({"items": [1]}), answer_origin: Some("https://catalog.example:9443".into()), sent: vec![Vec::new()],
         route_id: route.id.clone(),
     };
     let reply = json!({"ok": true, "data": answer.data});
-    let missing = with_walk_evidence(reply.clone(), &route, &inputs, &inputs, &answer);
+    let missing = with_walk_evidence(reply.clone(), &route, &inputs, &answer);
     assert_eq!(missing["answer_origin"], "https://catalog.example:9443");
     assert_eq!(missing["answer_route_id"], route.id);
     assert_eq!(missing["ignored_inputs"], json!(["q"]));
     assert_eq!(missing["data"], reply["data"]);
     answer.sent[0].push(unbrowse_learn::slots::Slot { loc: unbrowse_learn::Loc::Query("q".into()), value: "Private-Test-Value".into() });
-    assert!(with_walk_evidence(reply.clone(), &route, &inputs, &inputs, &answer).get("ignored_inputs").is_none());
+    assert!(with_walk_evidence(reply.clone(), &route, &inputs, &answer).get("ignored_inputs").is_none());
     answer.sent[0].push(unbrowse_learn::slots::Slot { loc: unbrowse_learn::Loc::Query("q".into()), value: "different-value".into() });
-    assert_eq!(with_walk_evidence(reply.clone(), &route, &inputs, &inputs, &answer)["ignored_inputs"], json!(["q"]));
-    answer.url = "https://private-test-value.catalog.example/records".parse().unwrap();
-    assert!(with_walk_evidence(reply.clone(), &route, &inputs, &inputs, &answer).get("answer_origin").is_none());
+    assert_eq!(with_walk_evidence(reply.clone(), &route, &inputs, &answer)["ignored_inputs"], json!(["q"]));
+    answer.answer_origin = Some("https://private-test-value.catalog.example".into());
+    assert!(with_walk_evidence(reply.clone(), &route, &inputs, &answer).get("answer_origin").is_none());
     let pin = HashMap::from([("q".into(), "739251".into())]);
-    answer.url = "https://tenant739251api.catalog.example/records".parse().unwrap();
-    assert!(with_walk_evidence(reply.clone(), &route, &pin, &pin, &answer).get("answer_origin").is_none());
+    answer.answer_origin = Some("https://tenant739251api.catalog.example".into());
+    assert!(with_walk_evidence(reply.clone(), &route, &pin, &answer).get("answer_origin").is_none());
     let day = HashMap::from([("q".into(), "2026-06-21".into())]);
-    answer.url = "https://catalog.example/records".parse().unwrap();
+    answer.answer_origin = Some("https://catalog.example".into());
     answer.sent = vec![vec![unbrowse_learn::slots::Slot { loc: unbrowse_learn::Loc::Query("q".into()), value: "21/06/2026".into() }]];
-    assert!(with_walk_evidence(reply.clone(), &route, &day, &day, &answer).get("ignored_inputs").is_none());
+    assert!(with_walk_evidence(reply.clone(), &route, &day, &answer).get("ignored_inputs").is_none());
     answer.route_id = "other-route".into();
-    let other = with_walk_evidence(reply, &route, &day, &day, &answer);
+    let other = with_walk_evidence(reply, &route, &day, &answer);
     assert_eq!(other["answer_route_id"], "other-route");
     assert!(other.get("answer_origin").is_none());
     let _ = std::fs::remove_dir_all(&home);
