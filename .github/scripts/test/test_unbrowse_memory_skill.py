@@ -205,7 +205,10 @@ class UnbrowseMemorySkill(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         installed = home / ".agents" / "skills"
-        self.assertIn("`unbrowse-memory` companion", (installed / "unbrowse" / "SKILL.md").read_text())
+        front_door = (installed / "unbrowse" / "SKILL.md").read_text()
+        self.assertIn("`unbrowse-memory` companion", front_door)
+        self.assertIn("Which of my open orders contain recalled products?", front_door)
+        self.assertIn("Choose the sources, route arguments and relationship fields yourself", front_door)
         companion = installed / "unbrowse-memory"
         self.assertFalse(companion.is_symlink())
         self.assertEqual((companion / "scripts" / "memory.py").read_bytes(), HELPER.read_bytes())

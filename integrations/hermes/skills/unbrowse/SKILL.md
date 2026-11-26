@@ -103,9 +103,9 @@ your goal's come back in `network_offers`, each with what it does: if one does w
 `entry_id` (as the `route_id`). A write that fails is never retried for you: read
 `result.retry` (`as_is`, `check_first`, `never`) before sending it again.
 
-## Remember or connect results
+## Remember and answer related questions
 
-When the user asks to remember a result, compare it with a previous answer, or follow a relationship across API responses, use the `unbrowse-memory` companion when it is available. Use the normal Unbrowse tools for each live read and the companion for saved evidence and joins. Save a response only when the user asks to retain it.
+Use the `unbrowse-memory` companion when available for ordinary questions such as “What changed since I last looked?” or “Which of my open orders contain recalled products?” Recognize when the answer needs related records even if the user only names the result they want. Choose the sources, route arguments and relationship fields yourself, and use the normal Unbrowse tools for live reads. Answer in the user's terms with the relevant evidence. Save results across sessions only when the user asks to retain them.
 
 ## Links
 
