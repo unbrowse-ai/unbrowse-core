@@ -4,8 +4,7 @@ import http.client
 import json
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor
-from threading import Lock
+from threading import Lock, Thread
 from urllib.parse import urlsplit
 
 
@@ -47,14 +46,20 @@ def main():
         "Content-Type": "application/json",
     }
     output_lock = Lock()
-    with ThreadPoolExecutor() as workers:
+    workers = []
+    try:
         for line in sys.stdin:
             message = json.loads(line)
             if message.get("method") in ("initialize", "notifications/initialized"):
                 if session := forward(url, headers, line, message, output_lock):
                     headers["Mcp-Session-Id"] = session
             else:
-                workers.submit(forward, url, headers.copy(), line, message, output_lock)
+                worker = Thread(target=forward, args=(url, headers.copy(), line, message, output_lock))
+                worker.start()
+                workers.append(worker)
+    finally:
+        for worker in workers:
+            worker.join()
 
 
 if __name__ == "__main__":

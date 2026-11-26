@@ -1256,12 +1256,17 @@ class RunAgain(Fixture):
             def log_message(self, *_):
                 pass
 
-        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        class Server(http.server.ThreadingHTTPServer):
+            request_queue_size = 64
+
+        with Server(("127.0.0.1", 0), Handler) as server:
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                for methods in (("slow", "quick"), ("drop", "tools/list")):
-                    with self.subTest(methods=methods):
+                for methods in (("slow", "quick"), ("slow",) * 33 + ("quick",), ("drop", "tools/list")):
+                    with self.subTest(first=methods[0], count=len(methods)):
+                        slow_started.clear()
+                        quick_arrived.clear()
                         messages = [{"id": i, "method": method} for i, method in enumerate(("initialize", *methods), 1)]
                         run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
                                              input="".join(json.dumps(message) + "\n" for message in messages),
@@ -1270,12 +1275,13 @@ class RunAgain(Fixture):
                                                   "UNBROWSE_NODE": f"http://127.0.0.1:{server.server_port}"})
                         self.assertEqual(run.returncode, 0, run.stderr)
                         replies = {reply["id"]: reply for reply in map(json.loads, run.stdout.splitlines())}
-                        self.assertEqual(set(replies), {1, 2, 3})
-                        self.assertTrue(replies[3]["result"])
+                        self.assertEqual(set(replies), set(range(1, len(messages) + 1)))
+                        self.assertTrue(replies[len(messages)]["result"])
                         if methods[0] == "drop":
                             self.assertEqual(replies[2]["error"]["code"], -32001)
                         else:
-                            self.assertTrue(replies[2]["result"], "the quick request must reach the server before the slow one finishes")
+                            self.assertTrue(all(replies[i]["result"] for i in range(2, len(messages))),
+                                            "the quick request must reach the server before the slow ones finish")
             finally:
                 server.shutdown()
                 worker.join()
