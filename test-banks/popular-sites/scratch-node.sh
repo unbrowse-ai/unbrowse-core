@@ -162,7 +162,7 @@ chmod +x "$dir/guard-browser"
 # The node's own pid goes in node.pid, not a background function's subshell: `kill` has to reach the node, and a run measures it.
 # The subshell becomes the node (`in_place`), so no copy of this script is left waiting behind it.
 start() {
-  (in_place=1 in_scratch sh -c 'trap "" HUP; echo $$ > "$0"; exec "$1" < /dev/null' "$dir/node.pid" "$node" >> "$dir/node.log" 2>&1) &
+  (in_place=1 in_scratch sh -c 'echo $$ > "$0"; exec nohup "$1"' "$dir/node.pid" "$node" >> "$dir/node.log" 2>&1) &
 }
 
 wait_for() {

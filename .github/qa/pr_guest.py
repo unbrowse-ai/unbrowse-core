@@ -271,7 +271,8 @@ def start_gate(scratch, port, output, token_only=False):
     log = scratch / f"gate-{port}.log"
     with open(log, "xb", opener=owner_only) as evidence:
         subprocess.run([*switch, "/bin/sh", str(bootstrap), str(folder)],
-                       cwd=scratch, env=SUDO_ENV, stdout=evidence, stderr=evidence, check=True, timeout=820)
+                       cwd=scratch, env=SUDO_ENV, stdin=subprocess.DEVNULL, stdout=evidence, stderr=evidence,
+                       start_new_session=True, check=True, timeout=820)
     token = subprocess.check_output([*switch, "/usr/bin/head", "-c", "64", str(folder / "token")],
                                     cwd=scratch, env=SUDO_ENV, text=True, timeout=10).strip()
     config = {"mcpServers": {"unbrowse": unbrowse_mcp(scratch, port, token, folder / "home/node")}}

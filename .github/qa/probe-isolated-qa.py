@@ -28,6 +28,7 @@ def call(server, name, args, canary):
 
 
 helper = Path(__file__).with_name("pr_guest.py").resolve()
+os.umask(0o077)
 command = [sys.executable, "-I", str(helper)]
 incoming, package, output = sys.argv[1:]
 digest = "710e566c9eba38db76a58e5c3895da0b283162cc6ecdba0e8706a934b53bf81c"
