@@ -422,8 +422,9 @@ def fetch_actions_identity(url: str, key: str) -> str:
 def fetch_subscription_access(url: str, key: str, *, job_token: str = "", tokens: int = 1) -> str:
     try:
         parts = urlsplit(url)
+        expected_path = "/v1/chatgpt-actions-access" if job_token else "/v1/chatgpt-access"
         if (parts.scheme != "https" or not parts.hostname or parts.username is not None or
-                parts.path != "/v1/chatgpt-access" or parts.query or parts.fragment):
+                parts.path != expected_path or parts.query or parts.fragment):
             raise Refused("expected the HTTPS ChatGPT credential endpoint")
         connection = http.client.HTTPSConnection(parts.netloc, timeout=40)
     except ValueError:
