@@ -884,6 +884,7 @@ jobs:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       CLAUDE_CODE_OAUTH_TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
       RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
+      ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
 
   # The run's summary, from a job that holds no secret and only reads: a fresh checkout of the pushed commit's scripts
   # reads what the agent left (its report, verdict, screenshots and cost) as data, pictures every check (the agent's own
