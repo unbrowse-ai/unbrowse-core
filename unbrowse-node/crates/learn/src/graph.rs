@@ -1631,7 +1631,16 @@ fn issued_this_visit(trace: &Trace, value: &str) -> bool {
 }
 
 fn immutable_public_script(e: &Exchange) -> bool {
-    if e.resource_type.as_deref() != Some("Script") || !(200..300).contains(&e.status) ||
+    let script = match e.resource_type.as_deref() {
+        Some("Script") => true,
+        None | Some("Other") => {
+            let mime = e.response_mime.split(';').next().unwrap_or_default().trim();
+            ["application/javascript", "text/javascript", "application/ecmascript", "text/ecmascript"]
+                .iter().any(|kind| mime.eq_ignore_ascii_case(kind))
+        }
+        Some(_) => false,
+    };
+    if !script || !(200..300).contains(&e.status) ||
         e.request_header("authorization").is_some() || e.request_header("cookie").is_some() ||
         e.response_header("set-cookie").is_some() {
         return false;
@@ -1827,12 +1836,20 @@ mod session_header_tests {
             graph.steps[0].fields.iter_mut().find(|f| f.loc == Loc::Header("authorization".into())).unwrap().class = Class::Unconfirmed { value: bearer.into() };
             graph
         };
-        let (mut public, mut private) = (unconfirmed(), unconfirmed());
+        let (mut public, mut private, mut worker, mut data) = (unconfirmed(), unconfirmed(), unconfirmed(), unconfirmed());
         assert_eq!(session_headers(&mut public, &trace), vec![("authorization".into(), bearer.into())]);
         assert!(!serde_json::to_string(&public).unwrap().contains(bearer));
         trace.exchanges[0].response_headers[0].1 = "private, immutable".into();
         assert!(session_headers(&mut private, &trace).is_empty());
         assert!(private.steps[0].needs_browser);
+
+        trace.exchanges[0].response_headers[0].1 = "max-age=31536000, immutable".into();
+        trace.exchanges[0].resource_type = Some("Other".into());
+        assert_eq!(session_headers(&mut worker, &trace), vec![("authorization".into(), bearer.into())]);
+        assert!(!worker.steps[0].needs_browser);
+        trace.exchanges[0].response_mime = "application/json".into();
+        assert!(session_headers(&mut data, &trace).is_empty());
+        assert!(data.steps[0].needs_browser);
     }
 
     /// A header that only says what the body is, spelled also in a script the page loaded, was not issued for the visit
