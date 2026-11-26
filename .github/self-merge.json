@@ -1,5 +1,6 @@
 {
   "_what": "pr-gate's policy for this repo (~/.claude/skills/self-merge). Read from a PR's base branch, so a PR can't loosen its own gate. *_extra keys add to the defaults, never replace them.",
+  "countersign_paths": [],
   "required_sections": [
     "Scorecard"
   ],
