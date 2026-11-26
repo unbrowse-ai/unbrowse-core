@@ -424,9 +424,12 @@ pub(super) fn query_records(route: &crate::store::Route, data: &serde_json::Valu
         if matching.next().is_some() {
             return None;
         }
-        let mut lists = value.get("data")?.as_object()?.iter().filter_map(|(name, list)| {
+        let data = value.get("data")?.as_object()?;
+        let mut lists = data.iter().filter_map(|(name, list)| {
             let items = list.as_array()?;
-            if items.len() < 2 || super::confirm::key_name(name) != name {
+            if items.len() < 2 || super::confirm::key_name(name) != name
+                || data.keys().any(|other| other != name && super::confirm::key_name(other) == name)
+            {
                 return None;
             }
             let holding = goal::holding_for_goal(list, fields, &[], goal_text);

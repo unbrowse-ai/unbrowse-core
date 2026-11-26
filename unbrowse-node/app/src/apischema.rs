@@ -176,7 +176,7 @@ pub fn types() -> Map<String, Value> {
             ),
         ),
         // `browser` and `browser_fetch` are absent from a node older than the browser add-on.
-        ("Whoami", obj(json!({ "agent": s(), "address": s(), "node": s(), "browser": r("BrowserState"), "browser_fetch": yes(), "owner": r("OwnerReach") }), &["agent", "address", "node"])),
+        ("Whoami", obj(json!({ "agent": s(), "address": s(), "node": s(), "browser": r("BrowserState"), "browser_fetch": yes(), "call_browser": yes(), "owner": r("OwnerReach") }), &["agent", "address", "node"])),
         // The node's setup as one list (`setup::status`): `setup_status` for the owner, `unbrowse_setup` for an agent, which
         // also says what it did and what to hand the person (`person`), never a command.
         ("SetupStep", obj(json!({ "id": s(), "done": yes(), "optional": yes(), "said": s(), "next": or_null(r("Next")) }), &["id", "done", "optional", "said", "next"])),

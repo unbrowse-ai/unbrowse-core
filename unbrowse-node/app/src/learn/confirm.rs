@@ -1776,6 +1776,10 @@ mod tests {
         ambiguous["state(main)"] = matching;
         ambiguous["state(sidebar)"] = earlier["state"].clone();
         assert!(by_its_call(&route, &glass(), &ambiguous).is_err(), "normalizing the parent path must not merge two caches");
+        let mut aliases = page("glass", "fulfilled", &new);
+        let entry = aliases["state"]["queries"].as_object_mut().unwrap().values_mut().next().unwrap();
+        entry["data"]["events(stale)"] = serde_json::json!(old);
+        assert!(by_its_call(&route, &glass(), &aliases).is_err(), "the saved record path must not match a stale list beside it");
     }
 
     /// A page's state says its menus, its footer and its translations again for every value: thousands of values beside

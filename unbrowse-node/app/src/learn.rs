@@ -6396,9 +6396,15 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 let i = document_answer(&w.trace, &view.site)?;
                 let page = &w.trace.exchanges[i];
                 let asked = url::Url::parse(url).ok()?;
+                let requested = unbrowse_learn::trace::asked_pairs(&asked);
+                // The settled page can add its own parameters. Every input the caller gave must still be there,
+                // without an extra occurrence of a name the caller supplied.
+                let kept_the_ask = unbrowse_learn::trace::asked_pairs(&page.url).into_iter()
+                    .filter(|(name, _)| requested.iter().any(|(key, _)| key == name))
+                    .eq(requested.iter().cloned());
                 let same_page = page.url.origin() == asked.origin()
                     && page.url.path().trim_end_matches('/') == asked.path().trim_end_matches('/')
-                    && unbrowse_learn::trace::asked_pairs(&page.url) == unbrowse_learn::trace::asked_pairs(&asked);
+                    && kept_the_ask;
                 (i < index && same_page && !is_rejected(&rejected, page) && lists_the_ask(page, goal, &query_values)).then_some(i)
             });
             if let Some(opening) = opening {
@@ -6707,13 +6713,14 @@ fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Si
     let id = walk_id(&site);
     // The page the browsing is on, when the part of the log read starts after it was opened: kept beside the log.
     let known_page = std::fs::read_to_string(crate::browse::page_file(&site)).ok().filter(|p| !p.trim().is_empty());
+    let decisions = Mutex::new(Vec::new());
     let outcome = from_log(&site, marks.at, |session| {
         crate::setups::note(&site, &session);
         // Only this session's steps are its flow: the same browser may be serving another's (`browse::acting_at`).
         // Moved out of the session read, not copied: a page's flow can be hundreds of MB of answers.
         let own = session.into_only(|t| crate::browse::acting_at(&site, t).is_none_or(|w| w == browsing));
         let mut own = own;
-        learn_from_flow(&mut own, &site, goal.as_deref(), flow, marks.sent, until.unwrap_or(f64::INFINITY), &id, &|_| {}, known_page.as_deref())
+        learn_from_flow(&mut own, &site, goal.as_deref(), flow, marks.sent, until.unwrap_or(f64::INFINITY), &id, &|event| decisions.locked().push(event), known_page.as_deref())
     });
     eprintln!("   [learn] {site} until={until:?}: {}", match &outcome { Ok(Outcome::Route { by, .. }) => format!("route by {by}"), Ok(Outcome::Unsent(w)) => format!("unsent: {w}"), Ok(Outcome::Nothing(w)) => format!("nothing: {w}"), Err(e) => format!("err: {e}") });
     let learned = match outcome {
@@ -6749,7 +6756,11 @@ fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Si
                     Some(old)
                 }
                 None => {
-                    eye(Eye::Started { walk: id.clone(), url: site.clone(), goal: route.what.clone(), agent: who.to_string() });
+                    let origin = url::Url::parse(&route.root).map(|page| page.origin().ascii_serialization()).unwrap_or_else(|_| format!("https://{site}/"));
+                    eye(Eye::Started { walk: id.clone(), url: origin, goal: goal.clone().unwrap_or_else(|| route.what.clone()), agent: who.to_string() });
+                    for event in decisions.into_inner().unwrap_or_else(|err| err.into_inner()) {
+                        eye(event);
+                    }
                     // A route the browsing found and the node could not keep is said, never dropped in silence: the
                     // agent was told its steps become a route.
                     let kept = keep_browsed(route, &site, who, &id, eye).map_err(|why| eprintln!("   [learn] {site}: the route the browsing found was not kept: {why}")).ok();
@@ -9331,6 +9342,7 @@ mod tests {
     fn a_cold_read_keeps_its_opening_results_alongside_the_dependent_call() {
         let _home = store::scratch_home("opening-search-route");
         let url = "https://shop.example/search?q=lamp";
+        let rendered_url = "https://shop.example/search?q=lamp&view=cards";
         let what = "search listings for lamp and list the title, price and link of each result";
         let session = "fixture-page-session-9eddbbbe61";
         let cards: Vec<_> = (1..=6).map(|n| serde_json::json!({
@@ -9346,7 +9358,7 @@ mod tests {
         let mut api = walked("POST", "https://shop.example/api/search", &serde_json::json!({"results":cards}).to_string(), false);
         api.request_headers.push(("content-type".into(), "application/json".into()));
         api.request_body = Some(serde_json::json!({"query":"lamp","session":session}).to_string());
-        let trace = Trace { exchanges: vec![main_page(200, url, &page), api], inputs: vec![] };
+        let trace = Trace { exchanges: vec![main_page(200, rendered_url, &page), api], inputs: vec![] };
         let walks = Walks::default();
         keep_walk(&mut walks.0.locked(), "opening".into(), Walk {
             url: url.into(), trace: trace.into(), probes: vec![], recording: None,

@@ -162,6 +162,19 @@ fn main() -> ExitCode {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
+    if args.first().is_some_and(|cmd| cmd == "call") && matches!(&req, Req::Post(_, body) if body["browser"] == "never") {
+        match ask(&base, &token, Req::Get("/v1/whoami".into(), None)) {
+            Ok(capabilities) if capabilities["call_browser"] == true => {}
+            Ok(_) => {
+                eprintln!("this node does not support --browser never on direct route calls. Update it or leave --browser unset");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     match ask(&base, &token, req) {
         Ok(v) => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
