@@ -5,6 +5,7 @@ release.
 """
 
 import pathlib
+import shlex
 import unittest
 
 import yaml
@@ -60,6 +61,11 @@ class ReleaseOrder(unittest.TestCase):
         operations = (RELEASE.parents[2] / "docs/OPERATIONS.md").read_text()
         self.assertIn("gh workflow run release.yml --repo unbrowse-ai/unbrowse --ref release/X.Y", operations)
         self.assertNotIn("gh workflow run release.yml --repo unbrowse-ai/unbrowse-core --ref release/X.Y", operations)
+        variable_commands = [line for line in operations.splitlines() if line.startswith("gh variable ")]
+        self.assertEqual(len(variable_commands), 3)
+        for command in variable_commands:
+            words = shlex.split(command)
+            self.assertEqual(words[words.index("--repo") + 1], "unbrowse-ai/unbrowse")
 
     def test_every_published_file_is_checked_against_the_job_that_made_it(self):
         # The program archives and browser programs are recorded by `platforms`, which runs nothing from a package
