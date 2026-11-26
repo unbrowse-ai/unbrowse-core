@@ -123,11 +123,12 @@ SECRET = re.compile(r"(unb_[A-Za-z0-9_.-]{8,}|sk-ant-[A-Za-z0-9_-]+|gh[pousr]_[A
 HANDS = re.compile(r'(?i)"how"\s*:\s*"browse"|needs (clicks|hands)|needs clicks or typing')
 NO_SERVER = re.compile(r"(?i)not (available|connected)|failed to connect|no .*tool")
 LOADS_TOOLS = {"ToolSearch"}
+TRACE_RESULT_LIMIT = 8_000
 
 
 def reply_says(text):
     """What one node reply says about how it was answered: its `how`s, whether the browser ran, whether the page needs
-    hands. Read from the whole reply, before the trace cuts it to 4000 characters: the node writes `browser` last, and
+    hands. Read from the whole reply before the trace cuts it: the node writes `browser` last, and
     a fresh verifier of #935 (25 Nov 2026) found a 6 KB warm reply that used the browser scored right."""
     try:
         reply = json.loads(text)
@@ -229,7 +230,7 @@ def parse_stream(lines):
                     content = b.get("content")
                     text = content if isinstance(content, str) else " ".join(
                         x.get("text", "") for x in (content or []) if isinstance(x, dict))
-                    c.update(is_error=bool(b.get("is_error")), result=SECRET.sub("[REDACTED]", text)[:4000],
+                    c.update(is_error=bool(b.get("is_error")), result=SECRET.sub("[REDACTED]", text)[:TRACE_RESULT_LIMIT],
                              said=reply_says(text))
                     calls.append(c)
         elif ev.get("type") == "result":
