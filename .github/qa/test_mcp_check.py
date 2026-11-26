@@ -67,6 +67,25 @@ class McpCheckTest(unittest.TestCase):
             self.assertEqual(shot.call_args.args[1], (shots / ".01.html").as_uri())
             self.assertIn("User-agent: *", (shots / ".01.html").read_text())
 
+    def test_chrome_screenshot_retry_uses_a_fresh_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shots = Path(tmp)
+            target = shots / "picture.png"
+            used = []
+
+            def launch(args, **_):
+                profile = Path(next(arg.split("=", 1)[1] for arg in args if arg.startswith("--user-data-dir=")))
+                profile.mkdir(exist_ok=True)
+                used.append(profile)
+                if len(used) == 2 and used[0] != used[1]:
+                    target.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+            with patch.object(mcp_check.subprocess, "run", side_effect=launch):
+                self.assertTrue(mcp_check.chrome_shot("chrome", "file:///page.html", target, shots / ".profile"))
+            self.assertEqual(len(used), 2)
+            self.assertEqual(used[0], shots / ".profile")
+            self.assertFalse(used[1].exists())
+
     def run_check(self, fault="", journey=None):
         tmp = Path(tempfile.mkdtemp())
         (tmp / "server.py").write_text(SERVER)
