@@ -256,6 +256,9 @@ def start_gate(scratch, port, output, token_only=False):
         source = Path(__file__).resolve().parents[2] / "test-banks/popular-sites/scratch-node.sh"
         shutil.copyfile(source, bootstrap)
         bootstrap.chmod(0o644)
+        nohup = kit / "nohup"
+        shutil.copyfile(Path(__file__).with_name("pr_gate_nohup.sh"), nohup)
+        nohup.chmod(0o755)
         (scratch / "debug").symlink_to(scratch / "build", target_is_directory=True)
     node = shutil.which("node")
     if not node:
