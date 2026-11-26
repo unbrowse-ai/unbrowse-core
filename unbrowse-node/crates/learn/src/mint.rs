@@ -385,6 +385,9 @@ pub fn most_for<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> std::time::Duration {
 /// command's own exit, and reading files, ends with the command on every system.
 pub fn ran(mut cmd: Command, most: std::time::Duration) -> Result<std::process::Output, String> {
     use std::process::Stdio;
+    if asked_to_stop() {
+        return Err(agent_browser_core::session::STOPPED.to_string());
+    }
     static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // In the node's own scratch folder, each file made new and the owner's alone: a name someone else made first (a
@@ -1857,6 +1860,10 @@ mod tests {
         assert_eq!(said.as_deref(), Some(agent_browser_core::session::STOPPED));
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "the command ran on after the stop: {:?}", started.elapsed());
         assert_eq!(closed, Ok(true), "the close a stopped walk owes is not cut");
+
+        let already_stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let said = stops_with(already_stopped, || ran(Command::new("unused-after-stop"), std::time::Duration::from_secs(1)));
+        assert_eq!(said.err().as_deref(), Some(agent_browser_core::session::STOPPED));
     }
 
     /// The program's session files are under the home the program reads. Windows leaves `HOME` unset and puts the home

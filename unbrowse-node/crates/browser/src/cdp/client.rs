@@ -207,6 +207,10 @@ impl Relay {
         self.task.is_finished()
     }
 
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.rx.is_empty()
+    }
+
     /// The next message, `Err` with how many went by unread, or None once the line has closed and all it said is read.
     pub async fn recv(&mut self) -> Option<Result<RawCdpMessage, u64>> {
         self.rx.recv().await
