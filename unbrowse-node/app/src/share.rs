@@ -655,6 +655,8 @@ async fn release_within(node: &Node, from: PeerId, content_id: &str, payment: &[
         return Err("the entry is another contributor's".into());
     }
     network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units, seen, &head).await?;
+    let body = std::str::from_utf8(&bytes).map_err(|_| "the route body is not UTF-8")?;
+    crate::vault::check_route_sharing(node.keys.as_ref(), &[body]).map_err(|_| "this node doesn't serve that body")?;
     // A body callers pay for is one the store keeps longest.
     recipe::used_body(content_id, std::time::SystemTime::now());
     #[cfg(test)]

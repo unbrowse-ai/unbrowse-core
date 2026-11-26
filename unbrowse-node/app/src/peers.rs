@@ -280,6 +280,8 @@ impl Listings for ServedListings {
                 out.push(l);
             }
         }
+        let Ok(safe) = crate::vault::route_sharing_guard(self.0.keys.as_ref()) else { return vec![] };
+        out.retain(|listing| serde_json::to_string(listing).is_ok_and(|payload| safe(&payload)));
         out
     }
 }

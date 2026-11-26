@@ -890,8 +890,13 @@ impl Written {
         w
     }
 
+    /// Checks a secret even inside longer strings, without putting it in the shared cache.
+    pub fn secret(value: &str) -> Written {
+        Written { long: true, ..Written::build(value) }
+    }
+
     fn build(value: &str) -> Written {
-        let forms: Vec<(String, bool)> = if value.trim().is_empty() { Vec::new() } else { written_forms(value).into_iter().filter(|(f, _)| !f.is_empty()).collect() };
+        let forms: Vec<(String, bool)> = if value.is_empty() { Vec::new() } else { written_forms(value).into_iter().filter(|(f, _)| !f.is_empty()).collect() };
         let mut lower: Vec<(String, bool)> = Vec::new();
         for (f, within) in &forms {
             let l = f.to_lowercase();

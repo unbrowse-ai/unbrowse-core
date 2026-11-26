@@ -142,8 +142,13 @@ impl Keep {
     /// The secret, `None` when there is none: what `get` can't say, which is the difference between nothing kept and
     /// something kept that didn't read.
     fn find(&self, slot: Slot, site: &str, account: &str) -> Result<Option<Zeroizing<String>>, String> {
+        let all = store::read_json(&self.file, &unbrowse_files::VAULT_SEALED);
+        self.find_in(slot, site, account, &all)
+    }
+
+    fn find_in(&self, slot: Slot, site: &str, account: &str, all: &BTreeMap<String, String>) -> Result<Option<Zeroizing<String>>, String> {
         let name = sealed_name(slot, site, account);
-        let Some(b64) = store::read_json::<BTreeMap<String, String>>(&self.file, &unbrowse_files::VAULT_SEALED).get(&name).cloned() else {
+        let Some(b64) = all.get(&name) else {
             return Ok(None);
         };
         let damaged = || format!("the vault's {} for {account} on {site} is damaged", slot.label());
@@ -893,6 +898,45 @@ pub fn held_secret(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Option<Z
         Some(_) => secret_for(keep, keys, r).map(Some),
         // Nothing held: never the login keychain, which would ask the owner for a password only to hide it.
         None => Ok(None),
+    }
+}
+
+/// Checks the full outbound payload, including response keys and listing metadata. A copied password can appear
+/// on any site. Read the local vault only, with no keychain lookup or prompt, and report no match details.
+pub(crate) fn route_sharing_guard(keys: &dyn KeyStore) -> Result<impl Fn(&str) -> bool, String> {
+    let unread = "the vault could not be checked for passwords, so the route cannot be shared";
+    let logins: Vec<Login> = store::read_json_strict(&path(), &unbrowse_files::VAULT).map_err(|_| unread)?;
+    let mut passwords = Vec::new();
+    if !logins.is_empty() {
+        passwords = sharing_passwords(keys, logins).map_err(|_| unread)?;
+    }
+    Ok(move |text: &str| !passwords.iter().any(|password| password.carries(text)))
+}
+
+fn sharing_passwords(keys: &dyn KeyStore, logins: Vec<Login>) -> Result<Vec<unbrowse_learn::trace::Written>, String> {
+    let keep = crate::vault_keep(Ok(keys))?;
+    let sealed: BTreeMap<String, String> = store::read_json_strict(&keep.file, &unbrowse_files::VAULT_SEALED)?;
+    let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+    let mut passwords = Vec::with_capacity(logins.len());
+    for login in logins {
+        let password = if login.kind == "derived" {
+            Some(derived(&root, &login.site, &login.account, login.counter, login.derivation))
+        } else {
+            keep.find_in(Slot::Password, &login.site, &login.account, &sealed)?
+        };
+        if let Some(password) = password {
+            passwords.push(unbrowse_learn::trace::Written::secret(&password));
+        }
+    }
+    Ok(passwords)
+}
+
+pub(crate) fn check_route_sharing(keys: &dyn KeyStore, payloads: &[&str]) -> Result<(), String> {
+    let safe = route_sharing_guard(keys)?;
+    if payloads.iter().all(|text| safe(text)) {
+        Ok(())
+    } else {
+        Err("this route cannot be shared because its public data contains a vault password".into())
     }
 }
 
@@ -1956,6 +2000,26 @@ mod tests {
         let login = Login { site: "example.com".into(), account: "me".into(), kind: "derived".into(), counter: 0, created: 0, code: false, derivation: DERIVATION };
         store::write_json(&path(), &unbrowse_files::VAULT, &vec![login]).unwrap();
         keys
+    }
+
+    #[test]
+    fn sharing_refuses_vault_passwords_in_any_outbound_field() {
+        let keys = with_login();
+        let keep = crate::vault_keep(Ok(&keys)).unwrap();
+        let stored = "test-password / with symbols";
+        add(&keep, "other.example", "owner", "stored", Some(stored), "test").unwrap();
+        add(&keep, "other.example", "short", "stored", Some("q9"), "test").unwrap();
+        let derived = reveal(&keep, &keys, "example.com", "me").unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(stored);
+        let body = serde_json::json!({"site": "public.example", "response": { &encoded: "string" }}).to_string();
+        let description = format!("Search with {}", derived.as_str());
+        for payload in [&body, &description, "https://public.example/aq9b"] {
+            let err = check_route_sharing(&keys, &[payload]).unwrap_err();
+            assert_eq!(err, "this route cannot be shared because its public data contains a vault password");
+        }
+        assert!(check_route_sharing(&keys, &["https://public.example/items", "Search items"]).is_ok());
+        std::fs::write(&keep.file, "damaged").unwrap();
+        assert!(check_route_sharing(&keys, &["Search items"]).is_err());
     }
 
     fn given(v: &str) -> std::collections::HashMap<String, String> {
