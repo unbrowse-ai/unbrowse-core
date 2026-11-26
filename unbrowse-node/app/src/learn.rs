@@ -6643,15 +6643,22 @@ static BROWSE_LEARN: Mutex<()> = Mutex::new(());
 
 fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Sink, patient: bool) -> Option<(Route, f64)> {
     let since = std::time::Instant::now();
+    let mut waiting_to_leave = false;
     let _one = loop {
+        if unbrowse_learn::mint::asked_to_stop() {
+            return None;
+        }
         match BROWSE_LEARN.try_lock() {
             Ok(one) => break one,
             // A learn that failed partway holds nothing the next one needs: the lock only keeps them one at a time.
             Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
             Err(_) if until.is_some() => {
-                // Leaving advances the flow's mark. This is the last chance to learn from its capture.
-                eprintln!("   [learn] {site}: waiting for the running learn before leaving the page");
-                break BROWSE_LEARN.locked();
+                // Leaving advances the capture mark. A cancelled command stops waiting before it can leave.
+                if !waiting_to_leave {
+                    eprintln!("   [learn] {site}: waiting for the running learn before leaving the page");
+                    waiting_to_leave = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Err(_) if patient && since.elapsed() < std::time::Duration::from_secs(5) => std::thread::sleep(std::time::Duration::from_millis(100)),
             Err(_) => {

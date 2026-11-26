@@ -1189,6 +1189,7 @@ fn a_release_read_finds_the_saved_document_without_a_read_verb() {
     assert_eq!(found.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["document"]);
     assert!(page_routes(&routes, ask, "https://registry.example/images/other").is_empty());
     assert!(page_routes(&routes, "latest image tag settings", "https://other.example/images/widget").is_empty());
+    assert!(page_routes(&routes, "Please update Widget to the latest version", page).is_empty());
 }
 
 #[test]
