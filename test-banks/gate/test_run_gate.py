@@ -924,6 +924,18 @@ class Phases(unittest.TestCase):
         self.assertNotIn("If it offers a browser", warm)
         self.assertNotIn('browser: "never"', cold)
 
+    def test_the_paired_client_recovers_the_tab_and_checks_the_native_result_list(self):
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
+                               claude="claude", judge_model="sonnet")
+        cold = " ".join(run_gate.client_argv(args, TASK, "mcp.json", paired_cold=True))
+        warm = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json"))
+        self.assertIn('use do: ["snapshot"] on the same browser site', cold)
+        self.assertIn("Continue only if the snapshot shows the requested page", cold)
+        self.assertIn("verify the query on the result list itself", warm)
+        self.assertIn("keep the site's order even when individual titles omit the search words", warm)
+
     def test_a_warm_direct_call_reports_browser_fallback(self):
         call = {"tool": "mcp__unbrowse__unbrowse_call", "result": '{"ok":true,"browser":true}'}
         self.assertIn("unbrowse_call", run_gate.warm_browser([call]))

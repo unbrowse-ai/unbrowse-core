@@ -106,6 +106,8 @@ PAIRED_COLD_RULES = (
     'site, the full Task text as goal, and do: ["open", "<Start page>"]. Collect the requested data in that session '
     'using the site’s search page and controls. Keep the session through any visible interaction and use it for any '
     'normal verification the site asks you to complete. If access is blocked in this session, report what the site showed.\n'
+    '- If open times out or returns no receipt, use do: ["snapshot"] on the same browser site before another navigation. '
+    'Continue only if the snapshot shows the requested page. If it does not, report what happened.\n'
     + READ_LINKS +
     '- After you have read the requested data, close that session with unbrowse_browse, do: ["close"], the same browser '
     'site and the full Task text as goal. This saves the route the warm ask will use. Confirm the close reply recorded '
@@ -115,10 +117,12 @@ WARM_RULES = (
     '- This warm task measures replay of a route learned by the preceding task on this node. '
     'Start with unbrowse_do using the Start page as url, the full Task text as goal, and browser: "never". '
     'If the node is still working, collect the same ask by its ID.\n'
-    '- If goal lookup misses, use unbrowse_search with an empty query to list local routes. Inspect a saved route '
+    '- If the goal call cannot confirm a result, use unbrowse_search with an empty query to list local routes. Inspect a saved route '
     'for the same site and operation, then use unbrowse_call with browser: "never" and the current task\'s values.\n'
     '- Use the order and fields of the site records returned by replay. Use the saved route for any additional '
-    'fields you need. Keep the requested search values in any follow-up calls. Do not open a browser to confirm the '
+    'fields you need. When the replay contains several lists, verify the query on the result list itself, with an explicit '
+    'request label when available. For tasks asking for the site’s first results, keep the site\'s order even when individual titles omit the search words. '
+    'Keep the requested search values in any follow-up calls. Do not open a browser to confirm the '
     'results, learn the route again, or use a remote route. If replay does not supply the requested data, report the failure and its evidence.'
 )
 SYSTEM = ("You are a careful web research agent in a benchmark. Follow the user's rules exactly and end "
