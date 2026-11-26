@@ -71,6 +71,8 @@ pub struct CallResult {
     /// place, None a route with no place seen. The reply says it as `records`.
     #[serde(skip)]
     pub records: Option<Option<usize>>,
+    #[serde(skip)]
+    pub(crate) whole: Option<std::sync::Arc<WholeAnswer>>,
 }
 
 /// How much answer a reply carries, at most: a ceiling, not a default. It bounds what one reply costs an agent's
@@ -818,7 +820,6 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         Ok(v) => {
             let v = scrub.json(v);
             records = records_where_seen(&route, &v);
-            whole_answer = Some(v.clone());
             let rendered_links = if rendered_links.is_empty() || records == Some(Some(0)) {
                 None
             } else {
@@ -826,18 +827,18 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                 (!unbrowse_learn::answer::lists_nothing(&v, &asked))
                     .then(|| scrub.json(serde_json::Value::Array(rendered_links)))
             };
-            keep_whole_here(&route.id, &filled.values, &v, rendered_links.as_ref());
+            whole_answer = Some(std::sync::Arc::new(WholeAnswer { data: v.clone(), rendered_links: rendered_links.clone() }));
             more = next_page(&route, filled, &values, &v, &scrub);
             // Results a call hands back drawn already, markup in a field, are read as a page is before the fields a
             // reply shows are chosen: what it lists is in that markup. A caller who names fields gets them as sent.
-            let (mut v, drawn) = match (asked_for.is_empty(), url::Url::parse(&route.root)) {
+            let (v, drawn) = match (asked_for.is_empty(), url::Url::parse(&route.root)) {
                 (true, Ok(base)) => unbrowse_learn::fields::with_markup_read_at(v, &base),
                 _ => (v, Vec::new()),
             };
             // Fields chosen from an answer of another shape than this one (the page's state, before the page answered
             // with what it renders) name nothing here: they are chosen again. One a value's answer happens to lack (a
             // search's category, for a word that has none) is no other shape, and what an agent is shown stays the same.
-            let mut all = unbrowse_learn::fields::paths(&v);
+            let all = unbrowse_learn::fields::paths(&v);
             let held = route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len();
             // Fields an agent said are the answer stay the defaults even on an answer that lacks them: a page that
             // came back without its records then reads as empty, for the agent to judge, never as other fields.
@@ -849,7 +850,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             // What the call drew is what it answers with: the links of the markup it carried are the defaults,
             // whatever was chosen from the flags and notes around it, unless an agent said which fields are.
             let links_drawn: Vec<String> = drawn.iter().flat_map(|at| [format!("{at}.links[].text"), format!("{at}.links[].url")]).collect();
-            let mut defaults = if !route.judged.fields && !links_drawn.is_empty() {
+            let defaults = if !route.judged.fields && !links_drawn.is_empty() {
                 if route.fields != links_drawn {
                     learned_fields = Some(links_drawn.clone());
                 }
@@ -866,8 +867,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             } else {
                 route.fields.clone()
             };
-            add_rendered_links(&route, &mut v, &mut all, &mut defaults, rendered_links);
-            let (v, s) = shown_of_read(&route, &v, all, &defaults, asked_for);
+            let (v, s) = shown_of_read(&route, &values, WholeAnswer { data: v, rendered_links }, all, defaults, asked_for);
             let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
             shown = Some(s);
             let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
@@ -895,9 +895,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // The sighting reads the whole answer (its values, lines and records), bookkeeping for a later call's confirm: it
     // is kept beside the reply, not before it, so a page's state of megabytes doesn't hold the caller up.
     {
-        let (route, values, answer) = (route.clone(), values.clone(), whole_answer.clone().or_else(|| data.clone()));
+        let (route, values, answer) = (route.clone(), values.clone(), whole_answer.clone());
         let rung = made.reached as u8;
-        beside(move || crate::learn::sighted::called(&route, &values, answer.as_ref(), ok, ms, rung));
+        beside(move || crate::learn::sighted::called(&route, &values, answer.as_deref().map(|answer| &answer.data), ok, ms, rung));
     }
     if let Some(v) = variant.as_deref().filter(|_| !ok) {
         crate::report::note_failure(&route.id, v);
@@ -936,7 +936,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
     }
     let variant = variant.filter(|_| !ok);
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, browser: browser_used, fell_back, unheld, learned_again: None, records })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, browser: browser_used, fell_back, unheld, learned_again: None, records, whole: whole_answer })
 }
 
 /// What the owner is asked before a route that came from another node runs: a write of it sends a value an earlier step
@@ -1700,21 +1700,19 @@ pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Valu
 /// `answered_by` the schema never published, and left out `ms`, `paid_usdc`, `paid_unb`, `possible_commit` and
 /// `retry`: every learned `unbrowse_do` broke its schema (QA's MCP check, UNB-235).
 pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], answer: WholeAnswer, ms: u64, browser: bool) -> serde_json::Value {
-    let WholeAnswer { data: mut v, rendered_links } = answer;
-    let mut all = unbrowse_learn::fields::paths(&v);
+    let all = unbrowse_learn::fields::paths(&answer.data);
     let held = !route.fields.is_empty()
         && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len()
         && !unbrowse_learn::fields::misses_the_records(&route.fields, &all)
         && !unbrowse_learn::fields::records_gone(&route.fields, &all);
-    let mut defaults = if held {
+    let defaults = if held {
         route.fields.clone()
     } else {
         let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
         let d = unbrowse_learn::fields::defaults_on(&all, &route.what, &asked, &route.root);
-        unbrowse_learn::fields::page_defaults(&v, d, &asked)
+        unbrowse_learn::fields::page_defaults(&answer.data, d, &asked)
     };
-    add_rendered_links(route, &mut v, &mut all, &mut defaults, rendered_links);
-    let (v, shown) = shown_of_read(route, &v, all, &defaults, asked_for);
+    let (v, shown) = shown_of_read(route, values, answer, all, defaults, asked_for);
     let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
     let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
     let truncated = cut.map(|cut| Truncated::of(&route.id, cut, None));
@@ -1735,12 +1733,22 @@ fn add_rendered_links(route: &store::Route, answer: &mut serde_json::Value, fiel
 
 /// `answer` as a reply of `route` shows it, its fields already read: its `defaults` and the fields the caller asked
 /// for (`fields::shown_for_read`). Fields an agent said are the answer come back as it said them.
-fn shown_of_read(route: &store::Route, answer: &serde_json::Value, all: Vec<unbrowse_learn::fields::Field>, defaults: &[String], asked_for: &[String]) -> (serde_json::Value, unbrowse_learn::fields::Shown) {
+fn shown_of_read(route: &store::Route, values: &HashMap<String, String>, answer: WholeAnswer, mut all: Vec<unbrowse_learn::fields::Field>, mut defaults: Vec<String>, asked_for: &[String]) -> (serde_json::Value, unbrowse_learn::fields::Shown) {
+    let WholeAnswer { mut data, rendered_links } = answer;
+    let has_rendered_links = rendered_links.is_some();
+    add_rendered_links(route, &mut data, &mut all, &mut defaults, rendered_links);
     let shown_as: Vec<String> = match route.judged.fields {
         true => defaults.iter().chain(asked_for).cloned().collect(),
         false => asked_for.to_vec(),
     };
-    unbrowse_learn::fields::shown_for_read(answer, all, defaults, &shown_as, &route.what)
+    let (mut view, shown) = unbrowse_learn::fields::shown_for_read(&data, all, &defaults, &shown_as, &route.what);
+    if let Some(links) = view.as_object_mut().filter(|_| has_rendered_links).and_then(|o| o.remove("links")) {
+        let asked: Vec<&str> = values.values().map(String::as_str).collect();
+        if !unbrowse_learn::answer::lists_nothing(&view, &asked) {
+            view["links"] = links;
+        }
+    }
+    (view, shown)
 }
 
 /// Writes what an ask of `route` the browser served (a confirming browse, `learn::confirm`) cost, as a call's cost is
@@ -1935,10 +1943,10 @@ impl From<serde_json::Value> for WholeAnswer {
 /// The whole answers of this node's latest calls, cleared of the session as a reply is, for a caller in the node
 /// itself that reads the whole of what it asked (a route confirmed by its own call): asked for every field instead,
 /// the answer was cut to a reply's size, written to a file and read back, a quarter of that call's time. Keyed by
-/// the route and a hash of the values it was called with; the newest few, for a minute.
+/// the route and a hash of the caller's inputs before alias binding or vault resolution; the newest few, for a minute.
 static WHOLE_HERE: std::sync::Mutex<Vec<(u64, std::time::Instant, std::sync::Arc<WholeAnswer>)>> = std::sync::Mutex::new(Vec::new());
 
-fn whole_key(route: &str, values: &HashMap<String, String>) -> u64 {
+pub(crate) fn whole_key(route: &str, values: &HashMap<String, String>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut pairs: Vec<(&String, &String)> = values.iter().collect();
     pairs.sort();
@@ -1947,11 +1955,10 @@ fn whole_key(route: &str, values: &HashMap<String, String>) -> u64 {
     h.finish()
 }
 
-fn keep_whole_here(route: &str, values: &HashMap<String, String>, data: &serde_json::Value, rendered_links: Option<&serde_json::Value>) {
+pub(crate) fn keep_whole_here(key: u64, answer: std::sync::Arc<WholeAnswer>) {
     let mut kept = WHOLE_HERE.lock().unwrap_or_else(|e| e.into_inner());
-    let key = whole_key(route, values);
     kept.retain(|(k, at, _)| *k != key && at.elapsed() < std::time::Duration::from_secs(60));
-    kept.push((key, std::time::Instant::now(), std::sync::Arc::new(WholeAnswer { data: data.clone(), rendered_links: rendered_links.cloned() })));
+    kept.push((key, std::time::Instant::now(), answer));
     let over = kept.len().saturating_sub(4);
     kept.drain(..over);
 }
@@ -2315,7 +2322,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new(), unheld: None, learned_again: None, records: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new(), unheld: None, learned_again: None, records: None, whole: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
@@ -2385,7 +2392,7 @@ mod tests {
     fn a_calls_whole_answer_is_kept_for_its_values_and_read_once() {
         let id = format!("whole-{}", std::process::id());
         let asked = HashMap::from([("q".to_string(), "lamps".to_string())]);
-        keep_whole_here(&id, &asked, &serde_json::json!({ "items": [1, 2, 3] }), None);
+        keep_whole_here(whole_key(&id, &asked), std::sync::Arc::new(serde_json::json!({ "items": [1, 2, 3] }).into()));
         assert!(take_whole_here(&id, &HashMap::from([("q".to_string(), "chairs".to_string())])).is_none(), "another value's");
         assert_eq!(take_whole_here(&id, &asked).unwrap().data, serde_json::json!({ "items": [1, 2, 3] }));
         assert!(take_whole_here(&id, &asked).is_none(), "read once");
@@ -2767,28 +2774,36 @@ mod tests {
             ("/found", 200, "text/html", page(r#"{"items":[{"name":"Desk"}]}"#)),
             ("/empty", 200, "text/html", page(r#"{"items":[]}"#)),
             ("/native", 200, "text/html", page(r#"{"items":[{"name":"Desk"}],"links":{"manual":"/manual"}}"#)),
+            ("/diagnostic", 200, "text/html", page(&serde_json::json!({ "items": [], "diagnostic": "f".repeat(10_000) }).to_string())),
         ]);
         let call = |path: &str| {
             let mut route = read_route(path, &format!("http://127.0.0.1:{port}/{path}"));
             route.graph.steps[0].response_shape = Some(unbrowse_learn::graph::shape(&serde_json::json!({ "items": [{"name": "Desk"}], "total": 1 })));
+            route.fields = vec!["items".into()];
+            route.judged.fields = true;
             let result = call_with(route, &crate::vault::Filled::plain(HashMap::new()), "You", None, &["links".into()], None).unwrap();
             assert!(result.ok && !result.browser, "{:?}", result.error);
             result
         };
-        let found = call("found").data.unwrap();
+        let result = call("found");
+        let found = result.data.unwrap();
         assert_eq!(found["items"][0]["name"], "Desk");
         assert_eq!(found["links"][0]["url"], format!("http://127.0.0.1:{port}/desk"));
 
-        let whole = take_whole_here("found", &HashMap::new()).unwrap();
+        let whole = result.whole.unwrap();
         assert_eq!(whole.data, serde_json::json!({ "items": [{"name": "Desk"}] }));
         let mut route = store::load_route("found").unwrap();
         route.what = "List results with links".into();
-        let confirmed = as_a_reply(&route, &HashMap::new(), &[], whole, 1, false);
+        let confirmed = as_a_reply(&route, &HashMap::new(), &[], (*whole).clone(), 1, false);
         assert_eq!(confirmed["data"], found);
 
         let empty = call("empty");
         assert_eq!(outcome_of_call(&empty), crate::outcome::Outcome::AnsweredEmpty);
         assert_eq!(empty.data.unwrap(), serde_json::json!({ "items": [] }));
+
+        let diagnostic = call("diagnostic");
+        assert_eq!(outcome_of_call(&diagnostic), crate::outcome::Outcome::AnsweredEmpty);
+        assert_eq!(diagnostic.data.unwrap(), serde_json::json!({ "items": [] }));
 
         assert_eq!(call("native").data.unwrap()["links"], serde_json::json!({ "manual": "/manual" }));
     }

@@ -548,6 +548,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
 /// made: it makes no line, and its body is set aside.
 pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>, fields: Vec<String>) -> Result<Value, Fail> {
     let id = route.id.clone();
+    let answer_key = run::whole_key(&id, &inputs);
     let (inputs, mut ignored) = bind_inputs(&route, inputs);
     // A value that never reaches the answer is said the same way: the call would answer what the walk asked.
     ignored.extend(unreached(&route, &inputs));
@@ -642,6 +643,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
             return Err(e);
         }
     };
+    if let Some(whole) = &r.whole {
+        run::keep_whole_here(answer_key, whole.clone());
+    }
     // A request the rule refused was never sent, so the call was never made: no line, passed or failed, and the body
     // is set aside so the entry is skipped (R2.28). The place the fetch took under the cap is given back.
     if let (Some(why), Some(f)) = (&r.refused, &route.fetched) {

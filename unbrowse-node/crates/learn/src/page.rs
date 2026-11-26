@@ -118,6 +118,7 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     }
 
     let mut links = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     // The content region's own links before the page's: a search's results are its main region's anchors, and a menu's
     // hundred links would fill the budget first.
     let mut anchors: Vec<_> = doc.select(&sel("a[href]")).collect();
@@ -133,7 +134,7 @@ fn read_once(body: &str, base: &url::Url) -> Value {
         // inside the anchor, and that is no part of its name.
         let label = squash(&a.descendants().filter(|n| !skipped.contains(&n.id())).filter_map(|n| n.value().as_text().map(|t| t.to_string())).collect::<Vec<_>>().join(" "));
         let Some(href) = a.value().attr("href").and_then(|h| base.join(h).ok()) else { continue };
-        if label.is_empty() || !matches!(href.scheme(), "http" | "https") {
+        if label.is_empty() || !matches!(href.scheme(), "http" | "https") || !seen.insert(href.as_str().to_owned()) {
             continue;
         }
         links.push(json!({ "text": label, "url": href.as_str() }));
@@ -312,10 +313,7 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&
 /// The links the received markup actually rendered. Preserve distinct query strings and the first text for a URL.
 pub(crate) fn rendered_links(body: &str, base: &url::Url) -> Vec<Value> {
     let mut page = read(body, base);
-    let mut links = std::mem::take(page["links"].as_array_mut().expect("a page read has links"));
-    let mut seen = std::collections::HashSet::new();
-    links.retain(|link| link["url"].as_str().is_some_and(|url| seen.insert(url.to_owned())));
-    links
+    std::mem::take(page["links"].as_array_mut().expect("a page read has links"))
 }
 
 /// The fewest lines with a price that make a page's text a price list.
@@ -762,6 +760,12 @@ mod tests {
         let html = html.replace(r#"{"items":"#, r#"{"links":["/packages/docs"],"items":"#);
         let (replayed, _) = answer_like(&html, &base, Some(&shape), &["playwright"]);
         assert_eq!(replayed["links"], json!(["/packages/docs"]));
+
+        let repeats = r#"<a href="/packages/playwright">playwright</a>"#.repeat(LINK_LIMIT);
+        let html = format!(r#"<html><body><main>{repeats}<a href="/packages/docs">docs</a></main></body></html>"#);
+        let links = rendered_links(&html, &base);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[1]["url"], "https://www.example.com/packages/docs");
     }
 
     #[test]
