@@ -2,12 +2,14 @@
 
 use super::*;
 
+pub(super) const MISSING_ROUTE: &str = "no such route: search, or say what you want with unbrowse_do";
+
 /// A route's values, for an agent to read before it calls or changes it: each step, each field's class and where the
 /// value comes from, whether a step needs a browser, the scripts it carries, and the graph's own description. Nothing
 /// is called and nothing is paid; no value is revealed, only its class and where it came from.
 pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
     use unbrowse_learn::graph::Class;
-    let mut kept = store::load_route(&route_id).ok_or((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()))?;
+    let mut kept = store::load_route(&route_id).ok_or((StatusCode::NOT_FOUND, MISSING_ROUTE.into()))?;
     // What the route carries for its signing bridge is shown too: its page's code, read back from its file.
     kept.graph.rejoined();
     // Shown as an agent is shown a kept route: nothing the owner's own session gave the page, whole or in an address.
@@ -172,7 +174,7 @@ pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inp
         return Err((StatusCode::CONFLICT, "the route changed since it was chosen: it read then, and now it changes the site. Nothing was sent; ask again".into()));
     }
     if route.is_none() && !is_network_entry(&id) {
-        return Err((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()));
+        return Err((StatusCode::NOT_FOUND, MISSING_ROUTE.into()));
     }
     let entry = entry_called(&id, route.as_ref());
     let asked: Vec<String> = inputs.values().cloned().collect();
