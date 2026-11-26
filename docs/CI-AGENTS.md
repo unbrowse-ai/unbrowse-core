@@ -152,8 +152,8 @@ Said plainly, so nobody assumes it:
   **Cannot evaluate** and never passes.
 - **An approval that GitHub counts as a person's.** `claude: approves` posts an approving review, but a bot's approval
   may not satisfy a branch rule that requires a human review. The `Claude Approvals` check is the gate to require.
-- **A steward that resolves conflicts, approves, or merges.** It fixes, commits and comments; the merge is the
-  self-merge gate's or a person's.
+- **A steward that resolves conflicts, approves, or merges.** It fixes, commits and comments. An authorized author uses the
+  guarded GitHub CLI after the checks in AGENTS.md pass.
 
 ## Running one by hand
 
