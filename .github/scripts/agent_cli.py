@@ -495,7 +495,7 @@ def run_opencode(args: dict, workspace: str, access: str | None = None, *,
     last_error = None
     refused_account = False
     said: list[str] = []
-    used_tool = False
+    work_started = False
     init = {"type": "system", "subtype": "init", "tools": init_tools(args, servers, said)} if args["stream"] else None
     if init is not None and not ((access and console_key) or can_use_go):
         print(json.dumps(init), flush=True)
@@ -533,8 +533,10 @@ def run_opencode(args: dict, workspace: str, access: str | None = None, *,
                 text = event.get("part", {}).get("text", "")
                 texts.append(text)
                 emit({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+            elif kind == "reasoning":
+                work_started = True
             elif kind == "tool_use":
-                used_tool = True
+                work_started = True
                 part = event.get("part", {})
                 state = part.get("state") or {}
                 name = claude_name(part.get("tool", ""), servers)
@@ -570,6 +572,7 @@ def run_opencode(args: dict, workspace: str, access: str | None = None, *,
             elif kind == "step_finish":
                 part = event.get("part", {})
                 t = part.get("tokens") or {}
+                work_started = work_started or bool(_tokens(t))
                 cache = t.get("cache") or {}
                 usage["input_tokens"] += int(t.get("input") or 0)
                 usage["output_tokens"] += int(t.get("output") or 0)
@@ -595,7 +598,7 @@ def run_opencode(args: dict, workspace: str, access: str | None = None, *,
             shutil.rmtree(home, ignore_errors=True)
         if subscription:
             subscription.cleanup()
-    before_work = stopped is not None and not texts and not used_tool and not _tokens(usage)
+    before_work = stopped is not None and not texts and not work_started
     refusal = last_error or " ".join(said)
     if before_work and access and console_key and (refused_account or _account_sentence(refusal)):
         raise SubscriptionRefused("ChatGPT refused the model request before work began")
@@ -691,6 +694,14 @@ def _claude_events(stdout: str):
             yield event
 
 
+def _claude_generated_block(block) -> bool:
+    if not isinstance(block, dict):
+        return False
+    field = {"text": "text", "text_delta": "text", "thinking": "thinking", "thinking_delta": "thinking",
+             "redacted_thinking": "data", "signature_delta": "signature"}.get(block.get("type"))
+    return bool(field and block.get(field))
+
+
 def _claude_generated_output(event: dict) -> bool:
     if event.get("type") == "assistant":
         message = event.get("message")
@@ -700,10 +711,7 @@ def _claude_generated_output(event: dict) -> bool:
             return True
         # Claude Code also emits its provider error as an assistant message with an explicit error field.
         blocks = message.get("content")
-        return not event.get("error") and isinstance(blocks, list) and any(
-            isinstance(block, dict) and block.get("type") == "text" and block.get("text")
-            for block in blocks
-        )
+        return not event.get("error") and isinstance(blocks, list) and any(_claude_generated_block(b) for b in blocks)
     if event.get("type") == "stream_event":
         stream = event.get("event")
         if not isinstance(stream, dict):
@@ -711,8 +719,7 @@ def _claude_generated_output(event: dict) -> bool:
         message = stream.get("message")
         if _tokens(stream.get("usage")) or (isinstance(message, dict) and _tokens(message.get("usage"))):
             return True
-        block = stream.get("delta") or stream.get("content_block")
-        return isinstance(block, dict) and block.get("type") in ("text", "text_delta") and bool(block.get("text"))
+        return _claude_generated_block(stream.get("delta") or stream.get("content_block"))
     return False
 
 

@@ -109,6 +109,7 @@ class ClaudeIsTheDefault(unittest.TestCase):
             {"type": "stream_event", "event": {"type": "content_block_delta",
                                                 "delta": {"type": "text_delta", "text": "Partial answer"}}},
             {"type": "stream_event", "event": {"type": "message_delta", "usage": {"output_tokens": 1}}},
+            {"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "Started working"}]}},
         ]
         refusal = {"type": "result", "is_error": True, "result": "Weekly limit reached", "usage": {"output_tokens": 0}}
         for beginning in beginnings:
@@ -547,13 +548,18 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout)["agent_cli"]["model"], "openai/gpt-6.2-sol#ultrafast-high")
 
     def test_chatgpt_account_refusal_uses_key_without_replaying_work(self):
-        for primary in ("missing grant", "quota", "structured auth", "quota after tool"):
+        for primary in ("missing grant", "quota", "structured auth", "quota after tool", "quota after reasoning",
+                        "quota after reasoning usage"):
             with self.subTest(primary=primary), tempfile.TemporaryDirectory() as directory:
                 d = pathlib.Path(directory)
                 fake(d, "opencode", """printf '%s|%s|%s\n' "$OPENAI_API_KEY" "$OPENCODE_API_KEY" "$OPENCODE_CHATGPT_ACCESS_TOKEN" >> attempts
 if [ -n "$OPENAI_API_KEY" ]; then
     if [ "$FIXTURE_PRIMARY" = 'quota after tool' ]; then
         printf '%s\n' '{"type":"tool_use","part":{"id":"once","tool":"edit","state":{"output":"done"}}}'
+    elif [ "$FIXTURE_PRIMARY" = 'quota after reasoning' ]; then
+        printf '%s\n' '{"type":"reasoning","part":{"type":"reasoning","text":"Started working"}}'
+    elif [ "$FIXTURE_PRIMARY" = 'quota after reasoning usage' ]; then
+        printf '%s\n' '{"type":"step_finish","part":{"tokens":{"input":0,"output":0,"reasoning":6}}}'
     fi
     printf '%s\n' '{"type":"step_start"}'
     if [ "$FIXTURE_PRIMARY" = 'structured auth' ]; then
@@ -573,17 +579,17 @@ printf '%s\n' '{"type":"text","part":{"text":"key route answered"}}'
                                FIXTURE_PRIMARY=primary)
                 got = run(env, ["-p", "check", "--output-format", "stream-json",
                                 "--model", "openai/gpt-6.2-sol#ultrafast-high"], cwd=d)
-                after_tool = primary == "quota after tool"
-                self.assertEqual(got.returncode, int(after_tool), got.stderr)
+                started_work = primary.startswith("quota after ")
+                self.assertEqual(got.returncode, int(started_work), got.stderr)
                 attempts = [token + "||"] if token else []
-                if not after_tool:
+                if not started_work:
                     attempts.append("|console-fixture|")
                 self.assertEqual((d / "attempts").read_text().splitlines(), attempts)
                 events = [json.loads(line) for line in got.stdout.splitlines()]
                 self.assertEqual(sum(event["type"] == "system" for event in events), 1)
-                self.assertEqual(events[-1]["is_error"], after_tool)
-                self.assertEqual(events[-1]["agent_cli"]["used_fallback"], not after_tool)
-                if not after_tool:
+                self.assertEqual(events[-1]["is_error"], started_work)
+                self.assertEqual(events[-1]["agent_cli"]["used_fallback"], not started_work)
+                if not started_work:
                     self.assertEqual(events[-1]["result"], "key route answered")
                     self.assertEqual(events[-1]["agent_cli"]["model"], "opencode/fixture")
                     self.assertIn("OpenCode Console", got.stderr)
@@ -612,6 +618,23 @@ printf '%s\\n' '{"type":"text","part":{"text":"go answered"}}'
             self.assertEqual(events[-1]["result"], "go answered")
             self.assertTrue(events[-1]["agent_cli"]["used_fallback"])
             self.assertEqual((d / "attempts").read_text().splitlines(), ["opencode/fixture", "opencode-go/deepseek-v4-pro"])
+
+    def test_console_balance_refusal_after_reasoning_preserves_the_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            fake(d, "opencode", """echo attempt >> attempts
+printf '%s\n' '{"type":"reasoning","part":{"type":"reasoning","text":"Started working"}}'
+printf '%s\n' '{"type":"error","error":{"message":"Insufficient balance"}}'
+exit 1
+""")
+            env = self.env(d, AGENT_AUTH="key", AGENT_MODEL="opencode/fixture", OPENCODE_API_KEY="console-fixture")
+            got = run(env, ["-p", "check", "--output-format", "stream-json"], cwd=d)
+            self.assertEqual(got.returncode, 1, got.stderr)
+            self.assertEqual((d / "attempts").read_text().splitlines(), ["attempt"])
+            events = [json.loads(line) for line in got.stdout.splitlines()]
+            self.assertEqual([event["type"] for event in events], ["system", "result"])
+            self.assertTrue(events[-1]["is_error"])
+            self.assertFalse(events[-1]["agent_cli"]["used_fallback"])
 
     def test_the_credential_endpoint_returns_an_access_grant_without_following_redirects(self):
         spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
