@@ -1825,7 +1825,7 @@ fn an_input_the_route_does_not_take_is_said_never_silently_dropped() {
 }
 
 #[test]
-fn a_call_keeps_its_unprojected_answer_under_the_callers_input_alias() {
+fn concurrent_aliased_calls_keep_their_own_unprojected_answers() {
     let (_home, rt, node, headers) = node_with_a_token("answer-input-alias");
     let body = json!({ "items": [{"title": "desk lamp"}] });
     let empty = json!({ "items": [], "diagnostic": "d".repeat(10_000) });
@@ -1859,11 +1859,19 @@ fn a_call_keeps_its_unprojected_answer_under_the_callers_input_alias() {
     assert_eq!(answer["browser"], false, "{answer}");
     assert_eq!(answer["data"]["items"], body["items"]);
     assert_eq!(answer["data"]["links"][0]["url"], format!("http://127.0.0.1:{port}/desk"));
-    let whole = crate::run::take_whole_here(&found.id, &given).expect("the answer is kept under the agent's ask");
-    assert_eq!(whole.data, body);
     let answer = call(2, &none);
     assert_eq!(answer["outcome"], "answered_empty", "{answer}");
     assert_eq!(answer["data"], json!({ "items": [] }));
+
+    let caller = agent(&node, &headers).expect("the caller is authenticated");
+    let (found, none) = rt.block_on(async {
+        tokio::join!(
+            call::do_call_with_whole(&node, &caller, found.id.clone(), given.clone()),
+            call::do_call_with_whole(&node, &caller, none.id.clone(), given.clone())
+        )
+    });
+    assert_eq!(found.unwrap().1.expect("the found call's whole answer").data, body);
+    assert_eq!(none.unwrap().1.expect("the empty call's whole answer").data, empty);
 }
 
 #[test]

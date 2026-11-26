@@ -148,16 +148,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         // learned again as the goal goes on (a plain request), never walked to learn nothing.
         if learn::own_asks::confirms_by_use() && learn::own_asks::calls_first() && !url.is_empty() && !browsed && learn::confirm::served_by_the_browser(&route, &inputs) {
             let began = std::time::Instant::now();
-            // The call is made as a reply's, and its whole answer is read here, where the call kept it
-            // (`run::take_whole_here`), never cut to a reply's size and read back from a file; where it isn't there, the
-            // call is made again for the whole answer.
-            let called = match do_call_fields(node, a, route.id.clone(), inputs.clone(), Vec::new()).await {
-                Ok(r) if r["ok"].as_bool() == Some(true) => match crate::run::take_whole_here(&route.id, &inputs) {
-                    Some(whole) => Ok((r, Some(whole))),
-                    None => do_call_fields(node, a, route.id.clone(), inputs.clone(), vec!["*".to_string()]).await.map(|r| (r, crate::run::take_whole_here(&route.id, &inputs))),
-                },
-                other => other.map(|r| (r, None)),
-            };
+            let called = call::do_call_with_whole(node, a, route.id.clone(), inputs.clone()).await;
             let doubt = match called {
                 Ok((r, Some(whole))) if r["ok"].as_bool() == Some(true) => {
                     let reply = crate::run::as_a_reply(&route, &inputs, &body.fields, whole.clone(), began.elapsed().as_millis() as u64, r["browser"].as_bool() == Some(true));
@@ -189,7 +180,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                         Err(why) => why,
                     }
                 }
-                Ok((r, None)) if r["ok"].as_bool() == Some(true) => "the whole call answer was no longer available to confirm".to_string(),
+                Ok((r, None)) if r["ok"].as_bool() == Some(true) => "the call returned no data to confirm".to_string(),
                 Ok((r, _)) => r["error"].as_str().unwrap_or("its call failed").to_string(),
                 Err((_, e)) => e,
             };
