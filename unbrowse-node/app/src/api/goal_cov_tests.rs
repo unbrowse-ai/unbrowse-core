@@ -119,8 +119,7 @@ fn kettle_body() -> String {
 }
 
 /// A route that stood on one sighting, called for a value the site then answers with the first value's list, is not
-/// served: its call is put in doubt (its answer says nothing of the new value), said among the failures, and the
-/// page is learned for the new value instead.
+/// served. The direct page call's doubt reaches the caller, and learning the same response again cannot erase it.
 #[test]
 fn a_new_value_the_site_answers_with_the_old_values_list_puts_the_routes_call_in_doubt() {
     let home = store::scratch_home("goal-cov-doubt");
@@ -133,8 +132,9 @@ fn a_new_value_the_site_answers_with_the_old_values_list_puts_the_routes_call_in
     let next = format!("http://127.0.0.1:{port}/api/items?q=teapot");
     let r = goal_of(&rt, &node, &agent, ask_of("search the items", &next, true, "never"));
     let (status, said) = r.expect_err("the doubtful call is not handed over");
-    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{said}");
-    assert!(said.contains("browser: never") && said.contains("never handed over as this one's"), "the agent that shut the browser hears what it would have taken: {said}");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{said}");
+    assert!(said.contains("it answered what the walk asked"), "the caller hears why the response was refused: {said}");
+    assert_eq!(store::load_routes().len(), 1, "the same response did not become a newly learned route");
     let stood = store::load_route(&route.id).expect("the route stands");
     assert!(stood.heard.said_back.is_none(), "an answer that doesn't say teapot is no second sighting: {:?}", stood.heard);
     let _ = std::fs::remove_dir_all(&home);
@@ -160,7 +160,7 @@ fn the_walks_own_answer_is_a_replys_records_counted_where_they_were_seen() {
     assert_eq!(taken["records"], json!(6));
     assert!(learn::sighted::first_answer(&route).is_some(), "the answer is written as the route's first sighting");
     // A page that is another's: no reply.
-    let other = Asked { subject: &["teapot".to_string()], ..ask };
+    let other = Asked { url: "http://127.0.0.1:1/catalog/teapot", subject: &["teapot".to_string()], ..ask };
     let mut second = route.clone();
     second.id = "goal-cov-walks-answer-other".into();
     assert!(take_the_walks_answer(&second, &inputs, &[], &whole, &other, 12).is_none(), "its answer lists other things, never this page's");
