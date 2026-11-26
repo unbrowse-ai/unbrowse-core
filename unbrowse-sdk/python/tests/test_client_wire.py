@@ -111,6 +111,10 @@ class Options(unittest.TestCase):
         self.node().call("hn-search", {"q": "rust"}, fields=["hits.points"])
         self.assertEqual(self.stub.last()["body"], {"inputs": {"q": "rust"}, "fields": ["hits.points"]})
 
+    def test_call_sends_an_explicit_browser_policy(self):
+        self.node().call("hn-search", {"q": "rust"}, browser="never")
+        self.assertEqual(self.stub.last()["body"], {"inputs": {"q": "rust"}, "browser": "never"})
+
 
 class Shapes(unittest.TestCase):
     """The reply shapes the node's newer answers carry, read whole by the client's own types."""
