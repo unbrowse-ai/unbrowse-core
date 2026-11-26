@@ -32,6 +32,8 @@
   "api::tests::a_reply_is_never_over_the_ceiling",
   "api::tests::a_batch_names_its_ask_and_each_page_its_own",
   "api::tests::a_routes_records_are_read_on_its_answer_whole_not_on_the_replys_view",
+  "api::tests::inspect_identifies_the_held_body_of_a_network_read",
+  "api::tests::a_wiring_the_site_bears_out_is_kept_and_the_route_goes_without_the_value",
   "api::tests::after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_call",
   "api::tests::a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands",
   "api::tests::a_first_ask_past_its_wait_says_working_and_waiting_longer_collects_the_answer",

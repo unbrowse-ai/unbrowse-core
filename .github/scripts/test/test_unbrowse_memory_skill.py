@@ -166,13 +166,26 @@ class UnbrowseMemorySkill(unittest.TestCase):
         orders, products, rule = self.graph_views()
         order = self.cli("remember", request=orders)["observation_id"]
         filtered = copy.deepcopy(rule)
+        filtered["to"]["source"]["url"] += "/unverified-path"
         filtered["to"]["source"]["inputs"] = {"lookup": "unverified-argument"}
-        self.assertIn("remember the filtered target", self.cli("link", request=filtered, succeeds=False)["error"])
+        stored = self.cli("link", request=filtered)
+        self.assertNotIn("source", stored["to"])
+        self.assertNotIn(b"unverified-path", (Path(self.tmp.name) / "work.sqlite3").read_bytes())
+        self.assertNotIn(b"unverified-argument", (Path(self.tmp.name) / "work.sqlite3").read_bytes())
+        db = sqlite3.connect(Path(self.tmp.name) / "work.sqlite3")
+        try:
+            with db:
+                db.execute("UPDATE graph_links SET rule = ? WHERE name = ?", (json.dumps(filtered), rule["name"]))
+                db.execute("PRAGMA user_version = 0")
+        finally:
+            db.close()
+        self.assertNotIn("source", self.cli("links")["links"][0]["to"])
+        self.assertNotIn(b"unverified-path", (Path(self.tmp.name) / "work.sqlite3").read_bytes())
         self.cli("link", request=rule)
         self.assertEqual(self.cli("links")["links"][0]["name"], "order-product")
         missing = self.cli("graph", "order-product")
         self.assertEqual(missing["records"][0]["status"], "target_unobserved")
-        self.assertEqual(missing["next_read"]["args"]["url"], products["source"]["url"])
+        self.assertEqual(missing["next_read"], {"view": "products", "api_origin": "https://api.example.com"})
         self.assertEqual(missing["records"][0]["from"]["pointer"], "/items/0/product_id")
 
         other = self.cli("remember", request=products, scope="other")

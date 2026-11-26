@@ -69,7 +69,7 @@ pub struct Confirmation {
 pub struct WalkedAnswer {
     pub data: serde_json::Value,
     pub url: url::Url,
-    pub sent: Vec<unbrowse_learn::slots::Slot>,
+    pub sent: Vec<Vec<unbrowse_learn::slots::Slot>>,
     pub route_id: String,
 }
 
@@ -80,8 +80,22 @@ impl std::fmt::Debug for WalkedAnswer {
 }
 
 impl WalkedAnswer {
-    fn from_exchange(data: serde_json::Value, exchange: &Exchange, route: &Route) -> Self {
-        Self { data, url: exchange.url.clone(), sent: unbrowse_learn::slots::slots(exchange), route_id: route.id.clone() }
+    fn from_exchange(data: serde_json::Value, trace: &Trace, target: usize, route: &Route) -> Self {
+        let mut sent = vec![Vec::new(); route.graph.steps.len()];
+        if let Some(slots) = sent.last_mut() {
+            *slots = unbrowse_learn::slots::slots(&trace.exchanges[target]);
+        }
+        let mut before = target;
+        for (index, step) in route.graph.steps.iter().enumerate().rev().skip(1) {
+            if let Some(found) = trace.exchanges[..before].iter().rposition(|exchange| {
+                (200..400).contains(&exchange.status)
+                    && same_call(step, &exchange.method, &exchange.url, exchange.request_body.as_deref())
+            }) {
+                sent[index] = unbrowse_learn::slots::slots(&trace.exchanges[found]);
+                before = found;
+            }
+        }
+        Self { data, url: trace.exchanges[target].url.clone(), sent, route_id: route.id.clone() }
     }
 }
 
@@ -119,7 +133,7 @@ pub fn walks_answer(route: &Route, trace: &Trace, given: &HashMap<String, String
     let j = its_call(route, trace)?;
     let exchange = &trace.exchanges[j];
     let data = as_the_route_reads(route, exchange, &asked_of(route, given))?;
-    Some(WalkedAnswer::from_exchange(data, exchange, route))
+    Some(WalkedAnswer::from_exchange(data, trace, j, route))
 }
 
 /// The call of `trace` that is `route`'s target, answered: the last request the step would send, with a 2xx reply.
@@ -800,7 +814,7 @@ fn the_whole(data: Option<serde_json::Value>, cut: Option<&crate::run::Truncated
 fn the_browsers_answer(earlier: Option<&Trace>, first: &Route, learned: &Route, second: &Trace, given: &HashMap<String, String>) -> Option<WalkedAnswer> {
     let own = its_call(learned, second).and_then(|j| Some((j, as_the_route_reads(learned, &second.exchanges[j], &asked_of(learned, &HashMap::new()))?, learned)));
     let beside = walks_call(earlier, first, second, given).and_then(|j| Some((j, as_the_route_reads(first, &second.exchanges[j], &asked_of(first, given))?, first)));
-    let observed = |(j, data, route): &(usize, serde_json::Value, &Route)| WalkedAnswer::from_exchange(data.clone(), &second.exchanges[*j], route);
+    let observed = |(j, data, route): &(usize, serde_json::Value, &Route)| WalkedAnswer::from_exchange(data.clone(), second, *j, route);
     // The call the ask was for held records on its first walk and holds none now: the walk found nothing, and that
     // call's own answer says so, whatever else the walk learned (a page's shell says nothing of the search).
     if let Some(answer) = beside.as_ref().filter(|_| sighting_found_nothing(earlier, first, second, given)) {
@@ -955,6 +969,20 @@ mod tests {
         assert_eq!(answer.url.origin().ascii_serialization(), "https://shop.example");
         assert_eq!(walks_answer(&route_with_its_pages(), &walk_and_its_next_page("brass"), &brass).map(|a| a.data), Some(records("brass")), "the route's own call, not the page's next page");
         assert!(walks_answer(&route(), &walk("brass", false), &brass).is_none(), "the walk made no call of the route");
+    }
+
+    #[test]
+    fn a_browser_answer_keeps_slots_from_its_prerequisite_requests() {
+        let mut route = route();
+        let mut lookup = route.graph.steps[0].clone();
+        lookup.url = "https://shop.example/api/lookup?q={q}".into();
+        route.graph.steps.insert(0, lookup);
+        let mut trace = walk("brass", true);
+        let target = its_call(&route, &trace).unwrap();
+        trace.exchanges.insert(target, call("https://shop.example/api/lookup?q=brass", r#"{"id":7}"#));
+        trace.exchanges.push(call("https://shop.example/api/lookup?q=unrelated", r#"{"id":8}"#));
+        let answer = walks_answer(&route, &trace, &HashMap::from([("q".into(), "brass".into())])).unwrap();
+        assert!(answer.sent[0].iter().any(|slot| slot.loc == unbrowse_learn::Loc::Query("q".into()) && slot.value == "brass"));
     }
 
     /// The route answers the new value with the records the browser's walk got for it: the two agree, and the route is

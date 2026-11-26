@@ -381,25 +381,23 @@ def register_link(db, request):
     require(from_view != to_view, "select two different views")
     from_field, to_field = left.get("field"), right.get("field")
     require(pointer(from_field) and pointer(to_field), "choose named fields for the relationship")
-    source = source_for(right.get("source"))
     rule = {"name": link, "from": {"view": from_view, "field": from_field},
-            "to": {"view": to_view, "field": to_field, "source": source}}
+            "to": {"view": to_view, "field": to_field}}
+    source = source_for(right["source"]) if "source" in right else None
     with db:
         db.execute("BEGIN IMMEDIATE")
         left = recorded_view(db, from_view)
         require(left is not None and includes_field(left["binding"], from_field),
                 "remember the source view with its relationship field first")
         right = recorded_view(db, to_view)
-        require(right is not None or (not source["inputs"] and not urlsplit(source["url"]).query),
-                "remember the filtered target before saving its arguments in a relationship")
-        require(right is None or (right["binding"]["source"] == source
+        require(right is None or ((source is None or right["binding"]["source"] == source)
                 and includes_field(right["binding"], to_field)),
                 "the existing target view does not match the declared read and field")
         require(not right or not (left.get("api_origin") and right.get("api_origin"))
                 or left["api_origin"] == right["api_origin"], "a relationship must stay within the same API origin")
         previous = db.execute("SELECT rule FROM graph_links WHERE name = ?", (link,)).fetchone()
         if previous is not None:
-            require(previous["rule"] == encoded(rule), "link already exists with different selectors; use a new name")
+            require(json.loads(previous["rule"]) == rule, "link already exists with different selectors; use a new name")
             return rule
         require(db.execute("SELECT count(*) FROM graph_links").fetchone()[0] < MAX_LINKS, "scope link limit reached")
         db.execute("INSERT INTO graph_links VALUES (?, ?, ?, ?)", (link, from_view, to_view, encoded(rule)))
@@ -436,7 +434,7 @@ def graph(db, link, source_id, target_id, limit, key):
     unavailable = None
     if target is None:
         unavailable = "target_unobserved"
-    elif target["binding"]["source"] != right["source"] or not includes_field(target["binding"], right["field"]):
+    elif not includes_field(target["binding"], right["field"]):
         unavailable = "target_binding_mismatch"
     elif target["response_coverage"] == "legacy":
         unavailable = "target_needs_receipt"
@@ -467,7 +465,9 @@ def graph(db, link, source_id, target_id, limit, key):
         result.update(coverage="partial", reason="source_record_not_observed")
     if (target_id is None and source_id is None and source.get("api_origin")
             and unavailable in ("target_unobserved", "target_needs_receipt", "target_needs_origin")):
-        result["next_read"] = {"view": right["view"], "args": right["source"]}
+        result["next_read"] = {"view": right["view"], "api_origin": source["api_origin"]}
+        if target is not None:
+            result["next_read"]["args"] = target["binding"]["source"]
     for row in rows[:limit]:
         value = link_value(source, row, left["field"])
         edge = {"from": citation(source, row, left["field"], value)}
@@ -616,7 +616,13 @@ def main():
         with closing(sqlite3.connect(home / f"{scope}.sqlite3", timeout=5)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys = ON")
+            db.execute("PRAGMA secure_delete = ON")
             db.executescript(SCHEMA)
+            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                with db:
+                    db.execute("""UPDATE graph_links SET rule = json_remove(rule, '$.to.source')
+                                  WHERE json_type(rule, '$.to.source') IS NOT NULL""")
+                    db.execute("PRAGMA user_version = 1")
             if args.command == "remember":
                 result = remember(db, read_request())
             elif args.command == "link":

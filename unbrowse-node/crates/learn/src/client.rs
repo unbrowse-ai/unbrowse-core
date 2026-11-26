@@ -1651,7 +1651,9 @@ impl RouteClient {
     }
 
     pub fn take_answer_origin(&mut self) -> Option<String> {
-        self.answer_origin.take()
+        self.answer_origin.take().filter(|origin| {
+            !crate::trace::origin_carries_credential(origin, self.jar.values().chain(self.borrowed.values()).map(String::as_str))
+        })
     }
 }
 
@@ -7347,6 +7349,9 @@ mod client_state_tests {
         client.wire = Some(|| Box::new(Redirected));
         assert_eq!(client.call(&HashMap::new()).unwrap()["items"][0], 1);
         assert_eq!(client.take_answer_origin().as_deref(), Some("https://shop.example.com:9443"));
+        client.answer_origin = Some("https://tenant563918.shop.example.com".into());
+        client.borrowed.insert("session".into(), "563918".into());
+        assert!(client.take_answer_origin().is_none());
     }
 
     /// A reply that is neither data nor a page is a shape the route did not learn, and the call says what the site sent.
