@@ -13,6 +13,8 @@ same lines streaming, tool calls included), so every reader of it (`qa/costs.py`
     AGENT_AUTH=chatgpt run through OpenCode using the subscription. An unusable access grant or an account
                         refusal before any model work retries once through OpenCode Console on AGENT_MODEL.
                         If the Console credit balance refuses an unused request, retry on the OpenCode Go default.
+    AGENT_CLI=codex     run an MCP-only job through the Codex app server on a scoped ChatGPT grant.
+                        An unavailable runner before work begins falls back to OpenCode with its configured key.
     AGENT_CLI=opencode  run the same job through `opencode run`, with the things the Claude CLI takes as flags but
                         opencode has none for enforced here instead, because dropping them would loosen a check:
 
@@ -75,7 +77,9 @@ BILLED_TOKENS_DEFAULT = 2_000_000
 # 2026 QA ran on a flash model nobody had chosen for it).
 DEFAULT_MODEL = "opencode-go/deepseek-v4-pro"
 SUBSCRIPTION_MODEL = "openai/gpt-6.2-sol#ultrafast-high"
-MODEL_KEYS = ("OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+CODEX_MODEL = "gpt-6.2-sol"
+CODEX_ACCESS = "UNBROWSE_CODEX_PLAN_ACCESS"
+MODEL_KEYS = ("OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", CODEX_ACCESS)
 CLAUDE_FAMILIES = ("claude", "sonnet", "opus", "haiku", "fable")
 
 # Claude's tool name to opencode 2.x's permission action. 2.x folds write and patch into `edit`, calls bash `shell`
@@ -443,6 +447,185 @@ class SubscriptionRefused(Refused):
     """The primary account refused before any answer, tool call or token use."""
 
 
+def codex_servers(args: dict, workspace: str) -> tuple[dict, list[str]]:
+    """Codex checks have a closed MCP tool list, with no built-in shell or filesystem tools."""
+    sources = mcp_servers(args)
+    allowed = args["allowed"] or []
+    denied = args["disallowed"] or []
+    if args["tools"] or any(not name.startswith("mcp__") or "(" in name for name in allowed):
+        raise Refused("Codex requires an MCP-only tool set")
+    if sources and (args["allowed"] is None or "--strict-mcp-config" not in args["passive"]):
+        raise Refused("Codex requires a strict MCP configuration and an explicit allowlist")
+    wanted = {name.split("__")[1] for name in allowed if name.count("__") >= 1}
+    selected = {name: source for name, source in sources.items() if name in wanted}
+    if set(selected) != wanted:
+        raise Refused("a server named in the Codex allowlist is missing")
+    if any(name.startswith("mcp__") and "(" in name for name in denied):
+        raise Refused("Codex does not support resource patterns on MCP deny rules")
+    tools = mcp_tools(selected, [])
+    config = {}
+    visible = []
+    for name, source in selected.items():
+        prefix = f"mcp__{name}"
+        accepts = [tool for tool in tools if tool.startswith(prefix + "__")
+                   and (prefix in allowed or tool in allowed) and prefix not in denied and tool not in denied]
+        if not accepts:
+            raise Refused(f"MCP server {name} supplied none of its allowlisted tools")
+        visible.extend(accepts)
+        config[name] = {
+            "command": "/usr/bin/env",
+            "args": ["-u", CODEX_ACCESS, source["command"], *source.get("args", [])],
+            "cwd": workspace,
+            "env": {key: value for key, value in source.get("env", {}).items() if key not in MODEL_KEYS},
+            "enabled_tools": [tool.removeprefix(prefix + "__") for tool in accepts],
+            "default_tools_approval_mode": "approve",
+            "required": True,
+        }
+    return config, visible
+
+
+def run_codex(args: dict, workspace: str, access: str) -> int:
+    executable = shutil.which("codex")
+    if not executable:
+        raise Refused("the Codex CLI is unavailable")
+    servers, tools = codex_servers(args, workspace)
+    provider = {"name": "ChatGPT plan", "base_url": "https://api.openai.com/v1", "env_key": CODEX_ACCESS,
+                "wire_api": "responses", "requires_openai_auth": False, "supports_websockets": False}
+    started = time.monotonic()
+    began = False
+    init = {"type": "system", "subtype": "init", "tools": tools}
+
+    def emit(event: dict) -> None:
+        nonlocal init
+        if args["stream"]:
+            if init:
+                print(json.dumps(init), flush=True)
+                init = None
+            print(json.dumps(event), flush=True)
+
+    with tempfile.TemporaryDirectory(prefix="unbrowse-codex-ci-") as directory, tempfile.TemporaryFile(mode="w+") as err:
+        env = {name: os.environ[name] for name in ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR") if name in os.environ}
+        env.update({"CODEX_HOME": directory, CODEX_ACCESS: access})
+        command = [executable, "app-server", "--listen", "stdio://", "--disable", "shell_tool", "--disable", "hooks",
+                   "--disable", "multi_agent_v2", "-c", 'web_search="disabled"']
+        proc = subprocess.Popen(command, cwd=directory, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=err, text=True)
+
+        def send(method: str, params: dict, ident: int | None = None) -> None:
+            payload = {"jsonrpc": "2.0", "method": method, "params": params}
+            if ident is not None:
+                payload["id"] = ident
+            print(json.dumps(payload), file=proc.stdin, flush=True)
+
+        def events():
+            for line in proc.stdout:
+                event = json.loads(line)
+                if "id" in event and "method" in event:
+                    rejected = {"jsonrpc": "2.0", "id": event["id"],
+                                "error": {"code": -32601, "message": "interactive requests are disabled in CI"}}
+                    print(json.dumps(rejected), file=proc.stdin, flush=True)
+                    continue
+                yield event
+
+        replies = events()
+
+        def receive(ident: int) -> dict:
+            for event in replies:
+                if event.get("id") == ident:
+                    if "error" in event:
+                        message = event["error"].get("message", "Codex initialization failed")
+                        raise Refused(message.replace(access, "[credential removed]"))
+                    return event["result"]
+            raise Refused("Codex stopped before initializing")
+
+        turns = 0
+        usage = {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+        final = ""
+        failure = "Codex stopped before reporting a result"
+        try:
+            send("initialize", {"clientInfo": {"name": "unbrowse-ci", "version": "1"}}, 1)
+            receive(1)
+            send("initialized", {})
+            send("thread/start", {"model": CODEX_MODEL, "cwd": directory, "ephemeral": True,
+                                  "approvalPolicy": "never", "sandbox": "read-only", "modelProvider": "chatgpt_plan",
+                                  "config": {"mcp_servers": servers, "model_providers": {"chatgpt_plan": provider}}}, 2)
+            thread = receive(2)["thread"]["id"]
+            prompt = f"{args['system']}\n\n{args['prompt']}" if args["system"] else args["prompt"]
+            send("turn/start", {"threadId": thread, "effort": "high", "serviceTier": "ultrafast",
+                                "input": [{"type": "text", "text": prompt, "textElements": []}]}, 3)
+            receive(3)
+            for event in replies:
+                method, params = event.get("method"), event.get("params", {})
+                item = params.get("item", {})
+                kind = item.get("type")
+                if method == "item/started" and kind == "mcpToolCall":
+                    began = True
+                    emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": item["id"],
+                          "name": f"mcp__{item['server']}__{item['tool']}", "input": item.get("arguments") or {}}]}})
+                elif method == "item/completed" and kind == "mcpToolCall":
+                    began = True
+                    result = item.get("result") or {}
+                    content = "\n".join(block.get("text", "") for block in result.get("content", [])
+                                        if block.get("type") == "text")
+                    emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": item["id"],
+                          "content": content or (item.get("error") or {}).get("message", ""),
+                          "is_error": item.get("status") != "completed" or bool(result.get("isError"))}]}})
+                elif method in ("item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta"):
+                    began = True
+                elif method == "item/started" and kind == "reasoning":
+                    began = True
+                elif method == "item/completed" and kind == "agentMessage":
+                    final = item.get("text", "")
+                    began |= bool(final)
+                    emit({"type": "assistant", "message": {"content": [{"type": "text", "text": final}]}})
+                elif method == "thread/tokenUsage/updated":
+                    turns += 1
+                    total = params["tokenUsage"]["total"]
+                    cached = total.get("cachedInputTokens", 0)
+                    usage = {"input_tokens": max(0, total.get("inputTokens", 0) - cached),
+                             "output_tokens": total.get("outputTokens", 0), "cache_read_input_tokens": cached,
+                             "cache_creation_input_tokens": total.get("cacheWriteInputTokens", 0)}
+                    began |= any(usage.values())
+                    if args["max_turns"] is not None and turns > args["max_turns"]:
+                        failure = f"Codex exceeded the turn cap ({args['max_turns']})"
+                        break
+                    billed = usage["input_tokens"] + usage["output_tokens"] + usage["cache_creation_input_tokens"]
+                    if args["tokens"] is not None and billed > args["tokens"]:
+                        failure = f"Codex exceeded the token cap ({args['tokens']})"
+                        break
+                elif method == "turn/completed":
+                    turn = params["turn"]
+                    if turn["status"] == "completed":
+                        failure = "" if final.strip() else "Codex completed without a final answer"
+                    else:
+                        failure = (turn.get("error") or {}).get("message", turn["status"])
+                    break
+        except (OSError, ValueError) as error:
+            failure = f"Codex's event stream stopped: {error}"
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    failure = failure.replace(access, "[credential removed]")
+    if failure and not began:
+        raise Refused(failure)
+    if failure:
+        print(f"agent_cli: {failure}", file=sys.stderr, flush=True)
+    result = {"type": "result", "subtype": "error" if failure else "success", "is_error": bool(failure),
+              "result": failure or final, "total_cost_usd": 0.0, "num_turns": turns, "usage": usage,
+              "duration_ms": int((time.monotonic() - started) * 1000),
+              "agent_cli": {"cli": "codex", "model": CODEX_MODEL, "used_fallback": False}}
+    if args["stream"]:
+        emit(result)
+    else:
+        print(json.dumps(result), flush=True)
+    return int(bool(failure))
+
+
 def run_opencode(args: dict, workspace: str, access: str | None = None, *,
                  console_key: str = "", fallback_reason: str = "", model_override: str | None = None) -> int:
     original_args = args
@@ -807,6 +990,9 @@ def run_claude(argv: list[str]) -> int:
 
 def main(argv: list[str]) -> int:
     if argv[:1] == ["--which-model"]:
+        if (os.environ.get("AGENT_CLI") or "").casefold() == "codex":
+            print(CODEX_MODEL)
+            return 0
         # For a workflow that runs opencode itself (opencode-review.yml): the same choice and the same refusal.
         try:
             model, notes = pick_model(argv[1] if len(argv) > 1 else None, os.environ)
@@ -816,6 +1002,21 @@ def main(argv: list[str]) -> int:
         announce(notes)
         print(model)
         return 0
+    if (os.environ.get("AGENT_CLI") or "").casefold() == "codex":
+        args = parse(argv)
+        console_key = os.environ.get("OPENCODE_API_KEY", "")
+        for key in MODEL_KEYS:
+            os.environ.pop(key, None)
+        try:
+            access = subscription_access()
+            print(f"agent_cli: codex runs {CODEX_MODEL}", file=sys.stderr, flush=True)
+            return run_codex(args, os.getcwd(), access)
+        except (Refused, OSError) as error:
+            if not console_key or not shutil.which("opencode"):
+                print(f"::error::agent_cli: Codex could not start: {error}", file=sys.stderr, flush=True)
+                return 2
+            print(f"::warning::agent_cli: Codex could not start: {error}", file=sys.stderr, flush=True)
+            return run_opencode(args, os.getcwd(), console_key=console_key, fallback_reason="Codex was unavailable before work began")
     use_subscription = (os.environ.get("AGENT_AUTH") or "").casefold() == "chatgpt"
     console_key = ""
     if use_subscription:

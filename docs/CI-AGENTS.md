@@ -47,9 +47,13 @@ Nothing else is needed: no Claude organization, no GitHub App, no `/install-gith
 
 ## ChatGPT subscription for CI
 
-Set `AGENT_AUTH=chatgpt` to run the model steps through OpenCode with GPT-6.2 Sol, High reasoning, and Ultrafast.
-This includes PR and staging QA, skill triggers, the task bank, Code Review, PR Steward, staging autofix, Bank
-Writes, and SDK polish. The selected ChatGPT account must have Ultrafast access. If the wrapper cannot obtain a
+Pull request browser QA and the task gate use native Codex with GPT-6.2 Sol, High reasoning, and Ultrafast.
+The existing credential broker supplies the short-lived grant to the Codex process. Codex gets only the MCP
+tools named for the job. Browser QA returns a verdict for its assigned checks and the job writes the reports.
+If Codex cannot start or stops before model work, the wrapper retries through OpenCode.
+
+For model steps that use the repository runner switch, `AGENT_AUTH=chatgpt` selects GPT-6.2 Sol, High reasoning,
+and Ultrafast through OpenCode. The selected ChatGPT account must have Ultrafast access. If the wrapper cannot obtain a
 usable grant, or the account refuses before the model generates text, spends tokens or calls a tool, it retries once
 through OpenCode Console using `OPENCODE_API_KEY` and `AGENT_MODEL` (or the wrapper's default model). The job log
 records the switch.
