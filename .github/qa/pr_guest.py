@@ -212,7 +212,7 @@ def start_qa(scratch, port, output, sdk_package=None):
             with sdk_package.open("rb") as package:
                 guest("/usr/bin/tar", "-xzf", "-", "-C", sdk_dir, stdin=package,
                       stdout=bootstrap, stderr=bootstrap, timeout=30)
-            guest("/usr/bin/test", "-f", qa_runtime(scratch)["QA_NPM_CLI"], timeout=10)
+            guest("/bin/test", "-f", qa_runtime(scratch)["QA_NPM_CLI"], timeout=10)
         guest("/bin/sh", str(kit / "start-node.sh"), str(build / "unbrowse-node"), str(build / "unb"),
               str(home / "node"), stdout=bootstrap, stderr=bootstrap, timeout=900)
     key = guest("/usr/bin/head", "-c", "64", str(home / "node/token"),
