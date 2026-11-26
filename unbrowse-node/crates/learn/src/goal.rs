@@ -51,6 +51,10 @@ pub fn over_a_span(words: &[String]) -> bool {
 /// How many times a rendered page must show a field before it is a list of them, not a stray one.
 pub const FEWEST: usize = 5;
 
+pub fn has_rendered_links(page: &Value) -> bool {
+    page["links"].as_array().is_some_and(|links| links.iter().filter(|link| link["text"].as_str().is_some_and(|text| !text.trim().is_empty())).take(FEWEST).count() >= FEWEST)
+}
+
 /// The words that join a goal's fields or point at the page, never fields themselves: a goal that says "get the
 /// price on this page" asks for a price, not for a `get` or a `this`.
 const JOINS: [&str; 22] = [
@@ -155,12 +159,22 @@ pub struct Holding {
     pub echoes: bool,
     /// How many records (1 for a single object).
     pub records: usize,
+    /// The same records supplied a plain field and the shaped fields.
+    linked_records: bool,
 }
 
 impl Holding {
     /// Every field with a shape of its own is there: a goal that asks for prices is not answered without prices.
     pub fn has_shapes(&self) -> bool {
         self.shaped == self.shaped_asked
+    }
+
+    pub fn has_record_fields(&self, goal: &str, fields: &[Field]) -> bool {
+        !linked_records_required(goal, fields) || self.has_linked_records()
+    }
+
+    fn has_linked_records(&self) -> bool {
+        self.linked_records
     }
 
     /// In words, for the owner's window.
@@ -177,6 +191,12 @@ impl Holding {
     }
 }
 
+fn linked_records_required(goal: &str, fields: &[Field]) -> bool {
+    fields.iter().any(|f| f.shape == Shape::Link)
+        && fields.iter().any(|f| f.shape == Shape::Plain)
+        && goal.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case("each") || w.eq_ignore_ascii_case("every"))
+}
+
 fn plural(n: usize, what: &str) -> String {
     if n == 1 {
         format!("1 {what}")
@@ -188,15 +208,110 @@ fn plural(n: usize, what: &str) -> String {
 /// What a JSON answer holds of `fields`: the best of its lists of records (an array of objects, an object of
 /// objects keyed by id, or the answer itself as one record). `asked` is what the caller asked for (the search).
 pub fn holding(answer: &Value, fields: &[Field], asked: &[String]) -> Holding {
+    holding_ranked(answer, fields, asked, false, true)
+}
+
+pub fn holding_for_goal(answer: &Value, fields: &[Field], asked: &[String], goal: &str) -> Holding {
+    holding_ranked(answer, fields, asked, linked_records_required(goal, fields), true)
+}
+
+/// What a record list holds, including a one-item list. Wrapper fields cannot stand for the list.
+pub fn list_holding_for_goal(answer: &Value, fields: &[Field], asked: &[String], goal: &str) -> Holding {
+    holding_ranked(answer, fields, asked, linked_records_required(goal, fields), false)
+}
+
+/// Embedded records can carry prices and names while the same document renders their links in its markup.
+/// An anchor supplies a field only when its label names the record and its address is unique to that match.
+pub struct RenderedHolding<'a> {
+    pub holding: Holding,
+    pub links: Vec<&'a Value>,
+}
+
+pub fn holding_with_rendered_links<'a>(answer: &Value, links: &'a [Value], fields: &[Field], asked: &[String], goal: &str) -> Option<RenderedHolding<'a>> {
+    if links.is_empty() || !fields.iter().any(|f| f.shape == Shape::Link) {
+        return None;
+    }
+    let anchors: Vec<_> = links.iter().filter_map(|anchor| {
+        let address = anchor["url"].as_str().filter(|address| link(address))?;
+        Some((anchor["text"].as_str().map(link_label)?, address, anchor))
+    }).collect();
+    let mut sets = Vec::new();
+    if let Some(records) = answer.as_array() {
+        let records: Vec<&Value> = records.iter().filter(|value| value.is_object()).collect();
+        if !records.is_empty() {
+            sets.push(records);
+        }
+    } else {
+        lists(answer, 0, true, &mut sets);
+    }
+    let asked = asked_words(asked);
+    sets.into_iter().map(|records| {
+        let mut used = std::collections::HashSet::new();
+        let mut matched = Vec::new();
+        let reads: Vec<_> = records.into_iter().map(|record| {
+            let mut read = Read::of(record, RECORD_DEPTH);
+            if !read.link {
+                let mut labels = Vec::new();
+                record_labels(record, 0, &mut labels);
+                let mut matching = anchors.iter().filter(|(anchor, _, _)| labels.iter().any(|label| {
+                    anchor.match_indices(label.as_str()).any(|(start, sound)| {
+                        (start == 0 || anchor[..start].ends_with(' '))
+                            && (start + sound.len() == anchor.len() || anchor[start + sound.len()..].starts_with(' '))
+                    })
+                }));
+                if let Some((_, _, anchor)) = matching.next().filter(|(_, address, _)| matching.next().is_none() && used.insert(*address)) {
+                    read.link = true;
+                    matched.push(*anchor);
+                }
+            }
+            read
+        }).collect();
+        RenderedHolding { holding: held_reads(&reads, fields, &asked), links: matched }
+    }).filter(|result| result.holding.has_shapes() && result.holding.has_record_fields(goal, fields))
+        .max_by_key(|result| (rank(&result.holding), result.links.len()))
+}
+
+fn link_label(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+fn record_labels(record: &Value, depth: usize, labels: &mut Vec<String>) {
+    let Some(object) = record.as_object().filter(|_| depth < 4) else { return };
+    let mut names_itself = false;
+    let mut qualified = Vec::new();
+    for (key, value) in object {
+        let words = key_words(key);
+        if !words.iter().any(|word| matches!(word.as_str(), "name" | "title")) {
+            continue;
+        }
+        let Some(text) = value.as_str().or_else(|| value.get("text").and_then(Value::as_str)) else { continue };
+        let label = link_label(text);
+        let own = words.len() == 1 || words.len() == 2 && words[0] == "display";
+        names_itself |= own && !label.is_empty();
+        if label.chars().count() >= 5 {
+            if own { labels.push(label) } else { qualified.push(label) }
+        }
+    }
+    // A wrapper can carry the record's name. Once a record names itself, nested entities' names are their own.
+    if !names_itself {
+        labels.extend(qualified);
+        for value in object.values() {
+            record_labels(value, depth + 1, labels);
+        }
+    }
+}
+
+fn holding_ranked(answer: &Value, fields: &[Field], asked: &[String], prefer_records: bool, allow_whole_record: bool) -> Holding {
     let asked = asked_words(asked);
     let mut sets: Vec<Vec<&Value>> = Vec::new();
-    lists(answer, 0, &mut sets);
-    let mut best = sets.iter().map(|records| held(records, fields, &asked, RECORD_DEPTH)).max_by_key(rank);
+    lists(answer, 0, prefer_records || !allow_whole_record, &mut sets);
+    let ranked = |h: &Holding| (prefer_records && h.has_shapes() && h.has_linked_records(), rank(h));
+    let mut best = sets.iter().map(|records| held(records, fields, &asked, RECORD_DEPTH)).max_by_key(ranked);
     // The answer as one record is read near its top only: a field is the answer's when it sits a few keys in, and a
     // config of thousands of settings names every word somewhere deep inside it.
-    if answer.is_object() {
+    if allow_whole_record && answer.is_object() {
         let one = held_one(answer, fields, &asked);
-        best = [best, Some(one)].into_iter().flatten().max_by_key(rank);
+        best = [best, Some(one)].into_iter().flatten().max_by_key(ranked);
     }
     best.unwrap_or_else(|| empty(fields))
 }
@@ -289,27 +404,27 @@ fn records_in(v: &Value) -> bool {
     }
 }
 
-/// The lists of records in an answer: arrays of three or more objects, and objects whose values are mostly objects
-/// (records keyed by their ids). Only the first few items of a list are searched for lists inside it: those are
-/// each record's own parts, alike from one record to the next.
-fn lists<'a>(v: &'a Value, depth: usize, out: &mut Vec<Vec<&'a Value>>) {
+/// The lists of records in an answer: arrays of objects, and objects whose values are mostly objects (records
+/// keyed by their ids). An explicit request for each record's link also considers shorter arrays. Only the first
+/// few items of a list are searched for lists inside it.
+fn lists<'a>(v: &'a Value, depth: usize, include_short: bool, out: &mut Vec<Vec<&'a Value>>) {
     if depth > 16 {
         return;
     }
     match v {
         Value::Array(items) => {
             let records: Vec<&Value> = items.iter().filter(|i| i.is_object()).collect();
-            if records.len() >= 3 {
+            if records.len() >= 3 || (include_short && !records.is_empty() && records.len() == items.len()) {
                 out.push(records);
             }
-            items.iter().take(3).for_each(|i| lists(i, depth + 1, out));
+            items.iter().take(3).for_each(|i| lists(i, depth + 1, include_short, out));
         }
         Value::Object(map) => {
             let records: Vec<&Value> = map.values().filter(|i| i.is_object()).collect();
             if records.len() >= FEWEST && records.len() * 5 >= map.len() * 4 {
                 out.push(records);
             }
-            map.values().for_each(|i| lists(i, depth + 1, out));
+            map.values().for_each(|i| lists(i, depth + 1, include_short, out));
         }
         _ => {}
     }
@@ -325,12 +440,13 @@ const ONE_RECORD_DEPTH: usize = 8;
 /// What the answer holds read as one record: its own fields, at any depth up to `ONE_RECORD_DEPTH`, but not the
 /// lists of records inside it, which are read as lists.
 fn held_one(answer: &Value, fields: &[Field], _asked: &[String]) -> Holding {
-    let mut r = Read { keys: Vec::new(), text: String::new(), money: false, link: false, date: false, release_version: false, lists: false };
-    r.walk(answer, 0, ONE_RECORD_DEPTH);
+    let mut r = Read::default();
+    r.walk(answer, 0, ONE_RECORD_DEPTH, false);
     r.text = r.text.to_lowercase();
+    let includes_images = fields.iter().any(|f| image_word(&f.word));
     let mut h = empty(fields);
     for f in fields {
-        if r.carries(f) {
+        if r.carries(f, includes_images) {
             h.covered.push(f.word.clone());
             if f.shape != Shape::Plain {
                 h.shaped += 1;
@@ -346,10 +462,15 @@ fn held_one(answer: &Value, fields: &[Field], _asked: &[String]) -> Holding {
 /// search repeated).
 fn held(records: &[&Value], fields: &[Field], asked: &[String], depth: usize) -> Holding {
     let reads: Vec<Read> = records.iter().map(|r| Read::of(r, depth)).collect();
+    held_reads(&reads, fields, asked)
+}
+
+fn held_reads(reads: &[Read], fields: &[Field], asked: &[String]) -> Holding {
     let half = |n: usize| n * 2 >= reads.len();
+    let includes_images = fields.iter().any(|f| image_word(&f.word));
     let mut h = empty(fields);
     for f in fields {
-        if half(reads.iter().filter(|r| r.carries(f)).count()) {
+        if half(reads.iter().filter(|r| r.carries(f, includes_images)).count()) {
             h.covered.push(f.word.clone());
             if f.shape != Shape::Plain {
                 h.shaped += 1;
@@ -358,18 +479,24 @@ fn held(records: &[&Value], fields: &[Field], asked: &[String], depth: usize) ->
     }
     h.echoes = reads.len() >= 3 && !asked.is_empty() && half(reads.iter().filter(|r| asked.iter().any(|w| says(&r.text, w))).count());
     h.records = reads.len();
+    h.linked_records = half(reads.iter().filter(|r| {
+        fields.iter().any(|f| f.shape == Shape::Plain && r.carries(f, includes_images))
+            && fields.iter().filter(|f| f.shape != Shape::Plain).all(|f| r.carries(f, includes_images))
+    }).count());
     h
 }
 
 /// A record, read once: the words of every key in it that holds a value (`last_price_dollars` is last, price,
 /// dollars), every string it holds, and the shapes those strings take. A key whose value is a switch (true, false)
 /// or nothing names a setting, not a field the record carries.
+#[derive(Default)]
 struct Read {
     /// Each key's words, and whether its value is an amount (a number, a figure, money, or an object holding one).
     keys: Vec<(Vec<String>, bool)>,
     text: String,
     money: bool,
     link: bool,
+    image_link: bool,
     date: bool,
     release_version: bool,
     /// Whether lists of records inside it are read too: a record's own parts are, an answer read as one record's
@@ -379,13 +506,13 @@ struct Read {
 
 impl Read {
     fn of(record: &Value, most: usize) -> Self {
-        let mut r = Read { keys: Vec::new(), text: String::new(), money: false, link: false, date: false, release_version: false, lists: true };
-        r.walk(record, 0, most);
+        let mut r = Read { lists: true, ..Read::default() };
+        r.walk(record, 0, most, false);
         r.text = r.text.to_lowercase();
         r
     }
 
-    fn walk(&mut self, v: &Value, depth: usize, most: usize) {
+    fn walk(&mut self, v: &Value, depth: usize, most: usize, image: bool) {
         if depth > most {
             return;
         }
@@ -395,20 +522,25 @@ impl Read {
         match v {
             Value::Object(map) => {
                 for (k, x) in map {
+                    let words = key_words(k);
+                    let image = image || words.iter().any(|w| image_word(w));
                     if !x.is_boolean() && !x.is_null() {
-                        let words = key_words(k);
                         self.release_version |= x.as_str().is_some_and(|value| release_field(&words, value));
                         self.keys.push((words, amount(x)));
                     }
-                    self.walk(x, depth + 1, most);
+                    self.walk(x, depth + 1, most, image);
                 }
             }
-            Value::Array(items) => items.iter().for_each(|x| self.walk(x, depth + 1, most)),
+            Value::Array(items) => items.iter().for_each(|x| self.walk(x, depth + 1, most, image)),
             Value::String(s) => {
                 // A price is a short value of its own (`S$828`, `From $4.00`); a sentence that mentions an amount
                 // ("Free for orders over $35") is the site's words about prices.
                 self.money |= money(s) && s.chars().count() <= SHORT;
-                self.link |= link(s);
+                if image {
+                    self.image_link |= link(s);
+                } else {
+                    self.link |= link(s);
+                }
                 self.date |= date(s);
                 self.release_version |= depth == 0 && release_version_token(s);
                 self.text.push_str(s);
@@ -422,7 +554,11 @@ impl Read {
     /// never by letters inside a word (`get` in `target`), or by its shape in a value.
     /// A field with a look of its own is named by a key only where the key holds such a value: `"price": 24.99` is a
     /// price, `"price": "Price"` is the word for one (a page's labels).
-    fn carries(&self, f: &Field) -> bool {
+    fn carries(&self, f: &Field, includes_images: bool) -> bool {
+        // A label or a photo inside a listing does not link to the listing itself.
+        if f.shape == Shape::Link {
+            return self.link || (includes_images && self.image_link);
+        }
         if f.shape == Shape::ReleaseVersion {
             return self.release_version;
         }
@@ -438,11 +574,14 @@ impl Read {
             || (f.shape == Shape::Money && !f.now && self.keys.iter().any(|(k, amount)| *amount && k.iter().any(|w| names_a_cost(w))))
             || match f.shape {
                 Shape::Money => self.money,
-                Shape::Link => self.link,
                 Shape::Date => self.date,
-                Shape::Plain | Shape::ReleaseVersion => false,
+                Shape::Link | Shape::Plain | Shape::ReleaseVersion => false,
             }
     }
+}
+
+fn image_word(word: &str) -> bool {
+    matches!(stem(word), "image" | "img" | "photo" | "picture" | "thumbnail" | "avatar" | "icon" | "logo" | "poster")
 }
 
 /// A page can show its release in its heading, a version label tied to the document, or a supported tag row.
@@ -629,8 +768,15 @@ pub fn money(s: &str) -> bool {
 /// Whether a string is an address: absolute, or a path on the site.
 pub fn link(s: &str) -> bool {
     let s = s.trim();
-    (s.starts_with("https://") || s.starts_with("http://") || (s.starts_with('/') && !s.starts_with("//") && s.len() > 1))
-        && !s.contains(char::is_whitespace)
+    if s.contains(char::is_whitespace) {
+        return false;
+    }
+    if let Some(relative) = s.strip_prefix("//") {
+        return relative.split_once('/').is_some_and(|(host, path)| !host.is_empty() && !path.is_empty());
+    }
+    s.starts_with("https://") || s.starts_with("http://")
+        || s.starts_with('/') && s.len() > 1
+        || s.strip_prefix("../").or_else(|| s.strip_prefix("./")).is_some_and(|path| !path.is_empty())
 }
 
 const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
@@ -684,11 +830,18 @@ pub fn asks_a_change(goal: &str) -> bool {
 const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
 
 /// Whether `goal` opens by asking for a change ("submit the order", "register an account", "check out", "log in"):
-/// its first word is the change it asks for. Loading a page changes nothing, so no call a page sends by itself as it
-/// loads does what such a goal asks: someone has to take the step on it. A goal that only names a change further on
-/// ("track my order", "latest blog post") opens with something else and is not one.
+/// its command starts with the change it asks for, after any opening location clause ("On the demo site, register").
+/// Loading a page changes nothing, so no call it sends by itself as it loads does what such a goal asks.
+/// A goal that only names a change further on ("track my order", "latest blog post") is not one.
 pub fn opens_with_a_change(goal: &str) -> bool {
-    let mut words = goal.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase());
+    let command = goal
+        .split_once(',')
+        .and_then(|(context, command)| {
+            let first = context.split_whitespace().next()?;
+            ["on", "in", "at"].iter().any(|word| first.eq_ignore_ascii_case(word)).then_some(command)
+        })
+        .unwrap_or(goal);
+    let mut words = command.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase());
     let first = words.next().unwrap_or_default();
     let second = words.next().unwrap_or_default();
     (first == "check" && second == "out") || (first == "log" && matches!(second.as_str(), "in" | "out" | "on")) || WRITES.contains(&first.as_str())
@@ -711,10 +864,10 @@ mod tests {
     /// whether each says back the ask; one record is "1 record".
     #[test]
     fn what_an_answer_holds_is_said_in_words() {
-        let none = super::Holding { covered: vec![], shaped: 0, shaped_asked: 1, echoes: false, records: 4 };
+        let none = super::Holding { shaped_asked: 1, records: 4, ..Default::default() };
         assert_eq!(none.said(), "its answer holds none of the goal's fields (4 records)");
         assert!(!none.has_shapes());
-        let one = super::Holding { covered: vec!["price".into(), "name".into()], shaped: 1, shaped_asked: 1, echoes: true, records: 1 };
+        let one = super::Holding { covered: vec!["price".into(), "name".into()], shaped: 1, shaped_asked: 1, echoes: true, records: 1, ..Default::default() };
         assert_eq!(one.said(), "its answer holds 1 record with price, name, each saying back what was asked");
         assert!(one.has_shapes());
         let many = super::Holding { records: 12, echoes: false, ..one };
@@ -722,6 +875,99 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn linked_results_can_be_a_list_of_one_or_two_records() {
+        let goal = "list saved articles with each title and link";
+        let fields = fields(goal);
+        for count in [1, 2] {
+            let articles: Vec<_> = (1..=count).map(|i| serde_json::json!({"title":format!("Article {i}"),"url":format!("/articles/{i}")})).collect();
+            let answer = serde_json::json!({"title":"Home","url":"/","articles":articles});
+            let holding = holding_for_goal(&answer, &fields, &[], goal);
+            assert!(holding.has_shapes() && holding.has_record_fields(goal, &fields), "{holding:?}");
+            assert_eq!(holding.records, count);
+        }
+        let shell = serde_json::json!({"title":"Home","url":"/","articles":[]});
+        assert!(!holding_for_goal(&shell, &fields, &[], goal).has_record_fields(goal, &fields));
+        let split = serde_json::json!([{"title":"Article A"},{"url":"/articles/b"}]);
+        assert!(!holding_for_goal(&split, &fields, &[], goal).has_record_fields(goal, &fields));
+    }
+
+    #[test]
+    fn links_to_photos_do_not_supply_the_listing_link() {
+        let listings = (1..=5).map(|n| serde_json::json!({
+            "name": format!("Room {n}"),
+            "price": "$36.00",
+            "linkLabel": "Open details",
+            "property": {"photos": {"main": {"relativeUrl": format!("/img/room-{n}")}}}
+        })).collect::<Vec<_>>();
+        let answer = serde_json::json!({"results": listings});
+        let goal = "list the results with name, price and link of each";
+        let requested = fields(goal);
+        assert!(!holding_for_goal(&answer, &requested, &[], goal).has_shapes());
+        let photo_goal = "list the results with a photo link";
+        assert!(holding_for_goal(&answer, &fields(photo_goal), &[], photo_goal).has_shapes());
+
+        let mut answer = answer;
+        for (n, row) in answer["results"].as_array_mut().unwrap().iter_mut().enumerate() {
+            row["url"] = serde_json::json!(format!("/property/{n}"));
+        }
+        let held = holding_for_goal(&answer, &requested, &[], goal);
+        assert!(held.has_shapes() && held.has_record_fields(goal, &requested));
+    }
+
+    #[test]
+    fn rendered_links_must_identify_distinct_records() {
+        let goal = "list results with name, price and link of each";
+        let answer = serde_json::json!({"results": (0..5).map(|i| serde_json::json!({
+            "property": {"displayName": {"text": format!("Meadow Room {i}")}},
+            "price": "$36"
+        })).collect::<Vec<_>>()});
+        let anchors: Vec<_> = (0..5).map(|i| serde_json::json!({
+            "text": format!("Top rated Meadow Room {i} $36"), "url": format!("/property/{i}")
+        })).collect();
+        assert!(holding_with_rendered_links(&answer, &anchors, &fields(goal), &[], goal).is_some());
+        let duplicate_address: Vec<_> = anchors.iter().cloned().map(|mut anchor| {
+            anchor["url"] = "/property".into();
+            anchor
+        }).collect();
+        assert!(holding_with_rendered_links(&answer, &duplicate_address, &fields(goal), &[], goal).is_none());
+        let ambiguous: Vec<_> = anchors.iter().cloned().chain(anchors.iter().cloned().map(|mut anchor| {
+            anchor["url"] = format!("{}?other=1", anchor["url"].as_str().unwrap()).into();
+            anchor
+        })).collect();
+        assert!(holding_with_rendered_links(&answer, &ambiguous, &fields(goal), &[], goal).is_none());
+        let partial: Vec<_> = (0..5).map(|i| serde_json::json!({
+            "text": format!("Top rated Meadow Room {i}0 $36"), "url": format!("/property/{i}0")
+        })).collect();
+        assert!(holding_with_rendered_links(&answer, &partial, &fields(goal), &[], goal).is_none());
+        assert!(holding_with_rendered_links(&answer, &anchors, &fields("name and price"), &[], "name and price").is_none());
+    }
+
+    #[test]
+    fn a_related_entitys_link_cannot_stand_for_the_record() {
+        let goal = "list results with name, price and link of each";
+        let answer = serde_json::json!({"results": (0..5).map(|i| serde_json::json!({
+            "title":format!("Meadow Room {i}"), "price":"$36", "manufacturer":{"name":format!("Pine Maker {i}")}
+        })).collect::<Vec<_>>()});
+        let makers: Vec<_> = (0..5).map(|i| serde_json::json!({
+            "text":format!("Pine Maker {i}"), "url":format!("/maker/{i}")
+        })).collect();
+        assert!(holding_with_rendered_links(&answer, &makers, &fields(goal), &[], goal).is_none());
+        let both: Vec<_> = makers.into_iter().chain((0..5).map(|i| serde_json::json!({
+            "text":format!("Top rated Meadow Room {i}"), "url":format!("/rooms/{i}")
+        }))).collect();
+        let matched = holding_with_rendered_links(&answer, &both, &fields(goal), &[], goal).unwrap();
+        assert_eq!(matched.links.len(), 5);
+        assert_eq!(matched.links[0]["url"], "/rooms/0");
+
+        let wrappers = serde_json::json!({"results": (0..5).map(|i| serde_json::json!({
+            "property":{"displayName":{"text":format!("Meadow Room {i}")}}, "price":"$36", "chainName":format!("Inn Collection {i}")
+        })).collect::<Vec<_>>()});
+        let wrapped = holding_with_rendered_links(&wrappers, &both, &fields(goal), &[], goal).unwrap();
+        assert_eq!(wrapped.links.len(), 5);
+        assert_eq!(wrapped.links[0]["url"], "/rooms/0");
+    }
 
     /// A storefront grid keeps each price as a numeric minor-unit amount with a sibling currency
     /// (`pricing.price.current.value: 4990`, `currency.code: "SGD"`): no single string looks like money, but the
@@ -749,6 +995,14 @@ mod tests {
         for goal in ["track my order", "read the latest blog post", "search orders", "check guest access", "list comments", "top stories", ""] {
             assert!(!opens_with_a_change(goal), "{goal:?} opens with no change");
         }
+    }
+
+    #[test]
+    fn an_opening_site_context_does_not_hide_the_command() {
+        assert!(opens_with_a_change("On the demo bank, register a fresh account, then read Accounts Overview."));
+        assert!(opens_with_a_change("In the test store, log in and check the account."));
+        assert!(!opens_with_a_change("On the demo bank, read the registration instructions, then list the fields."));
+        assert!(!opens_with_a_change("Read the help page, register an account is one of the links."));
     }
 
     #[test]
@@ -873,6 +1127,7 @@ mod tests {
             assert!(!money(no), "{no}");
         }
         assert!(link("https://shop.example/item/1") && link("/item/1"));
+        assert!(link("../products/lamp") && link("./products/lamp") && link("//shop.example/products/lamp"));
         assert!(!link("a title") && !link("//cdn") && !link("/"));
         for yes in ["2026-10-28T10:00:00Z", "28 Oct 2026", "October 28, 2026", "Sat, 1 Nov"] {
             assert!(date(yes), "{yes}");

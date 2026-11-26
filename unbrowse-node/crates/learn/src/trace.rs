@@ -221,11 +221,15 @@ impl Exchange {
     /// The same, for a page that embeds several JSON blobs: the one shaped `like` (a route's recorded answer), read as
     /// the route was learned (`embedded_json_like`).
     pub fn json_body_like(&self, like: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+        self.json_body_with_source(like).map(|(value, _)| value)
+    }
+
+    /// The parsed value and whether it came from the body's own JSON.
+    pub(crate) fn json_body_with_source(&self, like: Option<&serde_json::Value>) -> Option<(serde_json::Value, bool)> {
         if let Some(v) = self.own_json() {
-            return Some(v);
+            return Some((v, true));
         }
-        let embedded = embedded_json_like(self.response_body.as_deref()?, like)?;
-        serde_json::from_str(&embedded).ok()
+        embedded_json_value_like(self.response_body.as_deref()?, like).map(|value| (value, false))
     }
 
     /// The answer's own JSON, however the site wrapped it: the body itself, the body inside the name its address
@@ -287,7 +291,7 @@ impl Exchange {
         if let Some(v) = event_stream_json(body) {
             return vec![v];
         }
-        json_blobs(body).into_iter().filter_map(|c| serde_json::from_str(c).ok()).collect()
+        json_blobs(body).map(|(_, value)| value).collect()
     }
 
     pub fn request_header(&self, name: &str) -> Option<&str> {
@@ -613,36 +617,39 @@ pub fn guarded_json(body: &str) -> Option<serde_json::Value> {
 }
 
 pub fn embedded_json_like(body: &str, like: Option<&serde_json::Value>) -> Option<String> {
-    let keys: Vec<&String> = like.and_then(|l| l.as_object()).map(|o| o.keys().collect()).unwrap_or_default();
-    if !keys.is_empty() {
-        let shared = |c: &str| serde_json::from_str::<serde_json::Value>(c).ok().and_then(|v| v.as_object().map(|o| keys.iter().filter(|k| o.contains_key(k.as_str())).count())).unwrap_or(0);
-        let best = json_blobs(body).into_iter().map(|c| (shared(c), c.len(), c)).filter(|(n, _, _)| *n > 0).max_by_key(|(n, len, _)| (*n, *len));
-        if let Some((_, _, c)) = best {
-            return Some(c.to_string());
-        }
-    }
-    json_blobs(body).into_iter().max_by_key(|c| c.len()).map(String::from)
+    pick_json_blob(body, like).map(|(text, _)| text.to_string())
+}
+
+pub(crate) fn embedded_json_value_like(body: &str, like: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    pick_json_blob(body, like).map(|(_, value)| value)
+}
+
+fn pick_json_blob<'a>(body: &'a str, like: Option<&serde_json::Value>) -> Option<(&'a str, serde_json::Value)> {
+    let like = like.and_then(serde_json::Value::as_object);
+    json_blobs(body).max_by_key(|(text, value)| {
+        let shared = like.zip(value.as_object()).map_or(0, |(wanted, held)| wanted.keys().filter(|key| held.contains_key(*key)).count());
+        (shared, text.len())
+    })
 }
 
 /// Each script on the page whose tag says it holds JSON, and that parses, in the page's order.
-fn json_blobs(body: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+fn json_blobs(body: &str) -> impl Iterator<Item = (&str, serde_json::Value)> {
     let mut from = 0;
-    while let Some(start) = body[from..].find("<script") {
+    std::iter::from_fn(move || loop {
+        let start = body[from..].find("<script")?;
         let tag_start = from + start;
-        let Some(tag_len) = body[tag_start..].find('>') else { break };
+        let tag_len = body[tag_start..].find('>')?;
         let attrs = body[tag_start..tag_start + tag_len].to_ascii_lowercase();
         let content_start = tag_start + tag_len + 1;
-        let Some(rel_end) = body[content_start..].find("</script>") else { break };
+        let rel_end = body[content_start..].find("</script>")?;
         // A state blob's tag says it holds JSON, whatever else it carries (`id="__NEXT_DATA__"` before or after).
         let json = attrs.contains(r#"type="application/json""#) || attrs.contains("type='application/json'");
         let candidate = &body[content_start..content_start + rel_end];
-        if json && serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
-            out.push(candidate);
-        }
         from = content_start + rel_end;
-    }
-    out
+        if let Some(value) = json.then(|| serde_json::from_str(candidate).ok()).flatten() {
+            return Some((candidate, value));
+        }
+    })
 }
 
 /// Whether `v` has at least half the top-level keys of `like`: the same kind of answer, as a replay weighs it.
@@ -746,14 +753,60 @@ impl Readings {
         if value.trim().is_empty() {
             return false;
         }
-        self.0.iter().any(|r| {
-            r.match_indices(value.as_str()).any(|(at, _)| {
-                let before = r[..at].chars().next_back();
-                let after = r[at + value.len()..].chars().next();
-                !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
-            })
-        })
+        self.0.iter().any(|r| r.match_indices(value.as_str()).any(|(at, _)| whole_at(r, at, at + value.len())))
     }
+}
+
+fn whole_at(text: &str, start: usize, end: usize) -> bool {
+    !text[..start].chars().next_back().is_some_and(char::is_alphanumeric) && !text[end..].chars().next().is_some_and(char::is_alphanumeric)
+}
+
+/// The lowercased values carried whole by any source, with each source scanned once per layer of escaping.
+pub fn whole_values<'a>(texts: impl IntoIterator<Item = &'a str>, values: impl IntoIterator<Item = &'a str>) -> std::collections::HashSet<String> {
+    use std::collections::HashSet;
+
+    let distinct: HashSet<_> = values.into_iter().filter(|v| !v.trim().is_empty()).map(str::to_lowercase).collect();
+    let values: Vec<_> = distinct.into_iter().collect();
+    if values.is_empty() {
+        return HashSet::new();
+    }
+    let finder = (values.len() > 1).then(|| aho_corasick::AhoCorasick::new(&values).ok()).flatten();
+    let Some(finder) = finder else {
+        let mut found = HashSet::new();
+        for text in texts {
+            let readings = Readings::of(text);
+            for value in &values {
+                if !found.contains(value) && readings.carries_whole(value) {
+                    found.insert(value.clone());
+                }
+            }
+        }
+        return found;
+    };
+    let mut found = vec![false; values.len()];
+    let mut remaining = values.len();
+    let mut next = vec![0; values.len()];
+    'sources: for text in texts {
+        for layer in readings(text) {
+            next.fill(0);
+            for hit in finder.find_overlapping_iter(layer.as_str()) {
+                let i = hit.pattern().as_usize();
+                if found[i] || hit.start() < next[i] {
+                    continue;
+                }
+                // Match the non-overlapping order of `str::match_indices` for each individual value.
+                next[i] = hit.end();
+                if whole_at(&layer, hit.start(), hit.end()) {
+                    found[i] = true;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break 'sources;
+                    }
+                }
+            }
+        }
+    }
+    values.into_iter().zip(found).filter_map(|(value, found)| found.then_some(value)).collect()
 }
 
 /// One layer of the ways a value may be written as text (each with whether it sits inside longer text by nature): as
@@ -1086,6 +1139,11 @@ impl Exchange {
         self.main_frame != Some(false) && self.resource_type.as_deref() == Some("Document")
     }
 
+    /// The request received a final HTTP response. A capture uses zero when no response was recorded.
+    pub fn has_final_http_response(&self) -> bool {
+        self.status >= 200
+    }
+
     /// Whether the site answered with a refusal a door gives while it decides.
     pub fn is_refused(&self) -> bool {
         REFUSED.contains(&self.status)
@@ -1162,7 +1220,7 @@ impl Trace {
         let mut out = Vec::new();
         let mut held: Option<(usize, DoorWhy)> = None;
         for (i, e) in self.exchanges.iter().enumerate() {
-            if e.is_main_document() {
+            if e.is_main_document() && e.has_final_http_response() {
                 let own = e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site));
                 // Another site's document is a waiting room only when it is known to be the main frame's: in a log
                 // without frames it may be an ad's or a widget's frame.
@@ -1210,9 +1268,16 @@ impl Trace {
     }
 
     pub fn from_har(har: &str, inputs: Vec<Input>) -> Result<Self, TraceError> {
-        let har: Har = serde_json::from_str(har)?;
+        Ok(Self::with_har(serde_json::from_str(har)?, inputs))
+    }
+
+    pub(crate) fn from_har_value(har: serde_json::Value) -> Result<Self, TraceError> {
+        Ok(Self::with_har(serde_json::from_value(har)?, Vec::new()))
+    }
+
+    fn with_har(har: Har, inputs: Vec<Input>) -> Self {
         let exchanges = har.log.entries.into_iter().filter_map(HarEntry::into_exchange).collect();
-        Ok(Self { exchanges, inputs })
+        Self { exchanges, inputs }
     }
 }
 
@@ -1739,19 +1804,21 @@ mod tests {
         let walk = Trace {
             exchanges: vec![
                 doc("https://www.shop.example/lamps", 403, "<html><body>Forbidden</body></html>"),
+                Exchange { response_body: None, ..doc("https://www.shop.example/lamps", 0, "") },
                 call("https://www.shop.example/.check/ping"),
                 doc("https://wait.vendor.example/queue", 200, "<html><body>You are in line</body></html>"),
                 doc("https://www.shop.example/lamps", 202, stub),
                 call("https://www.shop.example/.check/solve"),
                 doc("https://www.shop.example/lamps", 200, page),
+                Exchange { response_body: None, ..doc("https://wait.vendor.example/queue", 0, "") },
                 call("https://www.shop.example/api/lamps"),
             ],
             inputs: vec![],
         };
         let why = walk.door_why("shop.example");
         let named: Vec<(usize, usize, &str)> = why.iter().map(|d| (d.index, d.by, d.why.name())).collect();
-        assert_eq!(named, vec![(0, 0, "refused"), (1, 0, "refused"), (2, 2, "another_site"), (3, 3, "went_past"), (4, 3, "went_past")]);
-        assert_eq!(walk.door("shop.example"), vec![0, 1, 2, 3, 4], "the door is the same stretch its reasons name");
+        assert_eq!(named, vec![(0, 0, "refused"), (1, 0, "refused"), (2, 0, "refused"), (3, 3, "another_site"), (4, 4, "went_past"), (5, 4, "went_past")]);
+        assert_eq!(walk.door("shop.example"), vec![0, 1, 2, 3, 4, 5], "the door is the same stretch its reasons name");
     }
 
     fn script(url: &str, body: &str) -> Exchange {
@@ -1864,10 +1931,12 @@ mod tests {
         let blob = |attrs: &str, v: serde_json::Value| format!("<script type=\"application/json\" {attrs}>{v}</script>");
         let settings = serde_json::json!({ "locale": "en", "featureFlags": (0..200).map(|i| format!("flag_{i}")).collect::<Vec<_>>() });
         let state = |results: Vec<serde_json::Value>| serde_json::json!({ "payload": { "results": results, "query": "x" }, "title": "Search", "meta": {} });
-        let empty = format!("<html><body>{}{}</body></html>", blob("id=\"env\"", settings.clone()), blob("data-target=\"app\"", state(vec![])));
+        let invalid = format!("<script type=\"application/json\">{}</script>", "broken".repeat(400));
+        let empty = format!("<html><body>{}{}{invalid}</body></html>", blob("id=\"env\"", settings.clone()), blob("data-target=\"app\"", state(vec![])));
         let recorded = serde_json::json!({ "payload": { "results": [{ "name": "string" }], "query": "string" }, "title": "string", "meta": {} });
         let read: serde_json::Value = serde_json::from_str(&embedded_json_like(&empty, Some(&recorded)).unwrap()).unwrap();
         assert_eq!(read["payload"]["results"], serde_json::json!([]), "the empty search's state, not the settings: {read}");
+        assert_eq!(super::embedded_json_value_like(&empty, Some(&recorded)), Some(read));
         let largest: serde_json::Value = serde_json::from_str(&embedded_json(&empty).unwrap()).unwrap();
         assert!(largest.get("featureFlags").is_some(), "with nothing recorded, the largest blob stands");
         // A recording no blob resembles reads the largest, as before.
@@ -1898,6 +1967,21 @@ mod tests {
         assert!(!carries_whole(r#"{"ok":true,"expires":12345}"#, "1234"));
         assert!(carries_whole("q=blue+chair&page=1", "blue chair"));
         assert!(!carries_whole("q=blue+chairs", "blue chair"));
+    }
+
+    #[test]
+    fn scanning_many_values_agrees_with_reading_each_one() {
+        let sources = [
+            r#"q=blue%2520chair&page=1; aux=warm+weather"#,
+            r#"{"county":"Z\u00fcrich","note":"x---","age":345}"#,
+            "red chair; solaris; Café; {c++ jobs}; 12345",
+            "warm; door-test; élan and elan",
+        ];
+        let values = ["123", "12345", "BLUE CHAIR", "red chair", "blue", "warm weather", "warm", "Zürich", "Café", "--", "c++ jobs", "door", "test", "elan", "élan", "lan", "solar", "  ", "blue chair"];
+        let expected = values.iter().filter(|v| sources.iter().any(|s| carries_whole(s, v))).map(|v| v.to_lowercase()).collect();
+        assert_eq!(super::whole_values(sources, values), expected);
+        assert_eq!(super::whole_values(sources, ["ZÜRICH"]), ["zürich".to_string()].into_iter().collect());
+        assert!(super::whole_values(sources, ["  "]).is_empty());
     }
 
     /// The page a route was learned on is the walk's last main document on its own site: another site's page is not

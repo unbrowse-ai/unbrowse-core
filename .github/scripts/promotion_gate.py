@@ -540,10 +540,17 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
     dropped = [] if slice_mode else sorted(t for t, v in verdicts.items() if v == "right" and t not in set(bank_ids))
     for tid in bank_ids:
         res = results.get(tid)
+        # Browser use is an independent finding. A failed, blocked or unmeasured answer can still have opened one.
+        warm_used_browser = res and (res.get("outcome") == "warm_browsed" or
+                                      (res.get("phase") == "warm" and res.get("warm_browser")))
+        if warm_used_browser:
+            browsed.append(tid)
         if not res or res.get("outcome") == "infra":
             not_run.append(tid)
             continue
         out = res["outcome"]
+        if warm_used_browser and out == "right":
+            out = "warm_browsed"
         if tid in known:
             if out == "right":
                 known_right.append(tid)
@@ -553,17 +560,13 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
         finding = _reread(rereads, res)
         if out == "confidently_wrong" and finding == "check_fault":
             stats["check_fault"] += 1
-        elif out in stats:
+        elif out in stats and out != "warm_browsed":
             stats[out] += 1
         if out == "confidently_wrong" and finding != "check_fault":
             wrong.append(tid)
-        # A warm ask the learned route did not answer (the node walked or browsed it again): Lewis, 25 Nov 2026, "needs
-        # the browser = fail", whatever its reference verdict.
-        if out == "warm_browsed":
-            browsed.append(tid)
         if verdicts.get(tid) == "right" and out == "set_aside":
             blocked.append(tid)
-        elif verdicts.get(tid) == "right" and out == "error":
+        elif out == "error" and (slice_mode or verdicts.get(tid) == "right"):
             unmeasured.append(tid)
         elif verdicts.get(tid) == "right" and out != "right":
             if finding == "regression" or finding == "confirmed_wrong":
@@ -571,6 +574,7 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
             elif finding not in ("not_a_regression", "check_fault"):
                 changed.append(tid)
     stats["not_run"] = len(not_run)
+    stats["warm_browsed"] = len(browsed)
     stats["changed"], stats["regressed"] = len(changed), len(regressed) + len(blocked) + len(dropped)
     if not_run:
         problems.append(f"task bank: {len(not_run)} of {len(bank_ids)} tasks not run or only hit infrastructure "
@@ -594,7 +598,8 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
                         f"right now: changed, to be re-read by hand one site at a time (rereads.json): "
                         f"{', '.join(changed)}")
     if unmeasured:
-        problems.append(f"task bank: {len(unmeasured)} task(s) right on {baseline.get('build') or 'the reference'} "
+        scope = "in the slice" if slice_mode else f"right on {baseline.get('build') or 'the reference'}"
+        problems.append(f"task bank: {len(unmeasured)} task(s) {scope} "
                         f"could not be measured: the model answered nothing (its own words are in the run's log — a "
                         f"spent credential, a refused provider), so nothing is known about these sites: "
                         f"{', '.join(unmeasured)}")
@@ -812,9 +817,9 @@ def cmd_check(a):
         if a.slice:
             sl = _load_json(a.slice)
             bank_ids = [i for i in bank_ids if i in set(sl["ids"])]
-            if not any(i in (baseline.get("verdicts") or {}) for i in bank_ids):
-                baseline = {"build": sl.get("reference", {}).get("build"),
-                            "verdicts": sl.get("reference", {}).get("verdicts", {})}
+            reference = sl.get("reference") or {}
+            baseline = {**baseline, "build": baseline.get("build") or reference.get("build"),
+                        "verdicts": {**(reference.get("verdicts") or {}), **(baseline.get("verdicts") or {})}}
         results = load_results(a.bank_results) if a.bank_results and os.path.exists(a.bank_results) else {}
         tp, stats = check_tasks(bank_ids, results, baseline, rereads, slice_mode=bool(a.slice), known=known)
         problems += tp
