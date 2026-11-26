@@ -1423,6 +1423,15 @@ class ATakenPort(unittest.TestCase):
         self.assertEqual(self.mcp_port(), port)
         self.assertNotIn(7788, self.asked_ports())
 
+    def test_the_mcp_server_is_the_unb_the_job_names(self):
+        # node_ref builds the tag's node and this commit's unb: a tag older than `unb mcp` has no MCP server at all, and
+        # the run then measures nothing (26 Nov 2026: 2,000 tasks off_node).
+        port = self.free_port(4)
+        done = self.start(port, UNB_MCP="/tmp/bench/unb")
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        mcp = json.loads((self.root / "runner" / "n0" / "mcp.json").read_text())
+        self.assertEqual(mcp["mcpServers"]["unbrowse"]["command"], "/tmp/bench/unb")
+
     def test_a_port_a_node_already_answers_on_is_left_and_the_round_starts_beside_it(self):
         port = self.free_port(6)
         self.hold(port)
