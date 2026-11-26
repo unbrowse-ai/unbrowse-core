@@ -251,15 +251,13 @@ mod tests {
     #[test]
     fn a_call_the_page_sends_late_is_waited_for_from_when_it_was_sent() {
         let sent = |id: &str, kind: &str, url: &str| serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": id, "type": kind, "request": {"url": url}}});
-        let said = |method: &str, id: &str| serde_json::json!({"method": method, "params": {"requestId": id}});
         const PAGE: &str = "https://shop.example/i/bookmarks";
         let asked = asked_of(PAGE);
         let (secs, t0) = (std::time::Duration::from_secs, tokio::time::Instant::now());
         let mut open = Open::default();
-        // The page's first call, answered at once: by 12 s nothing is open and the walk would end.
+        // The first call stays open but spends its own grace.
         open.note(&sent("early", "XHR", "https://ads.example/bid?slot=top"), PAGE, &asked, t0);
-        open.note(&said("Network.loadingFinished", "early"), PAGE, &asked, t0 + secs(1));
-        assert!(!open.holds(secs(12), t0 + secs(12), &Waits::default()), "nothing open: the walk ends");
+        assert!(!open.holds(secs(12), t0 + secs(12), &Waits::default()), "the old request has no grace left");
         // Then the page asks for what it shows, 14 s in: it is waited for from its own send, though the settle and its
         // grace were 8 s ago, and for its own grace and no longer.
         open.note(&sent("late", "Fetch", "https://shop.example/api/list"), PAGE, &asked, t0 + secs(14));
@@ -268,6 +266,24 @@ mod tests {
         assert!(!open.holds(secs(20), t0 + secs(20), &Waits::default()), "six: its grace is spent");
         // Counted from the settle, the call that went out at 14 s was never waited for at all: the rule this replaced.
         assert!(t0 + secs(18) > t0 + secs(6) + Waits::default().in_flight, "the settle counted from is long spent");
+    }
+
+    #[test]
+    fn a_polling_page_cannot_extend_a_walk_past_its_wait_budget() {
+        const PAGE: &str = "https://shop.example/items";
+        let t0 = tokio::time::Instant::now();
+        let waits = Waits::default();
+        let mut open = Open::default();
+        for second in 0..=waits.asking.as_secs() {
+            let past = std::time::Duration::from_secs(second);
+            let now = t0 + past;
+            let request = serde_json::json!({
+                "method": "Network.requestWillBeSent",
+                "params": {"requestId": second.to_string(), "type": "Fetch", "request": {"url": "https://shop.example/api/updates"}}
+            });
+            open.note(&request, PAGE, &[], now);
+            assert_eq!(open.holds(past, now, &waits), past < waits.asking);
+        }
     }
 
     /// A walk whose caller sets no waits waits as walks always have, and one whose caller sets them is held as long as
@@ -1148,7 +1164,7 @@ pub struct Waits {
     pub asking: std::time::Duration,
     /// Past its settle time, how long it waits for the page's scripts still arriving (`SCRIPT_GRACE`).
     pub scripts: std::time::Duration,
-    /// Past its settle time, how long it waits for any other data call on its way (`IN_FLIGHT_GRACE`).
+    /// How long a data call gets from its send time, within the walk's overall wait budget (`IN_FLIGHT_GRACE`).
     pub in_flight: std::time::Duration,
 }
 
@@ -1832,11 +1848,7 @@ fn write_synced(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// How long a walk waits for a data call the page has sent to answer, counted from when that call was sent and not
-/// from when the page settled: a page that asks for its data late is waited for as long as one that asks early, and a
-/// page that asks late and never answers holds the walk no longer. Counted from the settle, a page whose call went out
-/// after settle + this grace had no protection at all (x.com/i/bookmarks, 26 Nov 2026: its call went out at 13.7 s of a
-/// walk that settled at 6 s and ended at 17.1 s, and the answer it was looking for was cut with it).
+/// How long a data call can keep the walk open from when the call was sent, within the overall wait budget.
 const IN_FLIGHT_GRACE: std::time::Duration = std::time::Duration::from_millis(5_000);
 
 /// How long past its settle time a walk waits for what the page is plainly still doing (`Open::still_asking`).
@@ -1990,11 +2002,12 @@ impl Open {
 
     /// Whether the walk waits on, `past` its settle time: for what the page is still asking, and a moment after each
     /// ends, up to the walk's `asking` wait (`ASKING_GRACE`); for a script still arriving, up to its `scripts` wait; for
-    /// any other data call on its way, up to its `in_flight` wait (`IN_FLIGHT_GRACE`) from when that call was sent.
+    /// a data call within its `in_flight` grace. The grace cannot extend the walk beyond the larger of its
+    /// `asking` and `in_flight` waits past settle.
     fn holds(&self, past: std::time::Duration, now: tokio::time::Instant, waits: &Waits) -> bool {
         let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
-        // Counted from the oldest call still on its way, not from the settle: a page that asks late is waited for.
-        let on_its_way = self.calls.values().min().is_some_and(|sent| now.duration_since(*sent) < waits.in_flight);
+        let on_its_way = past < waits.asking.max(waits.in_flight)
+            && self.calls.values().max().is_some_and(|sent| now.saturating_duration_since(*sent) < waits.in_flight);
         ((!self.asking.is_empty() || acting) && past < waits.asking) || (!self.scripts.is_empty() && past < waits.scripts) || on_its_way
     }
 }
@@ -2557,9 +2570,7 @@ async fn walk_tab(
     let (mut tried, mut undo, mut home): (Vec<String>, Option<String>, Option<String>) = (Vec::new(), None, None);
     let (mut tries, mut trying) = (0, opts.try_controls);
     let mut next_try = tokio::time::Instant::now();
-    // The page's own data calls still on their way: the walk waits for them past its settle time, up to
-    // `IN_FLIGHT_GRACE`, so a page that asks for its data a moment late is learned from its data, not its shell.
-    // And for what the page is plainly still doing, longer (`Open`): the walk ends when the page has been answered.
+    // Track pending data calls and the page's other activity so a late request can finish within the walk's wait budget.
     let mut open = Open::default();
     let page_asked = asked_of(&opts.url);
     let settle_at = deadline;
