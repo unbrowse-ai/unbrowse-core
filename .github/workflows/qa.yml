@@ -48,15 +48,16 @@ jobs:
           PRIVATE_NETWORK: 'true'
           GOAL_SITES: scorecard-loopback
         run: |
-          set -euo pipefail
-          results_dir="$RUNNER_TEMP/scorecard"
-          mkdir -p "$results_dir"
-          cat > "$RUNNER_TEMP/scorecard-fixture.py" <<'PY'
+          python3 - <<'PY'
           from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
           from pathlib import Path
+          from threading import Thread
           from urllib.parse import parse_qs, urlsplit
           import json
           import os
+          import statistics
+          import subprocess
+
           class Fixture(BaseHTTPRequestHandler):
               def do_GET(self):
                   url = urlsplit(self.path)
@@ -77,52 +78,37 @@ jobs:
                   self.wfile.write(body)
               def log_message(self, *args):
                   pass
+
           fixture = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
-          Path(os.environ["RUNNER_TEMP"], "scorecard-port").write_text(str(fixture.server_port))
-          fixture.serve_forever()
-          PY
-          python3 "$RUNNER_TEMP/scorecard-fixture.py" &
-          fixture_pid=$!
-          trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
-          for i in $(seq 1 15); do
-            if [ -s "$RUNNER_TEMP/scorecard-port" ]; then break; fi
-            sleep 1
-          done
-          export SCORECARD_PORT
-          SCORECARD_PORT=$(cat "$RUNNER_TEMP/scorecard-port")
-          python3 - <<'PY'
-          from pathlib import Path
-          import json
-          import os
+          Thread(target=fixture.serve_forever, daemon=True).start()
+          print(f"Scorecard fixture listening on loopback port {fixture.server_port}", flush=True)
           path = Path("test-banks/popular-sites/search-cases.json")
           cases = json.loads(path.read_text())
           cases["cases"].append({"site": "scorecard-loopback", "goal": "search the items",
-                                  "url": "http://127.0.0.1:" + os.environ["SCORECARD_PORT"] + "/items?q={q}",
+                                  "url": f"http://127.0.0.1:{fixture.server_port}/items?q={{q}}",
                                   "values": ["desk lamp", "bookcase"]})
           path.write_text(json.dumps(cases))
-          PY
-          n=0
-          for build in base head head base base head; do
-            n=$((n + 1))
-            path="$RUNNER_TEMP/scorecard-builds/$build"
-            NODE="$path/unbrowse-node/target/debug/unbrowse-node" BROWSER_PROGRAM="$path/unbrowse-browser/cli/target/debug/agent-browser" \
-              python3 scripts/goals/measure.py | tee "$results_dir/$n-$build.json"
-          done
-          python3 - "$results_dir" <<'PY'
-          from pathlib import Path
-          import json
-          import statistics
-          import sys
-          folder = Path(sys.argv[1])
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          results = temporary / "scorecard"
+          results.mkdir()
+          rows = {"base": [], "head": []}
+          for index, build in enumerate(("base", "head", "head", "base", "base", "head"), 1):
+              binaries = temporary / "scorecard-builds" / build
+              env = dict(os.environ, NODE=str(binaries / "unbrowse-node/target/debug/unbrowse-node"),
+                         BROWSER_PROGRAM=str(binaries / "unbrowse-browser/cli/target/debug/agent-browser"))
+              result = subprocess.run(["python3", "scripts/goals/measure.py"], env=env, stdout=subprocess.PIPE, text=True, check=True)
+              results.joinpath(f"{index}-{build}.json").write_text(result.stdout)
+              rows[build].append(json.loads(result.stdout))
+              print(f"{index} {build}: {result.stdout.strip()}", flush=True)
+          fixture.shutdown()
           keys = ("first_reply_s", "resident_after_mb", "footprint_after_mb")
           outcomes = {}
-          for build in ("base", "head"):
-              runs = [json.loads(path.read_text()) for path in sorted(folder.glob(f"*-{build}.json"))]
+          for build, runs in rows.items():
               if len(runs) != 3 or any(r.get("browserless_share") != 1.0 or r.get("agent_steps") != 0 for r in runs):
                   raise SystemExit(f"Missing valid cold and warm answers on {build}")
               outcomes[build] = {key: statistics.median(r[key] for r in runs) for key in keys}
           print(json.dumps(outcomes, sort_keys=True))
-          folder.joinpath("comparison.json").write_text(json.dumps(outcomes, indent=2) + "\n")
+          results.joinpath("comparison.json").write_text(json.dumps(outcomes, indent=2) + "\n")
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
