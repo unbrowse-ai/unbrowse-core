@@ -7,21 +7,14 @@ under test.
 
 ## Run it
 
-CI runs `qa-runner.yml` on Blacksmith `blacksmith-8vcpu-ubuntu-2404`. With ChatGPT subscription authentication,
-dispatch from staging and use a commit already in staging's history. The node and model sessions share a runner.
+CI runs `qa-runner.yml` on Blacksmith `blacksmith-8vcpu-ubuntu-2404`. The node and the credentialed model sessions share
+a runner. Dispatch from staging and select a commit already in its history.
 
-- With legacy model authentication, before this file is on staging, push a branch named
-  `qa-runner/<commit or branch>` made from a commit that carries the runner. One branch per commit; they run side by
-  side.
-
-  ```sh
-  git push origin <runner-commit>:refs/heads/qa-runner/<full-sha-under-test>
-  gh run list --workflow qa-runner.yml --branch qa-runner/<full-sha-under-test>
-  ```
-- Once on staging: `gh workflow run qa-runner.yml --ref staging -f ref=<commit or branch> [-f ids=a,b]`.
+- `gh workflow run qa-runner.yml --ref staging -f ref=<staging commit> [-f ids=a,b]`.
 - From another workflow (`workflow_call`, inputs `ref`, `ids`, `tasks: runner|bank`): the regression bisect
   (`qa-bisect.yml`, started by `regression-watch.yml` when a bank on staging goes red) judges each commit of a range
-  this way, a bank task the runner's list lacks read from `test-banks/gate/bank.json`. By hand:
+  this way using the canonical gate task in `test-banks/gate/bank.json`. A warm task starts with its cold prerequisite
+  on the same scratch node and must replay the route that cold task kept. By hand:
   `gh workflow run qa-bisect.yml -f task=<id> -f good=<sha> -f bad=<sha>`.
 - Results: the run's summary (a table per task) and the artifact `qa-runner-<sha>` (`results.jsonl`, `report.md`,
   `summary.json`, each scratch node's own `nN-node.log` for `xray_pick`, the clients' streams `runs/round-*/*.out`). The job is red unless every task is right.

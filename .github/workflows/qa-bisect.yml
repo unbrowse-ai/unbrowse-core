@@ -72,7 +72,6 @@ jobs:
       contents: read
     outputs:
       commits: ${{ steps.plan.outputs.commits }}
-      tasks: ${{ steps.plan.outputs.tasks }}
       artifact_prefix: ${{ steps.plan.outputs.artifact_prefix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,17 +85,11 @@ jobs:
           BAD: ${{ inputs.bad }}
         run: |
           for v in "$GOOD" "$BAD"; do printf '%s' "$v" | grep -Eq '^[0-9a-f]{7,40}$' || { echo "::error::not a commit: $v"; exit 1; }; done
-          case "$TASK" in *[!A-Za-z0-9._:/-]*|'') echo "::error::not a task id: $TASK"; exit 1 ;; esac
+          case "$TASK" in *[!A-Za-z0-9._:/#-]*|'') echo "::error::not a task id: $TASK"; exit 1 ;; esac
           commits=$(python3 -I .github/scripts/regression_bisect.py plan --good "$GOOD" --bad "$BAD" --max 8)
           echo "commits=$commits" >> "$GITHUB_OUTPUT"
           task_hash=$(printf %s "$TASK" | sha256sum | cut -d' ' -f1)
           echo "artifact_prefix=qa-runner-$task_hash-" >> "$GITHUB_OUTPUT"
-          # The runner's own list when it holds the task, else the gate bank's.
-          if python3 -I -c 'import json, sys; sys.exit(0 if any(t["id"] == sys.argv[1] for t in json.load(open("qa-runner/tasks.json"))["tasks"]) else 1)' "$TASK"; then
-            echo "tasks=runner" >> "$GITHUB_OUTPUT"
-          else
-            echo "tasks=bank" >> "$GITHUB_OUTPUT"
-          fi
           echo "$commits"
 
   judge:
@@ -112,7 +105,7 @@ jobs:
     with:
       ref: ${{ matrix.c.sha }}
       ids: ${{ inputs.task }}
-      tasks: ${{ needs.plan.outputs.tasks }}
+      tasks: bank
       artifact_prefix: ${{ needs.plan.outputs.artifact_prefix }}
     secrets:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}

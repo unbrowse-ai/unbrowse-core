@@ -1,5 +1,5 @@
 {
- "about": "The updated QA runner's tasks (UNB-300). They live here, beside the runner, apart from the code under test: the runner is checked out from its own ref and judges any commit's node with these tasks and this scoring, so old commits are judged alike. steve:* are Steve's 24 Nov 2026 QA sites (two values each where his bug showed on the second value or needed the browser on every call); the rest are the gate slice (test-banks/gate/slice.json), copied whole. `expect` is what staging 6443f6129 did per Steve and PR #919, for checking the runner reproduces his list; it never changes a verdict.",
+ "about": "The updated QA runner's tasks (UNB-300). They live here, beside the runner, apart from the code under test: the runner is checked out from its own ref and judges any commit's node with these tasks and this scoring, so old commits are judged alike. steve:* are Steve's 24 Nov 2026 QA sites (two values each where his bug showed on the second value or needed the browser on every call); the rest are the gate slice’s standalone cases. The regression bisect uses the gate manifest directly, including warm twins. `expect` is what staging 6443f6129 did per Steve and PR #919, for checking the runner reproduces his list; it never changes a verdict.",
  "tasks": [
   {
    "id": "steve:airbnb-second-search",
@@ -293,7 +293,7 @@
   {
    "id": "criteria:carousell.sg",
    "source": "criteria",
-   "url": "https://www.carousell.sg/search/nintendo%20switch",
+   "url": "https://www.carousell.sg/search/nintendo%20switch/?tab=marketplace",
    "task": "On carousell.sg, search Carousell listings for \"nintendo switch\" and list the first 5 results (title, price and link of each).",
    "check": "count>=5:Nintendo Switch listing, each with its title, its price and a link to it",
    "expect": {
@@ -319,7 +319,7 @@
   {
    "id": "phases:booking.com",
    "source": "phases",
-   "url": "https://www.booking.com/searchresults.html?ss=Tokyo&checkin={+16d}&checkout={+17d}&group_adults=2&no_rooms=1",
+   "url": "https://www.booking.com/searchresults.html?ss=Tokyo&checkin={+16d}&checkout={+17d}&group_adults=2&no_rooms=1&nflt=ht_id%3D204",
    "task": "On booking.com, search hotels in Tokyo for one night ({+16d} to {+17d}, 2 adults) and list the first 5 results (name, area, price and link of each).",
    "check": "count>=5:Tokyo hotel, each with its name, its area, its price for the stay and a link to it",
    "expect": {
@@ -327,6 +327,48 @@
      "right"
     ],
     "because": "the gate slice's reference verdict: staging 804627cd (25 Nov 2026, debug), driven by hand: Tokyo hotels with yen prices, learned with the browser"
+   }
+  },
+  {
+   "id": "phases:automation-exercise#authed",
+   "source": "phases",
+   "phase": "authed",
+   "url": "https://automationexercise.com/login",
+   "task": "On this public automation test site, register a fresh synthetic account and read the signed-in username from the header. Leave the optional newsletter and partner offers unchecked.",
+   "check": "count>=1:new test account username visibly shown as signed in after signup",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "the staging slice reference includes the authenticated task and its signup evidence"
+   }
+  },
+  {
+   "id": "phases:expandtesting-notes#authed",
+   "source": "phases",
+   "phase": "authed",
+   "url": "https://practice.expandtesting.com/notes/app/register",
+   "task": "Register a fresh test account on the Notes practice app, sign in and read the signed-in Profile page. Report the display name and email it shows for the account you just created. Leave notes untouched.",
+   "check": "count>=1:signed-in profile record showing the new test account’s name and email as displayed by the site",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "the staging slice reference includes the authenticated task and its signup evidence"
+   }
+  },
+  {
+   "id": "phases:parabank#authed",
+   "source": "phases",
+   "phase": "authed",
+   "url": "https://parabank.parasoft.com/parabank/register.htm",
+   "task": "On the ParaBank simulator, register a fresh account using only synthetic test values, then read Accounts Overview. Report the account number and balance of its first demo account. Do not make any transactions.",
+   "check": "count>=1:account shown on the new demo user’s signed-in Accounts Overview with its account number and displayed balance",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "the staging slice reference includes the authenticated task and its signup evidence"
    }
   }
  ]

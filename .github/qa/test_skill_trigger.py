@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import skill_trigger  # noqa: E402
 
 INIT = json.dumps({"type": "system", "subtype": "init", "tools": ["Skill", "WebFetch", "WebSearch"]})
+DONE = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "I read the answer."})
 
 
 def use(name, **given):
@@ -45,14 +46,37 @@ class SkillTriggerTest(unittest.TestCase):
         self.assertEqual(skill_trigger.main(["--evals", str(evals), "--plan", str(out / "plan.jsonl")]), 0)
         lines = [json.loads(line) for line in (out / "plan.jsonl").read_text().splitlines()]
         self.assertEqual([x["record"] for x in lines], ["q.jsonl", "q.t2.jsonl", "n.jsonl", "n.t2.jsonl"])
-        (out / "q.jsonl").write_text("\n".join([INIT, use("Skill", skill="unbrowse")]))
-        (out / "q.t2.jsonl").write_text("\n".join([INIT, use("WebFetch")]))
-        (out / "n.jsonl").write_text(INIT)
-        (out / "n.t2.jsonl").write_text(INIT)
+        (out / "q.jsonl").write_text("\n".join([INIT, use("Skill", skill="unbrowse"), DONE]))
+        (out / "q.t2.jsonl").write_text("\n".join([INIT, use("WebFetch"), DONE]))
+        (out / "n.jsonl").write_text("\n".join([INIT, DONE]))
+        (out / "n.t2.jsonl").write_text("\n".join([INIT, DONE]))
         self.assertEqual(skill_trigger.main(["--evals", str(evals), "--skills", str(tmp / "skills"), "--score", str(out)]), 0)
         result = json.loads((out / "skill-trigger.json").read_text())
         self.assertEqual(result["tasks"]["q"], {"trials": 2, "passed": 1, "pass_at_k": True, "pass_all_k": False})
         self.assertTrue(result["pass"])
+
+    def test_provider_refusals_cannot_pass_as_near_misses(self):
+        with tempfile.TemporaryDirectory() as path:
+            folder = Path(path)
+            evals = folder / "evals.json"
+            evals.write_text(json.dumps({"passes_at": 1, "tasks": [{"id": "near", "wants": "none"}]}))
+            trial = folder / "near.jsonl"
+            for terminal in ("", json.dumps(dict(json.loads(DONE), is_error=True)),
+                             json.dumps(dict(json.loads(DONE), result=""))):
+                with self.subTest(terminal=terminal):
+                    trial.write_text("\n".join([INIT, terminal]))
+                    self.assertEqual(skill_trigger.main(["--evals", str(evals), "--score", path]), 1)
+                    self.assertFalse((folder / "skill-trigger.json").exists())
+
+    def test_an_extra_trial_cannot_replace_a_missing_planned_trial(self):
+        with tempfile.TemporaryDirectory() as path:
+            folder = Path(path)
+            evals = folder / "evals.json"
+            evals.write_text(json.dumps({"trials": 2, "passes_at": 1, "tasks": [{"id": "near", "wants": "none"}]}))
+            for name in ("near.jsonl", "near.t3.jsonl"):
+                (folder / name).write_text("\n".join([INIT, DONE]))
+            self.assertEqual(skill_trigger.main(["--evals", str(evals), "--score", path]), 1)
+            self.assertFalse((folder / "skill-trigger.json").exists())
 
     def test_a_session_without_the_skill_tool_says_nothing(self):
         tmp = Path(tempfile.mkdtemp())

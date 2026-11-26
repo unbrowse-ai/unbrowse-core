@@ -17,7 +17,7 @@ Each task ends in one class:
             lowered a right answer: `{session}` in the answer, a route whose own site or path is `{session}`, or a
             second value that still needed the browser on a task that asks for it browserless
   blocked   the agent reported a wall (bot, login, paywall, geo): never right
-  infra     the MCP never connected, the judge gave no verdict, or the answer was not the node's (a tool other than
+  infra     the model did not finish, the MCP did not connect, the judge gave no verdict, or the answer was not the node's (a tool other than
             the node's ran, or it answered with no call to the node)
   not_run   no result for the task
 Only `right` is right. Every result records whether the answer came from the node's tools (on_node, node_calls,
@@ -49,8 +49,13 @@ CACHE = os.path.expanduser(os.environ.get("QA_RUNNER_CACHE", "~/.cache/unbrowse-
 def load_tasks(path=TASKS, ids=None):
     with open(path) as f:
         tasks = json.load(f)["tasks"]
-    want = set(ids.split(",")) if ids else None
-    return [t for t in tasks if want is None or t["id"] in want]
+    if not ids:
+        return tasks
+    want = set(ids.split(","))
+    missing = want - {t["id"] for t in tasks}
+    if missing:
+        raise SystemExit("unknown QA tasks: " + ", ".join(sorted(missing)))
+    return [t for t in tasks if t["id"] in want]
 
 
 ROUTE_HOWS = answer_source.ROUTE_HOWS
@@ -67,7 +72,7 @@ def properties(res, lines):
     answered = [r for r in replies if r.get("json") and r.get("ok") is True]
     found = " ".join(answer_source.masks(res.get("answer"), replies))
     return {
-        "on_node": bool(unb) and not other,
+        "on_node": not answer_source.off_node(trace),
         "node_calls": len(unb),
         "other_tools": other,
         "answer_mask": "answer_mask" in found,
@@ -85,8 +90,8 @@ def classify(res, task):
     outcome, p = res.get("outcome"), res.get("props") or {}
     if outcome is None:
         return "not_run", []
-    if outcome == "infra" or not p.get("on_node"):
-        return "infra", [res.get("fail_reason") or ("off_node" if not p.get("on_node") else "infra")]
+    if outcome in ("infra", "error") or not p.get("on_node"):
+        return "infra", [res.get("fail_reason") or ("off_node" if not p.get("on_node") else outcome)]
     if outcome == "set_aside":
         return "blocked", ["the agent reported a wall"]
     lowered = []
@@ -129,7 +134,12 @@ def _args(a):
 # CI: run_gate.py's split, on this runner's tasks. The models run in the workflow's credential steps between them.
 
 def cmd_prepare(a):
-    return rg.cmd_prepare(_args(a))
+    args = _args(a)
+    if a.ids:
+        selected = load_tasks(a.tasks, a.ids)
+        needed = {task.get("after") or task["id"] for task in selected}
+        args.ids = ",".join(sorted(needed | {task["id"] for task in selected}))
+    return rg.cmd_prepare(args)
 
 
 def cmd_judges(a):
@@ -138,19 +148,10 @@ def cmd_judges(a):
 
 def cmd_collect(a):
     tasks = {t["id"]: t for t in load_tasks(a.tasks)}
-    open(a.out, "a").close()
-    for folder in sorted(d for d in os.listdir(a.dir) if d.startswith("round-")):
-        base = os.path.join(a.dir, folder)
-        for name in sorted(f for f in os.listdir(base) if f.endswith(".res.json")):
-            stem = name[:-len(".res.json")]
-            with open(os.path.join(base, name)) as f:
-                res = json.load(f)
-            if res["outcome"] is None:
-                out = os.path.join(a.dir, "judge", f"{folder}-{stem}.out")
-                res["outcome"] = rg.judged_outcome(res, *rg.read_verdict(rg._read_lines(out)))
-            finish(res, tasks.get(res["id"], {}), rg._read_lines(os.path.join(base, stem + ".out")))
-            with open(a.out, "a") as f:
-                f.write(json.dumps(res) + "\n")
+    with open(a.out, "a") as f:
+        for res, stem in rg.collected(a.dir):
+            finish(res, tasks[res["id"]], rg._read_lines(stem + ".out"))
+            f.write(json.dumps(res) + "\n")
     return 0
 
 
@@ -340,7 +341,7 @@ def cmd_report(a):
                      "because": (t.get("expect") or {}).get("because"), "steve_msg": (t.get("expect") or {}).get("steve_msg"),
                      "answer": str(ans.get("answer") or "")[:300], "wall_s": r.get("wall_s")})
     build = getattr(a, "build", None) or next((r.get("node_build") for r in res.values() if r.get("node_build")), "")
-    summary = {"build": build, "tasks": len(tasks), "counts": counts, "all_right": counts["right"] == len(tasks),
+    summary = {"build": build, "tasks": len(tasks), "counts": counts, "all_right": bool(tasks) and counts["right"] == len(tasks),
                "unexpected": [x["id"] for x in rows if x["as_expected"] is False], "rows": rows}
     lines = [f"QA runner on {build or '(build not recorded)'}", "",
              " · ".join(f"{c} {counts[c]}" for c in CLASSES) + f" (of {len(tasks)})", "",
