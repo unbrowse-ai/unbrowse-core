@@ -57,8 +57,9 @@ wrapper checks plan permission, audience and expiry. It keeps the bearer out of 
 
 CI obtains a current grant for each OpenCode invocation from `OPENCODE_CHATGPT_CREDENTIAL_URL` using the step’s
 `OPENCODE_CHATGPT_CREDENTIAL_KEY`. The Cloudflare Worker in `.github/ci-oauth` only handles credentials. One durable
-session stores and rotates the refresh credential. It gives CI a one-hour access token and renews with 20 minutes
-remaining, so long bank jobs can start new model invocations after earlier grants expire. A step-scoped
+session stores and rotates the refresh credential. It issues access tokens with a one-hour lifetime and starts
+renewing with 20 minutes remaining. If an exchange fails, it can still hand out the current grant until expiry.
+Long bank jobs can start new invocations after earlier grants expire. A step-scoped
 `OPENCODE_CHATGPT_ACCESS_TOKEN` overrides the credential endpoint for a one-hour canary.
 
 To provision the credential Worker, use the staging config and set `CI_ACCESS_KEY` and `OPENAI_OAUTH_SEED` as
