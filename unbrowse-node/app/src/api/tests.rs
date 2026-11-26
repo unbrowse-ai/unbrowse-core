@@ -1825,6 +1825,56 @@ fn an_input_the_route_does_not_take_is_said_never_silently_dropped() {
 }
 
 #[test]
+fn concurrent_aliased_calls_keep_their_own_unprojected_answers() {
+    let (_home, rt, node, headers) = node_with_a_token("answer-input-alias");
+    let body = json!({ "items": [{"title": "desk lamp"}] });
+    let empty = json!({ "items": [], "diagnostic": "d".repeat(10_000) });
+    let page = |state: &Value| format!(r#"<html><body><main><a href="/desk">Desk</a></main><script type="application/json">{state}</script></body></html>"#);
+    let port = crate::run::test_site(vec![
+        ("/items", 200, "text/html", page(&body)),
+        ("/empty", 200, "text/html", page(&empty)),
+    ]);
+    let route = |id: &str, path: &str| {
+        let root = format!("http://127.0.0.1:{port}/{path}?query=table");
+        let graph = serde_json::from_value(json!({ "provisional": true, "steps": [{
+            "exchange": 0, "method": "GET", "status": 200,
+            "url": format!("http://127.0.0.1:{port}/{path}?query={{query}}"),
+            "fields": [{ "loc": { "in": "query", "key": "query" }, "class": "input", "name": "q", "secret": false, "default": "table" }],
+            "response_shape": unbrowse_learn::graph::shape(&body),
+            "needs_browser": false
+        }] })).unwrap();
+        let mut route = store::Route::from_graph(id.into(), "find items with links".into(), root, graph).unwrap();
+        assert_eq!(route.inputs[0].name, "q");
+        route.fields = vec!["items".into()];
+        route.judged.fields = true;
+        store::save_route(&route).unwrap();
+        route
+    };
+    let given = HashMap::from([("query".to_string(), "lamp".to_string())]);
+    let found = route("answer-input-alias", "items");
+    let none = route("answer-empty-with-link", "empty");
+    let call = |id, route: &store::Route| text_over_mcp(&rt, &node, &headers, id, "unbrowse_call",
+        json!({ "route_id": route.id, "inputs": given, "fields": ["links"] })).1;
+    let answer = call(1, &found);
+    assert_eq!(answer["browser"], false, "{answer}");
+    assert_eq!(answer["data"]["items"], body["items"]);
+    assert_eq!(answer["data"]["links"][0]["url"], format!("http://127.0.0.1:{port}/desk"));
+    let answer = call(2, &none);
+    assert_eq!(answer["outcome"], "answered_empty", "{answer}");
+    assert_eq!(answer["data"], json!({ "items": [] }));
+
+    let caller = agent(&node, &headers).expect("the caller is authenticated");
+    let (found, none) = rt.block_on(async {
+        tokio::join!(
+            call::do_call_with_whole(&node, &caller, found.id.clone(), given.clone()),
+            call::do_call_with_whole(&node, &caller, none.id.clone(), given.clone())
+        )
+    });
+    assert_eq!(found.unwrap().1.expect("the found call's whole answer").data, body);
+    assert_eq!(none.unwrap().1.expect("the empty call's whole answer").data, empty);
+}
+
+#[test]
 fn a_fixed_redirect_route_cannot_replay_a_new_search_value() {
     let fixed = route("old", "en.example", "search articles", &[]);
     let bound = route("new", "en.example", "search articles", &["search"]);

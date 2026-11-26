@@ -69,6 +69,8 @@ pub struct RouteClient {
     /// What the calls made on this client cost (`learn.rung`): the rung of each step of the run that answered, and the
     /// highest rung anything done for them reached.
     made: crate::rung::Made,
+    /// Rendered links collected for the caller's reply when it requests them. None keeps a replay's state on its own.
+    rendered_links: Option<Vec<Value>>,
     /// What the call fell back on, and why, in the order it happened: the sandbox skipped, a step the browser ran, the
     /// page walked again. A fallback that still answers is otherwise silent, and a route that only ever answers through
     /// one looks healthy. The caller hands these back with the answer.
@@ -148,7 +150,17 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, plain_sign_in: None, clearers: Vec::new(), body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, borrowed: HashMap::new(), cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), unheld: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, learn_again: false, drifted: None, heal_held: false, #[cfg(test)] wire: None }
+        Self { cdp: None, frames: None, sign_in: None, plain_sign_in: None, clearers: Vec::new(), body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, borrowed: HashMap::new(), cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), rendered_links: None, fell_back: Default::default(), unheld: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, learn_again: false, drifted: None, heal_held: false, #[cfg(test)] wire: None }
+    }
+
+    /// Keep links from markup that answered with embedded state for the agent's reply.
+    pub fn with_rendered_links(mut self) -> Self {
+        self.rendered_links = Some(Vec::new());
+        self
+    }
+
+    pub fn take_rendered_links(&mut self) -> Vec<Value> {
+        self.rendered_links.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// A call that, where the site drifted (`a_drift`), does not heal the route in place: no browser re-walks the
@@ -1196,6 +1208,9 @@ impl RouteClient {
     /// Calls the route, and says what the call did to the site whether or not it answered: a write that may have
     /// reached the site is never sent twice, and the ledger is how the caller learns it must check before retrying.
     pub fn call_with_ledger(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
+        if let Some(links) = &mut self.rendered_links {
+            links.clear();
+        }
         // What a run reads besides each step's request: the graph, or the body's skeleton beside it.
         let (writes, refused, alone) = {
             let runs = self.runs();
@@ -1604,6 +1619,9 @@ impl RouteClient {
             let mut answer = answer;
             if let (true, Some(page)) = (run.target.status >= 400, answer.as_object_mut()) {
                 page.insert("status".into(), Value::from(run.target.status));
+            }
+            if let Some(links) = self.rendered_links.as_mut().filter(|_| !read && answer.is_object() && answer.get("links").is_none()) {
+                *links = crate::page::rendered_links(body, &run.target.url);
             }
             return (Ok(answer), ledger);
         }
