@@ -51,12 +51,10 @@ This includes PR and staging QA, skill triggers, the task bank, Code Review, PR 
 Writes, and SDK polish. The selected ChatGPT account must have Ultrafast access. The model step ignores API keys
 in this mode.
 
-Connect OpenAI in OpenCode with **Sign in with ChatGPT** under the CI runner account. Keep its data at
-`$HOME/.local/state/unbrowse-ci-opencode/data`, or set `OPENCODE_SUBSCRIPTION_DATA_HOME` in that runner's service
-environment. Give each runner account its own authenticated store so OpenCode can refresh it locally. Once it
-answers a test on the requested model, add `opencode-chatgpt` to the runner's labels alongside `MAC_RUNNER`.
-Subscription model jobs queue there, including the jobs that usually prefer Linux. Use a trusted runner account
-outside shared or public CI. Build, lint, coverage, and the model-free checks keep their existing placement.
+The model step takes a short-lived OpenCode OpenAI OAuth access grant in `OPENCODE_CHATGPT_SESSION`. It rejects
+expired grants and grants with a refresh credential, imports the access grant into a temporary OpenCode store,
+then removes the store at the end of the invocation. Keep the refresh credential on the machine that owns the
+authorization. CI's runner placement stays independent of the model authorization.
 
 ## When each one runs
 

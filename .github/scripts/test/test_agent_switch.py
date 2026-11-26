@@ -123,23 +123,20 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
         self.assertEqual(install.get("if"), picker.get("if"))
         self.assertIn("vars.AGENT_CLI != 'opencode'", install["if"])
 
-    def test_all_model_jobs_have_subscription_runner_placement(self):
+    def test_all_model_steps_receive_only_a_step_scoped_subscription_session(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             doc = yaml.safe_load(path.read_text()) or {}
-            jobs = doc.get("jobs") or {}
-            place = next((step for step in jobs.get("place", {}).get("steps", []) if step.get("id") == "place"), {})
-            subscribed = set((place.get("env") or {}).get("SUBSCRIPTION_JOBS", "").split())
+            self.assertNotIn("OPENCODE_CHATGPT_SESSION", doc.get("env") or {}, path.name)
+            for job in (doc.get("jobs") or {}).values():
+                self.assertNotIn("OPENCODE_CHATGPT_SESSION", job.get("env") or {}, path.name)
             for job, step, env in steps_of(doc):
                 run = str(step.get("run") or "")
-                job_env = jobs[job].get("env") or {}
                 if not ("agent_cli.py" in run.replace("agent_cli.py --which-model", "") or
-                        "agent_cli.py" in str(job_env.get("CLAUDE_BIN") or "")):
+                        '"$CLAUDE_BIN"' in run and "OPENCODE_API_KEY" in (step.get("env") or {})):
                     continue
                 self.assertEqual(env.get("AGENT_AUTH"), "${{ vars.AGENT_AUTH }}", (path.name, job))
-                if "matrix.shard" in str(jobs[job].get("runs-on", "")) and job == "qa":
-                    self.assertTrue({"qa1", "qa2", "qa3", "qa4"} <= subscribed, path.name)
-                else:
-                    self.assertIn({"steward": "fix"}.get(job, job), subscribed, path.name)
+                self.assertIn("secrets.OPENCODE_CHATGPT_SESSION", (step.get("env") or {}).get("OPENCODE_CHATGPT_SESSION", ""),
+                              (path.name, job, step.get("name")))
 
     def test_every_opencode_install_is_the_cli_the_wrapper_targets(self):
         """The wrapper answers opencode 2.x's events and passes its `--archived`: a 1.x npm package rejects the flag
