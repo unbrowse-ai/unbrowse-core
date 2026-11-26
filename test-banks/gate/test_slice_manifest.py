@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import unittest
+from urllib.parse import parse_qs, urlsplit
 
 
 HERE = Path(__file__).resolve().parent
@@ -20,6 +21,9 @@ class SliceManifest(unittest.TestCase):
 
         selected = [tasks[task_id] for task_id in manifest["ids"]]
         self.assertEqual({task.get("phase", "cold") for task in selected}, {"cold", "warm", "authed"})
+        for suffix in ("", "#warm", "#none"):
+            listing = tasks["criteria:carousell.sg" + suffix]
+            self.assertEqual(parse_qs(urlsplit(listing["url"]).query).get("tab"), ["marketplace"])
         for task in selected:
             with self.subTest(task=task["id"]):
                 self.assertNotIn("known", task)
