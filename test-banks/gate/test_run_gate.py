@@ -870,6 +870,17 @@ class RunAgain(Fixture):
         self.assertEqual([json.loads(line)["id"] for line in run.stdout.splitlines()], [1, 2])
         self.assertEqual(json.loads(run.stdout.splitlines()[-1])["result"]["tools"], [{"name": "unbrowse_do"}])
 
+    def test_historical_resume_downloads_the_tagged_shard(self):
+        import yaml
+        workflow = HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml"
+        steps = yaml.safe_load(workflow.read_text())["jobs"]["bank"]["steps"]
+        restore = next(step["with"] for step in steps if step.get("with", {}).get("run-id") == "${{ inputs.resume_run }}")
+        upload = next(step["with"] for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+        node_suffix = "${{ inputs.node_ref && format('-node-{0}', inputs.node_ref) || '' }}"
+        self.assertTrue(upload["name"].endswith(node_suffix))
+        self.assertTrue(restore["pattern"].endswith(node_suffix), restore["pattern"])
+        self.assertIn("${{ steps.tree.outputs.tree }}-${{ matrix.shard.i }}of${{ matrix.shard.n }}", restore["pattern"])
+
     def test_the_workflow_runs_again_on_fresh_nodes_and_collects_both_runs(self):
         import yaml
         wf = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())

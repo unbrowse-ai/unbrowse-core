@@ -245,7 +245,7 @@ jobs:
         with:
           run-id: ${{ inputs.resume_run }}
           github-token: ${{ github.token }}
-          pattern: gate-bank-top1k-${{ steps.tree.outputs.tree }}-${{ matrix.shard.i }}of${{ matrix.shard.n }}
+          pattern: gate-bank-top1k-${{ steps.tree.outputs.tree }}-${{ matrix.shard.i }}of${{ matrix.shard.n }}${{ inputs.node_ref && format('-node-{0}', inputs.node_ref) || '' }}
           path: ${{ runner.temp }}/resume
       - if: ${{ env.SCOPE == 'top1k' && inputs.resume_run != '' }}
         name: Keep the earlier run's results
