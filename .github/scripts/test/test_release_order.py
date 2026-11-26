@@ -25,6 +25,7 @@ class ReleaseOrder(unittest.TestCase):
 
     def test_no_github_release_before_npm_has_the_release(self):
         self.assertIn("npm", needs(self.jobs, "release"))
+        self.assertIn("needs.npm.result == 'success'", self.jobs["release"]["if"])
         self.assertNotIn("release", needs(self.jobs, "npm"))
 
     def test_only_the_last_job_makes_a_github_release(self):
@@ -35,6 +36,27 @@ class ReleaseOrder(unittest.TestCase):
         self.assertEqual(self.jobs["version"]["outputs"]["version"], "${{ steps.free.outputs.version }}")
         ids = [s.get("id") for s in self.jobs["version"]["steps"]]
         self.assertLess(ids.index("next"), ids.index("free"))
+
+    def test_only_the_public_release_repository_can_publish(self):
+        public = "github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false'"
+        for job in ("npm", "npm-next"):
+            with self.subTest(job=job):
+                self.assertIn(public, self.jobs[job]["if"])
+                self.assertEqual(self.jobs[job]["environment"], "release")
+        updates = yaml.safe_load(RELEASE.with_name("updates.yml").read_text())["jobs"]["updates"]
+        self.assertIn(public, updates["if"])
+        self.assertEqual(updates["environment"], "release")
+        publish = (RELEASE.parents[2] / ".github/scripts/npm-publish.sh").read_text()
+        self.assertIn('--provenance', publish)
+
+    def test_private_and_dry_run_artifacts_get_the_same_checks_as_public_packages(self):
+        checks = self.jobs["verify-packages"]
+        self.assertEqual(checks["needs"], self.jobs["npm"]["needs"])
+        self.assertEqual(checks["permissions"], {"contents": "read"})
+        self.assertNotIn("environment", checks)
+        self.assertIn("inputs.dry_run == true", checks["if"])
+        self.assertEqual(checks["steps"], self.jobs["npm"]["steps"][:-2])
+        self.assertNotIn("npm-publish.sh", "\n".join(s.get("run", "") for s in checks["steps"]))
 
     def test_every_published_file_is_checked_against_the_job_that_made_it(self):
         # The program archives and browser programs are recorded by `platforms`, which runs nothing from a package
