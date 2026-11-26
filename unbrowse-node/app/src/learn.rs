@@ -6391,6 +6391,23 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             steps: route.steps,
             inputs: route.inputs.iter().map(|i| i.name.clone()).collect(),
         });
+        if !picked_the_page && !route.write && route.graph.steps.len() > 1 && goal::only_reads(goal) && !query_values.is_empty() {
+            let opening = walks.0.locked().get(&view.walk).and_then(|w| {
+                let i = document_answer(&w.trace, &view.site)?;
+                let page = &w.trace.exchanges[i];
+                let asked = url::Url::parse(url).ok()?;
+                let same_page = page.url.origin() == asked.origin()
+                    && page.url.path().trim_end_matches('/') == asked.path().trim_end_matches('/')
+                    && unbrowse_learn::trace::asked_pairs(&page.url) == unbrowse_learn::trace::asked_pairs(&asked);
+                (i < index && same_page && !is_rejected(&rejected, page) && lists_the_ask(page, goal, &query_values)).then_some(i)
+            });
+            if let Some(opening) = opening {
+                match keep_as(walks, &view.walk, opening, goal, &in_path, who, false) {
+                    Ok(page) => eprintln!("   [route] opening document {} kept beside {} for its own results", page.id, route.id),
+                    Err(why) => eprintln!("   [route] opening document could not be kept beside {}: {why}", route.id),
+                }
+            }
+        }
         break (route, by);
     };
     try_the_page_later(&route, "learn::pick_and_keep");
@@ -9281,7 +9298,42 @@ mod tests {
         assert!(route.path.starts_with("/api/search"), "the call that answers is kept, not the page: {}", route.path);
         assert!(route.inputs.iter().any(|i| i.default.as_deref() == Some("lamp")), "the asked value is the route's input: {:?}", route.inputs.iter().map(|i| (&i.name, &i.default)).collect::<Vec<_>>());
         assert!(store::load_route(&route.id).is_some(), "the route is kept in this home");
+        assert_eq!(store::load_routes().len(), 1, "the opening shell holds no search results");
         assert!(learn_kept_walk(&walks.join("learn_none.jsonl"), url, "search").is_err(), "a capture that isn't there is no walk");
+    }
+
+    #[test]
+    fn a_cold_read_keeps_its_opening_results_alongside_the_dependent_call() {
+        let _home = store::scratch_home("opening-search-route");
+        let url = "https://shop.example/search?q=lamp";
+        let what = "search listings for lamp and list the title, price and link of each result";
+        let session = "fixture-page-session-9eddbbbe61";
+        let cards: Vec<_> = (1..=6).map(|n| serde_json::json!({
+            "title": format!("Desk lamp model {n}"),
+            "price": "$36.00",
+            "url": format!("https://shop.example/products/{n}")
+        })).collect();
+        let state = serde_json::json!({"search":{"session":session,"results":cards}});
+        let offers: String = (1..=6).map(|n| format!(
+            "<article><a href='/products/{n}'>Desk lamp model {n}</a><span>$36.00</span></article>"
+        )).collect();
+        let page = format!("<html><body>{offers}<script type='application/json'>{state}</script></body></html>");
+        let mut api = walked("POST", "https://shop.example/api/search", &serde_json::json!({"results":cards}).to_string(), false);
+        api.request_headers.push(("content-type".into(), "application/json".into()));
+        api.request_body = Some(serde_json::json!({"query":"lamp","session":session}).to_string());
+        let trace = Trace { exchanges: vec![main_page(200, url, &page), api], inputs: vec![] };
+        let walks = Walks::default();
+        keep_walk(&mut walks.0.locked(), "opening".into(), Walk {
+            url: url.into(), trace: trace.into(), probes: vec![], recording: None,
+            at: std::time::Instant::now(), addresses: None,
+        });
+        let (primary, _) = pick_and_keep(&walks, url, what, "You", "opening", &|_| {}, None, true).expect("the original API route");
+        assert_eq!((primary.method.as_str(), primary.graph.steps.len()), ("POST", 2));
+        let routes = store::load_routes();
+        let opening = routes.iter().find(|r| r.method == "GET").expect("the opening document supplies an independent answer");
+        assert_eq!(opening.what, what);
+        assert_eq!(opening.graph.steps.len(), 1);
+        assert!(opening.inputs.iter().any(|i| i.default.as_deref() == Some("lamp")));
     }
 
     /// A network block that answers 200 with a title and one line: read back, the call fails, so it is never kept. A
