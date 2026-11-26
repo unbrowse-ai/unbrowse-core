@@ -93,7 +93,7 @@ fn actions_for(role: &str) -> Vec<&'static str> {
     }
 }
 
-fn site_for_browse_result(result: Result<&str, &str>, stopped: bool, previous: impl FnOnce() -> Option<String>) -> Option<String> {
+fn site_for_background_learn(result: Result<&str, &str>, stopped: bool, previous: impl FnOnce() -> Option<String>) -> Option<String> {
     match result {
         Ok(site) => Some(site.into()),
         Err(agent_browser_core::session::STOPPED) => None,
@@ -172,7 +172,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         }
         // The flow being left (a tab closing, another page opening) is learned before the reply, so the reply names
         // what it learned: the agent judges it (`unbrowse_judge`) before a goal calls it.
-        let leaving = (learning && (closes || leaves)).then(|| learn::leaving(&on, &session, started));
+        let leaving = (leaves || (learning && closes)).then(|| learn::leaving(&on, &session, started));
         if learning && (closes || leaves) {
             if let Some((r, sent)) = learn::learn_auto(&on, &session, Some(started), &who2, &eye2) {
                 crate::browse::credit_learned(&on, &session, &r.id, sent);
@@ -212,7 +212,14 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             (None, None) => crate::browse::act(&args, named, &who2, &session),
         };
         if let Some(leaving) = leaving {
-            leaving.over(done.is_ok());
+            let reached = leaving.over(done.is_ok(), learning);
+            if leaves && reached {
+                // The command can stop after the tab already reached its new page. Record the goal before returning.
+                crate::browse::set_goal(&on, &session, &goal);
+                if done.is_err() {
+                    crate::browse::browsed(&session, &on);
+                }
+            }
         }
         if let (Ok(_), Ok(keys), false) = (&done, n.key(), card_held) {
             crate::passkey::on_browse(&on, keys);
@@ -357,16 +364,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     // A command that timed out may still have done its work (a page that never goes quiet still loaded): the node
     // learns from what the browser did either way.
     let stopped = stop.load(std::sync::atomic::Ordering::Relaxed);
-    let on = site_for_browse_result(out.as_ref().map(|(on, ..)| on.as_str()).map_err(String::as_str), stopped, || crate::browse::last_site(&session));
-    if let (true, Some(on)) = (leaves && !learning, &on) {
-        crate::browse::set_goal(on, &session, &goal);
-    }
+    let on = site_for_background_learn(out.as_ref().map(|(on, ..)| on.as_str()).map_err(String::as_str), stopped, || crate::browse::last_site(&session));
     if let (true, false, Some(on)) = (learning, closes, on) {
         let (n, session) = (node.clone(), session.clone());
         tokio::task::spawn_blocking(move || {
-            if leaves {
-                crate::browse::set_goal(&on, &session, &goal);
-            }
             // What the command set off lands in the log once it settles, and is learned from here, after the reply. A
             // page just opened set nothing off: it is learned when the agent leaves it, under the goal it was opened
             // for, and reported then.
@@ -1050,13 +1051,13 @@ mod observe_tests {
     use super::*;
 
     #[test]
-    fn a_cancelled_navigation_does_not_supply_a_site_for_its_new_goal() {
+    fn a_cancelled_command_error_does_not_fall_back_to_the_last_site() {
         let previous = || Some("before.example".to_string());
-        assert_eq!(site_for_browse_result(Err(agent_browser_core::session::STOPPED), false, previous), None);
-        assert_eq!(site_for_browse_result(Err("the browser did not start"), true, previous), None);
-        assert_eq!(site_for_browse_result(Err("the browser timed out"), false, previous).as_deref(), Some("before.example"));
-        assert_eq!(site_for_browse_result(Ok("after.example"), false, previous).as_deref(), Some("after.example"));
-        assert_eq!(site_for_browse_result(Ok("after.example"), true, previous).as_deref(), Some("after.example"));
+        assert_eq!(site_for_background_learn(Err(agent_browser_core::session::STOPPED), false, previous), None);
+        assert_eq!(site_for_background_learn(Err("the browser did not start"), true, previous), None);
+        assert_eq!(site_for_background_learn(Err("the browser timed out"), false, previous).as_deref(), Some("before.example"));
+        assert_eq!(site_for_background_learn(Ok("after.example"), false, previous).as_deref(), Some("after.example"));
+        assert_eq!(site_for_background_learn(Ok("after.example"), true, previous).as_deref(), Some("after.example"));
     }
 
     /// Loom's library, opened signed in, was told "a check that asks for a person, not the page asked for": its first

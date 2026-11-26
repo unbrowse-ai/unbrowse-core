@@ -1189,12 +1189,13 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
     found.into_iter().map(|(_, r)| r).collect()
 }
 
-/// A document's GET must account for every requested query pair and send no extra ones.
+/// A document's GET must account for every requested query pair and send no extra ones. The browser reads fragment inputs.
 fn reads_document_at(step: &unbrowse_learn::Step, page: &url::Url) -> bool {
     let query_count = step.url.split_once('?').map_or(0, |(_, query)| url::form_urlencoded::parse(query.as_bytes()).count());
     step.reads_page
         && step.method == "GET"
         && step.url.split_once("://").is_some_and(|(scheme, _)| scheme == page.scheme())
+        && unbrowse_learn::trace::fragment_pairs(page).is_empty()
         && query_count == page.query_pairs().count()
         && call_inputs(step, page).is_some()
 }
