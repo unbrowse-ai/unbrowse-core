@@ -31,6 +31,8 @@ FAKE = textwrap.dedent(r'''
         print(json.dumps(ev))
     if is_client:
         sc = json.loads(os.environ["FAKE_CLIENT"])
+        if "This warm task" in prompt and "warm_tool_text" in sc:
+            sc["tool_text"] = sc["warm_tool_text"]
         if sc.get("tool_text") is not None:
             say({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1",
                  "name": sc.get("tool", "mcp__unbrowse__unbrowse_do"), "input": {"url": "https://example.com"}}]}})
@@ -515,6 +517,9 @@ class Phases(unittest.TestCase):
     def test_a_warm_direct_call_that_uses_the_browser_is_browsed(self):
         self.assertIn("browser: true", run_gate.warm_browser(
             [call("unbrowse_call", '{"ok":true,"browser":true}')]))
+        failed = dict(call("unbrowse_call", '{"ok":false,"browser":true}'), is_error=True)
+        self.assertIn("browser: true", run_gate.warm_browser([failed]))
+        self.assertIn("browser snapshot", run_gate.warm_browser([call("unbrowse_observe", '{"elements":[]}')]))
 
     def test_site_fields_cannot_supply_the_nodes_browser_metadata(self):
         reply = {"ok": True, "browser": False, "data": {"browser": True, "how": "browse"}}
@@ -573,6 +578,21 @@ class Phases(unittest.TestCase):
         self.assertEqual(run_gate.twin_outcome(dict(twin), {"outcome": "right"}), "confidently_wrong", "judged as it was")
         self.assertEqual(run_gate.twin_outcome(dict(twin, outcome="error"), {"outcome": "set_aside"}), "error")
         self.assertEqual(run_gate.twin_outcome({"phase": "cold", "outcome": "right"}, None), "right")
+
+    def test_warm_success_requires_the_route_saved_by_the_paired_cold_ask(self):
+        cold = {"outcome": "right", "trace": [
+            call("unbrowse_do", '{"how":"learned","route":{"id":"saved"},"result":{"ok":true}}'),
+            call("unbrowse_browse", '{"learned":[{"route_id":"picked-by-hand"}]}'),
+        ]}
+        direct = dict(call("unbrowse_call", '{"ok":true,"browser":false}'), input={"route_id": "picked-by-hand"})
+        warm = {"phase": "warm", "outcome": "right", "trace": [direct]}
+        self.assertEqual(run_gate.twin_outcome(warm, cold), "right")
+        for trace in (
+            [call("unbrowse_do", '{"how":"called","route":{"id":"other"},"result":{"ok":true}}')],
+            [dict(direct, input={"route_id": "other"})],
+            [call("unbrowse_do", '{"how":"working","ask":"ask_1"}')],
+        ):
+            self.assertEqual(run_gate.twin_outcome(dict(warm, trace=trace), cold), "honest_fail")
 
     def test_collect_reads_a_twin_against_its_cold_asks_final_outcome(self):
         import tempfile
@@ -851,11 +871,13 @@ class TheBench(Fixture):
 
     def test_a_warm_answer_that_used_the_browser_fails(self):
         answered = dict(ANSWERED, answer="5 results", items=["a", "b", "c"])
-        res = self.bench_run({"tool_text": '{"how":"learned","result":{"ok":true,"browser":true}}', "answer": answered})
+        cold = '{"how":"learned","route":{"id":"saved"},"result":{"ok":true,"browser":true}}'
+        warm = '{"how":"called","route":{"id":"saved"},"result":{"ok":true,"browser":false}}'
+        res = self.bench_run({"tool_text": cold, "answer": answered})
         self.assertEqual(res["top1k:cloudflare.com"]["outcome"], "right")
         self.assertEqual(res["top1k:cloudflare.com#warm"]["outcome"], "warm_browsed")
         self.out.unlink()
-        res = self.bench_run({"tool_text": '{"how":"called","result":{"ok":true,"browser":false}}', "answer": answered})
+        res = self.bench_run({"tool_text": cold, "warm_tool_text": warm, "answer": answered})
         self.assertEqual(res["top1k:cloudflare.com#warm"]["outcome"], "right")
 
     def test_a_warm_read_is_judged_as_the_same_read_again_not_a_new_value(self):
@@ -869,7 +891,9 @@ class TheBench(Fixture):
         self.assertIn("with a different value", run_gate.judge_prompt(search, res, {"task_text": "t", "answer": ANSWERED}))
 
     def test_each_result_records_what_its_client_and_its_judge_cost(self):
-        res = self.bench_run({"tool_text": '{"how":"called"}', "answer": ANSWERED})
+        res = self.bench_run({"tool_text": '{"how":"learned","route":{"id":"saved"},"result":{"ok":true}}',
+                              "warm_tool_text": '{"how":"called","route":{"id":"saved"},"result":{"ok":true}}',
+                              "answer": ANSWERED})
         for r in res.values():
             self.assertEqual((r["cost"]["client_usd"], r["cost"]["judge_usd"]), (0.01, 0.001))
             self.assertIsNotNone(r["cost"]["client_s"])

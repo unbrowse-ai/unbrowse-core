@@ -141,9 +141,16 @@ def reply_says(text):
     result = reply.get("result")
     meta = [reply, result] if isinstance(result, dict) else [reply]
     notes = (part.get(key) for part in meta for key in ("why", "error", "note"))
+    route = reply.get("route")
+    route_id = route.get("id") if isinstance(route, dict) else None
+    learned = reply.get("learned")
     return {"how": [how] if isinstance(how, str) else [],
             "browser": any(part.get("browser") is True for part in meta),
-            "hands": how == "browse" or any(HANDS.search(note) for note in notes if isinstance(note, str))}
+            "hands": how == "browse" or any(HANDS.search(note) for note in notes if isinstance(note, str)),
+            "route": route_id if isinstance(route_id, str) else None,
+            "learned": [row["route_id"] for row in learned if isinstance(row, dict) and isinstance(row.get("route_id"), str)]
+                       if isinstance(learned, list) else [],
+            "ok": meta[-1].get("ok") is True}
 
 
 def warm_browser(calls):
@@ -159,14 +166,40 @@ def warm_browser(calls):
             why.append("walked the page with unbrowse_walk")
         elif tool.endswith("unbrowse_challenge"):
             why.append("used the browser challenge tool")
-        elif tool.endswith(("unbrowse_do", "unbrowse_call")) and not c.get("is_error"):
+        elif tool.endswith("unbrowse_observe") and not c.get("is_error"):
+            why.append("read a browser snapshot with unbrowse_observe")
+        elif tool.endswith(("unbrowse_do", "unbrowse_call")):
             name = "unbrowse_do" if tool.endswith("unbrowse_do") else "unbrowse_call"
+            if said["browser"]:
+                why.append(f"{name} answered with browser: true")
+            if c.get("is_error"):
+                continue
             hows = [h for h in said["how"] if h not in ("called", "working")] if name == "unbrowse_do" else []
             if hows:
                 why.append(f"{name} answered how=" + ",".join(hows))
-            elif said["browser"]:
-                why.append(f"{name} answered with browser: true")
     return "; ".join(dict.fromkeys(why))
+
+
+def route_evidence(trace, *, cold):
+    """Saved cold route IDs or successful warm replay route IDs, from complete node metadata."""
+    seen = set()
+    for call in trace:
+        tool = call.get("tool", "")
+        if call.get("is_error") or not tool.startswith("mcp__unbrowse"):
+            continue
+        said = call.get("said") or reply_says(call.get("result") or "")
+        if cold and tool.endswith("unbrowse_browse"):
+            seen.update(said.get("learned") or ())
+        if tool.endswith("unbrowse_walk") and cold and said.get("route"):
+            seen.add(said["route"])
+        how = "learned" if cold else "called"
+        if tool.endswith("unbrowse_do") and how in said["how"] and said.get("ok") and said.get("route"):
+            seen.add(said["route"])
+        if not cold and tool.endswith("unbrowse_call") and said.get("ok"):
+            args = call.get("input")
+            if isinstance(args, dict) and isinstance(args.get("route_id"), str):
+                seen.add(args["route_id"])
+    return seen
 LOCK = threading.Lock()
 RSS_CAP_MB = 2560
 CHECK_KINDS = {
@@ -377,8 +410,22 @@ def twin_outcome(res, cold):
     cold ask did not come out right has nothing to match: a wall there sets the pair aside, an infrastructure fault
     reruns it, and any other cold outcome makes the twin a fail it did not choose, never a confident wrong answer of its
     own. A local judged run on 25 Nov 2026 filed real rice cookers confidently wrong because the cold ask met the wall."""
-    if res.get("phase") != "warm" or not cold or cold.get("outcome") == "right" or res["outcome"] in ("infra", "error"):
-        return res["outcome"]
+    outcome = res["outcome"]
+    if res.get("phase") != "warm" or outcome in ("infra", "error"):
+        return outcome
+    if not cold:
+        if outcome == "right":
+            res["fail_reason"] = "the paired cold ask has no recorded outcome"
+            return "honest_fail"
+        return outcome
+    if cold.get("outcome") == "right":
+        if outcome == "right":
+            saved = route_evidence(cold.get("trace") or [], cold=True)
+            replayed = route_evidence(res.get("trace") or [], cold=False)
+            if not replayed or replayed - saved:
+                res["fail_reason"] = "warm replay did not use a route saved by its cold ask"
+                return "honest_fail"
+        return outcome
     was = cold.get("outcome")
     res["fail_reason"] = f"cold_{was}: its cold ask came out {was}, so there was no learned route to match"
     return was if was in ("set_aside", "infra") else "honest_fail"

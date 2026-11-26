@@ -627,7 +627,7 @@ fn at_place(data: &serde_json::Value, place: &str) -> Option<bool> {
 /// the place (the page's title, its chrome, the session's earlier searches) holds no records for the value asked.
 pub(crate) fn lacks_its_records(route: &Route, data: &serde_json::Value) -> bool {
     let Some(place) = route.heard.records_at.as_deref() else { return false };
-    at_place(data, place).is_none()
+    at_its_records(route, data, place).is_none()
 }
 
 /// Whether `data`, an answer of `route`, holds nothing where the route's records were seen (`Heard::records_at`): the
@@ -636,7 +636,14 @@ pub(crate) fn lacks_its_records(route: &Route, data: &serde_json::Value) -> bool
 /// nothing. False for a route with no place seen.
 pub(crate) fn nothing_at_its_records(route: &Route, data: &serde_json::Value) -> bool {
     let Some(place) = route.heard.records_at.as_deref() else { return false };
-    at_place(data, place) != Some(true)
+    at_its_records(route, data, place) != Some(true)
+}
+
+fn at_its_records(route: &Route, data: &serde_json::Value, place: &str) -> Option<bool> {
+    if route.heard.document_records {
+        return stable_list_at(data, place).and_then(serde_json::Value::as_array).map(|rows| !rows.is_empty());
+    }
+    at_place(data, place)
 }
 
 /// Whether `was`, one answer to an ask, holds the records `now`, another answer to the same ask, holds: at most a

@@ -1696,6 +1696,9 @@ fn fragment(url: &str) -> String {
 /// lacks it (`learn::confirm::lacks_its_records`).
 pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Value) -> Option<Option<usize>> {
     let place = route.heard.records_at.as_deref()?;
+    if route.heard.document_records {
+        return Some(crate::learn::confirm::stable_list_at(answer, place).and_then(serde_json::Value::as_array).map(Vec::len));
+    }
     Some((!crate::learn::confirm::lacks_its_records(route, answer)).then(|| crate::learn::confirm::count_at(answer, place).unwrap_or_default()))
 }
 
@@ -1944,8 +1947,9 @@ pub(crate) struct WholeAnswer {
 
 impl WholeAnswer {
     pub(crate) fn from_walk(route: &store::Route, data: serde_json::Value, links: Vec<serde_json::Value>) -> Self {
-        let rendered_links = (!links.is_empty()).then(|| Scrub::of_route(route, Vec::new()).json(serde_json::Value::Array(links)));
-        Self { data, rendered_links }
+        let scrub = Scrub::of_route(route, Vec::new());
+        let rendered_links = (!links.is_empty()).then(|| scrub.json(serde_json::Value::Array(links)));
+        Self { data: scrub.json(data), rendered_links }
     }
 }
 

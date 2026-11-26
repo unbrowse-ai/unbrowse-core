@@ -1231,7 +1231,7 @@ const NUDGE: &str = r#"(() => {
   const words = /^(show|load|view)\s+more(?:\s+results)?$|^more\s+results$|^next\s+page$/i;
   const label = e => (e.innerText || '').trim() || (e.getAttribute('aria-label') || '').trim();
   const el = [...document.querySelectorAll('button, [role=button], a[rel=next]')]
-    .find(e => e.offsetParent && (e.matches('a[rel=next]') || words.test(label(e))));
+    .find(e => e.offsetParent && (words.test(label(e)) || (e.matches('a[rel=next]') && /^next$/i.test(label(e)))));
   if (el) { const said = label(el).slice(0, 40); el.scrollIntoView({block: 'center'}); el.click(); return 'pressed: ' + said; }
   return 'scrolled';
 })()"#;

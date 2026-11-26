@@ -416,8 +416,9 @@ pub fn lists_nothing(data: &Value, asked: &[&str]) -> bool {
 
 /// The fields that show a page's search settled with zero results for this query. A page can carry menus, filters
 /// and other state beside its search. Require a matching query, a completed search, a zero count and an empty
-/// result list in the same state object. Another populated result list anywhere on the page vetoes the evidence.
-pub fn empty_search_fields(data: &Value, asked: &str) -> Option<Vec<String>> {
+/// result list in the same state object. When the cold page identified a list, its state must supply the evidence.
+/// Another populated result list anywhere on the page vetoes the evidence.
+pub fn empty_search_fields(data: &Value, asked: &str, witness: Option<&Value>) -> Option<Vec<String>> {
     fn result_list(name: &str) -> bool {
         let words = crate::goal::key_words(name);
         matches!(words.last().map(String::as_str), Some("results" | "listings" | "hits")) || words == ["listing", "cards"]
@@ -432,13 +433,13 @@ pub fn empty_search_fields(data: &Value, asked: &str) -> Option<Vec<String>> {
         !name.is_empty() && !name.contains(['.', '[', ']', '{', '}'])
     }
 
-    fn read(data: &Value, asked: &str, path: &mut Vec<String>, eligible: bool, evidence: &mut Option<Vec<String>>) -> Option<()> {
+    fn read(data: &Value, asked: &str, witness: Option<&Value>, path: &mut Vec<String>, eligible: bool, evidence: &mut Option<Vec<String>>) -> Option<()> {
         let object = match data {
             Value::Object(object) => object,
             Value::Array(items) if path.len() < 16 => {
                 // Lists inside an array can veto the empty result. They cannot provide projected field paths.
                 path.push(String::new());
-                let clear = items.iter().try_for_each(|item| read(item, asked, path, false, evidence));
+                let clear = items.iter().try_for_each(|item| read(item, asked, witness, path, false, evidence));
                 path.pop();
                 return clear;
             }
@@ -450,7 +451,7 @@ pub fn empty_search_fields(data: &Value, asked: &str) -> Option<Vec<String>> {
                 if !items.is_empty() {
                     return None;
                 }
-                if field_name(name) {
+                if field_name(name) && witness.is_none_or(|list| std::ptr::eq(list, value)) {
                     results.push(name);
                 }
             }
@@ -486,7 +487,7 @@ pub fn empty_search_fields(data: &Value, asked: &str) -> Option<Vec<String>> {
         if path.len() < 16 {
             for (name, value) in object.iter().filter(|(_, v)| v.is_object() || v.is_array()) {
                 path.push(name.clone());
-                read(value, asked, path, eligible && field_name(name), evidence)?;
+                read(value, asked, witness, path, eligible && field_name(name), evidence)?;
                 path.pop();
             }
         }
@@ -498,7 +499,7 @@ pub fn empty_search_fields(data: &Value, asked: &str) -> Option<Vec<String>> {
         return None;
     }
     let mut evidence = None;
-    read(data, asked, &mut Vec::new(), true, &mut evidence)?;
+    read(data, asked, witness, &mut Vec::new(), true, &mut evidence)?;
     evidence
 }
 
@@ -795,33 +796,36 @@ mod tests {
     fn empty_search_evidence_needs_a_completed_query_and_no_other_results() {
         let search = json!({"context":{"query":"zqxv"},"listingCards":[],"numberOfResults":0,"pending":false,"error":null});
         let complete = json!({"search":search, "navigation":{"items":[{"label":"Home"}]}});
-        let fields = empty_search_fields(&complete, "zqxv").expect("the settled search has no listings");
+        let fields = empty_search_fields(&complete, "zqxv", Some(&complete["search"]["listingCards"])).expect("the settled search has no listings");
         assert_eq!(crate::fields::project(&complete, &fields), json!({"search":search}));
-        assert!(empty_search_fields(&complete, "lamps").is_none(), "the result belongs to another query");
+        assert!(empty_search_fields(&complete, "lamps", None).is_none(), "the result belongs to another query");
         let mut partial = complete.clone();
         partial["search"].as_object_mut().unwrap().remove("listingCards");
-        assert!(empty_search_fields(&partial, "zqxv").is_none(), "a shell may have nothing to show yet");
+        assert!(empty_search_fields(&partial, "zqxv", None).is_none(), "a shell may have nothing to show yet");
         let mut pending = complete.clone();
         pending["loading"] = json!(true);
-        assert!(empty_search_fields(&pending, "zqxv").is_none(), "the parent search is still loading");
+        assert!(empty_search_fields(&pending, "zqxv", None).is_none(), "the parent search is still loading");
         let mut failed = complete.clone();
         failed["search"]["error"] = json!("Unavailable");
-        assert!(empty_search_fields(&failed, "zqxv").is_none(), "the search failed");
+        assert!(empty_search_fields(&failed, "zqxv", None).is_none(), "the search failed");
         let mut other = complete.clone();
         other["page"]["searchProductResults"] = json!([{"title":"A result"}]);
-        assert!(empty_search_fields(&other, "zqxv").is_none(), "the page still lists matching products");
+        assert!(empty_search_fields(&other, "zqxv", None).is_none(), "the page still lists matching products");
         let mut section = complete.clone();
         section["page"]["sections"] = json!([{"results":[{"title":"A result"}]}]);
-        assert!(empty_search_fields(&section, "zqxv").is_none(), "results inside an array also veto an empty search");
+        assert!(empty_search_fields(&section, "zqxv", None).is_none(), "results inside an array also veto an empty search");
         let mut hits = complete.clone();
         hits["page"]["hits"] = json!([{"title":"A result"}]);
-        assert!(empty_search_fields(&hits, "zqxv").is_none(), "a nonempty hits list also vetoes an empty search");
+        assert!(empty_search_fields(&hits, "zqxv", None).is_none(), "a nonempty hits list also vetoes an empty search");
         let mut inconsistent = complete.clone();
         inconsistent["search"]["resultCount"] = json!(5);
-        assert!(empty_search_fields(&inconsistent, "zqxv").is_none(), "the counts disagree");
+        assert!(empty_search_fields(&inconsistent, "zqxv", None).is_none(), "the counts disagree");
         let mut stale = complete.clone();
         stale["search"]["query"] = json!("lamps");
-        assert!(empty_search_fields(&stale, "zqxv").is_none(), "some state belongs to another query");
+        assert!(empty_search_fields(&stale, "zqxv", None).is_none(), "some state belongs to another query");
+        let mixed = json!({"search":{"query":"zqxv","pending":true,"listingCards":[]}, "catalog":search});
+        assert!(empty_search_fields(&mixed, "zqxv", None).is_some());
+        assert!(empty_search_fields(&mixed, "zqxv", Some(&mixed["search"]["listingCards"])).is_none());
     }
 
     /// JSON that only says back what was asked, beside a list with nothing in it, is the site's empty answer for the
