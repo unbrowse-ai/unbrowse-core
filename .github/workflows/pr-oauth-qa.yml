@@ -54,10 +54,12 @@ jobs:
         with:
           name: pr-node-build
           path: ${{ runner.temp }}/node-build
+          skip-decompress: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pr-node-sdk
           path: ${{ runner.temp }}/node-sdk
+          skip-decompress: true
       - name: Start the PR build inside the QA guest
         id: guest
         env:
@@ -68,11 +70,14 @@ jobs:
           result="$RUNNER_TEMP/qa"
           mkdir "$result"
           helper=.github/qa/pr_guest.py
-          archive="$RUNNER_TEMP/node-build/node-build.tar"
+          archive="$result/node-build.tar"
+          sdk="$result/pr-npm.tgz"
+          python3 -I "$helper" take-artifact "$RUNNER_TEMP/node-build" node-build.tar "$archive"
+          python3 -I "$helper" take-artifact "$RUNNER_TEMP/node-sdk" pr-npm.tgz "$sdk"
           scratch=$(python3 -I "$helper" stage "$archive" "$DIGEST")
           echo "scratch=$scratch" >> "$GITHUB_OUTPUT"
           python3 -I "$helper" start-qa "$scratch" 17830 "$result/mcp.json" \
-            --sdk-package "$RUNNER_TEMP/node-sdk/pr-npm.tgz" > "$result/runtime.json"
+            --sdk-package "$sdk" > "$result/runtime.json"
           if [ "$TOOL_CHOICE" = true ]; then
             choice=$(python3 -I "$helper" stage "$archive" "$DIGEST")
             python3 -I "$helper" start-qa "$choice" 17820 "$result/choice-full.json" > /dev/null

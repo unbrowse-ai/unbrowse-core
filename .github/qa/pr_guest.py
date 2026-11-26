@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 from pathlib import Path, PurePosixPath
 
 
@@ -26,6 +27,8 @@ PROGRAMS = {
     "unbrowse-window": "unbrowse-node/window/zig-out/bin/unbrowse-window",
 }
 MAX_PROGRAM_BYTES = 768 * 1024 * 1024
+MAX_BUILD_BYTES = len(PROGRAMS) * MAX_PROGRAM_BYTES
+MAX_SDK_BYTES = 64 * 1024 * 1024
 GUEST = "nobody"
 GUEST_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
 SUDO_ENV = {"PATH": GUEST_PATH}
@@ -43,7 +46,7 @@ def unpack_build(archive, digest, build):
     """Copy a fixed set of executable contents and assign their own permissions."""
     if not re.fullmatch(r"[a-f0-9]{64}", digest):
         raise ValueError("the build digest must be a lowercase SHA-256")
-    if archive.stat().st_size > len(PROGRAMS) * MAX_PROGRAM_BYTES:
+    if archive.stat().st_size > MAX_BUILD_BYTES:
         raise ValueError("the build archive is too large")
     paths = {source: name for name, source in PROGRAMS.items()}
     seen = set()
@@ -217,6 +220,25 @@ def owner_only(path, flags):
     return os.open(path, flags, 0o600)
 
 
+def take_artifact(directory, member, destination):
+    """Copy a single blob from an Actions artifact without extracting its paths or modes."""
+    expected_size = {"node-build.tar": MAX_BUILD_BYTES, "pr-npm.tgz": MAX_SDK_BYTES}[member]
+    archives = list(directory.iterdir())
+    if len(archives) != 1 or not archives[0].is_file() or archives[0].is_symlink():
+        raise ValueError("expected one raw Actions artifact blob")
+    if archives[0].stat().st_size > expected_size:
+        raise ValueError("the Actions artifact blob is too large")
+    with zipfile.ZipFile(archives[0]) as bundle:
+        entries = bundle.infolist()
+        if len(entries) != 1 or entries[0].filename != member:
+            raise ValueError(f"the Actions artifact must contain only {member}")
+        entry = entries[0]
+        if not 0 < entry.file_size <= expected_size or stat.S_ISLNK(entry.external_attr >> 16):
+            raise ValueError("the Actions artifact member must be a bounded regular file")
+        with bundle.open(entry) as source, open(destination, "xb", opener=owner_only) as output:
+            shutil.copyfileobj(source, output, length=1024 * 1024)
+
+
 def read_picture(root, name):
     """Read a bounded, regular PNG as the guest. No directory or file link is followed."""
     path = PurePosixPath(name)
@@ -270,6 +292,10 @@ def main():
     starting.add_argument("port", type=int)
     starting.add_argument("mcp_config", type=Path)
     starting.add_argument("--sdk-package", type=Path)
+    artifact = subcommands.add_parser("take-artifact")
+    artifact.add_argument("directory", type=Path)
+    artifact.add_argument("member", choices=("node-build.tar", "pr-npm.tgz"))
+    artifact.add_argument("destination", type=Path)
     copying = subcommands.add_parser("copy-picture")
     copying.add_argument("scratch", type=Path)
     copying.add_argument("name")
@@ -285,11 +311,13 @@ def main():
             run_guest(options.scratch, options.program, options.args)
         elif options.operation == "start-qa":
             print(json.dumps(start_qa(options.scratch, options.port, options.mcp_config, options.sdk_package)))
+        elif options.operation == "take-artifact":
+            take_artifact(options.directory, options.member, options.destination)
         elif options.operation == "copy-picture":
             copy_picture(options.scratch, options.name, options.destination)
         else:
             sys.stdout.buffer.write(read_picture(options.root, options.name))
-    except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError) as error:
+    except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError, zipfile.BadZipFile) as error:
         parser.exit(2, f"pr_guest: {error}\n")
 
 
