@@ -64,7 +64,23 @@ while [ "$r" -lt "$rounds" ]; do
   step=0
   while [ "$step" -lt 64 ]; do
     if free_pair "$try"; then
-      if PORT=$try sh "$scratch" "$dir" > "$GATE/$nodes-node-$r.log" 2>&1; then
+      started=0
+      for attempt in 1 2; do
+        if PORT=$try sh "$scratch" "$dir" > "$GATE/$nodes-node-$r.log" 2>&1; then
+          started=1
+          break
+        fi
+        # A node home an earlier job's newer node wrote: this node reads an older settings format, refuses to write over
+        # it, and says to move it aside (26 Nov 2026: all 25 shards of the floor run died on one such leftover, a v5
+        # settings.json under a v13.18.1 node that reads up to v2). Move the home once and start again. Only this refusal
+        # moves it, so the run again keeps the home its own first run wrote.
+        if [ "$attempt" = 1 ] && grep -q "was written by a newer Unbrowse node" "$GATE/$nodes-node-$r.log"; then
+          mv "$dir/home" "$dir/home.newer-$$" 2>/dev/null || rm -rf "$dir/home"
+          continue
+        fi
+        break
+      done
+      if [ "$started" = 1 ]; then
         got=$try
         break
       fi
