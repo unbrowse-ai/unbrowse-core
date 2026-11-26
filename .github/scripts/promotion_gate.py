@@ -563,7 +563,7 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
             browsed.append(tid)
         if verdicts.get(tid) == "right" and out == "set_aside":
             blocked.append(tid)
-        elif verdicts.get(tid) == "right" and out == "error":
+        elif out == "error" and (slice_mode or verdicts.get(tid) == "right"):
             unmeasured.append(tid)
         elif verdicts.get(tid) == "right" and out != "right":
             if finding == "regression" or finding == "confirmed_wrong":
@@ -594,7 +594,8 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
                         f"right now: changed, to be re-read by hand one site at a time (rereads.json): "
                         f"{', '.join(changed)}")
     if unmeasured:
-        problems.append(f"task bank: {len(unmeasured)} task(s) right on {baseline.get('build') or 'the reference'} "
+        scope = "in the slice" if slice_mode else f"right on {baseline.get('build') or 'the reference'}"
+        problems.append(f"task bank: {len(unmeasured)} task(s) {scope} "
                         f"could not be measured: the model answered nothing (its own words are in the run's log — a "
                         f"spent credential, a refused provider), so nothing is known about these sites: "
                         f"{', '.join(unmeasured)}")

@@ -1,5 +1,5 @@
 {
- "about": "The short slice a pull request to staging runs (UNB-208). Six bank tasks that were right on staging on 17 Nov 2026, each answered in one or two tool calls in under two minutes, on six different sites; and, since 19 Nov 2026, one search task for each of the three sites Lewis's staging criteria name (lazada.sg, carousell.sg, ticketmaster.com), which a fresh node has to learn first, so they take several calls and up to six minutes each. A slice task right on the reference that is not right on the pull request fails the check as changed, to be re-read by hand; a confident wrong answer fails it; a wall is set aside. Since 25 Nov 2026 each criteria site also has a warm twin (a new value, judged against its cold answer, browserless or it fails) and Carousell a nonsense twin (Lazada's was dropped: its search answers gibberish with thousands of matches); booking.com joins with its warm twin. A twin joins the slice once a run has measured it; the rest (Carousell's and Ticketmaster's) run in the nightly full bank until then.",
+ "about": "The twenty tasks the PR and staging slice runs (UNB-208). Keep the existing staging reads and criteria searches, measure the criteria warm searches and the Carousell no-results case, retain the measured IMDb and Hacker News regressions, and exercise fresh signup and signed-in reads on three public automation practice sites. Warm twins use the cold task’s node and are held to browserless replay.",
  "ids": [
   "u6:customs-broker-1",
   "lundy:pypi.org",
@@ -12,10 +12,18 @@
   "criteria:ticketmaster.com",
   "criteria:lazada.sg#warm",
   "phases:booking.com",
-  "phases:booking.com#warm"
+  "phases:booking.com#warm",
+  "criteria:carousell.sg#warm",
+  "criteria:carousell.sg#none",
+  "criteria:ticketmaster.com#warm",
+  "steve:imdb-user-rating",
+  "steve:hn-second-search",
+  "phases:automation-exercise#authed",
+  "phases:expandtesting-notes#authed",
+  "phases:parabank#authed"
  ],
  "reference": {
-  "build": "staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet); the phase tasks: staging 804627cd (25 Nov 2026, debug), driven by hand one site at a time, the data read: booking.com cold learned with the browser (Tokyo hotels with yen prices), its warm twin called the same route with no browser (Osaka hotels with prices); Lazada's warm twin met its punish page (set aside)",
+  "build": "staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet); the phase tasks: staging 804627cd (25 Nov 2026, debug), driven by hand one site at a time, the data read: booking.com cold learned with the browser (Tokyo hotels with yen prices), its warm twin called the same route with no browser (Osaka hotels with prices); Lazada's warm twin met its punish page (set aside); IMDb and Hacker News: PR #927 f73e0194b, QA runs 45459644193 and 45459913864, right in both. New tasks have no reference verdict yet.",
   "verdicts": {
    "u6:customs-broker-1": "right",
    "lundy:pypi.org": "right",
@@ -28,7 +36,15 @@
    "criteria:ticketmaster.com": "set_aside",
    "criteria:lazada.sg#warm": "set_aside",
    "phases:booking.com": "right",
-   "phases:booking.com#warm": "right"
+   "phases:booking.com#warm": "right",
+   "criteria:carousell.sg#warm": "new",
+   "criteria:carousell.sg#none": "new",
+   "criteria:ticketmaster.com#warm": "new",
+   "steve:imdb-user-rating": "right",
+   "steve:hn-second-search": "right",
+   "phases:automation-exercise#authed": "new",
+   "phases:expandtesting-notes#authed": "new",
+   "phases:parabank#authed": "new"
   }
  }
 }
