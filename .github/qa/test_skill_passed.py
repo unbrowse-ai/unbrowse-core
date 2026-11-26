@@ -9,12 +9,14 @@ itself (a second job, with no secret and no checkout, does).
 
 Read as text: the check's venv has no YAML library (test_qa_workflow.py).
 """
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import skill_trigger  # noqa: E402
@@ -81,6 +83,16 @@ class Key(unittest.TestCase):
         repo.write("skills/new-skill/SKILL.md", "a new skill")
         self.assertNotIn(repo.commit(), seen, "a new skill changes the key")
 
+    def test_subscription_auth_and_inference_settings_invalidate_the_skill_verdict(self):
+        repo = Repo()
+        with patch.dict(os.environ, {"AGENT_AUTH": "console"}):
+            console = skill_trigger.inputs_key(repo.root)
+        with patch.dict(os.environ, {"AGENT_AUTH": "ChatGPT"}):
+            subscription = skill_trigger.inputs_key(repo.root)
+            self.assertNotEqual(subscription, console)
+            repo.write(".github/scripts/agent_cli.py", "changed model or authorization settings")
+            self.assertNotEqual(repo.commit(), subscription)
+
     def test_a_missing_input_is_an_error_never_a_shorter_key(self):
         repo = Repo()
         repo.git("rm", "-q", ".github/qa/skill-evals.json")
@@ -116,7 +128,16 @@ class Workflows(unittest.TestCase):
                 self.assertIn("key: ${{ steps.inputs.outputs.key }}", steps[look])
                 self.assertIn("lookup-only: true", steps[look])
                 self.assertNotIn("restore-keys", steps[look], "only an exact match is a pass")
-                self.assertFalse(any(SPENDS.search(code(s)) for s in steps[1:key]), "nothing is spent before the lookup")
+                preflight = [s for s in steps[1:key] if "name: Check the subscription OAuth grant" in s]
+                if name == "pr-agent-checks.yml":
+                    self.assertEqual(len(preflight), 1)
+                    self.assertEqual(condition(preflight[0]), "vars.AGENT_AUTH == 'chatgpt'")
+                    self.assertEqual(preflight[0].strip().splitlines()[-1].strip(),
+                                     "run: python3 -I .github/scripts/agent_cli.py --check-subscription")
+                else:
+                    self.assertEqual(preflight, [])
+                self.assertFalse(any(SPENDS.search(code(s)) for s in steps[1:key] if s not in preflight),
+                                 "nothing is spent before the lookup")
                 self.assertEqual(unguarded(steps), [])
 
     def test_the_guard_check_can_fail(self):

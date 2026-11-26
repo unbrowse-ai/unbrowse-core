@@ -3581,8 +3581,8 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         "isvisible" => handle_isvisible(cmd, state).await,
         "isenabled" => handle_isenabled(cmd, state).await,
         "ischecked" => handle_ischecked(cmd, state).await,
-        "back" => handle_back(state).await,
-        "forward" => handle_forward(state).await,
+        "back" => handle_history(state, -1).await,
+        "forward" => handle_history(state, 1).await,
         "reload" => handle_reload(state).await,
         "cookies_get" => handle_cookies_get(cmd, state).await,
         "cookies_set" => handle_cookies_set(cmd, state).await,
@@ -7745,10 +7745,14 @@ async fn handle_ischecked(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     Ok(json!({ "checked": checked, "origin": url }))
 }
 
-async fn handle_back(state: &mut DaemonState) -> Result<Value, String> {
+async fn handle_history(state: &mut DaemonState, offset: i64) -> Result<Value, String> {
     if let Some(ref wb) = state.webdriver_backend {
         if state.browser.is_none() {
-            wb.back().await?;
+            if offset < 0 {
+                wb.back().await?;
+            } else {
+                wb.forward().await?;
+            }
             tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
             let url = wb.get_url().await.unwrap_or_default();
             state.ref_map.invalidate_all_documents();
@@ -7757,26 +7761,37 @@ async fn handle_back(state: &mut DaemonState) -> Result<Value, String> {
     }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
-    mgr.evaluate("history.back()", None).await?;
-    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-    let url = mgr.get_url().await.unwrap_or_default();
-    state.ref_map.invalidate_page(&session_id);
-    Ok(json!({ "url": url }))
-}
-
-async fn handle_forward(state: &mut DaemonState) -> Result<Value, String> {
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            wb.forward().await?;
-            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-            let url = wb.get_url().await.unwrap_or_default();
-            state.ref_map.invalidate_all_documents();
-            return Ok(json!({ "url": url }));
+    // A history navigation can dispose of the renderer running Runtime.evaluate
+    // before it returns a result. Chrome's Page commands run outside that renderer.
+    if matches!(state.engine.as_str(), "lightpanda" | "obscura") {
+        let script = if offset < 0 { "history.back()" } else { "history.forward()" };
+        mgr.evaluate(script, None).await?;
+    } else {
+        let history = mgr
+            .client
+            .send_command_no_params("Page.getNavigationHistory", Some(&session_id))
+            .await?;
+        let index = history["currentIndex"]
+            .as_i64()
+            .ok_or("Missing history index")?;
+        let entries = history["entries"]
+            .as_array()
+            .ok_or("Missing history entries")?;
+        if let Some(entry) = index
+            .checked_add(offset)
+            .and_then(|next| usize::try_from(next).ok())
+            .and_then(|next| entries.get(next))
+        {
+            let id = entry["id"].as_i64().ok_or("Missing history entry id")?;
+            mgr.client
+                .send_command(
+                    "Page.navigateToHistoryEntry",
+                    Some(json!({ "entryId": id })),
+                    Some(&session_id),
+                )
+                .await?;
         }
     }
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    mgr.evaluate("history.forward()", None).await?;
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
     let url = mgr.get_url().await.unwrap_or_default();
     state.ref_map.invalidate_page(&session_id);
@@ -16246,6 +16261,60 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    async fn history_commands_survive_the_old_renderer_closing() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let pages = ["https://one.test/", "https://two.test/"];
+            let mut current = 1;
+            let mut navigated = Vec::new();
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let mut reply = json!({ "id": command["id"] });
+                match command["method"].as_str().unwrap() {
+                    "Page.getNavigationHistory" => {
+                        reply["result"] = json!({ "currentIndex": current, "entries": [
+                            { "id": 17, "url": pages[0] }, { "id": 42, "url": pages[1] }
+                        ] });
+                    }
+                    "Page.navigateToHistoryEntry" => {
+                        let entry = command["params"]["entryId"].as_i64().unwrap();
+                        current = match entry {
+                            17 => 0,
+                            42 => 1,
+                            _ => panic!("unexpected entry {entry}"),
+                        };
+                        navigated.push(entry);
+                        reply["result"] = json!({});
+                    }
+                    "Runtime.evaluate" if command["params"]["expression"] == "location.href" => {
+                        reply["result"] = json!({ "result": { "type": "string", "value": pages[current] } });
+                    }
+                    "Runtime.evaluate" => {
+                        reply["error"] = json!({ "code": -32000, "message": "Inspected target navigated or closed" });
+                    }
+                    _ => reply["result"] = json!({}),
+                }
+                socket.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+            navigated
+        });
+
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::connect_cdp_direct(&url).await.unwrap());
+        assert_eq!(handle_history(&mut state, -1).await.unwrap()["url"], "https://one.test/");
+        assert_eq!(handle_history(&mut state, 1).await.unwrap()["url"], "https://two.test/");
+        assert_eq!(handle_history(&mut state, 1).await.unwrap()["url"], "https://two.test/");
+        state.browser.take().unwrap().client.close().await;
+        assert_eq!(server.await.unwrap(), [17, 42]);
+    }
+
+    #[tokio::test]
     #[ignore]
     async fn e2e_failed_wheel_dispatch_preserves_pointer() {
         let mut state = DaemonState::new();
@@ -16814,6 +16883,19 @@ mod tests {
                 "/session/test-session/url",
                 json!({ "value": "https://example.test/first" }),
             ),
+            ("POST /session/test-session/back", json!({ "value": null })),
+            (
+                "/session/test-session/url",
+                json!({ "value": "https://example.test/previous" }),
+            ),
+            (
+                "POST /session/test-session/forward",
+                json!({ "value": null }),
+            ),
+            (
+                "/session/test-session/url",
+                json!({ "value": "https://example.test/first" }),
+            ),
         ])
         .await;
         let mut state = DaemonState::new();
@@ -16838,7 +16920,21 @@ mod tests {
             assert!(state.webdriver_backend.is_some());
         }
 
-        assert_eq!(server.await.unwrap(), 2);
+        for (action, url) in [
+            ("back", "https://example.test/previous"),
+            ("forward", "https://example.test/first"),
+        ] {
+            let response = execute_command(
+                &json!({ "id": action, "action": action, "provider": "safari" }),
+                &mut state,
+            )
+            .await;
+            assert_eq!(response["success"], true, "{response}");
+            assert_eq!(response["data"]["url"], url);
+            assert!(state.browser.is_none());
+        }
+
+        assert_eq!(server.await.unwrap(), 6);
     }
 
     #[tokio::test]
