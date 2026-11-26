@@ -132,6 +132,7 @@ pub(super) async fn do_pages_asked(node: &Arc<Node>, a: &Agent, body: DoBody, pa
 /// What a batch's work holds while its pages are done: each page's url and ask, its answer once heard, what starts the
 /// pages this batch walks, and the batch's own ask, told what is answered so far.
 struct Batch {
+    named: Vec<String>,
     urls: Vec<String>,
     asks: Vec<Arc<asks::Ask>>,
     done: Vec<tokio::sync::watch::Receiver<Option<Result<Value, Failed>>>>,
@@ -195,7 +196,7 @@ impl Batch {
             reply["pending"] = json!(pending);
         }
         // A reply of the pages so far (`still_working`) fits what one answer may carry as the last one does.
-        fit_pages(&mut reply);
+        fit_pages(&mut reply, &self.named);
         reply
     }
 }
@@ -225,7 +226,11 @@ pub(super) async fn do_pages(node: &Arc<Node>, a: &Agent, body: DoBody, pages: V
     let batch_ask = asks::current();
     let bodies = bodies(&body, &pages);
     let (bodies_again, node_again, a_again) = (bodies.clone(), node.clone(), a.clone());
-    let enlisted: Vec<asks::Enlisted> = bodies.iter().map(|b| asks::enlist(&a.name, in_flight(b), || asks::Ask::begin("unbrowse_do"))).collect();
+    let enlisted: Vec<asks::Enlisted> = bodies.iter().map(|b| asks::enlist(&a.name, in_flight(b), || {
+        let ask = asks::Ask::begin("unbrowse_do");
+        ask.keep_fields(b.fields.clone());
+        ask
+    })).collect();
     let mine: Vec<bool> = enlisted.iter().map(|e| e.starter.is_some()).collect();
     let (mut page_asks, mut done, mut starters) = (Vec::new(), Vec::new(), Vec::new());
     for e in enlisted {
@@ -234,6 +239,7 @@ pub(super) async fn do_pages(node: &Arc<Node>, a: &Agent, body: DoBody, pages: V
         starters.push(e.starter);
     }
     let batch = Arc::new(Batch {
+        named: body.fields,
         urls: pages.iter().map(|p| p.url.clone()).collect(),
         asks: page_asks,
         done,
@@ -292,7 +298,7 @@ pub(super) async fn do_pages(node: &Arc<Node>, a: &Agent, body: DoBody, pages: V
     let mut reply = batch.reply(&batch.heard.locked());
     crate::outcome::of_pages(&reply).put(&mut reply);
     // The outcome said, the whole reply is held to `PAGES_BUDGET` once more.
-    fit_pages(&mut reply);
+    fit_pages(&mut reply, &batch.named);
     Ok(reply)
 }
 
@@ -309,7 +315,7 @@ const NOTE_ROOM: usize = 900;
 /// room it leaves goes to the bigger ones, each cut to the same size (its lists to their first records, its texts to
 /// their start). A page cut here says so in its `truncated`, with what was kept of how much and how to get the rest:
 /// asked for alone, a page carries up to `run::REPLY_BUDGET`.
-pub(super) fn fit_pages(reply: &mut Value) {
+pub(super) fn fit_pages(reply: &mut Value, named: &[String]) {
     let pretty = |v: &Value| serde_json::to_string_pretty(v).map(|s| s.len()).unwrap_or(0);
     if pretty(reply) <= PAGES_BUDGET {
         return;
@@ -328,7 +334,7 @@ pub(super) fn fit_pages(reply: &mut Value) {
     for _ in 0..12 {
         let mid = (lo + hi) / 2;
         let mut tried = original.clone();
-        cut_pages(&mut tried, &datas, &sizes, share_of(&sizes.iter().map(|s| s.0).collect::<Vec<_>>(), mid));
+        cut_pages(&mut tried, &datas, &sizes, share_of(&sizes.iter().map(|s| s.0).collect::<Vec<_>>(), mid), named);
         if pretty(&tried) <= PAGES_BUDGET {
             best = Some(tried);
             lo = mid + 1;
@@ -348,7 +354,7 @@ pub(super) fn fit_pages(reply: &mut Value) {
 const CUTS_PER_PAGE: usize = 3;
 
 /// Cuts each page's data that is over `share` (as indented JSON) to it, and says so in the page's `truncated`.
-fn cut_pages(reply: &mut Value, datas: &[Value], sizes: &[(usize, usize)], share: usize) {
+fn cut_pages(reply: &mut Value, datas: &[Value], sizes: &[(usize, usize)], share: usize, named: &[String]) {
     let n = datas.len();
     let Some(pages) = reply["pages"].as_array_mut() else { return };
     for (i, page) in pages.iter_mut().enumerate() {
@@ -358,7 +364,7 @@ fn cut_pages(reply: &mut Value, datas: &[Value], sizes: &[(usize, usize)], share
         }
         // `fit_reply` counts plain JSON: the share in plain bytes, as this data's own indenting stretches it.
         let budget = share * plain / shown.max(1);
-        let (kept, cut) = crate::run::fit_reply(datas[i].clone(), budget, &[]);
+        let (kept, cut) = crate::run::fit_reply(datas[i].clone(), budget, named);
         let Some((kept_bytes, _, mut cuts, _)) = cut else { continue };
         cuts.truncate(CUTS_PER_PAGE);
         let url = page["url"].as_str().unwrap_or_default().to_string();
@@ -448,11 +454,12 @@ impl Walks {
 pub(super) static PAGES: std::sync::LazyLock<std::sync::Mutex<Walks>> = std::sync::LazyLock::new(Default::default);
 
 /// What makes two asks one page's walk: the same goal on the same page, with the same values, for the same session and
-/// the same fields. A late answer goes to the next ask of this key, so an ask with other inputs is another page's.
+/// the same fields and browser policy. A late answer goes to the next ask of this key.
 pub(super) fn in_flight(page: &DoBody) -> String {
     let inputs: std::collections::BTreeMap<&String, &String> = page.inputs.iter().collect();
+    let browser = crate::browsers::Use::parse(&page.browser);
     // The task's budget too: an answer a route over it gave is no answer for a task that can't pay for it.
-    format!("{}\n{}\n{inputs:?}\n{}\n{:?}\n{:?}", page.goal.trim().to_lowercase(), page.url.trim(), page.session, page.fields, page.budget_usdc)
+    format!("{}\n{}\n{inputs:?}\n{}\n{:?}\n{:?}\n{browser:?}", page.goal.trim().to_lowercase(), page.url.trim(), page.session, page.fields, page.budget_usdc)
 }
 
 /// The pages of one site's task. A panic in one ends the task with the rest not run: left marked as walking, each would
@@ -616,7 +623,7 @@ mod fit_tests {
         let small: Vec<Value> = pages.iter().map(|p| p["data"].clone()).collect();
         let mut reply = json!({ "how": "pages", "ms": 34000, "count": { "called": 14 }, "pages": pages, "fields": {} });
         assert!(serde_json::to_string_pretty(&reply).unwrap().len() > 3 * PAGES_BUDGET, "the case is over the budget");
-        fit_pages(&mut reply);
+        fit_pages(&mut reply, &[]);
         let shown = serde_json::to_string_pretty(&reply).unwrap().len();
         assert!(shown <= PAGES_BUDGET, "{shown} over {PAGES_BUDGET}");
         assert!(shown >= PAGES_BUDGET * 3 / 4, "the pages are given the room there is: {shown} of {PAGES_BUDGET}");
@@ -641,7 +648,7 @@ mod fit_tests {
     fn a_reply_that_fits_is_untouched() {
         let mut reply = json!({ "how": "pages", "pages": [page("https://a.example/s?q=x", 5, 100, false)], "fields": {} });
         let before = reply.clone();
-        fit_pages(&mut reply);
+        fit_pages(&mut reply, &[]);
         assert_eq!(reply, before);
     }
 
@@ -651,7 +658,7 @@ mod fit_tests {
         let Ok(path) = std::env::var("UNB_PAGES_REPLY") else { return };
         let mut reply: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let before = serde_json::to_string_pretty(&reply).unwrap().len();
-        fit_pages(&mut reply);
+        fit_pages(&mut reply, &[]);
         let after = serde_json::to_string_pretty(&reply).unwrap();
         println!("{path}: {before} characters before, {} after", after.len());
         for p in reply["pages"].as_array().unwrap() {
