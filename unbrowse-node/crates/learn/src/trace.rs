@@ -298,6 +298,20 @@ impl Exchange {
         header(&self.response_headers, name)
     }
 
+    /// The answering origin, provided it would not disclose an authorization value sent during the read.
+    pub fn response_origin<'a>(&'a self, earlier: impl IntoIterator<Item = &'a Exchange>) -> Option<String> {
+        if !matches!(self.url.scheme(), "http" | "https") {
+            return None;
+        }
+        let origin = self.url.origin().ascii_serialization();
+        let credentials = earlier.into_iter().chain(std::iter::once(self))
+            .flat_map(|exchange| &exchange.request_headers)
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("proxy-authorization"))
+            .flat_map(|(_, line)| [line.as_str(), line.split_once(char::is_whitespace).map_or("", |(_, value)| value.trim())])
+            .filter(|value| !value.is_empty());
+        (!origin_carries_credential(&origin, credentials)).then_some(origin)
+    }
+
     /// Cookies the request sent, in order.
     pub fn cookies(&self) -> Vec<(String, String)> {
         self.request_headers

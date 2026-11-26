@@ -70,6 +70,18 @@ class UnbrowseMemorySkill(unittest.TestCase):
         self.assertEqual(self.cli("remember", request=request)["status"], "unchanged")
         self.assertIn("view has advanced", self.cli("remember", request=stale, succeeds=False)["error"])
 
+    def test_forget_removes_the_views_terms_from_the_database(self):
+        marker = "raretombstonecanary"
+        stored = self.cli("remember", request=answer([issue(7, marker)]))
+        other = answer([issue(8, "Reusable control")])
+        other["view"] = "remaining"
+        self.cli("remember", request=other)
+        db_file = Path(self.tmp.name) / "work.sqlite3"
+        self.assertIn(marker.encode(), db_file.read_bytes())
+        self.cli("forget", "release", stored["observation_id"])
+        self.assertFalse(marker.encode() in db_file.read_bytes(), "a forgotten term still exists on disk")
+        self.assertEqual(self.cli("recall", "Reusable")["views"][0]["view"], "remaining")
+
     def test_remember_recall_and_compare_across_processes(self):
         first = self.cli("remember", request=answer([issue(7, "Workspace chooser loops"), issue("7", "Another issue")]))
         initial = first["observation_id"]

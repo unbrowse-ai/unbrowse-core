@@ -573,6 +573,8 @@ def forget(db, view, expected):
         item = db.execute("SELECT head FROM views WHERE view = ?", (view,)).fetchone()
         require(item is not None and item[0] == expected, "view unavailable or has advanced")
         db.execute("DELETE FROM recall WHERE view = ?", (view,))
+        # FTS5 keeps deleted terms in its segments until they are replaced. Rebuild from the remaining rows.
+        db.execute("INSERT INTO recall(recall) VALUES ('rebuild')")
         db.execute("DELETE FROM graph_links WHERE from_view = ? OR to_view = ?", (view, view))
         db.execute("DELETE FROM observations WHERE view = ?", (view,))
         db.execute("DELETE FROM views WHERE view = ?", (view,))
@@ -625,11 +627,12 @@ def main():
             db.execute("PRAGMA foreign_keys = ON")
             db.execute("PRAGMA secure_delete = ON")
             db.executescript(SCHEMA)
-            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 2:
                 with db:
                     db.execute("""UPDATE graph_links SET rule = json_remove(rule, '$.to.source')
                                   WHERE json_type(rule, '$.to.source') IS NOT NULL""")
-                    db.execute("PRAGMA user_version = 1")
+                    db.execute("INSERT INTO recall(recall) VALUES ('rebuild')")
+                    db.execute("PRAGMA user_version = 2")
             if args.command == "remember":
                 result = remember(db, read_request())
             elif args.command == "link":

@@ -248,7 +248,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     crate::run::served_by_the_browser(&standing, true, began.elapsed().as_millis() as u64, None);
                     let inputs = inputs_for(&standing, &url, body.inputs.clone());
                     let reply = walk_served(&standing, &inputs, &body.fields, &answer.data, began.elapsed().as_millis() as u64);
-                    Ok(with_walk_evidence(reply, &standing, &inputs, &body.inputs, &answer))
+                    Ok(with_walk_evidence(reply, &standing, &inputs, &answer))
                 }
                 None => do_call_fields(node, a, standing.id.clone(), inputs_for(&standing, &url, body.inputs.clone()), body.fields.clone()).await,
             };
@@ -484,7 +484,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     .and_then(|w| learn::walks_answer(&node.walks, w, &route, &inputs))
                     .and_then(|answer| {
                         take_the_walks_answer(&route, &inputs, &body.fields, &answer.data, &ask, ask_began.elapsed().as_millis() as u64)
-                            .map(|reply| with_walk_evidence(reply, &route, &inputs, &body.inputs, &answer))
+                            .map(|reply| with_walk_evidence(reply, &route, &inputs, &answer))
                     });
                 if let Some(r) = from_the_walk {
                     first_call_behind(node, a, &route, &inputs, &body.fields, &url, &subject);
@@ -1922,33 +1922,32 @@ fn packed_value(step: &unbrowse_learn::Step, loc: &unbrowse_learn::Loc, seen: &s
     carries.then(|| match inside { Some(wrap) => wrap.close(&expected), None => expected })
 }
 
-pub(super) fn with_walk_evidence(mut reply: Value, route: &store::Route, inputs: &HashMap<String, String>, explicit: &HashMap<String, String>, answer: &learn::confirm::WalkedAnswer) -> Value {
+pub(super) fn with_walk_evidence(mut reply: Value, route: &store::Route, inputs: &HashMap<String, String>, answer: &learn::confirm::WalkedAnswer) -> Value {
     use unbrowse_learn::Class;
     reply["answer_route_id"] = json!(answer.route_id);
     let (bound, mut ignored) = bind_inputs(route, inputs.clone());
     ignored.extend(unreached(route, &bound));
-    let (explicit, _) = bind_inputs(route, explicit.clone());
     let same_route = answer.route_id == route.id;
-    ignored.extend(explicit.into_iter().filter_map(|(name, value)| {
+    ignored.extend(bound.iter().filter_map(|(name, value)| {
         let sent = same_route && route.graph.steps.iter().zip(&answer.sent).any(|(step, slots)| {
             step.fields.iter().any(|field| {
                 let expected = match &field.class {
-                    Class::Input { name: input, .. } if *input == name => None,
+                    Class::Input { name: input, .. } if input == name => None,
                     Class::Constant { value: seen, .. } | Class::Unconfirmed { value: seen } => {
-                        let Some(expected) = packed_value(step, &field.loc, seen, &name, &bound) else { return false };
+                        let Some(expected) = packed_value(step, &field.loc, seen, name, &bound) else { return false };
                         Some(expected)
                     }
                     _ => return false,
                 };
                 let matches = |slot: &unbrowse_learn::slots::Slot| match expected.as_deref() {
                     Some(expected) => slot.value == expected,
-                    None => slot.value == value || unbrowse_learn::lab::forms::value_in_a_format(&value, &slot.value),
+                    None => &slot.value == value || unbrowse_learn::lab::forms::value_in_a_format(value, &slot.value),
                 };
                 let mut values = slots.iter().filter(|slot| slot.loc == field.loc);
                 values.next().is_some_and(matches) && values.all(matches)
             })
         });
-        (!sent).then_some(name)
+        (!sent).then_some(name).cloned()
     }));
     ignored.sort();
     ignored.dedup();

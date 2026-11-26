@@ -1595,24 +1595,17 @@ const JAR_SECRET_LEN: usize = 12;
 
 /// A captured browser response's origin, when exposing it would expose no session or input value.
 pub(crate) fn observed_walk_origin(route: &store::Route, inputs: &HashMap<String, String>, answer: &crate::learn::confirm::WalkedAnswer) -> Option<String> {
-    let url = &answer.url;
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
+    let origin = answer.answer_origin.as_deref()?;
     let mut secrets = crate::browse::secrets_of(&unbrowse_learn::identity::site_of(&route.site));
     secrets.extend(jar_secrets(&route.graph));
     secrets.extend(route.owners_own().into_iter().filter(|(_, value)| !value.is_empty()).map(|(name, value)| (value, name)));
     secrets.extend(route.inputs.iter().filter(|i| i.secret).filter_map(|i| Some((inputs.get(&i.name)?.clone(), i.name.clone()))));
     let captured = answer.sent.iter().flatten().filter_map(|slot| match &slot.loc {
         unbrowse_learn::Loc::Cookie(_) => Some(slot.value.as_str()),
-        unbrowse_learn::Loc::Header(name) if name == "authorization" || name == "proxy-authorization" => {
-            slot.value.split_once(' ').map(|(_, value)| value).or(Some(slot.value.as_str()))
-        }
         _ => None,
     });
-    let origin = url.origin().ascii_serialization();
     let candidates = secrets.iter().map(|(value, _)| value.as_str()).chain(captured);
-    (!unbrowse_learn::trace::origin_carries_credential(&origin, candidates)).then_some(origin)
+    (!unbrowse_learn::trace::origin_carries_credential(origin, candidates)).then(|| origin.to_string())
 }
 
 /// The values the jar of `graph`'s site holds that a call may send as a session, each with the name the reply shows

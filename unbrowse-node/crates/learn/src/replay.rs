@@ -452,6 +452,8 @@ pub struct HttpReplay {
     pub rungs: Vec<Rung>,
     /// The target's response.
     pub target: Exchange,
+    /// Where the response landed, checked against authorization sent by the chain.
+    pub(crate) answer_origin: Option<String>,
     /// What the run did to the site: the commit marks it read from the route, and how far each got.
     pub ledger: crate::ledger::Ledger,
 }
@@ -1117,7 +1119,8 @@ fn run(
             return Err(ReplayError::ShapeMismatch { expected: expected.clone(), got: got.unwrap_or(Value::Null) });
         }
     }
-    Ok(HttpReplay { steps, rungs, target, ledger: ledger.clone() })
+    let answer_origin = target.response_origin(responses.values());
+    Ok(HttpReplay { steps, rungs, target, answer_origin, ledger: ledger.clone() })
 }
 
 /// Whether the target's answer is the same API's answer: at the top, most of the recorded keys with the same kind
