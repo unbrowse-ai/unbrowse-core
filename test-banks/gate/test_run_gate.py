@@ -1315,9 +1315,11 @@ class RunAgain(Fixture):
             worker.start()
             try:
                 nested = "[" * 2000 + "]" * 2000
+                oversized_integer = "9" * 5000
                 messages = [json.dumps({"id": 1, "method": "initialize"}), "",
                             json.dumps({"method": "notifications/initialized"}), "{malformed",
-                            nested, "[]", json.dumps({"id": 2, "method": "tools/list"})]
+                            nested, oversized_integer, "[]", "{}", '{"method":7}',
+                            json.dumps({"id": 2, "method": "tools/list"})]
                 run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
                                      input="\n".join(messages) + "\n",
                                      text=True, capture_output=True, check=True, timeout=10,
@@ -1328,14 +1330,16 @@ class RunAgain(Fixture):
                 worker.join()
         self.assertEqual(requests, [("/mcp", "Bearer fixture", sid) for sid in (None, "test-session", "test-session")])
         replies = [json.loads(line) for line in run.stdout.splitlines()]
-        self.assertEqual([reply["id"] for reply in replies], [1, None, None, None, 2])
-        try:
-            json.loads(nested)
-        except RecursionError:
-            nested_code = -32700
-        else:
-            nested_code = -32600  # This decoder accepts the JSON array, which is not a request object.
-        self.assertEqual([reply["error"]["code"] for reply in replies[1:-1]], [-32700, nested_code, -32600])
+        self.assertEqual([reply["id"] for reply in replies], [1, None, None, None, None, None, None, 2])
+        expected = [-32700]
+        for value in (nested, oversized_integer):
+            try:
+                json.loads(value)
+            except (ValueError, RecursionError):
+                expected.append(-32700)
+            else:
+                expected.append(-32600)  # This decoder parsed JSON that is not a request object.
+        self.assertEqual([reply["error"]["code"] for reply in replies[1:-1]], expected + [-32600] * 3)
         self.assertEqual(replies[-1]["result"]["tools"], [{"name": "unbrowse_do"}])
 
     def test_historical_mcp_isolates_transport_failures_and_does_not_block_unrelated_requests(self):
