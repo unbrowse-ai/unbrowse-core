@@ -42,7 +42,10 @@ INPUTS = (
     ".github/qa/skill_trigger.py",
     ".github/qa/costs.py",
     ".github/qa/tool_choice.py",
+    ".github/scripts/agent_cli.py",
+    ".github/scripts/subscription_relay.py",
     ".github/tools/claude-cli",
+    ".github/tools/opencode",
     ".github/workflows/qa.yml",
     ".github/workflows/pr-agent-checks.yml",
 )
@@ -57,7 +60,7 @@ def inputs_key(root=HERE.parents[1]):
         if not any(p == wanted or p.startswith(wanted + "/") for p in paths):
             raise RuntimeError(f"{wanted} is not in the commit: the key would leave an input out")
     auth = os.environ.get("AGENT_AUTH") or ""
-    if auth == "chatgpt":
+    if auth.casefold() == "chatgpt":
         listed += "\nagent-auth=chatgpt"
     return "passed-skill-triggers-" + hashlib.sha256(listed.encode()).hexdigest()
 

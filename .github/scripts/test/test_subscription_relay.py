@@ -47,6 +47,8 @@ class SubscriptionRelayTest(unittest.TestCase):
                 self.assertEqual(request('/v1/responses', body, 'wrong')[0], 401)
                 self.assertEqual(request('/v1/responses', dict(body, service_tier='default'))[0], 400)
                 self.assertEqual(request('/v1/responses', dict(body, model='gpt-6.2-astra'))[0], 400)
+                self.assertEqual(request('/v1/responses', dict(body, conversation='foreign'))[0], 400)
+                self.assertEqual(request('/v1/responses', dict(body, tools=[{'type': 'file_search'}]))[0], 400)
                 self.assertEqual(request('/v1/files', body)[0], 404)
                 self.assertEqual(calls, [])
                 status, result = request('/v1/responses', body)
@@ -74,6 +76,9 @@ class SubscriptionRelayTest(unittest.TestCase):
             }}]).encode()
 
         with patch.object(login, 'command', command):
+            login.check()
+            self.assertEqual(calls, ['auth'])
+            calls.clear()
             self.assertEqual(login.bearer(), 'fixture-access')
             self.assertEqual(login.bearer(), 'fixture-access')
         self.assertEqual(calls, ['auth', 'run', 'auth'])

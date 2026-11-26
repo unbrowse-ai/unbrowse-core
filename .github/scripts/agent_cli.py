@@ -402,7 +402,7 @@ def subscription_relay() -> tuple[str, str]:
 
 
 def check_subscription(endpoint: str, key: str) -> None:
-    relay = http.client.HTTPSConnection(urlsplit(endpoint).netloc, timeout=10)
+    relay = http.client.HTTPSConnection(urlsplit(endpoint).netloc, timeout=90)
     try:
         relay.request("GET", "/health", headers={"Authorization": "Bearer " + key})
         if relay.getresponse().status != 204:

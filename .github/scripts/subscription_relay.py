@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import stat
 import subprocess
 import threading
 import time
@@ -53,12 +54,20 @@ class OpenCodeLogin:
         try:
             entries = json.loads(self.command("auth", "export", "openai"))
             grant, = (entry["value"] for entry in entries if entry["active"] and entry["integrationID"] == "openai")
-            if grant["type"] != "oauth" or grant["methodID"] != "chatgpt-token-sharing" or not grant["refresh"]:
+            access, expires = grant["access"], grant["expires"]
+            if (grant["type"] != "oauth" or grant["methodID"] != "chatgpt-token-sharing" or
+                    not grant["refresh"] or not isinstance(access, str) or not access or
+                    not isinstance(expires, int)):
                 raise ValueError
-            self.access = grant["access"]
-            self.expires = grant["expires"] / 1000
+            self.access = access
+            self.expires = expires / 1000
         except (ValueError, TypeError, KeyError):
             raise AuthorizationUnavailable from None
+
+    def check(self) -> None:
+        with self.lock:
+            if not self.access:
+                self.read()
 
     def bearer(self) -> str:
         with self.lock:
@@ -75,6 +84,8 @@ class OpenCodeLogin:
 
 @contextmanager
 def responses(grant: str, body: bytes):
+    # This is the documented Sign in with ChatGPT token-sharing endpoint.
+    # https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference
     upstream = http.client.HTTPSConnection("api.openai.com", timeout=240)
     try:
         upstream.request("POST", "/v1/responses", body, headers={
@@ -90,7 +101,10 @@ def model_body(raw: bytes) -> bytes:
     if (not isinstance(body, dict) or body.get("model") != MODEL or body.get("stream") is not True or
             body.get("service_tier") != "ultrafast" or not isinstance(body.get("reasoning"), dict) or
             body["reasoning"].get("effort") != "high" or body.get("background") or
-            body.get("previous_response_id")):
+            any(body.get(name) for name in ("previous_response_id", "conversation", "prompt"))):
+        raise ValueError
+    tools = body.get("tools", [])
+    if not isinstance(tools, list) or any(not isinstance(tool, dict) or tool.get("type") != "function" for tool in tools):
         raise ValueError
     body["store"] = False
     return json.dumps(body).encode()
@@ -127,7 +141,7 @@ def create_server(address: tuple[str, int], key: str, login: OpenCodeLogin, capa
                 self.status(404)
             else:
                 try:
-                    login.bearer()
+                    login.check()
                 except AuthorizationUnavailable:
                     self.status(503, "reconnect the relay's OpenCode ChatGPT account")
                 else:
@@ -177,6 +191,7 @@ def create_server(address: tuple[str, int], key: str, login: OpenCodeLogin, capa
                     started = True
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
                     self.end_headers()
                     while chunk := answer.read1(65536):
                         self.wfile.write(chunk)
@@ -195,9 +210,16 @@ def main():
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--capacity", required=True, type=int)
     args = parser.parse_args()
+    if args.capacity < 1 or not args.opencode.is_absolute() or not args.state.is_absolute():
+        parser.error("use a positive capacity and absolute paths for OpenCode and its state")
+    state = args.state.stat()
+    key_file = args.key_file.stat()
+    if (not stat.S_ISDIR(state.st_mode) or not stat.S_ISREG(key_file.st_mode) or
+            any(info.st_uid != os.getuid() or info.st_mode & 0o077 for info in (state, key_file))):
+        parser.error("the relay account must own a private state directory and key file")
     key = args.key_file.read_text().strip()
-    if len(key) < 32 or args.capacity < 1 or not args.opencode.is_absolute() or not args.state.is_absolute():
-        parser.error("use a random key, positive capacity, and absolute paths for OpenCode and its state")
+    if len(key) < 32:
+        parser.error("use a randomly generated relay key")
     login = OpenCodeLogin(str(args.opencode), args.state)
     with create_server(("127.0.0.1", args.port), key, login, args.capacity) as server:
         server.serve_forever()
