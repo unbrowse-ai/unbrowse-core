@@ -586,6 +586,23 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertIn({"id": "ultrafast-high", "settings": {"reasoningEffort": "high"},
                            "body": {"service_tier": "ultrafast", "store": False}}, variants)
 
+    def test_a_gated_router_model_is_declared_with_the_router_and_names_its_key(self):
+        # OrcaRouter lists 229 models to a key and 213 to the world: its gated security models are not in the registry
+        # opencode resolves a name against, so the run declares the router and the model. The config names the key's
+        # variable, never the key.
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d, AGENT_MODEL="orcarouter/orca/orcacyber-zero-1.5", ORCAROUTER_API_KEY="sk-orca-test"),
+                      ["-p", "x", "--output-format", "json", "--strict-mcp-config"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(self.argv(d)[self.argv(d).index("-m") + 1], "orcarouter/orca/orcacyber-zero-1.5")
+            routed = json.loads((d / "config.json").read_text())["providers"]["orcarouter"]
+            self.assertEqual(routed["settings"]["baseURL"], "https://api.orcarouter.ai/v1")
+            self.assertEqual(routed["settings"]["apiKey"], "{env:ORCAROUTER_API_KEY}")
+            self.assertIn("orca/orcacyber-zero-1.5", routed["models"])
+            self.assertNotIn("sk-orca-test", (d / "config.json").read_text(), "the config holds the key itself")
+
     def test_chatgpt_uses_only_a_current_plan_oauth_access_grant(self):
         def token(**overrides):
             now = int(time.time())

@@ -33,6 +33,14 @@ FAKE = textwrap.dedent(r'''
         sc = json.loads(os.environ["FAKE_CLIENT"])
         if "This warm task" in prompt and "warm_tool_text" in sc:
             sc["tool_text"] = sc["warm_tool_text"]
+        limit = sc.get("rate_limited_first") or 0
+        if limit:
+            count = os.environ["FAKE_COUNT"]
+            n = int(open(count).read()) if os.path.exists(count) else 0
+            open(count, "w").write(str(n + 1))
+            if n < limit:
+                print("429 Too Many Requests: try again in 1s", file=sys.stderr)
+                sys.exit(1)
         if sc.get("tool_text") is not None:
             say({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1",
                  "name": sc.get("tool", "mcp__unbrowse__unbrowse_do"), "input": {"url": "https://example.com"}}]}})
@@ -118,6 +126,90 @@ class Runner(Fixture):
     def test_no_final_json_is_an_error(self):
         res = self.run_bank({"tool_text": "rows", "final": "I ran out of turns"})
         self.assertEqual(res["u6:t1"]["outcome"], "error")
+
+    def test_a_spent_credential_is_the_runs_infrastructure_not_the_sites_verdict(self):
+        # 26 Nov 2026, run 45750120438: 1,970 tasks filed as "error" whose every ask was the same three words, and the
+        # gate read them as sites the node had failed. The ask never reached a site.
+        with self.assertRaises(SystemExit):
+            self.run_bank({"tool_text": "rows", "final": "opencode: ChatGPT usage limit reached. Check ChatGPT Settings "
+                                                            "→ Usage for details."})
+        res = run_gate.load_results(str(self.out))["u6:t1"]
+        self.assertEqual(res["outcome"], "infra")
+        self.assertTrue(res["fail_reason"].startswith("credential: "), res["fail_reason"])
+
+    def test_a_spent_credential_stops_the_run_instead_of_writing_a_thousand_errors(self):
+        with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
+            self.run_bank({"tool_text": "rows", "final": "Credit balance is too low"}, ids="u6:t1,u6:t2")
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 1, "the run went on behind a dead credential")
+
+    def test_a_dead_key_is_the_runs_infrastructure_and_stops_it(self):
+        # 26 Nov 2026, run 45834815854 (credits route, AGENT_AUTH=key): every client said the same sentence and died in
+        # under a second — "opencode: Reconnect OpenCode Console to continue." — and the run filed twelve task errors.
+        with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
+            self.run_bank({"tool_text": "rows", "final": "opencode: Reconnect OpenCode Console to continue."},
+                          ids="u6:t1,u6:t2")
+        res = run_gate.load_results(str(self.out))["u6:t1"]
+        self.assertEqual(res["outcome"], "infra")
+        self.assertTrue(res["fail_reason"].startswith("credential: "), res["fail_reason"])
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 1, "the run went on behind a dead key")
+
+    def test_a_gate_says_whether_the_client_took_a_check_through_the_node(self):
+        asked = {"trace": [{"tool": "mcp__unbrowse__unbrowse_challenge", "result": '{"asks": true}'}],
+                 "answer": {"status": "gate"}, "final_text": ""}
+        self.assertEqual(run_gate.first_outcome(asked), "set_aside")
+        self.assertTrue(asked["challenged"])
+        gave_up = {"trace": [{"tool": "mcp__unbrowse__unbrowse_do", "result": '{"error":"blocked"}'}],
+                   "answer": {"status": "gate"}, "final_text": ""}
+        self.assertEqual(run_gate.first_outcome(gave_up), "set_aside", "a wall is never a pass, either way")
+        self.assertFalse(gave_up["challenged"])
+
+    def test_a_key_out_of_credits_is_the_runs_infrastructure_too(self):
+        # 26 Nov 2026, the six-site OrcaRouter smoke: four tasks were filed `error` with
+        # "You're out of credits — this request needs $0.16" behind them, and no page was ever opened.
+        for said in ("opencode: You're out of credits — this request needs $0.16. Add credits to keep going",
+                     # And the 1k run at 16:50: 3,841 tasks errored on "Insufficient balance. This request is
+                     # pay-as-you-go ... OpenCode Go covers only requests to the OpenCode Go provider."
+                     "opencode: Insufficient balance. This request is pay-as-you-go, billed to OpenCode Models credits."):
+            with self.subTest(said=said[:40]):
+                self.out.unlink(missing_ok=True)
+                with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
+                    self.run_bank({"tool_text": "rows", "final": said})
+                res = run_gate.load_results(str(self.out))["u6:t1"]
+                self.assertEqual(res["outcome"], "infra")
+                self.assertTrue(res["fail_reason"].startswith("credential: "), res["fail_reason"])
+
+    def test_a_site_saying_401_is_still_the_sites_failure_not_the_credentials(self):
+        # A page's words are in a tool reply; only a client that gave no answer at all is read for a refusal.
+        res = self.run_bank({"tool_text": "401 Unauthorized", "final": "I ran out of turns"})
+        self.assertEqual(res["u6:t1"]["outcome"], "error")
+
+    def test_a_rate_limited_ask_is_waited_out_and_asked_again(self):
+        # A per-minute window is the provider asking for time, not a verdict: the same ask comes back with an answer.
+        os.environ.update(FAKE_COUNT=str(self.log.parent / "count"), GATE_RETRY_BASE_S="0")
+        self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("FAKE_COUNT", "GATE_RETRY_BASE_S")])
+        res = self.run_bank({"tool_text": "rows", "answer": ANSWERED, "rate_limited_first": 1})
+        self.assertEqual(res["u6:t1"]["outcome"], "right")
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 2, "the limited ask was not asked again")
+
+    def test_an_ask_still_rate_limited_after_every_wait_is_rerun_not_errored_or_stopped(self):
+        # Waited out and still limited: `infra` (a rerun retries it), and the next task is still asked — one lane's
+        # congestion is not the next lane's.
+        os.environ.update(FAKE_COUNT=str(self.log.parent / "count"), GATE_RETRY_BASE_S="0", GATE_RETRY_TRIES="2")
+        self.addCleanup(lambda: [os.environ.pop(k, None)
+                                 for k in ("FAKE_COUNT", "GATE_RETRY_BASE_S", "GATE_RETRY_TRIES")])
+        res = self.run_bank({"tool_text": "rows", "rate_limited_first": 99}, ids="u6:t1,u6:t2")
+        self.assertEqual(res["u6:t1"]["outcome"], "infra")
+        self.assertTrue(res["u6:t1"]["fail_reason"].startswith("rate_limited: "), res["u6:t1"]["fail_reason"])
+        self.assertEqual(res["u6:t2"]["outcome"], "infra")
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 4, "the waits or the second task did not run")
+
+    def test_a_spent_usage_window_is_not_waited_for(self):
+        # "usage limit reached" is not a rate limit: no wait brings the window back, so it is asked once.
+        os.environ.update(FAKE_COUNT=str(self.log.parent / "count"), GATE_RETRY_BASE_S="0")
+        self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("FAKE_COUNT", "GATE_RETRY_BASE_S")])
+        with self.assertRaises(SystemExit):
+            self.run_bank({"tool_text": "rows", "final": "opencode: ChatGPT usage limit reached"})
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 1)
 
     def test_a_judge_without_a_verdict_is_rerun_not_scored(self):
         res = self.run_bank({"tool_text": "rows", "answer": ANSWERED}, "I think it is fine")
@@ -926,8 +1018,17 @@ class Phases(unittest.TestCase):
         prompt = " ".join(run_gate.client_argv(A(), task, "mcp.json"))
         self.assertIn('unbrowse_search with an empty query', prompt)
         self.assertIn("unbrowse_call", prompt)
-        self.assertNotIn("unbrowse_challenge", prompt)
         self.assertNotIn("If it offers a browser", prompt)
+
+    def test_a_warm_ask_that_meets_a_check_passes_it_through_the_node_too(self):
+        # The seam cold→warm: the warm ask is told not to open the browser, so a person check on its route had no way
+        # through at all — it could only report a gate. The node's challenge tool is the one tab a warm ask may open.
+        class A:
+            model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
+        prompt = " ".join(run_gate.client_argv(A(), dict(TASK, phase="warm", after="cold"), "mcp.json"))
+        self.assertIn("unbrowse_challenge", prompt)
+        self.assertIn("report a gate only when the node could not pass it", prompt)
+        self.assertIn("only browser step a warm ask may take", prompt)
 
     def test_cold_read_explains_how_to_read_a_snapshot_link(self):
         class A:
@@ -1326,6 +1427,15 @@ class ATakenPort(unittest.TestCase):
         self.assertEqual(self.asked_ports()[0], port)
         self.assertEqual(self.mcp_port(), port)
         self.assertNotIn(7788, self.asked_ports())
+
+    def test_the_mcp_server_is_the_unb_the_job_names(self):
+        # node_ref builds the tag's node and this commit's unb: a tag older than `unb mcp` has no MCP server at all, and
+        # the run then measures nothing (26 Nov 2026: 2,000 tasks off_node).
+        port = self.free_port(4)
+        done = self.start(port, UNB_MCP="/tmp/bench/unb")
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        mcp = json.loads((self.root / "runner" / "n0" / "mcp.json").read_text())
+        self.assertEqual(mcp["mcpServers"]["unbrowse"]["command"], "/tmp/bench/unb")
 
     def test_a_port_a_node_already_answers_on_is_left_and_the_round_starts_beside_it(self):
         port = self.free_port(6)
