@@ -253,6 +253,34 @@ def _opencode_agent_problems(text, kind):
 
 
 class WorkflowSecurityTest(unittest.TestCase):
+    def test_pr_oauth_qa_owns_the_model_job_and_executes_the_build_as_a_guest(self):
+        text = (ROOT / ".github/workflows/pr-oauth-qa.yml").read_text()
+        workflow = yaml.safe_load(text)
+        self.assertEqual(set(_triggers(workflow)), {"workflow_call"})
+        job = workflow["jobs"]["qa"]
+        self.assertEqual(job["runs-on"], "blacksmith-6vcpu-macos-latest")
+        self.assertEqual(job["permissions"], {"actions": "read", "contents": "read", "id-token": "write"})
+        self.assertNotIn("secrets.", text)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job["if"])
+        self.assertIn("github.event.pull_request.draft == false", job["if"])
+        checkout, *steps = job["steps"]
+        self.assertEqual(checkout["with"], {
+            "repository": "${{ job.workflow_repository }}",
+            "ref": "${{ job.workflow_sha }}",
+            "persist-credentials": False,
+        })
+        downloads = [s for s in steps if s.get("uses", "").startswith("actions/download-artifact@")]
+        self.assertEqual({s["with"]["name"] for s in downloads}, {"pr-node-build", "pr-node-sdk"})
+        self.assertTrue(all(s["with"].get("skip-decompress") is True for s in downloads))
+        guest = next(s for s in steps if s.get("id") == "guest")
+        self.assertIn('stage "$archive" "$DIGEST"', guest["run"])
+        self.assertIn('start-qa "$scratch"', guest["run"])
+        self.assertNotIn("OPENCODE_CHATGPT_GITHUB_JOB_TOKEN", guest.get("env", {}))
+        model = [s for s in steps if "OPENCODE_CHATGPT_GITHUB_JOB_TOKEN" in s.get("env", {})]
+        self.assertEqual({s["name"] for s in model}, {"QA", "Run tool choice"})
+        self.assertTrue(all("agent_cli.py" in s["run"] and "--strict-mcp-config" in s["run"]
+                            and "vars.AGENT_AUTH" not in s["run"] for s in model))
+
     def test_no_job_with_id_token_or_a_secret_executes_a_file_from_an_artifact(self):
         workflows = [
             *sorted((ROOT / ".github/workflows").glob("*.y*ml")),

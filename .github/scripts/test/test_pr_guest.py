@@ -6,6 +6,7 @@ import stat
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -119,6 +120,22 @@ class PrGuestTest(unittest.TestCase):
         steps.symlink_to(shots / "hidden", target_is_directory=True)
         with self.assertRaises(OSError):
             guest.read_picture(shots, "steps/check.png")
+
+    def test_actions_archive_accepts_only_the_expected_payload(self):
+        incoming = self.directory / "incoming"
+        incoming.mkdir()
+        blob = incoming / "artifact.zip"
+        output = self.directory / "node-build.tar"
+        with zipfile.ZipFile(blob, "w") as archive:
+            archive.writestr("node-build.tar", b"build bytes")
+        guest.take_artifact(incoming, "node-build.tar", output)
+        self.assertEqual(output.read_bytes(), b"build bytes")
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+        with zipfile.ZipFile(blob, "a") as archive:
+            archive.writestr("../outside", b"unexpected")
+        with self.assertRaisesRegex(ValueError, "contain only"):
+            guest.take_artifact(incoming, "node-build.tar", self.directory / "invalid")
+        self.assertFalse((self.directory / "outside").exists())
 
 
 if __name__ == "__main__":
