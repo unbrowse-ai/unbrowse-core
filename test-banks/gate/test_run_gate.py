@@ -119,6 +119,26 @@ class Runner(Fixture):
         res = self.run_bank({"tool_text": "rows", "final": "I ran out of turns"})
         self.assertEqual(res["u6:t1"]["outcome"], "error")
 
+    def test_a_spent_credential_is_the_runs_infrastructure_not_the_sites_verdict(self):
+        # 26 Nov 2026, run 45750120438: 1,970 tasks filed as "error" whose every ask was the same three words, and the
+        # gate read them as sites the node had failed. The ask never reached a site.
+        with self.assertRaises(SystemExit):
+            self.run_bank({"tool_text": "rows", "final": "opencode: ChatGPT usage limit reached. Check ChatGPT Settings "
+                                                            "→ Usage for details."})
+        res = run_gate.load_results(str(self.out))["u6:t1"]
+        self.assertEqual(res["outcome"], "infra")
+        self.assertTrue(res["fail_reason"].startswith("credential: "), res["fail_reason"])
+
+    def test_a_spent_credential_stops_the_run_instead_of_writing_a_thousand_errors(self):
+        with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
+            self.run_bank({"tool_text": "rows", "final": "Credit balance is too low"}, ids="u6:t1,u6:t2")
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 1, "the run went on behind a dead credential")
+
+    def test_a_site_saying_401_is_still_the_sites_failure_not_the_credentials(self):
+        # A page's words are in a tool reply; only a client that gave no answer at all is read for a refusal.
+        res = self.run_bank({"tool_text": "401 Unauthorized", "final": "I ran out of turns"})
+        self.assertEqual(res["u6:t1"]["outcome"], "error")
+
     def test_a_judge_without_a_verdict_is_rerun_not_scored(self):
         res = self.run_bank({"tool_text": "rows", "answer": ANSWERED}, "I think it is fine")
         self.assertEqual(res["u6:t1"]["outcome"], "infra")
