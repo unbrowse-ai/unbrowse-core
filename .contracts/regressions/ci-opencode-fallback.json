@@ -1,0 +1,12 @@
+{
+  "claim": "A Claude launch failure or a ChatGPT credential or quota refusal before model work falls back to OpenCode. A run that executed a tool is never replayed.",
+  "test": [
+    "python3",
+    "-I",
+    ".github/scripts/test/test_agent_cli.py",
+    "-k",
+    "fallback",
+    "-k",
+    "account_refusal"
+  ]
+}

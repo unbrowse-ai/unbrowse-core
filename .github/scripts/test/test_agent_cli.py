@@ -39,6 +39,14 @@ def run(env: dict, argv: list, cwd: pathlib.Path | None = None) -> subprocess.Co
                           cwd=str(cwd) if cwd else None)
 
 
+def plan_token():
+    now = int(time.time())
+    claims = {"iss": "https://auth.openai.com", "aud": "https://api.openai.com/v1",
+              "scope": "chatgpt.tokens.use.direct", "iat": now, "exp": now + 3600}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"fixture.{payload}.signature"
+
+
 class ClaudeIsTheDefault(unittest.TestCase):
     def test_the_argv_is_handed_to_claude_untouched(self):
         """No AGENT_CLI: the pinned CLI is run with exactly what CI passed, so nothing changes until it is flipped."""
@@ -52,9 +60,18 @@ class ClaudeIsTheDefault(unittest.TestCase):
             self.assertIn('"result":"ok"', got.stdout)
 
     def test_no_cli_at_all_says_so_and_does_not_pretend(self):
-        got = run({"CLAUDE_BIN": "/nonexistent/claude"}, ["-p", "x"])
+        got = run({"CLAUDE_BIN": "/nonexistent/claude", "PATH": "/usr/bin:/bin"}, ["-p", "x"])
         self.assertEqual(got.returncode, 127)
         self.assertIn("is not there", got.stderr)
+
+    def test_opencode_fallback_when_claude_is_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            fake(d, "opencode", """printf '%s\n' '{"type":"text","part":{"text":"ready"}}'""")
+            got = run({"CLAUDE_BIN": str(d / "missing"), "AGENT_CLI": "claude", "AGENT_AUTH": "key",
+                       "PATH": f"{d}:/usr/bin:/bin"}, ["-p", "check", "--output-format", "json"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(json.loads(got.stdout)["result"], "ready")
 
     def _stand_in(self, d: pathlib.Path, name: str, body: str) -> pathlib.Path:
         return fake(d, name, body)
@@ -362,7 +379,8 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             got = run(self.env(d), ["-p", "x", "--output-format", "json", "--mcp-config", str(mcp)], cwd=d)
             self.assertEqual(got.returncode, 0, got.stderr)
             cfg = json.loads((d / "config.json").read_text())
-            self.assertEqual(cfg["mcp"], {"servers": {"unbrowse": {"type": "local", "command": ["/x/unb", "mcp"],
+            self.assertEqual(cfg["mcp"], {"servers": {"unbrowse": {"type": "local",
+                                                                   "command": ["/usr/bin/env", "-u", "OPENCODE_API_KEY", "/x/unb", "mcp"],
                                                                    "environment": {"K": "V"}, "enabled": True}}})
 
     def test_the_stream_carries_the_tool_events_and_the_init_the_readers_need(self):
@@ -473,6 +491,42 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(config["mcp"]["servers"]["node"]["command"],
                              ["/usr/bin/env", "-u", "OPENAI_API_KEY", "unb", "mcp"])
             self.assertEqual(json.loads(result.stdout)["agent_cli"]["model"], "openai/gpt-6.2-sol#ultrafast-high")
+
+    def test_chatgpt_account_refusal_uses_key_without_replaying_work(self):
+        for primary in ("missing grant", "quota", "quota after tool"):
+            with self.subTest(primary=primary), tempfile.TemporaryDirectory() as directory:
+                d = pathlib.Path(directory)
+                fake(d, "opencode", """printf '%s|%s|%s\n' "$OPENAI_API_KEY" "$OPENCODE_API_KEY" "$OPENCODE_CHATGPT_ACCESS_TOKEN" >> attempts
+if [ -n "$OPENAI_API_KEY" ]; then
+    if [ "$FIXTURE_PRIMARY" = 'quota after tool' ]; then
+        printf '%s\n' '{"type":"tool_use","part":{"id":"once","tool":"edit","state":{"output":"done"}}}'
+    fi
+    printf '%s\n' '{"type":"step_start"}' '{"type":"error","error":{"message":"ChatGPT usage limit reached. Check ChatGPT Settings → Usage for details."}}'
+    exit 1
+fi
+[ "$OPENCODE_API_KEY" = console-fixture ] || exit 2
+printf '%s\n' '{"type":"text","part":{"text":"key route answered"}}'
+""")
+                token = "" if primary == "missing grant" else plan_token()
+                env = self.env(d, AGENT_AUTH="chatgpt", AGENT_MODEL="opencode/fixture",
+                               OPENCODE_CHATGPT_ACCESS_TOKEN=token, OPENCODE_CHATGPT_CREDENTIAL_KEY="",
+                               OPENCODE_API_KEY="console-fixture", OPENAI_API_KEY="unused-fixture",
+                               FIXTURE_PRIMARY=primary)
+                got = run(env, ["-p", "check", "--output-format", "stream-json",
+                                "--model", "openai/gpt-6.2-sol#ultrafast-high"], cwd=d)
+                after_tool = primary == "quota after tool"
+                self.assertEqual(got.returncode, int(after_tool), got.stderr)
+                attempts = [token + "||"] if token else []
+                if not after_tool:
+                    attempts.append("|console-fixture|")
+                self.assertEqual((d / "attempts").read_text().splitlines(), attempts)
+                events = [json.loads(line) for line in got.stdout.splitlines()]
+                self.assertEqual(sum(event["type"] == "system" for event in events), 1)
+                self.assertEqual(events[-1]["is_error"], after_tool)
+                if not after_tool:
+                    self.assertEqual(events[-1]["result"], "key route answered")
+                    self.assertEqual(events[-1]["agent_cli"]["model"], "opencode/fixture")
+                    self.assertIn("OpenCode Console", got.stderr)
 
     def test_the_credential_endpoint_returns_an_access_grant_without_following_redirects(self):
         spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
@@ -635,7 +689,7 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
     def test_the_wrapper_is_not_the_claude_cli_it_should_exec(self):
         """The gate bank execs its CLAUDE_BIN for every run, and that may now be this wrapper. In claude mode it must
         fall back to the pinned CLI rather than exec itself forever."""
-        got = run({"CLAUDE_BIN": str(SCRIPT)}, ["-p", "x", "--output-format", "json"])
+        got = run({"CLAUDE_BIN": str(SCRIPT), "PATH": "/usr/bin:/bin"}, ["-p", "x", "--output-format", "json"])
         self.assertEqual(got.returncode, 127, got.stderr)
         self.assertIn("tools/claude-cli", got.stderr, "the pinned CLI is named, not the wrapper")
         self.assertNotIn("RecursionError", got.stderr)
