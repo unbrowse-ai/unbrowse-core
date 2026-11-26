@@ -31,6 +31,8 @@ FAKE = textwrap.dedent(r'''
         print(json.dumps(ev))
     if is_client:
         sc = json.loads(os.environ["FAKE_CLIENT"])
+        if "This warm task" in prompt and "warm_tool_text" in sc:
+            sc["tool_text"] = sc["warm_tool_text"]
         if sc.get("tool_text") is not None:
             say({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1",
                  "name": sc.get("tool", "mcp__unbrowse__unbrowse_do"), "input": {"url": "https://example.com"}}]}})
@@ -265,8 +267,9 @@ class TheCiSteps(Fixture):
 
 class TheBank(unittest.TestCase):
     def test_every_task_has_a_check_the_judge_is_told_in_words(self):
-        tasks = json.loads((HERE / "bank.json").read_text())["tasks"]
-        self.assertEqual(len(tasks), 104)
+        bank = json.loads((HERE / "bank.json").read_text())
+        tasks = bank["tasks"]
+        self.assertEqual(len(tasks), bank["count"])
         for t in tasks:
             words = run_gate.describe_check(t["check"])
             self.assertFalse(words.startswith(t["check"].split(":")[0] + ":"), (t["id"], words))
@@ -276,6 +279,18 @@ class TheBank(unittest.TestCase):
         sl = json.loads((HERE / "slice.json").read_text())
         self.assertTrue(set(sl["ids"]) <= ids)
         self.assertEqual(set(sl["reference"]["verdicts"]), set(sl["ids"]))
+
+    def test_the_booking_pair_starts_at_the_native_hotel_results(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        tasks = {t["id"]: t for t in json.loads((HERE / "bank.json").read_text())["tasks"]}
+        for suffix, city in (("", "Tokyo"), ("#warm", "Osaka")):
+            task = tasks["phases:booking.com" + suffix]
+            start = urlsplit(task["url"])
+            self.assertEqual(start.path, "/searchresults.html")
+            query = parse_qs(start.query)
+            self.assertEqual(query.get("ss"), [city])
+            self.assertEqual(query.get("nflt"), ["ht_id=204"])
 
     def test_the_slice_runs_the_criteria_sites(self):
         # Lewis, 18 Nov 2026: staging is fast, browserless and complete "on sites like lazada carousell and
@@ -459,6 +474,16 @@ def call(tool, result, is_error=False):
 
 
 class JudgeEvidence(unittest.TestCase):
+    def test_a_long_trace_keeps_the_middle_rows_of_the_final_site_read(self):
+        rows = "Earlier service\n" * 240 + "26 November departure 9:45 PM, departure estimated\n" + "Later service\n" * 200
+        read = call("unbrowse_do", json.dumps({"how":"learned", "result":{"ok":True,"data":{"text":rows}}}))
+        trace = [call("unbrowse_do", "earlier page " * 500) for _ in range(16)]
+        trace.extend([read, call("unbrowse_browse", "tab closed")])
+        evidence = run_gate.judge_evidence(trace)
+        self.assertIn("26 November departure 9:45 PM, departure estimated", evidence)
+        self.assertIn("tab closed", evidence)
+        self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_a_long_trace_keeps_the_browser_action_without_its_typed_input(self):
         # Staging recovery QA 45772995736: the judge could not identify the browser action in a long trace.
         trace = [{"tool": "mcp__unbrowse__unbrowse_do", "result": "page " * 1600} for _ in range(17)]
@@ -495,9 +520,34 @@ class Phases(unittest.TestCase):
     """Cold, warm and authed (Lewis, 25 Nov 2026): a warm twin runs after its cold task on the node that learned it,
     is judged against the cold answer, and fails when anything but the learned route answered it."""
 
+    def test_a_completed_cold_browser_read_is_closed_for_learning(self):
+        self.assertIn('do: ["close"]', run_gate.COLD_RULES)
+        self.assertIn("after you have collected the evidence", run_gate.COLD_RULES)
+        self.assertNotIn('do: ["close"]', run_gate.WARM_RULES)
+
     def test_a_warm_ask_the_route_answered_is_not_browsed(self):
         said = '{"how":"called","route":{"id":"r1"},"result":{"ok":true,"browser":false,"data":[1]}}'
         self.assertEqual(run_gate.warm_browser([call("unbrowse_do", said)]), "")
+
+    def test_a_collected_warm_ask_is_scored_by_its_answer(self):
+        started = call("unbrowse_do", '{"how":"working","ask":"ask_1"}')
+        called = call("unbrowse_do", '{"how":"called","result":{"browser":false}}')
+        learned = call("unbrowse_do", '{"how":"learned","result":{"browser":true}}')
+        self.assertEqual(run_gate.warm_browser([started, called]), "")
+        self.assertIn("how=learned", run_gate.warm_browser([started, learned]))
+
+    def test_a_warm_direct_call_that_uses_the_browser_is_browsed(self):
+        self.assertIn("browser: true", run_gate.warm_browser(
+            [call("unbrowse_call", '{"ok":true,"browser":true}')]))
+        failed = dict(call("unbrowse_call", '{"ok":false,"browser":true}'), is_error=True)
+        self.assertIn("browser: true", run_gate.warm_browser([failed]))
+        self.assertIn("browser snapshot", run_gate.warm_browser([call("unbrowse_observe", '{"elements":[]}')]))
+
+    def test_site_fields_cannot_supply_the_nodes_browser_metadata(self):
+        reply = {"ok": True, "browser": False, "data": {"browser": True, "how": "browse"}}
+        self.assertEqual(run_gate.warm_browser([call("unbrowse_call", json.dumps(reply))]), "")
+        goal_reply = {"how": "called", "result": reply}
+        self.assertEqual(run_gate.warm_browser([call("unbrowse_do", json.dumps(goal_reply))]), "")
 
     def test_a_warm_ask_learned_walked_or_driven_again_is_browsed(self):
         learned = '{"how":"learned","route":{"id":"r2"},"result":{"ok":true,"browser":true}}'
@@ -505,25 +555,26 @@ class Phases(unittest.TestCase):
         self.assertIn("how=learned", run_gate.warm_browser([call("unbrowse_do", learned)]))
         self.assertIn("how=browse", run_gate.warm_browser([call("unbrowse_do", browse)]))
         self.assertIn("unbrowse_browse", run_gate.warm_browser([call("unbrowse_browse", '{"output":"done"}')]))
+        self.assertIn("browser challenge", run_gate.warm_browser([call("unbrowse_challenge", '{"title":"check"}')]))
         self.assertIn("browser: true", run_gate.warm_browser([call("unbrowse_do", '{"how":"called","result":{"browser":true}}')]))
 
     def test_a_long_warm_reply_that_used_the_browser_is_still_browsed(self):
-        # A fresh verifier of #935, 25 Nov 2026: the trace keeps 4000 characters of a reply and the node writes `browser`
+        # A fresh verifier of #935, 25 Nov 2026: the trace keeps a prefix of a reply and the node writes `browser`
         # last, so a warm reply the size of booking.com's (about 6 KB) that used the browser was scored right.
-        data = [{"name": f"Hotel {i}", "price": "¥12,000", "link": f"https://example.com/h/{i}"} for i in range(120)]
+        data = [{"name": f"Hotel {i}", "price": "¥12,000", "link": f"https://example.com/h/{i}"} for i in range(180)]
         reply = json.dumps({"how": "called", "route": {"id": "r1"}, "result": {"ok": True, "data": data, "browser": True}})
         self.assertGreater(len(reply), 6000)
         self.assertLess(reply.index('"browser"'), len(reply))
-        self.assertGreater(reply.index('"browser"'), 4000, "the fixture puts `browser` past the trace's cut")
+        self.assertGreater(reply.index('"browser"'), run_gate.TRACE_RESULT_LIMIT, "the fixture puts `browser` past the trace's cut")
         stream = [json.dumps({"type": "assistant", "message": {"content": [
                       {"type": "tool_use", "id": "t1", "name": "mcp__unbrowse__unbrowse_do", "input": {}}]}}),
                   json.dumps({"type": "user", "message": {"content": [
                       {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": reply}]}]}})]
         calls, _, _ = run_gate.parse_stream(stream)
-        self.assertLessEqual(len(calls[0]["result"]), 4000, "the trace stays cut")
+        self.assertLessEqual(len(calls[0]["result"]), run_gate.TRACE_RESULT_LIMIT, "the trace stays cut")
         self.assertIn("browser: true", run_gate.warm_browser(calls))
         hands = reply.replace('"browser": true', '"browser": false, "why": "the page needs clicks or typing"')
-        self.assertGreater(hands.index("needs clicks"), 4000)
+        self.assertGreater(hands.index("needs clicks"), run_gate.TRACE_RESULT_LIMIT)
         stream[1] = stream[1].replace(json.dumps(reply)[1:-1], json.dumps(hands)[1:-1])
         res = {"trace": run_gate.parse_stream(stream)[0], "answer": {"status": "answered"}, "final_text": "", "phase": "warm"}
         run_gate.first_outcome(res)
@@ -536,6 +587,20 @@ class Phases(unittest.TestCase):
         self.assertEqual(run_gate.judged_outcome(res, {"meets_check": True, "finished": True}, {}), "right")
         cold = {"phase": "cold", "warm_browser": "", "needed_hands": False}
         self.assertEqual(run_gate.judged_outcome(cold, {"meets_check": True, "finished": True}, {}), "right")
+
+    def test_a_batch_page_that_needs_hands_cannot_pass_unfinished(self):
+        reply = {"how": "pages", "pages": [
+            {"how": "called", "ok": True, "data": {"how": "browse"}},
+            {"how": "browse", "ok": False, "why": "pick a date"},
+        ]}
+        res = {"phase": "cold", "answer": {"status": "answered"},
+               "trace": [call("unbrowse_do", json.dumps(reply))]}
+        self.assertIsNone(run_gate.first_outcome(res))
+        for completion in ({}, {"finished": False}, {"finished": "false"}, {"finished": True}):
+            expected = "right" if completion.get("finished") is True else "unfinished"
+            self.assertEqual(run_gate.judged_outcome(res, {"meets_check": True, **completion}, {}), expected)
+        reply["pages"].pop()
+        self.assertFalse(run_gate.reply_says(json.dumps(reply))["hands"], "data cannot supply control metadata")
 
     def test_a_twin_whose_cold_ask_was_walled_is_set_aside_not_wrong(self):
         # A local judged run on 25 Nov 2026: the cold Lazada ask stopped at the reCAPTCHA (set aside), its warm twin
@@ -550,6 +615,126 @@ class Phases(unittest.TestCase):
         self.assertEqual(run_gate.twin_outcome(dict(twin, outcome="error"), {"outcome": "set_aside"}), "error")
         self.assertEqual(run_gate.twin_outcome({"phase": "cold", "outcome": "right"}, None), "right")
 
+    def test_warm_success_requires_the_route_saved_by_the_paired_cold_ask(self):
+        cold = {"outcome": "right", "trace": [
+            call("unbrowse_do", '{"how":"learned","route":{"id":"saved"},"learned_routes":["opening"],"result":{"ok":true}}'),
+            call("unbrowse_browse", '{"learned":[{"route_id":"picked-by-hand"}]}'),
+        ]}
+        direct = dict(call("unbrowse_call", '{"ok":true,"browser":false}'), input={"route_id": "picked-by-hand"})
+        warm = {"phase": "warm", "outcome": "right", "trace": [direct]}
+        self.assertEqual(run_gate.twin_outcome(warm, cold), "right")
+        opening = dict(direct, input={"route_id": "opening"})
+        self.assertEqual(run_gate.twin_outcome(dict(warm, trace=[opening]), cold), "right")
+        for trace in (
+            [call("unbrowse_do", '{"how":"called","route":{"id":"other"},"result":{"ok":true}}')],
+            [dict(direct, input={"route_id": "other"})],
+            [dict(call("unbrowse_call", '{"ok":true,"browser":false,"route_id":"other","replaced":"saved"}'), input={"route_id": "saved"})],
+            [call("unbrowse_do", '{"how":"called","route":{"id":"saved"},"result":{"ok":true,"route_id":"other"}}')],
+            [call("unbrowse_do", '{"how":"working","ask":"ask_1"}')],
+        ):
+            self.assertEqual(run_gate.twin_outcome(dict(warm, trace=trace), cold), "honest_fail")
+
+    def test_a_browserless_warm_pair_requires_exactly_one_measured_cold_launch(self):
+        cold = {"outcome": "right", "trace": [
+            call("unbrowse_do", '{"how":"learned","route":{"id":"saved"},"result":{"ok":true}}'),
+        ]}
+        warm = {"phase": "warm", "outcome": "right", "trace": [
+            call("unbrowse_do", '{"how":"called","route":{"id":"saved"},"result":{"ok":true,"browser":false}}'),
+        ]}
+        for count in (None, 0, 2):
+            result = dict(warm)
+            self.assertEqual(run_gate.twin_outcome(result, dict(cold, chrome_launches=count)), "honest_fail")
+            self.assertIn("expected one Chrome launch", result["fail_reason"])
+        self.assertEqual(run_gate.twin_outcome(warm, dict(cold, chrome_launches=1)), "right")
+
+    def test_a_verified_empty_replay_counts_as_evidence_for_its_saved_route(self):
+        cold = {"outcome": "right", "chrome_launches": 1, "trace": [
+            call("unbrowse_browse", '{"learned":[{"route_id":"saved"}]}'),
+        ]}
+        goal = {"how": "called", "outcome": "answered_empty", "route": {"id": "saved"},
+                "result": {"ok": False, "data": None, "error": "the site has nothing for this value"}}
+        direct = {"outcome": "answered_empty", "ok": False, "browser": False, "route_id": "saved"}
+        for tool, reply in (("unbrowse_do", goal), ("unbrowse_call", direct)):
+            warm = {"phase": "warm", "outcome": "right", "trace": [call(tool, json.dumps(reply))]}
+            self.assertEqual(run_gate.twin_outcome(warm, cold), "right", tool)
+            warm["trace"] = [call(tool, json.dumps(dict(reply, outcome="gone")))]
+            self.assertEqual(run_gate.twin_outcome(warm, cold), "honest_fail", tool)
+        goal["route"]["id"] = "different"
+        warm = {"phase": "warm", "outcome": "right", "trace": [call("unbrowse_do", json.dumps(goal))]}
+        self.assertEqual(run_gate.twin_outcome(warm, cold), "honest_fail")
+
+    def test_collect_reads_each_cold_asks_chrome_launch_count(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        with TemporaryDirectory() as directory:
+            top = Path(directory)
+            round_dir = top / "round-0"
+            round_dir.mkdir()
+            for slot, evidence in enumerate(("1\n", "0\n", "1\n2\n", None)):
+                stem = round_dir / f"{slot:03}"
+                row = {"id": str(slot), "phase": "cold", "outcome": "right", "wall_s": 1,
+                       "tool_calls": 1, "needed_hands": False, "meta": {}}
+                stem.with_suffix(".res.json").write_text(json.dumps(row))
+                if evidence is not None:
+                    stem.with_suffix(".chrome-launches.txt").write_text(evidence)
+            out = top / "results.jsonl"
+            run_gate.cmd_collect(SimpleNamespace(dir=directory, out=str(out), require_cold_browser=True))
+            counts = [json.loads(line)["chrome_launches"] for line in out.read_text().splitlines()]
+            self.assertEqual(counts, [1, 0, None, None])
+
+    def test_the_slice_refuses_a_warm_wave_with_launches_or_missing_evidence(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        with TemporaryDirectory() as directory:
+            warm = Path(directory) / "round-0" / "warm"
+            warm.mkdir(parents=True)
+            report = warm / "chrome-launches.txt"
+            results = Path(directory) / "results.jsonl"
+            results.write_text("")
+            options = SimpleNamespace(dir=directory, results=str(results))
+            self.assertEqual(run_gate.cmd_browser_verdict(options), 1)
+            report.write_text("1\n")
+            self.assertEqual(run_gate.cmd_browser_verdict(options), 1)
+            report.write_text("0\n")
+            self.assertEqual(run_gate.cmd_browser_verdict(options), 0)
+
+    def test_the_slice_refuses_extra_cold_launches_independently_of_warm_verdict(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            warm = root / "round-0" / "warm"
+            warm.mkdir(parents=True)
+            (warm / "chrome-launches.txt").write_text("0\n")
+            results = root / "results.jsonl"
+            options = SimpleNamespace(dir=directory, results=str(results))
+            twin = {"id": "w", "after": "c", "phase": "warm", "outcome": "honest_fail"}
+            for count, status in ((None, 1), (0, 1), (2, 1), (1, 0)):
+                cold = {"id": "c", "phase": "cold", "outcome": "right", "chrome_launches": count}
+                results.write_text("\n".join(json.dumps(row) for row in (cold, twin)))
+                self.assertEqual(run_gate.cmd_browser_verdict(options), status, count)
+            (warm / "chrome-launches.txt").unlink()
+            warm.rmdir()
+            self.assertEqual(run_gate.cmd_browser_verdict(options), 1, "historical results do not prove zero launches")
+
+    def test_an_auth_task_the_judge_marks_unfinished_does_not_pass(self):
+        res = {"phase": "authed", "answer": ANSWERED, "trace": [call("unbrowse_browse", '{"output":"created"}')]}
+        self.assertIsNone(run_gate.first_outcome(res))
+        self.assertTrue(res["needed_hands"])
+        for completion in ({}, {"finished": False}, {"finished": "false"}, {"finished": True}):
+            said = "```json\n" + json.dumps({"meets_check": True, **completion}) + "\n```"
+            trace = [json.dumps({"type": "result", "result": said})]
+            expected = "right" if completion.get("finished") is True else "unfinished"
+            self.assertEqual(run_gate.judged_outcome(res, *run_gate.read_verdict(trace)), expected)
+
+    def test_the_authenticated_client_reads_values_on_the_signed_in_page(self):
+        self.assertIn('do: ["get", "value", "<ref>"]', run_gate.PROMPT_AUTHED)
+        self.assertIn("after the signup or login", run_gate.PROMPT_AUTHED)
+
     def test_collect_reads_a_twin_against_its_cold_asks_final_outcome(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
@@ -563,7 +748,7 @@ class Phases(unittest.TestCase):
             open(os.path.join(d, "judge", "round-0-warm-000.out"), "w").write(
                 json.dumps({"type": "result", "result": '```json\n{"meets_check": false, "finished": true, "why": "point 1 fails"}\n```'}) + "\n")
             out = os.path.join(d, "results.jsonl")
-            run_gate.cmd_collect(type("A", (), {"dir": d, "out": out})())
+            run_gate.cmd_collect(type("A", (), {"dir": d, "out": out, "require_cold_browser": False})())
             got = {r["id"]: r["outcome"] for r in map(json.loads, open(out))}
             self.assertEqual(got, {"c": "set_aside", "c#warm": "set_aside"})
 
@@ -585,6 +770,57 @@ class Phases(unittest.TestCase):
         self.assertIsNone(run_gate.first_outcome(res), "judged, not filed as an honest failure")
         res["check"] = "count>=5:x"
         self.assertEqual(run_gate.first_outcome(res), "honest_fail")
+
+    def test_a_blocked_no_results_request_is_an_honest_failure(self):
+        pending = call("unbrowse_do", '{"how":"working","outcome":"still_working","ask":"ask_1"}')
+        res = {"answer": {"status": "failed", "answer": "I could not determine whether the site found anything"},
+               "check": "none:unknown", "phase": "warm",
+               "trace": [pending, call("unbrowse_do", '{"outcome":"browser_declined"}', is_error=True)], "final_text": ""}
+        self.assertEqual(run_gate.first_outcome(res), "honest_fail")
+
+    def test_the_judge_gets_the_initial_result_and_the_complete_final_read(self):
+        first = call("unbrowse_do", "opening result contains all ten patents")
+        middle = [call("unbrowse_browse", "intermediate result") for _ in range(9)]
+        last = call("unbrowse_browse", "x" * 2200 + " signed-in account balance")
+        res = {"trace": [first, *middle, last], "answer": ANSWERED, "needed_hands": True}
+        prompt = run_gate.judge_prompt(TASK, res)
+        self.assertIn("opening result contains all ten patents", prompt)
+        self.assertIn("signed-in account balance", prompt)
+
+    def test_the_judge_receives_the_fifth_record_of_a_long_route_reply(self):
+        events = [{"title": f"Festival result {i}", "artists": [{"url": "https://example.com/artist/" + "x" * 125}] * 5,
+                   "dates": {"startDate": "2027-04-11T01:30:00Z"}, "venue": {"name": "The festival grounds"},
+                   "url": f"https://example.com/event/{i}"} for i in range(1, 21)]
+        reply = json.dumps({"how": "learned", "result": {"ok": True, "data": {"events": events}, "browser": True}})
+        self.assertGreater(reply.index("Festival result 5"), 4000)
+        stream = [json.dumps({"type": "assistant", "message": {"content": [
+                      {"type": "tool_use", "id": "t1", "name": "mcp__unbrowse__unbrowse_do", "input": {}}]}}),
+                  json.dumps({"type": "user", "message": {"content": [
+                      {"type": "tool_result", "tool_use_id": "t1", "content": reply}]}})]
+        trace, _, _ = run_gate.parse_stream(stream)
+        prompt = run_gate.judge_prompt(TASK, {"trace": trace, "answer": ANSWERED, "needed_hands": False})
+        self.assertIn("Festival result 5", prompt)
+        self.assertIn("https://example.com/event/5", prompt)
+        self.assertIn("https://example.com/event/20", prompt, "the last records remain available as evidence too")
+        self.assertLessEqual(len(trace[0]["result"]), run_gate.TRACE_RESULT_LIMIT)
+
+    def test_the_judge_gets_evidence_from_a_middle_tool_reply(self):
+        trace = [call("unbrowse_browse", f"tool reply {i} " + "x" * 8000) for i in range(5)]
+        trace[2]["result"] = "signed-in account balance" + "y" * 8000
+        prompt = run_gate.judge_prompt(TASK, {"trace": trace, "answer": ANSWERED, "needed_hands": True})
+        self.assertIn("signed-in account balance", prompt)
+        self.assertLess(prompt.index("tool reply 1"), prompt.index("signed-in account balance"))
+        self.assertLess(prompt.index("signed-in account balance"), prompt.index("tool reply 3"))
+
+    def test_the_judge_sees_the_action_and_can_use_a_later_direct_read(self):
+        action = call("unbrowse_browse", "The click changed nothing")
+        action["input"] = {"do": ["click", "@private-reference"]}
+        read = call("unbrowse_do", '{"how":"called","result":{"ok":true,"data":{"rate":"12%"}}}')
+        prompt = run_gate.judge_prompt(TASK, {"trace": [action, read], "answer": ANSWERED, "needed_hands": True})
+        self.assertIn("unbrowse_browse (click): The click changed nothing", prompt)
+        self.assertNotIn("@private-reference", prompt)
+        self.assertIn("A successful direct read of an allowed source can finish the task", prompt)
+        self.assertIn("12%", prompt)
 
     def test_a_twin_runs_in_its_cold_tasks_round_and_brings_it_back(self):
         with tempfile.TemporaryDirectory() as d:
@@ -609,6 +845,31 @@ class Phases(unittest.TestCase):
             self.assertIn("000.task.json", warm, "the twin sits in its cold task's round, in the warm wave")
             self.assertEqual(list(run_gate._folders(str(pathlib.Path(d, "runs")))), ["round-0", "round-1", twin_round + "/warm"] if twin_round == "round-1" else ["round-0", "round-0/warm", "round-1"])
 
+    def test_the_slice_pairs_open_one_cold_browser_session_before_warm_replay(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as d:
+            folder = pathlib.Path(d)
+            tasks = [dict(TASK, id="alone"), dict(TASK, id="paired"), dict(TASK, id="warm", phase="warm", after="paired")]
+            bank = folder / "bank.json"
+            manifest = folder / "slice.json"
+            bank.write_text(json.dumps({"tasks": tasks}))
+            manifest.write_text(json.dumps({"ids": [t["id"] for t in tasks]}))
+            runs = folder / "runs"
+            args = SimpleNamespace(bank=str(bank), slice=str(manifest), out=str(folder / "out.jsonl"), ids=None, dir=str(runs),
+                                   per=4, mcp=["m0"], model="sonnet", judge_model="sonnet", max_steps=25,
+                                   max_turns=40, claude="claude")
+            run_gate.cmd_prepare(args)
+            round_dir = runs / "round-0"
+            alone = (round_dir / "000.args").read_text()
+            paired = (round_dir / "001.args").read_text()
+            warm = (round_dir / "warm/000.args").read_text()
+            self.assertIn('do: ["open", "<Start page>"]', paired)
+            self.assertIn('do: ["close"]', paired)
+            self.assertNotIn("one-call path", paired)
+            self.assertIn("one-call path", alone)
+            self.assertIn('browser: "never"', warm)
+
     def test_an_authed_task_is_told_it_may_sign_up_and_no_other_is(self):
         class A:
             model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
@@ -617,6 +878,40 @@ class Phases(unittest.TestCase):
         self.assertTrue(any("vault:new:" in a for a in authed))
         self.assertFalse(any("vault:new:" in a for a in plain))
         self.assertTrue(any("Never log in, create accounts" in a for a in plain))
+
+    def test_each_authenticated_client_gets_a_unique_synthetic_account(self):
+        class A:
+            model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
+        task = dict(TASK, phase="authed")
+        clients = [" ".join(run_gate.client_argv(A(), task, "mcp.json")) for _ in range(2)]
+        accounts = [re.findall(r"\b([a-z][a-z0-9]+)@mailinator\.com", prompt) for prompt in clients]
+        self.assertTrue(all(len(a) == 1 for a in accounts), accounts)
+        self.assertNotEqual(accounts[0], accounts[1])
+        for names in accounts:
+            self.assertLessEqual(len(names[0]), 20, "the username must fit older practice forms")
+            self.assertRegex(names[0], r"[0-9a-f]{16}$")
+
+    def test_a_created_account_gets_time_for_the_signed_in_check(self):
+        class A:
+            model = "sonnet"; max_steps = 25; max_turns = 40; judge_model = "sonnet"; claude = "claude"
+        auth = " ".join(run_gate.client_argv(A(), dict(TASK, phase="authed"), "mcp.json"))
+        plain = " ".join(run_gate.client_argv(A(), TASK, "mcp.json"))
+        self.assertIn("After the site confirms account creation, use up to five extra calls", auth)
+        self.assertIn("Use those calls only to dismiss a visible interstitial and read the signed-in result", auth)
+        self.assertNotIn("five extra calls", plain)
+
+    def test_the_warm_client_is_told_to_replay_the_full_task_without_a_browser(self):
+        class A:
+            model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
+        cold = " ".join(run_gate.client_argv(A(), TASK, "mcp.json"))
+        warm = " ".join(run_gate.client_argv(A(), dict(TASK, phase="warm"), "mcp.json"))
+        self.assertIn("full Task text as goal", cold)
+        self.assertIn("full Task text as goal", warm)
+        self.assertIn('browser: "never"', warm)
+        self.assertIn("collect the same ask", warm)
+        self.assertIn("unbrowse_search with an empty query", warm)
+        self.assertNotIn("If it offers a browser", warm)
+        self.assertNotIn('browser: "never"', cold)
 
     def test_a_warm_direct_call_reports_browser_fallback(self):
         call = {"tool": "mcp__unbrowse__unbrowse_call", "result": '{"ok":true,"browser":true}'}
@@ -754,11 +1049,13 @@ class TheBench(Fixture):
 
     def test_a_warm_answer_that_used_the_browser_fails(self):
         answered = dict(ANSWERED, answer="5 results", items=["a", "b", "c"])
-        res = self.bench_run({"tool_text": '{"how":"learned","result":{"ok":true,"browser":true}}', "answer": answered})
+        cold = '{"how":"learned","route":{"id":"saved"},"result":{"ok":true,"browser":true}}'
+        warm = '{"how":"called","route":{"id":"saved"},"result":{"ok":true,"browser":false}}'
+        res = self.bench_run({"tool_text": cold, "answer": answered})
         self.assertEqual(res["top1k:cloudflare.com"]["outcome"], "right")
         self.assertEqual(res["top1k:cloudflare.com#warm"]["outcome"], "warm_browsed")
         self.out.unlink()
-        res = self.bench_run({"tool_text": '{"how":"called","result":{"ok":true,"browser":false}}', "answer": answered})
+        res = self.bench_run({"tool_text": cold, "warm_tool_text": warm, "answer": answered})
         self.assertEqual(res["top1k:cloudflare.com#warm"]["outcome"], "right")
 
     def test_a_warm_read_is_judged_as_the_same_read_again_not_a_new_value(self):
@@ -772,7 +1069,9 @@ class TheBench(Fixture):
         self.assertIn("with a different value", run_gate.judge_prompt(search, res, {"task_text": "t", "answer": ANSWERED}))
 
     def test_each_result_records_what_its_client_and_its_judge_cost(self):
-        res = self.bench_run({"tool_text": '{"how":"called"}', "answer": ANSWERED})
+        res = self.bench_run({"tool_text": '{"how":"learned","route":{"id":"saved"},"result":{"ok":true}}',
+                              "warm_tool_text": '{"how":"called","route":{"id":"saved"},"result":{"ok":true}}',
+                              "answer": ANSWERED})
         for r in res.values():
             self.assertEqual((r["cost"]["client_usd"], r["cost"]["judge_usd"]), (0.01, 0.001))
             self.assertIsNotNone(r["cost"]["client_s"])
@@ -1082,7 +1381,7 @@ class ATakenPort(unittest.TestCase):
         self.assertFalse((self.root / "runner" / "n0" / "mcp.json").exists())
 
     def test_the_slice_starts_through_the_same_script(self):
-        text = (HERE.parents[1] / ".github" / "workflows" / "pr-agent-checks.yml").read_text()
+        text = (HERE.parents[1] / ".github" / "workflows" / "pr-oauth-qa.yml").read_text()
         start = text.split("name: Start the scratch nodes and write the clients' runs", 1)[1]
         start = start.split("name: The clients", 1)[0]
         self.assertIn('start-rounds.sh "$GATE/runs" n 17810', start)

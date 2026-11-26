@@ -260,18 +260,38 @@ jobs:
               1200 "$CLAUDE_BIN" "$1" < /dev/null > "${1%.args}.out" 2> "${1%.args}.err" \
               || echo "::warning::the client on $1 exited $?: its result reads what it left"
           }
+          chrome_count() {
+            [ -n "$port" ] || return 0
+            python3 -I "$PR_GUEST_LAUNCHER" gate-launch-count "$PR_GUEST" "$port" || true
+          }
+          record_launches() {
+            local after count=missing
+            after=$(chrome_count)
+            if [[ "$1" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]] && [ "$after" -ge "$1" ]; then
+              count=$((after - $1))
+            fi
+            echo "$count" > "$2"
+          }
           for round in "$GATE/runs"/round-*; do
             [ -d "$round" ] || continue
             (
-              for f in "$round"/*.args; do one "$f"; done
+              number=${round##*-}
+              port=
+              portfile="$RUNNER_TEMP/n$number/port"
+              if [ -f "$portfile" ]; then port=$(cat "$portfile"); fi
+              for f in "$round"/*.args; do
+                before=$(chrome_count)
+                one "$f"
+                record_launches "$before" "${f%.args}.chrome-launches.txt"
+              done
               if [ -d "$round/warm" ]; then
+                before=$(chrome_count)
                 for f in "$round"/warm/*.args; do one "$f" & done
                 wait
+                record_launches "$before" "$round/warm/chrome-launches.txt"
               fi
-              number=${round##*-}
-              portfile="$RUNNER_TEMP/n$number/port"
-              if [ -f "$portfile" ]; then
-                python3 -I "$PR_GUEST_LAUNCHER" stop-gate "$PR_GUEST" "$(cat "$portfile")" || true
+              if [ -n "$port" ]; then
+                python3 -I "$PR_GUEST_LAUNCHER" stop-gate "$PR_GUEST" "$port" || true
               fi
               echo "round $number done"
             ) &
@@ -298,11 +318,21 @@ jobs:
         run: |
           driver=test-banks/gate/run_gate.py
           bank=test-banks/gate/slice.json
-          python3 -I "$driver" collect --dir "$GATE/runs" --out "$GATE/results.jsonl"
+          mkdir -p "$GATE/node-xray"
+          for round in "$GATE/runs"/round-*; do
+            portfile="$RUNNER_TEMP/n${round##*-}/port"
+            [ -f "$portfile" ] || continue
+            log="$GATE/${round##*/}.log"
+            if python3 -I "$PR_GUEST_LAUNCHER" copy-node-log "$PR_GUEST" "$log" --gate-port "$(cat "$portfile")"; then
+              awk '/^eye /' "$log" > "$GATE/node-xray/${round##*/}.log"
+            fi
+          done
+          python3 -I "$driver" collect --require-cold-browser --dir "$GATE/runs" --out "$GATE/results.jsonl"
           python3 -I "$driver" score --out "$GATE/results.jsonl" --slice "$bank" --md "$GATE/score.md" > /dev/null
           status=0
           python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$GATE/results.jsonl" \
             --slice "$bank" --md "$GATE/verdict.md" || status=$?
+          python3 -I "$driver" browser-verdict --dir "$GATE/runs" --results "$GATE/results.jsonl" >> "$GATE/verdict.md" || status=$?
           { echo "### Gate bank (slice), tree \`$TREE\`"; cat "$GATE/verdict.md"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
           [ "$status" = 0 ] && echo "GATE_OK scope=slice tree=${TREE:0:12}"
           exit "$status"
@@ -316,6 +346,7 @@ jobs:
             ${{ runner.temp }}/gate/results.jsonl
             ${{ runner.temp }}/gate/score.md
             ${{ runner.temp }}/gate/verdict.md
+            ${{ runner.temp }}/gate/node-xray/*.log
       - if: failure() && steps.gate.outputs.scratch != ''
         name: Collect gate node logs
         run: |

@@ -27,6 +27,17 @@ class PROAuthProvenance(unittest.TestCase):
         self.assertIn("if: steps.inputs.outputs.staging_pass == 'true'", steps[lookup])
         self.assertIn("key: ${{ steps.inputs.outputs.key }}", steps[lookup])
 
+    def test_the_pinned_gate_keeps_the_cold_and_warm_browser_requirements(self):
+        workflow = Path(__file__).resolve().parents[1] / "workflows" / "pr-oauth-qa.yml"
+        steps = jobs(workflow.read_text())["slice"]["steps"]
+        clients = next(step for step in steps if "name: The clients" in step)
+        verdict = next(step for step in steps if "name: The gate's verdict" in step)
+        self.assertIn("gate-launch-count", clients)
+        self.assertIn('"${f%.args}.chrome-launches.txt"', clients)
+        self.assertIn('"$round/warm/chrome-launches.txt"', clients)
+        self.assertIn("collect --require-cold-browser", verdict)
+        self.assertIn("browser-verdict", verdict)
+
     def test_a_successful_pinned_pr_run_does_not_stand_in_for_staging_qa(self):
         workflow = Path(__file__).resolve().parents[1] / "workflows" / "pr-oauth-qa.yml"
         upload = next(line.strip() for line in workflow.read_text().splitlines()
