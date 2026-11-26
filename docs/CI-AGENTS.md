@@ -47,9 +47,10 @@ Nothing else is needed: no Claude organization, no GitHub App, no `/install-gith
 
 ## ChatGPT subscription for CI
 
-Pull request browser QA and the task gate use native Codex with GPT-6.2 Sol, High reasoning, and Ultrafast.
+Pull request browser QA, skill-trigger trials, and the task gate use native Codex with GPT-6.2 Sol, High reasoning, and Ultrafast.
 The existing credential broker supplies the short-lived grant to the Codex process. Codex gets only the MCP
 tools named for the job. Browser QA returns a verdict for its assigned checks and the job writes the reports.
+Skill-trigger trials open the installed skill through a dedicated tool and key their results by runner.
 If Codex cannot start or stops before model work, the wrapper retries through OpenCode.
 
 For model steps that use the repository runner switch, `AGENT_AUTH=chatgpt` selects GPT-6.2 Sol, High reasoning,

@@ -100,6 +100,13 @@ class Key(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             skill_trigger.inputs_key(repo.root)
 
+    def test_codex_skill_selection_has_its_own_cache_key(self):
+        repo = Repo()
+        with patch.dict(os.environ, {"AGENT_CLI": "opencode"}):
+            opencode = skill_trigger.inputs_key(repo.root)
+        with patch.dict(os.environ, {"AGENT_CLI": "codex"}):
+            self.assertNotEqual(skill_trigger.inputs_key(repo.root), opencode)
+
     def test_every_input_is_in_this_repository_and_what_the_script_imports_is_an_input(self):
         self.assertRegex(skill_trigger.inputs_key(), r"^passed-skill-triggers-[0-9a-f]{64}$")
         source = (ROOT / ".github/qa/skill_trigger.py").read_text()

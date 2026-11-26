@@ -34,6 +34,7 @@ from tool_choice import events, records, tools_called
 
 HERE = Path(__file__).resolve().parent
 OTHER = ("WebFetch", "WebSearch")
+SKILL_OPENERS = ("Skill", "mcp__ci_skills__open_skill")
 # What a skill-trigger verdict depends on, besides the model: the skills, the queries, this script and what it imports,
 # the locked CLI the sessions run in, and the two workflows that hold the sessions' command line and flags.
 INPUTS = (
@@ -61,6 +62,8 @@ def inputs_key(root=HERE.parents[1]):
     auth = os.environ.get("AGENT_AUTH") or ""
     if auth.casefold() == "chatgpt":
         listed += "\nagent-auth=chatgpt"
+    if (os.environ.get("AGENT_CLI") or "").casefold() == "codex":
+        listed += "\nagent-cli=codex"
     return "passed-skill-triggers-" + hashlib.sha256(listed.encode()).hexdigest()
 
 
@@ -71,7 +74,7 @@ def skills_opened(lines):
         if event.get("type") != "assistant":
             continue
         for block in (event.get("message") or {}).get("content") or []:
-            if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "Skill":
+            if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") in SKILL_OPENERS:
                 given = block.get("input") or {}
                 name = str(given.get("skill") or given.get("command") or given.get("name") or "")
                 opened.append(name.lstrip("/").split(":")[-1])
@@ -81,21 +84,21 @@ def skills_opened(lines):
 def had_skills(lines):
     for event in events(lines):
         if event.get("type") == "system" and event.get("subtype") == "init":
-            return "Skill" in (event.get("tools") or [])
+            return any(name in SKILL_OPENERS for name in event.get("tools") or [])
     return False
 
 
 def judge(task, lines, ours):
     called = tools_called(lines)
     opened = skills_opened(lines)
-    first = next((t for t in called if t == "Skill" or t in OTHER), None)
+    first = next((t for t in called if t in SKILL_OPENERS or t in OTHER), None)
     first_skill = opened[0] if opened else None
     if task["wants"] == "none":
         mine = [s for s in opened if s in ours]
         ok, why = not mine, "opened no skill of ours" if not mine else f"opened {mine[0]} for a task no skill is for"
     elif first is None:
         ok, why = False, "opened no skill and used no web tool"
-    elif first != "Skill":
+    elif first not in SKILL_OPENERS:
         ok, why = False, f"reached for {first} first"
     else:
         ok, why = first_skill == task["wants"], f"opened {first_skill} first"
@@ -131,6 +134,42 @@ def report(result):
     return "\n".join(out) + "\n"
 
 
+def serve_skills(directory, incoming, outgoing):
+    """Expose the installed skills without granting the agent a filesystem or shell tool."""
+    root = directory.resolve()
+    installed = {path.parent.name: path.read_text(encoding="utf-8") for path in sorted(root.glob("*/SKILL.md"))
+                 if path.is_file() and path.resolve().is_relative_to(root)}
+    catalog = []
+    for name, body in installed.items():
+        metadata = body.split("---", 2)[1] if body.startswith("---\n") and body.count("---") >= 2 else ""
+        description = next((line.partition(":")[2].strip() for line in metadata.splitlines()
+                            if line.startswith("description:")), "")
+        catalog.append(f"{name}: {description}")
+    opener = {"name": "open_skill", "description": "Open one installed skill when useful to the request.\n" +
+              "\n".join(catalog), "inputSchema": {"type": "object", "required": ["skill"],
+              "properties": {"skill": {"type": "string", "enum": list(installed)}}, "additionalProperties": False}}
+    for line in incoming:
+        request = json.loads(line)
+        if "id" not in request:
+            continue
+        method = request.get("method")
+        params = request.get("params") or {}
+        if method == "initialize":
+            result = {"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "ci_skills", "version": "1"}}
+        elif method == "tools/list":
+            result = {"tools": [opener]}
+        elif method == "tools/call" and params.get("name") == "open_skill":
+            skill = (params.get("arguments") or {}).get("skill")
+            body = installed.get(skill) if isinstance(skill, str) else None
+            result = {"content": [{"type": "text", "text": body or "This skill is not installed."}],
+                      "isError": body is None}
+        else:
+            result = {}
+        response = {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        print(json.dumps(response), file=outgoing, flush=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--evals", type=Path, default=HERE / "skill-evals.json")
@@ -140,7 +179,11 @@ def main(argv=None):
     mode.add_argument("--plan", type=Path, help="write the sessions to run, one JSON line each")
     mode.add_argument("--score", type=Path, help="the folder of session records to score")
     mode.add_argument("--key", action="store_true", help="print the name a pass of these inputs is kept under")
+    mode.add_argument("--serve", action="store_true", help="serve the installed skills over stdio MCP")
     args = parser.parse_args(argv)
+    if args.serve:
+        serve_skills(args.skills, sys.stdin, sys.stdout)
+        return 0
     if args.key:
         print(inputs_key())
         return 0

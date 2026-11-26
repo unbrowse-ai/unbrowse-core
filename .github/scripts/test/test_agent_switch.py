@@ -60,15 +60,16 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 asking += 1
                 where = f"{path.name}: job {job}, step {step.get('name')!r}"
                 self.assertIn("AGENT_CLI", env, f"{where} asks the model without AGENT_CLI: the wrapper would run claude")
-                native_qa = path.name == "pr-agent-checks.yml" and (job, step.get("name")) == ("qa", "QA")
+                native_qa = path.name == "pr-agent-checks.yml" and (job, step.get("name")) in {
+                    ("qa", "QA"), ("skills", "Run skill trigger sessions")}
                 self.assertEqual(env["AGENT_CLI"], "codex" if native_qa else "${{ vars.AGENT_CLI }}", where)
                 self.assertIn("AGENT_MODEL", env, where)
                 self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, where)
         self.assertGreater(asking, 0, "no workflow asks through the wrapper any more; say why, not silence")
 
-    def test_pr_qa_and_gate_use_native_codex_with_scoped_fallback(self):
+    def test_pr_qa_skills_and_gate_use_native_codex_with_scoped_fallback(self):
         workflow = yaml.safe_load((WORKFLOWS / "pr-agent-checks.yml").read_text())
-        names = {("qa", "QA"), ("slice", "The clients"), ("slice", "The judges")}
+        names = {("qa", "QA"), ("skills", "Run skill trigger sessions"), ("slice", "The clients"), ("slice", "The judges")}
         for job, step, env in steps_of(workflow):
             entry = (job, step.get("name"))
             if entry not in names:
@@ -79,7 +80,7 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                              "${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}", entry)
             self.assertEqual(step["env"]["OPENCODE_API_KEY"], "${{ secrets.OPENCODE_API_KEY }}", entry)
         self.assertFalse(names)
-        for job in ("qa", "slice"):
+        for job in ("qa", "skills", "slice"):
             self.assertTrue(any("@openai/codex@0.172.0" in step.get("run", "")
                                 for step in workflow["jobs"][job]["steps"]), job)
 
