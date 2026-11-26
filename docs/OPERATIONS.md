@@ -87,7 +87,8 @@ place. On the owner's Mac, `NOTARY_PROFILE` names a profile `xcrun notarytool st
 
 ## 2. Cutting a release
 
-[`release.yml`](../.github/workflows/release.yml) releases three refs, each to its own place (the branches are in
+[`release.yml`](../.github/workflows/release.yml) publishes from the approved tree in `unbrowse-ai/unbrowse`.
+Core keeps signed and verified build artifacts in Actions. The public repo publishes three kinds of refs (see
 [CONTRIBUTING.md](../CONTRIBUTING.md), "Branches and releases"):
 
 | Ref | When | Version | Goes to |
@@ -101,13 +102,15 @@ run has a version npm hasn't seen. A tag releases only from a commit on `main` w
 ships is what pre-production ran. No release is below 13.0.0, because npm already has `unbrowse@12.5.0`. A prerelease's
 programs (the dmgs among them) are its run's artifacts; only a tag makes a GitHub release.
 
-So to ship a release:
+To ship from the public release repository:
 
 1. Set the repository variables (§1) for the network the release is for.
 2. Raise [`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (now `13.0.0`) in a change on the release branch if
    older nodes must leave the network: it goes into the signed manifest and, once stable runs that version, into the
    update targets as `min_version` (below).
-3. Squash-merge the pull request from `release/X.Y` into `main`, then tag its commit and push the tag:
+3. After promotion approval, sync the approved core tree through the public mirror's pull request, applying
+   `.github/public-tree-exclude` as described below. In a checkout of `unbrowse-ai/unbrowse`, squash-merge the
+   `release/X.Y` pull request into `main`, then tag its commit and push the tag:
 
    ```sh
    git fetch origin && git tag vX.Y.Z origin/main && git push origin vX.Y.Z
@@ -154,8 +157,8 @@ its score still reads. `gate-1k.yml` itself starts by hand only once it is on ma
 branch's files); gate-bank.yml is there already. Cost, from the 20-site pilot (run 45550694686): $0.166 a task with its
 judge, so about $330 a run of 2,000 before reruns (extrapolated, not measured at 2,000).
 
-To release a ref again (a new run, so a new prerelease number), run it by hand on that ref:
-`gh workflow run release.yml --repo unbrowse-ai/unbrowse-core --ref release/X.Y`.
+To publish an already approved public release branch again (a new run and a new prerelease number), dispatch the
+workflow in the public repository with `gh workflow run release.yml --repo unbrowse-ai/unbrowse --ref release/X.Y`.
 
 A pull request that changes the release workflow or its scripts gets a dry run: everything is built and packed, and
 nothing is published.
@@ -190,8 +193,9 @@ checks still govern publication. npm can attest a public repository, so the publ
 Linux packages, and the site, the README and the SDKs link the names that stay (`releases/latest/download/…`), so a
 download link never names a build that stops being the newest one. There is no second, installer-only family of
 releases to keep in step with it, and no draft to publish by hand: a branch that needs the installers proven before a
-tag runs `release.yml` with `dry_run` on its release branch (`gh workflow run release.yml --ref release/X.Y -f
-dry_run=true`), which packs them, installs all three on fresh machines, and publishes nothing.
+tag runs `release.yml` with `dry_run` on the public release branch (`gh workflow run release.yml --repo
+unbrowse-ai/unbrowse --ref release/X.Y -f dry_run=true`). It packs them, installs all three on fresh machines,
+and publishes nothing.
 
 **Every published file is the one its job made.** The job that makes a file records its SHA-256 as a job output, which
 no later job can change (`artifact-hashes.py record-files`): `platforms` records each program archive, disk image and
@@ -927,7 +931,7 @@ Read from the live services on 30 October 2026.
   `release`, and keep `--provenance` enabled. Browser downloads by the node are authenticated through the signed
   targets metadata and npm tarball integrity; npm postinstall no longer downloads a GitHub release binary. There is
   no PyPI publication job: wheels are attached to the GitHub release only. Before adding one, create a PyPI Trusted
-  Publisher with owner `unbrowse-ai`, repository `unbrowse-core`, workflow `release.yml`, environment `release`, and
+  Publisher with owner `unbrowse-ai`, repository `unbrowse`, workflow `release.yml`, environment `release`, and
   grant that job `id-token: write`; do not add a PyPI registry token.
 - **v13.4.2 was never published.** Its run built every platform, then `gh release create` got HTTP 500; the latest
   release is v13.4.1.
