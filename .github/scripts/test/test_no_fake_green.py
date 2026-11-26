@@ -558,8 +558,13 @@ class ARegressionIsBisected(unittest.TestCase):
         self.assertIn("regression_bisect.py verdict", steps)
         self.assertIn("regression_bisect.py comment", steps)
         self.assertNotIn("continue-on-error", json.dumps(bisect["jobs"]["verdict"]["steps"][-1]))
-        runner = workflow("qa-runner.yml")["on"]["workflow_call"]["inputs"]
-        self.assertLessEqual({"ref", "ids", "tasks"}, set(runner))
+        runner = workflow("qa-runner.yml")["on"]["workflow_call"]
+        self.assertLessEqual({"ref", "ids", "tasks"}, set(runner["inputs"]))
+        grant = {"OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY"}
+        self.assertLessEqual(grant, set(watch["jobs"]["bisect"]["secrets"]))
+        self.assertLessEqual(grant, set(bisect["on"]["workflow_call"]["secrets"]))
+        self.assertLessEqual(grant, set(bisect["jobs"]["judge"]["secrets"]))
+        self.assertLessEqual(grant, set(runner["secrets"]))
 
 
 if __name__ == "__main__":
