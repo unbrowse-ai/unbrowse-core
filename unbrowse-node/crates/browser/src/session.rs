@@ -380,6 +380,7 @@ mod tests {
         let call = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": "ans", "type": "Fetch", "documentURL": PAGE, "request": {"url": format!("https://shop.example/api/search?q=router&client_url={}", PAGE.replace(':', "%3A").replace('/', "%2F").replace('?', "%3F").replace('=', "%3D"))}}});
         answer.note(&call, PAGE, &asked, ready + ms(50));
         assert!(answer.holds(std::time::Duration::ZERO, ready + ms(800), &Waits::default()), "on its way: waited for");
+        assert_eq!(browse_move(&answer, ready, Some(nudged), 1, nudged + QUIET), Move::Wait, "a pending same-site call can answer even when it sends the page address");
         answer.note(&serde_json::json!({"method": "Network.loadingFinished", "params": {"requestId": "ans", "encodedDataLength": 40_000}}), PAGE, &asked, ready + ms(700));
         assert_eq!(browse_move(&answer, ready, None, 0, ready + ms(900)), Move::Wait, "acting on its data");
         // A nudge that set off a call: the page read on, the walk goes on.
@@ -425,6 +426,24 @@ mod tests {
         request["params"]["request"]["url"] = "https://search.example.net/v2/list?q=geospatial".into();
         open.note(&request, page, &asked_of(page), ready);
         assert_eq!(browse_move(&open, ready, Some(nudged), 1, nudged + QUIET), Move::Wait);
+    }
+
+    #[test]
+    fn a_pending_fetch_on_a_sibling_site_host_is_still_first_party() {
+        let ready = tokio::time::Instant::now();
+        let nudged = ready + NUDGE_EVERY;
+        let move_for = |page: &str, endpoint: &str| {
+            let mut open = Open::default();
+            let request = serde_json::json!({
+                "method": "Network.requestWillBeSent",
+                "params": {"requestId": "list", "type": "Fetch", "documentURL": page,
+                           "request": {"url": endpoint, "postData": "{\"op\":\"18a\"}"}}
+            });
+            open.note(&request, page, &asked_of(page), ready);
+            browse_move(&open, ready, Some(nudged), 1, nudged + QUIET)
+        };
+        assert_eq!(move_for("https://www.store.example.com/feed", "https://api.store.example.com/rpc"), Move::Wait);
+        assert_eq!(move_for("https://one.github.io/feed", "https://two.github.io/rpc"), Move::End);
     }
 
     /// What the browser's own pages ask for (its new-tab page's bar: a call and a script that never come back) never
@@ -1974,7 +1993,8 @@ impl Open {
             // waited for while it is on its way, as any call, but sending it is not the page reading on, and an answer
             // to it that carries nothing (`REPORT_ANSWER`) has the page acting on nothing.
             "Network.requestWillBeSent" if reports(v, page) => {
-                self.calls.insert(id.clone(), false);
+                let url = v.pointer("/params/request/url").and_then(|u| u.as_str()).unwrap_or_default();
+                self.calls.insert(id.clone(), shares_site(page, url));
                 self.reporting.insert(id);
             }
             "Network.requestWillBeSent" => {
@@ -2008,10 +2028,7 @@ impl Open {
                 if carries_what_was_asked(&sent, asked) && !reports_the_page(&sent, page) {
                     self.asking.insert(id.clone());
                 }
-                let related = url::Url::parse(page).ok().zip(url::Url::parse(url).ok()).is_some_and(|(page, call)| {
-                    page.host_str().zip(call.host_str()).is_some_and(|(page, call)| sent_to(page, call) || sent_to(call, page))
-                });
-                self.calls.insert(id, related);
+                self.calls.insert(id, shares_site(page, url));
             }
             Some("Script") if v.pointer("/params/request/url").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("http")) => {
                 self.scripts.insert(id);
@@ -2028,7 +2045,7 @@ impl Open {
     }
 
     /// Whether a nudge made at `nudged` left the page doing nothing: it sent nothing since, in any context, and nothing
-    /// it asked is still open or just answered. A pending call to the page's own host can still bring its data. A
+    /// it asked is still open or just answered. A pending call to the page's site can still bring its data. A
     /// request to an unrelated host needs evidence that it carries the question or that its answer has begun.
     fn did_nothing_since(&self, nudged: tokio::time::Instant, now: tokio::time::Instant) -> bool {
         let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
@@ -2046,6 +2063,13 @@ impl Open {
         let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
         ((!self.asking.is_empty() || acting) && past < waits.asking) || (!self.scripts.is_empty() && past < waits.scripts) || (!self.calls.is_empty() && past < waits.in_flight)
     }
+}
+
+fn shares_site(page: &str, call: &str) -> bool {
+    let (Ok(page), Ok(call)) = (url::Url::parse(page), url::Url::parse(call)) else { return false };
+    let Some((page, call)) = page.host_str().zip(call.host_str()) else { return false };
+    let (page, call) = (page.trim_end_matches('.'), call.trim_end_matches('.'));
+    page == call || psl::domain_str(page).zip(psl::domain_str(call)).is_some_and(|(page, call)| page == call)
 }
 
 /// Whether a request event is a data call (XHR, fetch) that reports the walked page (`reports_the_page`): it sends the
