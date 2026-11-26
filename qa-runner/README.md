@@ -14,7 +14,8 @@ a runner. Dispatch from staging and select a commit already in its history.
 - From another workflow (`workflow_call`, inputs `ref`, `ids`, `tasks: runner|bank`): the regression bisect
   (`qa-bisect.yml`, started by `regression-watch.yml` when a bank on staging goes red) judges each commit of a range
   this way using the canonical gate task in `test-banks/gate/bank.json`. A warm task starts with its cold prerequisite
-  on the same scratch node and must replay the route that cold task kept. By hand:
+  on the same scratch node and must replay the route that cold task kept. The runner measures the slice's one cold
+  Chrome launch and zero warm launches. By hand:
   `gh workflow run qa-bisect.yml -f task=<id> -f good=<sha> -f bad=<sha>`.
 - Results: the run's summary (a table per task) and the artifact `qa-runner-<sha>` (`results.jsonl`, `report.md`,
   `summary.json`, each scratch node's own `nN-node.log` for `xray_pick`, the clients' streams `runs/round-*/*.out`). The job is red unless every task is right.

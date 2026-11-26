@@ -135,6 +135,7 @@ def _args(a):
 
 def cmd_prepare(a):
     args = _args(a)
+    args.browser_pairs = a.browser_pairs
     if a.ids:
         selected = load_tasks(a.tasks, a.ids)
         needed = {task.get("after") or task["id"] for task in selected}
@@ -148,8 +149,17 @@ def cmd_judges(a):
 
 def cmd_collect(a):
     tasks = {t["id"]: t for t in load_tasks(a.tasks)}
+    cold_launches = {}
     with open(a.out, "a") as f:
-        for res, stem in rg.collected(a.dir):
+        for res, stem in rg.collected(a.dir, require_cold_browser=a.browser_pairs):
+            if a.browser_pairs and res.get("phase") == "cold":
+                cold_launches[res["id"]] = res.get("chrome_launches")
+            if a.browser_pairs and res.get("phase") == "warm" and res["outcome"] not in ("infra", "error", "set_aside"):
+                launches = rg._chrome_launches(os.path.join(os.path.dirname(stem), "chrome-launches.txt"))
+                if launches is None or cold_launches.get(res.get("after")) is None:
+                    res.update(outcome="infra", fail_reason="the paired Chrome launch evidence is missing")
+                elif launches and res["outcome"] == "right":
+                    res.update(outcome="warm_browsed", fail_reason=f"warm wave launched Chrome {launches} time(s)")
             finish(res, tasks[res["id"]], rg._read_lines(stem + ".out"))
             f.write(json.dumps(res) + "\n")
     return 0
@@ -399,6 +409,8 @@ def main(argv=None):
     rp.add_argument("--build")
     for p in (lo, pr, jd, co, rp):
         p.add_argument("--tasks", default=TASKS)
+    for p in (pr, co):
+        p.add_argument("--browser-pairs", action="store_true", help="apply the slice's Chrome launch rules to paired tasks")
     for p in (lo, pr, rp):
         p.add_argument("--ids")
     for p in (lo, pr, jd):
