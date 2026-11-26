@@ -30,7 +30,7 @@ fn a_shop_walk(id: &str) -> (Walks, String, usize, usize) {
     let search = seen("GET", "https://shop.example/api/search?q=lamp", &serde_json::json!({ "results": records }).to_string(), false);
     let trace = Trace { exchanges: vec![page, suggest, search], inputs: Vec::new() };
     let walks = Walks::default();
-    walks.0.locked().insert(id.to_string(), Walk { url: url.clone(), trace, probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
+    walks.0.locked().insert(id.to_string(), Walk { url: url.clone(), trace: trace.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
     (walks, url, 1, 2)
 }
 
@@ -41,7 +41,7 @@ fn a_walk_of(host: &str, id: &str) -> (Walks, String, usize, usize) {
     {
         let mut guard = walks.0.locked();
         let w = guard.get_mut(id).unwrap();
-        for e in &mut w.trace.exchanges {
+        for e in &mut std::sync::Arc::make_mut(&mut w.trace).exchanges {
             e.url = url::Url::parse(&e.url.as_str().replace("shop.example", host)).unwrap();
         }
         w.url = url.clone();
@@ -115,7 +115,7 @@ fn a_walks_answer_is_its_own_call_read_as_the_route_reads_it() {
     let route = keep_candidate(&walks, "w1", strong, "search shop items", "You").unwrap();
     let given = HashMap::from([("q".to_string(), "lamp".to_string())]);
     let answer = walks_answer(&walks, "w1", &route, &given).expect("the walk made the call");
-    assert_eq!(things_in(&answer), 8, "{answer}");
+    assert_eq!(things_in(&answer.data), 8, "{}", answer.data);
     assert!(walks_answer(&walks, "w2", &route, &given).is_none());
 }
 
@@ -130,7 +130,7 @@ fn a_walks_text_is_its_sites_answers_and_the_scripts_it_ran() {
     let ads = seen("GET", "https://ads.other.example/bid", "tracking", false);
     {
         let mut guard = walks.0.locked();
-        guard.get_mut("w1").unwrap().trace.exchanges.extend([script, ads]);
+        std::sync::Arc::make_mut(&mut guard.get_mut("w1").unwrap().trace).exchanges.extend([script, ads]);
     }
     let text = walked_text(&walks, "w1", &site_of("lamps-f.example"));
     assert!(text.contains("Desk lamp model 3") && text.contains("var a = '/api/lamps';"), "{text}");
@@ -310,7 +310,7 @@ fn browsing_read_from_a_place_in_its_log_skips_what_is_before_it() {
 
 fn walks_of(id: &str, url: &str, exchanges: Vec<Exchange>) -> Walks {
     let walks = Walks::default();
-    walks.0.locked().insert(id.to_string(), Walk { url: url.to_string(), trace: Trace { exchanges, inputs: Vec::new() }, probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
+    walks.0.locked().insert(id.to_string(), Walk { url: url.to_string(), trace: Trace { exchanges, inputs: Vec::new() }.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
     walks
 }
 
