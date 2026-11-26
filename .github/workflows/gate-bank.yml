@@ -75,6 +75,9 @@ on:
         required: false
       ANTHROPIC_API_KEY:
         required: false
+      # A gated router's model (OrcaRouter's OrcaCyber) is not in the public registry: the run declares it from this key.
+      ORCAROUTER_API_KEY:
+        required: false
       CLAUDE_CODE_OAUTH_TOKEN:
         required: false
       CLAUDE_CODE_OAUTH_TOKEN_2:
@@ -110,6 +113,10 @@ on:
         default: ""
       node_ref:
         description: "top1k: build the node from this ref (a release tag) with this commit's bench: the floor's run"
+        type: string
+        default: ""
+      model:
+        description: "the model to ask (provider/model), when it is not the repository's AGENT_MODEL"
         type: string
         default: ""
 
@@ -214,6 +221,9 @@ jobs:
       # Every run execs CLAUDE_BIN by hand, and it is this wrapper: the switch decides at run time whether that is
       # opencode or the pinned claude CLI, so the bank's Claude argv files work on either, translated where needed.
       CLAUDE_BIN: ${{ github.workspace }}/.github/scripts/agent_cli.py
+      # The model this run asks: the run's own `model` (a gated router model is not in the public registry opencode
+      # resolves a name against), else the repository's AGENT_MODEL. QA and the PR checks never pass it.
+      AGENT_MODEL: ${{ inputs.model || vars.AGENT_MODEL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -342,6 +352,18 @@ jobs:
         run: |
           cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
           cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
+          # node_ref: the node and its browser are the tag's, the client's MCP server is this bench's. A tag older than
+          # `unb mcp` (v13.18.1 has none) leaves every client with no node tool and the run measures nothing (26 Nov
+          # 2026: 2,000 tasks off_node). Two binaries, each built from the code that has it.
+          if [ -n "${NODE_REF:-}" ]; then
+            git worktree add --detach "$RUNNER_TEMP/bench" HEAD
+            cargo build --locked --manifest-path "$RUNNER_TEMP/bench/unbrowse-node/Cargo.toml" --bin unb
+            cp "$RUNNER_TEMP/bench/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unb-bench"
+            echo "UNB_MCP=$RUNNER_TEMP/unb-bench" >> "$GITHUB_ENV"
+            echo "the client's MCP server is this commit's unb; the node and its browser are $NODE_REF's"
+          fi
+        env:
+          NODE_REF: ${{ inputs.node_ref }}
       - name: Save the build's folders before anything else runs
         if: ${{ !inputs.build_digest && steps.build-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -372,6 +394,7 @@ jobs:
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}
           ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
           runs="$RUNS"
@@ -435,6 +458,7 @@ jobs:
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}
           ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
           for f in "$RUNS/judge"/*.args; do
@@ -477,6 +501,7 @@ jobs:
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}
           ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
           runs="$RUNS"
@@ -542,6 +567,7 @@ jobs:
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}
           ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
           for f in "$RUNS/judge"/*.args; do
