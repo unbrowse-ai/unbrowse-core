@@ -61,7 +61,7 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 where = f"{path.name}: job {job}, step {step.get('name')!r}"
                 self.assertIn("AGENT_CLI", env, f"{where} asks the model without AGENT_CLI: the wrapper would run claude")
                 native_qa = path.name == "pr-agent-checks.yml" and (job, step.get("name")) in {
-                    ("qa", "QA"), ("skills", "Run skill trigger sessions")}
+                    ("qa", "QA"), ("qa", "Run tool choice sessions"), ("skills", "Run skill trigger sessions")}
                 self.assertEqual(env["AGENT_CLI"], "codex" if native_qa else "${{ vars.AGENT_CLI }}", where)
                 self.assertIn("AGENT_MODEL", env, where)
                 self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, where)
@@ -69,7 +69,8 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
 
     def test_pr_qa_skills_and_gate_use_native_codex_with_scoped_fallback(self):
         workflow = yaml.safe_load((WORKFLOWS / "pr-agent-checks.yml").read_text())
-        names = {("qa", "QA"), ("skills", "Run skill trigger sessions"), ("slice", "The clients"), ("slice", "The judges")}
+        names = {("qa", "QA"), ("qa", "Run tool choice sessions"), ("skills", "Run skill trigger sessions"),
+                 ("slice", "The clients"), ("slice", "The judges")}
         for job, step, env in steps_of(workflow):
             entry = (job, step.get("name"))
             if entry not in names:

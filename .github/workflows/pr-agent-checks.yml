@@ -211,11 +211,15 @@ jobs:
     steps:
       - id: auth
         env:
-          API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          PLAN_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          PLAN_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
+          PLAN_ACCESS: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
           MODEL_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
-          [ "$AGENT_AUTH" = chatgpt ] || [ -n "$API_KEY$OAUTH_TOKEN$MODEL_KEY" ] || { echo "::error::No Claude or OpenCode credential reaches the pr-agent-checks environment"; exit 1; }
+          if [ -z "$MODEL_KEY$PLAN_ACCESS" ] && { [ -z "$PLAN_KEY" ] || [ -z "$PLAN_URL" ]; }; then
+            echo "::error::No Codex or OpenCode credential reaches the pr-agent-checks environment"
+            exit 1
+          fi
           echo "ok=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -224,16 +228,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
-      - name: Install the pinned Claude CLI
-        continue-on-error: true
-        if: vars.AGENT_AUTH != 'chatgpt'
-        run: |
-          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
-          # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
-          # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
-          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
-          .github/tools/claude-cli/node_modules/.bin/claude --version
-      # The fallback CLI. Claude Code is tried first; a refusal (a weekly limit, a spent credit) runs this.
       - name: The model CLI (opencode)
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
@@ -243,15 +237,6 @@ jobs:
         run: |
           npm install --silent --no-audit --no-fund --ignore-scripts --prefix "$RUNNER_TEMP/native-codex" @openai/codex@0.172.0
           echo "$RUNNER_TEMP/native-codex/node_modules/.bin" >> "$GITHUB_PATH"
-      - name: Pick the Claude credential that answers
-        if: vars.AGENT_AUTH != 'chatgpt'
-        id: credential
-        env:
-          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
-          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pr-node-build
@@ -322,12 +307,11 @@ jobs:
         if: matrix.choice
         continue-on-error: true
         env:
+          AGENT_CLI: codex
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_ACCESS_TOKEN || '' }}
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}
-          ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
+          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
         run: |
           cli="$GITHUB_WORKSPACE/.github/scripts/agent_cli.py"
           out="$RUNNER_TEMP/tool-choice"
@@ -460,14 +444,18 @@ jobs:
     steps:
       - id: auth
         env:
-          API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          PLAN_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          PLAN_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
+          PLAN_ACCESS: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
           MODEL_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           if [ -n "$MODEL_KEY" ]; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
           fi
-          [ "$AGENT_AUTH" = chatgpt ] || [ -n "$API_KEY$OAUTH_TOKEN$MODEL_KEY" ] || { echo "::error::No Claude or OpenCode credential reaches the pr-agent-checks environment"; exit 1; }
+          if [ -z "$MODEL_KEY$PLAN_ACCESS" ] && { [ -z "$PLAN_KEY" ] || [ -z "$PLAN_URL" ]; }; then
+            echo "::error::No Codex or OpenCode credential reaches the pr-agent-checks environment"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -600,16 +588,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
-      - name: Install the pinned Claude CLI
-        continue-on-error: true
-        if: vars.AGENT_AUTH != 'chatgpt'
-        run: |
-          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
-          # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
-          # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
-          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
-          .github/tools/claude-cli/node_modules/.bin/claude --version
-      # The fallback CLI. Claude Code is tried first; a refusal (a weekly limit, a spent credit) runs this.
       - name: The model CLI (opencode)
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
@@ -619,15 +597,6 @@ jobs:
         run: |
           npm install --silent --no-audit --no-fund --ignore-scripts --prefix "$RUNNER_TEMP/native-codex" @openai/codex@0.172.0
           echo "$RUNNER_TEMP/native-codex/node_modules/.bin" >> "$GITHUB_PATH"
-      - name: Pick the Claude credential that answers
-        if: vars.AGENT_AUTH != 'chatgpt'
-        id: credential
-        env:
-          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
-          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pr-node-build
