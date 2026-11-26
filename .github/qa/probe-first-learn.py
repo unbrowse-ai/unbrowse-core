@@ -1,10 +1,13 @@
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
+from hashlib import file_digest
 from pathlib import Path
 
 
@@ -52,7 +55,7 @@ def measure(server, pid):
 
 
 parser = argparse.ArgumentParser()
-parser.add_argument("arm", choices=("staging", "candidate"))
+parser.add_argument("arm", choices=("staging", "candidate", "session-probe"))
 parser.add_argument("incoming", type=Path)
 parser.add_argument("digest")
 parser.add_argument("out", type=Path)
@@ -64,6 +67,21 @@ helper = Path(__file__).with_name("pr_guest.py").resolve()
 cli = [sys.executable, "-I", str(helper)]
 archive = args.out / "build.tar"
 subprocess.run([*cli, "take-artifact", str(args.incoming), "node-build.tar", str(archive)], check=True)
+if args.arm == "session-probe":
+    with archive.open("rb") as contents:
+        if file_digest(contents, "sha256").hexdigest() != args.digest:
+            raise ValueError("the build digest differs from the build job")
+    browser = args.out / "agent-browser"
+    with tarfile.open(archive, mode="r:") as bundle:
+        member = bundle.getmember("unbrowse-browser/cli/target/debug/agent-browser")
+        if not member.isfile() or member.sparse is not None or not 0 < member.size < 512 * 1024 * 1024:
+            raise ValueError("the browser artifact must be a bounded regular file")
+        with bundle.extractfile(member) as source, browser.open("xb") as destination:
+            shutil.copyfileobj(source, destination)
+    browser.chmod(0o555)
+    subprocess.run([sys.executable, "-I", str(helper.with_name("probe-browser-session.py")), str(browser),
+                    "--compare-guest", "--out", str(args.out / "result.json")], check=True)
+    raise SystemExit(0)
 scratch = Path(subprocess.check_output([*cli, "stage", str(archive), args.digest], text=True).strip())
 config_path = scratch / "mcp.json"
 port = args.port
