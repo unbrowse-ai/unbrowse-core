@@ -3207,6 +3207,25 @@ fn an_answer_is_read_the_same_way_whichever_route_gave_it() {
     assert_eq!(unanswered(&page, &route, &ask(&subject)), None, "and is never tried another way for what it answered");
 }
 
+#[test]
+fn a_goal_can_validate_links_in_markup_before_projecting_the_reply() {
+    let cards = (1..=8).map(|id| format!("<li><a href=\"/articles/{id}\">Article {id} {}</a></li>", "related reading ".repeat(20))).collect::<String>();
+    let encoded: &'static str = Box::leak(json!({"searchResults":format!("<ul>{cards}</ul>")}).to_string().into_boxed_str());
+    let (home, rt, node, agent, port) = node_and_site("drawn-links", vec![(200, encoded)]);
+    let goal = "list the links";
+    let url = format!("http://127.0.0.1:{port}/articles?q=lamps");
+    let mut route = a_lamps_route_on("drawn-links", port);
+    route.what = goal.into();
+    route.root = url.clone();
+    store::save_route(&route).unwrap();
+    let ask = DoBody { goal: goal.into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let reply = rt.block_on(do_goal(&node, &agent, ask)).expect("the stored call returned links");
+    assert_eq!(reply["how"], "called", "{reply}");
+    assert_eq!(reply["result"]["browser"], false, "{reply}");
+    assert_eq!(reply["result"]["data"]["searchResults"]["links"].as_array().map(Vec::len), Some(8), "{reply}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A call whose answer says the walk's search and nothing of the one asked answered the walk, whatever its status: some
 /// value of the walk's rode along where no input reaches it (a next-page cursor that carries the old search).
 #[test]

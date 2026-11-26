@@ -433,7 +433,17 @@ pub fn empty_search_fields(data: &Value, asked: &str) -> Option<Vec<String>> {
     }
 
     fn read(data: &Value, asked: &str, path: &mut Vec<String>, eligible: bool, evidence: &mut Option<Vec<String>>) -> Option<()> {
-        let Some(object) = data.as_object() else { return Some(()) };
+        let object = match data {
+            Value::Object(object) => object,
+            Value::Array(items) if path.len() < 16 => {
+                // Lists inside an array can veto the empty result. They cannot provide projected field paths.
+                path.push(String::new());
+                let clear = items.iter().try_for_each(|item| read(item, asked, path, false, evidence));
+                path.pop();
+                return clear;
+            }
+            _ => return Some(()),
+        };
         let mut results = Vec::new();
         for (name, value) in object {
             if let Some(items) = value.as_array().filter(|_| result_list(name)) {
@@ -474,7 +484,7 @@ pub fn empty_search_fields(data: &Value, asked: &str) -> Option<Vec<String>> {
             }
         }
         if path.len() < 16 {
-            for (name, value) in object.iter().filter(|(_, v)| v.is_object()) {
+            for (name, value) in object.iter().filter(|(_, v)| v.is_object() || v.is_array()) {
                 path.push(name.clone());
                 read(value, asked, path, eligible && field_name(name), evidence)?;
                 path.pop();
@@ -800,6 +810,9 @@ mod tests {
         let mut other = complete.clone();
         other["page"]["searchProductResults"] = json!([{"title":"A result"}]);
         assert!(empty_search_fields(&other, "zqxv").is_none(), "the page still lists matching products");
+        let mut section = complete.clone();
+        section["page"]["sections"] = json!([{"results":[{"title":"A result"}]}]);
+        assert!(empty_search_fields(&section, "zqxv").is_none(), "results inside an array also veto an empty search");
         let mut inconsistent = complete.clone();
         inconsistent["search"]["resultCount"] = json!(5);
         assert!(empty_search_fields(&inconsistent, "zqxv").is_none(), "the counts disagree");

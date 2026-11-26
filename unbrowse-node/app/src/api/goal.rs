@@ -145,8 +145,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         // is called for it, the agent's own ask. An answer that stands by the readers a confirming browse holds it to,
         // read whole (`confirm::by_its_call`), is served, and that call is the route's second sighting: the route stands
         // confirmed. One in doubt is served by the browser below. A route that is its own page's data (a JSON or a feed
-        // address, `calls_the_page_itself`) has no separate page to corroborate it. Keep its failure while trying
-        // other routes. Learning the same response again would discard the comparison with the original records.
+        // address, `calls_the_page_itself`) keeps its failure when the call rules out browser confirmation. Learning
+        // the same response again would discard the comparison with the original records.
         if learn::own_asks::confirms_by_use() && learn::own_asks::calls_first() && !url.is_empty() && !browsed && learn::confirm::served_by_the_browser(&route, &inputs) {
             let began = std::time::Instant::now();
             // The call is made as a reply's, and its whole answer is read here, where the call kept it
@@ -201,7 +201,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             };
             eprintln!("   [confirm] {}: in doubt by its own call for the value: {doubt}", route.id);
             refused_first.get_or_insert_with(|| doubt.clone());
-            if calls_the_page_itself(&route, &url) {
+            if browser == crate::browsers::Use::Never && calls_the_page_itself(&route, &url) {
                 let why = format!("its call for this value does not stand on its own: {doubt}");
                 failed = failed.or_else(|| fail(json!(why)));
                 page_call_failure.get_or_insert_with(|| Failed::new(status, why, Said::new(Outcome::CallFailed, "goal.page_call_in_doubt")));
@@ -831,8 +831,17 @@ fn unanswered_on(r: &Value, route: &store::Route, ask: &Asked, data: &Value) -> 
     if ok && page && not_this_page(data, ask.subject) {
         return Some(json!("it answered with another page"));
     }
+    let held_goal = std::cell::OnceCell::new();
+    let holds = || *held_goal.get_or_init(|| {
+        if holds_goal(data, ask.goal) {
+            return true;
+        }
+        let Ok(base) = url::Url::parse(&route.root) else { return false };
+        let (read, drawn) = unbrowse_learn::fields::with_markup_read_at(data.clone(), &base);
+        !drawn.is_empty() && holds_goal(&read, ask.goal)
+    });
     // A route found by its page, not its words, answers only when its answer holds what this goal asks for.
-    if ok && ask.reworded && (!holds_goal(data, ask.goal) || (ask.sibling && !learn::data_names(data, ask.subject))) {
+    if ok && ask.reworded && (!holds() || (ask.sibling && !learn::data_names(data, ask.subject))) {
         return Some(json!(LACKS_THE_GOAL));
     }
     // A page for one thing answered with a list of others (a ranking that holds this coin on one page and not on the
@@ -874,7 +883,7 @@ fn unanswered_on(r: &Value, route: &store::Route, ask: &Asked, data: &Value) -> 
         return Some(json!("its answer never says a word of what this page asks for"));
     }
     // Held to what a learn is held to: an answer without what the goal asks for (a price, a link) is no answer.
-    if ok && page && !route.judged.fields && !holds_goal(data, ask.goal) {
+    if ok && page && !route.judged.fields && !holds() {
         return Some(json!(LACKS_THE_GOAL));
     }
     // A read whose answer has no value at all (every field it hands back missing on this page) didn't answer it.

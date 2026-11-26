@@ -299,8 +299,8 @@ mod tests {
         assert_eq!(after_capture_deadline(now, false, true, &mut until), Ok(now + ms(100)));
         let later = now + ms(1_900);
         assert_eq!(after_capture_deadline(later, false, true, &mut until), Ok(later + ms(100)));
-        assert_eq!(after_capture_deadline(now + ms(2_000), false, true, &mut until), Err("capture still had queued events when its drain time was up"));
-        assert_eq!(after_capture_deadline(later, false, false, &mut until), Err("the settle time was up and the page had no more to wait for"));
+        assert_eq!(after_capture_deadline(now + ms(2_000), false, true, &mut until), Err(CaptureEnd::UnreadEvents));
+        assert_eq!(after_capture_deadline(later, false, false, &mut until), Err(CaptureEnd::Settled));
     }
 
     /// The walks of two public pages that exposed it: the wait for the page polled every 400 ms, and each poll that
@@ -1892,7 +1892,13 @@ fn browse_move(open: &Open, ready: tokio::time::Instant, nudged: Option<tokio::t
     Move::Wait
 }
 
-fn after_capture_deadline(now: tokio::time::Instant, waiting: bool, queued: bool, drain_until: &mut Option<tokio::time::Instant>) -> Result<tokio::time::Instant, &'static str> {
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureEnd {
+    Settled,
+    UnreadEvents,
+}
+
+fn after_capture_deadline(now: tokio::time::Instant, waiting: bool, queued: bool, drain_until: &mut Option<tokio::time::Instant>) -> Result<tokio::time::Instant, CaptureEnd> {
     if waiting {
         return Ok(now + std::time::Duration::from_millis(250));
     }
@@ -1901,9 +1907,9 @@ fn after_capture_deadline(now: tokio::time::Instant, waiting: bool, queued: bool
         if now < drain {
             return Ok(now + std::time::Duration::from_millis(100));
         }
-        return Err("capture still had queued events when its drain time was up");
+        return Err(CaptureEnd::UnreadEvents);
     }
-    Err("the settle time was up and the page had no more to wait for")
+    Err(CaptureEnd::Settled)
 }
 
 /// What a walk still has open once its settle time is up, and so whether the page has been answered. A walk that
@@ -2582,7 +2588,11 @@ async fn walk_tab(
             let waiting = open.holds(now.saturating_duration_since(settle_at), now, &opts.waits) && !events.line_closed();
             match after_capture_deadline(now, waiting, events.has_pending(), &mut drain_until) {
                 Ok(next) => deadline = next,
-                Err(why) => break why,
+                Err(CaptureEnd::Settled) => break "the settle time was up and the page had no more to wait for",
+                Err(CaptureEnd::UnreadEvents) => {
+                    cut_off = true;
+                    break "capture still had queued events when its drain time was up";
+                }
             }
             continue;
         }

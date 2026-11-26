@@ -148,6 +148,8 @@ pub struct Holding {
     pub echoes: bool,
     /// How many records (1 for a single object).
     pub records: usize,
+    /// These records were read from a list, even if it only held one.
+    from_list: bool,
 }
 
 impl Holding {
@@ -161,7 +163,7 @@ impl Holding {
     }
 
     fn has_linked_records(&self) -> bool {
-        self.records > 1 && self.covered.len() > self.shaped
+        self.from_list && self.covered.len() > self.shaped
     }
 
     /// In words, for the owner's window.
@@ -205,7 +207,7 @@ pub fn holding_for_goal(answer: &Value, fields: &[Field], asked: &[String], goal
 fn holding_ranked(answer: &Value, fields: &[Field], asked: &[String], prefer_records: bool) -> Holding {
     let asked = asked_words(asked);
     let mut sets: Vec<Vec<&Value>> = Vec::new();
-    lists(answer, 0, &mut sets);
+    lists(answer, 0, prefer_records, &mut sets);
     let ranked = |h: &Holding| (prefer_records && h.has_shapes() && h.has_linked_records(), rank(h));
     let mut best = sets.iter().map(|records| held(records, fields, &asked, RECORD_DEPTH)).max_by_key(ranked);
     // The answer as one record is read near its top only: a field is the answer's when it sits a few keys in, and a
@@ -303,27 +305,27 @@ fn records_in(v: &Value) -> bool {
     }
 }
 
-/// The lists of records in an answer: arrays of three or more objects, and objects whose values are mostly objects
-/// (records keyed by their ids). Only the first few items of a list are searched for lists inside it: those are
-/// each record's own parts, alike from one record to the next.
-fn lists<'a>(v: &'a Value, depth: usize, out: &mut Vec<Vec<&'a Value>>) {
+/// The lists of records in an answer: arrays of objects, and objects whose values are mostly objects (records
+/// keyed by their ids). An explicit request for each record's link also considers shorter arrays. Only the first
+/// few items of a list are searched for lists inside it.
+fn lists<'a>(v: &'a Value, depth: usize, include_short: bool, out: &mut Vec<Vec<&'a Value>>) {
     if depth > 16 {
         return;
     }
     match v {
         Value::Array(items) => {
             let records: Vec<&Value> = items.iter().filter(|i| i.is_object()).collect();
-            if records.len() >= 3 {
+            if records.len() >= 3 || (include_short && !records.is_empty() && records.len() == items.len()) {
                 out.push(records);
             }
-            items.iter().take(3).for_each(|i| lists(i, depth + 1, out));
+            items.iter().take(3).for_each(|i| lists(i, depth + 1, include_short, out));
         }
         Value::Object(map) => {
             let records: Vec<&Value> = map.values().filter(|i| i.is_object()).collect();
             if records.len() >= FEWEST && records.len() * 5 >= map.len() * 4 {
                 out.push(records);
             }
-            map.values().for_each(|i| lists(i, depth + 1, out));
+            map.values().for_each(|i| lists(i, depth + 1, include_short, out));
         }
         _ => {}
     }
@@ -372,6 +374,7 @@ fn held(records: &[&Value], fields: &[Field], asked: &[String], depth: usize) ->
     }
     h.echoes = reads.len() >= 3 && !asked.is_empty() && half(reads.iter().filter(|r| asked.iter().any(|w| says(&r.text, w))).count());
     h.records = reads.len();
+    h.from_list = true;
     h
 }
 
@@ -643,10 +646,10 @@ mod tests {
     /// whether each says back the ask; one record is "1 record".
     #[test]
     fn what_an_answer_holds_is_said_in_words() {
-        let none = super::Holding { covered: vec![], shaped: 0, shaped_asked: 1, echoes: false, records: 4 };
+        let none = super::Holding { shaped_asked: 1, records: 4, ..Default::default() };
         assert_eq!(none.said(), "its answer holds none of the goal's fields (4 records)");
         assert!(!none.has_shapes());
-        let one = super::Holding { covered: vec!["price".into(), "name".into()], shaped: 1, shaped_asked: 1, echoes: true, records: 1 };
+        let one = super::Holding { covered: vec!["price".into(), "name".into()], shaped: 1, shaped_asked: 1, echoes: true, records: 1, ..Default::default() };
         assert_eq!(one.said(), "its answer holds 1 record with price, name, each saying back what was asked");
         assert!(one.has_shapes());
         let many = super::Holding { records: 12, echoes: false, ..one };
@@ -654,6 +657,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn linked_results_can_be_a_list_of_one_or_two_records() {
+        let goal = "list saved articles with each title and link";
+        let fields = fields(goal);
+        for count in [1, 2] {
+            let articles: Vec<_> = (1..=count).map(|i| serde_json::json!({"title":format!("Article {i}"),"url":format!("/articles/{i}")})).collect();
+            let answer = serde_json::json!({"title":"Home","url":"/","articles":articles});
+            let holding = holding_for_goal(&answer, &fields, &[], goal);
+            assert!(holding.has_shapes() && holding.has_record_fields(goal, &fields), "{holding:?}");
+            assert_eq!(holding.records, count);
+        }
+        let shell = serde_json::json!({"title":"Home","url":"/","articles":[]});
+        assert!(!holding_for_goal(&shell, &fields, &[], goal).has_record_fields(goal, &fields));
+    }
 
     /// A storefront grid keeps each price as a numeric minor-unit amount with a sibling currency
     /// (`pricing.price.current.value: 4990`, `currency.code: "SGD"`): no single string looks like money, but the
