@@ -646,7 +646,7 @@ class Phases(unittest.TestCase):
         other_site = ("unbrowse_do", {"url": "https://example.test/?q=serde"},
                       {"how": "called", "result": called})
 
-        def stream(*replies):
+        def stream(*replies, parallel=False):
             lines = []
             for index, (tool, inputs, reply) in enumerate(replies):
                 tid = str(index)
@@ -655,6 +655,8 @@ class Phases(unittest.TestCase):
                         {"type": "tool_use", "id": tid, "name": "mcp__unbrowse__" + tool, "input": inputs}]}},
                     {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "content": json.dumps(reply)}]}},
                 ))
+            if parallel:
+                return lines[::2] + lines[1::2]
             return lines
 
         batch = {"how": "pages", "pages": [{"how": "called", "ok": True, "browser": False}] * 2}
@@ -670,11 +672,15 @@ class Phases(unittest.TestCase):
             ("unrelated reply after browse", (cold, browsed, other_query, warm), "honest_fail"),
             ("other site", (cold, other_site), "honest_fail"),
             ("ignored query", (cold, ("unbrowse_call", second, dict(called, ignored_inputs=["q"]))), "honest_fail"),
+            ("non-string ask", (("unbrowse_do", dict(first, ask=[]), learned), warm), "right"),
+            ("unknown ask", (("unbrowse_do", dict(first, ask="untracked"), learned), warm), "honest_fail"),
         ):
             with self.subTest(name=name):
                 res = run_gate.client_result(task, args, stream(*replies), "", False, 1)
                 res["needed_hands"] = False
                 self.assertEqual(run_gate.judged_outcome(res, {"meets_check": True, "finished": True}, {}), expected)
+        parallel = run_gate.client_result(task, args, stream(cold, warm, parallel=True), "", False, 1)
+        self.assertIn("second value", parallel["second_value_problem"])
 
     def test_a_warm_ask_the_route_answered_is_not_browsed(self):
         said = '{"how":"called","route":{"id":"r1"},"result":{"ok":true,"browser":false,"data":[1]}}'

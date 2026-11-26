@@ -104,7 +104,10 @@ def classify(res, task):
     if task.get("answer_by_route") and not p.get("by_route"):
         lowered.append("no_route: no route answered; the node gave a page to read, not the site's call")
     if task.get("second_value_browserless"):
-        reason = answer_source.browserless_second(p.get("values_answered") or 0, p.get("browser_last"))
+        if task.get("repeat_search"):
+            reason = res.get("second_value_problem", "missing evidence for the requested queries")
+        else:
+            reason = answer_source.browserless_second(p.get("values_answered") or 0, p.get("browser_last"))
         if reason:
             lowered.append("browser: " + reason)
     if outcome == "right" and not lowered:
