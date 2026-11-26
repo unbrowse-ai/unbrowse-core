@@ -634,28 +634,47 @@ class Phases(unittest.TestCase):
             self.assertIs(tasks[f"steve:{site}-second-search"]["second_value_browserless"], True)
         task = tasks["steve:github-second-search"]
         args = run_gate.argparse.Namespace(model="fixture", judge_model="fixture", build="fixture")
-        cold = {"how": "learned", "result": {"ok": True, "browser": True}}
-        warm = {"ok": True, "browser": False}
+        first = {"url": task["url"]}
+        second = {"route_id": "paired-route", "inputs": {"q": "serde"}, "browser": "never"}
+        learned = {"how": "learned", "route": {"id": "paired-route", "site": "github.com"},
+                   "result": {"ok": True, "browser": True}}
+        called = {"ok": True, "browser": False}
+        cold = ("unbrowse_do", first, learned)
+        warm = ("unbrowse_call", second, called)
+        browsed = ("unbrowse_call", second, dict(called, browser=True))
+        other_query = ("unbrowse_call", dict(second, inputs={"q": "rust"}), called)
+        other_site = ("unbrowse_do", {"url": "https://example.test/?q=serde"},
+                      {"how": "called", "result": called})
 
         def stream(*replies):
             lines = []
-            for index, (tool, reply) in enumerate(replies):
+            for index, (tool, inputs, reply) in enumerate(replies):
                 tid = str(index)
                 lines.extend(json.dumps(event) for event in (
-                    {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": tid, "name": "mcp__unbrowse__" + tool}]}},
+                    {"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "id": tid, "name": "mcp__unbrowse__" + tool, "input": inputs}]}},
                     {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "content": json.dumps(reply)}]}},
                 ))
             return lines
 
         batch = {"how": "pages", "pages": [{"how": "called", "ok": True, "browser": False}] * 2}
-        for replies, expected in (
-            ((('unbrowse_do', cold), ('unbrowse_call', warm)), "right"),
-            ((('unbrowse_do', cold), ('unbrowse_call', dict(warm, browser=True))), "honest_fail"),
-            ((('unbrowse_do', batch),), "honest_fail"),
+        pending = ("unbrowse_do", first, {"how": "working", "ask": "ask_fake"})
+        collected = ("unbrowse_do", {"ask": "ask_fake"}, learned)
+        for name, replies, expected in (
+            ("direct", (cold, warm), "right"),
+            ("collected cold", (pending, collected, warm), "right"),
+            ("second browsed", (cold, browsed), "honest_fail"),
+            ("batch", (("unbrowse_do", first, batch), warm), "honest_fail"),
+            ("first query missing", (("unbrowse_do", {"url": "https://github.com/search?q=serde"}, learned), warm), "honest_fail"),
+            ("second query missing", (cold, other_query), "honest_fail"),
+            ("unrelated reply after browse", (cold, browsed, other_query, warm), "honest_fail"),
+            ("other site", (cold, other_site), "honest_fail"),
+            ("ignored query", (cold, ("unbrowse_call", second, dict(called, ignored_inputs=["q"]))), "honest_fail"),
         ):
-            res = run_gate.client_result(task, args, stream(*replies), "", False, 1)
-            res["needed_hands"] = False
-            self.assertEqual(run_gate.judged_outcome(res, {"meets_check": True, "finished": True}, {}), expected)
+            with self.subTest(name=name):
+                res = run_gate.client_result(task, args, stream(*replies), "", False, 1)
+                res["needed_hands"] = False
+                self.assertEqual(run_gate.judged_outcome(res, {"meets_check": True, "finished": True}, {}), expected)
 
     def test_a_warm_ask_the_route_answered_is_not_browsed(self):
         said = '{"how":"called","route":{"id":"r1"},"result":{"ok":true,"browser":false,"data":[1]}}'
