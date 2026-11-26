@@ -17,6 +17,8 @@ pub enum Shape {
     Link,
     /// A day: `2026-10-28`, or a month's name beside a number (`28 Oct`, `October 28`).
     Date,
+    /// A published software release number, such as `2.34.2`.
+    ReleaseVersion,
     /// No look of its own: only a key named for it shows it.
     Plain,
 }
@@ -68,9 +70,16 @@ pub fn fields(goal: &str) -> Vec<Field> {
         .unwrap_or(&goal);
     let mut out: Vec<Field> = Vec::new();
     let now = goal.split(|c: char| !c.is_alphanumeric()).any(|w| NOW.contains(&w));
+    let goal_words = || goal.split(|c: char| !c.is_alphanumeric());
+    let release = goal_words().any(|w| matches!(w, "latest" | "current" | "published" | "release"));
+    let release_tag = release && goal_words().any(|w| matches!(w, "image" | "release" | "version"));
     for w in tail.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3 && !JOINS.contains(w)) {
         if !out.iter().any(|f| f.word == w) {
-            let shape = shape_of(w);
+            let shape = match stem(w) {
+                "version" if release => Shape::ReleaseVersion,
+                "tag" if release_tag => Shape::ReleaseVersion,
+                _ => shape_of(w),
+            };
             out.push(Field { word: w.to_string(), now: now && shape == Shape::Money, shape });
         }
     }
@@ -82,6 +91,8 @@ pub fn fields(goal: &str) -> Vec<Field> {
 pub fn wants_one(goal: &str) -> bool {
     let words: Vec<String> = goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
     let lists = ["search", "list", "find", "browse", "compare", "show", "all", "every", "each"];
+    let shows_one_release = words.iter().any(|word| word == "show")
+        && fields(goal).iter().any(|field| field.shape == Shape::ReleaseVersion && matches!(field.word.as_str(), "version" | "tag"));
     // A goal that asks for several of something names it up front (`flights from Singapore to Tokyo`), even where the
     // caller left out a list's verb. It was read as a goal for one thing, so the page's own last piece
     // (`showfarefirst` at `/flights/showfarefirst`) was taken for the thing it names and the streamed answer rejected
@@ -95,7 +106,7 @@ pub fn wants_one(goal: &str) -> bool {
             && w.chars().any(|c| c.is_alphabetic())
     };
     let head = words.iter().find(|w| !lead.contains(&w.as_str()));
-    !words.iter().any(|w| lists.contains(&w.as_str())) && !head.is_some_and(|w| plural(w))
+    !words.iter().any(|w| lists.contains(&w.as_str()) && !(w == "show" && shows_one_release)) && !head.is_some_and(|w| plural(w))
 }
 
 /// The shape a field's word names. The word, not a site: what a price, a link or a date looks like is the same
@@ -242,9 +253,11 @@ pub fn page_holding(page: &Value, fields: &[Field], asked: &[String]) -> Holding
             Shape::Money => written.iter().filter(|l| money(l)).count(),
             Shape::Date => written.iter().filter(|l| date(l)).count(),
             Shape::Link => links,
+            Shape::ReleaseVersion => usize::from(page_shows_release(page["title"].as_str().unwrap_or_default(), text)),
             Shape::Plain => 0,
         };
-        if shown >= FEWEST {
+        let needed = if f.shape == Shape::ReleaseVersion { 1 } else { FEWEST };
+        if shown >= needed {
             rendered.covered.push(f.word.clone());
             rendered.shaped += 1;
             rendered.records = rendered.records.max(shown);
@@ -312,7 +325,7 @@ const ONE_RECORD_DEPTH: usize = 8;
 /// What the answer holds read as one record: its own fields, at any depth up to `ONE_RECORD_DEPTH`, but not the
 /// lists of records inside it, which are read as lists.
 fn held_one(answer: &Value, fields: &[Field], _asked: &[String]) -> Holding {
-    let mut r = Read { keys: Vec::new(), text: String::new(), money: false, link: false, date: false, lists: false };
+    let mut r = Read { keys: Vec::new(), text: String::new(), money: false, link: false, date: false, release_version: false, lists: false };
     r.walk(answer, 0, ONE_RECORD_DEPTH);
     r.text = r.text.to_lowercase();
     let mut h = empty(fields);
@@ -358,6 +371,7 @@ struct Read {
     money: bool,
     link: bool,
     date: bool,
+    release_version: bool,
     /// Whether lists of records inside it are read too: a record's own parts are, an answer read as one record's
     /// lists are not.
     lists: bool,
@@ -365,7 +379,7 @@ struct Read {
 
 impl Read {
     fn of(record: &Value, most: usize) -> Self {
-        let mut r = Read { keys: Vec::new(), text: String::new(), money: false, link: false, date: false, lists: true };
+        let mut r = Read { keys: Vec::new(), text: String::new(), money: false, link: false, date: false, release_version: false, lists: true };
         r.walk(record, 0, most);
         r.text = r.text.to_lowercase();
         r
@@ -382,7 +396,9 @@ impl Read {
             Value::Object(map) => {
                 for (k, x) in map {
                     if !x.is_boolean() && !x.is_null() {
-                        self.keys.push((key_words(k), amount(x)));
+                        let words = key_words(k);
+                        self.release_version |= x.as_str().is_some_and(|value| release_field(&words, value));
+                        self.keys.push((words, amount(x)));
                     }
                     self.walk(x, depth + 1, most);
                 }
@@ -394,6 +410,7 @@ impl Read {
                 self.money |= money(s) && s.chars().count() <= SHORT;
                 self.link |= link(s);
                 self.date |= date(s);
+                self.release_version |= depth == 0 && release_version_token(s);
                 self.text.push_str(s);
                 self.text.push('\n');
             }
@@ -406,6 +423,9 @@ impl Read {
     /// A field with a look of its own is named by a key only where the key holds such a value: `"price": 24.99` is a
     /// price, `"price": "Price"` is the word for one (a page's labels).
     fn carries(&self, f: &Field) -> bool {
+        if f.shape == Shape::ReleaseVersion {
+            return self.release_version;
+        }
         let stem = stem(&f.word);
         // A price asked for as it is now is a key's of the moment: not a figure over a span, and the last trade, a
         // bid or an ask is one.
@@ -420,9 +440,91 @@ impl Read {
                 Shape::Money => self.money,
                 Shape::Link => self.link,
                 Shape::Date => self.date,
-                Shape::Plain => false,
+                Shape::Plain | Shape::ReleaseVersion => false,
             }
     }
+}
+
+/// A page can show its release in its heading, a version label tied to the document, or a supported tag row.
+fn page_shows_release(title: &str, text: &str) -> bool {
+    let name = title.split_whitespace().next().unwrap_or_default();
+    let heading = |line: &str| {
+        line.trim().split_once(char::is_whitespace).is_some_and(|(subject, version)| {
+            let version = version.trim();
+            subject.eq_ignore_ascii_case(name)
+                && release_parts(version).is_some_and(|parts| version.starts_with(['v', 'V']) || !dotted_day(parts))
+        })
+    };
+    if heading(title) || text.lines().find(|line| !line.trim().is_empty()).is_some_and(|line| heading(line) || labelled_release(line)) {
+        return true;
+    }
+    // A rendered tag list may put its comma separators on separate lines.
+    let mut tag_lines = 0usize;
+    text.replace("\n,\n", ", ").lines().any(|line| {
+        let line = line.trim();
+        if line.split_once(char::is_whitespace).is_some_and(|(subject, rest)| subject.eq_ignore_ascii_case(name) && labelled_release(rest)) {
+            return true;
+        }
+        if let Some(primary) = tag_heading(line, name) {
+            tag_lines = if primary { 3 } else { 0 };
+            return false;
+        }
+        if tag_lines == 0 {
+            return false;
+        }
+        // A short section heading can span several rendered lines before the tag row.
+        tag_lines -= 1;
+        let mut tags = line.split(',').map(str::trim);
+        tags.next().is_some_and(release_version_token) && tags.any(|tag| tag.eq_ignore_ascii_case("latest"))
+    })
+}
+
+/// Report whether a tag heading belongs to the document, including headings that end its own section.
+fn tag_heading(line: &str, name: &str) -> Option<bool> {
+    let line = line.to_ascii_lowercase();
+    let rest = ["supported tags", "supported releases"].into_iter().find_map(|heading| line.strip_prefix(heading))?;
+    Some(rest.is_empty() || rest.starts_with(" and respective")
+        || rest.strip_prefix(" for ").is_some_and(|subject| subject.eq_ignore_ascii_case(name)))
+}
+
+fn labelled_release(line: &str) -> bool {
+    let line = line.trim();
+    let Some((label, value)) = line.split_once(':').or_else(|| line.rsplit_once(char::is_whitespace)) else { return false };
+    matches!(label.trim().to_ascii_lowercase().as_str(), "latest version" | "latest release" | "latest tag" | "current version" | "current release" | "current tag")
+        && release_version_token(value.trim().trim_end_matches('.'))
+}
+
+fn release_version_token(value: &str) -> bool {
+    release_parts(value).is_some()
+}
+
+fn release_parts(value: &str) -> Option<[&str; 3]> {
+    let version = value.trim();
+    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let mut parts = core.split('.');
+    let three = [parts.next()?, parts.next()?, parts.next()?];
+    (parts.next().is_none() && three.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))).then_some(three)
+}
+
+/// Calendar dates can appear in rendered prose with dots. A named release field can still use a calendar version.
+fn dotted_day([first, middle, last]: [&str; 3]) -> bool {
+    let number = |part: &str| part.parse::<u16>().unwrap_or_default();
+    let year = |part: &str| part.len() == 4 && (1900..=2199).contains(&number(part));
+    let month = |part: &str| (1..=12).contains(&number(part));
+    let day = |part: &str| (1..=31).contains(&number(part));
+    (year(first) && month(middle) && day(last)) || (year(last) && day(first) && day(middle) && (month(first) || month(middle)))
+}
+
+pub(crate) fn release_field(words: &[String], value: &str) -> bool {
+    let words = match words {
+        [.., tag, name] if tag == "tag" && name == "name" => &words[..words.len() - 1],
+        _ => words,
+    };
+    let Some((field, qualifiers)) = words.split_last() else { return false };
+    matches!(field.as_str(), "version" | "tag" | "release" | "latest")
+        && qualifiers.iter().all(|w| matches!(w.as_str(), "latest" | "current" | "published" | "release" | "newest" | "max" | "maximum" | "stable"))
+        && release_version_token(value)
 }
 
 /// Whether a value is an amount: a number, a figure written as text (`"0.5600"`, `"1,299"`), money, a list of
@@ -694,6 +796,72 @@ mod tests {
         );
         // A goal that never says what to give back asks for all of its words.
         assert_eq!(words(&fields("sign up for the newsletter")), [("sign", Shape::Plain), ("newsletter", Shape::Plain)]);
+    }
+
+    #[test]
+    fn a_release_read_requires_a_version_in_the_answer() {
+        use serde_json::json;
+
+        let version = "2.34.2";
+        let flag_data = json!({"flags": [{"name": "show-install-guide", "enabled": true}]});
+        let repository = json!({"name": "example library", "description": "The latest source code"});
+        let page = json!({"title": "Example library", "text": "Supported releases\n2.34.2, stable, latest"});
+        for ask in ["latest published version of the example package", "latest tag available for the official example image"] {
+            let asked = fields(ask);
+            assert!(!holding(&flag_data, &asked, &[]).has_shapes(), "feature settings supply no release");
+            assert!(!holding(&repository, &asked, &[]).has_shapes(), "a repository read supplies no release");
+            assert!(page_holding(&page, &asked, &[]).has_shapes(), "a single rendered release is an answer");
+            assert!(holding(&json!({"release_version": version}), &asked, &[]).has_shapes(), "a release named in data also answers");
+        }
+    }
+
+    #[test]
+    fn showing_one_release_is_a_single_record_read() {
+        assert!(wants_one("show the latest published version of widget"));
+        assert!(!wants_one("show all published versions of widget"));
+        assert!(!wants_one("show the latest tags for images"));
+        assert!(!wants_one("show me the product listings"));
+    }
+
+    #[test]
+    fn a_named_tag_field_holds_the_published_release() {
+        let ask = fields("Get the latest tag of the widget image");
+        assert!(holding(&serde_json::json!({"tag_name":"v2.34.2"}), &ask, &[]).has_shapes());
+        assert!(!holding(&serde_json::json!({"dependency_tag_name":"v2.34.2"}), &ask, &[]).has_shapes());
+    }
+
+    #[test]
+    fn a_foreign_tag_heading_ends_the_packages_tag_section() {
+        let ask = fields("latest published version of Widget");
+        let page = serde_json::json!({"title":"Widget", "text":"Supported tags\nSupported tags for Python\n3.11.2, latest"});
+        assert!(!page_holding(&page, &ask, &[]).has_shapes());
+    }
+
+    #[test]
+    fn a_release_read_distinguishes_a_page_date_from_a_published_version() {
+        let asked = fields("latest published version of the example package");
+        for date in ["2026.11.26", "26.11.2026", "11.26.2026"] {
+            let page = serde_json::json!({"title":"Example library", "text":format!("Last updated: {date}. No releases have been published.")});
+            assert!(!page_holding(&page, &asked, &[]).has_shapes(), "{date}");
+            let page = serde_json::json!({"title":"Widget", "text":format!("Widget {date}")});
+            assert!(!page_holding(&page, &asked, &[]).has_shapes(), "{date}");
+        }
+        for version in ["2.34.2", "v2026.11.26"] {
+            let page = serde_json::json!({"title":"Widget", "text":format!("Latest version {version}\nLast updated: 2026.11.26")});
+            assert!(page_holding(&page, &asked, &[]).has_shapes(), "{version}");
+        }
+        assert!(holding(&serde_json::json!({"latest_version":"2026.11.26"}), &asked, &[]).has_shapes());
+    }
+
+    #[test]
+    fn a_release_read_requires_the_packages_own_version_on_a_rendered_page() {
+        let ask = fields("latest published version of widget");
+        for text in ["No Widget releases have been published. Requires Python 3.11.2.", "No Widget releases have been published\nBuild dependencies\nPython\nLatest version: 3.11.2", "No Widget releases have been published\nSupported tags for Python\n3.11.2, latest", "Examples\nInstall widget 2.33.0\nUpdated instructions for 2.34.2", "Changelog\n2.33.0\n2.32.0"] {
+            assert!(!page_holding(&serde_json::json!({"title":"Widget", "text":text}), &ask, &[]).has_shapes(), "{text}");
+        }
+        for text in ["Widget 2.34.2\nRequires Python 3.11.2", "Supported tags\n2.34.2\n,\nstable\n,\nlatest", "Supported tags for Widget\n2.34.2, latest", "Details\nWidget latest version: 2.34.2"] {
+            assert!(page_holding(&serde_json::json!({"title":"Widget | Registry", "text":text}), &ask, &[]).has_shapes(), "{text}");
+        }
     }
 
     #[test]
