@@ -173,6 +173,8 @@ pub const CallResult = struct {
     fields: ?Fields = null,
     /// Origin of the HTTP response that answered the call, after redirects, when observed.
     answer_origin: []const u8 = "",
+    /// The route whose captured response answered the browser read. It may differ from the standing route.
+    answer_route_id: []const u8 = "",
     ignored_inputs: []const []const u8 = &.{},
     inputs: []const []const u8 = &.{},
     also_sends: []const RouteStep = &.{},

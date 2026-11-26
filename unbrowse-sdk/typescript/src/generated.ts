@@ -134,6 +134,8 @@ export type CallResult = {
   fields?: Fields | null;
   /** Origin of the HTTP response that answered the call, after redirects, when observed. */
   answer_origin?: string;
+  /** The route whose captured response answered the browser read. It may differ from the standing route. */
+  answer_route_id?: string;
   ignored_inputs?: string[];
   inputs?: string[];
   also_sends?: RouteStep[];

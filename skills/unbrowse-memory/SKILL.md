@@ -23,6 +23,8 @@ If a route marks an input secret, the helper only accepts a root source URL. A s
 
 For a shared route (`how: network`), call `unbrowse_inspect` with the reply's `entry.id` as `route_id` and include its JSON as `inspection`. This reads the body held on your node and checks which entry and content produced the answer. If that body is unavailable, report that the result couldn't be saved with a route reference.
 
+If a browser answer's `result.answer_route_id` differs from `route.id`, keep the live answer in the conversation and obtain a checked route read before saving a checkpoint.
+
 ```json
 {
   "view": "release-blockers",

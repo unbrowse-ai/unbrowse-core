@@ -451,14 +451,17 @@ pub fn sent_in_a_format(e: &crate::trace::Exchange, value: &str) -> bool {
     if time_reads(value).is_empty() && Figure::read(value, ".", "").is_none() {
         return false;
     }
-    crate::slots::slots(e).iter().any(|slot| {
-        candidates("asked", value, &slot.value, false).iter().any(|c| {
-            let whole_or_dated = match c {
-                Expr::Format { read, .. } => read.is_time() || slot.value.chars().count() >= 4,
-                _ => formats_in(c).iter().all(|(_, r)| r.is_time()),
-            };
-            whole_or_dated && sends(c, "asked", value).as_deref() == Some(slot.value.as_str())
-        })
+    crate::slots::slots(e).iter().any(|slot| value_in_a_format(value, &slot.value))
+}
+
+/// Whether one request slot carries an asked date, time or number in the site's spelling.
+pub fn value_in_a_format(value: &str, sent: &str) -> bool {
+    candidates("asked", value, sent, false).iter().any(|c| {
+        let whole_or_dated = match c {
+            Expr::Format { read, .. } => read.is_time() || sent.chars().count() >= 4,
+            _ => formats_in(c).iter().all(|(_, r)| r.is_time()),
+        };
+        whole_or_dated && sends(c, "asked", value).as_deref() == Some(sent)
     })
 }
 

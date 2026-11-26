@@ -271,6 +271,8 @@ class CallResult(_CallResultRequired, total=False):
     fields: Optional[Fields]
     answer_origin: str
     """Origin of the HTTP response that answered the call, after redirects, when observed."""
+    answer_route_id: str
+    """The route whose captured response answered the browser read. It may differ from the standing route."""
     ignored_inputs: List[str]
     inputs: List[str]
     also_sends: List[RouteStep]

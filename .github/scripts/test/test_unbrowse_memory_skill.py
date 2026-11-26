@@ -122,6 +122,7 @@ class UnbrowseMemorySkill(unittest.TestCase):
         reject(lambda r: r["reply"]["result"].update(truncated={"bytes": 100}), "truncation")
         reject(lambda r: r["reply"]["result"].update(ok=False), "successful")
         reject(lambda r: r["reply"]["result"].update(ignored_inputs=["state"]), "ignored inputs")
+        reject(lambda r: r["reply"]["result"].update(answer_route_id="different-route"), "not verified for the standing route")
         reject(lambda r: r["reply"]["route"].update(id="route-replacement"), "binding changed")
         reject(lambda r: r["source"]["inputs"].update(state="closed"), "binding changed")
         def add_secret(r):

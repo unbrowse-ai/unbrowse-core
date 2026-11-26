@@ -210,6 +210,10 @@ def binding_for(request, reply):
 
     require(route.get("write") is False and not route.get("also_sends")
             and not result.get("also_sends"), "expected a read route")
+    route_id = short_text(route.get("id"), "route ID", 128)
+    answered_by = result.get("answer_route_id")
+    if answered_by is not None or reply.get("picked_by") == "the browser, for this value":
+        require(answered_by == route_id, "the captured response was not verified for the standing route")
     site = short_text(route.get("site"), "route site", 253).lower()
     input_flags = input_flags_for(route) if inspected_route is None else input_flags_for(route, inspected_route)
     source = source_for(request.get("source"), input_flags)
@@ -225,7 +229,7 @@ def binding_for(request, reply):
         pointer(key)
         require(key != "", "use a named field as the record key")
     return {
-        "route_id": short_text(route.get("id"), "route ID", 128), "site": site,
+        "route_id": route_id, "site": site,
         "source": source,
         "rows": rows, "key": key, "fields": sorted(fields),
     }, result, api_origin

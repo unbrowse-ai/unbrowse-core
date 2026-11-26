@@ -70,6 +70,7 @@ pub struct WalkedAnswer {
     pub data: serde_json::Value,
     pub url: url::Url,
     pub sent: Vec<unbrowse_learn::slots::Slot>,
+    pub route_id: String,
 }
 
 impl std::fmt::Debug for WalkedAnswer {
@@ -79,8 +80,8 @@ impl std::fmt::Debug for WalkedAnswer {
 }
 
 impl WalkedAnswer {
-    fn from_exchange(data: serde_json::Value, exchange: &Exchange) -> Self {
-        Self { data, url: exchange.url.clone(), sent: unbrowse_learn::slots::slots(exchange) }
+    fn from_exchange(data: serde_json::Value, exchange: &Exchange, route: &Route) -> Self {
+        Self { data, url: exchange.url.clone(), sent: unbrowse_learn::slots::slots(exchange), route_id: route.id.clone() }
     }
 }
 
@@ -118,7 +119,7 @@ pub fn walks_answer(route: &Route, trace: &Trace, given: &HashMap<String, String
     let j = its_call(route, trace)?;
     let exchange = &trace.exchanges[j];
     let data = as_the_route_reads(route, exchange, &asked_of(route, given))?;
-    Some(WalkedAnswer::from_exchange(data, exchange))
+    Some(WalkedAnswer::from_exchange(data, exchange, route))
 }
 
 /// The call of `trace` that is `route`'s target, answered: the last request the step would send, with a 2xx reply.
@@ -797,22 +798,22 @@ fn the_whole(data: Option<serde_json::Value>, cut: Option<&crate::run::Truncated
 /// one with records for it (`found_nothing` false) answers; where neither holds any, the walk found nothing, and the
 /// first that sends the value says so, never a call that does not send it (the page's own settings). Nothing is asked of the site: the browser already got it. None where the walk made neither call.
 fn the_browsers_answer(earlier: Option<&Trace>, first: &Route, learned: &Route, second: &Trace, given: &HashMap<String, String>) -> Option<WalkedAnswer> {
-    let own = its_call(learned, second).and_then(|j| Some((j, as_the_route_reads(learned, &second.exchanges[j], &asked_of(learned, &HashMap::new()))?)));
-    let beside = walks_call(earlier, first, second, given).and_then(|j| Some((j, as_the_route_reads(first, &second.exchanges[j], &asked_of(first, given))?)));
-    let observed = |(j, data): &(usize, serde_json::Value)| WalkedAnswer::from_exchange(data.clone(), &second.exchanges[*j]);
+    let own = its_call(learned, second).and_then(|j| Some((j, as_the_route_reads(learned, &second.exchanges[j], &asked_of(learned, &HashMap::new()))?, learned)));
+    let beside = walks_call(earlier, first, second, given).and_then(|j| Some((j, as_the_route_reads(first, &second.exchanges[j], &asked_of(first, given))?, first)));
+    let observed = |(j, data, route): &(usize, serde_json::Value, &Route)| WalkedAnswer::from_exchange(data.clone(), &second.exchanges[*j], route);
     // The call the ask was for held records on its first walk and holds none now: the walk found nothing, and that
     // call's own answer says so, whatever else the walk learned (a page's shell says nothing of the search).
     if let Some(answer) = beside.as_ref().filter(|_| sighting_found_nothing(earlier, first, second, given)) {
         return Some(observed(answer));
     }
-    let read: Vec<(usize, serde_json::Value)> = [own, beside].into_iter().flatten().collect();
+    let read: Vec<_> = [own, beside].into_iter().flatten().collect();
     // A call that answers the ask sends the value asked: a call of the page's own (its server's name and settings)
     // that a walk which found nothing learned is no answer to it.
     let now: Vec<String> = moved(first, given).iter().map(|(_, _, now)| now.to_lowercase()).collect();
     let sends = |j: usize| now.is_empty() || unbrowse_learn::slots::slots(&second.exchanges[j]).iter().any(|s| now.iter().any(|v| s.value.to_lowercase().contains(v.as_str())));
     read.iter()
-        .find(|(j, v)| sends(*j) && !found_nothing(&second.exchanges[*j], v, &asked_of(learned, given), None))
-        .or_else(|| read.iter().find(|(j, _)| sends(*j)))
+        .find(|(j, v, _)| sends(*j) && !found_nothing(&second.exchanges[*j], v, &asked_of(learned, given), None))
+        .or_else(|| read.iter().find(|(j, _, _)| sends(*j)))
         .or(read.first())
         .map(observed)
 }
@@ -1254,6 +1255,7 @@ mod tests {
         let (by_counts, learned) = (on("by-counts", "0", "brass"), on("learned", "20", "glass"));
         let answer = the_browsers_answer(Some(&first), &by_counts, &learned, &second, &glass()).expect("the browser got an answer");
         assert_eq!(answer.data, records("glass"), "the records the browser got for the word, not the counts");
+        assert_eq!(answer.route_id, "learned");
         assert!(answer.url.as_str().contains("per_page=20"), "the origin belongs to the same captured response");
         assert_eq!(the_browsers_answer(Some(&first), &learned, &by_counts, &second, &glass()).map(|a| a.data), Some(records("glass")), "whichever of the two is which");
         // The walk found nothing: its own answer, which says so, is the reply.

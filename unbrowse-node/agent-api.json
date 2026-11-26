@@ -746,6 +746,10 @@
           "type": "string",
           "description": "Origin of the HTTP response that answered the call, after redirects, when observed."
         },
+        "answer_route_id": {
+          "type": "string",
+          "description": "The route whose captured response answered the browser read. It may differ from the standing route."
+        },
         "ignored_inputs": {
           "type": "array",
           "items": {
