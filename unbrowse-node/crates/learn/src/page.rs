@@ -274,8 +274,8 @@ pub fn headings(body: &str) -> Vec<String> {
 }
 
 /// A page's answer, as a route that targets it answers: the JSON state it embeds in a `application/json` script
-/// (`__NEXT_DATA__`) when that state holds what the page shows, else the page read (`read`). `true` beside it says
-/// it is the page read.
+/// (`__NEXT_DATA__`) when that state holds what the page shows, else the page read (`read`). An embedded object
+/// also carries the rendered links when it has no `links` field. `true` beside it says it is the page read.
 pub fn answer(body: &str, base: &url::Url) -> (Value, bool) {
     answer_like(body, base, None, &[])
 }
@@ -290,7 +290,7 @@ pub fn answer_asked(body: &str, base: &url::Url, asked: &[&str]) -> (Value, bool
 /// The same, for a route that recorded its answer's shape (`like`): the state blob shaped like it, which stands as
 /// the answer even when it holds little of the page (a search with no results is still that search's state).
 pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&str]) -> (Value, bool) {
-    let page = read(body, base);
+    let mut page = read(body, base);
     let shaped = like.filter(|l| l.as_object().is_some_and(|o| !o.is_empty()));
     let embedded = crate::trace::embedded_json_like(body, shaped).and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let like_it = |state: &Value| shaped.is_some_and(|l| crate::trace::shares_top_keys(state, l));
@@ -299,14 +299,21 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&
         let state = state.to_string();
         asked.iter().filter(|v| v.trim().chars().count() >= 3 && !crate::slots::is_flag(v)).any(|v| crate::trace::carries_text(&state, v) && !says_most_of(&said, v))
     };
-    match embedded {
-        Some(state) if like_it(&state) => (state, false),
+    let mut state = match embedded {
+        Some(state) if like_it(&state) => state,
         // A reader sees the page's prices. A state that holds the page's words and none of the prices its text shows is
         // the frame the page drew them in, and the text answers.
-        Some(state) if prices_only_in_text(&state, page["text"].as_str().unwrap_or_default()) => (page, true),
-        Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => (state, false),
-        _ => (page, true),
+        Some(state) if prices_only_in_text(&state, page["text"].as_str().unwrap_or_default()) => return (page, true),
+        Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => state,
+        _ => return (page, true),
+    };
+    if let Some(object) = state.as_object_mut()
+        && !object.contains_key("links")
+        && page["links"].as_array().is_some_and(|links| !links.is_empty())
+    {
+        object.insert("links".into(), page["links"].take());
     }
+    (state, false)
 }
 
 /// The fewest lines with a price that make a page's text a price list.
@@ -713,6 +720,25 @@ mod tests {
         // The result's link, not the menu's: a page's chrome is not its answer.
         assert_eq!(v["links"][0]["url"], "https://www.example.com/packages/playwright");
         assert!(!v["links"].as_array().unwrap().iter().any(|l| l["url"] == "https://www.example.com/login"));
+    }
+
+    #[test]
+    fn a_page_answer_keeps_links_alongside_its_embedded_state() {
+        let html = r#"<html><head><title>Packages</title></head><body>
+            <nav><a href="/login">Sign in</a></nav>
+            <main><a href="/packages/playwright">playwright</a></main>
+            <script type="application/json">{"items":[{"name":"playwright","version":"1.56.0"}]}</script>
+            </body></html>"#;
+        let base = url::Url::parse("https://www.example.com/search?q=playwright").unwrap();
+        let shape = json!({ "items": [{"name": "playwright", "version": "1.56.0"}] });
+        let (replayed, is_page) = answer_like(html, &base, Some(&shape), &["playwright"]);
+        assert!(!is_page);
+        assert_eq!(replayed["items"], shape["items"]);
+        assert_eq!(replayed["links"], json!([{ "text": "playwright", "url": "https://www.example.com/packages/playwright" }]));
+
+        let html = html.replace(r#"{"items":"#, r#"{"links":["/packages/docs"],"items":"#);
+        let (replayed, _) = answer_like(&html, &base, Some(&shape), &["playwright"]);
+        assert_eq!(replayed["links"], json!(["/packages/docs"]));
     }
 
     #[test]
