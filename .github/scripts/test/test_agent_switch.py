@@ -152,7 +152,7 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 env = step.get("env") or {}
                 if "secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY" not in env.get("OPENCODE_CHATGPT_CREDENTIAL_KEY", ""):
                     continue
-                if "agent_cli.py" in run or '"$CLAUDE_BIN"' in run:
+                if "agent_cli.py" in run.replace("agent_cli.py --check-subscription", "") or '"$CLAUDE_BIN"' in run:
                     self.assertEqual(env.get("OPENCODE_API_KEY"), "${{ secrets.OPENCODE_API_KEY }}",
                                      (path.name, job, step.get("name")))
 

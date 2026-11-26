@@ -452,21 +452,21 @@ jobs:
           API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           MODEL_KEY: ${{ secrets.OPENCODE_API_KEY }}
-        run: '[ "$AGENT_AUTH" = chatgpt ] || [ -n "$API_KEY$OAUTH_TOKEN$MODEL_KEY" ] || { echo "::error::No Claude or OpenCode credential reaches the pr-agent-checks environment"; exit 1; }'
+        run: |
+          if [ -n "$MODEL_KEY" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+          fi
+          [ "$AGENT_AUTH" = chatgpt ] || [ -n "$API_KEY$OAUTH_TOKEN$MODEL_KEY" ] || { echo "::error::No Claude or OpenCode credential reaches the pr-agent-checks environment"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check the subscription OAuth grant when it is the only credential
-        if: vars.AGENT_AUTH == 'chatgpt'
+        if: vars.AGENT_AUTH == 'chatgpt' && steps.auth.outputs.has_key != 'true'
         env:
           OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_ACCESS_TOKEN || '' }}
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-        run: |
-          if [ -z "$OPENCODE_API_KEY" ]; then
-            python3 -I .github/scripts/agent_cli.py --check-subscription
-          fi
+        run: python3 -I .github/scripts/agent_cli.py --check-subscription
       # As in qa.yml: when a run on staging with the same skills, queries, scripts, CLI and workflows already passed,
       # its pass is kept as an empty cache entry under their hash, and the sessions are not run again here. Looked up,
       # never saved: nothing a pull request did is remembered, so a pull request that changes a skill asks the model

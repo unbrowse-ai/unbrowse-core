@@ -131,7 +131,11 @@ class Workflows(unittest.TestCase):
                 preflight = [s for s in steps[1:key] if "name: Check the subscription OAuth grant" in s]
                 if name == "pr-agent-checks.yml":
                     self.assertEqual(len(preflight), 1)
-                    self.assertEqual(condition(preflight[0]), "vars.AGENT_AUTH == 'chatgpt'")
+                    self.assertEqual(condition(preflight[0]),
+                                     "vars.AGENT_AUTH == 'chatgpt' && steps.auth.outputs.has_key != 'true'")
+                    auth = next(s for s in steps[:key] if "id: auth" in s)
+                    self.assertIn("MODEL_KEY: ${{ secrets.OPENCODE_API_KEY }}", auth)
+                    self.assertIn('echo "has_key=true" >> "$GITHUB_OUTPUT"', auth)
                     self.assertEqual(preflight[0].strip().splitlines()[-1].strip(),
                                      "run: python3 -I .github/scripts/agent_cli.py --check-subscription")
                 else:
