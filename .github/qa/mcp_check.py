@@ -33,6 +33,7 @@ import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -256,19 +257,19 @@ def chrome_shot(chrome, url, target, profile):
         return False
     # A Linux runner's AppArmor holds Chrome's sandbox back (ci.yml's engine job says the same): said outright there.
     unsandboxed = ["--no-sandbox"] if os.environ.get("QA_CHROME_NO_SANDBOX") == "1" else []
-    # Twice: on a busy Mac a headless Chrome now and then exits with no picture of a local page (QA 44915399195,
-    # do-data-url's card). A picture is not a verdict, so a second try changes no step's result but its picture.
-    for _ in range(2):
-        try:
-            subprocess.run(
-                [chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--window-size=1280,900",
-                 *unsandboxed, f"--user-data-dir={profile}", f"--screenshot={target}", url],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90, check=False,
-            )  # fmt: skip
-        except subprocess.TimeoutExpired:
-            continue
-        if is_png(target):
-            return True
+    # A timed-out or still-closing Chrome can hold the usual profile. Give the retry a separate one.
+    with tempfile.TemporaryDirectory(dir=profile.parent, prefix=profile.name + "-retry-") as retry:
+        for attempt in (profile, retry):
+            try:
+                subprocess.run(
+                    [chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--window-size=1280,900",
+                     *unsandboxed, f"--user-data-dir={attempt}", f"--screenshot={target}", url],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90, check=False,
+                )  # fmt: skip
+            except subprocess.TimeoutExpired:
+                continue
+            if is_png(target):
+                return True
     return False
 
 
