@@ -1213,10 +1213,11 @@ class RunAgain(Fixture):
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                messages = [{"id": 1, "method": "initialize"}, {"method": "notifications/initialized"},
-                            {"id": 2, "method": "tools/list"}]
+                messages = [json.dumps({"id": 1, "method": "initialize"}), "",
+                            json.dumps({"method": "notifications/initialized"}), "{malformed",
+                            "[]", json.dumps({"id": 2, "method": "tools/list"})]
                 run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
-                                     input="".join(json.dumps(message) + "\n" for message in messages),
+                                     input="\n".join(messages) + "\n",
                                      text=True, capture_output=True, check=True, timeout=10,
                                      env={**os.environ, "UNBROWSE_AGENT_TOKEN": "fixture",
                                           "UNBROWSE_NODE": f"http://127.0.0.1:{server.server_port}"})
@@ -1224,8 +1225,10 @@ class RunAgain(Fixture):
                 server.shutdown()
                 worker.join()
         self.assertEqual(requests, [("/mcp", "Bearer fixture", sid) for sid in (None, "test-session", "test-session")])
-        self.assertEqual([json.loads(line)["id"] for line in run.stdout.splitlines()], [1, 2])
-        self.assertEqual(json.loads(run.stdout.splitlines()[-1])["result"]["tools"], [{"name": "unbrowse_do"}])
+        replies = [json.loads(line) for line in run.stdout.splitlines()]
+        self.assertEqual([reply["id"] for reply in replies], [1, None, None, 2])
+        self.assertEqual([reply["error"]["code"] for reply in replies[1:3]], [-32700, -32600])
+        self.assertEqual(replies[-1]["result"]["tools"], [{"name": "unbrowse_do"}])
 
     def test_historical_mcp_isolates_transport_failures_and_does_not_block_unrelated_requests(self):
         import http.server
