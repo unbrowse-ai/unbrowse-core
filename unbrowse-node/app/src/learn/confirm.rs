@@ -305,6 +305,15 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
     if unbrowse_learn::answer::lists_nothing_beside(&read, &asked, None) || nothing_at_its_records(route, &read) {
         return Err("its answer lists nothing for the value".into());
     }
+    let kept = super::sighted::first_answer(route);
+    let changed_query = kept.as_ref().and_then(|h| h.query_records.as_ref()).filter(|_| moved.len() == 1).and_then(|before| {
+        super::sighted::query_records(route, &read, &now).filter(|current| {
+            route.heard.records_at.as_ref().is_none_or(|place| place == &current.place) && current.changed_from(before)
+        })
+    });
+    if let Some(current) = changed_query {
+        return Ok((Some(current.place), now[0].clone()));
+    }
     let ours = said_lines(&read, &[]);
     if ours.is_empty() {
         return Err("its answer says nothing".into());
@@ -312,7 +321,6 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
     let telling = telling_words(&now, &was);
     let place = records_place(&read, &telling);
     let set = |v: &[String]| v.iter().cloned().collect::<std::collections::BTreeSet<String>>();
-    let kept = super::sighted::first_answer(route);
     let first_rows = kept.as_ref().map(|h| set(&h.rows)).unwrap_or_default();
     // Said back by the records, never by the page's lines: a results page says the value back in its heading, its
     // crumb, its box and its share link whatever it found, its records empty (the incident this was built against).
@@ -477,7 +485,7 @@ pub(crate) fn as_records(v: &serde_json::Value) -> serde_json::Value {
 
 /// A key by its name: the part before anything a site writes into it (`search({"input":…})` is `search`), so the
 /// place of an answer's records reads the same whatever value the answer is for.
-fn key_name(k: &str) -> &str {
+pub(super) fn key_name(k: &str) -> &str {
     k.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).next().unwrap_or(k)
 }
 
@@ -1722,6 +1730,41 @@ mod tests {
         let asked = HashMap::from([("q".to_string(), "tokyo hotels".to_string())]);
         assert!(by_its_call(&hotels, &asked, &offers).is_err(), "a strip naming only the word both values share");
         assert!(by_its_call(&route, &glass(), &serde_json::json!({ "query": "glass", "results": [] })).is_err(), "nothing found");
+    }
+
+    #[test]
+    fn a_completed_query_can_confirm_changed_records_whose_titles_use_different_words() {
+        store::scratch_home("calls-first-result-arguments");
+        let mut route = route();
+        route.what = "search events and list their name, date, venue and link".into();
+        route.root = "https://shop.example/find?q=brass".into();
+        route.graph.steps[0].url = "https://shop.example/find?q={q}".into();
+        let page = |word: &str, status: &str, names: &[&str]| {
+            let args = serde_json::json!({"keyword": word, "page":0});
+            let operation = format!("searchEvents({args})");
+            let events: Vec<_> = names.iter().enumerate().map(|(i, title)| serde_json::json!({
+                "name": title, "date": "2026-12-03", "venue": "Main hall",
+                "url": format!("https://shop.example/events/{}-{i}", title.replace(' ', "-"))
+            })).collect();
+            serde_json::json!({
+                "state":{"queries":{(operation):{"status":status,"originalArgs":args,"data":{"events":events}}}},
+                "navigation": (0..1400).map(|n| serde_json::json!({"title": format!("site navigation label {n}")})).collect::<Vec<_>>()
+            })
+        };
+        let old = ["Brass Recital", "Harp Quartet", "Riverside Revue", "Folk Weekend", "Piano Night"];
+        let new = ["Modern Dance", "Fiddlers", "The Festival", "Singing Practice", "Stage Night"];
+        super::super::sighted::called(&route, &HashMap::new(), Some(&page("brass", "fulfilled", &old)), true, 40, 0);
+        assert!(super::super::sighted::first_answer(&route).unwrap().query_records.is_some(), "the cold result list is recorded");
+        let (place, said) = by_its_call(&route, &glass(), &page("glass", "fulfilled", &new)).expect("the completed query's event records changed");
+        assert_eq!((place.as_deref(), said.as_str()), (Some("state/queries/searchEvents/data/events"), "glass"));
+        assert!(by_its_call(&route, &glass(), &page("glass", "fulfilled", &old)).is_err(), "a new cache key cannot confirm stale records");
+        assert!(by_its_call(&route, &glass(), &page("glass", "pending", &new)).is_err(), "an in-flight entry cannot confirm");
+        assert!(by_its_call(&route, &glass(), &page("brass", "fulfilled", &new)).is_err(), "a different query cannot confirm");
+        let mut mixed = page("glass", "fulfilled", &new);
+        let earlier = page("brass", "fulfilled", &old);
+        mixed["state"]["queries"].as_object_mut().unwrap()
+            .extend(earlier["state"]["queries"].as_object().unwrap().clone());
+        assert!(by_its_call(&route, &glass(), &mixed).is_err(), "the records place would also carry a different query's cached results");
     }
 
     /// A page's state says its menus, its footer and its translations again for every value: thousands of values beside

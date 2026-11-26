@@ -35,6 +35,7 @@
   "api::tests::a_walk_and_its_replay_return_the_same_saved_records",
   "api::tests::a_warm_reply_is_judged_before_its_fields_are_projected",
   "api::tests::a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands",
+  "api::tests::a_completed_search_serves_its_changed_results_without_browser_confirmation",
   "api::tests::another_stored_read_is_called_before_browser_confirmation",
   "api::tests::a_browserless_search_serves_the_opening_pages_completed_empty_results",
   "api::tests::a_first_ask_past_its_wait_says_working_and_waiting_longer_collects_the_answer",

@@ -4903,6 +4903,45 @@ fn a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands() {
 }
 
 #[test]
+fn a_completed_search_serves_its_changed_results_without_browser_confirmation() {
+    let (home, rt, node, agent, _) = node_and_site("completed-search-records", vec![(200, "{}")]);
+    let body = |query: &str, title: &str| {
+        let args = json!({"keyword": query, "page": 0});
+        let key = format!("search({args})");
+        let events: Vec<_> = (1..=5).map(|i| json!({
+            "name": format!("{title} {i}"), "date": "2026-12-03",
+            "url": format!("https://shop.example/events/{}-{i}", title.replace(' ', "-"))
+        })).collect();
+        json!({
+            "queries": {(key): {"status": "fulfilled", "originalArgs": args, "data": {"events": events}}},
+            "navigation": (0..800).map(|i| json!({"title": format!("Navigation label {i}")})).collect::<Vec<_>>()
+        })
+    };
+    let port = a_site_answering_by_its_request(move |target| {
+        let (query, title) = if target.contains("q=chairs") { ("chairs", "New show") } else { ("mirrors", "Lamp concert") };
+        (200, body(query, title).to_string())
+    });
+    let mut page = a_lamps_route_on("bound-search", port);
+    page.what = "search events and list their name, date and link".into();
+    page.root = format!("http://127.0.0.1:{port}/find?q=lamps");
+    store::save_route(&page).unwrap();
+    crate::learn::sighted::called(&page, &HashMap::new(), Some(&body("lamps", "Lamp concert")), true, 1, 0);
+    let ask = |query| DoBody {
+        goal: page.what.clone(), url: format!("http://127.0.0.1:{port}/find?q={query}"), browser: "never".into(),
+        inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: true, budget_usdc: None,
+    };
+    let stale = rt.block_on(do_goal(&node, &agent, ask("mirrors"))).expect_err("the cache key changed but the records stayed the same");
+    assert_eq!(stale.0, StatusCode::PRECONDITION_FAILED);
+    let reply = rt.block_on(do_goal(&node, &agent, ask("chairs"))).expect("the completed result list changed");
+    assert_eq!(reply["route"]["id"], "bound-search", "{reply}");
+    assert_eq!(reply["route"]["verdict"], "agreed", "{reply}");
+    assert_eq!(reply["result"]["browser"], false, "{reply}");
+    assert!(reply["result"]["data"].to_string().contains("New show 2"), "{reply}");
+    assert_eq!(store::load_route(&page.id).unwrap().heard.records_at.as_deref(), Some("queries/search/data/events"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn another_stored_read_is_called_before_browser_confirmation() {
     let (home, rt, node, agent, _) = node_and_site("other-stored-read", vec![(200, "{}")]);
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
