@@ -1822,7 +1822,7 @@ fn with_fresh_refs(said: String, snapshot: Option<&str>) -> String {
         return said;
     }
     match snapshot.filter(|s| !s.trim().is_empty()) {
-        Some(s) => out.push_str(&format!("\nThe page's elements now, with the refs to use:\n{s}")),
+        Some(s) => out.push_str(&format!("\nTake a new snapshot (snapshot -i) to refresh the refs. A fresh snapshot is included below:\n{s}")),
         None => out.push_str(" Take a new snapshot (snapshot -i) for the page's elements now."),
     }
     out
