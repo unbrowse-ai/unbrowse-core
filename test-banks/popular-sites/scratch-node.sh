@@ -252,9 +252,18 @@ printf '{"path": "%s"}\n' "$dir/guard-chrome" > "$home/browser.json"
 settings false
 start
 wait_for
-# `agent new` names the agent's number and no longer prints its key; `agent token <n>` prints it.
-agent=$(in_scratch "$node" agent new bank 2>/dev/null | sed -n 's/.* agent token \([0-9][0-9]*\).*/\1/p' | head -n 1)
-[ -n "$agent" ] && in_scratch "$node" agent token "$agent" < /dev/null 2>/dev/null | grep -o 'unb_[A-Za-z0-9_.-]*' | head -n 1 > "$dir/token"
+# `agent new` prints the key itself on an older node, and names the agent's number without its key on a newer one, where
+# `agent token <n>` prints it. Take whichever this build does: the floor's run measures a release tag (UNB-307), so the
+# node can be older than this script.
+made=$(in_scratch "$node" agent new bank 2>/dev/null || true)
+token=$(printf '%s' "$made" | grep -o 'unb_[A-Za-z0-9_.-]*' | head -n 1 || true)
+if [ -z "$token" ]; then
+  agent=$(printf '%s' "$made" | sed -n 's/.* agent token \([0-9][0-9]*\).*/\1/p' | head -n 1)
+  if [ -n "$agent" ]; then
+    token=$(in_scratch "$node" agent token "$agent" < /dev/null 2>/dev/null | grep -o 'unb_[A-Za-z0-9_.-]*' | head -n 1 || true)
+  fi
+fi
+[ -n "$token" ] || { echo "couldn't make an agent key" >&2; tail -5 "$dir/node.log" >&2; exit 1; }
+printf '%s\n' "$token" > "$dir/token"
 chmod 600 "$dir/token"
-[ -s "$dir/token" ] || { echo "couldn't make an agent key" >&2; exit 1; }
 echo "scratch node on 127.0.0.1:$port, browsing through $chrome"
