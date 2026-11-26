@@ -269,6 +269,21 @@ mod tests {
     }
 
     #[test]
+    fn a_startup_fetch_keeps_its_grace_after_settle() {
+        const PAGE: &str = "https://shop.example/";
+        let (secs, sent) = (std::time::Duration::from_secs, tokio::time::Instant::now());
+        let waits = Waits::default();
+        let mut open = Open::default();
+        let request = serde_json::json!({
+            "method": "Network.requestWillBeSent",
+            "params": {"requestId": "feed", "type": "Fetch", "request": {"url": "https://shop.example/api/feed"}}
+        });
+        open.note(&request, PAGE, &[], sent);
+        assert!(open.holds(secs(1), sent + secs(7), &waits));
+        assert!(!open.holds(secs(5), sent + secs(11), &waits));
+    }
+
+    #[test]
     fn a_polling_page_cannot_extend_a_walk_past_its_wait_budget() {
         const PAGE: &str = "https://shop.example/items";
         let t0 = tokio::time::Instant::now();
@@ -2002,12 +2017,12 @@ impl Open {
 
     /// Whether the walk waits on, `past` its settle time: for what the page is still asking, and a moment after each
     /// ends, up to the walk's `asking` wait (`ASKING_GRACE`); for a script still arriving, up to its `scripts` wait; for
-    /// a data call within its `in_flight` grace. The grace cannot extend the walk beyond the larger of its
-    /// `asking` and `in_flight` waits past settle.
+    /// a data call during the initial `in_flight` grace or within that long of a later send. That grace cannot
+    /// extend the walk beyond the larger of its `asking` and `in_flight` waits past settle.
     fn holds(&self, past: std::time::Duration, now: tokio::time::Instant, waits: &Waits) -> bool {
         let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
         let on_its_way = past < waits.asking.max(waits.in_flight)
-            && self.calls.values().max().is_some_and(|sent| now.saturating_duration_since(*sent) < waits.in_flight);
+            && self.calls.values().max().is_some_and(|sent| past.min(now.saturating_duration_since(*sent)) < waits.in_flight);
         ((!self.asking.is_empty() || acting) && past < waits.asking) || (!self.scripts.is_empty() && past < waits.scripts) || on_its_way
     }
 }
@@ -2642,7 +2657,6 @@ async fn walk_tab(
         let wait_until = if opts.stop.is_some() { wait_until.min(now + STOP_LOOKS_EVERY) } else { wait_until };
         match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Some(Ok(msg))) => {
-                let received_at = tokio::time::Instant::now();
                 // Which session the event is from: the page's, or a worker's/out-of-process frame's. Its requests
                 // are logged under the session's name so a same-numbered request on another session never pairs
                 // with the wrong answer.
@@ -2701,7 +2715,7 @@ async fn walk_tab(
                 }
                 if msg.text.contains("\"Network.") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
-                        open.note(&v, &opts.url, &page_asked, received_at);
+                        open.note(&v, &opts.url, &page_asked, msg.received_at);
                     }
                 }
                 if let Some(c) = cast.as_mut() {
