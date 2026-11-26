@@ -25,7 +25,9 @@ class SkillTriggerTest(unittest.TestCase):
         init = json.dumps({"type": "system", "subtype": "init", "tools": [name]})
         lines = [init, use(name, skill="unbrowse")]
         self.assertTrue(skill_trigger.had_skills(lines))
-        self.assertTrue(skill_trigger.judge({"id": "q", "wants": "unbrowse"}, lines, OURS)["pass"])
+        judged = skill_trigger.judge({"id": "q", "wants": "unbrowse"}, lines, OURS)
+        self.assertTrue(judged["pass"])
+        self.assertEqual(judged["first"], "unbrowse")
         self.assertFalse(skill_trigger.judge({"id": "q", "wants": "none"}, lines, OURS)["pass"])
 
     def test_the_mcp_opener_only_reads_installed_skills(self):
