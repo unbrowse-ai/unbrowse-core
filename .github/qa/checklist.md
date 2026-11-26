@@ -170,11 +170,9 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     a different one each time and none blank. A new node first shows setting up, one step at a time: Welcome (Get
     started), its terms (Agree and continue), then, in that same window only, a sign-in (Skip for now), then the AI
     apps found here (Skip, or Next when none is found), ChatGPT and Claude on the web (Not now) and You're set (Open
-    Unbrowse): click through what shows as its owner would, and say so. If a click reports `TextNotFound` during
-    onboarding, read a fresh `window` `shot`. Continue only when the picture shows that onboarding advanced to the next
-    step or reached the sidebar. Record the picture as the evidence. If the transition is still missing, report `fail`.
-    A new node then lists only its basic screens (Agents, Money, Vault, Settings) with More screens under them: click
-    More screens first, and the sidebar lists every screen. A sidebar click that fails to draw its named screen is `fail`.
+    Unbrowse): click through what shows as its owner would, and say so. A new node then lists only its basic screens
+    (Agents, Money, Vault, Settings) with More screens under them: click More screens first, and the sidebar lists every
+    screen. A click whose text isn't drawn comes back as an error naming it: that screen is missing, `fail`.
     Journeys: window-screens.
 27. **an agent that needs the owner asks in the window.** `window` `open` first if no window is open (this check runs
     in a shard of its own, apart from 25 and 26): then `unbrowse_browse` in session `qa-w`

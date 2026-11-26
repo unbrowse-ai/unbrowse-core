@@ -44,29 +44,6 @@ for a person. The secret may be on either; the workflow names the environment so
 
 Nothing else is needed: no Claude organization, no GitHub App, no `/install-github-app`, no plan.
 
-## ChatGPT subscription for CI
-
-Set `AGENT_AUTH=chatgpt` to run the model steps through OpenCode with GPT-6.2 Sol, High reasoning, and Ultrafast.
-This includes PR and staging QA, skill triggers, the task bank, Code Review, PR Steward, staging autofix, Bank
-Writes, and SDK polish. The selected ChatGPT account must have Ultrafast access. The model step ignores API keys
-in this mode.
-
-OpenCode sends model requests directly to OpenAI with a delegated **Sign in with ChatGPT** access token. The
-wrapper checks plan permission, audience and expiry. It keeps the bearer out of the inherited MCP environment.
-[OpenAI’s ChatGPT plan inference docs](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
-
-CI obtains a current grant for each OpenCode invocation from `OPENCODE_CHATGPT_CREDENTIAL_URL` using the step’s
-`OPENCODE_CHATGPT_CREDENTIAL_KEY`. The Cloudflare Worker in `.github/ci-oauth` only handles credentials. One durable
-session stores and rotates the refresh credential. It issues access tokens with a one-hour lifetime and starts
-renewing with 20 minutes remaining. If an exchange fails, it can still hand out the current grant until expiry.
-Long bank jobs can start new invocations after earlier grants expire. A step-scoped
-`OPENCODE_CHATGPT_ACCESS_TOKEN` overrides the credential endpoint for a one-hour canary.
-
-To provision the credential Worker, use the staging config and set `CI_ACCESS_KEY` and `OPENAI_OAUTH_SEED` as
-Worker secrets. The seed contains `access`, `refresh`, `clientID`, `expiresAt` in milliseconds, and a unique
-`generation` from a dedicated OpenCode ChatGPT login. Use a new generation when reauthorizing a revoked login.
-Only the Worker holds the refresh credential. CI’s key can fetch a short-lived grant from `/v1/chatgpt-access`.
-
 ## When each one runs
 
 **Code review.** After `pr-signal` completes: so on open, reopen, ready for review, every push, and a label change.
