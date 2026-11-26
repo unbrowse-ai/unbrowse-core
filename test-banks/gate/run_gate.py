@@ -47,7 +47,7 @@ Outcomes, one per task:
   infra               the MCP server never connected, the judge gave no verdict, or the answer was not the node's
                       (fail_reason "off_node": a tool other than the node's ran, or it answered with no call to
                       the node): rerun, never scored
-needed_hands (a flag): an unbrowse_do reply in the trace said the page needs clicks or typing (how: browse).
+needed_hands (a flag): the task requires an authenticated interaction, or an unbrowse_do reply said the page needs clicks or typing.
 node_peak_rss_mb: with --node-pid-file, the most the node held while the task ran (sampled every --rss-every seconds;
   tasks run side by side share the node, so each records the node's peak over its own run). A node over --rss-cap-mb
   (2.5 GB: a node walking sites stays under it, UNB-208 B11) is killed, and no task starts after it.
@@ -60,6 +60,7 @@ import concurrent.futures as cf
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -86,6 +87,40 @@ with open(os.path.join(HERE, "judge-warm.md")) as _f:
 with open(os.path.join(HERE, "judge-warm-read.md")) as _f:
     JUDGE_WARM_READ = _f.read()
 TOP1K = os.path.join(os.path.dirname(HERE), "popular-sites", "top-1000.json")
+READ_LINKS = (
+    '- If a required link appears in a snapshot without its URL, read the href using its actual reference. '
+    'For example, send ["get", "attr", "@e2", "href"] to unbrowse_browse. Resolve relative URLs against the page.\n'
+)
+COLD_RULES = (
+    '- If the tool offers a one-call path, start with the Start page as url and the full Task text as goal. '
+    'If it offers a browser, use the site\'s own search, filters and pagination.\n'
+    + READ_LINKS +
+    '- After completing a read by hand, if the node did not return a saved route for that read, close the tab with '
+    'unbrowse_browse using do: ["close"], the browser site, and the full Task text as goal. This finishes learning '
+    'from the traffic you already read. Close only after you have collected the evidence.\n'
+    '- If a bot check or CAPTCHA stops you, pass it through the node itself using unbrowse_challenge until it '
+    'no longer asks, then go on. Report a gate only when the node could not pass it. Never get around a paywall or a login.'
+)
+PAIRED_COLD_RULES = (
+    '- This is the browserful half of a cold and warm pair. Start one session using unbrowse_browse with the browser '
+    'site, the full Task text as goal, and do: ["open", "<Start page>"]. Collect the requested data in that session '
+    'using the site’s search page and controls. Keep the session through any visible interaction and use it for any '
+    'normal verification the site asks you to complete. If access is blocked in this session, report what the site showed.\n'
+    + READ_LINKS +
+    '- After you have read the requested data, close that session with unbrowse_browse, do: ["close"], the same browser '
+    'site and the full Task text as goal. This saves the route the warm ask will use. Confirm the close reply recorded '
+    'the route before reporting the answer.'
+)
+WARM_RULES = (
+    '- This warm task measures replay of a route learned by the preceding task on this node. '
+    'Start with unbrowse_do using the Start page as url, the full Task text as goal, and browser: "never". '
+    'If the node is still working, collect the same ask by its ID.\n'
+    '- If goal lookup misses, use unbrowse_search with an empty query to list local routes. Inspect a saved route '
+    'for the same site and operation, then use unbrowse_call with browser: "never" and the current task\'s values.\n'
+    '- Use the order and fields of the site records returned by replay. Use the saved route for any additional '
+    'fields you need. Keep the requested search values in any follow-up calls. Do not open a browser to confirm the '
+    'results, learn the route again, or use a remote route. If replay does not supply the requested data, report the failure and its evidence.'
+)
 SYSTEM = ("You are a careful web research agent in a benchmark. Follow the user's rules exactly and end "
           "with the requested JSON block. If three attempts to access the same site fail with DNS, "
           "connection, or request-timeout errors, stop retrying that site. Changing its path, country, "
@@ -101,35 +136,97 @@ SECRET = re.compile(r"(unb_[A-Za-z0-9_.-]{8,}|sk-ant-[A-Za-z0-9_-]+|gh[pousr]_[A
 HANDS = re.compile(r'(?i)"how"\s*:\s*"browse"|needs (clicks|hands)|needs clicks or typing')
 NO_SERVER = re.compile(r"(?i)not (available|connected)|failed to connect|no .*tool")
 LOADS_TOOLS = {"ToolSearch"}
-# What the node said answered an ask: a route it called (`called`), or the page learned, walked or handed over.
-HOW = re.compile(r'"how"\s*:\s*"([a-z_]+)"')
-BROWSER_USED = re.compile(r'"browser"\s*:\s*true')
+TRACE_RESULT_LIMIT = 8_000
+JUDGE_TRACE_LIMIT = 20_000
 
 
 def reply_says(text):
     """What one node reply says about how it was answered: its `how`s, whether the browser ran, whether the page needs
-    hands. Read from the whole reply, before the trace cuts it to 4000 characters: the node writes `browser` last, and
+    hands. Read from the whole reply before the trace cuts it: the node writes `browser` last, and
     a fresh verifier of #935 (25 Nov 2026) found a 6 KB warm reply that used the browser scored right."""
-    return {"how": sorted(set(HOW.findall(text))), "browser": bool(BROWSER_USED.search(text)),
-            "hands": bool(HANDS.search(text))}
+    try:
+        reply = json.loads(text)
+    except json.JSONDecodeError:
+        return {"how": [], "browser": False, "hands": bool(HANDS.search(text))}
+    if not isinstance(reply, dict):
+        return {"how": [], "browser": False, "hands": False}
+    how = reply.get("how")
+    result = reply.get("result")
+    meta = [reply, result] if isinstance(result, dict) else [reply]
+    pages = reply.get("pages")
+    parts = meta
+    if how == "pages" and isinstance(pages, list):
+        parts = meta + [page for page in pages if isinstance(page, dict)]
+    notes = (part.get(key) for part in parts for key in ("why", "error", "note"))
+    route = reply.get("route")
+    route_id = meta[-1].get("learned_again") or meta[-1].get("route_id") or reply.get("route_id")
+    if route_id is None and isinstance(route, dict):
+        route_id = route.get("id")
+    learned = reply.get("learned")
+    companions = reply.get("learned_routes")
+    return {"how": [how] if isinstance(how, str) else [],
+            "browser": any(part.get("browser") is True for part in parts),
+            "hands": any(part.get("how") == "browse" or part.get("outcome") == "needs_hands" for part in parts)
+                     or any(HANDS.search(note) for note in notes if isinstance(note, str)),
+            "route": route_id if isinstance(route_id, str) else None,
+            "learned": [row["route_id"] for row in learned if isinstance(row, dict) and isinstance(row.get("route_id"), str)]
+                       if isinstance(learned, list) else [],
+            "companions": [route for route in companions if isinstance(route, str)] if isinstance(companions, list) else [],
+            "answered_empty": reply.get("outcome") == "answered_empty",
+            "ok": meta[-1].get("ok") is True}
 
 
 def warm_browser(calls):
     """Why a warm ask was not answered by the route the cold ask learned, from the node's own replies, or "".
-    The node says it: each unbrowse_do reply's `how` (only `called` is the route) and `browser`; driving the page with
-    unbrowse_browse is the browser by definition. A wall is not this: the agent reports it as a gate (set aside)."""
+    Read completed do and call replies. An ask ID means the call is still in progress. Driving or walking a page is
+    browser use. The agent separately reports a wall as a gate."""
     why = []
     for c in calls:
         tool, said = c.get("tool", ""), c.get("said") or reply_says(c.get("result") or "")
         if tool.endswith("unbrowse_browse"):
             why.append("drove the page with unbrowse_browse")
-        elif tool.endswith("unbrowse_do") and not c.get("is_error"):
-            hows = said["how"]
-            if any(h != "called" for h in hows):
-                why.append("unbrowse_do answered how=" + ",".join(h for h in hows if h != "called"))
-            elif said["browser"]:
-                why.append("unbrowse_do answered with browser: true")
+        elif tool.endswith("unbrowse_walk"):
+            why.append("walked the page with unbrowse_walk")
+        elif tool.endswith("unbrowse_challenge"):
+            why.append("used the browser challenge tool")
+        elif tool.endswith("unbrowse_observe") and not c.get("is_error"):
+            why.append("read a browser snapshot with unbrowse_observe")
+        elif tool.endswith(("unbrowse_do", "unbrowse_call")):
+            name = "unbrowse_do" if tool.endswith("unbrowse_do") else "unbrowse_call"
+            if said["browser"]:
+                why.append(f"{name} answered with browser: true")
+            if c.get("is_error"):
+                continue
+            hows = [h for h in said["how"] if h not in ("called", "working")] if name == "unbrowse_do" else []
+            if hows:
+                why.append(f"{name} answered how=" + ",".join(hows))
     return "; ".join(dict.fromkeys(why))
+
+
+def route_evidence(trace, *, cold):
+    """Saved cold route IDs or successful warm replay route IDs, from complete node metadata."""
+    seen = set()
+    for call in trace:
+        tool = call.get("tool", "")
+        if call.get("is_error") or not tool.startswith("mcp__unbrowse"):
+            continue
+        said = call.get("said") or reply_says(call.get("result") or "")
+        if cold and tool.endswith("unbrowse_browse"):
+            seen.update(said.get("learned") or ())
+        if tool.endswith("unbrowse_walk") and cold and said.get("route"):
+            seen.add(said["route"])
+        how = "learned" if cold else "called"
+        answered = said.get("ok") or (not cold and said.get("answered_empty"))
+        if tool.endswith("unbrowse_do") and how in said["how"] and answered and said.get("route"):
+            seen.add(said["route"])
+            if cold:
+                seen.update(said.get("companions") or ())
+        if not cold and tool.endswith("unbrowse_call") and answered:
+            args = call.get("input")
+            actual = said.get("route") or (args.get("route_id") if isinstance(args, dict) else None)
+            if isinstance(actual, str):
+                seen.add(actual)
+    return seen
 LOCK = threading.Lock()
 RSS_CAP_MB = 2560
 CHECK_KINDS = {
@@ -177,6 +274,21 @@ def run_claude(cmd, timeout):
             return out.splitlines(), "timeout", True
 
 
+def trace_excerpt(text):
+    return limit_evidence(SECRET.sub("[REDACTED]", text), TRACE_RESULT_LIMIT)
+
+
+def limit_evidence(text, limit):
+    if len(text) <= limit:
+        return text
+    gap = "\n[Middle of tool reply omitted]\n"
+    kept = limit - len(gap)
+    if kept < 5:
+        return text[:limit]
+    first = kept * 4 // 5
+    return text[:first] + gap + text[-(kept - first):]
+
+
 def parse_stream(lines):
     calls, pending, final, meta = [], {}, None, {}
     for line in lines:
@@ -196,7 +308,7 @@ def parse_stream(lines):
                     content = b.get("content")
                     text = content if isinstance(content, str) else " ".join(
                         x.get("text", "") for x in (content or []) if isinstance(x, dict))
-                    c.update(is_error=bool(b.get("is_error")), result=SECRET.sub("[REDACTED]", text)[:4000],
+                    c.update(is_error=bool(b.get("is_error")), result=trace_excerpt(text),
                              said=reply_says(text))
                     calls.append(c)
         elif ev.get("type") == "result":
@@ -214,14 +326,52 @@ def last_json(text):
     return None
 
 
+def judge_evidence(trace):
+    replies, actions = [], []
+    last_read = None
+    for number, call in enumerate(trace, start=1):
+        tool = call["tool"]
+        result = call.get("result") or ""
+        arguments = call.get("input") or {}
+        words = arguments.get("do") if isinstance(arguments, dict) else None
+        if not call.get("is_error") and tool.endswith(("unbrowse_do", "unbrowse_call")):
+            if (call.get("said") or reply_says(result)).get("ok"):
+                last_read = len(replies)
+        if tool.endswith("unbrowse_browse") and isinstance(words, list) and words:
+            action = words[0]
+            if action in ("open", "click", "fill", "type", "press", "eval", "get", "snapshot", "scroll"):
+                tool = f"{tool} ({action})"
+            if action in ("click", "fill", "type", "press"):
+                actions.append(f"{number}. {tool}: {result[:180]}")
+        replies.append(f"{number}. {tool}: {result}")
+    separator = "\n---\n"
+    seen = separator.join(replies)
+    if len(seen) <= JUDGE_TRACE_LIMIT:
+        return seen
+    action_summary = "\n".join(actions)[:2_000]
+    summary = f"\nBrowser actions by call number:\n{action_summary}\n" if action_summary else ""
+    remaining = JUDGE_TRACE_LIMIT - len(summary) - len(separator) * (len(replies) - 1)
+    other = list(range(len(replies)))
+    if last_read is not None:
+        # Earlier navigation and discovery can fill the trace while the final read holds the requested records.
+        replies[last_read] = limit_evidence(replies[last_read], max(0, min(remaining // 2, TRACE_RESULT_LIMIT + 128)))
+        remaining -= len(replies[last_read])
+        other.remove(last_read)
+    # Short replies leave room for longer ones, and even middle replies retain an excerpt in time order.
+    for position, i in enumerate(sorted(other, key=lambda i: len(replies[i]))):
+        replies[i] = limit_evidence(replies[i], max(0, remaining // (len(other) - position)))
+        remaining -= len(replies[i])
+    return separator.join(replies) + summary
+
+
 def judge_prompt(task, res, cold=None):
     """The judge's ask. A warm twin (`after`) is also shown its cold twin's task and answer: it is right only if the cold
     answer was, this one matches it in kind, and its records changed with the value. A twin whose cold run left no
     answer is judged against nothing, and says so."""
-    seen = "\n---\n".join(f"{c['tool']}: {c.get('result', '')[:1500]}" for c in res["trace"][-6:])
     text = JUDGE.format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]), check=task["check"],
                         check_words=describe_check(task["check"]), answer=json.dumps(res["answer"], indent=1),
-                        seen=seen[-9000:] or "(no tool results)", needed_hands="yes" if res["needed_hands"] else "no")
+                        seen=judge_evidence(res["trace"]) or "(no tool results)",
+                        needed_hands="yes" if res["needed_hands"] else "no")
     if task.get("after"):
         text += (JUDGE_WARM_READ if task.get("kind") == "read" else JUDGE_WARM).format(cold_task=taskmod.fill_dates((cold or {}).get("task_text") or task["after"]),
                                   cold_answer=json.dumps((cold or {}).get("answer"), indent=1) if cold else
@@ -235,7 +385,6 @@ def read_verdict(lines):
     verdict = last_json(final)
     if not isinstance(verdict, dict) or not isinstance(verdict.get("meets_check"), bool):
         return None, meta
-    verdict.setdefault("finished", True)
     return verdict, meta
 
 
@@ -243,8 +392,10 @@ def first_outcome(res):
     """The outcome the client's run alone settles, or None when the answer goes to the judge."""
     ans, calls = res.get("answer"), res.get("trace") or []
     unb = [c for c in calls if c["tool"].startswith("mcp__unbrowse")]
-    res["needed_hands"] = any(c["tool"].endswith("unbrowse_do") and (c.get("said") or reply_says(c.get("result") or ""))["hands"]
-                              for c in unb)
+    res["needed_hands"] = res.get("phase") == "authed" or any(
+        c["tool"].endswith("unbrowse_do") and (c.get("said") or reply_says(c.get("result") or ""))["hands"]
+        for c in unb
+    )
     res["browsed"] = any(c["tool"].endswith("unbrowse_browse") for c in unb)
     if res.get("phase") == "warm":
         res["warm_browser"] = warm_browser(unb)
@@ -263,9 +414,17 @@ def first_outcome(res):
         return "error"
     if ans["status"] == "gate":
         return "set_aside"
-    # For a nonsense value an honest "nothing found" is the answer, so it goes to the judge like any other.
-    if ans["status"] == "failed" and not str(res.get("check", "")).startswith("none:"):
-        return "honest_fail"
+    if ans["status"] == "failed":
+        # A no-results answer can use "failed" after a completed read. A pending reply gives the judge no site data.
+        read_tools = ("unbrowse_do", "unbrowse_call", "unbrowse_browse")
+        got_data = any(
+            not c.get("is_error")
+            and c["tool"].endswith(read_tools)
+            and (c.get("said") or reply_says(c.get("result") or ""))["how"] != ["working"]
+            for c in unb
+        )
+        if not str(res.get("check", "")).startswith("none:") or not got_data:
+            return "honest_fail"
     return None
 
 
@@ -275,7 +434,7 @@ def judged_outcome(res, verdict, meta):
         return "infra"
     if not verdict["meets_check"]:
         return "confidently_wrong"
-    if res["needed_hands"] and not verdict.get("finished", True):
+    if (res.get("phase") == "authed" or res["needed_hands"]) and verdict.get("finished") is not True:
         return "unfinished"
     # A warm ask the route did not answer is a failure whatever it answered (Lewis, 25 Nov 2026: "needs the browser =
     # fail"): the cold ask learned a route, and a new value must be called on it, no browser.
@@ -289,16 +448,42 @@ def twin_outcome(res, cold):
     cold ask did not come out right has nothing to match: a wall there sets the pair aside, an infrastructure fault
     reruns it, and any other cold outcome makes the twin a fail it did not choose, never a confident wrong answer of its
     own. A local judged run on 25 Nov 2026 filed real rice cookers confidently wrong because the cold ask met the wall."""
-    if res.get("phase") != "warm" or not cold or cold.get("outcome") == "right" or res["outcome"] in ("infra", "error"):
-        return res["outcome"]
+    outcome = res["outcome"]
+    if res.get("phase") != "warm" or outcome in ("infra", "error"):
+        return outcome
+    if not cold:
+        if outcome == "right":
+            res["fail_reason"] = "the paired cold ask has no recorded outcome"
+            return "honest_fail"
+        return outcome
+    if cold.get("outcome") == "right":
+        if outcome == "right":
+            if "chrome_launches" in cold and cold["chrome_launches"] != 1:
+                count = cold["chrome_launches"]
+                res["fail_reason"] = f"expected one Chrome launch in the paired cold ask, saw {count if count is not None else 'missing evidence'}"
+                return "honest_fail"
+            saved = route_evidence(cold.get("trace") or [], cold=True)
+            replayed = route_evidence(res.get("trace") or [], cold=False)
+            if not replayed or replayed - saved:
+                res["fail_reason"] = "warm replay did not use a route saved by its cold ask"
+                return "honest_fail"
+        return outcome
     was = cold.get("outcome")
     res["fail_reason"] = f"cold_{was}: its cold ask came out {was}, so there was no learned route to match"
     return was if was in ("set_aside", "infra") else "honest_fail"
 
 
-def client_argv(args, task, mcp):
-    prompt = (PROMPT_AUTHED if task.get("phase") == "authed" else PROMPT).format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
-                           today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps)
+def client_argv(args, task, mcp, *, paired_cold=False):
+    phase = task.get("phase")
+    # Some practice forms store usernames in a 20-character column. Keep all 64 random bits.
+    signup_name = "ubqa" + secrets.token_hex(8) if phase == "authed" else ""
+    cold_rules = PAIRED_COLD_RULES if paired_cold else COLD_RULES
+    prompt = (PROMPT_AUTHED if phase == "authed" else PROMPT).format(
+        task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
+        today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps,
+        phase_rules=WARM_RULES if phase == "warm" else cold_rules,
+        signup_name=signup_name,
+    )
     return claude_cmd(args, prompt, SYSTEM, args.model, mcp=mcp)[1:]
 
 
@@ -443,6 +628,7 @@ def _todo(args):
 def cmd_prepare(args):
     todo = _todo(args)
     cold = [t for t in todo if not t.get("after")]
+    paired = {t["after"] for t in todo if t.get("after")} if args.slice else set()
     rounds = [cold[i:i + args.per] for i in range(0, len(cold), args.per)]
     if len(rounds) > len(args.mcp):
         raise SystemExit(f"{len(rounds)} rounds of {args.per} need {len(rounds)} nodes; {len(args.mcp)} given")
@@ -451,7 +637,7 @@ def cmd_prepare(args):
         folder = os.path.join(args.dir, f"round-{r}")
         os.makedirs(folder, exist_ok=True)
         for k, t in enumerate(tasks):
-            _write_args(os.path.join(folder, f"{k:03}.args"), client_argv(args, t, args.mcp[r]))
+            _write_args(os.path.join(folder, f"{k:03}.args"), client_argv(args, t, args.mcp[r], paired_cold=t["id"] in paired))
             with open(os.path.join(folder, f"{k:03}.task.json"), "w") as f:
                 json.dump(t, f)
         # The warm wave: run after the round's cold wave, before its node stops (the workflow waits between them).
@@ -479,6 +665,15 @@ def _read_lines(path):
         return []
     with open(path, errors="replace") as f:
         return f.read().splitlines()
+
+
+def _chrome_launches(path):
+    try:
+        counts = _read_lines(path)
+    except OSError:
+        return None
+    count = counts[0] if len(counts) == 1 else ""
+    return int(count) if re.fullmatch(r"[0-9]+", count) else None
 
 
 def cmd_judges(args):
@@ -514,6 +709,9 @@ def cmd_collect(args):
         for name in sorted(f for f in os.listdir(base) if f.endswith(".res.json")):
             with open(os.path.join(base, name)) as f:
                 res = json.load(f)
+            if args.require_cold_browser and res.get("phase") == "cold":
+                stem = os.path.join(base, name.removesuffix(".res.json"))
+                res["chrome_launches"] = _chrome_launches(stem + ".chrome-launches.txt")
             if res["outcome"] is None:
                 out = os.path.join(args.dir, "judge", f"{folder.replace('/', '-')}-{name[:-len('.res.json')]}.out")
                 res["outcome"] = judged_outcome(res, *read_verdict(_read_lines(out)))
@@ -521,6 +719,36 @@ def cmd_collect(args):
             final[res["id"]] = res
             write_result(res, args.out)
     return 0
+
+
+def cmd_browser_verdict(args):
+    status = 0
+    if not os.path.isdir(args.dir):
+        print("REFUSE task bank: missing the browser launch counts for the slice")
+        return 1
+    results = load_results(args.results)
+    paired = {r["after"] for r in results.values() if r.get("phase") == "warm" and r.get("after")}
+    for task_id in sorted(paired):
+        cold = results.get(task_id, {})
+        if cold.get("outcome") != "right":
+            continue
+        count = cold.get("chrome_launches")
+        print(f"{task_id} cold Chrome launches: {count if count is not None else 'missing'}")
+        if count != 1:
+            print(f"REFUSE task bank: expected one cold Chrome launch for {task_id}")
+            status = 1
+    warm_folders = [folder for folder in _folders(args.dir) if folder.endswith("/warm")]
+    if paired and not warm_folders:
+        print("REFUSE task bank: missing the warm Chrome launch counts for the slice")
+        return 1
+    for folder in warm_folders:
+        count = _chrome_launches(os.path.join(args.dir, folder, "chrome-launches.txt"))
+        round_name = folder.removesuffix("/warm")
+        print(f"{round_name} warm Chrome launches: {count if count is not None else 'missing'}")
+        if count != 0:
+            print(f"REFUSE task bank: expected zero warm Chrome launches in {round_name}")
+            status = 1
+    return status
 
 
 NOT_MEASURED = ("infra", "error")
@@ -790,6 +1018,10 @@ def main(argv=None):
     co = sub.add_parser("collect", help="read the judges' runs, append every task's result")
     co.add_argument("--dir", required=True)
     co.add_argument("--out", required=True)
+    co.add_argument("--require-cold-browser", action="store_true", help="read per-task Chrome launch counts for paired cold asks")
+    browser = sub.add_parser("browser-verdict", help="check the slice's paired cold and warm Chrome launch counts")
+    browser.add_argument("--dir", required=True)
+    browser.add_argument("--results", required=True)
     left = sub.add_parser("left", help="how many tasks are not run yet (or only into infrastructure trouble)")
     left.add_argument("--out", required=True)
     left.add_argument("--slice")
@@ -817,7 +1049,7 @@ def main(argv=None):
         p.add_argument("--build", default="")
     a = ap.parse_args(argv)
     return {"run": cmd_run, "score": cmd_score, "left": cmd_left, "prepare": cmd_prepare, "judges": cmd_judges,
-            "collect": cmd_collect, "tasks": cmd_tasks, "again": cmd_again}[a.cmd](a)
+            "collect": cmd_collect, "tasks": cmd_tasks, "again": cmd_again, "browser-verdict": cmd_browser_verdict}[a.cmd](a)
 
 
 if __name__ == "__main__":
