@@ -1872,7 +1872,7 @@ fn with_walk_evidence(mut reply: Value, route: &store::Route, inputs: &HashMap<S
             let matches = |slot: &unbrowse_learn::slots::Slot| {
                 slot.value == value || unbrowse_learn::lab::forms::value_in_a_format(&value, &slot.value)
             };
-            values.next().is_some_and(&matches) && values.all(matches)
+            values.next().is_some_and(matches) && values.all(matches)
         }));
         (!sent).then_some(name)
     }));
