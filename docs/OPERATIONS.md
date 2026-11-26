@@ -50,7 +50,8 @@ Cargo features, all off by default (`unbrowse-node/app/Cargo.toml`):
 
 ### The release repository variables
 
-`release.yml` passes three repository variables to the build (`programs` job, `env`):
+`release.yml` reads build variables from the repository running it (`programs` job, `env`). Configure these in
+`unbrowse-ai/unbrowse` for published artifacts. Core's repository variables apply to its own build runs.
 
 ```yaml
 UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-testnet' }}
@@ -60,17 +61,20 @@ UNBROWSE_SHARE_DEFAULT: ${{ vars.UNBROWSE_SHARE_DEFAULT }}
 
 and reads one more, `MACOS_NOTARIZED` (`true` changes the release notes' Mac text).
 
-| Variable | Set now (read 30 Oct 2026) | What it should be |
+| Variable | Core setting on 30 October 2026 | Public release setting |
 |---|---|---|
 | `UNBROWSE_SITE` | the landing Worker's `workers.dev` address | the landing site, until it serves at unbrowse.ai (§5) |
 | `UNBROWSE_DEFAULT_CHAIN` | unset: releases now start on `arc-testnet`, the workflow's fallback | unset or `arc-testnet` for the testnet launch, `arc-mainnet` for mainnet |
 | `UNBROWSE_SHARE_DEFAULT` | unset, so `used` | `used` unless decided otherwise |
 
 ```sh
-gh variable set UNBROWSE_DEFAULT_CHAIN --repo unbrowse-ai/unbrowse-core --body arc-testnet
-gh variable set UNBROWSE_SITE --repo unbrowse-ai/unbrowse-core --body "https://unbrowse-landing.<account>.workers.dev"
-gh variable list --repo unbrowse-ai/unbrowse-core
+gh variable set UNBROWSE_DEFAULT_CHAIN --repo unbrowse-ai/unbrowse --body arc-testnet
+gh variable set UNBROWSE_SITE --repo unbrowse-ai/unbrowse --body "https://unbrowse-landing.<account>.workers.dev"
+gh variable list --repo unbrowse-ai/unbrowse
 ```
+
+The example selects testnet. For a mainnet release, set `UNBROWSE_DEFAULT_CHAIN` to `arc-mainnet` and confirm
+the public repository's site and signing environment before tagging.
 
 `UNBROWSE_SITE` matters while unbrowse.ai is still the centralised app: a node built without it tries
 `https://unbrowse.ai/link/` first, which isn't this site's page.
@@ -104,7 +108,7 @@ programs (the dmgs among them) are its run's artifacts; only a tag makes a GitHu
 
 To ship from the public release repository:
 
-1. Set the repository variables (§1) for the network the release is for.
+1. Verify the public release repository's variables and `release` environment against the intended network (§1).
 2. Raise [`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (now `13.0.0`) in a change on the release branch if
    older nodes must leave the network: it goes into the signed manifest and, once stable runs that version, into the
    update targets as `min_version` (below).
@@ -864,7 +868,8 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 2. `unbrowse-node chain arc-testnet`, then `unbrowse-node chain deploy --pool <usdc> <unb>` (§3).
 3. Put the printed file in `unbrowse-node/app/networks/arc-testnet.json`; commit through a pull request.
 4. Landing: `npm run deploy`; nothing on it names the deployment.
-5. Repository variables: `UNBROWSE_SITE` the landing URL (§1); `UNBROWSE_DEFAULT_CHAIN` unset or `arc-testnet`.
+5. In `unbrowse-ai/unbrowse`, verify that `UNBROWSE_SITE` names the landing URL and `UNBROWSE_DEFAULT_CHAIN`
+   is unset or `arc-testnet` for this testnet release (§1).
 6. Release (§2). Check npm took it (§10).
 7. On a fresh machine: install, learn and call a route with no account, then `unbrowse-node sign-in`, send the node
    the few cents `unbrowse-node wallet` asks for, and see the identity register and a route list.
