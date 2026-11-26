@@ -4,7 +4,38 @@ import http.client
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from urllib.parse import urlsplit
+
+
+def forward(url, headers, line, message, output_lock):
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=330)
+    session = None
+    problem = None
+    try:
+        conn.request("POST", "/mcp", body=line.encode(), headers=headers)
+        response = conn.getresponse()
+        body = response.read()
+        if "id" not in message:
+            return response.getheader("mcp-session-id")
+        if response.status == 200:
+            answer = json.loads(body)
+            session = response.getheader("mcp-session-id")
+        else:
+            problem = f"HTTP {response.status}"
+    except (OSError, http.client.HTTPException):
+        problem = "historical MCP transport failed"
+    except ValueError:
+        problem = "historical MCP returned invalid JSON"
+    finally:
+        conn.close()
+    if "id" in message:
+        if problem:
+            answer = {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32001, "message": problem}}
+        with output_lock:
+            print(json.dumps(answer), flush=True)
+    return session
 
 
 def main():
@@ -15,23 +46,15 @@ def main():
         "Authorization": "Bearer " + os.environ["UNBROWSE_AGENT_TOKEN"],
         "Content-Type": "application/json",
     }
-    for line in sys.stdin:
-        message = json.loads(line)
-        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=330)
-        try:
-            conn.request("POST", "/mcp", body=line.encode(), headers=headers)
-            response = conn.getresponse()
-            if session := response.getheader("mcp-session-id"):
-                headers["Mcp-Session-Id"] = session
-            body = response.read()
-            if "id" in message:
-                if response.status != 200:
-                    print(json.dumps({"jsonrpc": "2.0", "id": message["id"],
-                                      "error": {"code": -32001, "message": f"HTTP {response.status}"}}), flush=True)
-                else:
-                    print(json.dumps(json.loads(body)), flush=True)
-        finally:
-            conn.close()
+    output_lock = Lock()
+    with ThreadPoolExecutor() as workers:
+        for line in sys.stdin:
+            message = json.loads(line)
+            if message.get("method") in ("initialize", "notifications/initialized"):
+                if session := forward(url, headers, line, message, output_lock):
+                    headers["Mcp-Session-Id"] = session
+            else:
+                workers.submit(forward, url, headers.copy(), line, message, output_lock)
 
 
 if __name__ == "__main__":
