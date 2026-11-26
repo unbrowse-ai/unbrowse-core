@@ -50,14 +50,20 @@ token=$([ -n "$index" ] && "$node" agent token "$index" || true)
 umask 077
 printf '%s' "$token" > "$home/token"
 
-UNBROWSE_TELEMETRY=1 UNBROWSE_TELEMETRY_URL=http://127.0.0.1:9/v1/events \
-UNBROWSE_REPORTS=1 UNBROWSE_REPORTS_URL=http://127.0.0.1:9/v1/reports UNBROWSE_DEVNET_PORT=$((port + 1)) \
-  nohup "$node" > "$home/node.log" 2>&1 &
-echo $! > "$home/node.pid"
+# A macOS guest launched by sudo has no console for nohup to detach from.
+(
+  trap '' HUP
+  UNBROWSE_TELEMETRY=1 UNBROWSE_TELEMETRY_URL=http://127.0.0.1:9/v1/events \
+  UNBROWSE_REPORTS=1 UNBROWSE_REPORTS_URL=http://127.0.0.1:9/v1/reports UNBROWSE_DEVNET_PORT=$((port + 1)) \
+    exec "$node" < /dev/null
+) > "$home/node.log" 2>&1 &
+pid=$!
+echo "$pid" > "$home/node.pid"
 
 # `unb` signs each request with the token, as every client does: the node takes no bearer token.
 for _ in $(seq 60); do
   UNBROWSE_AGENT_TOKEN="$token" "$unb" whoami > /dev/null 2>&1 && break
+  kill -0 "$pid" 2>/dev/null || { cat "$home/node.log"; exit 1; }
   sleep 2
 done
 UNBROWSE_AGENT_TOKEN="$token" "$unb" whoami > /dev/null || { cat "$home/node.log"; exit 1; }
