@@ -128,17 +128,21 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
     def test_all_model_steps_receive_only_a_step_scoped_oauth_grant(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             doc = yaml.safe_load(path.read_text()) or {}
-            self.assertNotIn("OPENCODE_CHATGPT_ACCESS_TOKEN", doc.get("env") or {}, path.name)
+            credentials = ("OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY")
+            for secret in credentials:
+                self.assertNotIn(secret, doc.get("env") or {}, path.name)
             for job in (doc.get("jobs") or {}).values():
-                self.assertNotIn("OPENCODE_CHATGPT_ACCESS_TOKEN", job.get("env") or {}, path.name)
+                for secret in credentials:
+                    self.assertNotIn(secret, job.get("env") or {}, path.name)
             for job, step, env in steps_of(doc):
                 run = str(step.get("run") or "")
                 if not ("agent_cli.py" in run.replace("agent_cli.py --which-model", "") or
                         '"$CLAUDE_BIN"' in run and "OPENCODE_API_KEY" in (step.get("env") or {})):
                     continue
                 self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, (path.name, job))
-                self.assertIn("secrets.OPENCODE_CHATGPT_ACCESS_TOKEN", (step.get("env") or {}).get("OPENCODE_CHATGPT_ACCESS_TOKEN", ""),
-                              (path.name, job, step.get("name")))
+                for secret in credentials:
+                    self.assertIn(f"secrets.{secret}", (step.get("env") or {}).get(secret, ""),
+                                  (path.name, job, step.get("name")))
 
     def test_every_opencode_install_is_the_cli_the_wrapper_targets(self):
         """The wrapper answers opencode 2.x's events and passes its `--archived`: a 1.x npm package rejects the flag
