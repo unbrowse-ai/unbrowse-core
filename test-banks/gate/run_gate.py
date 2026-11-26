@@ -87,16 +87,29 @@ with open(os.path.join(HERE, "judge-warm.md")) as _f:
 with open(os.path.join(HERE, "judge-warm-read.md")) as _f:
     JUDGE_WARM_READ = _f.read()
 TOP1K = os.path.join(os.path.dirname(HERE), "popular-sites", "top-1000.json")
+READ_LINKS = (
+    '- If a required link appears in a snapshot without its URL, read the href using its actual reference. '
+    'For example, send ["get", "attr", "@e2", "href"] to unbrowse_browse. Resolve relative URLs against the page.\n'
+)
 COLD_RULES = (
     '- If the tool offers a one-call path, start with the Start page as url and the full Task text as goal. '
     'If it offers a browser, use the site\'s own search, filters and pagination.\n'
-    '- If a required link appears in a snapshot without its URL, read the href using its actual reference. '
-    'For example, send ["get", "attr", "@e2", "href"] to unbrowse_browse. Resolve relative URLs against the page.\n'
+    + READ_LINKS +
     '- After completing a read by hand, if the node did not return a saved route for that read, close the tab with '
     'unbrowse_browse using do: ["close"], the browser site, and the full Task text as goal. This finishes learning '
     'from the traffic you already read. Close only after you have collected the evidence.\n'
     '- If a bot check or CAPTCHA stops you, pass it through the node itself using unbrowse_challenge until it '
     'no longer asks, then go on. Report a gate only when the node could not pass it. Never get around a paywall or a login.'
+)
+PAIRED_COLD_RULES = (
+    '- This is the browserful half of a cold and warm pair. Start one session using unbrowse_browse with the browser '
+    'site, the full Task text as goal, and do: ["open", "<Start page>"]. Collect the requested data in that session '
+    'using the site’s search page and controls. Keep the session through any visible interaction and use it for any '
+    'normal verification the site asks you to complete. If access is blocked in this session, report what the site showed.\n'
+    + READ_LINKS +
+    '- After you have read the requested data, close that session with unbrowse_browse, do: ["close"], the same browser '
+    'site and the full Task text as goal. This saves the route the warm ask will use. Confirm the close reply recorded '
+    'the route before reporting the answer.'
 )
 WARM_RULES = (
     '- This warm task measures replay of a route learned by the preceding task on this node. '
@@ -452,13 +465,14 @@ def twin_outcome(res, cold):
     return was if was in ("set_aside", "infra") else "honest_fail"
 
 
-def client_argv(args, task, mcp):
+def client_argv(args, task, mcp, *, paired_cold=False):
     phase = task.get("phase")
     signup_name = "unbrowseqa" + secrets.token_hex(8) if phase == "authed" else ""
+    cold_rules = PAIRED_COLD_RULES if paired_cold else COLD_RULES
     prompt = (PROMPT_AUTHED if phase == "authed" else PROMPT).format(
         task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
         today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps,
-        phase_rules=WARM_RULES if phase == "warm" else COLD_RULES,
+        phase_rules=WARM_RULES if phase == "warm" else cold_rules,
         signup_name=signup_name,
     )
     return claude_cmd(args, prompt, SYSTEM, args.model, mcp=mcp)[1:]
@@ -605,6 +619,7 @@ def _todo(args):
 def cmd_prepare(args):
     todo = _todo(args)
     cold = [t for t in todo if not t.get("after")]
+    paired = {t["after"] for t in todo if t.get("after")} if args.slice else set()
     rounds = [cold[i:i + args.per] for i in range(0, len(cold), args.per)]
     if len(rounds) > len(args.mcp):
         raise SystemExit(f"{len(rounds)} rounds of {args.per} need {len(rounds)} nodes; {len(args.mcp)} given")
@@ -613,7 +628,7 @@ def cmd_prepare(args):
         folder = os.path.join(args.dir, f"round-{r}")
         os.makedirs(folder, exist_ok=True)
         for k, t in enumerate(tasks):
-            _write_args(os.path.join(folder, f"{k:03}.args"), client_argv(args, t, args.mcp[r]))
+            _write_args(os.path.join(folder, f"{k:03}.args"), client_argv(args, t, args.mcp[r], paired_cold=t["id"] in paired))
             with open(os.path.join(folder, f"{k:03}.task.json"), "w") as f:
                 json.dump(t, f)
         # The warm wave: run after the round's cold wave, before its node stops (the workflow waits between them).

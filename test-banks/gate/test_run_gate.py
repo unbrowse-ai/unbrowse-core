@@ -280,6 +280,18 @@ class TheBank(unittest.TestCase):
         self.assertTrue(set(sl["ids"]) <= ids)
         self.assertEqual(set(sl["reference"]["verdicts"]), set(sl["ids"]))
 
+    def test_the_booking_pair_starts_at_the_native_hotel_results(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        tasks = {t["id"]: t for t in json.loads((HERE / "bank.json").read_text())["tasks"]}
+        for suffix, city in (("", "Tokyo"), ("#warm", "Osaka")):
+            task = tasks["phases:booking.com" + suffix]
+            start = urlsplit(task["url"])
+            self.assertEqual(start.path, "/searchresults.html")
+            query = parse_qs(start.query)
+            self.assertEqual(query.get("ss"), [city])
+            self.assertEqual(query.get("nflt"), ["ht_id=204"])
+
     def test_the_slice_runs_the_criteria_sites(self):
         # Lewis, 18 Nov 2026: staging is fast, browserless and complete "on sites like lazada carousell and
         # ticketmaster". A pull request is checked on those three, by the judge reading the answer.
@@ -771,6 +783,31 @@ class Phases(unittest.TestCase):
             warm = sorted(os.listdir(pathlib.Path(d, "runs", twin_round, "warm")))
             self.assertIn("000.task.json", warm, "the twin sits in its cold task's round, in the warm wave")
             self.assertEqual(list(run_gate._folders(str(pathlib.Path(d, "runs")))), ["round-0", "round-1", twin_round + "/warm"] if twin_round == "round-1" else ["round-0", "round-0/warm", "round-1"])
+
+    def test_the_slice_pairs_open_one_cold_browser_session_before_warm_replay(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as d:
+            folder = pathlib.Path(d)
+            tasks = [dict(TASK, id="alone"), dict(TASK, id="paired"), dict(TASK, id="warm", phase="warm", after="paired")]
+            bank = folder / "bank.json"
+            manifest = folder / "slice.json"
+            bank.write_text(json.dumps({"tasks": tasks}))
+            manifest.write_text(json.dumps({"ids": [t["id"] for t in tasks]}))
+            runs = folder / "runs"
+            args = SimpleNamespace(bank=str(bank), slice=str(manifest), out=str(folder / "out.jsonl"), ids=None, dir=str(runs),
+                                   per=4, mcp=["m0"], model="sonnet", judge_model="sonnet", max_steps=25,
+                                   max_turns=40, claude="claude")
+            run_gate.cmd_prepare(args)
+            round_dir = runs / "round-0"
+            alone = (round_dir / "000.args").read_text()
+            paired = (round_dir / "001.args").read_text()
+            warm = (round_dir / "warm/000.args").read_text()
+            self.assertIn('do: ["open", "<Start page>"]', paired)
+            self.assertIn('do: ["close"]', paired)
+            self.assertNotIn("one-call path", paired)
+            self.assertIn("one-call path", alone)
+            self.assertIn('browser: "never"', warm)
 
     def test_an_authed_task_is_told_it_may_sign_up_and_no_other_is(self):
         class A:
