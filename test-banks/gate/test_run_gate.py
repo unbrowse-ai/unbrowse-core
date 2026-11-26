@@ -828,6 +828,48 @@ class RunAgain(Fixture):
                                stdout=subprocess.DEVNULL)
                 self.assertEqual(env_file.read_text().strip(), expected)
 
+    def test_historical_mcp_passes_tools_and_keeps_the_session(self):
+        import http.server
+        import subprocess
+        import threading
+
+        requests = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, self.headers["Authorization"], self.headers["Mcp-Session-Id"]))
+                if "id" not in message:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                if message["method"] == "initialize":
+                    self.send_header("Mcp-Session-Id", "test-session")
+                self.end_headers()
+                self.wfile.write(json.dumps({"id": message["id"], "result": {"tools": [{"name": "unbrowse_do"}]}}).encode())
+
+            def log_message(self, *_):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                messages = [{"id": 1, "method": "initialize"}, {"method": "notifications/initialized"},
+                            {"id": 2, "method": "tools/list"}]
+                run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
+                                     input="".join(json.dumps(message) + "\n" for message in messages),
+                                     text=True, capture_output=True, check=True, timeout=10,
+                                     env={**os.environ, "UNBROWSE_AGENT_TOKEN": "fixture",
+                                          "UNBROWSE_NODE": f"http://127.0.0.1:{server.server_port}"})
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(requests, [("/mcp", "Bearer fixture", sid) for sid in (None, "test-session", "test-session")])
+        self.assertEqual([json.loads(line)["id"] for line in run.stdout.splitlines()], [1, 2])
+        self.assertEqual(json.loads(run.stdout.splitlines()[-1])["result"]["tools"], [{"name": "unbrowse_do"}])
+
     def test_the_workflow_runs_again_on_fresh_nodes_and_collects_both_runs(self):
         import yaml
         wf = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())
