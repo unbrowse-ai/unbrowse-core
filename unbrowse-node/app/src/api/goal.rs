@@ -505,9 +505,11 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                             Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {said}")))
                         }
                     },
-                    Err(e) if ends_the_goal(&route, &url) => return Err(Failed::of_call(e)),
                     Err((status, e)) => {
                         let e = walk_call_failed(status, e, &route);
+                        if ends_the_goal(&route, &url) {
+                            return Err(Failed::of_call((status, e)));
+                        }
                         failed = failed.or(Some(json!({ "route_id": route.id, "error": e })));
                         Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {e}")))
                     }
@@ -667,42 +669,41 @@ pub(super) struct Asked<'a> {
     pub(super) given: &'a HashMap<String, String>,
 }
 
-/// Whether a read is worth one more call before anything else is tried: a page's own state sometimes ships without its
-/// data (a cache that is filling). Not for a route whose fields an agent chose: an answer without them is the agent's
-/// to judge (a search with no results), never a reason to learn the page again.
-/// Why the call a walk just kept failed, said of the page. A call refused with not found was refused because the route was
-/// no longer on the node when it was asked (it had been let go since the walk kept it): the refusal a caller gets for an
-/// id it named ("no such route: search, …") says nothing of the page, and the agent never named a route.
+/// Explain when the node cannot find the route it just chose. Other call failures can share the same status.
 fn walk_call_failed(status: StatusCode, e: String, route: &store::Route) -> String {
-    if status != StatusCode::NOT_FOUND {
+    if status != StatusCode::NOT_FOUND || e != super::call::MISSING_ROUTE {
         return e;
     }
-    let path: String = route.path.chars().take(80).collect();
-    format!("the walk kept {} {}{path} as this page's call, but it was let go from the node before it could be asked, so the page went unanswered: ask for the page again, or drive it with unbrowse_browse", route.method, route.site)
+    format!("the walk kept a {} route for {}, but the node could not find it when it tried to answer. Ask for the page again or drive it with unbrowse_browse.", route.method, route.site)
 }
 
 #[cfg(test)]
 mod walk_call_tests {
     use super::*;
 
-    /// A walk's call that was gone when it was asked is said of the page (its method, site and address), never as the
-    /// not found a caller gets for an id it named; any other failure is said as it came.
+    /// Explain the missing route with its method and site and keep any other call error.
     #[test]
     fn a_walks_call_that_is_gone_is_said_of_the_page() {
         let route: store::Route = serde_json::from_value(json!({
             "id": "13783ce17916d15e", "site": "mastodon.social", "what": "search Mastodon posts and people", "method": "GET",
-            "path": "/api/v2/search?q={q}&resolve=false&limit=11", "root": "https://mastodon.social/search?q=linux", "inputs": [],
+            "path": "/api/v2/search?private=sample-private-value", "root": "https://mastodon.social/search?q=linux", "inputs": [],
             "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1, "graph": { "provisional": false, "steps": [] }
         }))
         .unwrap();
         let said = walk_call_failed(StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into(), &route);
         assert!(!said.contains("no such route"), "{said}");
-        assert!(said.contains("GET mastodon.social/api/v2/search") && said.contains("ask for the page again"), "{said}");
+        assert!(said.contains("GET route for mastodon.social") && said.contains("Ask for the page again"), "{said}");
+        assert!(!said.contains("sample-private-value"), "{said}");
+        let missing_card = "the named payment card is missing";
+        assert_eq!(walk_call_failed(StatusCode::NOT_FOUND, missing_card.into(), &route), missing_card);
         let other = walk_call_failed(StatusCode::BAD_GATEWAY, "step 1 answered 403".into(), &route);
         assert_eq!(other, "step 1 answered 403");
     }
 }
 
+/// Whether a read is worth one more call before anything else is tried: a page's own state sometimes ships without its
+/// data (a cache that is filling). Not for a route whose fields an agent chose: an answer without them is the agent's
+/// to judge (a search with no results), never a reason to learn the page again.
 fn came_back_empty(called: &Result<Value, Fail>, route: &store::Route, url: &str) -> bool {
     matches!(called, Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !route.judged.fields && !url.is_empty() && !has_value(&r["data"]))
 }
