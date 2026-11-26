@@ -27,6 +27,7 @@ permission, never pictures their screen and never presses a key in their apps.
 Standard library only; run with python3 -I.
 """
 
+import http.client
 import json
 import os
 import re
@@ -37,6 +38,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ENV = os.environ
 SHOTS = Path(ENV.get("QA_SHOTS", "qa-shots")) / "steps"
@@ -324,6 +326,36 @@ def window_alive():
     return proc is not None and proc.poll() is None
 
 
+def wait_for_owner_ask():
+    """Observe the same pending asks the window reads, on the scratch node only."""
+    node = urlsplit(ENV.get("UNBROWSE_NODE", ""))
+    home = ENV.get("UNBROWSE_HOME")
+    if node.scheme != "http" or node.hostname != "127.0.0.1" or node.port is None or not home:
+        return "no loopback scratch node to watch"
+    token_file = Path(home) / "owner.token"
+    try:
+        token = token_file.read_text().strip()
+    except OSError:
+        return "the scratch node's owner token is missing"
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        conn = http.client.HTTPConnection(node.hostname, node.port, timeout=2)
+        try:
+            conn.request("POST", "/owner/hands", body="{}",
+                         headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status != 200:
+                return f"the scratch node refused the owner ask watch (HTTP {response.status})"
+            if json.load(response).get("asks"):
+                return None
+        except (OSError, http.client.HTTPException, ValueError):
+            pass
+        finally:
+            conn.close()
+        time.sleep(0.5)
+    return "no owner ask became pending within 120 seconds"
+
+
 def window(args):
     action = args.get("action")
     label = re.sub(r"[^A-Za-z0-9-]+", "-", str(args.get("name") or action or "window"))[:40]
@@ -375,6 +407,20 @@ def window(args):
         script.extend([step, "live:2"])
         return False, f"done: {step}" + (" (from the window as it opens now: the earlier steps changed the node)" if fresh else "") + f"; picture: {target}"
     if action == "shot":
+        if args.get("when_owner_asks"):
+            if not window_alive():
+                return True, "no window is open: open it first"
+            n, target = step_file(f"window-{label}")
+
+            def while_asked():
+                why = wait_for_owner_ask()
+                if why is None:
+                    why = render(target, [], wait)
+                log_step({"n": n, "tool": "window", "action": "shot while owner asked", "name": label,
+                          "alive": window_alive(), "picture": None if why else target.name, "why": why})
+
+            threading.Thread(target=while_asked, daemon=True).start()
+            return False, f"the window will be pictured when an owner ask is pending, at {target}"
         after = min(float(args.get("after_s") or 0), 120)
         if after > 0:
             # Drawn `after` seconds from now by a window that opens now and watches the node all along, so what reaches
@@ -414,8 +460,8 @@ def shot(label, what, wait):
 TOOLS = [
     {"name": "terminal", "description": "Run one of Unbrowse's own commands in a terminal, as its owner or an agent types it: program unb, unbrowse-node or unbrowse (the npm package), and the words after it. No shell: one command, its words as given. Answers with what it printed, its exit code and a picture of the terminal. stdin only for `unbrowse-node vault add <site> <account> --stored`, the password.",
      "inputSchema": {"type": "object", "properties": {"program": {"type": "string", "enum": ["unb", "unbrowse-node", "unbrowse"]}, "args": {"type": "array", "items": {"type": "string"}}, "stdin": {"type": "string"}, "timeout": {"type": "integer"}}, "required": ["program", "args"]}},
-    {"name": "window", "description": "The node's window, as its owner sees it. action open: start it on this node (it stays open, watching the node, so an agent's ask reaches it) and picture it. click: click the text given in `text` (a screen's name in the sidebar, a button's label: the exact words drawn) and picture what follows. key: press a key (escape, enter, tab, up, down, left, right, home, end, page_up, page_down, backspace) and picture it. type: type `text` into what has the keys. shot: picture it now, or with after_s a few seconds later while you call another tool (the path comes back at once). close: quit it. Every picture is drawn by the window itself.",
-     "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["open", "click", "key", "type", "shot", "close"]}, "text": {"type": "string"}, "keys": {"type": "string"}, "after_s": {"type": "number"}, "name": {"type": "string"}, "wait_s": {"type": "number"}}, "required": ["action"]}},
+    {"name": "window", "description": "The node's window, as its owner sees it. action open: start it on this node (it stays open, watching the node, so an agent's ask reaches it) and picture it. click: click the text given in `text` (a screen's name in the sidebar, a button's label: the exact words drawn) and picture what follows. key: press a key (escape, enter, tab, up, down, left, right, home, end, page_up, page_down, backspace) and picture it. type: type `text` into what has the keys. shot: picture it now, or with after_s a few seconds later while you call another tool, or with when_owner_asks to picture a pending owner request (the path comes back at once). close: quit it. Every picture is drawn by the window itself.",
+     "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["open", "click", "key", "type", "shot", "close"]}, "text": {"type": "string"}, "keys": {"type": "string"}, "after_s": {"type": "number"}, "when_owner_asks": {"type": "boolean"}, "name": {"type": "string"}, "wait_s": {"type": "number"}}, "required": ["action"]}},
 ]  # fmt: skip
 
 
