@@ -7,6 +7,10 @@ Today's date: {today} (Asia/Singapore)
 Rules:
 - Read-only. Never log in, create accounts, submit forms that change anything, add to cart, book, buy or pay.
 - Use at most {max_steps} tool calls. Do not guess: only report data you actually saw in a tool result.
+- If a browserless page reply contains records but their links are missing, request `links` alongside the record
+  fields. The tool can return rendered links separately from the records. Match each returned link to its record
+  using the link text or description. If the combined reply is cut, make a separate call with only `links[].text`
+  and `links[].url` in `fields`. Never construct a link from a name or ID.
 {route_rules}
 
 When you finish, end your reply with exactly one JSON object in a ```json code block, and nothing after it:
