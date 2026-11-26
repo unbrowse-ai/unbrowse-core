@@ -83,7 +83,7 @@ class PrGuestTest(unittest.TestCase):
         env = dict(item.split("=", 1) for item in command[6:])
         self.assertEqual(env["HOME"], str(self.directory))
         self.assertEqual(env["UNBROWSE_NODE"], runner_env["UNBROWSE_NODE"])
-        self.assertEqual(env["PATH"], guest.GUEST_PATH)
+        self.assertEqual(env["PATH"], f"{self.directory.parent / 'kit'}:{guest.GUEST_PATH}")
         self.assertFalse((set(runner_env) - {"PATH", "UNBROWSE_NODE"}) & env.keys())
 
     def test_qa_uses_fixed_guest_mcp_commands_and_rejects_invalid_keys(self):
@@ -100,6 +100,25 @@ class PrGuestTest(unittest.TestCase):
         for invalid in ("missing", token + "\nGITHUB_ENV=/runner/commands", "unb_abc"):
             with self.assertRaisesRegex(ValueError, "valid agent key"):
                 guest.qa_mcp_config(self.directory, 17830, invalid)
+
+    def test_screenshots_allow_only_regular_png_files_in_the_qa_tree(self):
+        shots = self.directory / "shots"
+        shots.mkdir()
+        steps = shots / "steps"
+        steps.mkdir()
+        good = steps / "check.png"
+        good.write_bytes(guest.PNG + b"image")
+        (shots / "link.png").symlink_to(good)
+        os.mkfifo(shots / "pipe.png")
+        (shots / "text.png").write_text("not a PNG")
+        self.assertEqual(guest.read_picture(shots, "steps/check.png"), good.read_bytes())
+        for name in ("../private.png", "/tmp/any.png", "link.png", "pipe.png", "text.png"):
+            with self.subTest(name=name), self.assertRaises((ValueError, OSError)):
+                guest.read_picture(shots, name)
+        steps.rename(shots / "hidden")
+        steps.symlink_to(shots / "hidden", target_is_directory=True)
+        with self.assertRaises(OSError):
+            guest.read_picture(shots, "steps/check.png")
 
 
 if __name__ == "__main__":
