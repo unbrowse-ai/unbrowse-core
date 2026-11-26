@@ -424,10 +424,14 @@ pub(super) fn query_records(route: &crate::store::Route, data: &serde_json::Valu
         if matching.next().is_some() {
             return None;
         }
-        let data = value.get("data")?.as_object()?;
+        let entry = value.as_object()?;
+        if entry.keys().any(|name| name != "data" && super::confirm::key_name(name) == "data") {
+            return None;
+        }
+        let data = entry.get("data")?.as_object()?;
         let mut lists = data.iter().filter_map(|(name, list)| {
             let items = list.as_array()?;
-            if items.len() < 2 || super::confirm::key_name(name) != name
+            if items.len() < 2 || name.is_empty() || super::confirm::key_name(name) != name
                 || data.keys().any(|other| other != name && super::confirm::key_name(other) == name)
             {
                 return None;
@@ -468,7 +472,7 @@ pub(super) fn query_records(route: &crate::store::Route, data: &serde_json::Valu
         }
         for (key, child) in object {
             let name = super::confirm::key_name(key);
-            if names.get(name) != Some(&1) {
+            if name.is_empty() || names.get(name) != Some(&1) {
                 continue;
             }
             if let Some(mut records) = entry(key, child, goal_text, fields, values) {

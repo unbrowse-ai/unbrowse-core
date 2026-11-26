@@ -1584,13 +1584,10 @@ pub(super) fn answers_the_walk(route: &store::Route, given: &HashMap<String, Str
         if was == now {
             return false;
         }
-        if let Some(query) = query.filter(|_| !i.secret && !i.file) {
-            if query.trim().eq_ignore_ascii_case(now.trim()) {
-                return false;
-            }
-            if query.trim().eq_ignore_ascii_case(was.trim()) {
-                return true;
-            }
+        if query.filter(|_| !i.secret && !i.file).is_some_and(|query| {
+            query.trim().eq_ignore_ascii_case(was.trim()) && !query.trim().eq_ignore_ascii_case(now.trim())
+        }) {
+            return true;
         }
         let (old, new) = (words(was), words(now));
         let text = text.get_or_init(|| data.to_string().to_lowercase());

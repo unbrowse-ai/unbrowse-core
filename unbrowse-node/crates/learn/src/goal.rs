@@ -197,11 +197,16 @@ fn plural(n: usize, what: &str) -> String {
 /// What a JSON answer holds of `fields`: the best of its lists of records (an array of objects, an object of
 /// objects keyed by id, or the answer itself as one record). `asked` is what the caller asked for (the search).
 pub fn holding(answer: &Value, fields: &[Field], asked: &[String]) -> Holding {
-    holding_ranked(answer, fields, asked, false)
+    holding_ranked(answer, fields, asked, false, true)
 }
 
 pub fn holding_for_goal(answer: &Value, fields: &[Field], asked: &[String], goal: &str) -> Holding {
-    holding_ranked(answer, fields, asked, linked_records_required(goal, fields))
+    holding_ranked(answer, fields, asked, linked_records_required(goal, fields), true)
+}
+
+/// What a record list holds, including a one-item list. Wrapper fields cannot stand for the list.
+pub fn list_holding_for_goal(answer: &Value, fields: &[Field], asked: &[String], goal: &str) -> Holding {
+    holding_ranked(answer, fields, asked, linked_records_required(goal, fields), false)
 }
 
 /// Embedded records can carry prices and names while the same document renders their links in its markup.
@@ -261,28 +266,39 @@ fn link_label(text: &str) -> String {
 
 fn record_labels(record: &Value, depth: usize, labels: &mut Vec<String>) {
     let Some(object) = record.as_object().filter(|_| depth < 4) else { return };
+    let mut names_itself = false;
+    let mut qualified = Vec::new();
     for (key, value) in object {
-        if key_words(key).iter().any(|word| matches!(word.as_str(), "name" | "title")) {
-            if let Some(text) = value.as_str().or_else(|| value.get("text").and_then(Value::as_str)) {
-                let label = link_label(text);
-                if label.chars().count() >= 5 {
-                    labels.push(label);
-                }
-            }
+        let words = key_words(key);
+        if !words.iter().any(|word| matches!(word.as_str(), "name" | "title")) {
+            continue;
         }
-        record_labels(value, depth + 1, labels);
+        let Some(text) = value.as_str().or_else(|| value.get("text").and_then(Value::as_str)) else { continue };
+        let label = link_label(text);
+        let own = words.len() == 1 || words.len() == 2 && words[0] == "display";
+        names_itself |= own && !label.is_empty();
+        if label.chars().count() >= 5 {
+            if own { labels.push(label) } else { qualified.push(label) }
+        }
+    }
+    // A wrapper can carry the record's name. Once a record names itself, nested entities' names are their own.
+    if !names_itself {
+        labels.extend(qualified);
+        for value in object.values() {
+            record_labels(value, depth + 1, labels);
+        }
     }
 }
 
-fn holding_ranked(answer: &Value, fields: &[Field], asked: &[String], prefer_records: bool) -> Holding {
+fn holding_ranked(answer: &Value, fields: &[Field], asked: &[String], prefer_records: bool, allow_whole_record: bool) -> Holding {
     let asked = asked_words(asked);
     let mut sets: Vec<Vec<&Value>> = Vec::new();
-    lists(answer, 0, prefer_records, &mut sets);
+    lists(answer, 0, prefer_records || !allow_whole_record, &mut sets);
     let ranked = |h: &Holding| (prefer_records && h.has_shapes() && h.has_linked_records(), rank(h));
     let mut best = sets.iter().map(|records| held(records, fields, &asked, RECORD_DEPTH)).max_by_key(ranked);
     // The answer as one record is read near its top only: a field is the answer's when it sits a few keys in, and a
     // config of thousands of settings names every word somewhere deep inside it.
-    if answer.is_object() {
+    if allow_whole_record && answer.is_object() {
         let one = held_one(answer, fields, &asked);
         best = [best, Some(one)].into_iter().flatten().max_by_key(ranked);
     }
@@ -825,6 +841,31 @@ mod tests {
         })).collect();
         assert!(holding_with_rendered_links(&answer, &partial, &fields(goal), &[], goal).is_none());
         assert!(holding_with_rendered_links(&answer, &anchors, &fields("name and price"), &[], "name and price").is_none());
+    }
+
+    #[test]
+    fn a_related_entitys_link_cannot_stand_for_the_record() {
+        let goal = "list results with name, price and link of each";
+        let answer = serde_json::json!({"results": (0..5).map(|i| serde_json::json!({
+            "title":format!("Meadow Room {i}"), "price":"$36", "manufacturer":{"name":format!("Pine Maker {i}")}
+        })).collect::<Vec<_>>()});
+        let makers: Vec<_> = (0..5).map(|i| serde_json::json!({
+            "text":format!("Pine Maker {i}"), "url":format!("/maker/{i}")
+        })).collect();
+        assert!(holding_with_rendered_links(&answer, &makers, &fields(goal), &[], goal).is_none());
+        let both: Vec<_> = makers.into_iter().chain((0..5).map(|i| serde_json::json!({
+            "text":format!("Top rated Meadow Room {i}"), "url":format!("/rooms/{i}")
+        }))).collect();
+        let matched = holding_with_rendered_links(&answer, &both, &fields(goal), &[], goal).unwrap();
+        assert_eq!(matched.links.len(), 5);
+        assert_eq!(matched.links[0]["url"], "/rooms/0");
+
+        let wrappers = serde_json::json!({"results": (0..5).map(|i| serde_json::json!({
+            "property":{"displayName":{"text":format!("Meadow Room {i}")}}, "price":"$36", "chainName":format!("Inn Collection {i}")
+        })).collect::<Vec<_>>()});
+        let wrapped = holding_with_rendered_links(&wrappers, &both, &fields(goal), &[], goal).unwrap();
+        assert_eq!(wrapped.links.len(), 5);
+        assert_eq!(wrapped.links[0]["url"], "/rooms/0");
     }
 
     /// A storefront grid keeps each price as a numeric minor-unit amount with a sibling currency

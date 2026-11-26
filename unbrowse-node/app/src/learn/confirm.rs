@@ -1881,6 +1881,25 @@ mod tests {
         let entry = aliases["state"]["queries"].as_object_mut().unwrap().values_mut().next().unwrap();
         entry["data"]["events(stale)"] = serde_json::json!(old);
         assert!(by_its_call(&route, &glass(), &aliases).is_err(), "the saved record path must not match a stale list beside it");
+
+        let mut parents = page("glass", "fulfilled", &new);
+        let entry = parents["state"]["queries"].as_object_mut().unwrap().values_mut().next().unwrap();
+        let earlier = earlier["state"]["queries"].as_object().unwrap().values().next().unwrap();
+        entry["data(stale)"] = earlier["data"].clone();
+        assert!(by_its_call(&route, &glass(), &parents).is_err(), "the container of the result list must also be unique");
+
+        let mut punctuation = page("glass", "fulfilled", &new);
+        let state = punctuation.as_object_mut().unwrap().remove("state").unwrap();
+        punctuation["$state"] = state;
+        assert!(super::super::sighted::query_records(&route, &punctuation, &["glass".into()]).is_none(),
+            "a path segment cannot disappear during normalization");
+
+        let mut empty_key = page("glass", "fulfilled", &new);
+        let entry = empty_key["state"]["queries"].as_object_mut().unwrap().values_mut().next().unwrap();
+        let items = entry["data"].as_object_mut().unwrap().remove("events").unwrap();
+        entry["data"][""] = items;
+        assert!(super::super::sighted::query_records(&route, &empty_key, &["glass".into()]).is_none(),
+            "the list needs a path segment of its own");
     }
 
     /// A page's state says its menus, its footer and its translations again for every value: thousands of values beside
