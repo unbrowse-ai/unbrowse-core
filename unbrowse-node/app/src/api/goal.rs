@@ -558,11 +558,11 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     let mut reply = match learned {
         Ok((route, by, r)) => {
             // A route that does the goal for the pages older ones were learned on too takes their place.
-            for old in superseded(&routes, &goal, &url, &route) {
+            let companions = walked.as_deref().map(|walk| node.walks.companions(walk, &route.id)).unwrap_or_default();
+            for old in superseded(&routes, &goal, &url, &route, &companions) {
                 let _ = store::retire_route_for(&old.id, &route.id);
             }
             let mut reply = json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) });
-            let companions = walked.as_deref().map(|walk| node.walks.companions(walk, &route.id)).unwrap_or_default();
             if !companions.is_empty() {
                 reply["learned_routes"] = json!(companions);
             }
@@ -774,9 +774,9 @@ pub(super) fn calls_the_page_itself(route: &store::Route, url: &str) -> bool {
     let (Some(step), Ok(page)) = (route.graph.steps.last(), url::Url::parse(url)) else { return false };
     let address = step.url.split('?').next().unwrap_or_default();
     let Ok(call) = url::Url::parse(&address.replace('{', "%7B").replace('}', "%7D")) else { return false };
-    let Some(path) = address.split_once("://").and_then(|(_, rest)| rest.split_once('/').map(|(_, p)| p)) else { return false };
-    let pieces: Vec<&str> = page.path_segments().map(|s| s.filter(|p| !p.is_empty()).collect()).unwrap_or_default();
-    let theirs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let path = address.split_once("://").and_then(|(_, rest)| rest.split_once('/').map(|(_, p)| p)).unwrap_or_default();
+    let pieces: Vec<&str> = page.path_segments().map(Iterator::collect).unwrap_or_default();
+    let theirs: Vec<&str> = path.split('/').collect();
     page.origin() == call.origin()
         && pieces.len() == theirs.len()
         && pieces.iter().zip(&theirs).all(|(a, b)| b.contains('{') || percent_encoding::percent_decode_str(a).eq(percent_encoding::percent_decode_str(b)))
@@ -1197,12 +1197,14 @@ pub(super) fn asks_least(r: &store::Route) -> (bool, bool, usize) {
 }
 
 /// The routes a route just learned for `goal` takes the place of: older ones that do the goal for pages it does too.
-/// Never a route with a place on the chain (its entry names it, and peers pay for it), one of the owner's own
+/// Keep each companion the same walk saved. Never retire a route with a place on the chain (its entry names it, and peers pay for it), one of the owner's own
 /// (learned from their browsing, acting as them), or one an agent judged (`unbrowse_judge`: its name, its fields, or a
 /// page it doesn't do, which the next learn of that page must still pass over): an agent's learn adds to those, it
 /// never removes them.
-pub(super) fn superseded<'a>(routes: &'a [store::Route], goal: &str, url: &str, new: &store::Route) -> Vec<&'a store::Route> {
-    routes_for(routes, goal, url).into_iter().filter(|r| r.id != new.id && fits(new, &r.root) && !r.stands()).collect()
+pub(super) fn superseded<'a>(routes: &'a [store::Route], goal: &str, url: &str, new: &store::Route, companions: &[String]) -> Vec<&'a store::Route> {
+    routes_for(routes, goal, url).into_iter()
+        .filter(|r| r.id != new.id && !companions.contains(&r.id) && fits(new, &r.root) && !r.stands())
+        .collect()
 }
 
 /// The routes that do `goal`: what each does says the same words, in any order and case, on the page's site or

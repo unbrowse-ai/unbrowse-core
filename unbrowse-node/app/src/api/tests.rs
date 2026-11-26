@@ -1404,9 +1404,10 @@ fn an_agents_learn_never_retires_a_listed_or_the_owners_own_route() {
     // Nor a page an agent said it doesn't do: retired, the verdict would go with it and the page learn it back.
     let mut wrong = route("wrong", "shop.example", "list items", &[]);
     wrong.judged.wrong.push(store::WrongPage { page: "https://shop.example".into(), why: "empty".into(), by: "agent".into(), at: 1 });
-    let routes = [listed, mine, plain, judged, wrong];
+    let opening = route("opening", "shop.example", "list items", &[]);
+    let routes = [listed, mine, plain, judged, wrong, opening];
     let new = route("new", "shop.example", "list items", &[]);
-    let gone: Vec<_> = superseded(&routes, "list items", "https://shop.example/", &new).iter().map(|r| r.id.clone()).collect();
+    let gone: Vec<_> = superseded(&routes, "list items", "https://shop.example/", &new, &["opening".into()]).iter().map(|r| r.id.clone()).collect();
     assert_eq!(gone, ["plain"]);
 }
 
@@ -5250,6 +5251,10 @@ fn an_empty_document_reply_uses_the_exact_page_and_keeps_owner_values_private() 
     assert_eq!(reply["result"]["data"]["recent"], "{q}");
     route.graph.steps[0].url = format!("http://127.0.0.1:{port}/Find?q={{q}}");
     assert!(goal::empty_page_reply(&r, &route, &ask, &data, &fields, Some(goal::MISSING_RECORDS)).is_none());
+    route.graph.steps[0].url = format!("http://127.0.0.1:{port}/%66ind?q={{q}}");
+    assert!(goal::calls_the_page_itself(&route, &root));
+    route.graph.steps[0].url = format!("http://127.0.0.1:{port}/find//items?q={{q}}");
+    assert!(!goal::calls_the_page_itself(&route, &format!("http://127.0.0.1:{port}/find/items?q=desk")));
 }
 
 #[test]
