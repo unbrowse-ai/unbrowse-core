@@ -244,14 +244,33 @@ fn a_step_that_left_the_page_ends_the_flow_and_one_that_stayed_does_not() {
     store::scratch_home("pick-leaving");
     std::fs::create_dir_all(crate::browse::capture_dir()).unwrap();
     let (site, session) = ("leaves.example", "1:leaver");
-    leaving(site, session, 40.0).over(false);
+    leaving(site, session, 40.0).over(false, true);
     assert_eq!((flow_of(site, session), Marks::read(site).flow), (0.0, 0.0));
-    leaving(site, session, 42.5).over(true);
+    leaving(site, session, 42.5).over(true, true);
     assert_eq!((flow_of(site, session), Marks::read(site).flow), (42.5, 42.5));
-    leaving(site, session, 50.0).over(false);
+    leaving(site, session, 50.0).over(false, true);
     assert_eq!(flow_of(site, session), 42.5);
-    leaving(site, "1:other", 60.0).over(true);
+    leaving(site, "1:other", 60.0).over(true, true);
     assert_eq!((flow_of(site, "1:other"), flow_of(site, session)), (60.0, 42.5), "each session's flow is its own");
+}
+
+#[test]
+fn a_cancelled_navigation_reports_if_the_tab_reached_the_next_page() {
+    store::scratch_home("pick-cancelled-navigation");
+    std::fs::create_dir_all(crate::browse::capture_dir()).unwrap();
+    let (site, session) = ("cancelled.example", "1:navigate");
+    let before = "https://cancelled.example/previous";
+    let leaving_page = || {
+        let mut step = leaving(site, session, 10.0);
+        step.page = Some(before.into());
+        step
+    };
+    assert!(!leaving_page().over_at(false, true, Some(before)));
+    assert_eq!(flow_of(site, session), 0.0);
+    assert!(leaving_page().over_at(false, true, Some("https://cancelled.example/next")));
+    assert_eq!(flow_of(site, session), 10.0);
+    assert!(!leaving_page().over_at(false, false, None));
+    assert!(leaving_page().over_at(true, false, Some(before)));
 }
 
 /// The reasons a read of browsing gives are the words the owner is told.

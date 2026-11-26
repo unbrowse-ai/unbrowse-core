@@ -1679,7 +1679,7 @@ pub fn site(args: &[String], site: Option<&str>, session: &str) -> Result<String
 }
 
 /// Notes the site `session` browsed last.
-fn browsed(session: &str, site: &str) {
+pub(crate) fn browsed(session: &str, site: &str) {
     let mut last = LAST.locked();
     last.retain(|(w, _)| w != session);
     last.push((session.to_string(), site.to_string()));

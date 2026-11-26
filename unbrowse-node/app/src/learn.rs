@@ -6807,13 +6807,18 @@ pub fn leaving(site: &str, session: &str, end: f64) -> Leaving {
 
 impl Leaving {
     /// The step is over. It left the page when it says so, or when its tab is elsewhere whatever it said: a command that
-    /// timed out may have done its work. One that was refused, or never reached the browser, left nothing, and what comes
-    /// next is still this flow.
-    pub fn over(self, done: bool) {
+    /// timed out may have done its work. Return whether the command completed or the tab reached a different page.
+    pub fn over(self, done: bool, learning: bool) -> bool {
         let now = crate::browse::page_url(&self.site, Some(&crate::browse::tab_of(&self.session)));
-        if left_the_page(done, self.page.as_deref(), now.as_deref()) {
+        self.over_at(done, learning, now.as_deref())
+    }
+
+    fn over_at(self, done: bool, learning: bool, now: Option<&str>) -> bool {
+        let left = left_the_page(done, self.page.as_deref(), now);
+        if learning && left {
             self.ended();
         }
+        done || (left && now.is_some())
     }
 
     /// Ends the session's flow. Another session's goes on: the site's mark moves only when nobody else acted since it

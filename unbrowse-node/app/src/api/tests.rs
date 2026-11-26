@@ -1219,6 +1219,20 @@ fn a_release_read_keeps_the_requested_channel() {
 }
 
 #[test]
+fn a_document_release_cannot_ignore_fragment_selected_input() {
+    let page = "https://registry.example/images/widget";
+    let selected = format!("{page}#channel=beta");
+    let mut document = route("document", "registry.example", "Read widget on registry.example", &[]);
+    document.root = selected.clone();
+    let mut step = step_of("GET", page, json!([]));
+    step["reads_page"] = json!(true);
+    document.graph.steps = vec![serde_json::from_value(step).unwrap()];
+
+    assert!(!route_can_reuse_for_url(&document, &selected));
+    assert!(page_routes(&[document], "latest published version of Widget", &selected).is_empty());
+}
+
+#[test]
 fn a_reworded_release_read_still_finds_its_api_route() {
     let page = "https://registry.example/releases/widget";
     let mut saved = route("release-api", "registry.example", "get the latest published version of widget", &[]);

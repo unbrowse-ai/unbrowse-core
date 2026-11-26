@@ -1324,6 +1324,7 @@ mod tests {
         let goal_text = "get the latest published version of widget";
         for mut answer in [
             json!({"tag":"2.34.2", "published_at":"2026-11-26"}),
+            json!({"tag_name":"v2.34.2", "published_at":"2026-11-26"}),
             json!({"package":{"name":"widget", "max_stable_version":"2.34.2"}, "versions":[{"num":"2.33.0"}]}),
         ] {
             answer["description"] = json!("Further information. ".repeat(WHOLE_UNDER));

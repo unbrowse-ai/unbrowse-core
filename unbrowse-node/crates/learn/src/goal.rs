@@ -465,8 +465,8 @@ fn page_shows_release(title: &str, text: &str) -> bool {
         if line.split_once(char::is_whitespace).is_some_and(|(subject, rest)| subject.eq_ignore_ascii_case(name) && labelled_release(rest)) {
             return true;
         }
-        if primary_tag_heading(line, name) {
-            tag_lines = 3;
+        if let Some(primary) = tag_heading(line, name) {
+            tag_lines = if primary { 3 } else { 0 };
             return false;
         }
         if tag_lines == 0 {
@@ -479,14 +479,12 @@ fn page_shows_release(title: &str, text: &str) -> bool {
     })
 }
 
-fn primary_tag_heading(line: &str, name: &str) -> bool {
+/// Report whether a tag heading belongs to the document, including headings that end its own section.
+fn tag_heading(line: &str, name: &str) -> Option<bool> {
     let line = line.to_ascii_lowercase();
-    ["supported tags", "supported releases"].iter().any(|heading| {
-        line.strip_prefix(*heading).is_some_and(|rest| {
-            rest.is_empty() || rest.starts_with(" and respective")
-                || rest.strip_prefix(" for ").is_some_and(|subject| subject.eq_ignore_ascii_case(name))
-        })
-    })
+    let rest = ["supported tags", "supported releases"].into_iter().find_map(|heading| line.strip_prefix(heading))?;
+    Some(rest.is_empty() || rest.starts_with(" and respective")
+        || rest.strip_prefix(" for ").is_some_and(|subject| subject.eq_ignore_ascii_case(name)))
 }
 
 fn labelled_release(line: &str) -> bool {
@@ -519,6 +517,10 @@ fn dotted_day([first, middle, last]: [&str; 3]) -> bool {
 }
 
 pub(crate) fn release_field(words: &[String], value: &str) -> bool {
+    let words = match words {
+        [.., tag, name] if tag == "tag" && name == "name" => &words[..words.len() - 1],
+        _ => words,
+    };
     let Some((field, qualifiers)) = words.split_last() else { return false };
     matches!(field.as_str(), "version" | "tag" | "release" | "latest")
         && qualifiers.iter().all(|w| matches!(w.as_str(), "latest" | "current" | "published" | "release" | "newest" | "max" | "maximum" | "stable"))
@@ -819,6 +821,20 @@ mod tests {
         assert!(!wants_one("show all published versions of widget"));
         assert!(!wants_one("show the latest tags for images"));
         assert!(!wants_one("show me the product listings"));
+    }
+
+    #[test]
+    fn a_named_tag_field_holds_the_published_release() {
+        let ask = fields("Get the latest tag of the widget image");
+        assert!(holding(&serde_json::json!({"tag_name":"v2.34.2"}), &ask, &[]).has_shapes());
+        assert!(!holding(&serde_json::json!({"dependency_tag_name":"v2.34.2"}), &ask, &[]).has_shapes());
+    }
+
+    #[test]
+    fn a_foreign_tag_heading_ends_the_packages_tag_section() {
+        let ask = fields("latest published version of Widget");
+        let page = serde_json::json!({"title":"Widget", "text":"Supported tags\nSupported tags for Python\n3.11.2, latest"});
+        assert!(!page_holding(&page, &ask, &[]).has_shapes());
     }
 
     #[test]
