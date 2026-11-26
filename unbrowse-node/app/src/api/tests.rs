@@ -1204,6 +1204,8 @@ fn a_release_read_keeps_the_requested_channel() {
     let ask = "latest published version of Widget";
     assert!(page_routes(std::slice::from_ref(&document), ask, page).is_empty());
     assert_eq!(page_routes(std::slice::from_ref(&document), ask, &beta).len(), 1);
+    assert!(route_can_reuse_for_url(&document, &beta));
+    assert!(!route_can_reuse_for_url(&document, &format!("{page}?channel=stable")));
 }
 
 #[test]
@@ -1214,7 +1216,11 @@ fn a_release_read_does_not_answer_a_publish_request() {
     let mut step = step_of("GET", page, json!([]));
     step["reads_page"] = json!(true);
     document.graph.steps = vec![serde_json::from_value(step).unwrap()];
-    assert!(page_routes(&[document], "Publish the latest version of Widget", page).is_empty());
+    let routes = [document];
+    for goal in ["Publish the latest version of Widget", "Deploy the latest version of Widget", "Please publish the latest version of Widget and show me the result"] {
+        assert!(page_routes(&routes, goal, page).is_empty(), "{goal}");
+    }
+    assert!(!unbrowse_learn::goal::asks_a_change("Show the publish settings"));
 }
 
 #[test]
