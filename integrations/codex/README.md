@@ -6,7 +6,7 @@ brings:
 - the node's MCP server, as `unbrowse`: every agent tool the node serves (`unbrowse_do`, `unbrowse_browse`,
   `unbrowse_search`, `unbrowse_call`, `unbrowse_logins`, `unbrowse_judge`, `unbrowse_report` and the rest, as
   [CLI.md §5](../../docs/CLI.md#5-the-agent-api-and-mcp-tools) lists them)
-- the skill `unbrowse`
+- the `unbrowse` skill and `unbrowse-memory` companion for opt-in checkpoints and one-hop joins
 
 It needs a running node ([docs/start/install.md](../../docs/start/install.md)) and an agent key's token. The node
 needs no account and no sign-in: it joins the network with its own wallet (spec §86), and linking a wallet of yours is
@@ -111,10 +111,10 @@ the node; the tools are called by Codex itself.
 | `plugins/unbrowse/skills/` | The skill, copied from `skills/` at the repository root |
 | `mcp-server.toml` | The same server as a `config.toml` table |
 | `install.sh` | The route without the plugin |
-| [`../sync-skills.py`](../sync-skills.py) | Writes the skill's copy from `skills/unbrowse` at the repository root |
+| [`../sync-skills.py`](../sync-skills.py) | Writes the bundled skill copies from `skills/` at the repository root |
 
 The plugin carries a copy of the skill, not a link: Codex skips symlinks when it installs a plugin. Its "Connect
-(once)" section is replaced with the Codex one. After changing `skills/unbrowse`, run
+(once)" section is replaced with the Codex one. After changing either bundled skill, run
 `python3 integrations/sync-skills.py`; CI fails on a stale copy (`integrations/check.py`). `unbrowse-map` isn't
 included: it works only from a checkout of this repository.
 

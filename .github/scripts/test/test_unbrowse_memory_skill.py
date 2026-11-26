@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -100,6 +101,119 @@ class UnbrowseMemorySkill(unittest.TestCase):
         reject(lambda r: r["reply"]["result"]["data"]["items"].append(issue(7, "Duplicate")), "duplicate record key")
         reject(lambda r: r.update(expected=baseline + 1), "view has advanced")
         self.assertEqual(self.cli("recall", "release")["views"][0]["observation_id"], baseline)
+
+
+    def graph_views(self):
+        orders = answer([{"id": 7, "product_id": 91, "title": "Open order"}])
+        orders.update(view="orders", fields=["/product_id", "/title"])
+        products = answer([{"id": 91, "sku": "a-91", "recalled": True}])
+        products.update(view="products", fields=["/sku", "/recalled"])
+        products["source"] = {"url": "https://example.com/products", "goal": "Read recorded products"}
+        products["reply"]["route"]["id"] = "route-products"
+        rule = {"name": "order-product", "from": {"view": "orders", "field": "/product_id"},
+                "to": {"view": "products", "field": "/id", "source": products["source"]}}
+        return orders, products, rule
+
+    def test_graph_uses_typed_references_and_exact_historical_citations(self):
+        orders, products, rule = self.graph_views()
+        order = self.cli("remember", request=orders)["observation_id"]
+        self.cli("link", request=rule)
+        self.assertEqual(self.cli("links")["links"][0]["name"], "order-product")
+        missing = self.cli("graph", "order-product")
+        self.assertEqual(missing["records"][0]["status"], "target_unobserved")
+        self.assertEqual(missing["next_read"]["args"]["url"], products["source"]["url"])
+        self.assertEqual(missing["records"][0]["from"]["pointer"], "/items/0/product_id")
+
+        other = self.cli("remember", request=products, scope="other")
+        self.assertEqual(other["status"], "baseline")
+        self.assertEqual(self.cli("graph", "order-product")["records"][0]["status"], "target_unobserved")
+        products["reply"]["result"]["data"]["items"][0]["id"] = "91"
+        wrong_type = self.cli("remember", request=products)["observation_id"]
+        self.assertEqual(self.cli("graph", "order-product")["records"][0]["status"], "target_not_matched")
+        products["expected"] = wrong_type
+        products["reply"]["result"]["data"]["items"][0]["id"] = 91
+        product = self.cli("remember", request=products)["observation_id"]
+
+        edge, = self.cli("graph", "order-product")["records"]
+        self.assertEqual(edge["status"], "linked")
+        self.assertEqual(edge["from"]["observation_id"], order)
+        self.assertEqual(edge["to"]["observation_id"], product)
+        self.assertEqual(edge["to"]["pointer"], "/items/0/id")
+        self.assertEqual(edge["to"]["fields"]["/recalled"], {"pointer": "/items/0/recalled", "value": True})
+
+        products["expected"] = product
+        products["reply"]["result"]["data"]["items"].insert(0, {"id": 88, "sku": "a-88", "recalled": False})
+        products["reply"]["result"]["data"]["items"][1]["recalled"] = False
+        latest = self.cli("remember", request=products)["observation_id"]
+        current, = self.cli("graph", "order-product")["records"]
+        self.assertEqual(current["to"]["pointer"], "/items/1/id")
+        self.assertFalse(current["to"]["fields"]["/recalled"]["value"])
+        historical, = self.cli("graph", "order-product", "--source", order, "--target", product)["records"]
+        self.assertEqual(historical, edge)
+        self.cli("forget", "products", latest)
+        self.assertEqual(self.cli("links")["links"], [])
+        self.cli("graph", "order-product", succeeds=False)
+
+    def test_graph_reobserves_legacy_checkpoints_and_reports_partial_coverage(self):
+        orders, products, rule = self.graph_views()
+        initial = self.cli("remember", request=orders)["observation_id"]
+        db = sqlite3.connect(Path(self.tmp.name) / "work.sqlite3")
+        try:
+            with db:
+                db.execute("DROP TABLE response_locations")
+        finally:
+            db.close()
+        self.cli("link", request=rule)
+        self.assertEqual(self.cli("graph", "order-product")["records"][0]["status"], "source_needs_receipt")
+        self.assertNotIn("response_pointer", self.cli("get", initial)["records"][0])
+        orders["expected"] = initial
+        orders["reply"]["result"]["more"] = {"page": 2}
+        new = self.cli("remember", request=orders)["observation_id"]
+        self.assertNotEqual(initial, new)
+        self.cli("remember", request=products)
+        result = self.cli("graph", "order-product", "--key", 7)
+        self.assertEqual(result["records"][0]["status"], "linked")
+        self.assertEqual(result["coverage"], "partial")
+        missing = self.cli("graph", "order-product", "--key", '"7"')
+        self.assertEqual(missing["reason"], "source_record_not_observed")
+
+    def test_graph_refuses_cross_origin_and_reports_ambiguous_matches(self):
+        orders, products, rule = self.graph_views()
+        orders["fields"].append("/sku")
+        orders["reply"]["result"]["data"]["items"][0]["sku"] = "a-91"
+        self.cli("remember", request=orders)
+        foreign = copy.deepcopy(rule)
+        foreign["to"]["source"]["url"] = "https://api.example.com/products"
+        self.assertIn("same API origin", self.cli("link", request=foreign, succeeds=False)["error"])
+        rule["from"]["field"] = "/sku"
+        rule["to"]["field"] = "/sku"
+        self.cli("link", request=rule)
+        products["reply"]["result"]["data"]["items"].append({"id": 89, "sku": "a-91", "recalled": False})
+        self.cli("remember", request=products)
+        edge, = self.cli("graph", "order-product")["records"]
+        self.assertEqual(edge["status"], "ambiguous")
+        self.assertEqual(edge["matches"], 2)
+        self.assertNotIn("to", edge)
+
+    def test_codex_bundle_installs_memory_and_discovers_it_from_the_main_skill(self):
+        home = Path(self.tmp.name) / "home"
+        home.mkdir()
+        installer = ROOT / "integrations" / "codex" / "install.sh"
+        result = subprocess.run(
+            ["sh", str(installer)], capture_output=True, text=True, timeout=10,
+            env={"HOME": str(home), "PATH": os.environ["PATH"]},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        installed = home / ".agents" / "skills"
+        self.assertIn("`unbrowse-memory` companion", (installed / "unbrowse" / "SKILL.md").read_text())
+        companion = installed / "unbrowse-memory"
+        self.assertFalse(companion.is_symlink())
+        self.assertEqual((companion / "scripts" / "memory.py").read_bytes(), HELPER.read_bytes())
+        help_text = subprocess.run(
+            [sys.executable, "-I", str(companion / "scripts" / "memory.py"), "--help"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertIn("follow one relationship in recorded responses", help_text)
 
 
 if __name__ == "__main__":

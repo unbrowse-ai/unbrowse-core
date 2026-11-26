@@ -16,7 +16,7 @@ what is written here can't drift from what the node runs:
 - `unbrowse-node/window/src/wire.zig`: the node's window's reading of every type, every owner command and what each
   answers and takes (`Command`, `Returns`, `Input`); the window's `types.zig` holds its views of them and checks them
   against these when it is built;
-- the copies of `skills/unbrowse` the plugins carry (`integrations/sync-skills.py` says how each is made).
+- the copies of Unbrowse skills the plugins carry (`integrations/sync-skills.py` says how each is made).
 
 The hand-written clients sit on top. Run it after the manifest changes; `--check` writes nothing and fails, naming
 each file, when one is stale (CI runs it). Python 3.9+, the standard library only, and the same output every run.
@@ -859,14 +859,13 @@ def hermes_tools_file(api: Schema) -> str:
 
 
 def skill_copies() -> List[Tuple[Path, Callable[[Schema], str]]]:
-    """The copies `integrations/sync-skills.py` makes of `skills/unbrowse`, as outputs of this generator."""
+    """The skill copies from `integrations/sync-skills.py`, as outputs of this generator."""
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("sync_skills", ROOT / "integrations" / "sync-skills.py")
     sync = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sync)
-    source = sync.SOURCE.read_text(encoding="utf-8")
-    return [(path, lambda _api, m=meta, c=connect, d=drop: sync.copy_for(source, m, c, d)) for path, meta, connect, drop in sync.TARGETS]
+    return [(path, lambda _api, content=content: content) for path, content in sync.copies()]
 
 
 # ---------------------------------------------------------------- main
