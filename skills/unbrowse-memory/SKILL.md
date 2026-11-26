@@ -1,0 +1,53 @@
+---
+name: unbrowse-memory
+description: Remember and recall what an Unbrowse route returned, find a previously seen web view across local agent sessions, and compare a fresh authorized read with what the user saw earlier. Use for requests to remember a web result or explain what changed since a prior look.
+---
+
+# Unbrowse memory
+
+Use the connected `unbrowse_do` tool for a site's answer. Use [scripts/memory.py](scripts/memory.py) for local checkpoint storage and retrieval. The helper uses Python 3 with SQLite FTS5. Paths in the examples are relative to this skill folder.
+
+Choose a scope alias with the owner once per account or workspace and reuse it across sessions. The scope selects a local database under `~/.unbrowse/memory-skill` (`UNBROWSE_MEMORY_HOME` overrides it). Agents running as this OS user can read those files. Use the matching account for a fresh site read.
+
+## Remember a result
+
+When asked to remember a result, take the successful, checked `unbrowse_do` JSON object and pass it verbatim as `reply` in a JSON request to:
+
+```sh
+python3 -I scripts/memory.py --scope work remember
+```
+
+Send the request on stdin. If using a file, protect it with owner-only permissions and discard it after import. Keep only fields the user wants remembered. Use nonsecret labels, goals and source parameters. Put credentials in the node's own authentication flow. Ask the original route for the selected response fields when necessary.
+
+```json
+{
+  "view": "release-blockers",
+  "label": "Release blockers",
+  "expected": null,
+  "source": {
+    "url": "https://example.com/issues?state=open",
+    "goal": "Read open release blockers",
+    "inputs": {},
+    "fields": ["items[].id", "items[].title", "items[].state"]
+  },
+  "rows": "/items",
+  "key": "/id",
+  "fields": ["/title", "/state"],
+  "reply": {
+    "how": "called",
+    "route": {"id": "route-from-node", "site": "example.com", "write": false},
+    "result": {"ok": true, "data": {"items": [{"id": 42, "title": "Fix sign-in", "state": "open"}]}}
+  }
+}
+```
+
+For a single record, use `"rows": ""` for the root or point to a nested object, and omit `key`. Keep the actual URL, goal, explicit inputs and fields sent. Select fields with JSON Pointers relative to each record. Writes, failed replies, truncated results and ignored inputs are rejected.
+
+## Recall and compare
+
+1. Run `python3 -I scripts/memory.py --scope work recall "release blockers"`. Use an exact view name when you have it. Open a result with `get <observation_id>` in the same scope. Its `binding` holds the route ID and the original arguments.
+2. For a current comparison, get a fresh successful `unbrowse_do` reply using that binding under the owner's normal authorization. Recall the head **before** the site call, then submit the new reply with that head as `expected`. A changed route binding needs a new view. Use `compare <before-id> <after-id>` to compare any two retained checkpoints for the same view. A record absent from a response might still exist on the site.
+3. Cite the checkpoint IDs, recording times and source when explaining a difference. If the fresh read fails, report it and cite the last recorded observation. `checked_at` records local confirmation time. A repeated identical result advances that time and keeps the original observation ID.
+4. Use `forget <view> <current-id>` when the owner asks to remove that view and its history from the store.
+
+For an ambiguous query, local MiniLM can add one dense candidate alongside lexical results. With FastEmbed and the MiniLM model already cached locally, run `recall "…" --semantic 0.45` in that Python environment. The score is a retrieval cutoff. The agent judges which returned evidence answers the question. Explicit route reads still go through Unbrowse.
