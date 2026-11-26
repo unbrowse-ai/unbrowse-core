@@ -123,15 +123,19 @@ test('the broker accepts only a live job on the pinned workflow and shares its r
 
   let status = 'in_progress';
   let githubAttempt = 1;
+  let mergedPulls = [];
+  let verifiedPull = null;
   const network = t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(options.redirect, 'manual');
     if (url === claims.iss + '/.well-known/jwks') {
       assert.equal(options.headers.Authorization, undefined);
       return Response.json({ keys: [signingKey] });
     }
-    assert.match(url, new RegExp('/actions/jobs/(100|101)$'));
     assert.equal(options.headers.Authorization, 'Bearer fixture-job');
     assert.equal(options.headers['Cache-Control'], 'no-cache');
+    if (url === 'https://api.github.com/repos/' + repo + '/commits/' + sha + '/pulls') return Response.json(mergedPulls);
+    if (url === 'https://api.github.com/repos/' + repo + '/pulls/10') return Response.json(verifiedPull);
+    assert.match(url, new RegExp('/actions/jobs/(100|101)$'));
     return Response.json({ id: Number(url.split('/').at(-1)), status, run_id: 789, run_attempt: githubAttempt });
   });
   let grants = 0;
@@ -195,4 +199,44 @@ test('the broker accepts only a live job on the pinned workflow and shares its r
   } finally {
     timer?.mock.restore();
   }
+
+  await t.test('post-merge authorization requires the exact code approved by a configured GitHub merger', async () => {
+    const postMerge = {
+      ...env,
+      ACTIONS_BROKER_POLICY: {
+        repository: repo, repository_id: '123', owner_id: '456',
+        workflows: [{ ref: workflow, merge_actors: ['42'], events: ['push', 'pull_request'], token_budget: 100 }],
+      },
+      SESSION: { idFromName: id => id, get: () => ({ fetch: () => Response.json({ access_token: 'fixture-oauth' }) }) },
+    };
+    const trigger = {
+      ref: 'refs/heads/staging', ref_type: 'branch', sha, event_name: 'push',
+      workflow_ref: workflow, workflow_sha: sha, run_attempt: '2', jti: 'post-merge',
+    };
+    const post = async overrides => worker.fetch(exchange(await signed({ ...trigger, ...overrides }), 1), postMerge);
+    const association = {
+      number: 10, merged_at: '2026-11-26T01:00:00Z', merge_commit_sha: sha,
+      base: { ref: 'staging', repo: { id: 123 } },
+    };
+
+    // GitHub signed a job on staging, but the commit got there by a direct push.
+    assert.equal((await post()).status, 401);
+    mergedPulls = [association];
+    verifiedPull = { ...association, merged: true, merged_by: { id: 99 } };
+    assert.equal((await post()).status, 401);
+    verifiedPull = { ...verifiedPull, merged_by: { id: 42 }, base: { ref: 'staging', repo: { id: 999 } } };
+    assert.equal((await post()).status, 401);
+    verifiedPull = { ...association, merged: true, merged_by: { id: 42 } };
+    for (const inconsistent of [
+      { event_name: 'pull_request' },
+      { ref: 'refs/heads/feature' },
+      { workflow_ref: repo + '/.github/workflows/untrusted.yml@refs/heads/feature' },
+      { workflow_sha: 'b'.repeat(40) },
+      { sha: 'b'.repeat(40) },
+    ]) {
+      assert.equal((await post(inconsistent)).status, 401);
+    }
+    assert.equal((await post()).status, 200);
+    assert.equal((await post()).status, 409);
+  });
 });
