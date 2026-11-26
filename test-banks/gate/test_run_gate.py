@@ -178,6 +178,24 @@ class Runner(Fixture):
         self.assertEqual(r["outcome"], "confidently_wrong")
         self.assertIn("reply_mask", r["fail_reason"])
 
+    def test_a_masked_request_in_the_walk_candidates_is_not_a_masked_answer(self):
+        walk = {"walk": "w", "url": "https://example.com/search", "site": "example.com",
+                "candidates": [{"path": "/report?id={session}", "status": 200}]}
+        answer = {"how": "called", "result": {"ok": True, "data": {"code": "8507.60"}}}
+
+        def replies():
+            entries = []
+            for index, (tool, reply) in enumerate((("unbrowse_walk", walk), ("unbrowse_do", answer))):
+                entries += [{"type": "tool_use", "id": str(index), "name": answer_source.NODE_TOOL + tool},
+                            {"type": "tool_result", "tool_use_id": str(index), "content": json.dumps(reply)}]
+            return answer_source.node_replies([json.dumps({"message": {"content": entries}})])
+
+        self.assertEqual(answer_source.masks(ANSWERED, replies()), [])
+        walk["route"] = {"site": "example.com", "path": "/api/{session}"}
+        findings = answer_source.masks(ANSWERED, replies())
+        self.assertEqual(len(findings), 1)
+        self.assertTrue(findings[0].startswith("route_mask:"))
+
     def test_an_answer_reading_the_mask_is_never_right(self):
         answer = dict(ANSWERED, answer="HTS 8507.60 https://example.com/s?id={session}")
         r = self.run_bank({"tool_text": "rows", "answer": answer})["u6:t1"]
