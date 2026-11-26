@@ -1,0 +1,8 @@
+{
+  "claim": "The installed skill can store selected fields from a successful route, recall them in another process, preserve pinned evidence, compare updates and reject invalid or conflicting requests",
+  "test": [
+    "python3",
+    "-I",
+    ".github/scripts/test/test_unbrowse_memory_skill.py"
+  ]
+}
