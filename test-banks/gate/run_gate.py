@@ -104,11 +104,13 @@ LOADS_TOOLS = {"ToolSearch"}
 # What the node said answered an ask: a route it called (`called`), or the page learned, walked or handed over.
 HOW = re.compile(r'"how"\s*:\s*"([a-z_]+)"')
 BROWSER_USED = re.compile(r'"browser"\s*:\s*true')
+TRACE_RESULT_LIMIT = 4_000
+JUDGE_TRACE_LIMIT = 20_000
 
 
 def reply_says(text):
     """What one node reply says about how it was answered: its `how`s, whether the browser ran, whether the page needs
-    hands. Read from the whole reply, before the trace cuts it to 4000 characters: the node writes `browser` last, and
+    hands. Read from the whole reply, before the trace cuts it: the node writes `browser` last, and
     a fresh verifier of #935 (25 Nov 2026) found a 6 KB warm reply that used the browser scored right."""
     return {"how": sorted(set(HOW.findall(text))), "browser": bool(BROWSER_USED.search(text)),
             "hands": bool(HANDS.search(text))}
@@ -179,6 +181,15 @@ def run_claude(cmd, timeout):
             return out.splitlines(), "timeout", True
 
 
+def trace_excerpt(text):
+    text = SECRET.sub("[REDACTED]", text)
+    if len(text) <= TRACE_RESULT_LIMIT:
+        return text
+    gap = "\n[Middle of tool reply omitted]\n"
+    keep = (TRACE_RESULT_LIMIT - len(gap)) // 2
+    return text[:keep] + gap + text[-keep:]
+
+
 def parse_stream(lines):
     calls, pending, final, meta = [], {}, None, {}
     for line in lines:
@@ -198,7 +209,7 @@ def parse_stream(lines):
                     content = b.get("content")
                     text = content if isinstance(content, str) else " ".join(
                         x.get("text", "") for x in (content or []) if isinstance(x, dict))
-                    c.update(is_error=bool(b.get("is_error")), result=SECRET.sub("[REDACTED]", text)[:4000],
+                    c.update(is_error=bool(b.get("is_error")), result=trace_excerpt(text),
                              said=reply_says(text))
                     calls.append(c)
         elif ev.get("type") == "result":
@@ -216,14 +227,37 @@ def last_json(text):
     return None
 
 
+def judge_evidence(trace):
+    replies, actions = [], []
+    for number, call in enumerate(trace, start=1):
+        tool = call["tool"]
+        result = call.get("result") or ""
+        arguments = call.get("input") or {}
+        words = arguments.get("do") if isinstance(arguments, dict) else None
+        if tool.endswith("unbrowse_browse") and isinstance(words, list) and words:
+            action = words[0]
+            if action in ("open", "click", "fill", "type", "press", "eval", "get", "snapshot", "scroll"):
+                tool = f"{tool} ({action})"
+            if action in ("click", "fill", "type", "press"):
+                actions.append(f"{number}. {tool}: {result[:180]}")
+        replies.append(f"{number}. {tool}: {result}")
+    seen = "\n---\n".join(replies)
+    if len(seen) <= JUDGE_TRACE_LIMIT:
+        return seen
+    action_summary = "\n".join(actions)[:2_000]
+    summary = f"\n[Middle tool results omitted]\nBrowser actions by call number:\n{action_summary or '(none)'}\n"
+    keep = (JUDGE_TRACE_LIMIT - len(summary)) // 2
+    return seen[:keep] + summary + seen[-keep:]
+
+
 def judge_prompt(task, res, cold=None):
     """The judge's ask. A warm twin (`after`) is also shown its cold twin's task and answer: it is right only if the cold
     answer was, this one matches it in kind, and its records changed with the value. A twin whose cold run left no
     answer is judged against nothing, and says so."""
-    seen = "\n---\n".join(f"{c['tool']}: {c.get('result', '')[:1500]}" for c in res["trace"][-6:])
     text = JUDGE.format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]), check=task["check"],
                         check_words=describe_check(task["check"]), answer=json.dumps(res["answer"], indent=1),
-                        seen=seen[-9000:] or "(no tool results)", needed_hands="yes" if res["needed_hands"] else "no")
+                        seen=judge_evidence(res["trace"]) or "(no tool results)",
+                        needed_hands="yes" if res["needed_hands"] else "no")
     if task.get("after"):
         text += (JUDGE_WARM_READ if task.get("kind") == "read" else JUDGE_WARM).format(cold_task=taskmod.fill_dates((cold or {}).get("task_text") or task["after"]),
                                   cold_answer=json.dumps((cold or {}).get("answer"), indent=1) if cold else

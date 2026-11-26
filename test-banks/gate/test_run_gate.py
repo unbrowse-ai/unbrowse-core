@@ -458,6 +458,39 @@ def call(tool, result, is_error=False):
     return {"tool": f"mcp__unbrowse__{tool}", "input": {}, "is_error": is_error, "result": result}
 
 
+class JudgeEvidence(unittest.TestCase):
+    def test_a_long_trace_keeps_the_browser_action_without_its_typed_input(self):
+        # Staging recovery QA 45772995736: the judge could not identify the browser action in a long trace.
+        trace = [{"tool": "mcp__unbrowse__unbrowse_do", "result": "page " * 1600} for _ in range(17)]
+        trace.insert(8, {
+            "tool": "mcp__unbrowse__unbrowse_browse",
+            "input": {"do": ["fill", "@e35", "input value kept out of the judge prompt"]},
+            "result": "✓ Done",
+        })
+        trace.append({"tool": "mcp__unbrowse__unbrowse_browse", "input": {"do": ["snapshot"]},
+                      "result": "search results for restitution"})
+        prompt = run_gate.judge_prompt(TASK, {"trace": trace, "answer": ANSWERED, "needed_hands": True})
+        self.assertIn("(fill): ✓ Done", prompt)
+        self.assertIn("(snapshot): search results for restitution", prompt)
+        self.assertNotIn("input value kept out of the judge prompt", prompt)
+        self.assertLess(len(prompt), 24000)
+
+    def test_judge_sees_answer_records_late_in_a_tool_reply(self):
+        # The last item used to fall outside the 1,500 characters passed to the judge.
+        reply = json.dumps({"earlier_records": "first records " * 360, "last_item": "Hotel five"})
+        events = [
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "1", "name": "mcp__unbrowse__unbrowse_call", "input": {}}
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "1", "content": reply}
+            ]}},
+        ]
+        trace, _, _ = run_gate.parse_stream(map(json.dumps, events))
+        prompt = run_gate.judge_prompt(TASK, {"trace": trace, "answer": ANSWERED, "needed_hands": False})
+        self.assertIn('"last_item": "Hotel five"', prompt)
+
+
 class Phases(unittest.TestCase):
     """Cold, warm and authed (Lewis, 25 Nov 2026): a warm twin runs after its cold task on the node that learned it,
     is judged against the cold answer, and fails when anything but the learned route answered it."""
