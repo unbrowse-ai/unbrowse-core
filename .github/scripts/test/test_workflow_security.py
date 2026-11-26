@@ -428,9 +428,14 @@ class WorkflowSecurityTest(unittest.TestCase):
         polish = workflow.split("  polish:\n", 1)[1]
         self.assertIn("permissions: {}", workflow)
         self.assertIn("persist-credentials: false", polish)
-        self.assertNotRegex(polish, r"(?m)^\s*run:.*\b(?:npm|pnpm|pip|cargo)\s+(?:ci|install|add)\b")
-        self.assertNotIn("npm ci", polish)
-        self.assertIn("Do not install dependencies", polish)
+        before, model = polish.split("      - name: Draft the hand-written SDK changes\n", 1)
+        self.assertNotIn("secrets.", before)
+        for line in before.splitlines():
+            if "npm ci" in line:
+                self.assertIn("npm ci --ignore-scripts --prefix .github/tools/", line)
+        self.assertNotRegex(model, r"(?m)^\s*run:.*\b(?:npm|pnpm|pip|cargo)\s+(?:ci|install|add)\b")
+        self.assertNotIn("npm ci", model)
+        self.assertIn("Do not install dependencies", model)
 
     def test_release_secret_jobs_use_immutable_action_refs(self):
         from importlib.util import spec_from_file_location
@@ -616,7 +621,7 @@ class WorkflowSecurityTest(unittest.TestCase):
             for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
                 steps = [s for s in job.get("steps", []) if isinstance(s, dict)]
                 # An agent runs through the action or the pinned CLI (Claude QA moved to the CLI: the action takes no push).
-                if not any(str(s.get("uses", "")).startswith("anthropics/claude-code-action@") or ".github/tools/claude-cli/node_modules/.bin/claude\" -p" in str(s.get("run", "")) or "agent_cli.py\" -p" in str(s.get("run", "")) or "\"$cli\" -p" in str(s.get("run", "")) for s in steps):
+                if not any(str(s.get("uses", "")).startswith("anthropics/claude-code-action@") or ".github/tools/claude-cli/node_modules/.bin/claude\" -p" in str(s.get("run", "")) or "agent_cli.py -p" in str(s.get("run", "")) or "agent_cli.py\" -p" in str(s.get("run", "")) or "\"$cli\" -p" in str(s.get("run", "")) for s in steps):
                     continue
                 where = f"{path.name}: job {name}"
                 agents += 1

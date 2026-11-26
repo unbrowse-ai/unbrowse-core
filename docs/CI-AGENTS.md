@@ -44,6 +44,20 @@ for a person. The secret may be on either; the workflow names the environment so
 
 Nothing else is needed: no Claude organization, no GitHub App, no `/install-github-app`, no plan.
 
+## ChatGPT subscription for CI
+
+Set `AGENT_AUTH=chatgpt` to run the model steps through OpenCode with GPT-6.2 Sol, High reasoning, and Ultrafast.
+This includes PR and staging QA, skill triggers, the task bank, Code Review, PR Steward, staging autofix, Bank
+Writes, and SDK polish. The selected ChatGPT account must have Ultrafast access. The model step ignores API keys
+in this mode.
+
+Connect OpenAI in OpenCode with **Sign in with ChatGPT** under the CI runner account. Keep its data at
+`$HOME/.local/state/unbrowse-ci-opencode/data`, or set `OPENCODE_SUBSCRIPTION_DATA_HOME` in that runner's service
+environment. Give each runner account its own authenticated store so OpenCode can refresh it locally. Once it
+answers a test on the requested model, add `opencode-chatgpt` to the runner's labels alongside `MAC_RUNNER`.
+Subscription model jobs queue there, including the jobs that usually prefer Linux. Use a trusted runner account
+outside shared or public CI. Build, lint, coverage, and the model-free checks keep their existing placement.
+
 ## When each one runs
 
 **Code review.** After `pr-signal` completes: so on open, reopen, ready for review, every push, and a label change.

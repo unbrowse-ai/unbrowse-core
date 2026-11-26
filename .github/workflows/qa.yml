@@ -87,6 +87,7 @@ permissions: {}
 env:
   AGENT_CLI: ${{ vars.AGENT_CLI }}
   AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+  AGENT_AUTH: ${{ vars.AGENT_AUTH }}
 
 jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
@@ -120,7 +121,8 @@ jobs:
           # A push (and a run by hand, which measures one) has 15 minutes (UNB-235), and Lewis's Mac can't promise them:
           # on dispatch 44948600956 it took 9 min 36 s to download the build (42 to 54 s before, 7 to 11 s on
           # Blacksmith) and ran shard 4 in 430 s against Blacksmith's 295 to 335 s. So only the nightly run uses it.
-          MAC_POOL: ${{ github.event_name == 'schedule' && vars.MAC_RUNNER || '' }}
+          MAC_POOL: ${{ (github.event_name == 'schedule' || vars.AGENT_AUTH == 'chatgpt') && vars.MAC_RUNNER || '' }}
+          SUBSCRIPTION_JOBS: slice qa4 qa1 qa2 qa3 skills
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
         # One Mac takes one job, the gate bank's slice (as before sharding); the Claude QA shards and the MCP check go
         # to Blacksmith at once, side by side, rather than queueing behind each other on it. The slice's place is
@@ -413,7 +415,7 @@ jobs:
           API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
-          if [ -n "$API_KEY$OAUTH_TOKEN" ]; then
+          if [ "$AGENT_AUTH" = chatgpt ] || [ -n "$API_KEY$OAUTH_TOKEN" ]; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::Claude QA didn't run: add ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN as a repository secret (/install-github-app in Claude Code)"
@@ -432,7 +434,7 @@ jobs:
       # A token that is set can still refuse (a weekly limit): the job runs on the first one that answers.
       # The Claude CLI the credential is asked with: the locked one, its lifecycle scripts off, in a step with no secret.
       - name: Install the pinned Claude CLI
-        if: steps.auth.outputs.ok == 'true'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.auth.outputs.ok == 'true'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
           # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
@@ -447,7 +449,7 @@ jobs:
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         id: credential
-        if: steps.auth.outputs.ok == 'true'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.auth.outputs.ok == 'true'
         env:
           CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -696,7 +698,7 @@ jobs:
           API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
-          if [ -n "$API_KEY$OAUTH_TOKEN" ]; then
+          if [ "$AGENT_AUTH" = chatgpt ] || [ -n "$API_KEY$OAUTH_TOKEN" ]; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::Skill triggers didn't run: no Claude credential is set"
@@ -734,7 +736,7 @@ jobs:
         with:
           node-version: 26
       - name: Install the pinned Claude CLI
-        if: steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
           # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
@@ -749,7 +751,7 @@ jobs:
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         id: credential
-        if: steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
         env:
           CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

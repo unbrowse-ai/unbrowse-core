@@ -59,6 +59,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import pwd
 import shutil
 import subprocess
 import sys
@@ -69,6 +70,9 @@ BILLED_TOKENS_DEFAULT = 2_000_000
 # The repository variable AGENT_MODEL names the same model; a run without it says it fell back here (UNB-248: 23-24 Nov
 # 2026 QA ran on a flash model nobody had chosen for it).
 DEFAULT_MODEL = "opencode-go/deepseek-v4-pro"
+SUBSCRIPTION_MODEL = "openai/gpt-6.2-sol#ultrafast-high"
+SUBSCRIPTION_STORE = ".local/state/unbrowse-ci-opencode/data"
+MODEL_KEYS = ("OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
 CLAUDE_FAMILIES = ("claude", "sonnet", "opus", "haiku", "fable")
 
 # Claude's tool name to opencode 2.x's permission action. 2.x folds write and patch into `edit`, calls bash `shell`
@@ -256,19 +260,30 @@ def name_each_server_tool(args: dict, servers: dict) -> None:
     args["allowed"] = out
 
 
-def opencode_config(args: dict, servers: dict) -> str:
+def opencode_config(args: dict, servers: dict, model: str, subscription: str | None = None) -> str:
     """The config this run needs, in a folder of its own, handed to the child as `OPENCODE_CONFIG`. Runs side by side
     share the checkout they run in, so a config written there is another run's, or gone once the run that wrote it
     ends (the gate's slice runs three clients at once: they came up with no MCP tool at all, PR agent checks
     45328727914)."""
     name_each_server_tool(args, servers)
     cfg: dict = {"update": "disable", "snapshots": False, "formatter": False}
+    if model == SUBSCRIPTION_MODEL:
+        cfg["providers"] = {"openai": {"models": {"gpt-6.2-sol": {"variants": [{
+            "id": "ultrafast-high",
+            "settings": {"reasoningEffort": "high"},
+            "body": {"service_tier": "ultrafast"},
+        }]}}}}
+        cfg["agents"] = {"title": {"disabled": True}, "compaction": {"model": model}}
     cfg["mcp"] = {"servers": {
         name: {"type": "local", "command": [d["command"], *d.get("args", [])],
                "environment": d.get("env", {}), "enabled": True}
         for name, d in servers.items()
     }}
     permission = rules(args)
+    if subscription:
+        permission.extend({"action": action, "resource": resource, "effect": "deny"}
+                          for action in ("read", "edit", "grep", "glob", "external_directory")
+                          for resource in (subscription, subscription + "/**"))
     if permission:
         cfg["permissions"] = permission
     path = os.path.join(tempfile.mkdtemp(prefix="agent-cli-config-"), "opencode.json")
@@ -338,6 +353,8 @@ def is_claude(model: str) -> bool:
 
 def pick_model(asked: str | None, env: dict) -> tuple[str, list[str]]:
     """The model opencode runs, and a line for each way it differs from what was asked. Refuses a Claude model."""
+    if env.get("AGENT_AUTH") == "chatgpt":
+        return SUBSCRIPTION_MODEL, []
     notes: list[str] = []
     switch = (env.get("AGENT_MODEL") or "").strip()
     if asked and "/" in asked:
@@ -375,13 +392,26 @@ def announce(lines: list[str]) -> None:
             f.writelines(f"- agent_cli: {line}\n" for line in lines)
 
 
+def subscription_store() -> str:
+    # Some jobs use an isolated HOME for OpenCode configuration. Resolve the runner account's home independently.
+    directory = os.environ.get("OPENCODE_SUBSCRIPTION_DATA_HOME") or os.path.join(
+        pwd.getpwuid(os.getuid()).pw_dir, SUBSCRIPTION_STORE
+    )
+    if not os.path.isabs(directory):
+        raise Refused("the OpenCode ChatGPT data directory must be an absolute path")
+    if not os.path.isfile(os.path.join(directory, "opencode", "opencode.db")):
+        raise Refused("the runner has no OpenCode ChatGPT sign-in in its subscription data directory")
+    return directory
+
+
 def run_opencode(args: dict, workspace: str) -> int:
+    subscription = subscription_store() if os.environ.get("AGENT_AUTH") == "chatgpt" else None
     model, notes = pick_model(args["model"], os.environ)
     print(f"agent_cli: opencode runs {model}", file=sys.stderr, flush=True)
     announce(notes)
     prompt = args["prompt"] if not args["system"] else f"{args['system']}\n\n{args['prompt']}"
     servers = mcp_servers(args)
-    written = opencode_config(args, servers)
+    written = opencode_config(args, servers, model, subscription)
     # A private server (`--standalone`): 2.x otherwise serves every run on the machine from one background service,
     # and a run gets what that service holds.
     argv = ["opencode", "--standalone", "run", "--format", "json", "-m", model, "--archived", prompt]
@@ -390,6 +420,8 @@ def run_opencode(args: dict, workspace: str) -> int:
         argv.insert(-1, "--auto")
     env = dict(os.environ)
     env["OPENCODE_CONFIG"] = written
+    if subscription:
+        env["XDG_DATA_HOME"] = subscription
     home = None
     if "--strict-mcp-config" in args["passive"]:
         # The Mac runner still discovered the owner's .opencode as project config with a private HOME. That config
@@ -659,7 +691,10 @@ def main(argv: list[str]) -> int:
         announce(notes)
         print(model)
         return 0
-    if (os.environ.get("AGENT_CLI") or "claude") == "claude":
+    if os.environ.get("AGENT_AUTH") == "chatgpt":
+        for key in MODEL_KEYS:
+            os.environ.pop(key, None)
+    elif (os.environ.get("AGENT_CLI") or "claude") == "claude":
         return run_claude(argv)
     args = parse(argv)
     # The caller's directory, not GITHUB_WORKSPACE: the skill sessions cd into a project of their own before asking,

@@ -417,6 +417,44 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             argv = self.argv(d)
             self.assertEqual(argv[argv.index("-m") + 1], "opencode-go/kimi-k3")
 
+    def test_the_subscription_model_requests_ultrafast_with_high_reasoning(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            model = "openai/gpt-6.2-sol#ultrafast-high"
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d, AGENT_MODEL=model), ["-p", "x", "--output-format", "json",
+                                                      "--strict-mcp-config"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            argv = self.argv(d)
+            self.assertEqual(argv[argv.index("-m") + 1], model)
+            config = json.loads((d / "config.json").read_text())
+            variants = config["providers"]["openai"]["models"]["gpt-6.2-sol"]["variants"]
+            self.assertIn({"id": "ultrafast-high", "settings": {"reasoningEffort": "high"},
+                           "body": {"service_tier": "ultrafast"}}, variants)
+
+    def test_chatgpt_auth_uses_the_runner_store_and_refuses_a_missing_sign_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            fake(d, "opencode",
+                       'printf "%s\\n" "$XDG_DATA_HOME" "$OPENCODE_API_KEY$OPENAI_API_KEY" > '
+                       f'"{d / "auth.txt"}"\n'
+                       "printf '%s\\n' '{\"type\":\"text\",\"part\":{\"text\":\"ok\"}}'\n")
+            env = self.env(d, AGENT_AUTH="chatgpt", AGENT_CLI="claude", AGENT_MODEL="opencode/wrong",
+                           OPENCODE_SUBSCRIPTION_DATA_HOME=str(d), OPENCODE_API_KEY="wrong", OPENAI_API_KEY="wrong")
+            args = ["-p", "x", "--output-format", "json", "--strict-mcp-config"]
+            result = run(env, args, cwd=d)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no OpenCode ChatGPT sign-in", result.stderr)
+            self.assertFalse((d / "auth.txt").exists())
+            store = d / "store"
+            (store / "opencode").mkdir(parents=True)
+            (store / "opencode" / "opencode.db").touch()
+            env["OPENCODE_SUBSCRIPTION_DATA_HOME"] = str(store)
+            result = run(env, args, cwd=d)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((d / "auth.txt").read_text().splitlines(), [str(store), ""])
+            self.assertEqual(json.loads(result.stdout)["agent_cli"]["model"], "openai/gpt-6.2-sol#ultrafast-high")
+
     def test_the_system_prompt_reaches_the_model(self):
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)

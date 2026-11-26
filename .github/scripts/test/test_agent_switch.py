@@ -45,11 +45,7 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                   for path in sorted(WORKFLOWS.glob("*.yml"))
                   for job, step, _ in steps_of(yaml.safe_load(path.read_text()) or {})
                   if str(step.get("uses", "")).startswith("anthropics/claude-code-action@")]
-        # The one exception, named so it stays seen: sdk-polish's polish job may install nothing
-        # (test_sdk_polish_dependency_scripts_cannot_read_write_credentials), so it cannot install the wrapper's CLI
-        # beside its model. It runs only by hand, and stays on Claude's action until its CLI comes from another job.
-        known = ["sdk-polish.yml: job polish, step 'Run Claude Code'"]
-        self.assertEqual(around, known, "these ask Claude directly: run them through .github/scripts/agent_cli.py")
+        self.assertEqual(around, [], "every model job must run through .github/scripts/agent_cli.py")
 
     def test_every_step_that_asks_through_the_wrapper_carries_the_switch(self):
         asking = 0
@@ -64,6 +60,7 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 self.assertIn("AGENT_CLI", env, f"{where} asks the model without AGENT_CLI: the wrapper would run claude")
                 self.assertEqual(env["AGENT_CLI"], "${{ vars.AGENT_CLI }}", where)
                 self.assertIn("AGENT_MODEL", env, where)
+                self.assertEqual(env.get("AGENT_AUTH"), "${{ vars.AGENT_AUTH }}", where)
         self.assertGreater(asking, 0, "no workflow asks through the wrapper any more; say why, not silence")
 
     def test_a_job_that_asks_installs_opencode_whatever_the_switch_says(self):
@@ -90,7 +87,12 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 if not installs:
                     missing.append(where)
                     continue
-                claude_ifs = {str(s.get("if") or "").removesuffix(" && vars.AGENT_CLI != 'opencode'") for s in claude}
+                claude_ifs = {str(s.get("if") or "").replace("vars.AGENT_AUTH != 'chatgpt' && ", "")
+                             .removesuffix(" && vars.AGENT_CLI != 'opencode'")
+                             for s in claude}
+                claude_ifs.difference_update({"vars.AGENT_AUTH != 'chatgpt'", "vars.AGENT_CLI != 'opencode'"})
+                if claude and not claude_ifs:
+                    claude_ifs.add("")
                 for step in installs:
                     cond = str(step.get("if") or "")
                     if "AGENT_CLI == 'opencode'" in cond or 'AGENT_CLI == "opencode"' in cond:
@@ -120,6 +122,24 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
         picker = next(s for s in steps if s.get("id") == "credential")
         self.assertEqual(install.get("if"), picker.get("if"))
         self.assertIn("vars.AGENT_CLI != 'opencode'", install["if"])
+
+    def test_all_model_jobs_have_subscription_runner_placement(self):
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            doc = yaml.safe_load(path.read_text()) or {}
+            jobs = doc.get("jobs") or {}
+            place = next((step for step in jobs.get("place", {}).get("steps", []) if step.get("id") == "place"), {})
+            subscribed = set((place.get("env") or {}).get("SUBSCRIPTION_JOBS", "").split())
+            for job, step, env in steps_of(doc):
+                run = str(step.get("run") or "")
+                job_env = jobs[job].get("env") or {}
+                if not ("agent_cli.py" in run.replace("agent_cli.py --which-model", "") or
+                        "agent_cli.py" in str(job_env.get("CLAUDE_BIN") or "")):
+                    continue
+                self.assertEqual(env.get("AGENT_AUTH"), "${{ vars.AGENT_AUTH }}", (path.name, job))
+                if "matrix.shard" in str(jobs[job].get("runs-on", "")) and job == "qa":
+                    self.assertTrue({"qa1", "qa2", "qa3", "qa4"} <= subscribed, path.name)
+                else:
+                    self.assertIn({"steward": "fix"}.get(job, job), subscribed, path.name)
 
     def test_every_opencode_install_is_the_cli_the_wrapper_targets(self):
         """The wrapper answers opencode 2.x's events and passes its `--archived`: a 1.x npm package rejects the flag
