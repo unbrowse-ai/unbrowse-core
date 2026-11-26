@@ -166,12 +166,17 @@ class Runner(Fixture):
     def test_a_key_out_of_credits_is_the_runs_infrastructure_too(self):
         # 26 Nov 2026, the six-site OrcaRouter smoke: four tasks were filed `error` with
         # "You're out of credits — this request needs $0.16" behind them, and no page was ever opened.
-        with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
-            self.run_bank({"tool_text": "rows",
-                           "final": "opencode: You're out of credits — this request needs $0.16. Add credits to keep going"})
-        res = run_gate.load_results(str(self.out))["u6:t1"]
-        self.assertEqual(res["outcome"], "infra")
-        self.assertTrue(res["fail_reason"].startswith("credential: "), res["fail_reason"])
+        for said in ("opencode: You're out of credits — this request needs $0.16. Add credits to keep going",
+                     # And the 1k run at 16:50: 3,841 tasks errored on "Insufficient balance. This request is
+                     # pay-as-you-go ... OpenCode Go covers only requests to the OpenCode Go provider."
+                     "opencode: Insufficient balance. This request is pay-as-you-go, billed to OpenCode Models credits."):
+            with self.subTest(said=said[:40]):
+                self.out.unlink(missing_ok=True)
+                with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
+                    self.run_bank({"tool_text": "rows", "final": said})
+                res = run_gate.load_results(str(self.out))["u6:t1"]
+                self.assertEqual(res["outcome"], "infra")
+                self.assertTrue(res["fail_reason"].startswith("credential: "), res["fail_reason"])
 
     def test_a_site_saying_401_is_still_the_sites_failure_not_the_credentials(self):
         # A page's words are in a tool reply; only a client that gave no answer at all is read for a refusal.

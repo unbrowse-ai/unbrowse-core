@@ -147,8 +147,8 @@ LOADS_TOOLS = {"ToolSearch"}
 # where the client gave no answer at all).
 CREDENTIAL_REFUSAL = re.compile(
     r"(?i)(usage|weekly|monthly) limit (?:reached|hit|exceeded)"
-    r"|credit balance is too low|insufficient[_ ]quota|exceeded your current quota"
-    r"|out of credits|insufficient credits?|add credits to keep going"
+    r"|credit balance is too low|insufficient[_ ]quota|exceeded your current quota|insufficient balance"
+    r"|out of credits|insufficient credits?|add credits to keep going|top up at"
     r"|invalid (?:api key|x-api-key)|incorrect api key"
     r"|credential (?:was )?refused|no (?:claude |model |opencode )?credential"
     r"|oauth token (?:expired|revoked)|not (?:logged|signed) in to opencode|reconnect opencode")
