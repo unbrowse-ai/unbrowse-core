@@ -4646,7 +4646,7 @@ fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String], goal: &str
                 if (!held.has_shapes() || !held.has_record_fields(goal, fields)) && fields.iter().any(|f| f.shape == goal::Shape::Link) {
                     let links = unbrowse_learn::page::links_beside_state(body, &e.url, &state);
                     if let Some(linked) = goal::holding_with_rendered_links(&state, &links, fields, asked, goal) {
-                        return linked;
+                        return linked.holding;
                     }
                 }
                 held

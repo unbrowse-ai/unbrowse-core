@@ -206,13 +206,18 @@ pub fn holding_for_goal(answer: &Value, fields: &[Field], asked: &[String], goal
 
 /// Embedded records can carry prices and names while the same document renders their links in its markup.
 /// An anchor supplies a field only when its label names the record and its address is unique to that match.
-pub fn holding_with_rendered_links(answer: &Value, links: &[Value], fields: &[Field], asked: &[String], goal: &str) -> Option<Holding> {
+pub struct RenderedHolding<'a> {
+    pub holding: Holding,
+    pub links: Vec<&'a Value>,
+}
+
+pub fn holding_with_rendered_links<'a>(answer: &Value, links: &'a [Value], fields: &[Field], asked: &[String], goal: &str) -> Option<RenderedHolding<'a>> {
     if links.is_empty() || !fields.iter().any(|f| f.shape == Shape::Link) {
         return None;
     }
     let anchors: Vec<_> = links.iter().filter_map(|anchor| {
         let address = anchor["url"].as_str().filter(|address| link(address))?;
-        Some((anchor["text"].as_str().map(link_label)?, address))
+        Some((anchor["text"].as_str().map(link_label)?, address, anchor))
     }).collect();
     let mut sets = Vec::new();
     if let Some(records) = answer.as_array() {
@@ -226,22 +231,25 @@ pub fn holding_with_rendered_links(answer: &Value, links: &[Value], fields: &[Fi
     let asked = asked_words(asked);
     sets.into_iter().map(|records| {
         let mut used = std::collections::HashSet::new();
+        let mut matched = Vec::new();
         let reads: Vec<_> = records.into_iter().map(|record| {
             let mut read = Read::of(record, RECORD_DEPTH);
             if !read.link {
                 let mut labels = Vec::new();
                 record_labels(record, 0, &mut labels);
-                let mut matching = anchors.iter().filter(|(anchor, _)| labels.iter().any(|label| {
+                let mut matching = anchors.iter().filter(|(anchor, _, _)| labels.iter().any(|label| {
                     anchor == label || anchor.strip_prefix(label.as_str()).is_some_and(|rest| rest.starts_with(' '))
-                })).map(|(_, address)| *address);
-                if let Some(address) = matching.next().filter(|_| matching.next().is_none()) {
-                    read.link = used.insert(address);
+                }));
+                if let Some((_, _, anchor)) = matching.next().filter(|(_, address, _)| matching.next().is_none() && used.insert(*address)) {
+                    read.link = true;
+                    matched.push(*anchor);
                 }
             }
             read
         }).collect();
-        held_reads(&reads, fields, &asked)
-    }).filter(|holding| holding.has_shapes() && holding.has_record_fields(goal, fields)).max_by_key(rank)
+        RenderedHolding { holding: held_reads(&reads, fields, &asked), links: matched }
+    }).filter(|result| result.holding.has_shapes() && result.holding.has_record_fields(goal, fields))
+        .max_by_key(|result| (rank(&result.holding), result.links.len()))
 }
 
 fn link_label(text: &str) -> String {
