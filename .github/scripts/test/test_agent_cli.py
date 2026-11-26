@@ -240,15 +240,29 @@ class NativeCodex(unittest.TestCase):
         args = cli.parse(["-p", "check", "--strict-mcp-config", "--allowedTools", "mcp__unbrowse__read"])
         with patch.object(cli, "mcp_servers", return_value={"unbrowse": server, "other": server}), \
                 patch.object(cli, "mcp_tools", return_value=["mcp__unbrowse__read", "mcp__unbrowse__write"]):
-            config, tools = cli.codex_servers(args, "/scratch")
+            config, tools, web = cli.codex_servers(args, "/scratch")
+        self.assertFalse(web)
         self.assertEqual(tools, ["mcp__unbrowse__read"])
         self.assertEqual(set(config), {"unbrowse"})
         self.assertEqual(config["unbrowse"]["enabled_tools"], ["read"])
         self.assertNotIn(cli.CODEX_ACCESS, config["unbrowse"]["env"])
         self.assertEqual(config["unbrowse"]["args"][:2], ["-u", cli.CODEX_ACCESS])
 
+    def test_native_web_search_requires_the_complete_web_allowlist(self):
+        spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        flags = ["-p", "check", "--tools", "WebFetch,WebSearch", "--allowedTools", "WebFetch,WebSearch"]
+        config, tools, web = cli.codex_servers(cli.parse(flags), "/scratch")
+        self.assertEqual(config, {})
+        self.assertEqual(tools, ["WebFetch", "WebSearch"])
+        self.assertTrue(web)
+        restricted = cli.parse(flags + ["--disallowedTools", "WebFetch(https://example.test/**)"])
+        with self.assertRaises(cli.Refused):
+            cli.codex_servers(restricted, "/scratch")
+
     def test_codex_fallback_is_only_available_before_work(self):
-        for outcome in ("ready", "quota", "quota after reasoning", "quota after reasoning before reply"):
+        for outcome in ("ready", "quota", "quota after reasoning", "quota after reasoning before reply", "quota after web call"):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
                 d = pathlib.Path(directory)
                 (d / "codex_fixture.py").write_text('''import json
@@ -286,21 +300,29 @@ for line in sys.stdin:
     else:
         if outcome == "quota after reasoning":
             emit({"method": "item/started", "params": {"item": {"type": "reasoning"}}})
+        if outcome == "quota after web call":
+            emit({"method": "item/started", "params": {"item": {"type": "webSearch", "id": "q",
+                  "action": {"type": "openPage", "url": "https://example.test"}}}})
         emit({"method": "turn/completed", "params": {"turn": {"status": "failed", "error": {"message": "quota limit"}}}})
 ''')
                 # The native process starts at the isolated Codex home. Use an absolute fixture path.
                 fake(d, "codex", f'exec python3 "{d / "codex_fixture.py"}" "{outcome}"')
                 fake(d, "opencode", 'touch fallback\nprintf \'{"type":"text","part":{"text":"opencode answered"}}\\n\'\n')
+                flags = ["-p", "check", "--output-format", "stream-json", "--strict-mcp-config"]
+                if outcome == "quota after web call":
+                    flags.extend(("--tools", "WebFetch,WebSearch", "--allowedTools", "WebFetch,WebSearch"))
                 got = run({"AGENT_CLI": "codex", "AGENT_AUTH": "key", "AGENT_MODEL": "opencode/fixture",
                            "OPENCODE_CHATGPT_ACCESS_TOKEN": plan_token(), "OPENCODE_API_KEY": "fixture-key",
                            "PATH": f"{d}:{os.environ['PATH']}"},
-                          ["-p", "check", "--output-format", "stream-json", "--strict-mcp-config"], cwd=d)
+                          flags, cwd=d)
                 with self.subTest(stderr=got.stderr):
-                    self.assertEqual(got.returncode, int(outcome.startswith("quota after reasoning")))
+                    self.assertEqual(got.returncode, int(outcome.startswith("quota after ")))
                     stream = [json.loads(line) for line in got.stdout.splitlines()]
                     self.assertEqual(sum(event["type"] == "system" for event in stream), 1)
                     self.assertEqual(stream[-1]["agent_cli"]["cli"], "opencode" if outcome == "quota" else "codex")
                     self.assertEqual((d / "fallback").exists(), outcome == "quota")
+                    if outcome == "quota after web call":
+                        self.assertEqual(stream[1]["message"]["content"][0]["name"], "WebFetch")
                     if outcome == "ready":
                         self.assertEqual(stream[-1]["result"], "codex answered")
                         self.assertEqual(stream[-1]["usage"]["input_tokens"], 9)
