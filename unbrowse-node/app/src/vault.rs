@@ -944,9 +944,25 @@ pub(crate) fn route_payload_is_safe(payload: &serde_json::Value, dynamic_keys: b
     }
 }
 
+pub(crate) fn listing_response_is_safe(response: Option<&serde_json::Value>, safe: &impl Fn(&str) -> bool) -> bool {
+    response.is_none_or(|response| route_payload_is_safe(response, true, safe))
+}
+
 pub(crate) fn check_route_sharing(keys: &dyn KeyStore, payload: &serde_json::Value, labels: &[&str]) -> Result<(), String> {
+    check_route_publication(keys, payload, labels, None)
+}
+
+pub(crate) fn check_route_publication(
+    keys: &dyn KeyStore,
+    payload: &serde_json::Value,
+    labels: &[&str],
+    response: Option<&serde_json::Value>,
+) -> Result<(), String> {
     let safe = route_sharing_guard(keys)?;
-    if route_payload_is_safe(payload, false, &safe) && labels.iter().all(|text| safe(text)) {
+    if route_payload_is_safe(payload, false, &safe)
+        && labels.iter().all(|text| safe(text))
+        && listing_response_is_safe(response, &safe)
+    {
         Ok(())
     } else {
         Err("this route cannot be shared because its public data contains a vault password".into())
@@ -2020,6 +2036,27 @@ mod tests {
         use unbrowse_learn::trace::Written;
         assert!(Written::secret(" ").carries("Search items"));
         assert_eq!(Written::of(" ").replace_all("Search items", "hidden"), "Search items");
+    }
+
+    #[test]
+    fn sharing_matches_base64_with_its_original_case() {
+        let secret = unbrowse_learn::trace::Written::secret("x");
+        assert!(secret.carries("encoded: eA=="));
+        assert!(secret.carries("encoded: e%41%3d%3D"));
+        assert!(!secret.carries("Search items"));
+    }
+
+    #[test]
+    fn sharing_checks_the_bounded_response_before_publication() {
+        let keys = with_login();
+        let keep = crate::vault_keep(Ok(&keys)).unwrap();
+        add(&keep, "other.example", "owner", "stored", Some("object"), "test").unwrap();
+        let shape = serde_json::Value::Object((0..400).map(|i| (format!("field{i}"), serde_json::json!("int"))).collect());
+        let body = serde_json::json!({"response": &shape});
+        assert!(check_route_sharing(&keys, &body, &[]).is_ok());
+        let response = crate::listing::bounded_shape(Some(shape));
+        assert_eq!(response, Some(serde_json::json!("object")));
+        assert!(check_route_publication(&keys, &body, &[], response.as_ref()).is_err());
     }
 
     #[test]

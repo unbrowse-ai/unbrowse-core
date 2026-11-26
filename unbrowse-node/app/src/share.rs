@@ -667,6 +667,7 @@ async fn release_within(node: &Node, from: PeerId, content_id: &str, payment: &[
             hook.await;
         }
     }
+    recipe::used_body(content_id, std::time::SystemTime::now());
     // The voucher's window judged again at the finalized height now, right before anything is reserved or served
     // (R11-CHAIN-1): the head above is a snapshot. It is the LAST thing a release awaits (R12-CHAIN-1): from here to
     // the bytes going out only local work runs (the reservation, the activity line), so no reply the chain is slow to
@@ -683,7 +684,6 @@ async fn release_within(node: &Node, from: PeerId, content_id: &str, payment: &[
         return Err(release_timed_out());
     }
     network::reserve_served(me, &v, seen.is_some())?;
-    recipe::used_body(content_id, std::time::SystemTime::now());
     store::log_activity(&store::Activity {
         at: store::now(),
         who: format!("peer:{from}"),
@@ -2393,6 +2393,7 @@ mod tests {
         let after = &after[after.find("still_open_now").unwrap()..];
         let after = &after[after.find('\n').unwrap()..];
         assert!(!after.contains(".await"), "an await after the expiry check: {after}");
+        assert!(!after.contains("used_body"), "body timestamp I/O after the expiry check: {after}");
         let checked = after.find("check_route_sharing").expect("check the current vault after the final chain read");
         let reserved = after.find("reserve_served").expect("reserve the voucher before returning the body");
         let timed = after.find(">= deadline").expect("enforce the release deadline after the synchronous vault scan");
