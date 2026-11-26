@@ -115,6 +115,10 @@ WARM_RULES = (
     '- This warm task measures replay of a route learned by the preceding task on this node. '
     'Start with unbrowse_do using the Start page as url, the full Task text as goal, and browser: "never". '
     'If the node is still working, collect the same ask by its ID.\n'
+    '- If replay meets a person check (the reply says a challenge, or next: unbrowse_challenge), pass it through the '
+    'node before giving up: unbrowse_challenge (look, then click, drag, hold or type as its picture shows) until it no '
+    'longer asks, then replay the same ask. That is the only browser step a warm ask may take; report a gate only when '
+    'the node could not pass it.\n'
     '- If goal lookup misses, use unbrowse_search with an empty query to list local routes. Inspect a saved route '
     'for the same site and operation, then use unbrowse_call with browser: "never" and the current task\'s values.\n'
     '- Use the order and fields of the site records returned by replay. Use the saved route for any additional '
@@ -144,6 +148,7 @@ LOADS_TOOLS = {"ToolSearch"}
 CREDENTIAL_REFUSAL = re.compile(
     r"(?i)(usage|weekly|monthly) limit (?:reached|hit|exceeded)"
     r"|credit balance is too low|insufficient[_ ]quota|exceeded your current quota"
+    r"|out of credits|insufficient credits?|add credits to keep going"
     r"|invalid (?:api key|x-api-key)|incorrect api key"
     r"|credential (?:was )?refused|no (?:claude |model |opencode )?credential"
     r"|oauth token (?:expired|revoked)|not (?:logged|signed) in to opencode|reconnect opencode")
@@ -485,6 +490,9 @@ def first_outcome(res):
         for c in unb
     )
     res["browsed"] = any(c["tool"].endswith("unbrowse_browse") for c in unb)
+    # Whether the client took a check through the node's own tool (unbrowse_challenge), or gave up without it: a gate is
+    # the node's wall, and the record says whether the client asked it to pass one. It never changes the outcome.
+    res["challenged"] = any(c["tool"].endswith("unbrowse_challenge") for c in unb)
     if res.get("phase") == "warm":
         res["warm_browser"] = warm_browser(unb)
     if not unb and NO_SERVER.search(res.get("final_text") or ""):

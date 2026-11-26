@@ -153,6 +153,26 @@ class Runner(Fixture):
         self.assertTrue(res["fail_reason"].startswith("credential: "), res["fail_reason"])
         self.assertEqual(len([c for c in self.calls() if c["client"]]), 1, "the run went on behind a dead key")
 
+    def test_a_gate_says_whether_the_client_took_a_check_through_the_node(self):
+        asked = {"trace": [{"tool": "mcp__unbrowse__unbrowse_challenge", "result": '{"asks": true}'}],
+                 "answer": {"status": "gate"}, "final_text": ""}
+        self.assertEqual(run_gate.first_outcome(asked), "set_aside")
+        self.assertTrue(asked["challenged"])
+        gave_up = {"trace": [{"tool": "mcp__unbrowse__unbrowse_do", "result": '{"error":"blocked"}'}],
+                   "answer": {"status": "gate"}, "final_text": ""}
+        self.assertEqual(run_gate.first_outcome(gave_up), "set_aside", "a wall is never a pass, either way")
+        self.assertFalse(gave_up["challenged"])
+
+    def test_a_key_out_of_credits_is_the_runs_infrastructure_too(self):
+        # 26 Nov 2026, the six-site OrcaRouter smoke: four tasks were filed `error` with
+        # "You're out of credits — this request needs $0.16" behind them, and no page was ever opened.
+        with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
+            self.run_bank({"tool_text": "rows",
+                           "final": "opencode: You're out of credits — this request needs $0.16. Add credits to keep going"})
+        res = run_gate.load_results(str(self.out))["u6:t1"]
+        self.assertEqual(res["outcome"], "infra")
+        self.assertTrue(res["fail_reason"].startswith("credential: "), res["fail_reason"])
+
     def test_a_site_saying_401_is_still_the_sites_failure_not_the_credentials(self):
         # A page's words are in a tool reply; only a client that gave no answer at all is read for a refusal.
         res = self.run_bank({"tool_text": "401 Unauthorized", "final": "I ran out of turns"})
@@ -993,8 +1013,17 @@ class Phases(unittest.TestCase):
         prompt = " ".join(run_gate.client_argv(A(), task, "mcp.json"))
         self.assertIn('unbrowse_search with an empty query', prompt)
         self.assertIn("unbrowse_call", prompt)
-        self.assertNotIn("unbrowse_challenge", prompt)
         self.assertNotIn("If it offers a browser", prompt)
+
+    def test_a_warm_ask_that_meets_a_check_passes_it_through_the_node_too(self):
+        # The seam cold→warm: the warm ask is told not to open the browser, so a person check on its route had no way
+        # through at all — it could only report a gate. The node's challenge tool is the one tab a warm ask may open.
+        class A:
+            model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
+        prompt = " ".join(run_gate.client_argv(A(), dict(TASK, phase="warm", after="cold"), "mcp.json"))
+        self.assertIn("unbrowse_challenge", prompt)
+        self.assertIn("report a gate only when the node could not pass it", prompt)
+        self.assertIn("only browser step a warm ask may take", prompt)
 
     def test_cold_read_explains_how_to_read_a_snapshot_link(self):
         class A:
