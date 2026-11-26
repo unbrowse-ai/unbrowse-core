@@ -2642,6 +2642,7 @@ async fn walk_tab(
         let wait_until = if opts.stop.is_some() { wait_until.min(now + STOP_LOOKS_EVERY) } else { wait_until };
         match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Some(Ok(msg))) => {
+                let received_at = tokio::time::Instant::now();
                 // Which session the event is from: the page's, or a worker's/out-of-process frame's. Its requests
                 // are logged under the session's name so a same-numbered request on another session never pairs
                 // with the wrong answer.
@@ -2700,7 +2701,7 @@ async fn walk_tab(
                 }
                 if msg.text.contains("\"Network.") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
-                        open.note(&v, &opts.url, &page_asked, now);
+                        open.note(&v, &opts.url, &page_asked, received_at);
                     }
                 }
                 if let Some(c) = cast.as_mut() {
