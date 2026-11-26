@@ -86,6 +86,21 @@ class PrGuestTest(unittest.TestCase):
         self.assertEqual(env["PATH"], guest.GUEST_PATH)
         self.assertFalse((set(runner_env) - {"PATH", "UNBROWSE_NODE"}) & env.keys())
 
+    def test_qa_uses_fixed_guest_mcp_commands_and_rejects_invalid_keys(self):
+        token = "unb_" + "a" * 48
+        config = guest.qa_mcp_config(self.directory, 17830, token)["mcpServers"]
+        self.assertEqual(set(config), {"unbrowse", "qa"})
+        for server in config.values():
+            self.assertEqual(server["args"][:4], ["-I", str(Path(guest.__file__)), "run", str(self.directory)])
+            self.assertEqual(server["env"]["UNBROWSE_NODE"], "http://127.0.0.1:17830")
+            self.assertEqual(server["env"]["UNBROWSE_AGENT_TOKEN"], token)
+            self.assertEqual(server["env"]["UNBROWSE_HOME"], str(self.directory / "guest/node"))
+        self.assertEqual(config["unbrowse"]["args"][4:], ["unb", "mcp"])
+        self.assertEqual(config["qa"]["args"][4:], ["qa_tools"])
+        for invalid in ("missing", token + "\nGITHUB_ENV=/runner/commands", "unb_abc"):
+            with self.assertRaisesRegex(ValueError, "valid agent key"):
+                guest.qa_mcp_config(self.directory, 17830, invalid)
+
 
 if __name__ == "__main__":
     unittest.main()

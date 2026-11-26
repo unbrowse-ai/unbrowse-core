@@ -7,11 +7,13 @@ archive and the processes started from its contents belong to the PR.
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -26,6 +28,8 @@ PROGRAMS = {
 MAX_PROGRAM_BYTES = 768 * 1024 * 1024
 GUEST = "nobody"
 GUEST_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+SUDO_ENV = {"PATH": GUEST_PATH}
+NODE_TOKEN = re.compile(r"unb_[a-f0-9]{48}")
 QA_ENV = (
     "UNBROWSE_NODE", "UNBROWSE_AGENT_TOKEN", "UNBROWSE_HOME", "UNBROWSE_DEVNET_PORT",
     "UNBROWSE_REPORTS", "UNBROWSE_REPORTS_URL", "UNBROWSE_TELEMETRY", "UNBROWSE_TELEMETRY_URL",
@@ -67,7 +71,7 @@ def unpack_build(archive, digest, build):
         raise ValueError(f"the build is missing {', '.join(sorted(missing))}")
 
 
-def user_switch(home, build):
+def user_switch(home, build, overrides=None):
     # sudo receives a small env, and env -i constructs the guest's entire environment.
     guest_env = {
         "PATH": GUEST_PATH,
@@ -78,6 +82,7 @@ def user_switch(home, build):
         "QA_WINDOW": str(build / "unbrowse-window"),
     }
     guest_env.update({name: os.environ[name] for name in QA_ENV if name in os.environ})
+    guest_env.update(overrides or {})
     return [
         "/usr/bin/sudo", "-n", "-u", GUEST, "/usr/bin/env", "-i",
         *(f"{name}={value}" for name, value in guest_env.items()),
@@ -102,17 +107,95 @@ def stage(archive, digest):
     return scratch
 
 
-def run_guest(scratch, program, args):
+def checked_scratch(scratch):
     scratch = scratch.resolve(strict=True)
     information = scratch.stat()
     if (scratch.parent != Path("/private/tmp") or not scratch.name.startswith("unbrowse-pr-guest.")
             or information.st_uid != os.geteuid()
             or stat.S_IMODE(information.st_mode) != 0o755):
         raise ValueError("expected a runner-owned PR build directory")
+    return scratch
+
+
+def run_guest(scratch, program, args):
+    scratch = checked_scratch(scratch)
     home, build = scratch / "guest", scratch / "build"
     command = [str(build / program), *args]
+    if program == "qa_tools":
+        command = [sys.executable, "-I", str(scratch / "kit/qa_tools.py"), *args]
     os.chdir(scratch)
-    os.execve("/usr/bin/sudo", [*user_switch(home, build), *command], {"PATH": GUEST_PATH})
+    os.execve("/usr/bin/sudo", [*user_switch(home, build), *command], SUDO_ENV)
+
+
+def qa_mcp_config(scratch, port, token):
+    """Make the server command on the trusted side of the boundary."""
+    if not NODE_TOKEN.fullmatch(token):
+        raise ValueError("the QA node did not produce a valid agent key")
+    home = scratch / "guest"
+    runtime = {
+        "UNBROWSE_HOME": str(home / "node"),
+        "UNBROWSE_NODE": f"http://127.0.0.1:{port}",
+        "UNBROWSE_AGENT_TOKEN": token,
+    }
+    command = ["-I", str(Path(__file__).resolve()), "run", str(scratch)]
+    return {"mcpServers": {
+        "unbrowse": {"command": sys.executable, "args": [*command, "unb", "mcp"], "env": runtime},
+        "qa": {"command": sys.executable, "args": [*command, "qa_tools"], "env": {**runtime, **qa_runtime(scratch)}},
+    }}
+
+
+def qa_runtime(scratch):
+    home = scratch / "guest"
+    return {
+        "QA_FIXTURES": str(scratch / "kit/fixtures"),
+        "QA_CHROME": str(home / "qa-chrome"),
+        "QA_WORK": str(home / "work"),
+        "QA_SHOTS": str(home / "shots"),
+    }
+
+
+def start_qa(scratch, port, output):
+    """Run the existing QA bootstrap as the guest and keep its files out of the runner's environment."""
+    scratch = checked_scratch(scratch)
+    if not 1024 <= port <= 65533 or port in (7787, 7788):
+        raise ValueError("the QA port must leave room for its devnet and avoid the owner's node")
+    kit = scratch / "kit"
+    kit.mkdir(mode=0o755)
+    sources = Path(__file__).resolve().parent
+    for name in ("start-node.sh", "qa_tools.py"):
+        shutil.copyfile(sources / name, kit / name)
+        (kit / name).chmod(0o644)
+    shutil.copytree(sources / "fixtures", kit / "fixtures")
+    home, build = scratch / "guest", scratch / "build"
+    switch = user_switch(home, build, {
+        "PORT": str(port),
+        "AGENT_BROWSER_FILE_ROOT": str(home / "shots"),
+    })
+
+    def guest(*args, **kwargs):
+        return subprocess.run([*switch, *args], cwd=scratch, env=SUDO_ENV, check=True, **kwargs)
+
+    # Never stream guest stdout into a runner step's workflow command parser.
+    log = scratch / "qa-bootstrap.log"
+    with log.open("xb", opener=owner_only) as bootstrap:
+        guest("/bin/mkdir", "-p", str(home / "shots"), stdout=bootstrap, stderr=bootstrap, timeout=30)
+        guest("/bin/sh", str(kit / "start-node.sh"), str(build / "unbrowse-node"), str(build / "unb"),
+              str(home / "node"), stdout=bootstrap, stderr=bootstrap, timeout=900)
+    key = guest("/usr/bin/head", "-c", "64", str(home / "node/token"),
+                capture_output=True, text=True, timeout=10).stdout.strip()
+    chrome = guest("/usr/bin/head", "-c", "4096", str(home / "node/chromium"),
+                   capture_output=True, text=True, timeout=10).stdout.strip()
+    if not Path(chrome).is_absolute() or "\n" in chrome:
+        raise ValueError("the QA node did not produce a browser path")
+    # The path comes from the guest. Resolve it and execute it only inside the guest.
+    guest("/bin/ln", "-s", chrome, str(home / "qa-chrome"), timeout=10)
+    with open(output, "x", opener=owner_only) as config:
+        json.dump(qa_mcp_config(scratch, port, key), config)
+    return qa_runtime(scratch)
+
+
+def owner_only(path, flags):
+    return os.open(path, flags, 0o600)
 
 
 def main():
@@ -123,15 +206,21 @@ def main():
     staging.add_argument("sha256")
     running = subcommands.add_parser("run")
     running.add_argument("scratch", type=Path)
-    running.add_argument("program", choices=PROGRAMS)
+    running.add_argument("program", choices=(*PROGRAMS, "qa_tools"))
     running.add_argument("args", nargs=argparse.REMAINDER)
+    starting = subcommands.add_parser("start-qa")
+    starting.add_argument("scratch", type=Path)
+    starting.add_argument("port", type=int)
+    starting.add_argument("mcp_config", type=Path)
     options = parser.parse_args()
     try:
         if options.operation == "stage":
             print(stage(options.archive, options.sha256))
-        else:
+        elif options.operation == "run":
             run_guest(options.scratch, options.program, options.args)
-    except (ValueError, OSError, subprocess.CalledProcessError, tarfile.TarError) as error:
+        else:
+            print(json.dumps(start_qa(options.scratch, options.port, options.mcp_config)))
+    except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError) as error:
         parser.exit(2, f"pr_guest: {error}\n")
 
 
