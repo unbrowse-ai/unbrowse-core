@@ -92,7 +92,7 @@ jobs:
           results = temporary / "scorecard"
           results.mkdir()
           rows = {"base": [], "head": []}
-          for index, build in enumerate(("base", "head", "head", "base", "base", "head"), 1):
+          for index, build in enumerate(("base", "head", "head", "base", "base", "head", "head", "base", "base", "head"), 1):
               binaries = temporary / "scorecard-builds" / build
               env = dict(os.environ, NODE=str(binaries / "unbrowse-node/target/debug/unbrowse-node"),
                          BROWSER_PROGRAM=str(binaries / "unbrowse-browser/cli/target/debug/agent-browser"))
@@ -104,7 +104,7 @@ jobs:
           keys = ("first_reply_s", "resident_after_mb", "footprint_after_mb")
           outcomes = {}
           for build, runs in rows.items():
-              if len(runs) != 3 or any(r.get("browserless_share") != 1.0 or r.get("agent_steps") != 0 for r in runs):
+              if len(runs) != 5 or any(r.get("browserless_share") != 1.0 or r.get("agent_steps") != 0 for r in runs):
                   raise SystemExit(f"Missing valid cold and warm answers on {build}")
               outcomes[build] = {key: statistics.median(r[key] for r in runs) for key in keys}
           print(json.dumps(outcomes, sort_keys=True))
