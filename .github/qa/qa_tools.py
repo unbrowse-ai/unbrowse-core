@@ -360,7 +360,7 @@ def window(args):
                 env={**child_env(), "HOME": str(owner_home())}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=log, text=True, start_new_session=True,
             )
-        return shot(label, "window open", max(wait, 3))
+        return shot(label, "window open", max(wait, 12))
     if action == "close":
         if not window_alive():
             stop_window()
