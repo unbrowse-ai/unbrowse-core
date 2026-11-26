@@ -115,13 +115,22 @@ def gh(*args, raw=False):
     return p.stdout if raw else json.loads(p.stdout or b"null")
 
 
+def git_lines(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout.splitlines()
+
+
+def first_parent_history(sha):
+    return git_lines("rev-list", "--first-parent", sha, "--")
+
+
 def earlier_results(repo, sha, runs=20):
     """[(head_sha, {id: outcome})] of the gate bank on staging's earlier runs, newest first."""
+    ancestors = set(first_parent_history(sha)[1:])
     out, seen = [], 0
     for wf in ("qa.yml", "gate-bank.yml"):
         listed = gh("api", f"repos/{repo}/actions/workflows/{wf}/runs?branch=staging&status=completed&per_page={runs}")
         for run in listed.get("workflow_runs") or []:
-            if run["head_sha"] == sha or run["event"] not in ("push", "schedule"):
+            if run["head_sha"] not in ancestors or run["event"] not in ("push", "schedule"):
                 continue
             arts = gh("api", f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100")
             for art in arts.get("artifacts") or []:
@@ -149,9 +158,14 @@ def cmd_flips(a):
 
 
 def cmd_plan(a):
-    commits = subprocess.run(["git", "rev-list", "--first-parent", "--reverse", f"{a.good}..{a.bad}"],
-                             capture_output=True, text=True, check=True).stdout.split()
-    picked = plan(commits, a.good, a.max)
+    good, = git_lines("rev-parse", "--verify", "--end-of-options", f"{a.good}^{{commit}}")
+    bad, = git_lines("rev-parse", "--verify", "--end-of-options", f"{a.bad}^{{commit}}")
+    history = first_parent_history(bad)
+    if good not in history[1:]:
+        print(f"{a.good} is not a first-parent ancestor of {a.bad}", file=sys.stderr)
+        return 1
+    commits = list(reversed(history[:history.index(good)]))
+    picked = plan(commits, good, a.max)
     gaps, prev = {}, 0
     for sha in picked[1:]:
         i = commits.index(sha)
@@ -165,7 +179,7 @@ def cmd_verdict(a):
     commits = json.loads(a.commits)
     results = {}
     for c in commits:
-        path = pathlib.Path(a.results_dir) / f"qa-runner-{c['sha']}" / "results.jsonl"
+        path = pathlib.Path(a.results_dir) / f"{a.artifact_prefix}{c['sha']}" / "results.jsonl"
         results[c["sha"]] = outcomes(path.read_text().splitlines()).get(a.task) if path.exists() else None
     v = verdict(a.task, [c["sha"] for c in commits], results)
     md = markdown(v, {c["sha"]: c.get("unjudged_before", 0) for c in commits})
@@ -234,6 +248,7 @@ def main(argv=None):
     v.add_argument("--task", required=True)
     v.add_argument("--commits", required=True)
     v.add_argument("--results-dir", required=True)
+    v.add_argument("--artifact-prefix", default="qa-runner-")
     v.add_argument("--md")
     v.add_argument("--json")
     c = sub.add_parser("comment")

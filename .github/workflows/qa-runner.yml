@@ -42,6 +42,9 @@ on:
         description: runner (qa-runner/tasks.json) or bank (test-banks/gate/bank.json)
         type: string
         default: runner
+      artifact_prefix:
+        type: string
+        default: qa-runner-
     secrets:
       OPENCODE_API_KEY:
         required: false
@@ -53,7 +56,7 @@ on:
         required: false
 
 concurrency:
-  group: qa-runner-${{ github.ref }}-${{ inputs.ref || github.ref_name }}
+  group: ${{ inputs.artifact_prefix || 'qa-runner-' }}${{ github.ref }}-${{ inputs.ref || github.ref_name }}
   cancel-in-progress: false
 
 permissions: {}
@@ -260,7 +263,7 @@ jobs:
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qa-runner-${{ steps.sha.outputs.sha || github.sha }}
+          name: ${{ inputs.artifact_prefix || 'qa-runner-' }}${{ steps.sha.outputs.sha || github.sha }}
           path: |
             ${{ env.GATE }}/results.jsonl
             ${{ env.GATE }}/report.md

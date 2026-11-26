@@ -756,8 +756,12 @@ jobs:
         if: steps.auth.outputs.ok == 'true'
         continue-on-error: true
         run: |
-          python3 .github/qa/skill_trigger.py --score "$RUNNER_TEMP/skill-runs"
-          echo "pass=$(jq -r .pass "$RUNNER_TEMP/skill-runs/skill-trigger.json")" >> "$GITHUB_OUTPUT"
+          runs="$RUNNER_TEMP/skill-runs"
+          python3 .github/qa/skill_trigger.py --score "$runs"
+          planned=$(wc -l < "$runs/plan.jsonl")
+          jq -e --argjson planned "$planned" '$planned > 0 and (.results | length) == $planned' \
+            "$runs/skill-trigger.json" > /dev/null || { echo "::error::Skill triggers scored fewer or more sessions than planned"; exit 1; }
+          echo "pass=$(jq -r .pass "$runs/skill-trigger.json")" >> "$GITHUB_OUTPUT"
       - name: Summary
         if: always() && steps.auth.outputs.ok == 'true'
         run: |
@@ -957,7 +961,7 @@ jobs:
 
   # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red.
   dashboard:
-    needs: [check, qa, skills, coverage, bank, report]
+    needs: [check, qa, skills, coverage, bank, report, required]
     if: always()
     permissions:
       actions: read

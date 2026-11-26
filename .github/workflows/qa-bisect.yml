@@ -69,6 +69,7 @@ jobs:
     outputs:
       commits: ${{ steps.plan.outputs.commits }}
       tasks: ${{ steps.plan.outputs.tasks }}
+      artifact_prefix: ${{ steps.plan.outputs.artifact_prefix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,6 +85,8 @@ jobs:
           case "$TASK" in *[!A-Za-z0-9._:/-]*|'') echo "::error::not a task id: $TASK"; exit 1 ;; esac
           commits=$(python3 -I .github/scripts/regression_bisect.py plan --good "$GOOD" --bad "$BAD" --max 8)
           echo "commits=$commits" >> "$GITHUB_OUTPUT"
+          task_hash=$(printf %s "$TASK" | sha256sum | cut -d' ' -f1)
+          echo "artifact_prefix=qa-runner-$task_hash-" >> "$GITHUB_OUTPUT"
           # The runner's own list when it holds the task, else the gate bank's.
           if python3 -I -c 'import json, sys; sys.exit(0 if any(t["id"] == sys.argv[1] for t in json.load(open("qa-runner/tasks.json"))["tasks"]) else 1)' "$TASK"; then
             echo "tasks=runner" >> "$GITHUB_OUTPUT"
@@ -106,6 +109,7 @@ jobs:
       ref: ${{ matrix.c.sha }}
       ids: ${{ inputs.task }}
       tasks: ${{ needs.plan.outputs.tasks }}
+      artifact_prefix: ${{ needs.plan.outputs.artifact_prefix }}
     secrets:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -131,15 +135,16 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
-          pattern: qa-runner-*
+          pattern: ${{ needs.plan.outputs.artifact_prefix }}*
           path: ${{ runner.temp }}/judged
       - name: Name the first bad commit
         env:
           TASK: ${{ inputs.task }}
           COMMITS: ${{ needs.plan.outputs.commits }}
+          ARTIFACT_PREFIX: ${{ needs.plan.outputs.artifact_prefix }}
         run: |
           python3 -I .github/scripts/regression_bisect.py verdict --task "$TASK" --commits "$COMMITS" \
-            --results-dir "$RUNNER_TEMP/judged" --md "$RUNNER_TEMP/bisect.md" --json "$RUNNER_TEMP/bisect.json"
+            --results-dir "$RUNNER_TEMP/judged" --artifact-prefix "$ARTIFACT_PREFIX" --md "$RUNNER_TEMP/bisect.md" --json "$RUNNER_TEMP/bisect.json"
           cat "$RUNNER_TEMP/bisect.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Say it on the pull request and the ticket
         env:

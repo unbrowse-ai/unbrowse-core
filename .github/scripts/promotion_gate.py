@@ -572,9 +572,13 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
             not_run.append(tid)
             continue
         out = res["outcome"]
+        if out == "error":
+            not_run.append(tid)
+            unmeasured.append(tid)
+            continue
         # The outcome a line says is read again here, by the same reader run_gate.py asks: an answer the node's tools
         # did not give never counts (it did not run), and one reading the node's mask is not the site's (UNB-300).
-        if out not in ("error",) and answer_source.off_node(res.get("trace"), answered=True):
+        if answer_source.off_node(res.get("trace"), answered=True):
             not_run.append(tid)
             continue
         if out == "right" and (res.get("masks") or answer_source.masks(res.get("answer"))):
@@ -598,8 +602,6 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
             browsed.append(tid)
         if verdicts.get(tid) == "right" and out == "set_aside":
             blocked.append(tid)
-        elif verdicts.get(tid) == "right" and out == "error":
-            unmeasured.append(tid)
         elif verdicts.get(tid) == "right" and out != "right":
             if finding == "regression" or finding == "confirmed_wrong":
                 regressed.append(tid)
@@ -633,7 +635,7 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
                         f"right now: changed, to be re-read by hand one site at a time (rereads.json): "
                         f"{', '.join(changed)}")
     if unmeasured:
-        problems.append(f"task bank: {len(unmeasured)} task(s) right on {baseline.get('build') or 'the reference'} "
+        problems.append(f"task bank: {len(unmeasured)} task(s) "
                         f"could not be measured: the model answered nothing (its own words are in the run's log — a "
                         f"spent credential, a refused provider), so nothing is known about these sites: "
                         f"{', '.join(unmeasured)}")

@@ -74,12 +74,17 @@ class RequiredChecksRanOnThePush(unittest.TestCase):
         self.assertNotIn("needs.", build, "the build a push's checks need is skipped on what another job says")
         self.assertIn("github.event_name == 'push'", build)
 
-    def test_the_skill_triggers_remembered_from_another_run_are_never_a_push_s_pass(self):
+    def test_the_skill_triggers_report_that_the_sessions_were_scored(self):
+        ran = self.qa["jobs"]["skills"]["outputs"]["ran"]
+        self.assertIn("steps.auth.outputs.ok == 'true'", ran)
+        self.assertIn("steps.score.outcome == 'success'", ran)
+
+    def test_the_skill_score_requires_the_whole_plan(self):
         steps = self.qa["jobs"]["skills"]["steps"]
-        look = next(s for s in steps if s.get("id") == "passed")
-        self.assertIn("github.event_name == 'workflow_dispatch'", str(look.get("if")),
-                      "a push or the nightly run looks up a pass another run kept")
-        self.assertIn("ran", self.qa["jobs"]["skills"].get("outputs") or {})
+        score = next(step["run"] for step in steps if step.get("id") == "score")
+        self.assertIn('planned=$(wc -l < "$runs/plan.jsonl")', score)
+        self.assertIn('$planned > 0 and (.results | length) == $planned', score)
+        self.assertLess(score.index("jq -e"), score.index('echo "pass='))
 
     def test_a_push_is_red_unless_every_required_check_ran(self):
         job = self.qa["jobs"].get("required")
@@ -483,6 +488,20 @@ class ARegressionIsBisected(unittest.TestCase):
         self.assertEqual((picked[0], picked[-1], len(picked)), ("c0", "c20", 9))
         self.assertEqual(self.b.plan(["c1", "c2"], "c0"), ["c0", "c1", "c2"])
 
+    def test_the_cli_rejects_a_good_commit_newer_than_bad(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            for title in ("old", "new"):
+                subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", title], cwd=tmp,
+                               check=True)
+            current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp, text=True).strip()
+            parent = subprocess.check_output(["git", "rev-parse", "HEAD^"], cwd=tmp, text=True).strip()
+            p = subprocess.run([sys.executable, "-I", str(SCRIPTS / "regression_bisect.py"), "plan",
+                                "--good", current, "--bad", parent], cwd=tmp, capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("first-parent ancestor", p.stderr)
+
     def test_the_first_bad_commit_is_named_only_when_the_ends_hold_on_this_run(self):
         seq = ["g", "a", "b", "c"]
         v = self.b.verdict("t", seq, {"g": "right", "a": "right", "b": "wrong", "c": "wrong"})
@@ -498,6 +517,18 @@ class ARegressionIsBisected(unittest.TestCase):
                 v = self.b.verdict("t", seq, got)
                 self.assertIsNone(v["first_bad"], what)
                 self.assertTrue(v["why"])
+
+    def test_parallel_bisects_namespace_artifacts_by_task(self):
+        workflow_config = workflow("qa-bisect.yml")["jobs"]
+        plan = workflow_config["plan"]
+        self.assertIn("artifact_prefix", plan["outputs"])
+        script = next(s["run"] for s in plan["steps"] if s.get("id") == "plan")
+        self.assertIn('printf %s "$TASK" | sha256sum', script)
+        self.assertEqual(workflow_config["judge"]["with"]["artifact_prefix"],
+                         "${{ needs.plan.outputs.artifact_prefix }}")
+        download = next(s for s in workflow_config["verdict"]["steps"]
+                        if s.get("uses", "").startswith("actions/download-artifact@"))
+        self.assertEqual(download["with"]["pattern"], "${{ needs.plan.outputs.artifact_prefix }}*")
 
     def test_a_comment_that_could_not_be_left_is_red(self):
         with tempfile.TemporaryDirectory() as tmp:

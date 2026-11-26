@@ -184,6 +184,7 @@ class QaWorkflowTest(unittest.TestCase):
 
     def test_every_run_posts_its_numbers_to_the_dashboard(self):
         self.assertEqual(self.conditions["dashboard"], "always()")
+        self.assertIn("required", needs_of(WORKFLOW.read_text(), "dashboard"))
 
     def test_the_run_ends_on_whether_every_required_check_ran(self):
         self.assertEqual(self.conditions["required"], "always()")
