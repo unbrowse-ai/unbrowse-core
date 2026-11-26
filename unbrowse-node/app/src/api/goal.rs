@@ -1164,7 +1164,7 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
     use unbrowse_learn::goal::{self, Shape};
 
     let read = goal::only_reads(goal);
-    let release = !goal::opens_with_a_change(goal) && goal::fields(goal).iter().any(|field| field.shape == Shape::ReleaseVersion);
+    let release = !goal::asks_a_change(goal) && !goal::opens_with_a_change(goal) && goal::fields(goal).iter().any(|field| field.shape == Shape::ReleaseVersion);
     if !read && !release {
         return Vec::new();
     }

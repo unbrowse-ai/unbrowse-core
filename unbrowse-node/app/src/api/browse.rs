@@ -168,6 +168,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                 crate::browse::credit_learned(&on, &session, &r.id, sent);
             }
         }
+        if unbrowse_learn::mint::asked_to_stop() {
+            return Err(agent_browser_core::session::STOPPED.into());
+        }
         if closes {
             crate::browse::set_goal(&on, &session, "");
         }

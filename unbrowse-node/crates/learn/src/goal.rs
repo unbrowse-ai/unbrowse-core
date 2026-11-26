@@ -395,7 +395,7 @@ impl Read {
                 for (k, x) in map {
                     if !x.is_boolean() && !x.is_null() {
                         let words = key_words(k);
-                        self.release_version |= release_key(&words) && x.as_str().is_some_and(release_version_token);
+                        self.release_version |= x.as_str().is_some_and(|value| release_field(&words, value));
                         self.keys.push((words, amount(x)));
                     }
                     self.walk(x, depth + 1, most);
@@ -446,22 +446,37 @@ impl Read {
 /// A literal dotted release in the page's readable content, including a tag with a suffix such as `1.2.3-slim`.
 fn has_release_version(text: &str) -> bool {
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_')
-        .any(|word| release_version_token(word.trim_matches('.')))
+        .map(|word| word.trim_matches('.'))
+        .any(|word| release_parts(word).is_some_and(|parts| word.starts_with(['v', 'V']) || !dotted_day(parts)))
 }
 
 fn release_version_token(value: &str) -> bool {
+    release_parts(value).is_some()
+}
+
+fn release_parts(value: &str) -> Option<[&str; 3]> {
     let version = value.trim();
     let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
     let core = version.split(['-', '+']).next().unwrap_or_default();
     let mut parts = core.split('.');
-    (0..3).all(|_| parts.next().is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
-        && parts.next().is_none()
+    let three = [parts.next()?, parts.next()?, parts.next()?];
+    (parts.next().is_none() && three.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))).then_some(three)
 }
 
-fn release_key(words: &[String]) -> bool {
+/// Calendar dates can appear in rendered prose with dots. A named release field can still use a calendar version.
+fn dotted_day([first, middle, last]: [&str; 3]) -> bool {
+    let number = |part: &str| part.parse::<u16>().unwrap_or_default();
+    let year = |part: &str| part.len() == 4 && (1900..=2199).contains(&number(part));
+    let month = |part: &str| (1..=12).contains(&number(part));
+    let day = |part: &str| (1..=31).contains(&number(part));
+    (year(first) && month(middle) && day(last)) || (year(last) && day(first) && day(middle) && (month(first) || month(middle)))
+}
+
+pub(crate) fn release_field(words: &[String], value: &str) -> bool {
     let Some((field, qualifiers)) = words.split_last() else { return false };
     matches!(field.as_str(), "version" | "tag" | "release" | "latest")
-        && qualifiers.iter().all(|w| matches!(w.as_str(), "latest" | "current" | "published" | "release"))
+        && qualifiers.iter().all(|w| matches!(w.as_str(), "latest" | "current" | "published" | "release" | "newest" | "max" | "maximum" | "stable"))
+        && release_version_token(value)
 }
 
 /// Whether a value is an amount: a number, a figure written as text (`"0.5600"`, `"1,299"`), money, a list of
@@ -750,6 +765,20 @@ mod tests {
             assert!(page_holding(&page, &asked, &[]).has_shapes(), "a single rendered release is an answer");
             assert!(holding(&json!({"release_version": version}), &asked, &[]).has_shapes(), "a release named in data also answers");
         }
+    }
+
+    #[test]
+    fn a_release_read_distinguishes_a_page_date_from_a_published_version() {
+        let asked = fields("latest published version of the example package");
+        for date in ["2026.11.26", "26.11.2026", "11.26.2026"] {
+            let page = serde_json::json!({"title":"Example library", "text":format!("Last updated: {date}. No releases have been published.")});
+            assert!(!page_holding(&page, &asked, &[]).has_shapes(), "{date}");
+        }
+        for version in ["2.34.2", "v2026.11.26"] {
+            let page = serde_json::json!({"title":"Example library", "text":format!("Last updated: 2026.11.26\nLatest version {version}")});
+            assert!(page_holding(&page, &asked, &[]).has_shapes(), "{version}");
+        }
+        assert!(holding(&serde_json::json!({"latest_version":"2026.11.26"}), &asked, &[]).has_shapes());
     }
 
     #[test]

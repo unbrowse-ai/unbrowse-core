@@ -422,6 +422,31 @@ fn leaving_a_page_keeps_its_read_route_while_another_learn_is_running() {
     });
 }
 
+#[test]
+fn a_cancelled_leave_stops_waiting_for_the_running_learn() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let (started, ready) = mpsc::channel();
+    let (finished, result) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let running = BROWSE_LEARN.locked();
+        scope.spawn(move || {
+            store::scratch_home("cancelled-leave");
+            started.send(()).unwrap();
+            let learned = unbrowse_learn::mint::stops_with(flag, || learn_auto("cancelled-leave.example", "1:cancelled", Some(3.0), "agent", &no_eye));
+            finished.send(learned.is_none()).unwrap();
+        });
+        ready.recv().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let cancelled = result.recv_timeout(Duration::from_secs(1));
+        drop(running);
+        assert_eq!(cancelled, Ok(true), "a cancelled leave need not wait for the learner");
+    });
+}
+
 /// A transfer the owner made on `site`: the form, the accounts it lists, an amount typed and an account chosen (and a
 /// note typed that no call carried when `note`), and the call that sent it at 3.0.
 fn a_transfer_log(site: &str, note: bool) -> String {
