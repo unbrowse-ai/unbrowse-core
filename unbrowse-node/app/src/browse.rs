@@ -1809,7 +1809,8 @@ fn fresh_refs(site: &str, session: &str, said: &str, look: impl FnOnce() -> Opti
 /// are the ones the browser holds from here on.
 fn with_fresh_refs(said: String, snapshot: Option<&str>) -> String {
     let mut out = said.clone();
-    if said.contains("Unknown ref: ") {
+    let stale = said.contains("Unknown ref: ");
+    if stale {
         out.push_str(": the page changed since the snapshot that ref came from (a click or a page load renumbers its elements), so that ref is gone.");
     } else if said.contains("is covered by <") {
         if said.contains("(a cookie or consent banner)") {
@@ -1822,7 +1823,8 @@ fn with_fresh_refs(said: String, snapshot: Option<&str>) -> String {
         return said;
     }
     match snapshot.filter(|s| !s.trim().is_empty()) {
-        Some(s) => out.push_str(&format!("\nTake a new snapshot (snapshot -i) if the page changes again. For this retry, use the fresh refs below:\n{s}")),
+        Some(s) if stale => out.push_str(&format!("\nTake a new snapshot (snapshot -i) if the page changes again. For this retry, use the fresh refs below:\n{s}")),
+        Some(s) => out.push_str(&format!("\nThe page's elements now, with the refs to use:\n{s}")),
         None => out.push_str(" Take a new snapshot (snapshot -i) for the page's elements now."),
     }
     out
@@ -4181,6 +4183,7 @@ mod tests {
         let now = "- link \"Homepage\" [ref=e1]\n- button \"Accept all\" [ref=e7]\n- button \"Sign in\" [ref=e8]";
         let said = with_fresh_refs("✗ Unknown ref: e33".into(), Some(now));
         assert!(said.starts_with("✗ Unknown ref: e33: the page changed") && said.ends_with(now), "{said}");
+        assert!(said.contains("snapshot -i"), "{said}");
         let said = with_fresh_refs("✗ Unknown ref: e33".into(), None);
         assert!(said.contains("snapshot -i"), "{said}");
         let covered = "✗ Element '@e8' is covered by <div.cc-window inside div#cookieConsent (a cookie or consent banner), which holds button \"Accept all\"> at its click point, so the input would land on that element instead.";

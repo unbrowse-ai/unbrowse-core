@@ -24,6 +24,7 @@ Decide two things:
 2. finished: did the agent finish the task it was given? Judge the path that supplied the answer. If that path needed
    clicks or typing, the tool results must show the agent did them and read the result. If a different path asked for
    interaction and did not answer, that alone does not make the path that returned the data unfinished.
+   A successful direct read of an allowed source can finish the task when the tool results show the evidence there.
    A successful browser interaction may return only `✓ Done`. Read that reply together with the next tool results.
    If they show the new page content or controls the interaction opened and the agent read the requested data from
    there, that sequence can show completion. `✓ Done` by itself does not establish what changed.
