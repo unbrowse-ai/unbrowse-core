@@ -1940,39 +1940,6 @@ impl From<serde_json::Value> for WholeAnswer {
     }
 }
 
-/// The whole answers of this node's latest calls, cleared of the session as a reply is, for a caller in the node
-/// itself that reads the whole of what it asked (a route confirmed by its own call): asked for every field instead,
-/// the answer was cut to a reply's size, written to a file and read back, a quarter of that call's time. Keyed by
-/// the route and a hash of the caller's inputs before alias binding or vault resolution; the newest few, for a minute.
-static WHOLE_HERE: std::sync::Mutex<Vec<(u64, std::time::Instant, std::sync::Arc<WholeAnswer>)>> = std::sync::Mutex::new(Vec::new());
-
-pub(crate) fn whole_key(route: &str, values: &HashMap<String, String>) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut pairs: Vec<(&String, &String)> = values.iter().collect();
-    pairs.sort();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (route, pairs).hash(&mut h);
-    h.finish()
-}
-
-pub(crate) fn keep_whole_here(key: u64, answer: std::sync::Arc<WholeAnswer>) {
-    let mut kept = WHOLE_HERE.lock().unwrap_or_else(|e| e.into_inner());
-    kept.retain(|(k, at, _)| *k != key && at.elapsed() < std::time::Duration::from_secs(60));
-    kept.push((key, std::time::Instant::now(), answer));
-    let over = kept.len().saturating_sub(4);
-    kept.drain(..over);
-}
-
-/// The whole answer of this node's latest call of `route` with `values`, made within the last minute: taken, so it is
-/// read once. None where there is none: the caller asks for the whole answer instead.
-pub(crate) fn take_whole_here(route: &str, values: &HashMap<String, String>) -> Option<WholeAnswer> {
-    let mut kept = WHOLE_HERE.lock().unwrap_or_else(|e| e.into_inner());
-    let key = whole_key(route, values);
-    let at = kept.iter().position(|(k, at, _)| *k == key && at.elapsed() < std::time::Duration::from_secs(60))?;
-    let (_, _, v) = kept.remove(at);
-    Some(std::sync::Arc::try_unwrap(v).unwrap_or_else(|v| (*v).clone()))
-}
-
 /// Keeps a whole answer a reply was cut from, for its caller to read on the node's machine: the newest few only.
 fn keep_whole(route: &str, v: &serde_json::Value) -> Option<String> {
     const KEPT: usize = 20;
@@ -2385,17 +2352,6 @@ mod tests {
         assert!(!out.contains("cookieValue"), "{out}");
         assert!(out.contains("jar:c7") && out.contains("jar:c39") && out.contains("jar:c1"), "{out}");
         assert!(Scrub::of(&[]).is_empty());
-    }
-
-    /// A call's whole answer is kept for a reader in the node for the values it was called with, and read once.
-    #[test]
-    fn a_calls_whole_answer_is_kept_for_its_values_and_read_once() {
-        let id = format!("whole-{}", std::process::id());
-        let asked = HashMap::from([("q".to_string(), "lamps".to_string())]);
-        keep_whole_here(whole_key(&id, &asked), std::sync::Arc::new(serde_json::json!({ "items": [1, 2, 3] }).into()));
-        assert!(take_whole_here(&id, &HashMap::from([("q".to_string(), "chairs".to_string())])).is_none(), "another value's");
-        assert_eq!(take_whole_here(&id, &asked).unwrap().data, serde_json::json!({ "items": [1, 2, 3] }));
-        assert!(take_whole_here(&id, &asked).is_none(), "read once");
     }
 
     /// A value's size is the bytes `serde_json` writes for it, counted without writing them anywhere.
