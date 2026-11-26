@@ -540,8 +540,9 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
                     # opencode hands the skill tool `{id: …}`; skill_trigger.py reads Claude's key for it.
                     if given.get("id"):
                         given["skill"] = given["id"]
+                # OpenCode reports completed calls individually, even when one model step issued them together.
                 emit({"type": "assistant", "message": {"content": [
-                    {"type": "tool_use", "id": call, "name": name, "input": given}]}})
+                    {"type": "tool_use", "id": call, "name": name, "input": given, "model_step": turns}]}})
                 output = state.get("output")
                 if output is None:
                     output = state.get("error") or ""

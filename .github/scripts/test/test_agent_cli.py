@@ -442,6 +442,35 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual((res["tool_use_id"], res["content"], res["is_error"]), ("call_1", "the answer is banana", False))
             self.assertEqual(events[-1]["type"], "result")
 
+    def test_parallel_opencode_completions_do_not_prove_an_ordered_repeat_search(self):
+        gate = HERE.parents[2] / "test-banks" / "gate"
+        with patch.object(sys, "path", [str(gate), *sys.path]):
+            import run_gate
+        tasks = json.loads((gate / "bank.json").read_text())["tasks"]
+        task = next(task for task in tasks if task["id"] == "steve:github-second-search")
+        args = run_gate.argparse.Namespace(model="fixture", judge_model="fixture", build="fixture")
+
+        def completed(call_id, tool, inputs, output):
+            return {"type": "tool_use", "part": {"id": call_id, "tool": "unbrowse_" + tool,
+                    "state": {"status": "completed", "input": inputs, "output": output}}}
+
+        cold = completed("cold", "unbrowse_do", {"url": task["url"]}, {"how": "learned",
+                         "route": {"id": "paired-route", "site": "github.com"}, "result": {"ok": True, "browser": True}})
+        warm = completed("warm", "unbrowse_call", {"route_id": "paired-route", "inputs": {"q": "serde"}},
+                         {"ok": True, "browser": False})
+        for separate_steps in (False, True):
+            with self.subTest(separate_steps=separate_steps), tempfile.TemporaryDirectory() as d:
+                d = pathlib.Path(d)
+                mcp = d / "mcp.json"
+                mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": "/fixture/unb"}}}))
+                steps = [{"type": "step_finish"}, {"type": "step_start"}] if separate_steps else []
+                self.fake_opencode(d, [{"type": "step_start"}, cold, *steps, warm, {"type": "step_finish"}])
+                got = run(self.env(d), ["-p", "x", "--output-format", "stream-json", "--mcp-config", str(mcp)], cwd=d)
+                self.assertEqual(got.returncode, 0, got.stderr)
+                result = run_gate.client_result(task, args, got.stdout.splitlines(), got.stderr, False, 1)
+                self.assertEqual(len(result["repeat_evidence"]), 2 if separate_steps else 1)
+                self.assertEqual(bool(result["second_value_problem"]), not separate_steps)
+
     def test_a_bare_model_alias_is_claude_vocabulary_and_becomes_the_switchs_model(self):
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
