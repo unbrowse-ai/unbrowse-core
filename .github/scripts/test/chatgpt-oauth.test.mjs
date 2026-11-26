@@ -30,9 +30,13 @@ test('parallel jobs share one refresh and the replacement survives a restart', a
   const state = storage({ clientID: 'public-id', access: 'old', refresh: 'old-refresh', expiresAt: 0 });
   const renew = t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(url, 'https://auth.openai.com/api/accounts/oauth/token');
-    assert.equal(options.body.get('grant_type'), 'refresh_token');
-    assert.equal(options.body.get('refresh_token'), 'old-refresh');
-    assert.equal(options.body.get('client_id'), 'public-id');
+    assert.equal(options.redirect, 'manual');
+    assert.ok(options.signal instanceof AbortSignal);
+    const fields = new URLSearchParams(options.body);
+    assert.equal(fields.get('grant_type'), 'refresh_token');
+    assert.equal(fields.get('refresh_token'), 'old-refresh');
+    assert.equal(fields.get('client_id'), 'public-id');
+    assert.equal(fields.get('resource'), 'https://api.openai.com/v1');
     return Response.json({ access_token: 'renewed', refresh_token: 'new-refresh', expires_in: 3600 });
   });
   const first = new ChatGPTSession({ storage: state }, {});
@@ -42,4 +46,24 @@ test('parallel jobs share one refresh and the replacement survives a restart', a
   assert.deepEqual(await (await restarted.fetch()).json(), { access_token: 'renewed' });
   assert.equal(renew.mock.callCount(), 1);
   assert.equal((await state.get('oauth')).refresh, 'new-refresh');
+});
+
+test('a temporary exchange failure preserves the current grant only while it is valid', async (t) => {
+  const session = { clientID: 'public-id', access: 'current', refresh: 'current-refresh',
+    expiresAt: Date.now() + 60_000 };
+  const state = storage(session);
+  const renew = t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('private fixture detail');
+  });
+  const object = new ChatGPTSession({ storage: state }, {});
+  const current = await object.fetch();
+  assert.equal(current.headers.get('X-ChatGPT-OAuth-Status'), 'exchange_transport');
+  assert.deepEqual(await current.json(), { access_token: 'current' });
+  assert.deepEqual(await (await object.fetch()).json(), { access_token: 'current' });
+  assert.equal(renew.mock.callCount(), 1);
+  await state.put('oauth', { ...session, expiresAt: 0 });
+  const expired = await object.fetch();
+  assert.equal(expired.status, 503);
+  assert.equal(expired.headers.get('X-ChatGPT-OAuth-Status'), 'exchange_transport');
+  assert.deepEqual(await expired.json(), { error: 'chatgpt_authorization_unavailable' });
 });

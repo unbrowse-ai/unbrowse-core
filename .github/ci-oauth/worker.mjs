@@ -4,8 +4,17 @@ const PATH = '/v1/chatgpt-access';
 const MIN_LIFETIME = 20 * 60 * 1000;
 const encoder = new TextEncoder();
 
-function reply(body, status = 200) {
-  return Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
+function reply(body, status = 200, detail) {
+  const headers = { 'Cache-Control': 'no-store' };
+  if (detail) headers['X-ChatGPT-OAuth-Status'] = detail;
+  return Response.json(body, { status, headers });
+}
+
+class RenewalError extends Error {
+  constructor(detail) {
+    super('ChatGPT OAuth renewal failed');
+    this.detail = detail;
+  }
 }
 
 async function matches(supplied, expected) {
@@ -33,6 +42,8 @@ export class ChatGPTSession {
     this.storage = ctx.storage;
     this.seed = env.OPENAI_OAUTH_SEED;
     this.pending = null;
+    this.retryAfter = 0;
+    this.renewalStatus = undefined;
   }
 
   async fetch() {
@@ -40,9 +51,9 @@ export class ChatGPTSession {
     this.pending ??= this.access().finally(() => { this.pending = null; });
     try {
       const accessToken = await this.pending;
-      return reply({ access_token: accessToken });
-    } catch {
-      return reply({ error: 'chatgpt_authorization_unavailable' }, 503);
+      return reply({ access_token: accessToken }, 200, this.renewalStatus);
+    } catch (error) {
+      return reply({ error: 'chatgpt_authorization_unavailable' }, 503, this.renewalStatus);
     }
   }
 
@@ -58,26 +69,60 @@ export class ChatGPTSession {
     if (!session?.access || !session.refresh || !session.clientID) throw new Error('missing OAuth seed');
     if (session.expiresAt - Date.now() >= MIN_LIFETIME) return session.access;
 
-    const response = await fetch(TOKEN_URL, {
-      method: 'POST',
-      redirect: 'error',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'refresh_token',
-        client_id: session.clientID,
-        refresh_token: session.refresh,
-        resource: 'https://api.openai.com/v1',
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!response.ok) throw new Error('OAuth renewal failed');
-    const next = await response.json();
-    if (!next.access_token || !next.refresh_token || !Number.isFinite(next.expires_in)) {
-      throw new Error('incomplete OAuth renewal');
+    if (Date.now() < this.retryAfter && session.expiresAt > Date.now()) return session.access;
+    try {
+      session = await this.renew(session);
+      this.renewalStatus = undefined;
+    } catch (error) {
+      this.renewalStatus = error.detail ?? 'exchange_unavailable';
+      if (session.expiresAt <= Date.now()) throw error;
+      this.retryAfter = Math.min(session.expiresAt, Date.now() + 60_000);
     }
-    session = { ...session, access: next.access_token, refresh: next.refresh_token,
-      expiresAt: Date.now() + next.expires_in * 1000 };
-    await this.storage.put('oauth', session);
     return session.access;
+  }
+
+  async renew(session) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15_000);
+    let response;
+    let next;
+    try {
+      response = await fetch(TOKEN_URL, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          client_id: session.clientID,
+          refresh_token: session.refresh,
+          resource: 'https://api.openai.com/v1',
+        }).toString(),
+        signal: controller.signal,
+      });
+      next = await response.json().catch(() => null);
+    } catch {
+      throw new RenewalError(controller.signal.aborted ? 'exchange_timeout' : 'exchange_transport');
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (!response.ok) {
+      const code = next?.error?.code ?? next?.error;
+      const safe = ['invalid_grant', 'invalid_client', 'invalid_refresh_token', 'refresh_token_reused',
+        'refresh_token_invalidated', 'token_expired', 'refresh_token_expired', 'refresh_too_early',
+        'too_early_to_refresh', 'temporarily_unavailable'];
+      throw new RenewalError(`exchange_${response.status}${safe.includes(code) ? `_${code}` : ''}`);
+    }
+    if (typeof next?.access_token !== 'string' || typeof next.refresh_token !== 'string') {
+      throw new RenewalError('exchange_incomplete');
+    }
+    const lifetime = Number(next.expires_in);
+    const rotated = { ...session, access: next.access_token, refresh: next.refresh_token,
+      expiresAt: Date.now() + (Number.isFinite(lifetime) && lifetime > 0 ? lifetime : 3600) * 1000 };
+    try {
+      await this.storage.put('oauth', rotated);
+    } catch {
+      throw new RenewalError('exchange_storage');
+    }
+    return rotated;
   }
 }
