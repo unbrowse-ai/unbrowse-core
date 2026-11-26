@@ -891,6 +891,17 @@ class Phases(unittest.TestCase):
             self.assertLessEqual(len(names[0]), 20, "the username must fit older practice forms")
             self.assertRegex(names[0], r"[0-9a-f]{16}$")
 
+    def test_the_authenticated_client_puts_one_verified_record_in_items(self):
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
+                               claude="claude", judge_model="sonnet")
+        task = dict(TASK, phase="authed", task="Read the signed-in account's display name and email.",
+                    check="count>=1:one signed-in profile record with a display name and email")
+        prompt = " ".join(run_gate.client_argv(args, task, "mcp.json"))
+        self.assertIn("include the verified signed-in record in `items`, even if there is only one record", prompt)
+        self.assertIn("Keep all requested fields together in that entry", prompt)
+
     def test_a_created_account_gets_time_for_the_signed_in_check(self):
         class A:
             model = "sonnet"; max_steps = 25; max_turns = 40; judge_model = "sonnet"; claude = "claude"
