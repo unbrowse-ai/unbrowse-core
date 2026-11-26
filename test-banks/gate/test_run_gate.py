@@ -498,22 +498,22 @@ class Phases(unittest.TestCase):
         self.assertIn("browser: true", run_gate.warm_browser([call("unbrowse_do", '{"how":"called","result":{"browser":true}}')]))
 
     def test_a_long_warm_reply_that_used_the_browser_is_still_browsed(self):
-        # A fresh verifier of #935, 25 Nov 2026: the trace keeps 4000 characters of a reply and the node writes `browser`
+        # A fresh verifier of #935, 25 Nov 2026: the trace keeps a prefix of a reply and the node writes `browser`
         # last, so a warm reply the size of booking.com's (about 6 KB) that used the browser was scored right.
-        data = [{"name": f"Hotel {i}", "price": "¥12,000", "link": f"https://example.com/h/{i}"} for i in range(120)]
+        data = [{"name": f"Hotel {i}", "price": "¥12,000", "link": f"https://example.com/h/{i}"} for i in range(180)]
         reply = json.dumps({"how": "called", "route": {"id": "r1"}, "result": {"ok": True, "data": data, "browser": True}})
         self.assertGreater(len(reply), 6000)
         self.assertLess(reply.index('"browser"'), len(reply))
-        self.assertGreater(reply.index('"browser"'), 4000, "the fixture puts `browser` past the trace's cut")
+        self.assertGreater(reply.index('"browser"'), run_gate.TRACE_RESULT_LIMIT, "the fixture puts `browser` past the trace's cut")
         stream = [json.dumps({"type": "assistant", "message": {"content": [
                       {"type": "tool_use", "id": "t1", "name": "mcp__unbrowse__unbrowse_do", "input": {}}]}}),
                   json.dumps({"type": "user", "message": {"content": [
                       {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": reply}]}]}})]
         calls, _, _ = run_gate.parse_stream(stream)
-        self.assertLessEqual(len(calls[0]["result"]), 4000, "the trace stays cut")
+        self.assertLessEqual(len(calls[0]["result"]), run_gate.TRACE_RESULT_LIMIT, "the trace stays cut")
         self.assertIn("browser: true", run_gate.warm_browser(calls))
         hands = reply.replace('"browser": true', '"browser": false, "why": "the page needs clicks or typing"')
-        self.assertGreater(hands.index("needs clicks"), 4000)
+        self.assertGreater(hands.index("needs clicks"), run_gate.TRACE_RESULT_LIMIT)
         stream[1] = stream[1].replace(json.dumps(reply)[1:-1], json.dumps(hands)[1:-1])
         res = {"trace": run_gate.parse_stream(stream)[0], "answer": {"status": "answered"}, "final_text": "", "phase": "warm"}
         run_gate.first_outcome(res)
@@ -591,6 +591,22 @@ class Phases(unittest.TestCase):
         prompt = run_gate.judge_prompt(TASK, res)
         self.assertIn("opening result contains all ten patents", prompt)
         self.assertIn("signed-in account balance", prompt)
+
+    def test_the_judge_receives_the_fifth_record_of_a_long_route_reply(self):
+        events = [{"title": f"Festival result {i}", "artists": [{"url": "https://example.com/artist/" + "x" * 125}] * 5,
+                   "dates": {"startDate": "2027-04-11T01:30:00Z"}, "venue": {"name": "The festival grounds"},
+                   "url": f"https://example.com/event/{i}"} for i in range(1, 21)]
+        reply = json.dumps({"how": "learned", "result": {"ok": True, "data": {"events": events}, "browser": True}})
+        self.assertGreater(reply.index("Festival result 5"), 4000)
+        stream = [json.dumps({"type": "assistant", "message": {"content": [
+                      {"type": "tool_use", "id": "t1", "name": "mcp__unbrowse__unbrowse_do", "input": {}}]}}),
+                  json.dumps({"type": "user", "message": {"content": [
+                      {"type": "tool_result", "tool_use_id": "t1", "content": reply}]}})]
+        trace, _, _ = run_gate.parse_stream(stream)
+        prompt = run_gate.judge_prompt(TASK, {"trace": trace, "answer": ANSWERED, "needed_hands": False})
+        self.assertIn("Festival result 5", prompt)
+        self.assertIn("https://example.com/event/5", prompt)
+        self.assertNotIn("https://example.com/event/20", prompt, "the evidence still has a size limit")
 
     def test_the_judge_sees_the_action_and_can_use_a_later_direct_read(self):
         action = call("unbrowse_browse", "The click changed nothing")
