@@ -66,10 +66,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         }
         false => found,
     };
-    // A read of a page that a route was learned on, in other words: that route, when the two goals share what they ask
-    // for. Its answer is checked against this goal before it is handed back (`holds_goal`).
-    let reworded = found.is_empty() && !url.is_empty() && unbrowse_learn::goal::only_reads(&goal);
-    let found = if reworded { page_routes(&routes, &goal, &url) } else { found };
+    // If the route's goal differs, look for a read of the requested page. Its reply must hold this goal's fields.
+    let try_page = found.is_empty() && !url.is_empty();
+    let found = if try_page { page_routes(&routes, &goal, &url) } else { found };
+    let reworded = try_page && !found.is_empty();
     // Else a route learned on another page of the same collection (`/prices/bitcoin` for `/prices/ethereum`) that
     // takes no input for the page: it answers only when its answer names this page's thing (a list of every coin
     // does; bitcoin's own price doesn't).
@@ -1158,15 +1158,27 @@ pub(super) fn said_with_another_value<'a>(routes: &'a [store::Route], goal: &str
 /// one of this goal's fields (`goal::fields`: "get live bitcoin price" and "get live coin price in USD" share price),
 /// most shared first. Writes never answer a read, and a route an agent named (`unbrowse_judge`) is found by the
 /// agent's words alone: a word it shares with this goal (the site's own name) says nothing against what the agent said.
+/// A release query can name just the field in a noun phrase. The document at its URL can answer it, and the release
+/// field will be checked on the reply. The page's other calls have no such tie to the ask.
 pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
+    use unbrowse_learn::goal::{self, Shape};
+
+    let read = goal::only_reads(goal);
+    let release = !goal::opens_with_a_change(goal) && goal::fields(goal).iter().any(|field| field.shape == Shape::ReleaseVersion);
+    if !read && !release {
+        return Vec::new();
+    }
     let asked = asked_of(goal, url);
-    let mut found: Vec<(usize, &store::Route)> = routes
+    let mut found: Vec<_> = routes
         .iter()
         .filter(|r| !r.write && r.fetched.is_none() && !r.judged.named && fits(r, url))
-        .map(|r| (unbrowse_learn::goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count(), r))
-        .filter(|(shared, _)| *shared > 0)
+        .filter_map(|r| {
+            let document = release && r.graph.steps.last().is_some_and(|step| step.reads_page) && calls_the_page_itself(r, url);
+            let shared = if read { goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count() } else { 0 };
+            (document || shared > 0).then_some(((document, shared), r))
+        })
         .collect();
-    found.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+    found.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
     found.into_iter().map(|(_, r)| r).collect()
 }
 

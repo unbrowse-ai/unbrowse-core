@@ -1172,6 +1172,26 @@ fn a_page_finds_its_route_whatever_the_goal_is_called() {
 }
 
 #[test]
+fn a_release_read_finds_the_saved_document_without_a_read_verb() {
+    let page = "https://registry.example/images/widget";
+    let mut document = route("document", "registry.example", "Read widget on registry.example", &[]);
+    document.root = page.into();
+    let mut step = step_of("GET", page, json!([]));
+    step["reads_page"] = json!(true);
+    document.graph.steps = vec![serde_json::from_value(step).unwrap()];
+
+    let mut settings = route("settings", "registry.example", "latest image tag settings", &[]);
+    settings.root = page.into();
+    settings.graph.steps = vec![serde_json::from_value(step_of("GET", "https://registry.example/api/settings", json!([]))).unwrap()];
+    let routes = [settings, document];
+    let ask = "latest available tag of the official image";
+    let found = page_routes(&routes, ask, page);
+    assert_eq!(found.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["document"]);
+    assert!(page_routes(&routes, ask, "https://registry.example/images/other").is_empty());
+    assert!(page_routes(&routes, "latest image tag settings", "https://other.example/images/widget").is_empty());
+}
+
+#[test]
 fn a_fixed_route_is_not_reused_for_a_new_query_value() {
     // A search route learned from ?search=planet with no input for it can only fetch planet; a new value relearns (#23).
     let mut fixed = route("w", "en.wikipedia.org", "search wikipedia", &[]);
