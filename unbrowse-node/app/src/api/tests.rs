@@ -5853,8 +5853,10 @@ fn a_route_called_for_a_new_value_whose_call_the_site_refuses_is_not_served() {
     let kettle: &'static str = Box::leak(json!({ "query": "kettle", "results": (0..6).map(|n| json!({ "id": n, "title": format!("kettle item number {n}") })).collect::<Vec<_>>() }).to_string().into_boxed_str());
     let (home, rt, node, a, port) = node_and_site("calls-first-doubt", vec![(200, kettle), (500, r#"{"error":"the shelf is down"}"#)]);
     let url = format!("http://127.0.0.1:{port}/api/items?q=kettle");
-    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
-    let body = DoBody { goal: "search the items".into(), url: format!("http://127.0.0.1:{port}/api/items?q=teapot"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let crate::learn::Plain::Route(mut route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
+    route.root = format!("http://127.0.0.1:{port}/find?q=kettle");
+    store::save_route(&route).unwrap();
+    let body = DoBody { goal: "search the items".into(), url: format!("http://127.0.0.1:{port}/find?q=teapot"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
     let (status, said) = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap_err();
     assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{said}");
     assert!(said.contains("the call said browser: never") && said.contains("served by the node's browser"), "{said}");

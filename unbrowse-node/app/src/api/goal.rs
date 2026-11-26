@@ -116,6 +116,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     // end there (`tried_first`). A route passed over without a call (a value the ask doesn't give) is not one: for it
     // the agent gets the page.
     let mut refused_first: Option<String> = None;
+    let mut page_call_failure = None;
     let mut n = 0;
     while let Some((route, browsed)) = queue.pop_front() {
         if !browsed {
@@ -144,8 +145,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         // is called for it, the agent's own ask. An answer that stands by the readers a confirming browse holds it to,
         // read whole (`confirm::by_its_call`), is served, and that call is the route's second sighting: the route stands
         // confirmed. One in doubt is served by the browser below. A route that is its own page's data (a JSON or a feed
-        // address, `calls_the_page_itself`) has no page a browser could confirm it by: its doubt is said, and the page is
-        // learned again as the goal goes on (a plain request), never walked to learn nothing.
+        // address, `calls_the_page_itself`) has no separate page to corroborate it. Keep its failure while trying
+        // other routes. Learning the same response again would discard the comparison with the original records.
         if learn::own_asks::confirms_by_use() && learn::own_asks::calls_first() && !url.is_empty() && !browsed && learn::confirm::served_by_the_browser(&route, &inputs) {
             let began = std::time::Instant::now();
             // The call is made as a reply's, and its whole answer is read here, where the call kept it
@@ -159,7 +160,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 },
                 other => other.map(|r| (r, None)),
             };
-            let doubt = match called {
+            let (status, doubt) = match called {
                 Ok((r, kept)) if r["ok"].as_bool() == Some(true) => {
                     let whole = kept.unwrap_or_else(|| r["truncated"]["whole"].as_str().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_else(|| r["data"].clone()));
                     let reply = crate::run::as_a_reply(&route, &inputs, &body.fields, whole.clone(), began.elapsed().as_millis() as u64, r["browser"].as_bool() == Some(true));
@@ -192,16 +193,18 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                             }
                             return Ok(out);
                         }
-                        Err(why) => why,
+                        Err(why) => (StatusCode::UNPROCESSABLE_ENTITY, why),
                     }
                 }
-                Ok((r, _)) => r["error"].as_str().unwrap_or("its call failed").to_string(),
-                Err((_, e)) => e,
+                Ok((r, _)) => (StatusCode::BAD_GATEWAY, r["error"].as_str().unwrap_or("its call failed").to_string()),
+                Err(failure) => failure,
             };
             eprintln!("   [confirm] {}: in doubt by its own call for the value: {doubt}", route.id);
             refused_first.get_or_insert_with(|| doubt.clone());
             if calls_the_page_itself(&route, &url) {
-                failed = failed.or(fail(json!(format!("its call for this value does not stand on its own: {doubt}"))));
+                let why = format!("its call for this value does not stand on its own: {doubt}");
+                failed = failed.or_else(|| fail(json!(why)));
+                page_call_failure.get_or_insert_with(|| Failed::new(status, why, Said::new(Outcome::CallFailed, "goal.page_call_in_doubt")));
                 continue;
             }
             queue.push_back((route, true));
@@ -378,6 +381,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             answered["route_failed"] = f;
         }
         return Ok(answered);
+    }
+    if let Some(failure) = page_call_failure {
+        return Err(failure);
     }
     let unpaid = payment_refused(&failures);
     if failed.is_none() {
