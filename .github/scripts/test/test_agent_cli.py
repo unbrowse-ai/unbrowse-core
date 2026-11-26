@@ -103,6 +103,44 @@ class ClaudeIsTheDefault(unittest.TestCase):
                 self.assertEqual(got.stdout, answer)
                 self.assertFalse((d / "replayed").exists())
 
+    def test_claude_work_before_an_account_refusal_is_never_replayed(self):
+        beginnings = [
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Partial answer"}]}},
+            {"type": "stream_event", "event": {"type": "content_block_delta",
+                                                "delta": {"type": "text_delta", "text": "Partial answer"}}},
+            {"type": "stream_event", "event": {"type": "message_delta", "usage": {"output_tokens": 1}}},
+        ]
+        refusal = {"type": "result", "is_error": True, "result": "Weekly limit reached", "usage": {"output_tokens": 0}}
+        for beginning in beginnings:
+            with self.subTest(event=beginning), tempfile.TemporaryDirectory() as directory:
+                d = pathlib.Path(directory)
+                transcript = "".join(json.dumps(event) + "\n" for event in (beginning, refusal))
+                (d / "answer").write_text(transcript)
+                claude = fake(d, "claude", "cat answer; exit 1")
+                fake(d, "opencode", "touch replayed")
+                got = run({"CLAUDE_BIN": str(claude), "AGENT_CLI": "claude", "AGENT_AUTH": "key",
+                           "PATH": f"{d}:/usr/bin:/bin"}, ["-p", "check", "--output-format", "stream-json"], cwd=d)
+                self.assertEqual(got.returncode, 1, got.stderr)
+                self.assertEqual(got.stdout, transcript)
+                self.assertFalse((d / "replayed").exists())
+
+    def test_claude_streamed_account_refusal_can_fall_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            sentence = "Weekly limit reached"
+            events = [
+                {"type": "assistant", "error": "rate_limit",
+                 "message": {"content": [{"type": "text", "text": sentence}]}},
+                {"type": "result", "is_error": True, "result": sentence, "usage": {"output_tokens": 0}},
+            ]
+            (d / "answer").write_text("".join(json.dumps(event) + "\n" for event in events))
+            claude = fake(d, "claude", "cat answer; exit 1")
+            fake(d, "opencode", "touch replayed")
+            got = run({"CLAUDE_BIN": str(claude), "AGENT_CLI": "claude", "AGENT_AUTH": "key",
+                       "PATH": f"{d}:/usr/bin:/bin"}, ["-p", "check", "--output-format", "stream-json"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertTrue((d / "replayed").exists())
+
     def test_a_refusal_with_no_opencode_stands(self):
         """No fallback binary: the sentence is still the answer, and the log says the refusal stands."""
         sentence = "You've hit your weekly limit · resets Nov 27 at 7am (Asia/Singapore)"

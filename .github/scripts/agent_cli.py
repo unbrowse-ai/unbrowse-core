@@ -674,30 +674,46 @@ def _tokens(value) -> int:
     return 0
 
 
-def _result_event(stdout: str) -> dict | None:
-    """The last `type: result` event: one JSON line, or the whole stdout when that is the one object."""
-    last = None
-    for line in (stdout or "").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict) and event.get("type") == "result":
-            last = event
-    if last is not None:
-        return last
-    text = (stdout or "").strip()
-    if text.startswith("{") and text.endswith("}"):
-        try:
-            event = json.loads(text)
-        except ValueError:
-            return None
-        if isinstance(event, dict) and event.get("type") == "result":
-            return event
-    return None
+def _claude_events(stdout: str):
+    """Claude writes one JSON result or one event per line."""
+    try:
+        event = json.loads(stdout)
+    except ValueError:
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                yield event
+    else:
+        if isinstance(event, dict):
+            yield event
+
+
+def _claude_generated_output(event: dict) -> bool:
+    if event.get("type") == "assistant":
+        message = event.get("message")
+        if not isinstance(message, dict):
+            return False
+        if _tokens(message.get("usage")):
+            return True
+        # Claude Code also emits its provider error as an assistant message with an explicit error field.
+        blocks = message.get("content")
+        return not event.get("error") and isinstance(blocks, list) and any(
+            isinstance(block, dict) and block.get("type") == "text" and block.get("text")
+            for block in blocks
+        )
+    if event.get("type") == "stream_event":
+        stream = event.get("event")
+        if not isinstance(stream, dict):
+            return False
+        message = stream.get("message")
+        if _tokens(stream.get("usage")) or (isinstance(message, dict) and _tokens(message.get("usage"))):
+            return True
+        block = stream.get("delta") or stream.get("content_block")
+        return isinstance(block, dict) and block.get("type") in ("text", "text_delta") and bool(block.get("text"))
+    return False
 
 
 def _account_sentence(text: str) -> str | None:
@@ -715,17 +731,22 @@ def _account_sentence(text: str) -> str | None:
 def account_refused(stdout: str, stderr: str, returncode: int) -> str | None:
     """The account refusing, or None when Claude answered.
 
-    A result event decides it: only a short `is_error` naming an account refusal, with no tool calls or tokens
-    spent. Usage missing counts as nothing spent. With no result JSON, the CLI must have failed and the whole
-    reply must be that short sentence.
+    A result event decides it: only a short `is_error` naming an account refusal, with no generated text,
+    tool calls or tokens spent. With no result JSON, the CLI must have failed and the whole reply must be
+    that short sentence.
     """
-    if any('"tool_use"' in line or '"tool_result"' in line for line in stdout.splitlines()):
+    if '"tool_use"' in stdout or '"tool_result"' in stdout:
         return None
-    event = _result_event(stdout)
-    if event is not None:
-        if event.get("is_error") is not True or _tokens(event.get("usage")) != 0:
+    result = None
+    for event in _claude_events(stdout):
+        if _claude_generated_output(event):
             return None
-        return _account_sentence(event.get("result"))
+        if event.get("type") == "result":
+            result = event
+    if result is not None:
+        if result.get("is_error") is not True or _tokens(result.get("usage")) != 0:
+            return None
+        return _account_sentence(result.get("result"))
     if returncode == 0:
         return None
     return _account_sentence((stdout or "") + (stderr or ""))
