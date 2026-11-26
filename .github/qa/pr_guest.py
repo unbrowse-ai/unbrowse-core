@@ -41,6 +41,7 @@ GUEST = "nobody"
 GUEST_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
 SUDO_ENV = {"PATH": GUEST_PATH}
 NODE_TOKEN = re.compile(r"unb_[a-f0-9]{48}")
+SKILL_DESCRIPTION = re.compile(r"skills/([a-z0-9][a-z0-9-]{0,63})/SKILL\.md")
 QA_ENV = (
     "UNBROWSE_NODE", "UNBROWSE_AGENT_TOKEN", "UNBROWSE_HOME", "UNBROWSE_DEVNET_PORT",
     "UNBROWSE_REPORTS", "UNBROWSE_REPORTS_URL", "UNBROWSE_TELEMETRY", "UNBROWSE_TELEMETRY_URL",
@@ -334,7 +335,7 @@ def take_skills(archive, directory):
     """Install only Markdown skill descriptions into an otherwise empty project."""
     with tarfile.open(archive, mode="r:") as bundle:
         for member in bundle:
-            match = re.fullmatch(r"skills/([a-z0-9][a-z0-9-]{0,63})/SKILL\.md", member.name)
+            match = SKILL_DESCRIPTION.fullmatch(member.name)
             if not match:
                 continue
             if not member.isfile() or not 0 < member.size <= MAX_SKILL_BYTES or member.sparse is not None:
