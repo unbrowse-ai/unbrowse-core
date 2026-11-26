@@ -104,7 +104,7 @@ jobs:
             echo "ok=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "${SWITCH:-claude}" = opencode ]; then held=$KEY; need="OPENCODE_API_KEY (an OpenCode Console key)"; else held=$CLAUDE; need="CLAUDE_CODE_OAUTH_TOKEN"; fi
+          if [ "${SWITCH:-claude}" = opencode ]; then held=$KEY; need="OPENCODE_API_KEY (an OpenCode Console key)"; else held="$CLAUDE$KEY"; need="CLAUDE_CODE_OAUTH_TOKEN or OPENCODE_API_KEY"; fi
           if [ -n "$held" ]; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
@@ -236,7 +236,7 @@ jobs:
         if: steps.plan.outputs.act == 'true'
         env:
           HOME: ${{ runner.temp }}/opencode-home
-          OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_ACCESS_TOKEN || '' }}
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}

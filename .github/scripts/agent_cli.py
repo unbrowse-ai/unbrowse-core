@@ -7,10 +7,11 @@ same lines streaming, tool calls included), so every reader of it (`qa/costs.py`
 `qa/skill_trigger.py`, `test-banks/gate/run_gate.py`, the workflows' `jq`, the dashboards) is unchanged.
 
     AGENT_CLI=claude    (default) try the pinned Claude CLI with the argv untouched. When its answer is the
-                        account refusing — a short `is_error` that spent no tokens and names a weekly limit, a
-                        credit balance or usage credits, or those words with no JSON — the same argv runs through
-                        opencode on AGENT_MODEL (or DEFAULT_MODEL). A real answer, and a real error that spent
-                        tokens, stays Claude's. The log names the refusal and the model opencode runs.
+                        account refusing before work, or the CLI cannot launch, the same argv runs through
+                        opencode on AGENT_MODEL (or DEFAULT_MODEL). An answer or error from a started task stays
+                        Claude's. The log names the refusal and the model opencode runs.
+    AGENT_AUTH=chatgpt run through OpenCode using the subscription. An unusable access grant or an account
+                        refusal before any model work retries once through OpenCode Console on AGENT_MODEL.
     AGENT_CLI=opencode  run the same job through `opencode run`, with the things the Claude CLI takes as flags but
                         opencode has none for enforced here instead, because dropping them would loosen a check:
 
@@ -281,9 +282,11 @@ def opencode_config(args: dict, servers: dict, model: str) -> str:
     for name, server in servers.items():
         environment = server.get("env", {})
         command = [server["command"], *server.get("args", [])]
-        if model == SUBSCRIPTION_MODEL and "OPENAI_API_KEY" not in environment:
-            # OpenCode's local MCP launcher inherits the model process's environment.
-            command = ["/usr/bin/env", "-u", "OPENAI_API_KEY", *command]
+        # OpenCode's local MCP launcher inherits the model process's environment.
+        keys = ["OPENAI_API_KEY"] if model == SUBSCRIPTION_MODEL else ["OPENCODE_API_KEY"]
+        unset = [part for key in keys if key not in environment for part in ("-u", key)]
+        if unset:
+            command = ["/usr/bin/env", *unset, *command]
         mcp_servers[name] = {"type": "local", "command": command, "environment": environment, "enabled": True}
     cfg["mcp"] = {"servers": mcp_servers}
     permission = rules(args)
@@ -308,8 +311,10 @@ def mcp_tools(servers: dict, said: list[str]) -> list[str]:
     ]) + "\n"
     for name, d in servers.items():
         try:
+            environment = {key: value for key, value in os.environ.items() if key not in MODEL_KEYS}
+            environment.update(d.get("env", {}))
             p = subprocess.run([d["command"], *d.get("args", [])], input=ask, capture_output=True, text=True,
-                               timeout=20, env=dict(os.environ, **d.get("env", {})))
+                               timeout=20, env=environment)
         except (OSError, subprocess.TimeoutExpired) as e:
             line = f"agent_cli: MCP server {name} did not answer tools/list ({e})"
             said.append(line)
@@ -436,9 +441,19 @@ def subscription_access() -> str:
     raise Refused("expected a current OpenCode ChatGPT OAuth access token with plan usage enabled")
 
 
-def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
+class SubscriptionRefused(Refused):
+    """The primary account refused before any answer, tool call or token use."""
+
+
+def run_opencode(args: dict, workspace: str, access: str | None = None, *,
+                 console_key: str = "", fallback_reason: str = "") -> int:
+    args = args.copy()
     subscription = tempfile.TemporaryDirectory(prefix="agent-cli-subscription-") if access else None
-    model, notes = pick_model(args["model"], os.environ)
+    if fallback_reason:
+        model, notes = pick_model(None, dict(os.environ, AGENT_AUTH="key"))
+        notes.insert(0, f"{fallback_reason}. Retrying through OpenCode Console with {model}")
+    else:
+        model, notes = pick_model(args["model"], os.environ)
     print(f"agent_cli: opencode runs {model}", file=sys.stderr, flush=True)
     announce(notes)
     prompt = args["prompt"] if not args["system"] else f"{args['system']}\n\n{args['prompt']}"
@@ -451,11 +466,15 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
     if not permission:
         argv.insert(-1, "--auto")
     env = dict(os.environ)
+    env.pop("ANTHROPIC_API_KEY", None)
+    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     env["OPENCODE_CONFIG"] = written
     if subscription:
         env["XDG_DATA_HOME"] = subscription.name
         # OpenCode's Responses transport sends this variable as the bearer. The token carries ChatGPT plan scope.
         env["OPENAI_API_KEY"] = access
+    elif console_key:
+        env["OPENCODE_API_KEY"] = console_key
     home = None
     if "--strict-mcp-config" in args["passive"]:
         # The Mac runner still discovered the owner's .opencode as project config with a private HOME. That config
@@ -472,13 +491,17 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
     stopped = None
     last_error = None
     said: list[str] = []
+    used_tool = False
+    init = {"type": "system", "subtype": "init", "tools": init_tools(args, servers, said)} if args["stream"] else None
 
     def emit(event: dict) -> None:
+        nonlocal init
         if args["stream"]:
+            if init is not None:
+                print(json.dumps(init), flush=True)
+                init = None
             print(json.dumps(event), flush=True)
 
-    if args["stream"]:
-        emit({"type": "system", "subtype": "init", "tools": init_tools(args, servers, said)})
     lock = None
     try:
         # The child's own words are kept: a run that dies before it says anything — a missing provider, a flag this
@@ -504,6 +527,7 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
                 texts.append(text)
                 emit({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
             elif kind == "tool_use":
+                used_tool = True
                 part = event.get("part", {})
                 state = part.get("state") or {}
                 name = claude_name(part.get("tool", ""), servers)
@@ -561,6 +585,9 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
             shutil.rmtree(home, ignore_errors=True)
         if subscription:
             subscription.cleanup()
+    if (stopped and access and console_key and not texts and not used_tool
+            and not _tokens(usage) and _account_sentence(last_error or " ".join(said))):
+        raise SubscriptionRefused("ChatGPT refused the model request before work began")
     if stopped:
         print(f"agent_cli: stopped at {stopped}", file=sys.stderr, flush=True)
     result = {
@@ -574,7 +601,10 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
         "usage": usage,
         "agent_cli": {"cli": "opencode", "model": model, "fallback": notes, "said": said[-6:]},
     }
-    print(json.dumps(result), flush=True)
+    if args["stream"]:
+        emit(result)
+    else:
+        print(json.dumps(result), flush=True)
     return 0 if stopped is None else 1
 
 
@@ -608,7 +638,10 @@ def release(lock) -> None:
 
 
 # The account's own sentence, not a task that failed. A long answer that happens to quote one of these is not it.
-REFUSAL_PHRASES = ("weekly limit", "credit balance", "usage credits")
+REFUSAL_PHRASES = ("weekly limit", "credit balance", "usage credits", "usage limit reached",
+                   "rate limit reached", "not logged in", "invalid api key", "invalid bearer token",
+                   "authentication failed", "token has expired", "please run /login",
+                   "native binary not installed")
 REFUSAL_CHARS = 400
 
 
@@ -666,13 +699,14 @@ def _account_sentence(text: str) -> str | None:
 def account_refused(stdout: str, stderr: str) -> str | None:
     """The account refusing, or None when Claude answered.
 
-    A result event decides it: only a short `is_error` that spent no tokens and names a weekly limit, a credit
-    balance or usage credits. Usage missing counts as nothing spent. A result that is not that is Claude's, even
-    when stderr says the words. With no result JSON, the whole reply has to be that short sentence.
+    A result event decides it: only a short `is_error` naming an account refusal, with no tool calls or tokens
+    spent. Usage missing counts as nothing spent. With no result JSON, the whole reply has to be that short sentence.
     """
     event = _result_event(stdout)
     if event is not None:
         if event.get("is_error") is not True or _tokens(event.get("usage")) != 0:
+            return None
+        if any('"tool_use"' in line or '"tool_result"' in line for line in stdout.splitlines()):
             return None
         return _account_sentence(event.get("result"))
     return _account_sentence((stdout or "") + (stderr or ""))
@@ -681,11 +715,15 @@ def account_refused(stdout: str, stderr: str) -> str | None:
 def run_claude(argv: list[str]) -> int:
     """Claude Code, argv untouched. A refusal of the account runs the same argv through opencode."""
     real = claude_bin()
-    if not os.access(real, os.X_OK):
-        print(f"agent_cli: {real} is not there (set CLAUDE_BIN, or AGENT_CLI=opencode)", file=sys.stderr)
-        return 127
-    child = subprocess.run([real, *argv], capture_output=True, text=True, encoding="utf-8", errors="replace")
-    reason = account_refused(child.stdout, child.stderr)
+    env = {key: value for key, value in os.environ.items() if key != "OPENCODE_API_KEY"}
+    try:
+        child = subprocess.run([real, *argv], env=env, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+    except OSError:
+        child = subprocess.CompletedProcess(argv, 127, "", f"agent_cli: {real} is not there or cannot start\n")
+        reason = "the Claude CLI could not start"
+    else:
+        reason = account_refused(child.stdout, child.stderr)
     if reason is None:
         sys.stdout.write(child.stdout)
         sys.stderr.write(child.stderr)
@@ -728,7 +766,9 @@ def main(argv: list[str]) -> int:
         print(model)
         return 0
     use_subscription = (os.environ.get("AGENT_AUTH") or "").casefold() == "chatgpt"
+    console_key = ""
     if use_subscription:
+        console_key = os.environ.get("OPENCODE_API_KEY", "")
         for key in MODEL_KEYS:
             os.environ.pop(key, None)
     elif (os.environ.get("AGENT_CLI") or "claude") == "claude":
@@ -749,7 +789,18 @@ def main(argv: list[str]) -> int:
         return 127
     try:
         if use_subscription:
-            return run_opencode(args, workspace, subscription_access())
+            try:
+                access = subscription_access()
+            except Refused:
+                if not console_key:
+                    raise
+                reason = "ChatGPT could not supply a usable access grant"
+            else:
+                try:
+                    return run_opencode(args, workspace, access, console_key=console_key)
+                except SubscriptionRefused as error:
+                    reason = str(error)
+            return run_opencode(args, workspace, console_key=console_key, fallback_reason=reason)
         return run_opencode(args, workspace)
     except Refused as e:
         print(f"::error::agent_cli: refused: {e}", file=sys.stderr)

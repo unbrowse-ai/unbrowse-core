@@ -144,6 +144,18 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                     self.assertIn(f"secrets.{secret}", (step.get("env") or {}).get(secret, ""),
                                   (path.name, job, step.get("name")))
 
+    def test_the_console_fallback_key_reaches_each_model_step(self):
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            doc = yaml.safe_load(path.read_text()) or {}
+            for job, step, _ in steps_of(doc):
+                run = str(step.get("run") or "")
+                env = step.get("env") or {}
+                if "secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY" not in env.get("OPENCODE_CHATGPT_CREDENTIAL_KEY", ""):
+                    continue
+                if "agent_cli.py" in run or '"$CLAUDE_BIN"' in run:
+                    self.assertEqual(env.get("OPENCODE_API_KEY"), "${{ secrets.OPENCODE_API_KEY }}",
+                                     (path.name, job, step.get("name")))
+
     def test_every_opencode_install_is_the_cli_the_wrapper_targets(self):
         """The wrapper answers opencode 2.x's events and passes its `--archived`: a 1.x npm package rejects the flag
         (help text, exit 1), so the pin and the wrapper move together."""

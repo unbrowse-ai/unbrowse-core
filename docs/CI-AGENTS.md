@@ -4,6 +4,7 @@
 Review and PR Steward ask through `agent_cli.py`, as every other model step does, so the repository variable
 `AGENT_CLI` decides. `claude` (the default) runs the pinned Claude Code CLI (`.github/tools/claude-cli`) on
 `CLAUDE_CODE_OAUTH_TOKEN` / `_2`, picked by `claude-credential.sh`; `opencode` runs OpenCode on `OPENCODE_API_KEY`.
+If Claude Code cannot launch or its account refuses before model work, the wrapper tries the same job through OpenCode.
 Their limits are Claude Code tool rules: the reviewer reads (`Read,Grep,Glob`), the steward also edits `pr/**` and
 nothing else, neither runs a shell, fetches the web or reads a `.env`. What follows describes the OpenCode setup.
 
@@ -48,8 +49,10 @@ Nothing else is needed: no Claude organization, no GitHub App, no `/install-gith
 
 Set `AGENT_AUTH=chatgpt` to run the model steps through OpenCode with GPT-6.2 Sol, High reasoning, and Ultrafast.
 This includes PR and staging QA, skill triggers, the task bank, Code Review, PR Steward, staging autofix, Bank
-Writes, and SDK polish. The selected ChatGPT account must have Ultrafast access. The model step ignores API keys
-in this mode.
+Writes, and SDK polish. The selected ChatGPT account must have Ultrafast access. If the wrapper cannot obtain a
+usable grant, or the account refuses before the model generates text, spends tokens or calls a tool, it retries once
+through OpenCode Console using `OPENCODE_API_KEY` and `AGENT_MODEL` (or the wrapper's default model). The job log
+records the switch.
 
 OpenCode sends model requests directly to OpenAI with a delegated **Sign in with ChatGPT** access token. The
 wrapper checks plan permission, audience and expiry. It keeps the bearer out of the inherited MCP environment.
