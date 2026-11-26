@@ -49,6 +49,9 @@ pub struct CallResult {
     /// the list ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub more: Option<HashMap<String, String>>,
+    /// The origin of the HTTP response that answered this call, when it was observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_origin: Option<String>,
     /// Whether the call opened the node's browser at all (a heal, a walled step or a signing page). The measure the
     /// browserless work is judged by: a warm route should answer with this false.
     #[serde(default)]
@@ -600,6 +603,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // What the site answered that says it drifted, where the call learns the route again rather than heal it.
     let mut drifted: Option<String> = None;
     let mut rendered_links = Vec::new();
+    let mut answer_origin = None;
     let (answer, ledger): (Result<serde_json::Value, (String, String)>, unbrowse_learn::Ledger) = if route.socket.is_some() {
         let called = crate::socket::call(&mut route, &values, who);
         // A socket that had to be found again was found by the node's browser opening the route's page.
@@ -736,6 +740,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         let answered_by = plain_answered.as_mut().unwrap_or(&mut client);
         rendered_links = answered_by.take_rendered_links();
+        answer_origin = answered_by.take_answer_origin();
         if route.body.is_some() && calls_the_body() {
             eprintln!("   [call] {}: ran {}", route.id, if answered_by.ran_body() { "the body it was learned as by example" } else { "its graph, the body beside it" });
         }
@@ -936,7 +941,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
     }
     let variant = variant.filter(|_| !ok);
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, browser: browser_used, fell_back, unheld, learned_again: None, records, whole: whole_answer })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, answer_origin: if ok { answer_origin } else { None }, browser: browser_used, fell_back, unheld, learned_again: None, records, whole: whole_answer })
 }
 
 /// What the owner is asked before a route that came from another node runs: a write of it sends a value an earlier step
@@ -2289,7 +2294,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new(), unheld: None, learned_again: None, records: None, whole: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, answer_origin: None, browser: false, fell_back: Vec::new(), unheld: None, learned_again: None, records: None, whole: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);

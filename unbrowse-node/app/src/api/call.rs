@@ -737,6 +737,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     if let Some(more) = &r.more {
         out["more"] = json!(more);
     }
+    if let Some(origin) = &r.answer_origin {
+        out["answer_origin"] = json!(origin);
+    }
     // Where the route's records were seen, how many this answer holds there, read on the answer whole
     // (`run::records_where_seen`): null for an answer without that place. A caller judging the answer reads this,
     // never the place in `data`, which holds only the fields the reply chose and may be cut.

@@ -43,7 +43,7 @@ SCHEMA = """
         observation_id INTEGER PRIMARY KEY REFERENCES observations(id) ON DELETE CASCADE,
         pointers TEXT NOT NULL, partial INTEGER NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS response_origins (
+    CREATE TABLE IF NOT EXISTS answer_origins (
         observation_id INTEGER PRIMARY KEY REFERENCES observations(id) ON DELETE CASCADE,
         origin TEXT NOT NULL
     );
@@ -118,8 +118,16 @@ def select(value, path):
     return value
 
 
-def source_for(source, secret_inputs=()):
+def source_for(source, input_flags=None):
     require(isinstance(source, dict), "source must contain the URL and goal used for unbrowse_do")
+    input_flags = input_flags or {}
+    secret_inputs = {key.casefold() for key, secret in input_flags.items() if secret}
+
+    def check_input(key):
+        require(key.casefold() not in secret_inputs, "the route marks an input as secret")
+        require(not secret_inputs or key in input_flags,
+                "an argument could be an alias for a secret input; use the route's named nonsecret inputs")
+
     url = short_text(source.get("url"), "source URL", 2048)
     parsed = urlsplit(url)
     host = parsed.hostname or ""
@@ -127,14 +135,14 @@ def source_for(source, secret_inputs=()):
             and parsed.username is None and not parsed.fragment and "\\" not in url,
             "use an HTTPS source URL without user information or a fragment")
     for key, value in parse_qsl(parsed.query, keep_blank_values=True):
-        require(key.casefold() not in secret_inputs, "the route marks an input as secret")
+        check_input(key)
         require(not sensitive_name(key), "source URL contains a credential parameter")
         clean_value(value)
     goal = short_text(source.get("goal"), "source goal")
     inputs = source.get("inputs", {})
     require(isinstance(inputs, dict) and len(inputs) <= MAX_FIELDS, "invalid source inputs")
     for key, value in inputs.items():
-        require(key.casefold() not in secret_inputs, "the route marks an input as secret")
+        check_input(key)
         require(not sensitive_name(key) and isinstance(value, str), "only nonsecret string inputs may be kept")
         clean_value(value)
 
@@ -146,23 +154,28 @@ def source_for(source, secret_inputs=()):
     return {"url": url, "goal": goal, "inputs": inputs, "fields": source_fields}
 
 
-def secret_input_names(route):
-    inputs = route.get("inputs", [])
-    require(isinstance(inputs, list) and all(isinstance(item, dict) and isinstance(item.get("name"), str)
+def input_flags_for(*routes):
+    flags = {}
+    for route in routes:
+        inputs = route.get("inputs", [])
+        require(isinstance(inputs, list) and all(isinstance(item, dict) and isinstance(item.get("name"), str)
                                             and type(item.get("secret")) is bool for item in inputs),
-            "invalid route input metadata")
-    return {item["name"].casefold() for item in inputs if item["secret"]}
+                "invalid route input metadata")
+        for item in inputs:
+            key = item["name"]
+            flags[key] = flags.get(key, False) or item["secret"]
+    return flags
 
 
-def inspected_origin(inspection, site):
-    steps = inspection.get("steps")
-    require(isinstance(steps, list) and steps and isinstance(steps[-1], dict), "expected the route's inspected steps")
-    url = short_text(steps[-1].get("url"), "answering step URL", 16384)
-    endpoint = urlsplit(url)
+def answer_origin(value):
+    if value is None:
+        return None
+    endpoint = urlsplit(short_text(value, "answer origin", 2048))
+    if endpoint.scheme != "https":
+        return None
     port = endpoint.port
-    require(endpoint.scheme == "https" and endpoint.hostname == site.strip("[]") and endpoint.username is None
-            and not any(char in endpoint.netloc for char in "{}%\\") and (port is None or port > 0),
-            "expected a fixed HTTPS origin for the answering step")
+    require(endpoint.hostname and endpoint.username is None and not endpoint.query and not endpoint.fragment
+            and endpoint.path in ("", "/") and (port is None or port > 0), "invalid HTTPS answer origin")
     host = f"[{endpoint.hostname}]" if ":" in endpoint.hostname else endpoint.hostname
     return f"https://{host}" if port in (None, 443) else f"https://{host}:{port}"
 
@@ -196,12 +209,9 @@ def binding_for(request, reply):
     require(route.get("write") is False and not route.get("also_sends")
             and not result.get("also_sends"), "expected a read route")
     site = short_text(route.get("site"), "route site", 253).lower()
-    secret_inputs = secret_input_names(route)
-    api_origin = None
-    if inspected_route is not None:
-        secret_inputs.update(secret_input_names(inspected_route))
-        api_origin = inspected_origin(inspection, site)
-    source = source_for(request.get("source"), secret_inputs)
+    input_flags = input_flags_for(route) if inspected_route is None else input_flags_for(route, inspected_route)
+    source = source_for(request.get("source"), input_flags)
+    api_origin = answer_origin(result.get("answer_origin"))
     fields = request.get("fields")
     rows = request.get("rows", "")
     key = request.get("key")
@@ -266,7 +276,7 @@ def observation(db, identifier):
         SELECT o.id, o.view, o.recorded_at, o.records, v.label, v.binding, r.pointers, r.partial, a.origin
         FROM observations o JOIN views v USING (view)
         LEFT JOIN response_locations r ON r.observation_id = o.id
-        LEFT JOIN response_origins a ON a.observation_id = o.id WHERE o.id = ?
+        LEFT JOIN answer_origins a ON a.observation_id = o.id WHERE o.id = ?
     """, (identifier,)).fetchone()
     require(item is not None, "observation unavailable")
     locations = json.loads(item["pointers"]) if item["pointers"] is not None else {}
@@ -292,7 +302,7 @@ def remember(db, request):
             "supply expected as null for a new view or its current observation ID")
     binding, result, api_origin = binding_for(request, request["reply"])
     records, locations = project(result["data"], binding)
-    partial = bool(result.get("more"))
+    partial = bool(result.get("more") or (binding["key"] is not None and result.get("browser") is True))
     now = datetime.now(timezone.utc).isoformat()
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -308,7 +318,7 @@ def remember(db, request):
                     "view binding changed; use a new view for another route, input set or projection")
             before = json.loads(db.execute("SELECT records FROM observations WHERE id = ?", (expected,)).fetchone()[0])
             previous = db.execute("""
-                SELECT partial, origin FROM response_locations LEFT JOIN response_origins USING (observation_id)
+                SELECT partial, origin FROM response_locations LEFT JOIN answer_origins USING (observation_id)
                 WHERE observation_id = ?
             """, (expected,)).fetchone()
             if previous is not None and previous["origin"] is not None:
@@ -324,7 +334,7 @@ def remember(db, request):
         ).lastrowid
         db.execute("INSERT INTO response_locations VALUES (?, ?, ?)", (identifier, encoded(locations), partial))
         if api_origin is not None:
-            db.execute("INSERT INTO response_origins VALUES (?, ?)", (identifier, api_origin))
+            db.execute("INSERT INTO answer_origins VALUES (?, ?)", (identifier, api_origin))
         db.execute("UPDATE views SET head = ?, checked_at = ? WHERE view = ?", (identifier, now, view))
         db.execute("DELETE FROM recall WHERE view = ?", (view,))
         parts = [view, binding["site"], binding["source"]["goal"]]

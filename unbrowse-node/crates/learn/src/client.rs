@@ -71,6 +71,8 @@ pub struct RouteClient {
     made: crate::rung::Made,
     /// Rendered links collected for the caller's reply when it requests them. None keeps a replay's state on its own.
     rendered_links: Option<Vec<Value>>,
+    /// The origin of the response that answered the call, after redirects. No path or query is retained here.
+    answer_origin: Option<String>,
     /// What the call fell back on, and why, in the order it happened: the sandbox skipped, a step the browser ran, the
     /// page walked again. A fallback that still answers is otherwise silent, and a route that only ever answers through
     /// one looks healthy. The caller hands these back with the answer.
@@ -150,7 +152,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, plain_sign_in: None, clearers: Vec::new(), body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, borrowed: HashMap::new(), cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), rendered_links: None, fell_back: Default::default(), unheld: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, learn_again: false, drifted: None, heal_held: false, #[cfg(test)] wire: None }
+        Self { cdp: None, frames: None, sign_in: None, plain_sign_in: None, clearers: Vec::new(), body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, borrowed: HashMap::new(), cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), rendered_links: None, answer_origin: None, fell_back: Default::default(), unheld: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, learn_again: false, drifted: None, heal_held: false, #[cfg(test)] wire: None }
     }
 
     /// Keep links from markup that answered with embedded state for the agent's reply.
@@ -1208,6 +1210,7 @@ impl RouteClient {
     /// Calls the route, and says what the call did to the site whether or not it answered: a write that may have
     /// reached the site is never sent twice, and the ledger is how the caller learns it must check before retrying.
     pub fn call_with_ledger(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
+        self.answer_origin = None;
         if let Some(links) = &mut self.rendered_links {
             links.clear();
         }
@@ -1589,6 +1592,8 @@ impl RouteClient {
             Err(e) => return (Err(e), ledger),
         };
         self.made.answered(run.rungs.clone());
+        let origin = matches!(run.target.url.scheme(), "http" | "https")
+            .then(|| run.target.url.origin().ascii_serialization());
         // A reply the site's own code unpacks was turned into its answer by the replay (`replay::run`), which counts the
         // decoder's rung on the answer's step: the target here is already what the page read.
         let body = run.target.response_body.as_deref().unwrap_or_default();
@@ -1623,11 +1628,13 @@ impl RouteClient {
             if let Some(links) = self.rendered_links.as_mut().filter(|_| !read && answer.is_object() && answer.get("links").is_none()) {
                 *links = crate::page::rendered_links(body, &run.target.url);
             }
+            self.answer_origin = origin;
             return (Ok(answer), ledger);
         }
         // Its data, or a target that serves its data as text (a feed, XML, Markdown, plain text): the one reading of a
         // reply as the call's answer (`answer::data_of`), which a walk's record of the same call is read by too.
         if let Some(v) = crate::answer::data_of(&run.target, like) {
+            self.answer_origin = origin;
             return (Ok(v), ledger);
         }
         let answer = serde_json::from_str(body).map_err(|_| {
@@ -1637,7 +1644,14 @@ impl RouteClient {
                 got: Value::String(body.chars().take(120).collect()),
             }
         });
+        if answer.is_ok() {
+            self.answer_origin = origin;
+        }
         (answer, ledger)
+    }
+
+    pub fn take_answer_origin(&mut self) -> Option<String> {
+        self.answer_origin.take()
     }
 }
 
@@ -7317,6 +7331,23 @@ mod client_state_tests {
     }
 
     const HOLD: &str = "<html><head><title>One moment</title></head><body><p>please wait</p></body></html>";
+
+    #[test]
+    fn an_answer_origin_names_where_the_response_landed() {
+        struct Redirected;
+        impl Answer for Redirected {
+            fn answer(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let mut reply = Reply(200, "application/json", r#"{"items":[1]}"#).answer(req)?;
+                reply.url.set_port(Some(9443)).unwrap();
+                reply.url.set_query(Some("lookup=not-part-of-the-origin"));
+                Ok(reply)
+            }
+        }
+        let mut client = search_route(None);
+        client.wire = Some(|| Box::new(Redirected));
+        assert_eq!(client.call(&HashMap::new()).unwrap()["items"][0], 1);
+        assert_eq!(client.take_answer_origin().as_deref(), Some("https://shop.example.com:9443"));
+    }
 
     /// A reply that is neither data nor a page is a shape the route did not learn, and the call says what the site sent.
     #[test]

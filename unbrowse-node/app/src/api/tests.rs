@@ -4844,12 +4844,14 @@ fn a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands() {
     }).unwrap().expect("the learned route");
     crate::learn::sighted::called(&route, &HashMap::new(), Some(&serde_json::from_str(body("kettle")).unwrap()), true, 40, 0);
     let next = format!("http://127.0.0.1:{port}/api/items?q=teapot");
-    let ask = DoBody { goal: "search the items".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let ask = DoBody { goal: "search the items".into(), url: next, inputs: HashMap::from([("warehouse".into(), "east".into())]), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, ask)).await.expect("answered") }).unwrap();
     assert_eq!(r["how"], "called", "{r}");
     assert_eq!(r["route"]["verdict"], "agreed", "{r}");
     assert!(r["result"]["data"].to_string().contains("teapot item number 2"), "{r}");
     assert_eq!(r["result"]["more"], json!({ "cursor": "page-two" }), "the confirmed call keeps its continuation: {r}");
+    assert_eq!(r["result"]["ignored_inputs"], json!(["warehouse"]), "the confirmed call says which filter it ignored: {r}");
+    assert_eq!(r["result"]["answer_origin"], format!("http://127.0.0.1:{port}"));
     let stood = store::load_route(&route.id).expect("the route stands");
     assert!(!stood.provisional && stood.heard.said_back.as_deref() == Some("teapot") && stood.heard.records_at.as_deref() == Some("results"), "{:?}", stood.heard);
     let _ = std::fs::remove_dir_all(&home);

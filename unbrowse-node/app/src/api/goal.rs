@@ -175,8 +175,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                             if let Some(notes) = r.get("notes") {
                                 out["notes"] = notes.clone();
                             }
-                            if let Some(more) = r.get("more") {
-                                out["result"]["more"] = more.clone();
+                            for field in ["more", "answer_origin", "ignored_inputs", "inputs"] {
+                                if let Some(value) = r.get(field) {
+                                    out["result"][field] = value.clone();
+                                }
                             }
                             return Ok(out);
                         }

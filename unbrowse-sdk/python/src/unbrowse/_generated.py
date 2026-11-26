@@ -269,6 +269,8 @@ class _CallResultRequired(TypedDict):
 
 class CallResult(_CallResultRequired, total=False):
     fields: Optional[Fields]
+    answer_origin: str
+    """Origin of the HTTP response that answered the call, after redirects, when observed."""
     ignored_inputs: List[str]
     inputs: List[str]
     also_sends: List[RouteStep]
