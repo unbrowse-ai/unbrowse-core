@@ -221,10 +221,15 @@ impl Exchange {
     /// The same, for a page that embeds several JSON blobs: the one shaped `like` (a route's recorded answer), read as
     /// the route was learned (`embedded_json_like`).
     pub fn json_body_like(&self, like: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+        self.json_body_with_source(like).map(|(value, _)| value)
+    }
+
+    /// The parsed value and whether it came from the body's own JSON.
+    pub(crate) fn json_body_with_source(&self, like: Option<&serde_json::Value>) -> Option<(serde_json::Value, bool)> {
         if let Some(v) = self.own_json() {
-            return Some(v);
+            return Some((v, true));
         }
-        embedded_json_value_like(self.response_body.as_deref()?, like)
+        embedded_json_value_like(self.response_body.as_deref()?, like).map(|value| (value, false))
     }
 
     /// The answer's own JSON, however the site wrapped it: the body itself, the body inside the name its address

@@ -399,10 +399,14 @@ fn markup_text(inner: &str) -> String {
 /// reads the record here too, so the two are compared by what each said, never by two readings of it. None for a
 /// reply that reads as neither.
 pub fn data_of(e: &Exchange, like: Option<&Value>) -> Option<Value> {
-    if let Some(v) = e.json_body_like(like) {
-        return Some(v);
-    }
-    text_answer(e.response_header("content-type").unwrap_or(&e.response_mime), e.response_body.as_deref().unwrap_or_default())
+    data_with_source(e, like).map(|(value, _)| value)
+}
+
+pub(crate) fn data_with_source(e: &Exchange, like: Option<&Value>) -> Option<(Value, bool)> {
+    e.json_body_with_source(like).or_else(|| {
+        text_answer(e.response_header("content-type").unwrap_or(&e.response_mime), e.response_body.as_deref().unwrap_or_default())
+            .map(|value| (value, false))
+    })
 }
 
 /// Whether an answer lists nothing: the site answered and has nothing for the value. A page read as the answer
@@ -412,6 +416,12 @@ pub fn data_of(e: &Exchange, like: Option<&Value>) -> Option<Value> {
 /// of an empty answer: the agent's outcome (`answered_empty`) and a confirming browse (`learn::confirm`) both ask it.
 pub fn lists_nothing(data: &Value, asked: &[&str]) -> bool {
     lists_nothing_beside(data, asked, None)
+}
+
+/// Whether a results object declares that it is still loading or failed.
+pub fn search_unready(object: &serde_json::Map<String, Value>) -> bool {
+    ["pending", "loading"].iter().any(|k| object.get(*k) == Some(&Value::Bool(true)))
+        || object.get("error").is_some_and(|e| !e.is_null() && e.as_bool() != Some(false))
 }
 
 /// The fields that show a page's search settled with zero results for this query. A page can carry menus, filters
@@ -457,9 +467,7 @@ pub fn empty_search_fields(data: &Value, asked: &str, witness: Option<&Value>) -
             }
         }
         let error = object.get("error");
-        let eligible = eligible
-            && !["pending", "loading"].iter().any(|k| object.get(*k) == Some(&Value::Bool(true)))
-            && error.is_none_or(|e| e.is_null() || e.as_bool() == Some(false));
+        let eligible = eligible && !search_unready(object);
         if evidence.is_none() && eligible && !results.is_empty() {
             let complete = ["pending", "loading"].into_iter().find(|k| object.get(*k) == Some(&Value::Bool(false)));
             if let Some(complete) = complete {

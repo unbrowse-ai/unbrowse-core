@@ -3626,7 +3626,7 @@ fn a_browserless_page_replay_preserves_its_explicit_empty_search_evidence() {
     let reply = serde_json::json!({"ok":true,"browser":false,"ms":4250,"data":{"chrome":{"theme":"light"}}});
     let reason = Some(super::goal::LACKS_THE_GOAL);
     let fields = ["chrome.theme".into()];
-    let answered = super::goal::empty_page_reply(&reply, &route, &ask, &data, &fields, reason).expect("the page completed an empty search");
+    let answered = super::goal::empty_page_reply(&reply, &route, &ask, Some(&data.clone().into()), &fields, reason).expect("the page completed an empty search");
     assert_eq!(answered["outcome"], "answered_empty");
     assert_eq!(answered["how"], "called");
     assert_eq!(answered["result"]["browser"], false);
@@ -3637,10 +3637,10 @@ fn a_browserless_page_replay_preserves_its_explicit_empty_search_evidence() {
 
     let mut side_call = route.clone();
     side_call.graph.steps[0].url = "https://shop.example/api/featured?k={k}".into();
-    assert!(super::goal::empty_page_reply(&reply, &side_call, &ask, &data, &fields, reason).is_none());
+    assert!(super::goal::empty_page_reply(&reply, &side_call, &ask, Some(&data.clone().into()), &fields, reason).is_none());
     let mut browsed = reply.clone();
     browsed["browser"] = serde_json::json!(true);
-    let completed = super::goal::empty_page_reply(&browsed, &route, &ask, &data, &fields, reason).unwrap();
+    let completed = super::goal::empty_page_reply(&browsed, &route, &ask, Some(&data.clone().into()), &fields, reason).unwrap();
     assert_eq!(completed["result"]["browser"], true);
     assert_eq!(completed["result"]["records"], 0);
 }
@@ -5383,16 +5383,16 @@ fn an_empty_document_reply_uses_the_exact_page_and_keeps_owner_values_private() 
     let r = json!({"ok":true,"browser":false,"records":0,"data":{"recent":"{q}"}});
     let data = json!({"search":{"query":"desk","listingCards":[],"resultCount":0,"pending":false},"recent":private});
     let fields = vec!["recent".into()];
-    let reply = goal::empty_page_reply(&r, &route, &ask, &data, &fields, Some(goal::MISSING_RECORDS)).unwrap();
+    let reply = goal::empty_page_reply(&r, &route, &ask, Some(&data.clone().into()), &fields, Some(goal::MISSING_RECORDS)).unwrap();
     assert_eq!(reply["result"]["data"]["recent"], "{q}");
     route.heard.document_records = false;
     let partial = json!({"search":{"query":"desk","pending":true},
         "catalog":{"query":"desk","listingCards":[],"resultCount":0,"pending":false}});
-    assert!(goal::empty_page_reply(&r, &route, &ask, &partial, &fields, Some(goal::MISSING_RECORDS)).is_none(),
+    assert!(goal::empty_page_reply(&r, &route, &ask, Some(&partial.into()), &fields, Some(goal::MISSING_RECORDS)).is_none(),
         "a legacy recorded list still has to supply its own evidence");
     route.heard.document_records = true;
     route.graph.steps[0].url = format!("http://127.0.0.1:{port}/Find?q={{q}}");
-    assert!(goal::empty_page_reply(&r, &route, &ask, &data, &fields, Some(goal::MISSING_RECORDS)).is_none());
+    assert!(goal::empty_page_reply(&r, &route, &ask, Some(&data.clone().into()), &fields, Some(goal::MISSING_RECORDS)).is_none());
     route.graph.steps[0].url = format!("http://127.0.0.1:{port}/%66ind?q={{q}}");
     assert!(goal::calls_the_page_itself(&route, &root));
     route.graph.steps[0].url = format!("http://127.0.0.1:{port}/find//items?q={{q}}");
@@ -5459,6 +5459,13 @@ fn a_direct_document_call_preserves_the_learned_querys_completed_empty_result() 
     assert_eq!(empty_api["ok"], true, "an API can return an empty list: {empty_api}");
     assert_eq!(empty_api["records"], 0);
     assert_eq!(empty_api["data"]["results"], json!([]));
+    let empty_api_goal = rt.block_on(goal::do_goal_said(&node, &agent, DoBody {
+        goal: search.what.clone(), url: format!("http://127.0.0.1:{port}/find?q=chairs"), browser: "never".into(),
+        inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: false, budget_usdc: None,
+    })).unwrap();
+    assert_eq!(empty_api_goal["outcome"], "answered_empty", "{empty_api_goal}");
+    assert_eq!(empty_api_goal["result"]["browser"], false);
+    assert_eq!(empty_api_goal["result"]["data"]["results"], json!([]));
 
     let (missing_port, _) = hearing_site(json!({"metadata":"request received"}).to_string());
     let mut missing = search.clone();
@@ -5524,6 +5531,79 @@ fn recent_searches_do_not_make_the_observed_result_list_stale() {
     let direct = rt.block_on(call::with_the_browser_shut(true, call::do_call_when_settled(
         &node, &agent, route.id, given, fields))).unwrap();
     assert_eq!(direct["outcome_from"], "call.answers_the_walk", "{direct}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn an_unchanged_query_label_cannot_name_a_different_filter_with_the_same_default() {
+    let mut route = a_lamps_route_on("same-defaults", 1);
+    route.heard.records_at = Some("results".into());
+    let mut filter = route.inputs[0].clone();
+    filter.name = "brand".into();
+    route.inputs[0].default = Some("apple".into());
+    filter.default = Some("apple".into());
+    route.inputs.push(filter);
+    let reply = json!({"query":"apple", "results":[{"name":"Samsung charger","brand":"Samsung"}]});
+    let filtered = HashMap::from([("brand".into(), "samsung".into())]);
+    assert!(!goal::replay_answers_the_walk(&route, &filtered, &reply, &reply));
+
+    let prior_rows = json!({"query":"apple", "results":[{"name":"Apple charger","brand":"Apple"}]});
+    assert!(goal::replay_answers_the_walk(&route, &filtered, &prior_rows, &prior_rows));
+    route.inputs.pop();
+    let query_changed = HashMap::from([("q".into(), "samsung".into())]);
+    assert!(goal::replay_answers_the_walk(&route, &query_changed, &reply, &reply), "an unambiguous old label is evidence");
+}
+
+#[test]
+fn unready_documents_and_pending_apis_cannot_certify_an_empty_replay() {
+    let (home, rt, node, agent, _) = node_and_site("unready-empty-replay", vec![(200, "{}")]);
+    let shell = r#"<html><head><title>Search</title><script type="application/json">{"results":[]}</script></head><body>Finding matches</body></html>"#;
+    let fragment = r#"<script type="application/json">{"results":[]}</script>"#;
+    let pending = r#"{"results":[],"pending":true}"#;
+    let nested_pending = r#"{"loading":true,"search":{"results":[]}}"#;
+    for (id, body, place) in [
+        ("legacy-document", shell, "results"),
+        ("legacy-document-no-input", shell, "results"),
+        ("legacy-script-fragment", fragment, "results"),
+        ("pending-api", pending, "results"),
+        ("pending-side-api", pending, "results"),
+        ("pending-ancestor", nested_pending, "search/results"),
+    ] {
+        let (port, _) = hearing_site(body.to_string());
+        let mut route = a_lamps_route_on(id, port);
+        route.root = format!("http://127.0.0.1:{port}/find?q=lamps");
+        route.graph.steps[0].url = format!("http://127.0.0.1:{port}/find?q={{q}}");
+        route.heard.records_at = Some(place.into());
+        if id.starts_with("legacy-") {
+            route.graph.visited.push(0);
+            route.graph.steps[0].response_shape = Some(json!({"results":[]}));
+        }
+        if id == "pending-side-api" {
+            route.graph.steps[0].url = format!("http://127.0.0.1:{port}/api/results?q={{q}}");
+        }
+        let (url, inputs) = if id == "legacy-document-no-input" {
+            route.root = format!("http://127.0.0.1:{port}/find");
+            route.graph.steps[0].url = route.root.clone();
+            route.graph.steps[0].fields.clear();
+            route.inputs.clear();
+            (route.root.clone(), HashMap::new())
+        } else {
+            (format!("http://127.0.0.1:{port}/find?q=chairs"), HashMap::from([("q".into(), "chairs".into())]))
+        };
+        store::save_route(&route).unwrap();
+        let direct = rt.block_on(call::with_the_browser_shut(true, call::do_call_when_settled(
+            &node, &agent, route.id.clone(), inputs, vec![],
+        ))).unwrap();
+        assert_eq!(direct["ok"], false, "{id}: {direct}");
+        assert_eq!(direct["error"], goal::MISSING_RECORDS, "{id}: {direct}");
+        if id == "pending-side-api" {
+            continue;
+        }
+        let ask = DoBody { goal: route.what.clone(), url, browser: "never".into(),
+            inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: false, budget_usdc: None };
+        let failure = rt.block_on(goal::do_goal_said(&node, &agent, ask)).expect_err(id);
+        assert!(failure.error.contains(goal::MISSING_RECORDS), "{failure:?}");
+    }
     let _ = std::fs::remove_dir_all(&home);
 }
 

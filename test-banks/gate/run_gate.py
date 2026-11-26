@@ -47,7 +47,7 @@ Outcomes, one per task:
   infra               the MCP server never connected, the judge gave no verdict, or the answer was not the node's
                       (fail_reason "off_node": a tool other than the node's ran, or it answered with no call to
                       the node): rerun, never scored
-needed_hands (a flag): an unbrowse_do reply in the trace said the page needs clicks or typing (how: browse).
+needed_hands (a flag): the task requires an authenticated interaction, or an unbrowse_do reply said the page needs clicks or typing.
 node_peak_rss_mb: with --node-pid-file, the most the node held while the task ran (sampled every --rss-every seconds;
   tasks run side by side share the node, so each records the node's peak over its own run). A node over --rss-cap-mb
   (2.5 GB: a node walking sites stays under it, UNB-208 B11) is killed, and no task starts after it.
@@ -378,7 +378,6 @@ def read_verdict(lines):
     verdict = last_json(final)
     if not isinstance(verdict, dict) or not isinstance(verdict.get("meets_check"), bool):
         return None, meta
-    verdict.setdefault("finished", True)
     return verdict, meta
 
 
@@ -386,8 +385,10 @@ def first_outcome(res):
     """The outcome the client's run alone settles, or None when the answer goes to the judge."""
     ans, calls = res.get("answer"), res.get("trace") or []
     unb = [c for c in calls if c["tool"].startswith("mcp__unbrowse")]
-    res["needed_hands"] = any(c["tool"].endswith("unbrowse_do") and (c.get("said") or reply_says(c.get("result") or ""))["hands"]
-                              for c in unb)
+    res["needed_hands"] = res.get("phase") == "authed" or any(
+        c["tool"].endswith("unbrowse_do") and (c.get("said") or reply_says(c.get("result") or ""))["hands"]
+        for c in unb
+    )
     res["browsed"] = any(c["tool"].endswith("unbrowse_browse") for c in unb)
     if res.get("phase") == "warm":
         res["warm_browser"] = warm_browser(unb)
@@ -426,6 +427,8 @@ def judged_outcome(res, verdict, meta):
         return "infra"
     if not verdict["meets_check"]:
         return "confidently_wrong"
+    if res.get("phase") == "authed" and verdict.get("finished") is not True:
+        return "unfinished"
     if res["needed_hands"] and not verdict.get("finished", True):
         return "unfinished"
     # A warm ask the route did not answer is a failure whatever it answered (Lewis, 25 Nov 2026: "needs the browser =
@@ -718,9 +721,22 @@ def cmd_browser_verdict(args):
     if not os.path.isdir(args.dir):
         print("REFUSE task bank: missing the browser launch counts for the slice")
         return 1
-    for folder in _folders(args.dir):
-        if not folder.endswith("/warm"):
+    results = load_results(args.results)
+    paired = {r["after"] for r in results.values() if r.get("phase") == "warm" and r.get("after")}
+    for task_id in sorted(paired):
+        cold = results.get(task_id, {})
+        if cold.get("outcome") != "right":
             continue
+        count = cold.get("chrome_launches")
+        print(f"{task_id} cold Chrome launches: {count if count is not None else 'missing'}")
+        if count != 1:
+            print(f"REFUSE task bank: expected one cold Chrome launch for {task_id}")
+            status = 1
+    warm_folders = [folder for folder in _folders(args.dir) if folder.endswith("/warm")]
+    if paired and not warm_folders:
+        print("REFUSE task bank: missing the warm Chrome launch counts for the slice")
+        return 1
+    for folder in warm_folders:
         count = _chrome_launches(os.path.join(args.dir, folder, "chrome-launches.txt"))
         round_name = folder.removesuffix("/warm")
         print(f"{round_name} warm Chrome launches: {count if count is not None else 'missing'}")
@@ -998,8 +1014,9 @@ def main(argv=None):
     co.add_argument("--dir", required=True)
     co.add_argument("--out", required=True)
     co.add_argument("--require-cold-browser", action="store_true", help="read per-task Chrome launch counts for paired cold asks")
-    browser = sub.add_parser("browser-verdict", help="check the slice's recorded warm Chrome launches")
+    browser = sub.add_parser("browser-verdict", help="check the slice's paired cold and warm Chrome launch counts")
     browser.add_argument("--dir", required=True)
+    browser.add_argument("--results", required=True)
     left = sub.add_parser("left", help="how many tasks are not run yet (or only into infrastructure trouble)")
     left.add_argument("--out", required=True)
     left.add_argument("--slice")

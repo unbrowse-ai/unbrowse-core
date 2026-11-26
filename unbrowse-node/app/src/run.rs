@@ -600,6 +600,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // What the site answered that says it drifted, where the call learns the route again rather than heal it.
     let mut drifted: Option<String> = None;
     let mut rendered_links = Vec::new();
+    let mut answered_with_data = false;
     let (answer, ledger): (Result<serde_json::Value, (String, String)>, unbrowse_learn::Ledger) = if route.socket.is_some() {
         let called = crate::socket::call(&mut route, &values, who, !browser_shut());
         browser_used = called.used_browser;
@@ -741,6 +742,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         let answered_by = plain_answered.as_mut().unwrap_or(&mut client);
         rendered_links = answered_by.take_rendered_links();
+        answered_with_data = answered_by.answered_with_data();
         if route.body.is_some() && calls_the_body() {
             eprintln!("   [call] {}: ran {}", route.id, if answered_by.ran_body() { "the body it was learned as by example" } else { "its graph, the body beside it" });
         }
@@ -829,7 +831,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                 (!unbrowse_learn::answer::lists_nothing(&v, &asked))
                     .then(|| scrub.json(serde_json::Value::Array(rendered_links)))
             };
-            whole_answer = Some(std::sync::Arc::new(WholeAnswer { data: v.clone(), rendered_links: rendered_links.clone() }));
+            whole_answer = Some(std::sync::Arc::new(WholeAnswer {
+                data: v.clone(), rendered_links: rendered_links.clone(), answered_with_data,
+            }));
             more = next_page(&route, filled, &values, &v, &scrub);
             let v = result_record_view(&route, v, asked_for);
             // Results a call hands back drawn already, markup in a field, are read as a page is before the fields a
@@ -867,7 +871,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             } else {
                 route.fields.clone()
             };
-            let (v, s) = shown_of_read(&route, &values, WholeAnswer { data: v, rendered_links }, all, defaults, asked_for);
+            let (v, s) = shown_of_read(&route, &values, WholeAnswer { data: v, rendered_links, answered_with_data }, all, defaults, asked_for);
             let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
             shown = Some(s);
             let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
@@ -1808,7 +1812,7 @@ fn result_links_first(route: &store::Route, answer: &serde_json::Value, links: s
 /// `answer` as a reply of `route` shows it, its fields already read: its `defaults` and the fields the caller asked
 /// for (`fields::shown_for_read`). Fields an agent said are the answer come back as it said them.
 fn shown_of_read(route: &store::Route, values: &HashMap<String, String>, answer: WholeAnswer, mut all: Vec<unbrowse_learn::fields::Field>, mut defaults: Vec<String>, asked_for: &[String]) -> (serde_json::Value, unbrowse_learn::fields::Shown) {
-    let WholeAnswer { mut data, rendered_links } = answer;
+    let WholeAnswer { mut data, rendered_links, .. } = answer;
     let has_rendered_links = rendered_links.is_some();
     add_rendered_links(route, &mut data, &mut all, &mut defaults, rendered_links);
     let shown_as: Vec<String> = match route.judged.fields {
@@ -2006,19 +2010,21 @@ fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: 
 pub(crate) struct WholeAnswer {
     pub data: serde_json::Value,
     pub rendered_links: Option<serde_json::Value>,
+    /// The replay read native data. Embedded markup can expose the same JSON fields without settling its results.
+    pub answered_with_data: bool,
 }
 
 impl WholeAnswer {
     pub(crate) fn from_walk(route: &store::Route, data: serde_json::Value, links: Vec<serde_json::Value>) -> Self {
         let scrub = Scrub::of_route(route, Vec::new());
         let rendered_links = (!links.is_empty()).then(|| scrub.json(serde_json::Value::Array(links)));
-        Self { data: scrub.json(data), rendered_links }
+        Self { data: scrub.json(data), rendered_links, answered_with_data: false }
     }
 }
 
 impl From<serde_json::Value> for WholeAnswer {
     fn from(data: serde_json::Value) -> Self {
-        Self { data, rendered_links: None }
+        Self { data, rendered_links: None, answered_with_data: false }
     }
 }
 
@@ -3031,7 +3037,7 @@ mod tests {
         route.stats.fields_rule = 8;
         store::save_route(&route).unwrap();
 
-        let reply = as_a_reply(&route, &HashMap::new(), &[], WholeAnswer { data, rendered_links: None }, 0, false);
+        let reply = as_a_reply(&route, &HashMap::new(), &[], data.into(), 0, false);
         assert_eq!(reply["data"]["tag"], "2.34.2", "{reply}");
         let actual = call("release", &HashMap::new(), "You").unwrap();
         assert_eq!(actual.data.unwrap()["tag"], "2.34.2");
