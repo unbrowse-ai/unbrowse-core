@@ -4305,7 +4305,7 @@ fn page_shown<'e>(pages: impl IntoIterator<Item = &'e Exchange>, url: &str, read
 /// host is a door, so the asked site stays.
 fn walked_site<'e>(exchanges: impl IntoIterator<Item = &'e Exchange>, host: &str) -> String {
     let asked = site_of(host);
-    let landed = exchanges.into_iter().filter(|e| e.is_main_document() && matches!(e.url.scheme(), "http" | "https")).last();
+    let landed = exchanges.into_iter().filter(|e| e.is_main_document() && e.has_final_http_response() && matches!(e.url.scheme(), "http" | "https")).last();
     let Some(e) = landed.filter(|e| (200..300).contains(&e.status)) else { return asked };
     let there = e.url.host_str().unwrap_or_default();
     let body = e.response_body.as_deref().unwrap_or_default();
@@ -4562,16 +4562,21 @@ fn not_the_page(trace: &Trace, url: &str) -> Option<String> {
     page_gone(trace).or_else(|| page_detoured(trace, url)).or_else(|| page_turned_away(trace, url))
 }
 
-/// The walk's main documents, as the browser loaded them: the redirects on the way are not pages.
-fn main_pages(trace: &Trace) -> Vec<&Exchange> {
-    trace.exchanges.iter().filter(|e| e.is_main_document() && matches!(e.url.scheme(), "http" | "https") && !(300..400).contains(&e.status)).collect()
+fn main_document_requests(trace: &Trace) -> impl DoubleEndedIterator<Item = &Exchange> {
+    trace.exchanges.iter().filter(|e| e.is_main_document() && matches!(e.url.scheme(), "http" | "https"))
+}
+
+/// A main document can only replace the page once the browser has received a final HTTP response.
+/// The capture uses status 0 when the request received no response. Redirects lead to another document.
+fn main_pages(trace: &Trace) -> impl DoubleEndedIterator<Item = &Exchange> {
+    main_document_requests(trace).filter(|e| e.has_final_http_response() && !(300..400).contains(&e.status))
 }
 
 /// What the site said when it answered that the page isn't there and never went on to serve one.
 fn page_gone(trace: &Trace) -> Option<String> {
-    let pages = main_pages(trace);
-    let first = pages.first()?;
-    if !matches!(first.status, 404 | 410) || pages.iter().any(|e| (200..300).contains(&e.status)) {
+    let mut pages = main_pages(trace);
+    let first = pages.next()?;
+    if !matches!(first.status, 404 | 410) || pages.any(|e| (200..300).contains(&e.status)) {
         return None;
     }
     let said = unbrowse_learn::answer::site_said(first.response_body.as_deref().unwrap_or_default());
@@ -4582,8 +4587,7 @@ fn page_gone(trace: &Trace) -> Option<String> {
 /// from a script, so the page it ended on is the one that counts.
 fn page_detoured(trace: &Trace, url: &str) -> Option<String> {
     let asked = url::Url::parse(url).ok()?;
-    let pages = main_pages(trace);
-    let last = pages.last()?;
+    let last = main_pages(trace).next_back()?;
     if unbrowse_learn::answer::detour(&asked, &last.url) {
         return Some(format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall), so no route was kept", last.url.path()));
     }
@@ -4602,7 +4606,7 @@ fn page_turned_away(trace: &Trace, url: &str) -> Option<String> {
     if values.is_empty() {
         return None;
     }
-    let last = main_pages(trace).into_iter().rfind(|e| (200..300).contains(&e.status))?;
+    let last = main_pages(trace).rfind(|e| (200..300).contains(&e.status))?;
     let page = |u: &url::Url| format!("{}{}", u.host_str().unwrap_or_default(), u.path().trim_end_matches('/'));
     if page(&last.url) == page(&asked) || values.iter().any(|v| unbrowse_learn::trace::carries_text(last.url.as_str(), v)) {
         return None;
@@ -4636,7 +4640,7 @@ fn page_unreached(trace: &Trace, url: &str) -> Option<Unlearned> {
 /// `browse::came_to_page` gives the same landing): a check stood in the way, and nothing was asked of the site. Never
 /// a value the site has nothing for, which an agent reads as an answer and stops on.
 fn turned_to_a_check(trace: &Trace) -> Option<Unlearned> {
-    let last = main_pages(trace).into_iter().rfind(|e| (200..300).contains(&e.status))?;
+    let last = main_pages(trace).rfind(|e| (200..300).contains(&e.status))?;
     unbrowse_learn::challenge::asks_a_person(last.response_body.as_deref().unwrap_or_default(), &last.url).then(|| {
         Unlearned::Check(
             format!("the site sent the browser to {} instead of the page asked for: a check that asks for a person, so nothing was read for this value. Meet it with unbrowse_challenge, then ask again", last.url.path()),
@@ -4647,10 +4651,8 @@ fn turned_to_a_check(trace: &Trace) -> Option<Unlearned> {
 
 /// The page a walk landed on, when the site answered its address with another (a redirect): the first page it loaded.
 fn landed(trace: &Trace) -> String {
-    trace
-        .exchanges
-        .iter()
-        .find(|e| e.is_main_document() && matches!(e.url.scheme(), "http" | "https") && (200..300).contains(&e.status))
+    main_pages(trace)
+        .find(|e| (200..300).contains(&e.status))
         .map(|e| e.url.to_string())
         .unwrap_or_default()
 }
@@ -7584,7 +7586,7 @@ fn learn_from_flow(
         if let Some(why) = with_flow(session, within, |flow| {
             let (why, reason) = not_the_page(flow, &page).map(|why| (why, "the captured navigation did not reach the requested page"))
                 .or_else(|| the_pages_ask_was_refused(flow, &page, site).map(|why| (why, "the captured page's own request was refused")))?;
-            let mut statuses: Vec<_> = main_pages(flow).into_iter().rev().take(4).map(|doc| doc.status).collect();
+            let mut statuses: Vec<_> = main_document_requests(flow).rev().take(4).map(|doc| doc.status).collect();
             statuses.reverse();
             eye(Eye::Failed { walk: id.to_string(), error: format!("{reason} ({} exchanges, main document statuses {statuses:?})", flow.exchanges.len()) });
             Some(why)
@@ -11980,6 +11982,8 @@ mod tests {
         let mut room = walked("GET", "https://queue.gate.example/wait?c=stay", "<html><head><script>setTimeout(()=>location.reload(),5000)</script></head><body>Please wait</body></html>", true);
         room.main_frame = Some(true);
         assert_eq!(walked_site([&moved, &room], "www.stayhere.com"), "stayhere.com", "a waiting room is the door");
+        let unanswered = Exchange { status: 0, response_body: None, ..room };
+        assert_eq!(walked_site([&moved, &there, &unanswered], "www.stayhere.com"), "stayhere.com.sg", "an unanswered request cannot replace the page reached");
         let trace = Trace { exchanges: vec![moved, there], inputs: Vec::new() };
         let view = view_of("w", "https://www.stayhere.com/s/Bangkok/homes?adults=2", &walked_site(&trace.exchanges, "www.stayhere.com"), &trace, 0);
         assert!(view.candidates.iter().any(|c| c.index == 1 && c.page), "the page it moved to is a candidate: {:?}", view.candidates.iter().map(|c| (c.index, c.page)).collect::<Vec<_>>());
@@ -13474,6 +13478,42 @@ $(document).ready(function() {
             panic!("an unkept flow cannot share its scored candidate paths");
         };
         assert_eq!(error, "none of the scored browser calls answered the goal");
+    }
+
+    #[test]
+    fn a_main_document_request_without_a_response_does_not_replace_the_results_page() {
+        store::scratch_home("closed-flow-unanswered-navigation");
+        let page = "https://catalog.example/search?q=lamps";
+        let detour = "https://catalog.example/sign-in?return=%2Fsearch%3Fq%3Dlamps";
+        let document = |t, url: &str, status, body: Option<&str>| serde_json::json!({
+            "type":"exchange", "t":t, "tab":"one", "resourceType":"Document", "entry":{
+                "_resourceType":"Document",
+                "request":{"method":"GET", "url":url, "headers":[{"name":"Sec-Fetch-Dest","value":"document"}]},
+                "response":{"status":status, "headers":[], "content":{"mimeType":"text/html", "text":body}}
+            }
+        });
+        let rows: String = (0..6).map(|i| format!("<li><a href='/products/{i}'>Desk lamps {i}</a><span>$25.00</span></li>")).collect();
+        let body = format!("<html><head><title>Desk lamps</title></head><body><h1>Desk lamps</h1><ul>{rows}</ul></body></html>");
+        let opening = [
+            serde_json::json!({"type":"action", "t":1, "action":"navigate", "value":page}),
+            document(2, page, 202, Some("<html><body>Loading the page</body></html>")),
+            document(3, page, 200, Some(&body)),
+        ];
+        let capture = |last| {
+            let log = opening.iter().cloned().chain([last]).map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+            browsed_session(&log).unwrap()
+        };
+        let held = capture(document(4, detour, 0, None));
+        assert_eq!(held.trace.exchanges.iter().filter(|e| e.is_main_document()).map(|e| e.status).collect::<Vec<_>>(), [202, 200, 0]);
+        assert!(unbrowse_learn::answer::detour(&page.parse().unwrap(), &detour.parse().unwrap()));
+        assert_eq!(not_the_page(&held.trace, page), None);
+        let learn = learn_from_session(&held, "catalog.example", Some("list the first five lamps with name, price and link"),
+            0.0, 0.0, f64::INFINITY, "closed-flow", &no_eye, None);
+        let Ok(Outcome::Route { route, .. }) = learn else { panic!("the loaded page supplied the five results") };
+        assert_eq!(route.graph.steps.last().unwrap().url, "https://catalog.example/search?q={q}");
+
+        let sign_in = capture(document(4, detour, 200, Some("<html><body><input type='password'></body></html>")));
+        assert!(not_the_page(&sign_in.trace, page).is_some(), "a real HTTP detour still replaces the page");
     }
 
     /// A message sent by hand: the call that carries what the agent typed is the route, though it answers with

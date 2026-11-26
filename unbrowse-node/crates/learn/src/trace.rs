@@ -1139,6 +1139,11 @@ impl Exchange {
         self.main_frame != Some(false) && self.resource_type.as_deref() == Some("Document")
     }
 
+    /// The request received a final HTTP response. A capture uses zero when no response was recorded.
+    pub fn has_final_http_response(&self) -> bool {
+        self.status >= 200
+    }
+
     /// Whether the site answered with a refusal a door gives while it decides.
     pub fn is_refused(&self) -> bool {
         REFUSED.contains(&self.status)
@@ -1215,7 +1220,7 @@ impl Trace {
         let mut out = Vec::new();
         let mut held: Option<(usize, DoorWhy)> = None;
         for (i, e) in self.exchanges.iter().enumerate() {
-            if e.is_main_document() {
+            if e.is_main_document() && e.has_final_http_response() {
                 let own = e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site));
                 // Another site's document is a waiting room only when it is known to be the main frame's: in a log
                 // without frames it may be an ad's or a widget's frame.
@@ -1799,19 +1804,21 @@ mod tests {
         let walk = Trace {
             exchanges: vec![
                 doc("https://www.shop.example/lamps", 403, "<html><body>Forbidden</body></html>"),
+                Exchange { response_body: None, ..doc("https://www.shop.example/lamps", 0, "") },
                 call("https://www.shop.example/.check/ping"),
                 doc("https://wait.vendor.example/queue", 200, "<html><body>You are in line</body></html>"),
                 doc("https://www.shop.example/lamps", 202, stub),
                 call("https://www.shop.example/.check/solve"),
                 doc("https://www.shop.example/lamps", 200, page),
+                Exchange { response_body: None, ..doc("https://wait.vendor.example/queue", 0, "") },
                 call("https://www.shop.example/api/lamps"),
             ],
             inputs: vec![],
         };
         let why = walk.door_why("shop.example");
         let named: Vec<(usize, usize, &str)> = why.iter().map(|d| (d.index, d.by, d.why.name())).collect();
-        assert_eq!(named, vec![(0, 0, "refused"), (1, 0, "refused"), (2, 2, "another_site"), (3, 3, "went_past"), (4, 3, "went_past")]);
-        assert_eq!(walk.door("shop.example"), vec![0, 1, 2, 3, 4], "the door is the same stretch its reasons name");
+        assert_eq!(named, vec![(0, 0, "refused"), (1, 0, "refused"), (2, 0, "refused"), (3, 3, "another_site"), (4, 4, "went_past"), (5, 4, "went_past")]);
+        assert_eq!(walk.door("shop.example"), vec![0, 1, 2, 3, 4, 5], "the door is the same stretch its reasons name");
     }
 
     fn script(url: &str, body: &str) -> Exchange {
