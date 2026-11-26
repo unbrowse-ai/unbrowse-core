@@ -107,11 +107,13 @@ LOADS_TOOLS = answer_source.LOADS_TOOLS
 # What the node said answered an ask: a route it called (`called`), or the page learned, walked or handed over.
 HOW = re.compile(r'"how"\s*:\s*"([a-z_]+)"')
 BROWSER_USED = re.compile(r'"browser"\s*:\s*true')
+TRACE_RESULT_LIMIT = 4_000
+JUDGE_TRACE_LIMIT = 20_000
 
 
 def reply_says(text):
     """What one node reply says about how it was answered: its `how`s, whether the browser ran, whether the page needs
-    hands. Read from the whole reply, before the trace cuts it to 4000 characters: the node writes `browser` last, and
+    hands. Read from the whole reply, before the trace cuts it: the node writes `browser` last, and
     a fresh verifier of #935 (25 Nov 2026) found a 6 KB warm reply that used the browser scored right."""
     return {"how": sorted(set(HOW.findall(text))), "browser": bool(BROWSER_USED.search(text)),
             "hands": bool(HANDS.search(text))}
@@ -126,6 +128,8 @@ def warm_browser(calls):
         tool, said = c.get("tool", ""), c.get("said") or reply_says(c.get("result") or "")
         if tool.endswith("unbrowse_browse"):
             why.append("drove the page with unbrowse_browse")
+        elif tool.endswith("unbrowse_call") and said["browser"]:
+            why.append("unbrowse_call answered with browser: true")
         elif tool.endswith("unbrowse_do") and not c.get("is_error"):
             hows = said["how"]
             if any(h != "called" for h in hows):
@@ -180,6 +184,15 @@ def run_claude(cmd, timeout):
             return out.splitlines(), "timeout", True
 
 
+def trace_excerpt(text):
+    text = SECRET.sub("[REDACTED]", text)
+    if len(text) <= TRACE_RESULT_LIMIT:
+        return text
+    gap = "\n[Middle of tool reply omitted]\n"
+    keep = (TRACE_RESULT_LIMIT - len(gap)) // 2
+    return text[:keep] + gap + text[-keep:]
+
+
 def parse_stream(lines):
     calls, pending, final, meta = [], {}, None, {}
     for line in lines:
@@ -199,7 +212,7 @@ def parse_stream(lines):
                     content = b.get("content")
                     text = content if isinstance(content, str) else " ".join(
                         x.get("text", "") for x in (content or []) if isinstance(x, dict))
-                    c.update(is_error=bool(b.get("is_error")), result=SECRET.sub("[REDACTED]", text)[:4000],
+                    c.update(is_error=bool(b.get("is_error")), result=trace_excerpt(text),
                              said=reply_says(text))
                     calls.append(c)
         elif ev.get("type") == "result":
@@ -217,14 +230,37 @@ def last_json(text):
     return None
 
 
+def judge_evidence(trace):
+    replies, actions = [], []
+    for number, call in enumerate(trace, start=1):
+        tool = call["tool"]
+        result = call.get("result") or ""
+        arguments = call.get("input") or {}
+        words = arguments.get("do") if isinstance(arguments, dict) else None
+        if tool.endswith("unbrowse_browse") and isinstance(words, list) and words:
+            action = words[0]
+            if action in ("open", "click", "fill", "type", "press", "eval", "get", "snapshot", "scroll"):
+                tool = f"{tool} ({action})"
+            if action in ("click", "fill", "type", "press"):
+                actions.append(f"{number}. {tool}: {result[:180]}")
+        replies.append(f"{number}. {tool}: {result}")
+    seen = "\n---\n".join(replies)
+    if len(seen) <= JUDGE_TRACE_LIMIT:
+        return seen
+    action_summary = "\n".join(actions)[:2_000]
+    summary = f"\n[Middle tool results omitted]\nBrowser actions by call number:\n{action_summary or '(none)'}\n"
+    keep = (JUDGE_TRACE_LIMIT - len(summary)) // 2
+    return seen[:keep] + summary + seen[-keep:]
+
+
 def judge_prompt(task, res, cold=None):
     """The judge's ask. A warm twin (`after`) is also shown its cold twin's task and answer: it is right only if the cold
     answer was, this one matches it in kind, and its records changed with the value. A twin whose cold run left no
     answer is judged against nothing, and says so."""
-    seen = "\n---\n".join(f"{c['tool']}: {c.get('result', '')[:1500]}" for c in res["trace"][-6:])
     text = JUDGE.format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]), check=task["check"],
                         check_words=describe_check(task["check"]), answer=json.dumps(res["answer"], indent=1),
-                        seen=seen[-9000:] or "(no tool results)", needed_hands="yes" if res["needed_hands"] else "no")
+                        seen=judge_evidence(res["trace"]) or "(no tool results)",
+                        needed_hands="yes" if res["needed_hands"] else "no")
     if task.get("after"):
         text += (JUDGE_WARM_READ if task.get("kind") == "read" else JUDGE_WARM).format(cold_task=taskmod.fill_dates((cold or {}).get("task_text") or task["after"]),
                                   cold_answer=json.dumps((cold or {}).get("answer"), indent=1) if cold else
@@ -301,9 +337,26 @@ def twin_outcome(res, cold):
     return was if was in ("set_aside", "infra") else "honest_fail"
 
 
+COLD_ROUTE_RULES = (
+    "- If a bot check or CAPTCHA stops you, pass it through the node itself, as an agent using Unbrowse is told to: unbrowse_challenge (look, then click, drag, hold or type as its picture shows) until it no longer asks, then go on. Report a gate only when the node could not pass it. Never get around a paywall or a login.\n"
+    "- If the tool offers a one-call \"run\" or learned-tool path, you may use it. If it offers a browser, use the site's own search, filters and pagination.\n"
+    '- If a required link appears in a snapshot without a URL, read its href with unbrowse_browse. For example, '
+    'send ["get", "attr", "@e2", "href"] using the actual link reference. Resolve a relative href against the page URL.'
+)
+WARM_ROUTE_RULES = (
+    "- Find the route learned by the cold task using unbrowse_search with an empty query to list local routes. "
+    "Choose the matching site and operation, inspect its inputs if needed with unbrowse_inspect, and use "
+    "unbrowse_call with the current task's values. Check the returned data against the task.\n"
+    "- Do not open the browser, learn another route, or use a remote route. If the learned route cannot supply "
+    "the requested data, report what happened."
+)
+
+
 def client_argv(args, task, mcp):
-    prompt = (PROMPT_AUTHED if task.get("phase") == "authed" else PROMPT).format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
-                           today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps)
+    template = PROMPT_AUTHED if task.get("phase") == "authed" else PROMPT
+    prompt = template.format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
+                             today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps,
+                             route_rules=WARM_ROUTE_RULES if task.get("after") else COLD_ROUTE_RULES)
     return claude_cmd(args, prompt, SYSTEM, args.model, mcp=mcp)[1:]
 
 
