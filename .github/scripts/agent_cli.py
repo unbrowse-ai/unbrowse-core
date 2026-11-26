@@ -74,6 +74,26 @@ BILLED_TOKENS_DEFAULT = 2_000_000
 DEFAULT_MODEL = "opencode-go/deepseek-v4-pro"
 SUBSCRIPTION_MODEL = "openai/gpt-6.2-sol#ultrafast-high"
 MODEL_KEYS = ("OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+# A gated model is not in the public registry opencode resolves a name against: OrcaRouter gives a key 229 models and the
+# world 213, and its security models (OrcaCyber Zero 1.5) are among the gated ones, so opencode says "Model unavailable"
+# before it sends anything. Declare the router and the model in the config this script writes, with the key the step
+# holds, and the name runs. `baseURL` is the router's OpenAI-compatible endpoint.
+ROUTERS = {
+    "orcarouter": {
+        "name": "OrcaRouter",
+        "npm": "@ai-sdk/openai-compatible",
+        "baseURL": "https://api.orcarouter.ai/v1",
+        "key": "ORCAROUTER_API_KEY",
+        "models": {
+            "orca/orcacyber-zero-1.5": {
+                "name": "OrcaCyber Zero 1.5 (OrcaRouter)",
+                "limit": {"context": 1_000_000, "output": 32_768},
+                "tool_call": True,
+                "reasoning": True,
+            },
+        },
+    },
+}
 CLAUDE_FAMILIES = ("claude", "sonnet", "opus", "haiku", "fable")
 
 # Claude's tool name to opencode 2.x's permission action. 2.x folds write and patch into `edit`, calls bash `shell`
@@ -277,6 +297,14 @@ def opencode_config(args: dict, servers: dict, model: str) -> str:
         # The Responses endpoint accepts a delegated OAuth bearer for ChatGPT plan usage.
         cfg["providers"]["openai"]["settings"] = {"baseURL": "https://api.openai.com/v1"}
         cfg["agents"] = {"title": {"disabled": True}, "compaction": {"model": model}}
+    router = ROUTERS.get(model.split("/", 1)[0])
+    if router and model.split("/", 1)[1] in router["models"]:
+        cfg.setdefault("providers", {})[model.split("/", 1)[0]] = {
+            "npm": router["npm"],
+            "name": router["name"],
+            "settings": {"baseURL": router["baseURL"], "apiKey": "{env:" + router["key"] + "}"},
+            "models": {model.split("/", 1)[1]: router["models"][model.split("/", 1)[1]]},
+        }
     mcp_servers = {}
     for name, server in servers.items():
         environment = server.get("env", {})
