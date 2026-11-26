@@ -120,6 +120,7 @@ jobs:
           fixtures=$(jq -r .QA_FIXTURES "$result/runtime.json")
           vault=$(jq -r .VAULT_READY "$result/runtime.json")
           prompt="$(sed '/^## Report$/,$d' .github/qa/checklist.md)
+          For a delayed window picture, call window with action read_shot and the exact path returned by the scheduling call after the picture has been taken.
           After completing the checks, return the verdict as your last message in a fenced JSON block.
           Return every assigned check exactly once with the schema {"checks":[{"n":14,"result":"pass","note":"...","url":"https://...","shot":"/path/to/picture.png"}]}.
           Valid results are pass, fail, blocked, and not run. For every result except pass, quote the reply that explains it in note.

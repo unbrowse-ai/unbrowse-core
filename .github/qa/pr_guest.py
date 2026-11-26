@@ -49,6 +49,14 @@ QA_ENV = (
 PNG = b"\x89PNG\r\n\x1a\n"
 MAX_PICTURE_BYTES = 16 * 1024 * 1024
 WINDOW_PICTURE = re.compile(r"; picture(?: \([^\r\n)]+\))?: ([^\r\n]+)\Z")
+DELAYED_WINDOW_PICTURE = re.compile(r"^the window will be pictured in \S+ s, at ([^\r\n]+): carry on\b")
+
+
+def staged_program(build, name):
+    # The node auto-launches a sibling window. QA opens the separate build through its window tool.
+    if name == "unbrowse-window":
+        return build / "window" / name
+    return build / name
 
 
 def unpack_build(archive, digest, build):
@@ -77,9 +85,13 @@ def unpack_build(archive, digest, build):
                 if program in seen or member.sparse is not None or not 0 < member.size <= MAX_PROGRAM_BYTES:
                     raise ValueError(f"invalid build member for {program}")
                 seen.add(program)
-                with tar.extractfile(member) as source, (build / program).open("xb") as output:
+                destination = staged_program(build, program)
+                if destination.parent != build:
+                    destination.parent.mkdir(mode=0o755)
+                    destination.parent.chmod(0o755)
+                with tar.extractfile(member) as source, destination.open("xb") as output:
                     shutil.copyfileobj(source, output, length=1024 * 1024)
-                (build / program).chmod(0o555)
+                destination.chmod(0o555)
     missing = PROGRAMS.keys() - seen
     if missing:
         raise ValueError(f"the build is missing {', '.join(sorted(missing))}")
@@ -93,7 +105,7 @@ def user_switch(home, build, overrides=None):
         "TMPDIR": str(home / "tmp"),
         "UNBROWSE_BROWSER": str(build / "agent-browser"),
         "QA_PROGRAMS": str(build),
-        "QA_WINDOW": str(build / "unbrowse-window"),
+        "QA_WINDOW": str(staged_program(build, "unbrowse-window")),
     }
     guest_env.update({name: os.environ[name] for name in QA_ENV if name in os.environ})
     guest_env.update(overrides or {})
@@ -134,7 +146,7 @@ def checked_scratch(scratch):
 def run_guest(scratch, program, args):
     scratch = checked_scratch(scratch)
     home, build = scratch / "guest", scratch / "build"
-    command = [str(build / program), *args]
+    command = [str(staged_program(build, program)), *args]
     if program == "qa_tools":
         if args:
             command = [sys.executable, "-I", str(scratch / "kit/qa_tools.py"), *args]
@@ -362,7 +374,13 @@ def read_picture(root, name):
         os.close(directory)
 
 
-def attach_window_picture(message, reply, shots):
+def picture_block(shots, path):
+    name = Path(path).relative_to(shots)
+    picture = read_picture(shots, name.as_posix())
+    return {"type": "image", "mimeType": "image/png", "data": base64.b64encode(picture).decode("ascii")}
+
+
+def attach_window_picture(message, reply, shots, scheduled):
     """Attach the window's completed screenshot to its successful tool reply."""
     if message.get("method") != "tools/call" or (message.get("params") or {}).get("name") != "window":
         return
@@ -372,21 +390,44 @@ def attach_window_picture(message, reply, shots):
     blocks = result.get("content", [])
     if len(blocks) != 1 or blocks[0].get("type") != "text":
         return
-    match = WINDOW_PICTURE.search(blocks[0]["text"])
-    if not match:
+    text = blocks[0]["text"]
+    delayed = DELAYED_WINDOW_PICTURE.search(text)
+    if delayed:
+        scheduled.add(delayed[1])
         return
+    match = WINDOW_PICTURE.search(text)
+    if match:
+        try:
+            blocks.append(picture_block(shots, match[1]))
+        except (OSError, ValueError):
+            pass
+
+
+def read_scheduled_picture(message, shots, scheduled):
+    path = message["params"].get("arguments", {}).get("path")
+    content = []
     try:
-        name = Path(match[1]).relative_to(shots)
-        picture = read_picture(shots, name.as_posix())
+        if not isinstance(path, str) or path not in scheduled:
+            raise ValueError("no delayed window picture was scheduled at that path")
+        content.append(picture_block(shots, path))
+        text = f"delayed window picture: {path}"
     except (OSError, ValueError):
-        return
-    blocks.append({"type": "image", "mimeType": "image/png", "data": base64.b64encode(picture).decode("ascii")})
+        text = "no delayed window picture is available at that path"
+    return {"jsonrpc": "2.0", "id": message["id"], "result": {
+        "content": [{"type": "text", "text": text}, *content], "isError": not content,
+    }}
 
 
 def serve_qa():
     # This runs in the guest, from the same pinned QA kit as the original MCP server.
     qa = runpy.run_path(str(Path(__file__).with_name("qa_tools.py")))
     steps = qa["SHOTS"]
+    scheduled = set()
+    window_tool = next(tool for tool in qa["TOOLS"] if tool["name"] == "window")
+    properties = window_tool["inputSchema"]["properties"]
+    properties["action"]["enum"].append("read_shot")
+    properties["path"] = {"type": "string", "description": "Exact path from a delayed window shot in this session."}
+    window_tool["description"] += " Use read_shot with path to see a delayed window picture once it has been taken."
     for directory in (steps, qa["WORK"]):
         directory.mkdir(parents=True, exist_ok=True)
     try:
@@ -397,9 +438,14 @@ def serve_qa():
                 continue
             if not isinstance(message, dict):
                 continue
-            reply = qa["handle"](message)
+            params = message.get("params") or {}
+            if (message.get("id") is not None and message.get("method") == "tools/call"
+                    and params.get("name") == "window" and (params.get("arguments") or {}).get("action") == "read_shot"):
+                reply = read_scheduled_picture(message, steps.parent, scheduled)
+            else:
+                reply = qa["handle"](message)
             if reply is not None:
-                attach_window_picture(message, reply, steps.parent)
+                attach_window_picture(message, reply, steps.parent, scheduled)
                 print(json.dumps(reply), flush=True)
     finally:
         qa["window"]({"action": "close"})
