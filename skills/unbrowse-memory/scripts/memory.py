@@ -43,6 +43,10 @@ SCHEMA = """
         observation_id INTEGER PRIMARY KEY REFERENCES observations(id) ON DELETE CASCADE,
         pointers TEXT NOT NULL, partial INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS response_origins (
+        observation_id INTEGER PRIMARY KEY REFERENCES observations(id) ON DELETE CASCADE,
+        origin TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS graph_links (
         name TEXT PRIMARY KEY, from_view TEXT NOT NULL REFERENCES views(view) ON DELETE CASCADE,
         to_view TEXT NOT NULL, rule TEXT NOT NULL
@@ -114,30 +118,23 @@ def select(value, path):
     return value
 
 
-def origin(url):
-    parsed = urlsplit(url)
-    port = parsed.port
-    require(port is None or port > 0, "invalid source port")
-    return parsed.scheme, parsed.hostname, 443 if port is None else port
-
-
-def source_for(source, site=None):
+def source_for(source, secret_inputs=()):
     require(isinstance(source, dict), "source must contain the URL and goal used for unbrowse_do")
     url = short_text(source.get("url"), "source URL", 2048)
     parsed = urlsplit(url)
     host = parsed.hostname or ""
-    require(parsed.scheme == "https" and host
-            and (site is None or host == site or host.endswith("." + site))
+    require(parsed.scheme == "https" and host and (parsed.port is None or parsed.port > 0)
             and parsed.username is None and not parsed.fragment and "\\" not in url,
-            "use an HTTPS source URL for the route site without user information or a fragment")
-    origin(url)  # Validate the port before storing the URL.
+            "use an HTTPS source URL without user information or a fragment")
     for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        require(key.casefold() not in secret_inputs, "the route marks an input as secret")
         require(not sensitive_name(key), "source URL contains a credential parameter")
         clean_value(value)
     goal = short_text(source.get("goal"), "source goal")
     inputs = source.get("inputs", {})
     require(isinstance(inputs, dict) and len(inputs) <= MAX_FIELDS, "invalid source inputs")
     for key, value in inputs.items():
+        require(key.casefold() not in secret_inputs, "the route marks an input as secret")
         require(not sensitive_name(key) and isinstance(value, str), "only nonsecret string inputs may be kept")
         clean_value(value)
 
@@ -149,18 +146,62 @@ def source_for(source, site=None):
     return {"url": url, "goal": goal, "inputs": inputs, "fields": source_fields}
 
 
+def secret_input_names(route):
+    inputs = route.get("inputs", [])
+    require(isinstance(inputs, list) and all(isinstance(item, dict) and isinstance(item.get("name"), str)
+                                            and type(item.get("secret")) is bool for item in inputs),
+            "invalid route input metadata")
+    return {item["name"].casefold() for item in inputs if item["secret"]}
+
+
+def inspected_origin(inspection, site):
+    steps = inspection.get("steps")
+    require(isinstance(steps, list) and steps and isinstance(steps[-1], dict), "expected the route's inspected steps")
+    url = short_text(steps[-1].get("url"), "answering step URL", 16384)
+    endpoint = urlsplit(url)
+    port = endpoint.port
+    require(endpoint.scheme == "https" and endpoint.hostname == site.strip("[]") and endpoint.username is None
+            and not any(char in endpoint.netloc for char in "{}%\\") and (port is None or port > 0),
+            "expected a fixed HTTPS origin for the answering step")
+    host = f"[{endpoint.hostname}]" if ":" in endpoint.hostname else endpoint.hostname
+    return f"https://{host}" if port in (None, 443) else f"https://{host}:{port}"
+
+
 def binding_for(request, reply):
     route = reply.get("route")
     result = reply.get("result")
-    require(reply.get("how") in ("learned", "called") and isinstance(route, dict),
-            "expected a learned or called unbrowse_do reply with a route")
-    require(route.get("write") is False and not route.get("also_sends"), "expected a read route")
     require(isinstance(result, dict) and result.get("ok") is True and not result.get("truncated")
             and not result.get("ignored_inputs") and "data" in result,
             "expected a successful reply with data, without truncation or ignored inputs")
 
+    inspection = request.get("inspection")
+    inspected_route = inspection.get("route") if isinstance(inspection, dict) else None
+    require(inspection is None or isinstance(inspected_route, dict), "expected an unbrowse_inspect reply")
+    if reply.get("how") == "network":
+        entry, network = reply.get("entry"), result.get("network")
+        require(isinstance(entry, dict) and isinstance(network, dict) and inspected_route is not None,
+                "inspect the network entry before remembering its reply")
+        entry_id = short_text(entry.get("id"), "entry ID", 128)
+        content_id = short_text(network.get("content_id"), "content ID", 128)
+        require(entry_id == network.get("entry_id") == inspected_route.get("entry_id")
+                and content_id == inspected_route.get("content_id"),
+                "inspection does not identify the network route that answered")
+        route = inspected_route
+    else:
+        require(reply.get("how") in ("learned", "called") and isinstance(route, dict),
+                "expected an unbrowse_do route reply")
+        if inspected_route is not None:
+            require(inspected_route.get("id") == route.get("id"), "inspection does not identify the route that answered")
+
+    require(route.get("write") is False and not route.get("also_sends")
+            and not result.get("also_sends"), "expected a read route")
     site = short_text(route.get("site"), "route site", 253).lower()
-    source = source_for(request.get("source"), site)
+    secret_inputs = secret_input_names(route)
+    api_origin = None
+    if inspected_route is not None:
+        secret_inputs.update(secret_input_names(inspected_route))
+        api_origin = inspected_origin(inspection, site)
+    source = source_for(request.get("source"), secret_inputs)
     fields = request.get("fields")
     rows = request.get("rows", "")
     key = request.get("key")
@@ -175,7 +216,7 @@ def binding_for(request, reply):
         "route_id": short_text(route.get("id"), "route ID", 128), "site": site,
         "source": source,
         "rows": rows, "key": key, "fields": sorted(fields),
-    }, result
+    }, result, api_origin
 
 
 def project(data, binding):
@@ -222,15 +263,17 @@ def difference(before, after):
 
 def observation(db, identifier):
     item = db.execute("""
-        SELECT o.id, o.view, o.recorded_at, o.records, v.label, v.binding, r.pointers, r.partial
+        SELECT o.id, o.view, o.recorded_at, o.records, v.label, v.binding, r.pointers, r.partial, a.origin
         FROM observations o JOIN views v USING (view)
-        LEFT JOIN response_locations r ON r.observation_id = o.id WHERE o.id = ?
+        LEFT JOIN response_locations r ON r.observation_id = o.id
+        LEFT JOIN response_origins a ON a.observation_id = o.id WHERE o.id = ?
     """, (identifier,)).fetchone()
     require(item is not None, "observation unavailable")
     locations = json.loads(item["pointers"]) if item["pointers"] is not None else {}
     return {
         "response_coverage": ("legacy" if item["partial"] is None else
                               "partial" if item["partial"] else "recorded"),
+        **({"api_origin": item["origin"]} if item["origin"] is not None else {}),
         "observation_id": item["id"], "view": item["view"], "label": item["label"],
         "recorded_at": item["recorded_at"], "binding": json.loads(item["binding"]),
         "records": [{"key": json.loads(key), "fields": fields,
@@ -247,7 +290,7 @@ def remember(db, request):
     expected = request.get("expected")
     require("expected" in request and (expected is None or type(expected) is int),
             "supply expected as null for a new view or its current observation ID")
-    binding, result = binding_for(request, request["reply"])
+    binding, result, api_origin = binding_for(request, request["reply"])
     records, locations = project(result["data"], binding)
     partial = bool(result.get("more"))
     now = datetime.now(timezone.utc).isoformat()
@@ -264,8 +307,14 @@ def remember(db, request):
             require(existing["binding"] == encoded(binding) and existing["label"] == label,
                     "view binding changed; use a new view for another route, input set or projection")
             before = json.loads(db.execute("SELECT records FROM observations WHERE id = ?", (expected,)).fetchone()[0])
-            previous = db.execute("SELECT partial FROM response_locations WHERE observation_id = ?", (expected,)).fetchone()
-            if encoded(before) == encoded(records) and previous is not None and previous["partial"] == partial:
+            previous = db.execute("""
+                SELECT partial, origin FROM response_locations LEFT JOIN response_origins USING (observation_id)
+                WHERE observation_id = ?
+            """, (expected,)).fetchone()
+            if previous is not None and previous["origin"] is not None:
+                require(api_origin == previous["origin"], "use matching route inspection for the view's API origin")
+            if (encoded(before) == encoded(records) and previous is not None
+                    and previous["partial"] == partial and previous["origin"] == api_origin):
                 db.execute("UPDATE views SET checked_at = ? WHERE view = ?", (now, view))
                 return {"view": view, "observation_id": expected, "status": "unchanged", "checked_at": now}
         require(db.execute("SELECT count(*) FROM observations WHERE view = ?", (view,)).fetchone()[0] < MAX_REVISIONS,
@@ -274,6 +323,8 @@ def remember(db, request):
             "INSERT INTO observations(view, recorded_at, records) VALUES (?, ?, ?)", (view, now, encoded(records)),
         ).lastrowid
         db.execute("INSERT INTO response_locations VALUES (?, ?, ?)", (identifier, encoded(locations), partial))
+        if api_origin is not None:
+            db.execute("INSERT INTO response_origins VALUES (?, ?)", (identifier, api_origin))
         db.execute("UPDATE views SET head = ?, checked_at = ? WHERE view = ?", (identifier, now, view))
         db.execute("DELETE FROM recall WHERE view = ?", (view,))
         parts = [view, binding["site"], binding["source"]["goal"]]
@@ -318,12 +369,12 @@ def register_link(db, request):
         left = recorded_view(db, from_view)
         require(left is not None and includes_field(left["binding"], from_field),
                 "remember the source view with its relationship field first")
-        require(origin(left["binding"]["source"]["url"]) == origin(source["url"]),
-                "a relationship must stay within the same API origin")
         right = recorded_view(db, to_view)
         require(right is None or (right["binding"]["source"] == source
                 and includes_field(right["binding"], to_field)),
                 "the existing target view does not match the declared read and field")
+        require(not right or not (left.get("api_origin") and right.get("api_origin"))
+                or left["api_origin"] == right["api_origin"], "a relationship must stay within the same API origin")
         previous = db.execute("SELECT rule FROM graph_links WHERE name = ?", (link,)).fetchone()
         if previous is not None:
             require(previous["rule"] == encoded(rule), "link already exists with different selectors; use a new name")
@@ -368,6 +419,10 @@ def graph(db, link, source_id, target_id, limit, key):
         unavailable = "target_binding_mismatch"
     elif target["response_coverage"] == "legacy":
         unavailable = "target_needs_receipt"
+    elif target.get("api_origin") is None:
+        unavailable = "target_needs_origin"
+    elif source.get("api_origin") != target["api_origin"]:
+        unavailable = "target_origin_mismatch"
 
     postings = {}
     if unavailable is None:
@@ -378,7 +433,7 @@ def graph(db, link, source_id, target_id, limit, key):
 
     def receipt(item):
         return {key: item[key] for key in ("view", "observation_id", "recorded_at", "response_coverage")} | {
-            "route_id": item["binding"]["route_id"]
+            "route_id": item["binding"]["route_id"], "api_origin": item.get("api_origin")
         }
 
     rows = source["records"]
@@ -389,7 +444,8 @@ def graph(db, link, source_id, target_id, limit, key):
               "coverage": "observed", "omitted": len(rows)}
     if key is not None and not rows:
         result.update(coverage="partial", reason="source_record_not_observed")
-    if target_id is None and source_id is None and unavailable in ("target_unobserved", "target_needs_receipt"):
+    if (target_id is None and source_id is None and source.get("api_origin")
+            and unavailable in ("target_unobserved", "target_needs_receipt", "target_needs_origin")):
         result["next_read"] = {"view": right["view"], "args": right["source"]}
     for row in rows[:limit]:
         value = link_value(source, row, left["field"])
@@ -397,6 +453,8 @@ def graph(db, link, source_id, target_id, limit, key):
         matches = postings.get(encoded(value), [])
         if "response_pointer" not in row:
             edge["status"] = "source_needs_receipt"
+        elif source.get("api_origin") is None:
+            edge["status"] = "source_needs_origin"
         elif value is None:
             edge["status"] = "source_key_unavailable"
         elif unavailable is not None:

@@ -30,6 +30,12 @@ def issue(key, title, state="open"):
     return {"id": key, "title": title, "state": state}
 
 
+def inspect(request, endpoint, **metadata):
+    route = request["reply"]["route"]
+    request["inspection"] = {"route": {**route, "inputs": route.get("inputs", []), **metadata},
+                             "steps": [{"method": "GET", "url": endpoint}]}
+
+
 class UnbrowseMemorySkill(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -95,6 +101,12 @@ class UnbrowseMemorySkill(unittest.TestCase):
         reject(lambda r: r["reply"]["result"].update(ignored_inputs=["state"]), "ignored inputs")
         reject(lambda r: r["reply"]["route"].update(id="route-replacement"), "binding changed")
         reject(lambda r: r["source"]["inputs"].update(state="closed"), "binding changed")
+        def add_secret(r):
+            r["source"]["inputs"]["pin"] = "test-only-canary"
+            r["reply"]["route"]["inputs"] = [{"name": "pin", "secret": True}]
+
+        reject(add_secret, "route marks an input as secret")
+        self.assertNotIn(b"test-only-canary", (Path(self.tmp.name) / "work.sqlite3").read_bytes())
         reject(lambda r: r.update(fields=["/accessToken"]), "credential field")
         reject(lambda r: r["source"].update(url="https://example.com/issues?accessToken=canary"), "credential parameter")
         reject(lambda r: r["reply"]["result"]["data"]["items"][0].update(title="vault:session:canary"), "credential reference")
@@ -106,10 +118,14 @@ class UnbrowseMemorySkill(unittest.TestCase):
     def graph_views(self):
         orders = answer([{"id": 7, "product_id": 91, "title": "Open order"}])
         orders.update(view="orders", fields=["/product_id", "/title"])
+        orders["source"]["url"] = "https://shop.example.com/orders?state=open"
+        orders["reply"]["route"]["site"] = "api.example.com"
         products = answer([{"id": 91, "sku": "a-91", "recalled": True}])
         products.update(view="products", fields=["/sku", "/recalled"])
-        products["source"] = {"url": "https://example.com/products", "goal": "Read recorded products"}
-        products["reply"]["route"]["id"] = "route-products"
+        products["source"] = {"url": "https://shop.example.com/products", "goal": "Read recorded products"}
+        products["reply"]["route"].update(id="route-products", site="api.example.com")
+        inspect(orders, "https://api.example.com/orders")
+        inspect(products, "https://api.example.com:443/products")
         rule = {"name": "order-product", "from": {"view": "orders", "field": "/product_id"},
                 "to": {"view": "products", "field": "/id", "source": products["source"]}}
         return orders, products, rule
@@ -140,6 +156,7 @@ class UnbrowseMemorySkill(unittest.TestCase):
         self.assertEqual(edge["to"]["observation_id"], product)
         self.assertEqual(edge["to"]["pointer"], "/items/0/id")
         self.assertEqual(edge["to"]["fields"]["/recalled"], {"pointer": "/items/0/recalled", "value": True})
+        self.assertEqual(self.cli("get", product)["api_origin"], "https://api.example.com")
 
         products["expected"] = product
         products["reply"]["result"]["data"]["items"].insert(0, {"id": 88, "sku": "a-88", "recalled": False})
@@ -183,7 +200,16 @@ class UnbrowseMemorySkill(unittest.TestCase):
         orders["reply"]["result"]["data"]["items"][0]["sku"] = "a-91"
         self.cli("remember", request=orders)
         foreign = copy.deepcopy(rule)
-        foreign["to"]["source"]["url"] = "https://api.example.com/products"
+        foreign["name"] = "foreign-product"
+        foreign["to"]["view"] = "foreign-products"
+        cross_origin = copy.deepcopy(products)
+        cross_origin["view"] = "foreign-products"
+        inspect(cross_origin, "https://api.example.com:9443/products")
+        self.cli("link", request=foreign)
+        self.cli("remember", request=cross_origin)
+        edge, = self.cli("graph", "foreign-product")["records"]
+        self.assertEqual(edge["status"], "target_origin_mismatch")
+        self.assertNotIn("to", edge)
         self.assertIn("same API origin", self.cli("link", request=foreign, succeeds=False)["error"])
         rule["from"]["field"] = "/sku"
         rule["to"]["field"] = "/sku"
@@ -194,6 +220,26 @@ class UnbrowseMemorySkill(unittest.TestCase):
         self.assertEqual(edge["status"], "ambiguous")
         self.assertEqual(edge["matches"], 2)
         self.assertNotIn("to", edge)
+
+    def test_network_receipt_uses_matching_inspection_and_joins_local_records(self):
+        orders, products, rule = self.graph_views()
+        self.cli("remember", request=orders)
+        self.cli("link", request=rule)
+        entry = "0x" + "a" * 64
+        content = "sha256:" + "b" * 64
+        inspect(products, "https://api.example.com/products", entry_id=entry, content_id=content)
+        reply = products["reply"]
+        reply.pop("route")
+        reply.update(how="network", entry={"id": entry, "listed_as": {"site": "api.example.com"}})
+        reply["result"]["network"] = {"entry_id": entry, "content_id": content}
+        unrelated = copy.deepcopy(products)
+        unrelated["inspection"]["route"]["content_id"] = "sha256:" + "c" * 64
+        self.assertIn("inspection does not identify the network route",
+                      self.cli("remember", request=unrelated, succeeds=False)["error"])
+        self.cli("remember", request=products)
+        joined = self.cli("graph", "order-product")
+        self.assertEqual(joined["records"][0]["status"], "linked")
+        self.assertEqual(joined["to"]["route_id"], "route-products")
 
     def test_codex_bundle_installs_memory_and_discovers_it_from_the_main_skill(self):
         home = Path(self.tmp.name) / "home"

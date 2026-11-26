@@ -7,7 +7,9 @@ use super::*;
 /// is called and nothing is paid; no value is revealed, only its class and where it came from.
 pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
     use unbrowse_learn::graph::Class;
-    let mut kept = store::load_route(&route_id).ok_or((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()))?;
+    // A network goal names the entry, and its successfully fetched body is held locally (R3.12).
+    let mut kept = store::load_route(&route_id).or_else(|| share::cached(&route_id))
+        .ok_or((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()))?;
     // What the route carries for its signing bridge is shown too: its page's code, read back from its file.
     kept.graph.rejoined();
     // Shown as an agent is shown a kept route: nothing the owner's own session gave the page, whole or in an address.
@@ -54,16 +56,17 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
             .collect();
         steps.push(json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "page_signed": s.is_page_signed(), "fields": fields, "page_producers": s.page_producers.iter().map(|p| json!({ "loc": p.loc, "at": learn::place_of(&p.loc), "producer": p.producer })).collect::<Vec<_>>() }));
     }
+    let mut route_info = json!({
+        "id": route.id, "site": route.site, "what": route.what, "method": route.method,
+        "path": route.path, "steps": route.steps, "write": route.write,
+        "inputs": route.inputs.iter().map(|i| json!({ "name": i.name, "kind": i.kind(), "secret": i.secret, "optional": i.optional })).collect::<Vec<_>>(),
+    });
+    if let Some(fetched) = &route.fetched {
+        route_info["entry_id"] = json!(fetched.entry_id);
+        route_info["content_id"] = json!(fetched.content_id);
+    }
     Ok(said_to_an_agent(&kept, json!({
-        "route": {
-            "id": route.id,
-            "site": route.site,
-            "what": route.what,
-            "method": route.method,
-            "path": route.path,
-            "steps": route.steps,
-            "inputs": route.inputs.iter().map(|i| json!({ "name": i.name, "kind": i.kind(), "secret": i.secret, "optional": i.optional })).collect::<Vec<_>>(),
-        },
+        "route": route_info,
         "browser": route.graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed()),
         "page_signed_steps": route.graph.steps.iter().filter(|s| s.is_page_signed()).count(),
         "carried_page": unbrowse_learn::replay::page_is_carried(&route.graph),
