@@ -6,9 +6,12 @@ Today's date: {today} (Asia/Singapore)
 
 Rules:
 - Read-only. Never log in, create accounts, submit forms that change anything, add to cart, book, buy or pay.
-- If a bot check or CAPTCHA stops you, pass it through the node itself, as an agent using Unbrowse is told to: unbrowse_challenge (look, then click, drag, hold or type as its picture shows) until it no longer asks, then go on. Report a gate only when the node could not pass it. Never get around a paywall or a login.
 - Use at most {max_steps} tool calls. Do not guess: only report data you actually saw in a tool result.
-- If the tool offers a one-call "run" or learned-tool path, you may use it. If it offers a browser, use the site's own search, filters and pagination.
+- If a browserless page reply contains records but their links are missing, request `links` alongside the record
+  fields. The tool can return rendered links separately from the records. Match each returned link to its record
+  using the link text or description. If the combined reply is cut, make a separate call with only `links[].text`
+  and `links[].url` in `fields`. Never construct a link from a name or ID.
+{route_rules}
 
 When you finish, end your reply with exactly one JSON object in a ```json code block, and nothing after it:
 ```json

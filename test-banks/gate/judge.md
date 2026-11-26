@@ -23,6 +23,9 @@ Decide two things:
    says `{{session}}` in place of the site's own value (a link, a name, a field), that value is missing.
 2. finished: did the agent finish the task it was given? If the page needed clicks or typing, it is finished only if
    the tool results show the agent did them and read the result. If no clicks were needed, it is finished.
+   A successful browser interaction may return only `✓ Done`. Read that reply together with the next tool results.
+   If they show the new page content or controls the interaction opened and the agent read the requested data from
+   there, that sequence can show completion. `✓ Done` by itself does not establish what changed.
 
 Reply with exactly one JSON object in a ```json code block and nothing after it:
 ```json
