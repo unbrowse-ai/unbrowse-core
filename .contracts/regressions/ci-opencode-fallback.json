@@ -7,6 +7,10 @@
     "-k",
     "fallback",
     "-k",
-    "account_refusal"
+    "account_refusal",
+    "-k",
+    "console_balance_refusal",
+    "-k",
+    "successful_claude_text"
   ]
 }
