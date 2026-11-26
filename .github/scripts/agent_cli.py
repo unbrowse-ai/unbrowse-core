@@ -527,6 +527,8 @@ def run_codex(args: dict, workspace: str, access: str) -> int:
     servers, tools, web = codex_servers(args, workspace)
     provider = {"name": "ChatGPT plan", "base_url": "https://api.openai.com/v1", "env_key": CODEX_ACCESS,
                 "wire_api": "responses", "requires_openai_auth": False, "supports_websockets": False}
+    if web:
+        provider["supports_standalone_web_search"] = True
     started = time.monotonic()
     began = False
     init = {"type": "system", "subtype": "init", "tools": tools}
@@ -545,6 +547,8 @@ def run_codex(args: dict, workspace: str, access: str) -> int:
         web_mode = "live" if web else "disabled"
         command = [executable, "app-server", "--listen", "stdio://", "--disable", "shell_tool", "--disable", "hooks",
                    "--disable", "multi_agent_v2", "-c", f'web_search="{web_mode}"']
+        if web:
+            command.extend(("--enable", "standalone_web_search"))
         proc = subprocess.Popen(command, cwd=directory, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=err, text=True)
 
