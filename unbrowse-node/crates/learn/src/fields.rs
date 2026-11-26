@@ -465,8 +465,7 @@ fn keys(path: &str) -> Vec<&str> {
 /// alike in every field they hold, not their top keys alone: a cache of different answers in one wrapping is not a list;
 /// and an answer's parts share the fields read, so a big early part can't keep its records from being read (2026-11-18).
 /// 8: a goal for one thing hands back the thing's own record, not the richest list beside it (2026-11-25).
-/// 9: release reads keep fields whose names and values carry a release version (2026-11-26).
-pub const DEFAULTS_RULE: u32 = 9;
+pub const DEFAULTS_RULE: u32 = 8;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
 /// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the
@@ -725,17 +724,6 @@ fn original(c: &MarkedCopy, path: &str, fields: &[Field]) -> Option<String> {
     fields.iter().any(|f| f.path == p && f.kind != "empty").then_some(p)
 }
 
-fn looks_like(field: &Field, shape: Shape) -> bool {
-    match shape {
-        Shape::Money => field.kind == "money",
-        Shape::Link => field.kind == "link",
-        Shape::Date => field.kind == "date",
-        Shape::ReleaseVersion => field.whole.as_deref().or(field.example.as_deref())
-            .is_some_and(|value| goal::release_field(&goal::key_words(leaf(&field.path)), value)),
-        Shape::Plain => false,
-    }
-}
-
 /// For a goal about one thing, the fields of that thing's own record the goal names, and the record's name. The record
 /// is an object outside every list that holds, as a value of its own, what the route was asked (`id: "tt0111161"`), or
 /// the last piece of its page's address when it was asked nothing; of several, the one holding most of the goal's
@@ -756,7 +744,12 @@ fn things_own(usable: &[&Field], wanted: &[goal::Field], asked: &[String], page:
         f.kind != "long text"
             && wanted.iter().any(|w| {
                 keys(&rest).iter().any(|k| name_words(k).iter().any(|x| singular(x) == singular(&w.word)))
-                    || looks_like(f, w.shape)
+                    || match w.shape {
+                        Shape::Money => f.kind == "money",
+                        Shape::Link => f.kind == "link",
+                        Shape::Date => f.kind == "date",
+                        Shape::Plain => false,
+                    }
             })
     };
     let Some((record, fields)) = records
@@ -811,11 +804,18 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     let says_back = |f: &Field| !asked.is_empty() && f.whole.as_deref().or(f.example.as_deref()).is_some_and(|e| asked.iter().any(|a| e.to_lowercase().contains(a.as_str())));
     let saying: std::collections::HashSet<&str> = usable.iter().filter(|f| says_back(f)).flat_map(|f| lists_on_the_way(&f.path)).collect();
     let main_list = richest_list_of(&usable, Some(&saying)).or_else(|| richest_list(&usable));
+    // The goal's own fields: named by a key, or shown by a look of their own.
+    let looks = |f: &Field, shape: Shape| match shape {
+        Shape::Money => f.kind == "money",
+        Shape::Link => f.kind == "link",
+        Shape::Date => f.kind == "date",
+        Shape::Plain => false,
+    };
     // A look the goal asks for is the record's own: the nearest such field to the record's top, a list on the way
     // counted as a step down. A record's parts (each artist's pictures, each presale's start and end) have that look
     // too, and taken with it they filled the reply, which was then cut short of the records the page lists.
     let nearest = |shape: Shape, list: &str| {
-        usable.iter().filter(|f| looks_like(f, shape) && f.path.starts_with(list)).map(|f| steps_down(&f.path[list.len()..])).min()
+        usable.iter().filter(|f| looks(f, shape) && f.path.starts_with(list)).map(|f| steps_down(&f.path[list.len()..])).min()
     };
     let nearest_named = |word: &str, list: &str| usable.iter().filter(|f| f.path.starts_with(list) && names(&f.path, word)).map(|f| steps_down(&f.path[list.len()..])).min();
     for f in &usable {
@@ -833,7 +833,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
             (named && own) || (w.now && figure && traded(&f.path))
         });
         let by_look = wanted.iter().any(|w| {
-            looks_like(f, w.shape)
+            looks(f, w.shape)
                 && match main_list.filter(|l| f.path.starts_with(*l)) {
                     Some(list) => nearest(w.shape, list).is_none_or(|n| steps_down(&f.path[list.len()..]) <= n),
                     None => true,
@@ -934,7 +934,12 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     let own = |f: &Field, w: &str| name_words(leaf(&f.path)).iter().any(|x| singular(x) == singular(w));
     let rank = |f: &Field| -> usize {
         let money_word = wanted.iter().filter(|w| w.shape == Shape::Money);
-        let looked = wanted.iter().any(|w| looks_like(f, w.shape));
+        let looked = wanted.iter().any(|w| match w.shape {
+            Shape::Money => f.kind == "money",
+            Shape::Link => f.kind == "link",
+            Shape::Date => f.kind == "date",
+            Shape::Plain => false,
+        });
         let mut words = money_word.map(|w| w.word.as_str());
         // A price asked for as it is now: the key's own figure of the moment first, a figure over a span after.
         let span = |f: &Field| wanted.iter().any(|w| w.now) && goal::over_a_span(&name_words(leaf(&f.path)));
@@ -1316,25 +1321,6 @@ pub fn shown_for_read(answer: &Value, all: Vec<Field>, defaults: &[String], aske
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_release_read_returns_the_version_field_after_projection() {
-        use super::*;
-        use serde_json::json;
-
-        let goal_text = "get the latest published version of widget";
-        for mut answer in [
-            json!({"tag":"2.34.2", "published_at":"2026-11-26"}),
-            json!({"tag_name":"v2.34.2", "published_at":"2026-11-26"}),
-            json!({"package":{"name":"widget", "max_stable_version":"2.34.2"}, "versions":[{"num":"2.33.0"}]}),
-        ] {
-            answer["description"] = json!("Further information. ".repeat(WHOLE_UNDER));
-            let all = paths(&answer);
-            let chosen = defaults_on(&all, goal_text, &[], "https://registry.example/widget");
-            let (shown, _) = shown_for_read(&answer, all, &chosen, &[], goal_text);
-            assert!(goal::holding(&shown, &goal::fields(goal_text), &[]).has_shapes(), "the projected reply lost the release: {chosen:?}");
-        }
-    }
-
     /// A goal for one thing (`IMDb rating of The Shawshank Redemption`), asked with the thing's id (`tt0111161`), is
     /// answered by the record that names it (`aboveTheFoldData`, `id: "tt0111161"`): its own rating, not the richest list
     /// beside it, the twelve titles like it, each with a rating of its own (8.6 came back for a 9.3). Asked another
