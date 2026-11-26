@@ -168,12 +168,12 @@ def main(argv=None):
                 print(f"{record.name}: the session had no Skill tool, so it says nothing of what triggers", file=sys.stderr)
                 return 1
             row = judge(task, lines, ours)
-            row["used_fallback"] = any(event.get("type") == "result" and
-                                       (event.get("agent_cli") or {}).get("used_fallback") is True
-                                       for event in events(lines))
+            final = next((event for event in events(reversed(lines)) if event.get("type") == "result"), {})
+            row["completed"] = final.get("is_error") is False
+            row["used_fallback"] = (final.get("agent_cli") or {}).get("used_fallback") is True
             results.append(row)
     result = verdict(results, plan["passes_at"])
-    result["cacheable"] = result["pass"] and not any(row["used_fallback"] for row in results)
+    result["cacheable"] = result["pass"] and all(row["completed"] and not row["used_fallback"] for row in results)
     cost_md, result["cost"] = table("skill trigger sessions", spent)
     (args.score / "skill-trigger.json").write_text(json.dumps(result, indent=2) + "\n")
     (args.score / "skill-trigger.md").write_text(report(result) + "\n" + cost_md)
