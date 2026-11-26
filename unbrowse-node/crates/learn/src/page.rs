@@ -307,11 +307,9 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&
         Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => state,
         _ => return (page, true),
     };
-    if let Some(object) = state.as_object_mut()
-        && !object.contains_key("links")
-        && page["links"].as_array().is_some_and(|links| !links.is_empty())
-    {
-        object.insert("links".into(), page["links"].take());
+    let rendered_links = page.get_mut("links").filter(|links| links.as_array().is_some_and(|links| !links.is_empty()));
+    if let (Some(object), Some(links)) = (state.as_object_mut(), rendered_links) {
+        object.entry("links").or_insert_with(|| links.take());
     }
     (state, false)
 }
