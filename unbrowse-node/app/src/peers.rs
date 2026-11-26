@@ -804,6 +804,8 @@ mod tests {
 
     #[test]
     fn sharing_checks_listing_content_without_matching_generated_terms() {
+        use serde_json::json;
+
         let mut signed = listing::SignedListing {
             route_id: "route-1".into(),
             site: "shop.example".into(),
