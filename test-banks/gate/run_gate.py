@@ -389,7 +389,7 @@ def parse_stream(lines):
         elif ev.get("type") == "result":
             final = ev.get("result") or ""
             meta = {k: ev.get(k) for k in ("duration_ms", "num_turns", "total_cost_usd", "is_error", "subtype",
-                                            "agent_cli")}
+                                            "agent_cli", "usage")}
     return calls, final, meta
 
 
