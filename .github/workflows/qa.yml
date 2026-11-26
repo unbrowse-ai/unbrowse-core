@@ -18,16 +18,16 @@ jobs:
       - name: Get the two exact QA builds
         env:
           GH_TOKEN: ${{ github.token }}
-          BASE_SHA: fd35b7f6b6f571c9792535dcf002d31d110bb51d
-          HEAD_SHA: b4b541ea385c085e74645900464d9b52046c9a7c
+          BASE_SHA: 4b71ca5b9d672d71b3876180adfdab4f9af27ce8
+          HEAD_SHA: 48d927828b8bd732cd5bb036eaf9b4147a6278d0
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           build_root="$RUNNER_TEMP/scorecard-builds"
           mkdir -p "$build_root/base" "$build_root/head"
-          [ "$(gh run view 45758901288 --repo "$REPO" --json headSha --jq .headSha)" = "$BASE_SHA" ]
+          [ "$(gh run view 45788706197 --repo "$REPO" --json headSha --jq .headSha)" = "$BASE_SHA" ]
           [ "$(gh api "repos/$REPO/branches/staging" --jq .commit.sha)" = "$BASE_SHA" ]
-          gh run download 45758901288 --repo "$REPO" --name qa-node-build --dir "$build_root/base"
+          gh run download 45788706197 --repo "$REPO" --name qa-node-build --dir "$build_root/base"
           for backoff in $(seq 1 24); do
             run_id=$(gh run list --repo "$REPO" --workflow pr-agent-checks.yml --commit "$HEAD_SHA" --limit 6 --json databaseId --jq '.[0].databaseId // ""')
             if [ -n "$run_id" ] && gh api "repos/$REPO/actions/runs/$run_id/artifacts" --jq '.artifacts[]|.name' | grep -Fxq pr-node-build; then
