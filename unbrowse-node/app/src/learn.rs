@@ -1040,8 +1040,21 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
     let address = page_address(url).unwrap_or_default();
     // The calls that answer the page with data: an ack (`{}`), a beacon or a call reporting the page itself (its
     // address, and what the address holds, carried along) isn't the page asking its backend for what it was asked.
-    let answering: Vec<&Exchange> =
-        trace.exchanges.iter().filter(|e| is_candidate(e, &site) && !reports_the_page(&e.url, e.request_body.as_deref(), &address)).collect();
+    let candidates: Vec<&Exchange> = trace.exchanges.iter().filter(|e| is_candidate(e, &site)).collect();
+    // When a data call names the page's own record, infer that route's path values from the record requests.
+    // A neighbouring call may ask for the page's section to choose a banner without making it a caller input.
+    let records: Vec<&Exchange> = segs.iter().rfind(|part| !part.is_empty()).filter(|_| wants_one(goal)).map(|slug| {
+        candidates.iter().copied().filter(|e| {
+            !e.is_main_document()
+                && e.url.host_str().is_some_and(|host| unbrowse_learn::identity::on_site(host, &site))
+                && answers_own_slug(e, slug)
+        }).collect()
+    }).unwrap_or_default();
+    let answering = if records.is_empty() {
+        candidates.into_iter().filter(|e| !reports_the_page(&e.url, e.request_body.as_deref(), &address)).collect()
+    } else {
+        records
+    };
     // A piece written the way a form writes (`coffee+shops`) is what was asked, spaces and all, where a call the page
     // made sends it so (`q=coffee shops`): the caller's value is the spaced one, which the call sends.
     let sent_as_a_value = |v: &str| {
@@ -3858,6 +3871,17 @@ fn model_stands(model: Option<usize>, top: Option<(f64, usize)>, score_of: impl 
     model.is_some_and(|i| top.is_none_or(|(best, at)| at == i || score_of(i).is_some_and(|s| s + 1.0 >= best)))
 }
 
+/// An article call sends its slug as a field of its own and answers with the slug's words in the title.
+fn answers_own_slug(e: &Exchange, value: &str) -> bool {
+    value.split('-').filter(|word| word.chars().count() >= 3).take(3).count() == 3
+        && sends_as_its_own(e, value)
+        && e.own_json().is_some_and(|answer| {
+            unbrowse_learn::slots::json_leaves(&answer).iter().any(|(_, text)| {
+                text.contains(char::is_whitespace) && unbrowse_learn::page::says_most_of(text, value)
+            })
+        })
+}
+
 /// The rule (FR-27b: answer by rule first where a rule is exact, a model otherwise): score each candidate by how
 /// much of the goal it carries, in its path, its answer's keys and its answer's text, how much data it answers
 /// with, and whether it is the site's own call; noise never wins. Every candidate, best first, with the reasons.
@@ -3887,11 +3911,22 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         // A call naming the page's address reports it (a beacon, an ad bid), unless it is the site's own call, or one
         // that sends what was asked as a value of its own, and its answer says that back: a search API that passes the
         // page along (`client_url=`) answers the page, on the site's host or the search provider's.
-        let answers_the_ask = (unbrowse_learn::identity::on_site(&c.host, &view.site) || query_values.iter().any(|v| sends_as_its_own(e, v)))
-            && e.response_body.as_deref().is_some_and(|b| query_values.iter().any(|v| v.chars().count() >= 2 && carries_text(b, v)) && answer_of(e).len() > 2);
-        if !c.page && !answers_the_ask && page.as_deref().is_some_and(|p| reports_the_page(&e.url, e.request_body.as_deref(), p)) {
-            out.push((0.0, c.index, true, vec!["it reports the page it fired on, never the data".to_string()]));
-            continue;
+        if !c.page && page.as_deref().is_some_and(|p| reports_the_page(&e.url, e.request_body.as_deref(), p)) {
+            let on_site = unbrowse_learn::identity::on_site(&c.host, &view.site);
+            let answers_the_ask = e.response_body.as_deref().is_some_and(|body| {
+                if answer_of(e).len() <= 2 {
+                    return false;
+                }
+                query_values.iter().filter(|v| v.chars().count() >= 2).any(|v| {
+                    let asks_itself = sends_as_its_own(e, v);
+                    ((on_site || asks_itself) && carries_text(body, v))
+                        || (on_site && answers_own_slug(e, v))
+                })
+            });
+            if !answers_the_ask {
+                out.push((0.0, c.index, true, vec!["it reports the page it fired on, never the data".to_string()]));
+                continue;
+            }
         }
         // The call's own name, not the values it carries: a query echoes whatever the page put in it. Read by its
         // words (`unread-message-count` is unread, message, count), never by letters inside one (`read` in `unread`).
@@ -4809,7 +4844,8 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     let rank = |h: &goal::Holding, i: usize| -> (bool, bool, usize, bool, bool, bool, bool, bool, usize, usize, usize) {
         let e = &trace.exchanges[i];
         let names = asks_for_itself(e, &subject);
-        let itself = one && (names == Some(true) || says_its_name(e, &subject));
+        let itself = one && (names == Some(true) || says_its_name(e, &subject)
+            || !e.is_main_document() && on_site(i) && subject.iter().any(|value| answers_own_slug(e, value)));
         // A page or a call that answers with data, over a fragment of markup: the page's "more results" is a piece of
         // the page that renders it, and earns nothing over it (it once outranked its page on the score alone, once the
         // page's own query values stopped counting for it).
@@ -11554,6 +11590,36 @@ mod tests {
             walked("GET", "https://lib.example/services/search/page?user_query=apollo+11&client_url=https%3A%2F%2Flib.example%2Fsearch%3Fquery%3Dapollo%252011", &hits, false),
         ]);
         assert_eq!(got.as_deref(), Ok("GET /services/search/page"));
+    }
+
+    /// The article request sends both its own slug and the current page's URL. Its answer renders the slug's
+    /// words as the article's title, rather than repeating the literal slug.
+    #[test]
+    fn an_article_call_that_carries_the_page_can_answer_with_its_title() {
+        let slug = "when-will-my-pension-contribution-rates-change";
+        let page = format!("https://pension.example/service/article/{slug}");
+        let mut article = walked(
+            "POST",
+            "https://pension.example/service/api/execute",
+            r#"{"returnValue":[{"Question":"When will my pension contribution rates change?","Answer":"Pension contribution rates change from January. Your employer pays the larger share."}],"cacheable":true}"#,
+            false,
+        );
+        article.request_body = Some(serde_json::json!({
+            "method": "getArticle",
+            "params": {"articleURL": slug, "currentPageURL": page}
+        }).to_string());
+        let shell = walked("GET", &page, "<html><head><title>Pension Board</title></head><body><main></main></body></html>", true);
+        let mut banner = walked(
+            "POST",
+            "https://pension.example/service/api/execute",
+            r#"{"returnValue":{"enabled":false,"message":"This section will be offline during scheduled maintenance."},"cacheable":true}"#,
+            false,
+        );
+        banner.request_body = Some(r#"{"method":"getBanner","params":{"page":"article"}}"#.into());
+        let goal = "pension contribution rates for employees";
+        let trace = Trace { exchanges: vec![shell, banner, article], inputs: vec![] };
+        assert_eq!(path_inputs(&page, goal, &trace).0, vec![("article".into(), slug.into())]);
+        assert_eq!(picked(&page, goal, trace.exchanges).as_deref(), Ok("POST /service/api/execute"));
     }
 
     /// A site that challenges a cold browser loads the page twice: the challenge's interstitial (empty, replaced at
