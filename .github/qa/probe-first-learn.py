@@ -57,6 +57,8 @@ parser.add_argument("incoming", type=Path)
 parser.add_argument("digest")
 parser.add_argument("out", type=Path)
 args = parser.parse_args()
+if args.arm == 'candidate':
+    os.umask(0o077)
 helper = Path(__file__).with_name("pr_guest.py").resolve()
 cli = [sys.executable, "-I", str(helper)]
 archive = args.out / "build.tar"

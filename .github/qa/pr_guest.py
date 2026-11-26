@@ -29,6 +29,12 @@ PROGRAMS = {
 MAX_PROGRAM_BYTES = 768 * 1024 * 1024
 MAX_BUILD_BYTES = len(PROGRAMS) * MAX_PROGRAM_BYTES
 MAX_SDK_BYTES = 64 * 1024 * 1024
+MAX_SKILL_BYTES = 256 * 1024
+ARTIFACT_BYTES = {
+    "node-build.tar": MAX_BUILD_BYTES,
+    "pr-npm.tgz": MAX_SDK_BYTES,
+    "pr-skills.tar": MAX_SDK_BYTES,
+}
 GUEST = "nobody"
 GUEST_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
 SUDO_ENV = {"PATH": GUEST_PATH}
@@ -175,12 +181,18 @@ def check_port(port):
         raise ValueError("the QA port must leave room for its devnet and avoid the owner's node")
 
 
+def guest_kit(scratch):
+    kit = scratch / "kit"
+    kit.mkdir(mode=0o755, exist_ok=True)
+    kit.chmod(0o755)
+    return kit
+
+
 def start_qa(scratch, port, output, sdk_package=None):
     """Run the existing QA bootstrap as the guest and keep its files out of the runner's environment."""
     scratch = checked_scratch(scratch)
     check_port(port)
-    kit = scratch / "kit"
-    kit.mkdir(mode=0o755)
+    kit = guest_kit(scratch)
     sources = Path(__file__).resolve().parent
     for name in ("start-node.sh", "qa_tools.py", "pr_guest.py"):
         shutil.copyfile(sources / name, kit / name)
@@ -234,12 +246,11 @@ def owner_only(path, flags):
     return os.open(path, flags, 0o600)
 
 
-def start_gate(scratch, port, output):
+def start_gate(scratch, port, output, token_only=False):
     """Start a bank scratch node and construct its model-facing MCP config on the runner."""
     scratch = checked_scratch(scratch)
     check_port(port)
-    kit = scratch / "kit"
-    kit.mkdir(mode=0o755, exist_ok=True)
+    kit = guest_kit(scratch)
     bootstrap = kit / "scratch-node.sh"
     if not bootstrap.exists():
         source = Path(__file__).resolve().parents[2] / "test-banks/popular-sites/scratch-node.sh"
@@ -265,12 +276,15 @@ def start_gate(scratch, port, output):
                                     cwd=scratch, env=SUDO_ENV, text=True, timeout=10).strip()
     config = {"mcpServers": {"unbrowse": unbrowse_mcp(scratch, port, token, folder / "home/node")}}
     with open(output, "x", opener=owner_only) as path:
-        json.dump(config, path)
+        if token_only:
+            path.write(token + "\n")
+        else:
+            json.dump(config, path)
 
 
 def take_artifact(directory, member, destination):
     """Copy a single blob from an Actions artifact without extracting its paths or modes."""
-    expected_size = {"node-build.tar": MAX_BUILD_BYTES, "pr-npm.tgz": MAX_SDK_BYTES}[member]
+    expected_size = ARTIFACT_BYTES[member]
     archives = list(directory.iterdir())
     if len(archives) != 1 or not archives[0].is_file() or archives[0].is_symlink():
         raise ValueError("expected one raw Actions artifact blob")
@@ -285,6 +299,23 @@ def take_artifact(directory, member, destination):
             raise ValueError("the Actions artifact member must be a bounded regular file")
         with bundle.open(entry) as source, open(destination, "xb", opener=owner_only) as output:
             shutil.copyfileobj(source, output, length=1024 * 1024)
+
+
+def take_skills(archive, directory):
+    """Install only Markdown skill descriptions into an otherwise empty project."""
+    with tarfile.open(archive, mode="r:") as bundle:
+        for member in bundle:
+            match = re.fullmatch(r"skills/([a-z0-9][a-z0-9-]{0,63})/SKILL\.md", member.name)
+            if not match:
+                continue
+            if not member.isfile() or not 0 < member.size <= MAX_SKILL_BYTES or member.sparse is not None:
+                raise ValueError("a skill description must be a bounded regular file")
+            target = directory / match[1]
+            target.mkdir()
+            with bundle.extractfile(member) as source, open(target / "SKILL.md", "xb", opener=owner_only) as output:
+                shutil.copyfileobj(source, output)
+    if not any(directory.iterdir()):
+        raise ValueError("the pull request did not supply any skill descriptions")
 
 
 def read_picture(root, name):
@@ -325,6 +356,16 @@ def copy_picture(scratch, name, destination):
         output.write(data)
 
 
+def copy_node_log(scratch, destination):
+    scratch = checked_scratch(scratch)
+    home = scratch / "guest"
+    log = subprocess.check_output([
+        *user_switch(home, scratch / "build"), "/usr/bin/tail", "-c", "8388608", str(home / "node/node.log"),
+    ], cwd=scratch, env=SUDO_ENV, timeout=20)
+    with open(destination, "xb", opener=owner_only) as output:
+        output.write(re.sub(rb"\bunb_[A-Za-z0-9_.-]+", b"[redacted]", log))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="operation", required=True)
@@ -344,14 +385,21 @@ def main():
     gate.add_argument("scratch", type=Path)
     gate.add_argument("port", type=int)
     gate.add_argument("mcp_config", type=Path)
+    gate.add_argument("--token-only", action="store_true")
     artifact = subcommands.add_parser("take-artifact")
     artifact.add_argument("directory", type=Path)
-    artifact.add_argument("member", choices=("node-build.tar", "pr-npm.tgz"))
+    artifact.add_argument("member", choices=ARTIFACT_BYTES)
     artifact.add_argument("destination", type=Path)
+    skills = subcommands.add_parser("take-skills")
+    skills.add_argument("archive", type=Path)
+    skills.add_argument("directory", type=Path)
     copying = subcommands.add_parser("copy-picture")
     copying.add_argument("scratch", type=Path)
     copying.add_argument("name")
     copying.add_argument("destination", type=Path)
+    logging = subcommands.add_parser("copy-node-log")
+    logging.add_argument("scratch", type=Path)
+    logging.add_argument("destination", type=Path)
     reading = subcommands.add_parser("read-picture")
     reading.add_argument("root", type=Path)
     reading.add_argument("name")
@@ -364,11 +412,15 @@ def main():
         elif options.operation == "start-qa":
             print(json.dumps(start_qa(options.scratch, options.port, options.mcp_config, options.sdk_package)))
         elif options.operation == "start-gate":
-            start_gate(options.scratch, options.port, options.mcp_config)
+            start_gate(options.scratch, options.port, options.mcp_config, options.token_only)
         elif options.operation == "take-artifact":
             take_artifact(options.directory, options.member, options.destination)
+        elif options.operation == "take-skills":
+            take_skills(options.archive, options.directory)
         elif options.operation == "copy-picture":
             copy_picture(options.scratch, options.name, options.destination)
+        elif options.operation == "copy-node-log":
+            copy_node_log(options.scratch, options.destination)
         else:
             sys.stdout.buffer.write(read_picture(options.root, options.name))
     except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError, zipfile.BadZipFile) as error:
