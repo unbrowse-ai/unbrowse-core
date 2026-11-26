@@ -634,7 +634,7 @@ def _todo(args):
 def cmd_prepare(args):
     todo = _todo(args)
     cold = [t for t in todo if not t.get("after")]
-    paired = {t["after"] for t in todo if t.get("after")} if args.slice else set()
+    paired = {t["after"] for t in todo if t.get("after")} if args.slice or getattr(args, "browser_pairs", False) else set()
     rounds = [cold[i:i + args.per] for i in range(0, len(cold), args.per)]
     if len(rounds) > len(args.mcp):
         raise SystemExit(f"{len(rounds)} rounds of {args.per} need {len(rounds)} nodes; {len(args.mcp)} given")

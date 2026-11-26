@@ -191,9 +191,10 @@ class TheTaskList(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with redirect_stdout(io.StringIO()):
-                self.assertEqual(qr.main(["prepare", "--dir", tmp, "--tasks", bank, "--ids", warm,
+                self.assertEqual(qr.main(["prepare", "--dir", tmp, "--tasks", bank, "--browser-pairs", "--ids", warm,
                                           "--mcp", "the-same-node.json"]), 0)
             round_dir = root / "round-0"
+            self.assertIn(qr.rg.PAIRED_COLD_RULES.encode(), (round_dir / "000.args").read_bytes())
             for task_id, folder, how in ((cold, round_dir, "learned"), (warm, round_dir / "warm", "called")):
                 self.assertEqual(json.loads((folder / "000.task.json").read_text())["id"], task_id)
                 self.assertIn(b"the-same-node.json", (folder / "000.args").read_bytes())
@@ -207,10 +208,17 @@ class TheTaskList(unittest.TestCase):
                 if task_id == warm:
                     row["after"] = cold
                 (folder / "000.res.json").write_text(json.dumps(row))
+            (round_dir / "000.chrome-launches.txt").write_text("1\n")
+            warm_evidence = round_dir / "warm" / "chrome-launches.txt"
             out = str(root / "results.jsonl")
-            self.assertEqual(qr.main(["collect", "--dir", tmp, "--tasks", bank, "--out", out]), 0)
-            self.assertEqual([(row["id"], row["class"]) for row in qr.rg.load_results(out).values()],
-                             [(cold, "right"), (warm, "right")])
+            collect = ["collect", "--dir", tmp, "--tasks", bank, "--browser-pairs", "--out", out]
+            for launches, expected in (("0\n", "right"), ("1\n", "wrong"), ("missing\n", "infra")):
+                with self.subTest(warm_launches=launches):
+                    warm_evidence.write_text(launches)
+                    Path(out).write_text("")
+                    self.assertEqual(qr.main(collect), 0)
+                    self.assertEqual([(row["id"], row["class"]) for row in qr.rg.load_results(out).values()],
+                                     [(cold, "right"), (warm, expected)])
 
 
 class TheClientReachesTheNodeAsThatCommitsAgentsDid(unittest.TestCase):
