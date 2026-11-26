@@ -550,6 +550,31 @@ printf '%s\n' '{"type":"text","part":{"text":"key route answered"}}'
                     self.assertEqual(events[-1]["agent_cli"]["model"], "opencode/fixture")
                     self.assertIn("OpenCode Console", got.stderr)
 
+    def test_console_balance_refusal_falls_back_to_go_before_model_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            fake(d, "opencode", """[ "$OPENCODE_API_KEY" = console-fixture ] || exit 2
+model=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = -m ]; then shift; model=$1; break; fi
+    shift
+done
+printf '%s\\n' "$model" >> attempts
+if [ "$model" = opencode/fixture ]; then
+    printf '%s\\n' '{"type":"error","error":{"message":"Insufficient balance. This request is pay-as-you-go, billed to OpenCode Models credits."}}'
+    exit 1
+fi
+printf '%s\\n' '{"type":"text","part":{"text":"go answered"}}'
+""")
+            env = self.env(d, AGENT_AUTH="key", AGENT_MODEL="opencode/fixture", OPENCODE_API_KEY="console-fixture")
+            got = run(env, ["-p", "check", "--output-format", "stream-json"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            events = [json.loads(line) for line in got.stdout.splitlines()]
+            self.assertEqual([event["type"] for event in events], ["system", "assistant", "result"])
+            self.assertEqual(events[-1]["result"], "go answered")
+            self.assertTrue(events[-1]["agent_cli"]["used_fallback"])
+            self.assertEqual((d / "attempts").read_text().splitlines(), ["opencode/fixture", "opencode-go/deepseek-v4-pro"])
+
     def test_the_credential_endpoint_returns_an_access_grant_without_following_redirects(self):
         spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
         cli = importlib.util.module_from_spec(spec)

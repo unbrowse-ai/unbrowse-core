@@ -53,6 +53,8 @@ Writes, and SDK polish. The selected ChatGPT account must have Ultrafast access.
 usable grant, or the account refuses before the model generates text, spends tokens or calls a tool, it retries once
 through OpenCode Console using `OPENCODE_API_KEY` and `AGENT_MODEL` (or the wrapper's default model). The job log
 records the switch.
+If an OpenCode Models request is refused for insufficient credits before work begins, the same key is tried once
+with the wrapper's OpenCode Go default. Go requires active coverage for the key.
 Skill-trigger trials that use a fallback still score on that run. A staging cache entry requires every trial to
 finish successfully on its configured primary route.
 
