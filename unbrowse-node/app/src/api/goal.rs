@@ -1163,9 +1163,9 @@ pub(super) fn said_with_another_value<'a>(routes: &'a [store::Route], goal: &str
 pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
     use unbrowse_learn::goal::{self, Shape};
 
-    let read = goal::only_reads(goal);
-    let release = !goal::asks_a_change(goal) && !goal::opens_with_a_change(goal) && goal::fields(goal).iter().any(|field| field.shape == Shape::ReleaseVersion);
-    if !read && !release {
+    let release = goal::fields(goal).iter().any(|field| field.shape == Shape::ReleaseVersion);
+    let reads = if release { release_read(goal) } else { goal::only_reads(goal) };
+    if !reads {
         return Vec::new();
     }
     let asked = asked_of(goal, url);
@@ -1175,13 +1175,27 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
         .filter(|r| !r.write && r.fetched.is_none() && !r.judged.named && fits(r, url))
         .filter(|r| !release || page.as_ref().is_some_and(|page| url::Url::parse(&r.root).is_ok_and(|root| &root == page)))
         .filter_map(|r| {
-            let document = release && r.graph.steps.last().is_some_and(|step| step.reads_page) && calls_the_page_itself(r, url);
-            let shared = if read { goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count() } else { 0 };
+            let document = release && r.graph.steps.last().is_some_and(|step| step.reads_page
+                && step.url.split_once('?').map(|(_, query)| query) == page.as_ref().and_then(url::Url::query))
+                && calls_the_page_itself(r, url);
+            let shared = if release { 0 } else { goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count() };
             (document || shared > 0).then_some(((document, shared), r))
         })
         .collect();
     found.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
     found.into_iter().map(|(_, r)| r).collect()
+}
+
+/// A release document can answer an explicit read or a noun phrase beginning with the release qualifier.
+fn release_read(goal: &str) -> bool {
+    let phrase = goal.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let phrase = match phrase.split_once(char::is_whitespace) {
+        Some((intro, rest)) if intro.eq_ignore_ascii_case("please") || intro.eq_ignore_ascii_case("the") => rest.trim_start(),
+        _ => phrase,
+    };
+    !unbrowse_learn::goal::asks_a_change(goal)
+        && (unbrowse_learn::goal::opens_with_a_read(phrase)
+            || phrase.split_whitespace().next().is_some_and(|word| matches!(word.to_ascii_lowercase().as_str(), "latest" | "current" | "published")))
 }
 
 /// The words of `goal` that ask for a field, without the site's own name: every goal on a site may name it ("search
@@ -1751,8 +1765,11 @@ pub(super) fn takes_all<'a>(found: Vec<&'a store::Route>, given: &HashMap<String
 }
 
 pub(super) fn route_can_reuse_for_url(route: &store::Route, url: &str) -> bool {
-    let has_query_value = url::Url::parse(url).ok().is_some_and(|u| unbrowse_learn::trace::asked_pairs(&u).iter().any(|(_, v)| !v.is_empty()));
+    let Ok(page) = url::Url::parse(url) else { return true };
+    let has_query_value = unbrowse_learn::trace::asked_pairs(&page).iter().any(|(_, v)| !v.is_empty());
     !has_query_value || !route.inputs.is_empty()
+        || (!route.write && url::Url::parse(&route.root).is_ok_and(|root| root == page)
+            && route.graph.steps.last().is_some_and(|step| step.reads_page && step.method == "GET" && url::Url::parse(&step.url).is_ok_and(|sent| sent == page)))
 }
 
 /// What a plain request for `url` says (`learn::learn_plain`): a route when the page answers with data itself.

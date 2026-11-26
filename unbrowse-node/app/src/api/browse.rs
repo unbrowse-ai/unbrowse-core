@@ -93,7 +93,10 @@ fn actions_for(role: &str) -> Vec<&'static str> {
     }
 }
 
-fn site_for_browse_result(result: Result<&str, &str>, previous: impl FnOnce() -> Option<String>) -> Option<String> {
+fn site_for_browse_result(result: Result<&str, &str>, stopped: bool, previous: impl FnOnce() -> Option<String>) -> Option<String> {
+    if stopped {
+        return None;
+    }
     match result {
         Ok(site) => Some(site.into()),
         Err(agent_browser_core::session::STOPPED) => None,
@@ -151,8 +154,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     let n = node.clone();
     // The step ends on its ask's stop flag (`mint::stops_with`): a wait for the site's profile, a walk it starts.
     let stop = super::mcp::ask_stop();
+    let command_stop = stop.clone();
     super::asks::phase("browse");
-    let out = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || {
+    let out = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(command_stop, || {
         let (goal, session) = (goal2, session2);
         let named = Some(site.as_str()).filter(|s| !s.is_empty());
         let on = crate::browse::site(&args, named, &session)?;
@@ -354,7 +358,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     node.events.emit("activity", ());
     // A command that timed out may still have done its work (a page that never goes quiet still loaded): the node
     // learns from what the browser did either way.
-    let on = site_for_browse_result(out.as_ref().map(|(on, ..)| on.as_str()).map_err(String::as_str), || crate::browse::last_site(&session));
+    let stopped = stop.load(std::sync::atomic::Ordering::Relaxed);
+    let on = site_for_browse_result(out.as_ref().map(|(on, ..)| on.as_str()).map_err(String::as_str), stopped, || crate::browse::last_site(&session));
     if let (true, Some(on)) = (leaves && !learning, &on) {
         crate::browse::set_goal(on, &session, &goal);
     }
@@ -1049,9 +1054,10 @@ mod observe_tests {
     #[test]
     fn a_cancelled_navigation_does_not_supply_a_site_for_its_new_goal() {
         let previous = || Some("before.example".to_string());
-        assert_eq!(site_for_browse_result(Err(agent_browser_core::session::STOPPED), previous), None);
-        assert_eq!(site_for_browse_result(Err("the browser timed out"), previous).as_deref(), Some("before.example"));
-        assert_eq!(site_for_browse_result(Ok("after.example"), previous).as_deref(), Some("after.example"));
+        assert_eq!(site_for_browse_result(Err(agent_browser_core::session::STOPPED), false, previous), None);
+        assert_eq!(site_for_browse_result(Err("the browser did not start"), true, previous), None);
+        assert_eq!(site_for_browse_result(Err("the browser timed out"), false, previous).as_deref(), Some("before.example"));
+        assert_eq!(site_for_browse_result(Ok("after.example"), false, previous).as_deref(), Some("after.example"));
     }
 
     /// Loom's library, opened signed in, was told "a check that asks for a person, not the page asked for": its first

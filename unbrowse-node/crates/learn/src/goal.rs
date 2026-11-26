@@ -443,7 +443,7 @@ impl Read {
     }
 }
 
-/// A page can show its release in its heading, under an explicit version label, or in a tag row with the `latest` alias.
+/// A page can show its release in its heading, a version label tied to the document, or a supported tag row.
 fn page_shows_release(title: &str, text: &str) -> bool {
     let name = title.split_whitespace().next().unwrap_or_default();
     let heading = |line: &str| {
@@ -453,19 +453,35 @@ fn page_shows_release(title: &str, text: &str) -> bool {
                 && release_parts(version).is_some_and(|parts| version.starts_with(['v', 'V']) || !dotted_day(parts))
         })
     };
-    if heading(title) || text.lines().find(|line| !line.trim().is_empty()).is_some_and(heading) {
+    if heading(title) || text.lines().find(|line| !line.trim().is_empty()).is_some_and(|line| heading(line) || labelled_release(line)) {
         return true;
     }
     // A rendered tag list may put its comma separators on separate lines.
+    let mut tag_lines = 0usize;
     text.replace("\n,\n", ", ").lines().any(|line| {
-        let mut tags = line.split(',').map(str::trim);
-        if tags.next().is_some_and(release_version_token) && tags.any(|tag| tag.eq_ignore_ascii_case("latest")) {
+        let line = line.trim();
+        if line.split_once(char::is_whitespace).is_some_and(|(subject, rest)| subject.eq_ignore_ascii_case(name) && labelled_release(rest)) {
             return true;
         }
-        let Some((label, value)) = line.trim().split_once(':').or_else(|| line.trim().rsplit_once(char::is_whitespace)) else { return false };
-        matches!(label.trim().to_ascii_lowercase().as_str(), "latest version" | "latest release" | "latest tag" | "current version" | "current release" | "current tag")
-            && release_version_token(value.trim().trim_end_matches('.'))
+        if ["supported tags", "supported releases"].iter().any(|heading| line.get(..heading.len()).is_some_and(|start| start.eq_ignore_ascii_case(heading))) {
+            tag_lines = 3;
+            return false;
+        }
+        if tag_lines == 0 {
+            return false;
+        }
+        // A short section heading can span several rendered lines before the tag row.
+        tag_lines -= 1;
+        let mut tags = line.split(',').map(str::trim);
+        tags.next().is_some_and(release_version_token) && tags.any(|tag| tag.eq_ignore_ascii_case("latest"))
     })
+}
+
+fn labelled_release(line: &str) -> bool {
+    let line = line.trim();
+    let Some((label, value)) = line.split_once(':').or_else(|| line.rsplit_once(char::is_whitespace)) else { return false };
+    matches!(label.trim().to_ascii_lowercase().as_str(), "latest version" | "latest release" | "latest tag" | "current version" | "current release" | "current tag")
+        && release_version_token(value.trim().trim_end_matches('.'))
 }
 
 fn release_version_token(value: &str) -> bool {
@@ -651,7 +667,7 @@ pub fn asks_a_change(goal: &str) -> bool {
 }
 
 /// The words that ask for a change (`asks_a_change`, `opens_with_a_change`).
-const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "publish", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
+const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
 
 /// Whether `goal` opens by asking for a change ("submit the order", "register an account", "check out", "log in"):
 /// its first word is the change it asks for. Loading a page changes nothing, so no call a page sends by itself as it
@@ -795,7 +811,7 @@ mod tests {
             assert!(!page_holding(&page, &asked, &[]).has_shapes(), "{date}");
         }
         for version in ["2.34.2", "v2026.11.26"] {
-            let page = serde_json::json!({"title":"Example library", "text":format!("Last updated: 2026.11.26\nLatest version {version}")});
+            let page = serde_json::json!({"title":"Widget", "text":format!("Latest version {version}\nLast updated: 2026.11.26")});
             assert!(page_holding(&page, &asked, &[]).has_shapes(), "{version}");
         }
         assert!(holding(&serde_json::json!({"latest_version":"2026.11.26"}), &asked, &[]).has_shapes());
@@ -804,10 +820,10 @@ mod tests {
     #[test]
     fn a_release_read_requires_the_packages_own_version_on_a_rendered_page() {
         let ask = fields("latest published version of widget");
-        for text in ["No Widget releases have been published. Requires Python 3.11.2.", "Examples\nInstall widget 2.33.0\nUpdated instructions for 2.34.2", "Changelog\n2.33.0\n2.32.0"] {
+        for text in ["No Widget releases have been published. Requires Python 3.11.2.", "No Widget releases have been published\nBuild dependencies\nPython\nLatest version: 3.11.2", "Examples\nInstall widget 2.33.0\nUpdated instructions for 2.34.2", "Changelog\n2.33.0\n2.32.0"] {
             assert!(!page_holding(&serde_json::json!({"title":"Widget", "text":text}), &ask, &[]).has_shapes(), "{text}");
         }
-        for text in ["Widget 2.34.2\nRequires Python 3.11.2", "Supported tags\n2.34.2\n,\nstable\n,\nlatest", "Details\nLatest version: 2.34.2"] {
+        for text in ["Widget 2.34.2\nRequires Python 3.11.2", "Supported tags\n2.34.2\n,\nstable\n,\nlatest", "Details\nWidget latest version: 2.34.2"] {
             assert!(page_holding(&serde_json::json!({"title":"Widget | Registry", "text":text}), &ask, &[]).has_shapes(), "{text}");
         }
     }
