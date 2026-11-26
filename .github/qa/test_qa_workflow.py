@@ -246,11 +246,9 @@ class ScrubReadsTheReportTest(unittest.TestCase):
         def setup(root):
             (root / "qa-work/qa-verdict.json").write_text('{"pass": true, "checks": [{"n": 1}]}')
             (root / "qa-work/qa-report.md").write_text("1 pass")
-        for workflow in (WORKFLOW, WORKFLOW.with_name("pr-agent-checks.yml")):
-            with self.subTest(workflow=workflow.name):
-                verdict, report = self.run_scrub(workflow, setup)
-                self.assertIn('"pass": true', verdict)
-                self.assertEqual(report, "1 pass")
+        verdict, report = self.run_scrub(WORKFLOW, setup)
+        self.assertIn('"pass": true', verdict)
+        self.assertEqual(report, "1 pass")
 
     def test_the_root_report_wins_and_a_planted_link_is_not_followed(self):
         def setup(root):

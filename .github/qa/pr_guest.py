@@ -348,6 +348,16 @@ def copy_picture(scratch, name, destination):
         output.write(data)
 
 
+def copy_node_log(scratch, destination):
+    scratch = checked_scratch(scratch)
+    home = scratch / "guest"
+    log = subprocess.check_output([
+        *user_switch(home, scratch / "build"), "/usr/bin/tail", "-c", "8388608", str(home / "node/node.log"),
+    ], cwd=scratch, env=SUDO_ENV, timeout=20)
+    with open(destination, "xb", opener=owner_only) as output:
+        output.write(re.sub(rb"\bunb_[A-Za-z0-9_.-]+", b"[redacted]", log))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="operation", required=True)
@@ -378,6 +388,9 @@ def main():
     copying.add_argument("scratch", type=Path)
     copying.add_argument("name")
     copying.add_argument("destination", type=Path)
+    logging = subcommands.add_parser("copy-node-log")
+    logging.add_argument("scratch", type=Path)
+    logging.add_argument("destination", type=Path)
     reading = subcommands.add_parser("read-picture")
     reading.add_argument("root", type=Path)
     reading.add_argument("name")
@@ -397,6 +410,8 @@ def main():
             take_skills(options.archive, options.directory)
         elif options.operation == "copy-picture":
             copy_picture(options.scratch, options.name, options.destination)
+        elif options.operation == "copy-node-log":
+            copy_node_log(options.scratch, options.destination)
         else:
             sys.stdout.buffer.write(read_picture(options.root, options.name))
     except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError, zipfile.BadZipFile) as error:

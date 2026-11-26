@@ -358,10 +358,6 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertNotIn("pull_request_target", _triggers(yaml.safe_load(text)), str(workflow))
             if not re.search(r"\$\{\{\s*secrets\.[A-Za-z0-9_]+", text):
                 continue
-            # The one pull request workflow that holds a secret is held to its own, stricter rules below
-            # (test_pr_agent_checks_*): a ready pull request into staging from a branch of this repository (UNB-248).
-            if workflow == PR_AGENT_CHECKS:
-                continue
             # Secret-bearing automation is post-merge/manual on staging, or an OpenCode agent after a pull request's run
             # (held to `_opencode_agent_problems`); reject PR triggers and explicit PR checkouts.
             self.assertNotRegex(text, r"(?m)^\s*pull_request(?:_[a-z_]+)?:", str(workflow))
@@ -732,63 +728,41 @@ class WorkflowSecurityTest(unittest.TestCase):
                 self.assertFalse(_evaluate(cond, draft, same_repo), f"job {name} runs for draft={draft} same_repo={same_repo}")
             self.assertTrue(_evaluate(cond, False, True), f"job {name} never runs on a ready same-repo pull request")
 
-    def test_pr_agent_checks_the_credential_is_only_in_its_environment(self):
+    def test_pr_agent_checks_limits_oidc_to_the_pinned_model_workflow(self):
         jobs = self._pr_doc()["jobs"]
-        with_secret = set()
+        self.assertEqual({name for name, job in jobs.items() if job.get("permissions", {}).get("id-token") == "write"},
+                         {"models"})
         for name, job in jobs.items():
-            body = str(job)
-            permissions = job.get("permissions", {})
-            self.assertIsInstance(permissions, dict, f"job {name}: permissions listed, never write-all")
-            self.assertNotIn("write", {str(v).lower() for v in permissions.values()}, f"job {name} holds a write permission")
-            self.assertNotRegex(body, r"\bgh\s+(?:pr|api|issue)\b", f"job {name} talks to GitHub")
-            if re.search(r"\$\{\{\s*secrets\.", body):
-                with_secret.add(name)
-                self.assertEqual(job.get("environment"), "pr-agent-checks", f"job {name} holds a secret outside the environment")
+            self.assertNotIn("secrets.", str(job), name)
+            self.assertNotIn("environment", job, name)
             for step in job.get("steps", []):
                 if str(step.get("uses", "")).startswith("actions/checkout@"):
-                    self.assertNotIn("ref", step.get("with") or {}, f"job {name} checks out a ref other than the merge commit")
-                self.assertFalse(str(step.get("uses", "")).startswith(("actions/cache/save@", "actions/cache@")), f"job {name} saves a cache")
-        self.assertEqual(with_secret, {"qa", "skills", "slice"}, "the model's jobs, and no other, hold the credential")
-        # This test runs on the pull request's own workflows before any job holding the credential may start.
-        security = jobs["security"]
-        self.assertNotIn("secrets", str(security))
-        self.assertNotIn("environment", security)
-        self.assertIn("python3 -I .github/scripts/test/test_workflow_security.py", str(security["steps"]))
-        for name in with_secret:
-            needs = jobs[name].get("needs", [])
-            self.assertIn("security", [needs] if isinstance(needs, str) else needs, f"job {name} starts before the security test passed")
-        self.assertNotIn("secrets", str(jobs["build"]))
-        self.assertNotIn("environment", jobs["build"])
-        # The pull request's head is read for one thing only: which repository it came from.
-        text = PR_AGENT_CHECKS.read_text()
-        self.assertEqual(set(re.findall(r"pull_request\.head\.[\w.]+", text)), {"pull_request.head.repo.full_name"})
-        self.assertNotRegex(text, r"refs/pull/|github\.head_ref")
-        # No other workflow may use the environment, so only these guarded runs can reach what it holds.
-        for workflow in [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]:
-            if workflow == PR_AGENT_CHECKS:
-                continue
-            for name, job in (yaml.safe_load(workflow.read_text()).get("jobs") or {}).items():
-                env = job.get("environment")
-                env = env.get("name") if isinstance(env, dict) else env
-                self.assertNotIn("pr-agent-checks", str(env or ""), f"{workflow.name}: job {name}")
+                    self.assertNotIn("ref", step.get("with") or {}, name)
+                self.assertFalse(str(step.get("uses", "")).startswith(("actions/cache/save@", "actions/cache@")), name)
+        models = jobs["models"]
+        self.assertEqual(models["permissions"], {"actions": "read", "contents": "read", "id-token": "write"})
+        self.assertRegex(models["uses"], r"^unbrowse-ai/unbrowse-core/\.github/workflows/pr-oauth-qa\.yml@[a-f0-9]{40}$")
+        self.assertEqual(set(models["needs"]), {"security", "build"})
+        self.assertIn("python3 -I .github/scripts/test/test_workflow_security.py", str(jobs["security"]["steps"]))
+        self.assertNotIn("uses", jobs["verdict"])
 
     def test_pr_agent_checks_run_only_the_build_this_run_made(self):
         jobs = self._pr_doc()["jobs"]
         build = jobs["build"]
         self.assertIn("digest", build["outputs"])
         self.assertIn("shasum -a 256", str(build))
-        for name, job in jobs.items():
-            steps = job.get("steps", [])
-            for i, step in enumerate(steps):
-                if not str(step.get("uses", "")).startswith("actions/download-artifact@") or (step.get("with") or {}).get("name") != "pr-node-build":
-                    continue
-                self.assertIn("build", job.get("needs", []), f"job {name}")
-                unpack = steps[i + 1]
-                self.assertEqual(unpack.get("env", {}).get("DIGEST"), "${{ needs.build.outputs.digest }}", f"job {name}")
-                run = str(unpack.get("run", ""))
-                self.assertLess(run.index("shasum -a 256 -c"), run.index("tar -xf"), f"job {name} unpacks before checking the digest")
-                for later in steps[:i]:
-                    self.assertNotIn("node-build", str(later), f"job {name} touches the build before checking it")
+        self.assertEqual(jobs["models"]["with"], {
+            "build_digest": "${{ needs.build.outputs.digest }}",
+            "skill_key": "${{ needs.build.outputs.skill_key }}",
+        })
+        self.assertEqual(jobs["report"]["needs"], "models")
+        model_jobs = yaml.safe_load((ROOT / ".github/workflows/pr-oauth-qa.yml").read_text())["jobs"]
+        for name in ("qa", "slice"):
+            steps = model_jobs[name]["steps"]
+            starter = next(s for s in steps if str(s.get("id", "")) in ("guest", "gate"))
+            self.assertEqual(starter["env"]["DIGEST"], "${{ inputs.build_digest }}", name)
+            self.assertIn('stage "$archive" "$DIGEST"', starter["run"])
+            self.assertNotIn("tar -xf", str(steps), name)
 
     def test_pr_agent_checks_verdict_is_red_for_a_fork_a_draft_or_any_job_that_did_not_pass(self):
         # A job skipped by its `if` counts as passed to a required check, so the requirement is the verdict: it runs on
@@ -812,15 +786,16 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertEqual(env["RESULTS"], "${{ toJSON(needs) }}")
 
     def test_pr_agent_checks_a_missing_credential_fails_rather_than_passes(self):
-        # qa.yml warns and passes with no credential; a required check that passed that way would prove nothing.
-        jobs = self._pr_doc()["jobs"]
-        for name in ("qa", "skills"):
-            auth = jobs[name]["steps"][0]
-            self.assertEqual(auth.get("id"), "auth")
-            self.assertIn("exit 1", str(auth["run"]), f"job {name}")
-            self.assertNotIn("::warning::", str(auth["run"]), f"job {name}")
-            for step in jobs[name]["steps"][1:]:
-                self.assertNotIn("steps.auth.outputs.ok", str(step.get("if", "")), f"job {name}: a step skipped for want of a credential")
+        model_jobs = yaml.safe_load((ROOT / ".github/workflows/pr-oauth-qa.yml").read_text())["jobs"]
+        preflight = next(s for s in model_jobs["skills"]["steps"] if s.get("name") == "Check the subscription OAuth grant")
+        self.assertIn("agent_cli.py --check-subscription", preflight["run"])
+        self.assertNotIn("continue-on-error", preflight)
+        self.assertNotIn("if", preflight)
+        for name in ("qa", "slice"):
+            steps = model_jobs[name]["steps"]
+            verdict = next(s for s in steps if s.get("name", "").endswith(("Verdict", "verdict")))
+            self.assertNotIn("continue-on-error", verdict)
+            self.assertIn("verdict", verdict["run"])
 
     def test_no_fork_pull_request_reaches_a_local_pool_slot(self):
         # UNB-166. The repository is private, forking is off and fork pull requests run no workflow (repo settings,
@@ -844,8 +819,7 @@ class WorkflowSecurityTest(unittest.TestCase):
                 cond = str(job.get("if", ""))
                 self.assertTrue(_opens_with(cond, SAME_REPO_GUARD) or _opens_with(cond, PR_GUARD), f"{where}: its `if` opens with the same-repository guard")
                 self.assertFalse(_runs_for_a_fork(cond), f"{where} runs for a fork's pull request")
-        # Three since pr-agent-checks.yml's copy of the MCP check went (22 Nov 2026): qa, skills and slice.
-        self.assertGreaterEqual(checked, 3, "the pull-request workflows' pool jobs were found")
+        self.assertEqual(checked, 0, "pull-request code always runs on hosted runners")
 
     def test_no_job_waits_on_a_local_runner_without_a_fallback(self):
         # A job named for a local runner waits for ever when that runner is asleep, offline or busy, and the run never
@@ -882,7 +856,7 @@ class WorkflowSecurityTest(unittest.TestCase):
                 place = jobs["place"]
                 self.assertRegex(str(place.get("runs-on")), HOSTED, f"{path.name}: the place job runs on a hosted machine")
                 self.assertEqual(place.get("permissions"), {"actions": "read", "contents": "read"}, f"{path.name}: place reads only")
-        self.assertGreaterEqual(placed, 11, "the placed agent jobs were found")
+        self.assertGreaterEqual(placed, 8, "the placed agent jobs were found")
 
     def test_only_a_job_started_by_hand_names_the_pool_without_a_fallback(self):
         bank = yaml.safe_load((ROOT / ".github/workflows/bank.yml").read_text())["jobs"]
@@ -896,7 +870,6 @@ class WorkflowSecurityTest(unittest.TestCase):
         # The agent and simulation jobs (a model, a simulated user, the task bank) are the ones that may use Lewis's
         # runners; build, unit, lint and coverage run on Blacksmith, side by side.
         agents = {
-            "pr-agent-checks.yml": {"qa", "skills", "slice"},
             "qa.yml": {"check", "qa", "skills"},
             "bank.yml": {"hard-sites", "writes"},
             "gate-bank.yml": {"bank"},

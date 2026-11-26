@@ -122,17 +122,13 @@ class Find(unittest.TestCase):
 
 class WhatItReads(unittest.TestCase):
     def test_the_pull_request_run_keeps_its_slice_under_the_tree_it_ran_on(self):
-        # The name passed_on_pr.py looks for is the one pr-agent-checks.yml's slice job gives, from the merge commit's
-        # own tree; a run that never reached its verdict falls back to the commit's sha, which is no tree's name.
-        workflow = (Path(__file__).resolve().parents[1] / "workflows/pr-agent-checks.yml").read_text()
-        slice_job = workflow.split("\n  slice:\n", 1)[1].split("\n  report:\n", 1)[0]
-        self.assertIn("tree=$(git rev-parse 'HEAD^{tree}')\n          echo \"tree=$tree\" >> \"$GITHUB_OUTPUT\"", slice_job)
-        self.assertIn("name: gate-bank-slice-${{ steps.verdict.outputs.tree || github.sha }}", slice_job)
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        workflow = (workflows / "pr-agent-checks.yml").read_text()
+        slice_job = (workflows / "pr-oauth-qa.yml").read_text().split("\n  slice:\n", 1)[1].split("\n  skills:\n", 1)[0]
+        self.assertIn('tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha)', slice_job)
+        self.assertIn("name: gate-bank-slice-${{ steps.gate.outputs.tree }}", slice_job)
         self.assertEqual(pp.WORKFLOW, ".github/workflows/pr-agent-checks.yml")
-        # Its last job is green only when every agent check passed: that is the conclusion a hit needs. Eight needs since
-        # the place job joined them (#787); seven since its copy of the MCP check went to pr-check.yml alone (22 Nov 2026),
-        # whose run on the same commit a hit now needs too.
-        self.assertIn('length == 7 and (to_entries | all(.value.result == "success"))', workflow)
+        self.assertIn('length == 4 and (to_entries | all(.value.result == "success"))', workflow)
 
 
 class Main(unittest.TestCase):

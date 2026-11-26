@@ -2,6 +2,7 @@
 """Reject mutable action references in workflows and composite actions."""
 
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
@@ -42,6 +43,10 @@ def action_files() -> list[Path]:
 
 def upstream_has_commit(repo: str, sha: str, subpath: str) -> tuple[bool, str]:
     """Fetch upstream branches and tags without blobs, then require commit ancestry from one of those refs."""
+    workflow = re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", subpath)
+    if workflow and repo == os.environ.get("GITHUB_REPOSITORY"):
+        # CI's credential-free action audit fetches our refs with checkout's read-only access.
+        return verify_commit(["git", "-C", str(ROOT)], sha, subpath, "refs/remotes/origin")
     if repo not in UPSTREAM_REPOS:
         temp = tempfile.mkdtemp(prefix="pinned-action-")
         subprocess.run(["git", "init", "--bare", "--quiet", temp], check=True, capture_output=True, text=True)
@@ -56,21 +61,28 @@ def upstream_has_commit(repo: str, sha: str, subpath: str) -> tuple[bool, str]:
         return False, fetch_error or "could not fetch upstream branches and tags"
     if fetch_error:
         return False, fetch_error
-    commit = subprocess.run(["git", "--git-dir", temp, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True)
+    return verify_commit(["git", "--git-dir", temp], sha, subpath, "refs/remotes/upstream")
+
+
+def verify_commit(git: list[str], sha: str, subpath: str, remote_refs: str) -> tuple[bool, str]:
+    commit = subprocess.run([*git, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True)
     if commit.returncode:
         return False, "SHA is not present in the upstream repository"
     refs = subprocess.run(
-        ["git", "--git-dir", temp, "for-each-ref", "--format=%(refname)", "refs/remotes/upstream", "refs/tags"],
+        [*git, "for-each-ref", "--format=%(refname)", remote_refs, "refs/tags"],
         check=True, capture_output=True, text=True,
     ).stdout.splitlines()
     reachable = any(subprocess.run(
-        ["git", "--git-dir", temp, "merge-base", "--is-ancestor", sha, ref], capture_output=True
+        [*git, "merge-base", "--is-ancestor", sha, ref], capture_output=True
     ).returncode == 0 for ref in refs)
     if not reachable:
         return False, "SHA is not reachable from an upstream branch or tag"
     if subpath:
+        if re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", subpath):
+            workflow = subprocess.run([*git, "cat-file", "-e", f"{sha}:{subpath}"], capture_output=True)
+            return (True, "") if workflow.returncode == 0 else (False, "workflow file is absent at the pinned commit")
         action_files = [f"{subpath}/action.yml", f"{subpath}/action.yaml"]
-        if not any(subprocess.run(["git", "--git-dir", temp, "cat-file", "-e", f"{sha}:{item}"], capture_output=True).returncode == 0 for item in action_files):
+        if not any(subprocess.run([*git, "cat-file", "-e", f"{sha}:{item}"], capture_output=True).returncode == 0 for item in action_files):
             return False, "sub-path has no action.yml or action.yaml at the pinned commit"
     return True, ""
 

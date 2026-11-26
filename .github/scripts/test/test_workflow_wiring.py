@@ -170,7 +170,7 @@ class TheSliceRunsEveryClient(unittest.TestCase):
             return got, ran, outs
 
     def test_a_failing_cold_client_does_not_stop_its_round(self):
-        for workflow in ("gate-bank.yml", "pr-agent-checks.yml"):
+        for workflow in ("gate-bank.yml", "pr-oauth-qa.yml"):
             with self.subTest(workflow=workflow):
                 got, ran, outs = self.run_step(workflow)
                 self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
