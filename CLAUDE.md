@@ -459,36 +459,21 @@ CONTRIBUTING.md ("Branches and releases") says how each branch releases.
 
 ## Self-merging PRs
 
-Lewis, 18 November 2026: port poteto's workflow (pstack's Autopilot-full) so agents merge their own PRs, with the rules
-held by `/contract`, not by prose. The gate is `~/.claude/skills/self-merge` (`pr-gate`, on PATH); setting it up on a
-repo is the `autopilot` skill. This repo's additions to the gate's policy are in `.github/self-merge.json`. It was
-proven first on a client operations repo (three PRs merged through it).
+Agents may merge a pull request when Lewis authorized the work and the checks below pass. Use the guarded GitHub CLI
+installed at `~/.local/bin/gh`. It refuses failed, cancelled, unfinished, missing, and stale PR checks.
 
-- **Agents never run a merge, approve a PR, or edit branch rules here.** Standing `/contract` guards in every
-  checkout's `.claude/contracts.jsonl` (worktrees inherit their main checkout's) refuse `gh pr merge`, the merge API,
-  `gh pr review --approve` and writes to branch protection or rulesets. `pr-gate merge` is the only way in. Lewis
-  can still merge by hand in his own terminal.
-- **A PR merges itself only when all eight cells hold at its head:** in scope (open, ready, into `staging` or a
-  `release/*` with a `fix:` title, not labelled `no-self-merge`); merge-ready (no conflicts, no unresolved review
-  threads, no review still requested); fresh (nothing landed on `staging` since it branched touches its files or which
-  checks run); CI green on the head; a PASS from a fresh agent that did not write it and ran the change, for this
-  exact patch (`git patch-id`; a swarm of three for new behaviour over 300 lines of code); the body's Verification
-  and Scorecard sections; and no new code comments where the policy bans them.
-- **No countersign.** Lewis, 24 November 2026: "remove the need for countersign". No path and no kind of change waits
-  for his signature: workflows, `.github/`, this guide, `.deploy/`, settlement, the vault and payment code go through
-  the same cells as everything else. A line that switches a check off is still never how a PR gets green ("Never
-  delete or loosen a regression test").
-- **The author runs:** `gh pr create` (ready, never draft), then `pr-gate contract`. The supervisor
-  (`pr-gate tick`, under `/loop 1h`) verifies it with a fresh agent, reruns a red check once, reports what waits on
-  Lewis, and names READY PRs; the agent judges each cell (`~/.claude/skills/contract/scripts/contract iterate`,
-  then `… _mark`) and runs `pr-gate merge`.
-- **Goals.** `.github/self-merge.json` names numbers this repo holds itself to (first reply, warm call, memory,
-  browserless share, reply size, agent steps), measured by `scripts/goals/measure.py` on a scratch node built from
-  the tree. `pr-gate goal measure` records them; each goal is a `/contract` loop that stays open until trunk meets
-  its target, and a regression reopens it. A change for a goal lands only if its own baseline and treatment show
-  the number moving the right way.
-- **A PR that asks for a person's decision waits for it.** Requesting steefpls' review (see below) holds the PR at
-  merge-ready until he answers.
+- Confirm the PR is ready and in scope. Its base is `staging`, or `release/*` for a fix. A `no-self-merge` label, a
+  conflict, a requested review, or an unresolved review thread stops the merge.
+- Check the current merge tree and verified head. If staging moved and the changed base touches the PR's files or
+  changes its checks, refresh the branch and rerun the whole scorecard. Use `gh pr checks <number> --watch` and confirm
+  that the required workflows ran and every check is green.
+- Record Verification and Scorecard in the PR, with an independent review of the exact patch (`git patch-id`) by an
+  agent who ran the change. New behaviour over 300 lines of code takes three independent reviews. Keep the merge
+  scorecard, regression and code-comment rules above.
+- When these checks hold, run `gh pr merge <number> --squash --match-head-commit <verified-head>`. Use the guarded
+  command for the merge. Agents do not approve their own PRs, edit branch rules, or override a red merge guard.
+- `.github/self-merge.json` records the performance goals. Measure them with `scripts/goals/measure.py` on a scratch
+  node from the tree. Show the baseline and treatment for any change intended to move a goal.
 
 ## The agents on a pull request
 
