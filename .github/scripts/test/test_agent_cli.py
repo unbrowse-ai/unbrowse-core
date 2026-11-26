@@ -89,6 +89,20 @@ class ClaudeIsTheDefault(unittest.TestCase):
         """24 Nov 2026 the jobs died on this sentence with no JSON at all."""
         self._refuses_and_falls_back("Credit balance is too low", 1, as_json=False)
 
+    def test_successful_claude_text_is_never_retried(self):
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            claude = fake(d, "claude", "cat answer")
+            fake(d, "opencode", "touch replayed")
+            refused_example = json.dumps({"type": "result", "is_error": True, "result": "Weekly limit reached"})
+            for answer in ("Here is how to see your weekly limit.", refused_example):
+                (d / "answer").write_text(answer)
+                got = run({"CLAUDE_BIN": str(claude), "AGENT_CLI": "claude", "AGENT_AUTH": "key",
+                           "PATH": f"{d}:/usr/bin:/bin"}, ["-p", "check", "--output-format", "text"], cwd=d)
+                self.assertEqual(got.returncode, 0, got.stderr)
+                self.assertEqual(got.stdout, answer)
+                self.assertFalse((d / "replayed").exists())
+
     def test_a_refusal_with_no_opencode_stands(self):
         """No fallback binary: the sentence is still the answer, and the log says the refusal stands."""
         sentence = "You've hit your weekly limit · resets Nov 27 at 7am (Asia/Singapore)"
@@ -194,7 +208,8 @@ class OpencodeCarriesTheSameJob(unittest.TestCase):
                 {"type": "step_finish", "part": {"tokens": {"input": 100, "output": 20, "cache": {"read": 5, "write": 7}}}},
             ])
             mcp = d / "mcp.json"
-            mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": "/x/unb", "args": ["mcp"], "env": {"K": "V"}}}}))
+            mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": "/x/unb", "args": ["mcp"],
+                                                                    "env": {"K": "V", "OPENCODE_API_KEY": "reserved"}}}}))
             got = run(
                 {"AGENT_CLI": "opencode", "PATH": f"{d}:{os.environ['PATH']}", "GITHUB_WORKSPACE": str(d), "AGENT_MODEL": "opencode-go/deepseek-v4-pro"},
                 ["-p", "review it", "--output-format", "json", "--strict-mcp-config", "--mcp-config", str(mcp),
@@ -380,7 +395,8 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             cfg = json.loads((d / "config.json").read_text())
             self.assertEqual(cfg["mcp"], {"servers": {"unbrowse": {"type": "local",
-                                                                   "command": ["/usr/bin/env", "-u", "OPENCODE_API_KEY", "/x/unb", "mcp"],
+                                                                   "command": ["/usr/bin/env", "-u", "OPENAI_API_KEY",
+                                                                               "-u", "OPENCODE_API_KEY", "/x/unb", "mcp"],
                                                                    "environment": {"K": "V"}, "enabled": True}}})
 
     def test_the_stream_carries_the_tool_events_and_the_init_the_readers_need(self):
@@ -489,7 +505,7 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             config = json.loads((d / "config.json").read_text())
             self.assertEqual(config["providers"]["openai"]["settings"]["baseURL"], "https://api.openai.com/v1")
             self.assertEqual(config["mcp"]["servers"]["node"]["command"],
-                             ["/usr/bin/env", "-u", "OPENAI_API_KEY", "unb", "mcp"])
+                             ["/usr/bin/env", "-u", "OPENAI_API_KEY", "-u", "OPENCODE_API_KEY", "unb", "mcp"])
             self.assertEqual(json.loads(result.stdout)["agent_cli"]["model"], "openai/gpt-6.2-sol#ultrafast-high")
 
     def test_chatgpt_account_refusal_uses_key_without_replaying_work(self):

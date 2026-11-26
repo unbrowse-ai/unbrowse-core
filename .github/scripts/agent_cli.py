@@ -280,13 +280,10 @@ def opencode_config(args: dict, servers: dict, model: str) -> str:
         cfg["agents"] = {"title": {"disabled": True}, "compaction": {"model": model}}
     mcp_servers = {}
     for name, server in servers.items():
-        environment = server.get("env", {})
+        environment = {key: value for key, value in server.get("env", {}).items() if key not in MODEL_KEYS}
         command = [server["command"], *server.get("args", [])]
         # OpenCode's local MCP launcher inherits the model process's environment.
-        keys = ["OPENAI_API_KEY"] if model == SUBSCRIPTION_MODEL else ["OPENCODE_API_KEY"]
-        unset = [part for key in keys if key not in environment for part in ("-u", key)]
-        if unset:
-            command = ["/usr/bin/env", *unset, *command]
+        command = ["/usr/bin/env", "-u", "OPENAI_API_KEY", "-u", "OPENCODE_API_KEY", *command]
         mcp_servers[name] = {"type": "local", "command": command, "environment": environment, "enabled": True}
     cfg["mcp"] = {"servers": mcp_servers}
     permission = rules(args)
@@ -311,8 +308,8 @@ def mcp_tools(servers: dict, said: list[str]) -> list[str]:
     ]) + "\n"
     for name, d in servers.items():
         try:
-            environment = {key: value for key, value in os.environ.items() if key not in MODEL_KEYS}
-            environment.update(d.get("env", {}))
+            requested = dict(os.environ, **d.get("env", {}))
+            environment = {key: value for key, value in requested.items() if key not in MODEL_KEYS}
             p = subprocess.run([d["command"], *d.get("args", [])], input=ask, capture_output=True, text=True,
                                timeout=20, env=environment)
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -706,19 +703,22 @@ def _account_sentence(text: str) -> str | None:
     return None
 
 
-def account_refused(stdout: str, stderr: str) -> str | None:
+def account_refused(stdout: str, stderr: str, returncode: int) -> str | None:
     """The account refusing, or None when Claude answered.
 
     A result event decides it: only a short `is_error` naming an account refusal, with no tool calls or tokens
-    spent. Usage missing counts as nothing spent. With no result JSON, the whole reply has to be that short sentence.
+    spent. Usage missing counts as nothing spent. With no result JSON, the CLI must have failed and the whole
+    reply must be that short sentence.
     """
+    if any('"tool_use"' in line or '"tool_result"' in line for line in stdout.splitlines()):
+        return None
     event = _result_event(stdout)
     if event is not None:
         if event.get("is_error") is not True or _tokens(event.get("usage")) != 0:
             return None
-        if any('"tool_use"' in line or '"tool_result"' in line for line in stdout.splitlines()):
-            return None
         return _account_sentence(event.get("result"))
+    if returncode == 0:
+        return None
     return _account_sentence((stdout or "") + (stderr or ""))
 
 
@@ -733,7 +733,11 @@ def run_claude(argv: list[str]) -> int:
         child = subprocess.CompletedProcess(argv, 127, "", f"agent_cli: {real} is not there or cannot start\n")
         reason = "the Claude CLI could not start"
     else:
-        reason = account_refused(child.stdout, child.stderr)
+        formats = [arg.split("=", 1)[1] if "=" in arg else argv[i + 1]
+                   for i, arg in enumerate(argv) if arg.startswith("--output-format=")
+                   or (arg == "--output-format" and i + 1 < len(argv))]
+        structured = bool(formats) and formats[-1] in ("json", "stream-json")
+        reason = account_refused(child.stdout, child.stderr, child.returncode) if child.returncode or structured else None
     if reason is None:
         sys.stdout.write(child.stdout)
         sys.stderr.write(child.stderr)
