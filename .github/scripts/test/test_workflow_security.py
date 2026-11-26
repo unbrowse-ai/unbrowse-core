@@ -187,7 +187,7 @@ def _opencode_agent_problems(text, kind):
         cond = " ".join(str(job.get("if", "")).split())
         if guard not in cond:
             problems.append(f"job {name}: its `if` doesn't hold it to a pull request from this repository")
-        if any(k in yaml.safe_dump(job) for k in ("secrets.OPENCODE_API_KEY", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.ANTHROPIC_API_KEY")) \
+        if any(k in yaml.safe_dump(job) for k in ("secrets.OPENCODE_API_KEY", "secrets.OPENCODE_CHATGPT_ACCESS_TOKEN", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.ANTHROPIC_API_KEY")) \
                 and job.get("environment") != env:
             problems.append(f"job {name}: the model key outside the {env} environment")
         steps = [s for s in (job.get("steps") or []) if isinstance(s, dict)]
@@ -239,7 +239,7 @@ def _opencode_agent_problems(text, kind):
                     problems.append(f"job {name}: the reviewer can edit")
                 if kind == "steward" and (not edits or any(not re.fullmatch(r"(Edit|Write)\(pr/\*\*\)", x) for x in edits)):
                     problems.append(f"job {name}: the steward may edit outside pr/")
-            keys = ("secrets.OPENCODE_API_KEY", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.ANTHROPIC_API_KEY")
+            keys = ("secrets.OPENCODE_API_KEY", "secrets.OPENCODE_CHATGPT_ACCESS_TOKEN", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.ANTHROPIC_API_KEY")
             if any(k in str(st.get("env") or {}) for k in keys) and "opencode run" not in run_text \
                     and not through_switch and str(st.get("id")) not in ("auth", "credential"):
                 problems.append(f"job {name}: step {st.get('name', st.get('id', '?'))} holds the model key")
@@ -356,7 +356,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         workflows = [
             *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
         ]
-        secret_names = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENCODE_API_KEY")
+        secret_names = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENCODE_API_KEY", "OPENCODE_CHATGPT_ACCESS_TOKEN")
         for workflow in workflows:
             for step in workflow.read_text().split("      - ")[1:]:
                 if not any(f"secrets.{name}" in step for name in secret_names):
@@ -378,7 +378,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         installs = re.compile(
             r"\b(?:npm\s+(?:install|i|ci|exec|update)|npx|pnpm\s+(?:install|i|add|dlx)|yarn(?:\s+(?:install|add|dlx))?|bunx?(?:\s+(?:install|add|x))?|pip3?\s+install|python3?\s+-m\s+pip|pipx|uvx?|cargo\s+install|brew\s+install|apt(?:-get)?\s+install|curl|wget)\b"
         )
-        model = re.compile(r"secrets\s*\.\s*(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*|OPENCODE_API_KEY)", re.IGNORECASE)
+        model = re.compile(r"secrets\s*\.\s*(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*|OPENCODE_API_KEY|OPENCODE_CHATGPT_ACCESS_TOKEN)", re.IGNORECASE)
         workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]
         for path in workflows:
             doc = yaml.safe_load(path.read_text()) or {}
@@ -428,9 +428,14 @@ class WorkflowSecurityTest(unittest.TestCase):
         polish = workflow.split("  polish:\n", 1)[1]
         self.assertIn("permissions: {}", workflow)
         self.assertIn("persist-credentials: false", polish)
-        self.assertNotRegex(polish, r"(?m)^\s*run:.*\b(?:npm|pnpm|pip|cargo)\s+(?:ci|install|add)\b")
-        self.assertNotIn("npm ci", polish)
-        self.assertIn("Do not install dependencies", polish)
+        before, model = polish.split("      - name: Draft the hand-written SDK changes\n", 1)
+        self.assertNotIn("secrets.", before)
+        for line in before.splitlines():
+            if "npm ci" in line:
+                self.assertIn("npm ci --ignore-scripts --prefix .github/tools/", line)
+        self.assertNotRegex(model, r"(?m)^\s*run:.*\b(?:npm|pnpm|pip|cargo)\s+(?:ci|install|add)\b")
+        self.assertNotIn("npm ci", model)
+        self.assertIn("Do not install dependencies", model)
 
     def test_release_secret_jobs_use_immutable_action_refs(self):
         from importlib.util import spec_from_file_location
@@ -513,8 +518,8 @@ class WorkflowSecurityTest(unittest.TestCase):
                 "edits outside pr/": ("Edit(pr/**)", "Edit(**)"),
                 "the web for the agent": ("--disallowedTools \"Bash,NotebookEdit,WebFetch,", "--disallowedTools \"Bash,NotebookEdit,"),
                 "the agent in the runner's home": ("          HOME: ${{ runner.temp }}/opencode-home\n", ""),
-                "the agent holding a GitHub token": ("          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n",
-                                                     "          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n          GH_TOKEN: ${{ github.token }}\n"),
+                "the agent holding a GitHub token": ("          HOME: ${{ runner.temp }}/opencode-home\n",
+                                                     "          HOME: ${{ runner.temp }}/opencode-home\n          GH_TOKEN: ${{ github.token }}\n"),
                 "a forced push": ('git push "https', 'git push --force "https'),
                 "a push without the guard": ("steps.plan.outputs.act == 'true' && steps.guard.outputs.ok == 'true'", "steps.plan.outputs.act == 'true'"),
                 "a token kept": ("          path: pr\n          persist-credentials: false", "          path: pr\n          persist-credentials: true"),
@@ -530,8 +535,8 @@ class WorkflowSecurityTest(unittest.TestCase):
                 "the Claude key in another step": ("        run: |\n          python3 -I .github/scripts/code_review.py",
                                                    "          T: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n        run: |\n          python3 -I .github/scripts/code_review.py"),
                 "the agent in the runner's home": ("          HOME: ${{ runner.temp }}/opencode-home\n", ""),
-                "the agent holding a GitHub token": ("          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n",
-                                                     "          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n          GH_TOKEN: ${{ github.token }}\n"),
+                "the agent holding a GitHub token": ("          HOME: ${{ runner.temp }}/opencode-home\n",
+                                                     "          HOME: ${{ runner.temp }}/opencode-home\n          GH_TOKEN: ${{ github.token }}\n"),
             }),
         }
         for kind, (workflow, cases) in broken.items():
@@ -616,7 +621,7 @@ class WorkflowSecurityTest(unittest.TestCase):
             for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
                 steps = [s for s in job.get("steps", []) if isinstance(s, dict)]
                 # An agent runs through the action or the pinned CLI (Claude QA moved to the CLI: the action takes no push).
-                if not any(str(s.get("uses", "")).startswith("anthropics/claude-code-action@") or ".github/tools/claude-cli/node_modules/.bin/claude\" -p" in str(s.get("run", "")) or "agent_cli.py\" -p" in str(s.get("run", "")) or "\"$cli\" -p" in str(s.get("run", "")) for s in steps):
+                if not any(str(s.get("uses", "")).startswith("anthropics/claude-code-action@") or ".github/tools/claude-cli/node_modules/.bin/claude\" -p" in str(s.get("run", "")) or "agent_cli.py -p" in str(s.get("run", "")) or "agent_cli.py\" -p" in str(s.get("run", "")) or "\"$cli\" -p" in str(s.get("run", "")) for s in steps):
                     continue
                 where = f"{path.name}: job {name}"
                 agents += 1

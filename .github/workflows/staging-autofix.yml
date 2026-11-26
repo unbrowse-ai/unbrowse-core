@@ -36,6 +36,7 @@ permissions: {}
 env:
   AGENT_CLI: ${{ vars.AGENT_CLI }}
   AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+  AGENT_AUTH: ${{ vars.AGENT_AUTH == 'chatgpt' && 'chatgpt' || vars.AGENT_AUTH }}
 
 jobs:
   place:
@@ -81,7 +82,7 @@ jobs:
           API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
-          if [ -n "$API_KEY$OAUTH_TOKEN" ]; then
+          if [ "$AGENT_AUTH" = chatgpt ] || [ -n "$API_KEY$OAUTH_TOKEN" ]; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::Staging autofix didn't run: add ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN as a repository secret"
@@ -104,7 +105,7 @@ jobs:
         with:
           node-version: 26
       - name: Install the pinned Claude CLI
-        if: steps.plan.outputs.act == 'true'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.plan.outputs.act == 'true'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
           # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
@@ -119,7 +120,7 @@ jobs:
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         id: credential
-        if: steps.plan.outputs.act == 'true'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.plan.outputs.act == 'true'
         env:
           CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -132,9 +133,10 @@ jobs:
         id: claude
         if: steps.plan.outputs.act == 'true'
         env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_ACCESS_TOKEN || '' }}
+          ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
           PROMPT: >-
             A push to staging turned CI red. Read .autofix/run.md (the run and which jobs and steps failed) and
             .autofix/failed.log (the end of each failed step's log), then the code they name, and fix the cause in

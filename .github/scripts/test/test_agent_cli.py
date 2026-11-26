@@ -7,6 +7,7 @@ caps itself, because dropping them would loosen a check rather than swap a produ
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import pathlib
@@ -15,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -416,6 +418,59 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             argv = self.argv(d)
             self.assertEqual(argv[argv.index("-m") + 1], "opencode-go/kimi-k3")
+
+    def test_the_subscription_model_requests_ultrafast_with_high_reasoning(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            model = "openai/gpt-6.2-sol#ultrafast-high"
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d, AGENT_MODEL=model), ["-p", "x", "--output-format", "json",
+                                                      "--strict-mcp-config"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            argv = self.argv(d)
+            self.assertEqual(argv[argv.index("-m") + 1], model)
+            config = json.loads((d / "config.json").read_text())
+            variants = config["providers"]["openai"]["models"]["gpt-6.2-sol"]["variants"]
+            self.assertIn({"id": "ultrafast-high", "settings": {"reasoningEffort": "high"},
+                           "body": {"service_tier": "ultrafast", "store": False}}, variants)
+
+    def test_chatgpt_uses_only_a_current_plan_oauth_access_grant(self):
+        def token(**overrides):
+            now = int(time.time())
+            claims = {"iss": "https://auth.openai.com", "aud": "https://api.openai.com/v1",
+                      "scope": "chatgpt.tokens.use.direct", "iat": now, "exp": now + 3600}
+            claims.update(overrides)
+            payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            return f"fixture.{payload}.signature"
+
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            fake(d, "opencode",
+                 f'cp "$OPENCODE_CONFIG" "{d / "config.json"}"\n'
+                 'printf "%s\\n" "$OPENAI_API_KEY" "$OPENCODE_API_KEY" "$OPENCODE_CHATGPT_ACCESS_TOKEN" > '
+                 f'"{d / "keys.txt"}"\n'
+                 "printf '%s\\n' '{\"type\":\"text\",\"part\":{\"text\":\"ok\"}}'\n")
+            env = self.env(d, AGENT_AUTH="ChatGPT", AGENT_CLI="claude", AGENT_MODEL="opencode/wrong",
+                           OPENCODE_CHATGPT_ACCESS_TOKEN="", OPENCODE_API_KEY="wrong", OPENAI_API_KEY="wrong")
+            mcp_config = d / "mcp.json"
+            mcp_config.write_text(json.dumps({"mcpServers": {"node": {"command": "unb", "args": ["mcp"]}}}))
+            args = ["-p", "x", "--output-format", "json", "--strict-mcp-config", "--mcp-config", str(mcp_config)]
+            for invalid in ("", "paid-api-key", token(scope="openid"), token(aud="https://unrelated.example"),
+                            token(exp=int(time.time()) - 1), token(exp=int(time.time()) + 86400)):
+                env["OPENCODE_CHATGPT_ACCESS_TOKEN"] = invalid
+                refused = run(env, ["--check-subscription"], cwd=d)
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn("expected a current OpenCode ChatGPT OAuth access token", refused.stderr)
+            self.assertFalse((d / "config.json").exists())
+            env["OPENCODE_CHATGPT_ACCESS_TOKEN"] = token()
+            result = run(env, args, cwd=d)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((d / "keys.txt").read_text().splitlines(), [env["OPENCODE_CHATGPT_ACCESS_TOKEN"], "", ""])
+            config = json.loads((d / "config.json").read_text())
+            self.assertEqual(config["providers"]["openai"]["settings"]["baseURL"], "https://api.openai.com/v1")
+            self.assertEqual(config["mcp"]["servers"]["node"]["command"],
+                             ["/usr/bin/env", "-u", "OPENAI_API_KEY", "unb", "mcp"])
+            self.assertEqual(json.loads(result.stdout)["agent_cli"]["model"], "openai/gpt-6.2-sol#ultrafast-high")
 
     def test_the_system_prompt_reaches_the_model(self):
         with tempfile.TemporaryDirectory() as d:

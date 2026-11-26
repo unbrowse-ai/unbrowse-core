@@ -45,6 +45,7 @@ permissions: {}
 env:
   AGENT_CLI: ${{ vars.AGENT_CLI }}
   AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+  AGENT_AUTH: ${{ vars.AGENT_AUTH == 'chatgpt' && 'chatgpt' || vars.AGENT_AUTH }}
 
 jobs:
   place:
@@ -98,6 +99,10 @@ jobs:
           CLAUDE: ${{ secrets.ANTHROPIC_API_KEY || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
+          if [ "$AGENT_AUTH" = chatgpt ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "${SWITCH:-claude}" = opencode ]; then held=$KEY; need="OPENCODE_API_KEY (an OpenCode Console key)"; else held=$CLAUDE; need="CLAUDE_CODE_OAUTH_TOKEN"; fi
           if [ -n "$held" ]; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
@@ -155,7 +160,7 @@ jobs:
         with:
           node-version: 26
       - name: Install the pinned Claude CLI
-        if: steps.plan.outputs.act == 'true' && vars.AGENT_CLI != 'opencode'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.plan.outputs.act == 'true' && vars.AGENT_CLI != 'opencode'
         run: |
           npm ci --ignore-scripts --prefix .github/tools/claude-cli
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
@@ -169,7 +174,7 @@ jobs:
           echo "$GITHUB_WORKSPACE/.github/tools/opencode/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         id: credential
-        if: steps.plan.outputs.act == 'true' && vars.AGENT_CLI != 'opencode'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.plan.outputs.act == 'true' && vars.AGENT_CLI != 'opencode'
         env:
           CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -186,9 +191,10 @@ jobs:
         if: steps.plan.outputs.act == 'true'
         env:
           HOME: ${{ runner.temp }}/opencode-home
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_ACCESS_TOKEN || '' }}
+          ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
         run: |
           # The CLI the switch names, through agent_cli.py, as every model step asks: on claude the pinned Claude Code CLI
           # with these flags as they are; on opencode the same flags carried over. The agent reads anywhere in the
