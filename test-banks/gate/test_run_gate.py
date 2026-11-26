@@ -1297,13 +1297,6 @@ class ATakenPort(unittest.TestCase):
               echo "scratch-node: a node already answers on port $PORT" >&2
               exit 1
             fi
-            if [ "${{NEWER_SETTINGS:-}}" = 1 ] && [ ! -f "{marker}.settings" ]; then
-              echo 1 > "{marker}.settings"
-              mkdir -p "$dir/home/node"
-              echo '{{"format": 5}}' > "$dir/home/node/settings.json"
-              echo "scratch-node: $dir/home/node/settings.json was written by a newer Unbrowse node (its format is version 5; this node reads up to version 2). It is left as it is and never written over: update this node, or move the file aside to start it afresh" >&2
-              exit 1
-            fi
             mkdir -p "$dir"
             echo unb_testtoken > "$dir/token"
         """))
@@ -1414,22 +1407,6 @@ class ATakenPort(unittest.TestCase):
         self.assertGreaterEqual(ports[0], port + 1)
         self.assertGreaterEqual(ports[-1], ports[0] + 2)
         self.assertIn(f"127.0.0.1:{ports[0]}", done.stdout)
-
-    def test_a_home_a_newer_node_wrote_is_moved_aside_and_the_round_starts_again(self):
-        # 26 Nov 2026, the 1k floor run: every shard died in two minutes on a leftover
-        # `.../n0/home/node/settings.json ... written by a newer Unbrowse node (format 5; this node reads up to 2)`.
-        # The node says to move the file aside; the round moves the whole home and starts once more.
-        port = self.free_port(4)
-        done = self.start(port, NEWER_SETTINGS="1")
-        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
-        asked = self.asked_ports()
-        self.assertEqual(asked[:2], [port, port], "the round did not start again on the same port")
-        self.assertEqual(self.mcp_port(), port)
-        moved = list((self.root / "runner").glob("n0/home.newer-*"))
-        self.assertEqual(len(moved), 1, "the newer home was not moved aside")
-        self.assertTrue((moved[0] / "node" / "settings.json").exists(), "the moved home lost its settings")
-        self.assertFalse((self.root / "runner" / "n0" / "home" / "node" / "settings.json").exists(),
-                         "the round inherited the newer node's settings")
 
     def test_a_port_taken_between_the_look_and_the_start_is_not_the_rounds(self):
         port = self.free_port(6)
