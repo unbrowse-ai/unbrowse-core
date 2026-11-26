@@ -1,0 +1,165 @@
+# Called by SHA. The caller makes the PR build without model credentials. This
+# workflow owns the model client and opens the PR artifact only in the QA guest.
+name: PR OAuth QA
+on:
+  workflow_call:
+    inputs:
+      build_digest:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  qa:
+    name: OpenCode QA (${{ matrix.shard }})
+    if: github.event_name == 'pull_request' && github.base_ref == 'staging' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            checks: "1,2,3,8,9,12,13,17"
+            choice: true
+          - shard: 2
+            checks: "4,5,6,7,10,11,18,27"
+          - shard: 3
+            checks: "14,15,16,19,20,21,22,23,24"
+          - shard: 4
+            checks: "25,26"
+    env:
+      AGENT_AUTH: chatgpt
+      AGENT_CLI: opencode
+      OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - name: Install the pinned OpenCode CLI
+        run: |
+          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
+          echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-node-build
+          path: ${{ runner.temp }}/node-build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-node-sdk
+          path: ${{ runner.temp }}/node-sdk
+      - name: Start the PR build inside the QA guest
+        id: guest
+        env:
+          DIGEST: ${{ inputs.build_digest }}
+          TOOL_CHOICE: ${{ matrix.choice }}
+        run: |
+          umask 077
+          result="$RUNNER_TEMP/qa"
+          mkdir "$result"
+          helper=.github/qa/pr_guest.py
+          archive="$RUNNER_TEMP/node-build/node-build.tar"
+          scratch=$(python3 -I "$helper" stage "$archive" "$DIGEST")
+          echo "scratch=$scratch" >> "$GITHUB_OUTPUT"
+          python3 -I "$helper" start-qa "$scratch" 17830 "$result/mcp.json" \
+            --sdk-package "$RUNNER_TEMP/node-sdk/pr-npm.tgz" > "$result/runtime.json"
+          if [ "$TOOL_CHOICE" = true ]; then
+            choice=$(python3 -I "$helper" stage "$archive" "$DIGEST")
+            python3 -I "$helper" start-qa "$choice" 17820 "$result/choice-full.json" > /dev/null
+            jq '{mcpServers: {unbrowse: .mcpServers.unbrowse}}' "$result/choice-full.json" > "$result/choice.json"
+            python3 .github/qa/tool_choice.py --plan-only --mcp-config "$result/choice.json" --out "$result/tool-choice"
+          fi
+      - name: Run tool choice
+        if: matrix.choice
+        env:
+          OPENCODE_CHATGPT_GITHUB_JOB_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          result="$RUNNER_TEMP/qa"
+          out="$result/tool-choice"
+          while IFS= read -r line; do
+            record=$(jq -r .record <<< "$line")
+            prompt=$(jq -r .prompt <<< "$line")
+            python3 -I .github/scripts/agent_cli.py -p "$prompt" --output-format stream-json --verbose \
+              --strict-mcp-config --mcp-config "$result/choice.json" \
+              --tools WebFetch,WebSearch --allowedTools mcp__unbrowse,WebFetch,WebSearch \
+              --max-turns 12 --no-session-persistence \
+              > "$out/$record" 2> "$out/$record.err" < /dev/null &
+            while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 1; done
+          done < "$out/plan.jsonl"
+          wait
+      - name: QA
+        if: ${{ !cancelled() && steps.guest.conclusion == 'success' }}
+        env:
+          CHECKS: ${{ matrix.checks }}
+          OPENCODE_CHATGPT_GITHUB_JOB_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          result="$RUNNER_TEMP/qa"
+          shots=$(jq -r .QA_SHOTS "$result/runtime.json")
+          work=$(jq -r .QA_WORK "$result/runtime.json")
+          fixtures=$(jq -r .QA_FIXTURES "$result/runtime.json")
+          vault=$(jq -r .VAULT_READY "$result/runtime.json")
+          prompt="$(cat .github/qa/checklist.md)
+          CHECKS: $CHECKS. VAULT_READY: $vault. SHOTS: $shots. WORK: $work. FIXTURES: $fixtures."
+          python3 -I .github/scripts/agent_cli.py -p "$prompt" --output-format stream-json --verbose \
+            --strict-mcp-config --mcp-config "$result/mcp.json" \
+            --tools Write --allowedTools "mcp__unbrowse__unbrowse_do,mcp__unbrowse__unbrowse_browse,mcp__unbrowse__unbrowse_search,mcp__unbrowse__unbrowse_call,mcp__unbrowse__unbrowse_judge,mcp__unbrowse__unbrowse_report,mcp__qa__terminal,mcp__qa__window,Write($GITHUB_WORKSPACE/qa-report.md),Write($GITHUB_WORKSPACE/qa-verdict.json)" \
+            --max-turns 170 --no-session-persistence \
+            > "$result/qa-execution.jsonl" 2> "$result/qa-execution.err" < /dev/null
+      - name: Collect reports and pictures
+        if: always()
+        env:
+          SCRATCH: ${{ steps.guest.outputs.scratch }}
+          TOOL_CHOICE: ${{ matrix.choice }}
+        run: |
+          result="$RUNNER_TEMP/qa"
+          out="$RUNNER_TEMP/qa-out"
+          mkdir -p "$out/shots"
+          for f in qa-report.md qa-verdict.json; do
+            if [ -f "$f" ] && [ ! -L "$f" ]; then cp "$f" "$out/$f"; fi
+          done
+          if [ -f "$result/qa-execution.jsonl" ]; then
+            jq -sc '[.[] | select(.type == "result")][-1] | {type, subtype, is_error, total_cost_usd, num_turns, duration_ms, usage}' \
+              "$result/qa-execution.jsonl" > "$out/qa-cost.json"
+          fi
+          if [ -f "$out/qa-verdict.json" ] && [ -n "$SCRATCH" ]; then
+            shots=$(jq -r .QA_SHOTS "$result/runtime.json")
+            jq -r '.checks[]? | select(.shot != null) | [.n, .shot] | @tsv' "$out/qa-verdict.json" |
+            while IFS=$'\t' read -r n shot; do
+              case "$n" in ''|*[!0-9]*) continue ;; esac
+              case "$shot" in "$shots"/*) ;; *) continue ;; esac
+              python3 -I .github/qa/pr_guest.py copy-picture "$SCRATCH" "${shot#"$shots"/}" \
+                "$out/shots/check-$(printf '%02d' "$n").png" || true
+            done
+          fi
+          if [ "$TOOL_CHOICE" = true ] && [ -f "$result/choice.json" ]; then
+            python3 .github/qa/tool_choice.py --score-only --mcp-config "$result/choice.json" --out "$result/tool-choice" || true
+            cp "$result"/tool-choice/tool-choice.{md,json} "$out/" 2>/dev/null || true
+          fi
+          for f in "$out"/*.md "$out"/*.json; do
+            [ -f "$f" ] || continue
+            perl -pi -e 's/\bunb_[A-Za-z0-9_.-]+/[redacted]/g; s/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/[redacted]/g; s/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/[redacted]/g' "$f"
+          done
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-report-${{ matrix.shard }}
+          path: ${{ runner.temp }}/qa-out/
+      - name: Verdict
+        if: always()
+        env:
+          TOOL_CHOICE: ${{ matrix.choice }}
+        run: |
+          jq -e '.pass == true' "$RUNNER_TEMP/qa-out/qa-verdict.json" > /dev/null
+          [ "$TOOL_CHOICE" != true ] || jq -e '.pass == true' "$RUNNER_TEMP/qa-out/tool-choice.json" > /dev/null

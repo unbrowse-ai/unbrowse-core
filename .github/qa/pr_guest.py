@@ -178,6 +178,7 @@ def start_qa(scratch, port, output, sdk_package=None):
     switch = user_switch(home, build, {
         "PORT": str(port),
         "AGENT_BROWSER_FILE_ROOT": str(home / "shots"),
+        "GITHUB_ENV": str(home / "qa-start.env"),
     })
 
     def guest(*args, **kwargs):
@@ -207,7 +208,9 @@ def start_qa(scratch, port, output, sdk_package=None):
     guest("/bin/ln", "-s", chrome, str(home / "qa-chrome"), timeout=10)
     with open(output, "x", opener=owner_only) as config:
         json.dump(qa_mcp_config(scratch, port, key), config)
-    return qa_runtime(scratch)
+    setup = guest("/usr/bin/head", "-c", "8192", str(home / "qa-start.env"),
+                  capture_output=True, text=True, timeout=10).stdout.splitlines()
+    return {**qa_runtime(scratch), "VAULT_READY": "yes" if "VAULT_READY=yes" in setup else "no"}
 
 
 def owner_only(path, flags):
