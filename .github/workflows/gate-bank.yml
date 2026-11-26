@@ -249,6 +249,7 @@ jobs:
           rm -rf node-ref
           if [ "$NODE_REF" = v13.18.1 ]; then
             echo "SETTINGS_V=2" >> "$GITHUB_ENV"
+            echo "HISTORICAL_BEARER_MCP=1" >> "$GITHUB_ENV"
           fi
           echo "the node's code and its browser are $NODE_REF's; the bench is $(git rev-parse --short HEAD)'s"
         env:
@@ -354,8 +355,8 @@ jobs:
         run: |
           cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
           cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
-          # The version 2 node takes a bearer MCP adapter. Other tagged nodes use this bench's signed MCP client.
-          if [ -n "${NODE_REF:-}" ] && [ "${SETTINGS_V:-5}" != 2 ]; then
+          # The historical build takes a bearer MCP adapter. Other tagged nodes use this bench's signed MCP client.
+          if [ -n "${NODE_REF:-}" ] && [ "${HISTORICAL_BEARER_MCP:-0}" != 1 ]; then
             git worktree add --detach "$RUNNER_TEMP/bench" HEAD
             cargo build --locked --manifest-path "$RUNNER_TEMP/bench/unbrowse-node/Cargo.toml" --bin unb
             cp "$RUNNER_TEMP/bench/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unb-bench"

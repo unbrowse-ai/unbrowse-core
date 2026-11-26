@@ -87,7 +87,7 @@ while [ "$r" -lt "$rounds" ]; do
   echo "round $r on 127.0.0.1:$got"
   token=$(cat "$dir/token")
   echo "::add-mask::$token"
-  if [ "${SETTINGS_V:-5}" = 2 ]; then
+  if [ "${HISTORICAL_BEARER_MCP:-0}" = 1 ]; then
     mcp_command=$(command -v python3)
     mcp_args=$(jq -cn --arg script "$GITHUB_WORKSPACE/test-banks/gate/historical_mcp.py" '["-I", $script]')
   else

@@ -1273,7 +1273,7 @@ class RunAgain(Fixture):
         workflow = HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml"
         steps = yaml.safe_load(workflow.read_text())["jobs"]["bank"]["steps"]
         prepare = next(step for step in steps if step.get("name") == "Build the node of node_ref")
-        for ref, expected in [("v13.18.1", "SETTINGS_V=2"), ("staging", "")]:
+        for ref, expected in [("v13.18.1", ["SETTINGS_V=2", "HISTORICAL_BEARER_MCP=1"]), ("staging", [])]:
             with self.subTest(ref=ref), tempfile.TemporaryDirectory() as directory:
                 temp = pathlib.Path(directory)
                 for project in ("unbrowse-node", "unbrowse-browser"):
@@ -1284,7 +1284,7 @@ class RunAgain(Fixture):
                                env={**os.environ, "NODE_REF": ref, "GITHUB_ENV": str(env_file),
                                     "GIT_DIR": subprocess.check_output(["git", "rev-parse", "--absolute-git-dir"], cwd=HERE, text=True).strip()}, check=True,
                                stdout=subprocess.DEVNULL)
-                self.assertEqual(env_file.read_text().strip(), expected)
+                self.assertEqual(env_file.read_text().splitlines(), expected)
 
     def test_historical_mcp_passes_tools_and_keeps_the_session(self):
         import http.server
@@ -1303,8 +1303,12 @@ class RunAgain(Fixture):
                     return
                 self.send_response(200)
                 if message["method"] == "initialize":
-                    self.send_header("Mcp-Session-Id", "test-session")
+                    session_id = "bad-session" if message["id"] == 0 else "test-session"
+                    self.send_header("Mcp-Session-Id", session_id)
                 self.end_headers()
+                if message["id"] == 0:
+                    self.wfile.write(b"null")
+                    return
                 self.wfile.write(json.dumps({"id": message["id"], "result": {"tools": [{"name": "unbrowse_do"}]}}).encode())
 
             def log_message(self, *_):
@@ -1316,7 +1320,8 @@ class RunAgain(Fixture):
             try:
                 nested = "[" * 2000 + "]" * 2000
                 oversized_integer = "9" * 5000
-                messages = ['{"jsonrpc":"2.0","id":1,"method":"initialize"}', "",
+                messages = ['{"jsonrpc":"2.0","id":0,"method":"initialize"}',
+                            '{"jsonrpc":"2.0","id":1,"method":"initialize"}', "",
                             '{"jsonrpc":"2.0","method":"notifications/initialized"}', "{malformed",
                             '{"jsonrpc":"2.0","method":"ping","params":[NaN]}',
                             nested, oversized_integer, "[]", "{}", '{"method":7}',
@@ -1332,9 +1337,11 @@ class RunAgain(Fixture):
             finally:
                 server.shutdown()
                 worker.join()
-        self.assertEqual(requests, [("/mcp", "Bearer fixture", sid) for sid in (None, "test-session", "test-session")])
+        self.assertEqual(requests, [("/mcp", "Bearer fixture", sid)
+                                    for sid in (None, None, "test-session", "test-session")])
         replies = [json.loads(line) for line in run.stdout.splitlines()]
-        self.assertEqual([reply["id"] for reply in replies], [1] + [None] * 11 + [2])
+        self.assertEqual([reply["id"] for reply in replies], [0, 1] + [None] * 11 + [2])
+        self.assertEqual(replies[0]["error"]["code"], -32001)
         expected = [-32700, -32700]
         for value in (nested, oversized_integer):
             try:
@@ -1343,7 +1350,7 @@ class RunAgain(Fixture):
                 expected.append(-32700)
             else:
                 expected.append(-32600)  # This decoder parsed JSON that is not a request object.
-        self.assertEqual([reply["error"]["code"] for reply in replies[1:-1]], expected + [-32600] * 7)
+        self.assertEqual([reply["error"]["code"] for reply in replies[2:-1]], expected + [-32600] * 7)
         self.assertEqual(replies[-1]["result"]["tools"], [{"name": "unbrowse_do"}])
 
     def test_historical_mcp_isolates_transport_failures_and_does_not_block_unrelated_requests(self):
@@ -1602,14 +1609,14 @@ class ATakenPort(unittest.TestCase):
         # node_ref builds the tag's node and this commit's unb: a tag older than `unb mcp` has no MCP server at all, and
         # the run then measures nothing (26 Nov 2026: 2,000 tasks off_node).
         port = self.free_port(4)
-        done = self.start(port, UNB_MCP="/tmp/bench/unb")
+        done = self.start(port, SETTINGS_V="2", UNB_MCP="/tmp/bench/unb")
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
         mcp = json.loads((self.root / "runner" / "n0" / "mcp.json").read_text())
         self.assertEqual(mcp["mcpServers"]["unbrowse"]["command"], "/tmp/bench/unb")
 
-    def test_the_version_two_node_uses_its_bearer_mcp_adapter(self):
+    def test_the_historical_node_uses_its_bearer_mcp_adapter(self):
         port = self.free_port(4)
-        done = self.start(port, SETTINGS_V="2", UNB_MCP="/tmp/bench/unb")
+        done = self.start(port, SETTINGS_V="2", HISTORICAL_BEARER_MCP="1", UNB_MCP="/tmp/bench/unb")
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
         mcp = json.loads((self.root / "runner" / "n0" / "mcp.json").read_text())
         server = mcp["mcpServers"]["unbrowse"]
