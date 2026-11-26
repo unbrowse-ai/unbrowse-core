@@ -774,12 +774,30 @@ pub(super) fn calls_the_page_itself(route: &store::Route, url: &str) -> bool {
     let (Some(step), Ok(page)) = (route.graph.steps.last(), url::Url::parse(url)) else { return false };
     let address = step.url.split('?').next().unwrap_or_default();
     let Ok(call) = url::Url::parse(&address.replace('{', "%7B").replace('}', "%7D")) else { return false };
-    let path = address.split_once("://").and_then(|(_, rest)| rest.split_once('/').map(|(_, p)| p)).unwrap_or_default();
-    let pieces: Vec<&str> = page.path_segments().map(Iterator::collect).unwrap_or_default();
-    let theirs: Vec<&str> = path.split('/').collect();
-    page.origin() == call.origin()
-        && pieces.len() == theirs.len()
-        && pieces.iter().zip(&theirs).all(|(a, b)| b.contains('{') || percent_encoding::percent_decode_str(a).eq(percent_encoding::percent_decode_str(b)))
+    if page.origin() != call.origin() {
+        return false;
+    }
+    let path = address.split_once("://").and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..])).unwrap_or("/");
+    if matches_document_path(page.path(), path) {
+        return true;
+    }
+    // A document may have been learned at a canonical path that adds or removes a terminal slash. The original
+    // opening URL and the recorded answer must establish that rule for this route's path and origin.
+    let Ok(root) = url::Url::parse(&route.root) else { return false };
+    route.heard.document_records && root.origin() == call.origin()
+        && root.path().ends_with('/') == page.path().ends_with('/') && root.path().ends_with('/') != path.ends_with('/')
+        && matches_document_path(without_last_slash(root.path()), without_last_slash(path))
+        && matches_document_path(without_last_slash(page.path()), without_last_slash(path))
+}
+
+fn matches_document_path(actual: &str, template: &str) -> bool {
+    let (actual, template) = (actual.split('/'), template.split('/'));
+    actual.clone().count() == template.clone().count()
+        && actual.zip(template).all(|(a, b)| (!a.is_empty() && b.contains('{')) || percent_encoding::percent_decode_str(a).eq(percent_encoding::percent_decode_str(b)))
+}
+
+fn without_last_slash(path: &str) -> &str {
+    path.strip_suffix('/').unwrap_or(path)
 }
 
 /// What `unanswered` says of an answer without what the goal asks for.

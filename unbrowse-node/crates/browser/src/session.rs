@@ -444,6 +444,8 @@ mod tests {
         };
         assert_eq!(move_for("https://www.store.example.com/feed", "https://api.store.example.com/rpc"), Move::Wait);
         assert_eq!(move_for("https://one.github.io/feed", "https://two.github.io/rpc"), Move::End);
+        assert_eq!(move_for("http://192.0.2.44/feed", "http://192.0.2.44/rpc"), Move::Wait);
+        assert_eq!(move_for("http://192.0.2.44/feed", "http://198.51.2.44/rpc"), Move::End);
     }
 
     /// What the browser's own pages ask for (its new-tab page's bar: a call and a script that never come back) never
@@ -2067,7 +2069,8 @@ impl Open {
 
 fn shares_site(page: &str, call: &str) -> bool {
     let (Ok(page), Ok(call)) = (url::Url::parse(page), url::Url::parse(call)) else { return false };
-    let Some((page, call)) = page.host_str().zip(call.host_str()) else { return false };
+    let Some((page, call)) = page.host().zip(call.host()) else { return false };
+    let (url::Host::Domain(page), url::Host::Domain(call)) = (&page, &call) else { return page == call };
     let (page, call) = (page.trim_end_matches('.'), call.trim_end_matches('.'));
     page == call || psl::domain_str(page).zip(psl::domain_str(call)).is_some_and(|(page, call)| page == call)
 }

@@ -5255,6 +5255,12 @@ fn an_empty_document_reply_uses_the_exact_page_and_keeps_owner_values_private() 
     assert!(goal::calls_the_page_itself(&route, &root));
     route.graph.steps[0].url = format!("http://127.0.0.1:{port}/find//items?q={{q}}");
     assert!(!goal::calls_the_page_itself(&route, &format!("http://127.0.0.1:{port}/find/items?q=desk")));
+    route.root = format!("http://127.0.0.1:{port}/find/lamps");
+    route.graph.steps[0].url = format!("http://127.0.0.1:{port}/find/{{q}}/");
+    assert!(goal::calls_the_page_itself(&route, &format!("http://127.0.0.1:{port}/find/desk")));
+    assert!(!goal::calls_the_page_itself(&route, &format!("http://127.0.0.1:{port}/find//desk")));
+    route.root.push('/');
+    assert!(!goal::calls_the_page_itself(&route, &format!("http://127.0.0.1:{port}/find/desk")));
 }
 
 #[test]
