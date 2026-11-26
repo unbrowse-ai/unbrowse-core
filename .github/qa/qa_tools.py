@@ -377,15 +377,19 @@ def window(args):
     if action == "shot":
         after = min(float(args.get("after_s") or 0), 120)
         if after > 0:
-            # Drawn `after` seconds from now by a window that opens now and watches the node all along, so what reaches
+            # Drawn `after` seconds after replying by a window that opens now and watches the node, so what reaches
             # it meanwhile (an agent's ask: a note naming the agent and the site, a count by Browser) is in the picture.
             # The steps so far are not done again: done again they took longer than the ask lasted, and when one no
             # longer applied the window started over later still (check 27, PR #792's run 44921378042).
+            warmup = max(0, min(float(args.get("warmup_s") or 0), 30))
             n, target = step_file(f"window-{label}")
             def later():
-                why = render(target, [f"live:{max(after - 3, 1):g}"], 0)
+                why = render(target, [f"live:{max(warmup + after - 3, 1):g}"], 0)
                 log_step({"n": n, "tool": "window", "action": "shot", "name": label, "alive": window_alive(), "picture": None if why else target.name, "why": why})
             threading.Thread(target=later, daemon=True).start()
+            # The snapshot window needs time to subscribe to the node before a fast agent starts the request.
+            if warmup:
+                time.sleep(warmup)
             return False, f"the window will be pictured in {after:g} s, at {target}: carry on, then read that path's name in your note"
         return shot(label, "now", wait)
     return True, "action is open, click, key, type, shot or close"
@@ -414,8 +418,8 @@ def shot(label, what, wait):
 TOOLS = [
     {"name": "terminal", "description": "Run one of Unbrowse's own commands in a terminal, as its owner or an agent types it: program unb, unbrowse-node or unbrowse (the npm package), and the words after it. No shell: one command, its words as given. Answers with what it printed, its exit code and a picture of the terminal. stdin only for `unbrowse-node vault add <site> <account> --stored`, the password.",
      "inputSchema": {"type": "object", "properties": {"program": {"type": "string", "enum": ["unb", "unbrowse-node", "unbrowse"]}, "args": {"type": "array", "items": {"type": "string"}}, "stdin": {"type": "string"}, "timeout": {"type": "integer"}}, "required": ["program", "args"]}},
-    {"name": "window", "description": "The node's window, as its owner sees it. action open: start it on this node (it stays open, watching the node, so an agent's ask reaches it) and picture it. click: click the text given in `text` (a screen's name in the sidebar, a button's label: the exact words drawn) and picture what follows. key: press a key (escape, enter, tab, up, down, left, right, home, end, page_up, page_down, backspace) and picture it. type: type `text` into what has the keys. shot: picture it now, or with after_s a few seconds later while you call another tool (the path comes back at once). close: quit it. Every picture is drawn by the window itself.",
-     "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["open", "click", "key", "type", "shot", "close"]}, "text": {"type": "string"}, "keys": {"type": "string"}, "after_s": {"type": "number"}, "name": {"type": "string"}, "wait_s": {"type": "number"}}, "required": ["action"]}},
+    {"name": "window", "description": "The node's window, as its owner sees it. action open: start it on this node (it stays open, watching the node, so an agent's ask reaches it) and picture it. click: click the text given in `text` (a screen's name in the sidebar, a button's label: the exact words drawn) and picture what follows. key: press a key (escape, enter, tab, up, down, left, right, home, end, page_up, page_down, backspace) and picture it. type: type `text` into what has the keys. shot: picture it now, or with after_s draw it that long after the tool returns while you call another tool. Set warmup_s to let the snapshot window start before the tool returns. close: quit it. Every picture is drawn by the window itself.",
+     "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["open", "click", "key", "type", "shot", "close"]}, "text": {"type": "string"}, "keys": {"type": "string"}, "after_s": {"type": "number"}, "warmup_s": {"type": "number"}, "name": {"type": "string"}, "wait_s": {"type": "number"}}, "required": ["action"]}},
 ]  # fmt: skip
 
 

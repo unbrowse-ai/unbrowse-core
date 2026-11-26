@@ -8,7 +8,10 @@ caps itself, because dropping them would loosen a check rather than swap a produ
 from __future__ import annotations
 
 import base64
+import contextlib
+import errno
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -231,6 +234,36 @@ class ClaudeIsTheDefault(unittest.TestCase):
 
 
 class NativeCodex(unittest.TestCase):
+    def test_cleanup_race_cannot_replace_a_completed_codex_answer(self):
+        spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+
+        remove = cli.shutil.rmtree
+
+        def racing_cleanup(name, **options):
+            remove(name, **options)
+            if not options.get("ignore_errors"):
+                raise OSError(errno.ENOTEMPTY, "Codex plugin cleanup raced")
+
+        proc = Mock(stdin=io.StringIO(), stdout=iter(map(json.dumps, [
+            {"id": 1, "result": {}},
+            {"id": 2, "result": {"thread": {"id": "test"}}},
+            {"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "original answer"}}},
+            {"method": "turn/completed", "params": {"turn": {"status": "completed"}}},
+        ])))
+        output = io.StringIO()
+        with patch.dict(os.environ, {"AGENT_CLI": "codex", "OPENCODE_API_KEY": "fixture"}), \
+                patch.object(cli.shutil, "which", side_effect=lambda name: name), \
+                patch.object(cli, "subscription_access", return_value="fixture-access"), \
+                patch.object(cli.shutil, "rmtree", side_effect=racing_cleanup), \
+                patch.object(cli.subprocess, "Popen", return_value=proc), \
+                patch.object(cli, "run_opencode", return_value=2) as fallback, \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(cli.main(["-p", "judge the result"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["result"], "original answer")
+        fallback.assert_not_called()
+
     def test_codex_advertises_only_explicit_mcp_tools_and_strips_provider_keys(self):
         spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
         cli = importlib.util.module_from_spec(spec)
@@ -273,6 +306,9 @@ assert os.environ.get("UNBROWSE_CODEX_PLAN_ACCESS")
 assert not os.environ.get("OPENCODE_API_KEY")
 assert not os.environ.get("OPENCODE_CHATGPT_CREDENTIAL_KEY")
 outcome = sys.argv[1]
+flags = sys.argv[2:]
+disabled = {flag for option, flag in zip(flags, flags[1:]) if option == "--disable"}
+assert {"plugins", "apps"} <= disabled
 
 def emit(event):
     print(json.dumps(event), flush=True)
@@ -306,7 +342,7 @@ for line in sys.stdin:
         emit({"method": "turn/completed", "params": {"turn": {"status": "failed", "error": {"message": "quota limit"}}}})
 ''')
                 # The native process starts at the isolated Codex home. Use an absolute fixture path.
-                fake(d, "codex", f'exec python3 "{d / "codex_fixture.py"}" "{outcome}"')
+                fake(d, "codex", f'exec python3 "{d / "codex_fixture.py"}" "{outcome}" "$@"')
                 fake(d, "opencode", 'touch fallback\nprintf \'{"type":"text","part":{"text":"opencode answered"}}\\n\'\n')
                 flags = ["-p", "check", "--output-format", "stream-json", "--strict-mcp-config"]
                 if outcome == "quota after web call":
