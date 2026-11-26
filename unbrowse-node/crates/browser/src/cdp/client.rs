@@ -79,6 +79,8 @@ fn normalize_websocket_root_path(url: &str) -> String {
 pub struct RawCdpMessage {
     pub text: String,
     pub session_id: Option<String>,
+    /// When the client read the message, before queues with their own readers.
+    pub received_at: tokio::time::Instant,
 }
 
 #[derive(Deserialize)]
@@ -432,12 +434,14 @@ impl CdpClient {
                 // Broadcast raw message for inspect proxy subscribers before typed parse,
                 // so messages with negative IDs (used by the inspect proxy) are still delivered.
                 if raw_tx_clone.receiver_count() > 0 {
+                    let received_at = tokio::time::Instant::now();
                     let session_id = serde_json::from_str::<serde_json::Value>(&msg)
                         .ok()
                         .and_then(|v| v.get("sessionId")?.as_str().map(String::from));
                     let _ = raw_tx_clone.send(RawCdpMessage {
                         text: msg.clone(),
                         session_id,
+                        received_at,
                     });
                 }
 
@@ -957,7 +961,7 @@ mod tests {
     use super::*;
 
     fn raw(n: usize) -> RawCdpMessage {
-        RawCdpMessage { text: n.to_string(), session_id: None }
+        RawCdpMessage { text: n.to_string(), session_id: None, received_at: tokio::time::Instant::now() }
     }
 
     /// A walk waiting at a page's door reads nothing for seconds. The first thing the browser said, the document, is
@@ -967,15 +971,19 @@ mod tests {
         let (tx, late) = broadcast::channel(16);
         let (_closed_tx, closed) = watch::channel(false);
         let mut relay = Relay::new(tx.subscribe(), closed);
+        let mut received_times = Vec::new();
         for n in 0..100 {
-            tx.send(raw(n)).unwrap();
+            let message = raw(n);
+            received_times.push(message.received_at);
+            tx.send(message).unwrap();
             tokio::task::yield_now().await;
         }
         let mut late = late;
         assert!(matches!(late.recv().await, Err(broadcast::error::RecvError::Lagged(_))), "a broadcast drops the front");
-        for n in 0..100 {
+        for (n, received_at) in received_times.into_iter().enumerate() {
             let got = relay.recv().await.unwrap().unwrap();
             assert_eq!(got.text, n.to_string());
+            assert_eq!(got.received_at, received_at);
         }
     }
 
