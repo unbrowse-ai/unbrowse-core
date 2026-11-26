@@ -2,9 +2,11 @@
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from unittest.mock import patch
 
@@ -52,6 +54,27 @@ for line in sys.stdin:
 CHROME = r'''#!/bin/sh
 for a in "$@"; do case $a in --screenshot=*) printf '\211PNG\r\n\032\nfake' > "${a#--screenshot=}" ;; esac; done
 '''
+
+
+class ChromePictureTest(unittest.TestCase):
+    def test_a_picture_written_before_chrome_times_out_counts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "shot.png"
+
+            def wrote_then_waited(command, **options):
+                target.write_bytes(mcp_check.PNG + b"picture")
+                raise subprocess.TimeoutExpired(command, options["timeout"])
+
+            with patch.object(mcp_check.subprocess, "run", side_effect=wrote_then_waited) as chrome:
+                self.assertTrue(mcp_check.chrome_shot("chrome", "file:///card.html", target, target.parent / "profile"))
+                chrome.assert_called_once()
+
+    def test_chrome_timeouts_without_a_picture_still_fail(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "shot.png"
+            with patch.object(mcp_check.subprocess, "run", side_effect=subprocess.TimeoutExpired("chrome", 90)) as chrome:
+                self.assertFalse(mcp_check.chrome_shot("chrome", "file:///card.html", target, target.parent / "profile"))
+                self.assertEqual(chrome.call_count, 2)
 
 
 class McpCheckTest(unittest.TestCase):
