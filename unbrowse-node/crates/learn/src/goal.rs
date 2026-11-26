@@ -341,12 +341,13 @@ const ONE_RECORD_DEPTH: usize = 8;
 /// What the answer holds read as one record: its own fields, at any depth up to `ONE_RECORD_DEPTH`, but not the
 /// lists of records inside it, which are read as lists.
 fn held_one(answer: &Value, fields: &[Field], _asked: &[String]) -> Holding {
-    let mut r = Read { keys: Vec::new(), text: String::new(), money: false, link: false, date: false, lists: false };
-    r.walk(answer, 0, ONE_RECORD_DEPTH);
+    let mut r = Read::default();
+    r.walk(answer, 0, ONE_RECORD_DEPTH, false);
     r.text = r.text.to_lowercase();
+    let includes_images = fields.iter().any(|f| image_word(&f.word));
     let mut h = empty(fields);
     for f in fields {
-        if r.carries(f) {
+        if r.carries(f, includes_images) {
             h.covered.push(f.word.clone());
             if f.shape != Shape::Plain {
                 h.shaped += 1;
@@ -363,9 +364,10 @@ fn held_one(answer: &Value, fields: &[Field], _asked: &[String]) -> Holding {
 fn held(records: &[&Value], fields: &[Field], asked: &[String], depth: usize) -> Holding {
     let reads: Vec<Read> = records.iter().map(|r| Read::of(r, depth)).collect();
     let half = |n: usize| n * 2 >= reads.len();
+    let includes_images = fields.iter().any(|f| image_word(&f.word));
     let mut h = empty(fields);
     for f in fields {
-        if half(reads.iter().filter(|r| r.carries(f)).count()) {
+        if half(reads.iter().filter(|r| r.carries(f, includes_images)).count()) {
             h.covered.push(f.word.clone());
             if f.shape != Shape::Plain {
                 h.shaped += 1;
@@ -375,8 +377,8 @@ fn held(records: &[&Value], fields: &[Field], asked: &[String], depth: usize) ->
     h.echoes = reads.len() >= 3 && !asked.is_empty() && half(reads.iter().filter(|r| asked.iter().any(|w| says(&r.text, w))).count());
     h.records = reads.len();
     h.linked_records = half(reads.iter().filter(|r| {
-        fields.iter().any(|f| f.shape == Shape::Plain && r.carries(f))
-            && fields.iter().filter(|f| f.shape != Shape::Plain).all(|f| r.carries(f))
+        fields.iter().any(|f| f.shape == Shape::Plain && r.carries(f, includes_images))
+            && fields.iter().filter(|f| f.shape != Shape::Plain).all(|f| r.carries(f, includes_images))
     }).count());
     h
 }
@@ -384,12 +386,14 @@ fn held(records: &[&Value], fields: &[Field], asked: &[String], depth: usize) ->
 /// A record, read once: the words of every key in it that holds a value (`last_price_dollars` is last, price,
 /// dollars), every string it holds, and the shapes those strings take. A key whose value is a switch (true, false)
 /// or nothing names a setting, not a field the record carries.
+#[derive(Default)]
 struct Read {
     /// Each key's words, and whether its value is an amount (a number, a figure, money, or an object holding one).
     keys: Vec<(Vec<String>, bool)>,
     text: String,
     money: bool,
     link: bool,
+    image_link: bool,
     date: bool,
     /// Whether lists of records inside it are read too: a record's own parts are, an answer read as one record's
     /// lists are not.
@@ -398,13 +402,13 @@ struct Read {
 
 impl Read {
     fn of(record: &Value, most: usize) -> Self {
-        let mut r = Read { keys: Vec::new(), text: String::new(), money: false, link: false, date: false, lists: true };
-        r.walk(record, 0, most);
+        let mut r = Read { lists: true, ..Read::default() };
+        r.walk(record, 0, most, false);
         r.text = r.text.to_lowercase();
         r
     }
 
-    fn walk(&mut self, v: &Value, depth: usize, most: usize) {
+    fn walk(&mut self, v: &Value, depth: usize, most: usize, image: bool) {
         if depth > most {
             return;
         }
@@ -414,18 +418,24 @@ impl Read {
         match v {
             Value::Object(map) => {
                 for (k, x) in map {
+                    let words = key_words(k);
+                    let image = image || words.iter().any(|w| image_word(w));
                     if !x.is_boolean() && !x.is_null() {
-                        self.keys.push((key_words(k), amount(x)));
+                        self.keys.push((words, amount(x)));
                     }
-                    self.walk(x, depth + 1, most);
+                    self.walk(x, depth + 1, most, image);
                 }
             }
-            Value::Array(items) => items.iter().for_each(|x| self.walk(x, depth + 1, most)),
+            Value::Array(items) => items.iter().for_each(|x| self.walk(x, depth + 1, most, image)),
             Value::String(s) => {
                 // A price is a short value of its own (`S$828`, `From $4.00`); a sentence that mentions an amount
                 // ("Free for orders over $35") is the site's words about prices.
                 self.money |= money(s) && s.chars().count() <= SHORT;
-                self.link |= link(s);
+                if image {
+                    self.image_link |= link(s);
+                } else {
+                    self.link |= link(s);
+                }
                 self.date |= date(s);
                 self.text.push_str(s);
                 self.text.push('\n');
@@ -438,7 +448,11 @@ impl Read {
     /// never by letters inside a word (`get` in `target`), or by its shape in a value.
     /// A field with a look of its own is named by a key only where the key holds such a value: `"price": 24.99` is a
     /// price, `"price": "Price"` is the word for one (a page's labels).
-    fn carries(&self, f: &Field) -> bool {
+    fn carries(&self, f: &Field, includes_images: bool) -> bool {
+        // A label or a photo inside a listing does not link to the listing itself.
+        if f.shape == Shape::Link {
+            return self.link || (includes_images && self.image_link);
+        }
         let stem = stem(&f.word);
         // A price asked for as it is now is a key's of the moment: not a figure over a span, and the last trade, a
         // bid or an ask is one.
@@ -451,11 +465,14 @@ impl Read {
             || (f.shape == Shape::Money && !f.now && self.keys.iter().any(|(k, amount)| *amount && k.iter().any(|w| names_a_cost(w))))
             || match f.shape {
                 Shape::Money => self.money,
-                Shape::Link => self.link,
                 Shape::Date => self.date,
-                Shape::Plain => false,
+                Shape::Link | Shape::Plain => false,
             }
     }
+}
+
+fn image_word(word: &str) -> bool {
+    matches!(stem(word), "image" | "img" | "photo" | "picture" | "thumbnail" | "avatar" | "icon" | "logo" | "poster")
 }
 
 /// Whether a value is an amount: a number, a figure written as text (`"0.5600"`, `"1,299"`), money, a list of
@@ -676,6 +693,29 @@ mod tests {
         assert!(!holding_for_goal(&shell, &fields, &[], goal).has_record_fields(goal, &fields));
         let split = serde_json::json!([{"title":"Article A"},{"url":"/articles/b"}]);
         assert!(!holding_for_goal(&split, &fields, &[], goal).has_record_fields(goal, &fields));
+    }
+
+    #[test]
+    fn links_to_photos_do_not_supply_the_listing_link() {
+        let listings = (1..=5).map(|n| serde_json::json!({
+            "name": format!("Room {n}"),
+            "price": "$36.00",
+            "linkLabel": "Open details",
+            "property": {"photos": {"main": {"relativeUrl": format!("/img/room-{n}")}}}
+        })).collect::<Vec<_>>();
+        let answer = serde_json::json!({"results": listings});
+        let goal = "list the results with name, price and link of each";
+        let requested = fields(goal);
+        assert!(!holding_for_goal(&answer, &requested, &[], goal).has_shapes());
+        let photo_goal = "list the results with a photo link";
+        assert!(holding_for_goal(&answer, &fields(photo_goal), &[], photo_goal).has_shapes());
+
+        let mut answer = answer;
+        for (n, row) in answer["results"].as_array_mut().unwrap().iter_mut().enumerate() {
+            row["url"] = serde_json::json!(format!("/property/{n}"));
+        }
+        let held = holding_for_goal(&answer, &requested, &[], goal);
+        assert!(held.has_shapes() && held.has_record_fields(goal, &requested));
     }
 
     /// A storefront grid keeps each price as a numeric minor-unit amount with a sibling currency

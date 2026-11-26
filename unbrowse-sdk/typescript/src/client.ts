@@ -258,8 +258,13 @@ export class UnbrowseNode {
     }
   }
 
-  /** One agent primitive, as its `/v1` route takes it, answering the node's wire record. */
-  private async primitive<P extends keyof AgentPrimitives>(tool: P, args: PrimitiveArgs<P>, signal?: AbortSignal, timeoutMs?: number): Promise<PrimitiveResult<P>> {
+  /** One agent primitive, shared with the tool adapters. @internal */
+  async primitive<P extends keyof AgentPrimitives>(tool: P, args: PrimitiveArgs<P>, signal?: AbortSignal, timeoutMs?: number): Promise<PrimitiveResult<P>> {
+    if (tool === "unbrowse_call" && "browser" in args && args.browser === "never") {
+      if ((await this.primitive("unbrowse_whoami", {}, signal, timeoutMs)).call_browser !== true) {
+        throw errorFor("this node does not support browser: never on direct route calls. Update it or leave browser unset", 0, "unsupported");
+      }
+    }
     const req = primitiveRequest(tool, args);
     return this.request(req.method, req.path, req.body, signal, timeoutMs);
   }

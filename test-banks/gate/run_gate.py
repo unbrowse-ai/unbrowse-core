@@ -124,6 +124,7 @@ HANDS = re.compile(r'(?i)"how"\s*:\s*"browse"|needs (clicks|hands)|needs clicks 
 NO_SERVER = re.compile(r"(?i)not (available|connected)|failed to connect|no .*tool")
 LOADS_TOOLS = {"ToolSearch"}
 TRACE_RESULT_LIMIT = 8_000
+JUDGE_TRACE_LIMIT = 20_000
 
 
 def reply_says(text):
@@ -260,9 +261,15 @@ def judge_prompt(task, res, cold=None):
                 tool = f"{tool} ({words[0]})"
         return f"{tool}: {call.get('result', '')}"
 
-    seen = "\n---\n".join(seen_call(c) for c in res["trace"])
-    if len(seen) > 20_000:
-        seen = seen[:10_000] + "\n[Middle tool results omitted]\n" + seen[-10_000:]
+    separator = "\n---\n"
+    replies = [seen_call(call) for call in res["trace"]]
+    if sum(map(len, replies)) + len(separator) * (len(replies) - 1) > JUDGE_TRACE_LIMIT:
+        remaining = JUDGE_TRACE_LIMIT - len(separator) * (len(replies) - 1)
+        # Keep every tool reply in time order. Short replies leave room for longer ones.
+        for position, i in enumerate(sorted(range(len(replies)), key=lambda i: len(replies[i]))):
+            replies[i] = replies[i][:max(0, remaining // (len(replies) - position))]
+            remaining -= len(replies[i])
+    seen = separator.join(replies)
     text = JUDGE.format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]), check=task["check"],
                         check_words=describe_check(task["check"]), answer=json.dumps(res["answer"], indent=1),
                         seen=seen or "(no tool results)", needed_hands="yes" if res["needed_hands"] else "no")

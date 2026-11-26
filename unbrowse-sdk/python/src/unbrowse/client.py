@@ -274,6 +274,9 @@ class UnbrowseNode:
 
     def _primitive(self, tool: str, args: Dict[str, Any], timeout: Optional[float] = None) -> Any:
         """One agent primitive, as its ``/v1`` route takes it (``_generated.PRIMITIVES``), answering the wire record."""
+        if tool == "unbrowse_call" and args.get("browser") == "never":
+            if (self._primitive("unbrowse_whoami", {}, timeout=timeout) or {}).get("call_browser") is not True:
+                raise error_for("this node does not support browser: never on direct route calls. Update it or leave browser unset", 0, "unsupported")
         method, path, body = primitive_request(tool, args)
         return self._request(method, path, body, timeout=timeout)
 

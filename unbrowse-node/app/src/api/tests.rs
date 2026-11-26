@@ -125,6 +125,7 @@ fn a_node_without_its_browser_says_so() {
     let (status, Json(w)) = rt.block_on(async move { answer_http(prim("unbrowse_whoami"), n, h, HashMap::new(), HashMap::new(), b"").await });
     assert_eq!(status, StatusCode::OK);
     assert_eq!((w["browser"].clone(), w["browser_fetch"].clone()), (json!("missing"), json!(false)), "{w}");
+    assert_eq!(w["call_browser"], true, "the node advertises replay-only calls separately from goal calls");
     crate::apischema::check(&(prim("unbrowse_whoami").returns)(), &w, &crate::apischema::types()).unwrap_or_else(|e| panic!("whoami answered {w}: {e}"));
 
     let (n, h) = (node.clone(), headers.clone());

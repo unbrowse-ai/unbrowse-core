@@ -583,7 +583,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // and the activity log says so.
     let mut foreign_minted = false;
     // Whether the call opened a browser at all, for any route: the browserless measure.
-    let mut browser_used = false;
+    let browser_used;
     // What the call costs the owner's machine (`learn.rung`), and the model requests made before it began.
     let mut made = unbrowse_learn::Made::default();
     let model_before = unbrowse_learn::judge::requests_made();
@@ -600,9 +600,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // What the site answered that says it drifted, where the call learns the route again rather than heal it.
     let mut drifted: Option<String> = None;
     let (answer, ledger): (Result<serde_json::Value, (String, String)>, unbrowse_learn::Ledger) = if route.socket.is_some() {
-        let called = crate::socket::call(&mut route, &values, who);
-        // A socket that had to be found again was found by the node's browser opening the route's page.
-        if route.socket.as_ref().and_then(|s| serde_json::to_value(s).ok()) != socket_before {
+        let called = crate::socket::call(&mut route, &values, who, !browser_shut());
+        browser_used = called.used_browser;
+        if browser_used {
             made.reach(unbrowse_learn::Rung::Browser);
         }
         let socket_url = route.socket.as_ref().map(|s| s.url.clone()).unwrap_or_default();
@@ -2018,6 +2018,19 @@ mod tests {
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .expect("a route")
+    }
+
+    #[test]
+    fn a_replay_only_socket_call_cannot_open_a_page_after_a_failed_handshake() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let mut route = route();
+        route.root = "data:text/html,not-a-site".into();
+        route.socket = Some(store::SocketRoute { url: format!("ws://{address}/"), headers: vec![], opening: vec![], frame: vec![], server_first: false });
+        let answer = with_the_browser_shut(true, || crate::socket::call(&mut route, &HashMap::new(), "agent", !browser_shut()));
+        assert!(!answer.used_browser && !answer.possible_commit);
+        assert!(!answer.answer.unwrap_err().contains("; and "), "the handshake failure is returned before browser recovery");
     }
 
     /// A route another node listed acts in the owner's session only on their yes to that route as it is: asked once and

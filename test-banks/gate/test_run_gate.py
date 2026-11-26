@@ -608,6 +608,14 @@ class Phases(unittest.TestCase):
         self.assertIn("https://example.com/event/5", prompt)
         self.assertNotIn("https://example.com/event/20", prompt, "the evidence still has a size limit")
 
+    def test_the_judge_gets_evidence_from_a_middle_tool_reply(self):
+        trace = [call("unbrowse_browse", f"tool reply {i} " + "x" * 8000) for i in range(5)]
+        trace[2]["result"] = "signed-in account balance" + "y" * 8000
+        prompt = run_gate.judge_prompt(TASK, {"trace": trace, "answer": ANSWERED, "needed_hands": True})
+        self.assertIn("signed-in account balance", prompt)
+        self.assertLess(prompt.index("tool reply 1"), prompt.index("signed-in account balance"))
+        self.assertLess(prompt.index("signed-in account balance"), prompt.index("tool reply 3"))
+
     def test_the_judge_sees_the_action_and_can_use_a_later_direct_read(self):
         action = call("unbrowse_browse", "The click changed nothing")
         action["input"] = {"do": ["click", "@private-reference"]}
