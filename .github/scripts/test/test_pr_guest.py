@@ -1,0 +1,91 @@
+import hashlib
+import importlib.util
+import io
+import os
+import stat
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+spec = importlib.util.spec_from_file_location(
+    "pr_guest", Path(__file__).resolve().parents[2] / "qa" / "pr_guest.py"
+)
+guest = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guest)
+
+
+class PrGuestTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.build = self.directory / "build"
+        self.build.mkdir()
+        self.archive = self.directory / "node-build.tar"
+
+    def archive_with(self, extra=None):
+        with tarfile.open(self.archive, "w") as archive:
+            for program, name in guest.PROGRAMS.items():
+                payload = program.encode()
+                member = tarfile.TarInfo(name)
+                member.size = len(payload)
+                member.mode = 0o7777
+                archive.addfile(member, io.BytesIO(payload))
+            if extra:
+                archive.addfile(extra, io.BytesIO(b"x" * extra.size))
+        return hashlib.sha256(self.archive.read_bytes()).hexdigest()
+
+    def test_copies_only_the_known_plain_executables_with_fixed_modes(self):
+        extra = tarfile.TarInfo("unbrowse-node/window/zig-out/untrusted-script")
+        extra.size = 1
+        digest = self.archive_with(extra)
+        guest.unpack_build(self.archive, digest, self.build)
+        self.assertEqual({path.name for path in self.build.iterdir()}, set(guest.PROGRAMS))
+        for path in self.build.iterdir():
+            self.assertEqual(path.read_text(), path.name)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o555)
+
+    def test_refuses_a_symlink_and_a_path_outside_the_build(self):
+        symlink = tarfile.TarInfo("linked")
+        symlink.type = tarfile.SYMTYPE
+        symlink.linkname = str(self.directory / "outside")
+        for extra in (symlink, tarfile.TarInfo("../outside"), tarfile.TarInfo("/outside")):
+            with self.subTest(name=extra.name), tempfile.TemporaryDirectory(dir=self.directory) as build:
+                with self.assertRaisesRegex(ValueError, "unsafe member"):
+                    guest.unpack_build(self.archive, self.archive_with(extra), Path(build))
+        self.assertFalse((self.directory / "outside").exists())
+
+    def test_refuses_an_inconsistent_digest_and_duplicate_program(self):
+        member = tarfile.TarInfo(guest.PROGRAMS["unb"])
+        member.size = 1
+        digest = self.archive_with(member)
+        with self.assertRaisesRegex(ValueError, "digest differs"):
+            guest.unpack_build(self.archive, "0" * 64, self.build)
+        self.assertEqual(list(self.build.iterdir()), [])
+        with self.assertRaisesRegex(ValueError, "invalid build member for unb"):
+            guest.unpack_build(self.archive, digest, self.build)
+
+    def test_sudo_and_guest_environments_use_an_allowlist(self):
+        runner_env = {
+            "OPENAI_API_KEY": "provider-fixture",
+            "OPENCODE_CHATGPT_GITHUB_JOB_TOKEN": "job-fixture",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "identity-fixture",
+            "GITHUB_ENV": "/runner/commands",
+            "PATH": "/runner/bin",
+            "UNBROWSE_NODE": "http://127.0.0.1:17830",
+        }
+        with patch.dict(os.environ, runner_env, clear=True):
+            command = guest.user_switch(self.directory, self.build)
+        self.assertEqual(command[:6], ["/usr/bin/sudo", "-n", "-u", "nobody", "/usr/bin/env", "-i"])
+        env = dict(item.split("=", 1) for item in command[6:])
+        self.assertEqual(env["HOME"], str(self.directory))
+        self.assertEqual(env["UNBROWSE_NODE"], runner_env["UNBROWSE_NODE"])
+        self.assertEqual(env["PATH"], guest.GUEST_PATH)
+        self.assertFalse((set(runner_env) - {"PATH", "UNBROWSE_NODE"}) & env.keys())
+
+
+if __name__ == "__main__":
+    unittest.main()
