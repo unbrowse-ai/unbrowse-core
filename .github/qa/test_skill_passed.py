@@ -2,10 +2,9 @@
 
 The verdict depends on the skills, the queries, the scripts, the locked CLI and the workflows that hold the sessions'
 command line, and on the model. `skill_trigger.py --key` hashes git's record of all but the model; a run that passed
-keeps an empty cache entry under that key. qa.yml and pr-agent-checks.yml look the key up before any session runs and
-skip the sessions on a hit. The nightly run never looks, so a model that drifts is seen within a day; a pull request
-looks but never saves, so nothing a pull request did is remembered; and the job that ran the sessions saves nothing
-itself (a second job, with no secret and no checkout, does).
+keeps an empty cache entry under that key. Pull requests look it up before any session runs and skip the sessions
+on a hit. QA always runs a fresh set of sessions when the model is on. The job that runs the sessions saves nothing
+itself (a second job, with no secret and no checkout, does). Pull requests never save a pass.
 
 Read as text: the check's venv has no YAML library (test_qa_workflow.py).
 """
@@ -21,7 +20,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import skill_trigger  # noqa: E402
 from test_mac_runner import code, jobs  # noqa: E402
-from test_qa_workflow import NIGHTLY, PUSH, evaluate  # noqa: E402
+from test_qa_workflow import DISPATCH_ON, NIGHTLY, PUSH, evaluate  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -115,52 +114,44 @@ class Workflows(unittest.TestCase):
         self.qa = (WORKFLOWS / "qa.yml").read_text()
         self.pr = (WORKFLOWS / "pr-agent-checks.yml").read_text()
 
-    def test_both_workflows_look_the_same_key_up_before_any_session(self):
-        for name, text in (("qa.yml", self.qa), ("pr-agent-checks.yml", self.pr)):
-            steps = jobs(text)["skills"]["steps"]
-            with self.subTest(workflow=name):
-                key = next(i for i, s in enumerate(steps) if "id: inputs" in s)
-                look = next(i for i, s in enumerate(steps) if "id: passed" in s)
-                self.assertIn(KEY_STEP, steps[key])
-                self.assertEqual(look, key + 1)
-                self.assertIn("uses: actions/cache/restore@", steps[look])
-                self.assertIn("path: .skill-triggers-passed", steps[look])
-                self.assertIn("key: ${{ steps.inputs.outputs.key }}", steps[look])
-                self.assertIn("lookup-only: true", steps[look])
-                self.assertNotIn("restore-keys", steps[look], "only an exact match is a pass")
-                preflight = [s for s in steps[1:key] if "name: Check the subscription OAuth grant" in s]
-                if name == "pr-agent-checks.yml":
-                    self.assertEqual(len(preflight), 1)
-                    self.assertEqual(condition(preflight[0]), "vars.AGENT_AUTH == 'chatgpt'")
-                    self.assertEqual(preflight[0].strip().splitlines()[-1].strip(),
-                                     "run: python3 -I .github/scripts/agent_cli.py --check-subscription")
-                else:
-                    self.assertEqual(preflight, [])
-                self.assertFalse(any(SPENDS.search(code(s)) for s in steps[1:key] if s not in preflight),
-                                 "nothing is spent before the lookup")
-                self.assertEqual(unguarded(steps), [])
+    def test_the_pr_looks_up_the_key_before_sessions(self):
+        steps = jobs(self.pr)["skills"]["steps"]
+        key = next(i for i, s in enumerate(steps) if "id: inputs" in s)
+        look = next(i for i, s in enumerate(steps) if "id: passed" in s)
+        self.assertIn(KEY_STEP, steps[key])
+        self.assertEqual(look, key + 1)
+        self.assertIn("uses: actions/cache/restore@", steps[look])
+        self.assertIn("path: .skill-triggers-passed", steps[look])
+        self.assertIn("key: ${{ steps.inputs.outputs.key }}", steps[look])
+        self.assertIn("lookup-only: true", steps[look])
+        self.assertNotIn("restore-keys", steps[look], "only an exact match is a pass")
+        preflight = [s for s in steps[1:key] if "name: Check the subscription OAuth grant" in s]
+        self.assertEqual(len(preflight), 1)
+        self.assertEqual(condition(preflight[0]), "vars.AGENT_AUTH == 'chatgpt'")
+        self.assertEqual(preflight[0].strip().splitlines()[-1].strip(),
+                         "run: python3 -I .github/scripts/agent_cli.py --check-subscription")
+        self.assertFalse(any(SPENDS.search(code(s)) for s in steps[1:key] if s not in preflight),
+                         "nothing is spent before the lookup")
+        self.assertEqual(unguarded(steps), [])
 
     def test_the_guard_check_can_fail(self):
-        steps = jobs(self.qa)["skills"]["steps"]
-        broken = [s.replace(" && " + MISS, "") if "name: Run skill trigger sessions" in s else s for s in steps]
+        steps = jobs(self.pr)["skills"]["steps"]
+        broken = [s.replace(MISS, "true") if "name: Run skill trigger sessions" in s else s for s in steps]
         self.assertEqual(unguarded(broken), ["- name: Run skill trigger sessions"])
-        broken = [s.replace(" && " + MISS, "") if "name: Verdict" in s else s for s in steps]
+        broken = [s.replace(MISS, "true") if "name: Verdict" in s else s for s in steps]
         self.assertEqual(unguarded(broken), ["- name: Verdict"])
 
-    # UNB-300 (a): a push, like the nightly run, asks the model; only a run by hand may take a pass another run kept.
-    def test_the_nightly_run_and_a_push_ask_the_model_whatever_was_kept(self):
+    def test_qa_asks_the_model_even_when_a_previous_dispatch_passed(self):
         steps = jobs(self.qa)["skills"]["steps"]
-        look = condition(next(s for s in steps if "id: passed" in s))
-        self.assertEqual(look, "steps.auth.outputs.ok == 'true' && github.event_name == 'workflow_dispatch'")
-        ok = {"steps": {"auth": {"outputs": {"ok": "true"}}}}
-        self.assertFalse(evaluate(look, {**NIGHTLY, **ok}))
-        self.assertFalse(evaluate(look, {**PUSH, **ok}))
-        self.assertTrue(evaluate(look, {"github": {"event_name": "workflow_dispatch", "ref": "refs/heads/staging"}, **ok}))
-        # A lookup that did not run left no hit: every session step runs.
-        run = condition(next(s for s in steps if "name: Run skill trigger sessions" in s))
-        self.assertTrue(evaluate(run, {**NIGHTLY, **ok}))
-        self.assertFalse(evaluate(run, {**PUSH, "steps": {**ok["steps"], "passed": {"outputs": {"cache-hit": "true"}}}}))
-        self.assertTrue(evaluate(run, {**PUSH, "steps": {**ok["steps"], "passed": {"outputs": {"cache-hit": ""}}}}))
+        self.assertFalse(any("uses: actions/cache/restore@" in step for step in steps))
+        key = next(step for step in steps if "id: inputs" in step)
+        self.assertIn(KEY_STEP, key)
+        run = condition(next(step for step in steps if "name: Run skill trigger sessions" in step))
+        cached = {"steps": {"auth": {"outputs": {"ok": "true"}},
+                            "passed": {"outputs": {"cache-hit": "true"}}}}
+        for event in (PUSH, NIGHTLY, DISPATCH_ON):
+            with self.subTest(event=event["github"]["event_name"]):
+                self.assertTrue(evaluate(run, {**event, **cached}))
 
     def test_a_pass_is_saved_by_a_job_that_ran_no_session_and_only_after_a_pass(self):
         found = jobs(self.qa)

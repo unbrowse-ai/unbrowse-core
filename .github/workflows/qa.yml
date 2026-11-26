@@ -19,8 +19,7 @@
 #                    job merges their verdicts (.github/qa/merge_shards.py) and fails on any check no shard answered.
 #   Skill triggers   whether each skill in skills/ is chosen when it should be and kept clear of near misses
 #                    (.github/qa/skill-evals.json, several trials a query).
-#                    Not asked again when the same skills, queries, scripts and CLI already passed (the pass is
-#                    kept under their hash); the nightly run always asks.
+#                    Each QA run with the model on asks again. A passing run records an input hash that PRs can reuse.
 #   Gate bank        the task gate's slice (gate-bank.yml, called here): a model asks a scratch node each slice task and
 #                    another judges the answer. On a push, and by hand with the model on.
 #   Journey coverage no model. Every journey in .github/qa/journeys.json has a QA step (a check, a journey step, a job or
@@ -669,7 +668,7 @@ jobs:
       key: ${{ steps.inputs.outputs.key }}
       pass: ${{ steps.score.outputs.pass }}
       # The sessions ran on this commit: not without a credential, and not a pass remembered from another run.
-      ran: ${{ steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true' && steps.score.outcome == 'success' }}
+      ran: ${{ steps.auth.outputs.ok == 'true' && steps.score.outcome == 'success' }}
     steps:
       - id: auth
         env:
@@ -685,37 +684,20 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The verdict depends on the skills, the queries, the scripts, the locked CLI and these workflows (and on the
-      # model): `skill_trigger.py --key` hashes git's record of them. When a run with the same inputs already passed,
-      # an empty cache entry is kept under that key; only a run by hand looks it up and skips the sessions. A push and
-      # the nightly run always ask the model: a pass another run kept is not this commit's (UNB-300 (a)), and the
-      # required job reads `ran`. `lookup-only`: nothing is downloaded, the entry is a name.
+      # The verdict depends on the skills, the queries, the scripts, the locked CLI, the workflows and the model.
+      # A PR can reuse a pass for these inputs. The QA verdict requires fresh sessions on every model-enabled run.
       - name: What the verdict depends on
         id: inputs
         if: steps.auth.outputs.ok == 'true'
         run: |
           key=$(python3 .github/qa/skill_trigger.py --key)
           echo "key=$key" >> "$GITHUB_OUTPUT"
-      - name: Whether these inputs already passed
-        id: passed
-        if: steps.auth.outputs.ok == 'true' && github.event_name == 'workflow_dispatch'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .skill-triggers-passed
-          key: ${{ steps.inputs.outputs.key }}
-          lookup-only: true
-      - name: Already passed
-        if: steps.passed.outputs.cache-hit == 'true'
-        env:
-          KEY: ${{ steps.inputs.outputs.key }}
-        run: |
-          { echo "## Skill triggers"; echo; echo "Not run again: a run with the same skills, queries, scripts, CLI and workflows already passed (\`$KEY\`). The nightly run asks the model again."; } >> "$GITHUB_STEP_SUMMARY"
-      - if: steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
+      - if: steps.auth.outputs.ok == 'true'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
       - name: Install the pinned Claude CLI
-        if: vars.AGENT_AUTH != 'chatgpt' && steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.auth.outputs.ok == 'true'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
           # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
@@ -724,13 +706,13 @@ jobs:
           .github/tools/claude-cli/node_modules/.bin/claude --version
       # The fallback CLI. Claude Code is tried first; a refusal (a weekly limit, a spent credit) runs this.
       - name: The model CLI (opencode)
-        if: steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
+        if: steps.auth.outputs.ok == 'true'
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         id: credential
-        if: vars.AGENT_AUTH != 'chatgpt' && steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
+        if: vars.AGENT_AUTH != 'chatgpt' && steps.auth.outputs.ok == 'true'
         env:
           CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -739,14 +721,14 @@ jobs:
         run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
       # A project holding the repository's skills, as an agent that installed them has them, and the sessions to run.
       - name: Prepare the sessions
-        if: steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
+        if: steps.auth.outputs.ok == 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/skill-project/.claude/skills"
           cp -R skills/*/ "$RUNNER_TEMP/skill-project/.claude/skills/"
           python3 .github/qa/skill_trigger.py --plan "$RUNNER_TEMP/skill-runs/plan.jsonl"
       # Only the pinned CLI receives the credential: the Skill tool beside the web tools, a few turns and cents each.
       - name: Run skill trigger sessions
-        if: steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
+        if: steps.auth.outputs.ok == 'true'
         continue-on-error: true
         env:
           OPENCODE_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.OPENCODE_API_KEY) || '' }}
@@ -771,16 +753,16 @@ jobs:
           wait
       - name: Score
         id: score
-        if: steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
+        if: steps.auth.outputs.ok == 'true'
         continue-on-error: true
         run: |
           python3 .github/qa/skill_trigger.py --score "$RUNNER_TEMP/skill-runs"
           echo "pass=$(jq -r .pass "$RUNNER_TEMP/skill-runs/skill-trigger.json")" >> "$GITHUB_OUTPUT"
       - name: Summary
-        if: always() && steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
+        if: always() && steps.auth.outputs.ok == 'true'
         run: |
           { echo "## Skill triggers"; echo; cat "$RUNNER_TEMP/skill-runs/skill-trigger.md" 2>/dev/null || echo "**Skill triggers: didn't finish.** See the steps' logs."; } >> "$GITHUB_STEP_SUMMARY"
-      - if: always() && steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
+      - if: always() && steps.auth.outputs.ok == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qa-skill-triggers
@@ -788,7 +770,7 @@ jobs:
             ${{ runner.temp }}/skill-runs/skill-trigger.*
           if-no-files-found: ignore
       - name: Verdict
-        if: always() && steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true'
+        if: always() && steps.auth.outputs.ok == 'true'
         env:
           PASSED: ${{ steps.score.outputs.pass }}
         run: '[ "$PASSED" = true ] || { echo "::error::A shipped skill was not chosen when it should be, or was chosen for a near miss: see the summary"; exit 1; }'
