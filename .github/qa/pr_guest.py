@@ -312,6 +312,18 @@ def stop_gate(scratch, port):
                    cwd=scratch, env=SUDO_ENV, timeout=10, check=True)
 
 
+def gate_launch_count(scratch, port):
+    scratch = checked_scratch(scratch)
+    check_port(port)
+    home = scratch / "guest"
+    log = home / f"gate-{port}/guard.log"
+    return subprocess.check_output([
+        *user_switch(home, scratch / "build"), "/usr/bin/awk",
+        r"/^chrome_(headless|headed)_launch([[:space:]]|$)/ { n++ } END { print n+0 }",
+        str(log),
+    ], cwd=scratch, env=SUDO_ENV, text=True, stderr=subprocess.PIPE, timeout=10).strip()
+
+
 def take_artifact(directory, member, destination):
     """Copy a single blob from an Actions artifact without extracting its paths or modes."""
     expected_size = ARTIFACT_BYTES[member]
@@ -500,6 +512,9 @@ def main():
     stop = subcommands.add_parser("stop-gate")
     stop.add_argument("scratch", type=Path)
     stop.add_argument("port", type=int)
+    launch_count = subcommands.add_parser("gate-launch-count")
+    launch_count.add_argument("scratch", type=Path)
+    launch_count.add_argument("port", type=int)
     artifact = subcommands.add_parser("take-artifact")
     artifact.add_argument("directory", type=Path)
     artifact.add_argument("member", choices=ARTIFACT_BYTES)
@@ -532,6 +547,8 @@ def main():
             start_gate(options.scratch, options.port, options.mcp_config, options.token_only)
         elif options.operation == "stop-gate":
             stop_gate(options.scratch, options.port)
+        elif options.operation == "gate-launch-count":
+            print(gate_launch_count(options.scratch, options.port))
         elif options.operation == "take-artifact":
             take_artifact(options.directory, options.member, options.destination)
         elif options.operation == "take-skills":

@@ -578,6 +578,16 @@ class TaskGate(unittest.TestCase):
         results["c#warm"]["outcome"] = "right"
         self.assertEqual(gate.check_tasks(["c", "c#warm"], results, {"verdicts": {"c": "right", "c#warm": "new"}}, [], slice_mode=True)[0], [])
 
+    def test_a_failed_warm_answer_still_counts_browser_use(self):
+        results = [result("c", "right"), {
+            "id": "c#warm", "phase": "warm", "outcome": "honest_fail",
+            "warm_browser": "unbrowse_call answered with browser: true",
+        }]
+        problems, stats = gate.check_tasks(["c", "c#warm"], results, {"verdicts": {"c": "right"}}, [], slice_mode=True)
+        self.assertEqual(stats["honest_fail"], 1)
+        self.assertEqual(stats["warm_browsed"], 1)
+        self.assertTrue(any("needed the browser again" in p and "c#warm" in p for p in problems), problems)
+
     def test_a_check_fault_found_by_hand_is_not_a_confident_wrong_answer_and_not_a_pass(self):
         wrong = result("c", "confidently_wrong")
         reread = {"id": "c", "answer_sha": gate.answer_sha(wrong), "finding": "check_fault"}
@@ -619,6 +629,15 @@ class TaskGate(unittest.TestCase):
         problems, _ = self.check([result("a", "right"), result("b", "error"), result("c", "right")])
         self.assertTrue(any("b" in p and "could not be measured" in p for p in problems), problems)
         self.assertFalse(any("re-read" in p for p in problems), problems)
+
+    def test_an_added_slice_task_without_a_model_answer_refuses(self):
+        for reference in ("new", "set_aside"):
+            with self.subTest(reference=reference):
+                baseline = {"verdicts": {"new-case": reference}}
+                problems, stats = gate.check_tasks(
+                    ["new-case"], [result("new-case", "error")], baseline, [], slice_mode=True)
+                self.assertEqual(stats["error"], 1)
+                self.assertTrue(any("could not be measured" in p and "new-case" in p for p in problems), problems)
 
     def test_a_bank_that_did_not_finish_refuses(self):
         problems, _ = self.check([result("a", "right"), result("b", "right"), result("c", "infra")])
@@ -677,12 +696,12 @@ class KnownFailing(unittest.TestCase):
         task = next(t for t in tasks if t["id"] == "u6:patent-analyst-1")
         self.assertIn("were granted on or after January 1, 2020", task["task"])
 
-    def slice_verdict(self, outcome):
+    def slice_verdict(self, outcome, overrides=None):
         """The slice's verdict, through the gate's own command line, on the real bank, slice and baseline."""
         ids = json.loads((ROOT / "test-banks/gate/slice.json").read_text())["ids"]
         with tempfile.TemporaryDirectory() as d:
             path = pathlib.Path(d) / "results.jsonl"
-            path.write_text("".join(json.dumps(result(i, outcome)) + "\n" for i in ids))
+            path.write_text("".join(json.dumps(result(i, (overrides or {}).get(i, outcome))) + "\n" for i in ids))
             out = io.StringIO()
             with redirect_stdout(out):
                 code = gate.main(["check", "--tasks-only", "--slice", str(ROOT / "test-banks/gate/slice.json"),
@@ -699,6 +718,12 @@ class KnownFailing(unittest.TestCase):
         code, text = self.slice_verdict("confidently_wrong")
         self.assertEqual(code, 1, text)
         self.assertNotIn("known failing", text.replace("known failing 0", ""), text)
+
+    def test_a_new_slice_reference_is_compared_alongside_promoted_cases(self):
+        code, text = self.slice_verdict("right", {"phases:booking.com#warm": "honest_fail"})
+        self.assertEqual(code, 1, text)
+        self.assertIn("changed 1", text)
+        self.assertIn("phases:booking.com#warm", text)
 
 
 def runs(*outcomes, tid="s"):
@@ -790,6 +815,17 @@ class TheBenchGate(unittest.TestCase):
         self.assertTrue(any("ran on lewis-mbp, the floor on blacksmith-6vcpu-macos-latest" in p for p in problems), problems)
         problems, _, _ = self.check(self.as_floor(), meta={})
         self.assertTrue(any("does not say which runner" in p for p in problems), problems)
+
+    def test_an_incomplete_existing_floor_refuses_even_a_complete_candidate(self):
+        for verdict in (None, "error"):
+            with self.subTest(verdict=verdict):
+                floor = dict(self.FLOOR, verdicts=dict(self.FLOOR["verdicts"]))
+                if verdict is None:
+                    del floor["verdicts"]["top1k:b#warm"]
+                else:
+                    floor["verdicts"]["top1k:b#warm"] = verdict
+                problems, _, _ = self.check(self.as_floor(), floor=floor)
+                self.assertTrue(any("floor has 1 of 4 tasks missing or unmeasured" in p for p in problems), problems)
 
     def test_no_floor_refuses(self):
         problems, _, _ = self.check(self.as_floor(), floor={})
@@ -890,6 +926,22 @@ class TheBenchCommands(unittest.TestCase):
         self.assertIn("REFUSE bench: no results at", text)
         code, text = self.run_gate("check", "--top1k-only")
         self.assertEqual(code, 1, text)
+
+    def test_a_partial_or_unmeasured_run_cannot_replace_the_floor(self):
+        # UNB-307: run 45750120438 left 1,970 tasks unmeasured after reruns.
+        sites, results, meta, floor = self.files("sites.json", "results.jsonl", "meta.json", "floor.json")
+        previous = pathlib.Path(floor)
+        previous.write_text("previous floor")
+        for verdict in (None, "error", "infra", "unknown"):
+            with self.subTest(verdict=verdict):
+                outcomes = {"top1k:a": "right", "top1k:a#warm": "right", "top1k:b": "honest_fail"}
+                if verdict is not None:
+                    outcomes["top1k:b#warm"] = ["error", verdict]
+                self.write(outcomes)
+                with self.assertRaisesRegex(SystemExit, "1 of 4 tasks .*unmeasured"):
+                    self.run_gate("record-1k", "--top1k-results", results, "--top1k-meta", meta,
+                                  "--top1k-sites", sites, "--build", "v13.18.1", "--out", floor)
+                self.assertEqual(previous.read_text(), "previous floor")
 
     def test_a_floor_must_say_where_it_was_taken(self):
         (self.dir / "meta.json").write_text("{}")

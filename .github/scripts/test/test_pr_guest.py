@@ -229,6 +229,24 @@ class PrGuestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bounded regular file"):
             guest.take_skills(self.archive, self.build)
 
+    def test_gate_launch_count_reads_the_selected_guard_as_the_guest(self):
+        guard = self.directory / "guest/gate-17810/guard.log"
+        guard.parent.mkdir(parents=True)
+        guard.write_text(
+            "chrome_headless_launch started\n"
+            "chrome_headed_launch\n"
+            "chrome_headless_launch_failed\n"
+            "other chrome_headless_launch\n"
+        )
+        with patch.object(guest, "checked_scratch", return_value=self.directory), patch.object(
+            guest, "user_switch", return_value=[]
+        ) as user_switch:
+            self.assertEqual(guest.gate_launch_count(self.directory, 17810), "2")
+            user_switch.assert_called_with(self.directory / "guest", self.build)
+            guard.unlink()
+            with self.assertRaises(subprocess.CalledProcessError):
+                guest.gate_launch_count(self.directory, 17810)
+
     def test_gate_diagnostics_read_only_the_selected_guest_node_log(self):
         output = self.directory / "node.log"
         with patch.object(guest, "checked_scratch", return_value=self.directory), patch.object(
