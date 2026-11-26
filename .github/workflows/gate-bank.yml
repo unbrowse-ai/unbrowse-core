@@ -308,6 +308,18 @@ jobs:
         run: |
           cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
           cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
+          # node_ref: the node and its browser are the tag's, the client's MCP server is this bench's. A tag older than
+          # `unb mcp` (v13.18.1 has none) leaves every client with no node tool and the run measures nothing (26 Nov
+          # 2026: 2,000 tasks off_node). Two binaries, each built from the code that has it.
+          if [ -n "${NODE_REF:-}" ]; then
+            git worktree add --detach "$RUNNER_TEMP/bench" HEAD
+            cargo build --locked --manifest-path "$RUNNER_TEMP/bench/unbrowse-node/Cargo.toml" --bin unb
+            cp "$RUNNER_TEMP/bench/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unb-bench"
+            echo "UNB_MCP=$RUNNER_TEMP/unb-bench" >> "$GITHUB_ENV"
+            echo "the client's MCP server is this commit's unb; the node and its browser are $NODE_REF's"
+          fi
+        env:
+          NODE_REF: ${{ inputs.node_ref }}
       - name: Save the build's folders before anything else runs
         if: ${{ !inputs.build_digest && steps.build-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

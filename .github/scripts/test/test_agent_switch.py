@@ -36,8 +36,8 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
             source = path.read_text()
             with self.subTest(workflow=path.name):
                 self.assertNotRegex(source, r"vars\.AGENT_(AUTH|CLI|MODEL)\b")
-                self.assertNotRegex(source, r"secrets\.(OPENCODE_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*)\b")
-                self.assertNotRegex(source, r"(?m)^\s*(?:OPENCODE_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*):")
+                self.assertNotRegex(source, r"secrets\.(OPENCODE_API_KEY|OPENAI_API_KEY|ORCAROUTER_API_KEY|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*)\b")
+                self.assertNotRegex(source, r"(?m)^\s*(?:OPENCODE_API_KEY|OPENAI_API_KEY|ORCAROUTER_API_KEY|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*):")
 
     def test_no_step_asks_a_model_around_the_wrapper(self):
         """A step that runs Claude's own action asks Claude whatever the switch says: the Bank's Writes did, and died on
