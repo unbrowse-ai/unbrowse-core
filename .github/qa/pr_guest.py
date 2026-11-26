@@ -181,12 +181,18 @@ def check_port(port):
         raise ValueError("the QA port must leave room for its devnet and avoid the owner's node")
 
 
+def guest_kit(scratch):
+    kit = scratch / "kit"
+    kit.mkdir(mode=0o755, exist_ok=True)
+    kit.chmod(0o755)
+    return kit
+
+
 def start_qa(scratch, port, output, sdk_package=None):
     """Run the existing QA bootstrap as the guest and keep its files out of the runner's environment."""
     scratch = checked_scratch(scratch)
     check_port(port)
-    kit = scratch / "kit"
-    kit.mkdir(mode=0o755)
+    kit = guest_kit(scratch)
     sources = Path(__file__).resolve().parent
     for name in ("start-node.sh", "qa_tools.py", "pr_guest.py"):
         shutil.copyfile(sources / name, kit / name)
@@ -244,8 +250,7 @@ def start_gate(scratch, port, output, token_only=False):
     """Start a bank scratch node and construct its model-facing MCP config on the runner."""
     scratch = checked_scratch(scratch)
     check_port(port)
-    kit = scratch / "kit"
-    kit.mkdir(mode=0o755, exist_ok=True)
+    kit = guest_kit(scratch)
     bootstrap = kit / "scratch-node.sh"
     if not bootstrap.exists():
         source = Path(__file__).resolve().parents[2] / "test-banks/popular-sites/scratch-node.sh"

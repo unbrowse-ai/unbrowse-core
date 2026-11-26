@@ -175,6 +175,14 @@ class PrGuestTest(unittest.TestCase):
         result = subprocess.run(["/bin/sh", str(adapter), "mcp"], env=env, capture_output=True)
         self.assertEqual(result.returncode, 2)
 
+    def test_guest_kit_remains_readable_when_the_runner_uses_a_private_umask(self):
+        previous = os.umask(0o077)
+        try:
+            kit = guest.guest_kit(self.directory)
+        finally:
+            os.umask(previous)
+        self.assertEqual(stat.S_IMODE(kit.stat().st_mode), 0o755)
+
 
 if __name__ == "__main__":
     unittest.main()
