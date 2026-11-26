@@ -1,0 +1,10 @@
+{
+  "claim": "Pull request browser QA and the task gate can run native Codex with a step-scoped OAuth grant, and a run that began does not switch to OpenCode.",
+  "test": [
+    "python3",
+    "-I",
+    ".github/scripts/test/test_agent_cli.py",
+    "-k",
+    "NativeCodex"
+  ]
+}

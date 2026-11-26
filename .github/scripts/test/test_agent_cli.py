@@ -230,6 +230,77 @@ class ClaudeIsTheDefault(unittest.TestCase):
                     self.assertNotIn("opencode runs", got.stderr)
 
 
+class NativeCodex(unittest.TestCase):
+    def test_codex_advertises_only_explicit_mcp_tools_and_strips_provider_keys(self):
+        spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        server = {"command": "unb", "args": ["mcp"],
+                  "env": {"UNBROWSE_NODE": "http://127.0.0.1:1234", cli.CODEX_ACCESS: "discard"}}
+        args = cli.parse(["-p", "check", "--strict-mcp-config", "--allowedTools", "mcp__unbrowse__read"])
+        with patch.object(cli, "mcp_servers", return_value={"unbrowse": server, "other": server}), \
+                patch.object(cli, "mcp_tools", return_value=["mcp__unbrowse__read", "mcp__unbrowse__write"]):
+            config, tools = cli.codex_servers(args, "/scratch")
+        self.assertEqual(tools, ["mcp__unbrowse__read"])
+        self.assertEqual(set(config), {"unbrowse"})
+        self.assertEqual(config["unbrowse"]["enabled_tools"], ["read"])
+        self.assertNotIn(cli.CODEX_ACCESS, config["unbrowse"]["env"])
+        self.assertEqual(config["unbrowse"]["args"][:2], ["-u", cli.CODEX_ACCESS])
+
+    def test_codex_fallback_is_only_available_before_work(self):
+        for outcome in ("ready", "quota", "quota after reasoning"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                d = pathlib.Path(directory)
+                (d / "codex_fixture.py").write_text('''import json
+import os
+import sys
+
+assert os.environ.get("UNBROWSE_CODEX_PLAN_ACCESS")
+assert not os.environ.get("OPENCODE_API_KEY")
+assert not os.environ.get("OPENCODE_CHATGPT_CREDENTIAL_KEY")
+outcome = sys.argv[1]
+
+def emit(event):
+    print(json.dumps(event), flush=True)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request["method"]
+    if method == "initialized":
+        continue
+    payload = {"thread": {"id": "test"}} if method == "thread/start" else {}
+    emit({"id": request["id"], "result": payload})
+    if method != "turn/start":
+        continue
+    if outcome == "ready":
+        emit({"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "codex answered"}}})
+        emit({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"total": {
+            "inputTokens": 12, "cachedInputTokens": 3, "outputTokens": 4}}}})
+        emit({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})
+    else:
+        if outcome == "quota after reasoning":
+            emit({"method": "item/started", "params": {"item": {"type": "reasoning"}}})
+        emit({"method": "turn/completed", "params": {"turn": {"status": "failed", "error": {"message": "quota limit"}}}})
+''')
+                # The native process starts at the isolated Codex home. Use an absolute fixture path.
+                fake(d, "codex", f'exec python3 "{d / "codex_fixture.py"}" "{outcome}"')
+                fake(d, "opencode", 'touch fallback\nprintf \'{"type":"text","part":{"text":"opencode answered"}}\\n\'\n')
+                got = run({"AGENT_CLI": "codex", "AGENT_AUTH": "key", "AGENT_MODEL": "opencode/fixture",
+                           "OPENCODE_CHATGPT_ACCESS_TOKEN": plan_token(), "OPENCODE_API_KEY": "fixture-key",
+                           "PATH": f"{d}:{os.environ['PATH']}"},
+                          ["-p", "check", "--output-format", "stream-json", "--strict-mcp-config"], cwd=d)
+                with self.subTest(stderr=got.stderr):
+                    self.assertEqual(got.returncode, int(outcome == "quota after reasoning"))
+                    stream = [json.loads(line) for line in got.stdout.splitlines()]
+                    self.assertEqual(sum(event["type"] == "system" for event in stream), 1)
+                    self.assertEqual(stream[-1]["agent_cli"]["cli"], "opencode" if outcome == "quota" else "codex")
+                    self.assertEqual((d / "fallback").exists(), outcome == "quota")
+                    if outcome == "ready":
+                        self.assertEqual(stream[-1]["result"], "codex answered")
+                        self.assertEqual(stream[-1]["usage"]["input_tokens"], 9)
+                        self.assertEqual(stream[-1]["num_turns"], 1)
+
+
 class OpencodeCarriesTheSameJob(unittest.TestCase):
     def fake_opencode(self, d: pathlib.Path, events: list) -> pathlib.Path:
         """A stand-in that records its argv and answers with these NDJSON events."""
