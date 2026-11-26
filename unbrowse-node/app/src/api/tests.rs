@@ -5551,7 +5551,8 @@ fn a_window_connecting_after_an_ask_hears_it_once() {
     use futures_util::StreamExt;
     use std::time::Duration;
     let home = store::scratch_home("window-after-ask");
-    let (rt, node, _) = agent_node(&home);
+    let (rt, mut node, _) = agent_node(&home);
+    Arc::get_mut(&mut node).unwrap().events = Events(tokio::sync::broadcast::channel(2).0);
     let site = "owner-reconnect.example";
     rt.block_on(async {
         let (ready, waiting) = tokio::sync::oneshot::channel();
@@ -5577,6 +5578,15 @@ fn a_window_connecting_after_an_ask_hears_it_once() {
         assert!(event.contains("lapsed"), "{event}");
         assert_eq!(crate::hands::answer(site, crate::hands::Answer::Done), 1);
         assert_eq!(asking.await.unwrap(), Some(crate::hands::Answer::Done));
+
+        for sequence in 0..3 {
+            node.events.emit("activity", json!({ "sequence": sequence }));
+        }
+        node.events.emit("hands", json!({ "kind": "taken", "site": site }));
+        drop(node);
+        let event = tokio::time::timeout(Duration::from_secs(2), events.next()).await.unwrap().unwrap();
+        assert!(event.contains("taken"), "{event}");
+        assert!(tokio::time::timeout(Duration::from_secs(2), events.next()).await.unwrap().is_none());
     });
 }
 
