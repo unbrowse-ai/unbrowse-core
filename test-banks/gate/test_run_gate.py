@@ -827,6 +827,15 @@ class Phases(unittest.TestCase):
         self.assertTrue(all(len(a) == 1 for a in accounts), accounts)
         self.assertNotEqual(accounts[0], accounts[1])
 
+    def test_a_created_account_gets_time_for_the_signed_in_check(self):
+        class A:
+            model = "sonnet"; max_steps = 25; max_turns = 40; judge_model = "sonnet"; claude = "claude"
+        auth = " ".join(run_gate.client_argv(A(), dict(TASK, phase="authed"), "mcp.json"))
+        plain = " ".join(run_gate.client_argv(A(), TASK, "mcp.json"))
+        self.assertIn("After the site confirms account creation, use up to five extra calls", auth)
+        self.assertIn("Use those calls only to dismiss a visible interstitial and read the signed-in result", auth)
+        self.assertNotIn("five extra calls", plain)
+
     def test_the_warm_client_is_told_to_replay_the_full_task_without_a_browser(self):
         class A:
             model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
