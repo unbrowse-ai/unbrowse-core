@@ -6868,6 +6868,15 @@ fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Si
             });
             None
         }
+        Ok(Outcome::Nothing(_)) if until.is_some() => {
+            if let Some(goal) = goal {
+                let origin = known_page.as_deref().and_then(|page| url::Url::parse(page.trim()).ok())
+                    .map(|page| page.origin().ascii_serialization()).unwrap_or_else(|| format!("https://{site}/"));
+                eye(Eye::Started { walk: id.clone(), url: origin, goal, agent: who.to_string() });
+                eye(Eye::Failed { walk: id, error: "the recorded browser flow ended without an answering route".into() });
+            }
+            None
+        }
         _ => None,
     };
     give_back_freed();
@@ -13397,6 +13406,32 @@ $(document).ready(function() {
         assert!(matches!(learn(&format!("<html><body><ul>{rows}</ul></body></html>")), Ok(Outcome::Route { by: "what was typed", .. })));
         let empty = "<html><head><script>boot()</script></head><body><p>Sign up for free to keep your chats.</p><a href=\"/terms\">Terms</a></body></html>";
         assert!(!matches!(learn(empty), Ok(Outcome::Route { .. })), "an empty frame is no search");
+    }
+
+    #[test]
+    fn a_closed_browser_flow_with_no_answer_is_visible_to_xray() {
+        store::scratch_home("no-answer-eye");
+        let site = "flow-observation.example";
+        let page = format!("https://{site}/find?q=lamps");
+        let goal = "list lamps and prices";
+        let path = log_of(site);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let navigate = serde_json::json!({"type":"action","t":1,"action":"navigate","value":page});
+        let response = serde_json::json!({"type":"exchange","t":2,"resourceType":"Document","tab":"one","entry":{
+            "_resourceType":"Document","request":{"method":"GET","url":page,"headers":[{"name":"Sec-Fetch-Dest","value":"document"}]},
+            "response":{"status":404,"headers":[],"content":{"mimeType":"text/html","text":"<p>private page detail</p>"}}
+        }});
+        std::fs::write(&path, format!("{navigate}\n{response}\n")).unwrap();
+        crate::browse::set_goal(site, "test-flow", goal);
+        let events = std::sync::Mutex::new(Vec::new());
+        assert!(learn_auto(site, "test-flow", Some(3.0), "test", &|event| events.lock().unwrap().push(event)).is_none());
+        let events = events.into_inner().unwrap();
+        let [Eye::Started { walk, url, .. }, Eye::Failed { walk: failed, error }] = events.as_slice() else {
+            panic!("the x-ray receives a complete failed flow");
+        };
+        assert_eq!(walk, failed);
+        assert_eq!(url.trim_end_matches('/'), format!("https://{site}"));
+        assert_eq!(error, "the recorded browser flow ended without an answering route");
     }
 
     /// A message sent by hand: the call that carries what the agent typed is the route, though it answers with

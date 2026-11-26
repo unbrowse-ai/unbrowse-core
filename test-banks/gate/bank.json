@@ -739,7 +739,7 @@
   {
    "id": "phases:booking.com",
    "source": "phases",
-   "url": "https://www.booking.com/searchresults.html?ss=Tokyo&checkin={+16d}&checkout={+17d}&group_adults=2&no_rooms=1",
+   "url": "https://www.booking.com/searchresults.html?ss=Tokyo&checkin={+16d}&checkout={+17d}&group_adults=2&no_rooms=1&nflt=ht_id%3D204",
    "task": "On booking.com, search hotels in Tokyo for one night ({+16d} to {+17d}, 2 adults) and list the first 5 results (name, area, price and link of each).",
    "check": "count>=5:Tokyo hotel, each with its name, its area, its price for the stay and a link to it"
   },
@@ -748,7 +748,7 @@
    "source": "phases",
    "phase": "warm",
    "after": "phases:booking.com",
-   "url": "https://www.booking.com/searchresults.html?ss=Osaka&checkin={+23d}&checkout={+24d}&group_adults=2&no_rooms=1",
+   "url": "https://www.booking.com/searchresults.html?ss=Osaka&checkin={+23d}&checkout={+24d}&group_adults=2&no_rooms=1&nflt=ht_id%3D204",
    "task": "On booking.com, search hotels in Osaka for one night ({+23d} to {+24d}, 2 adults) and list the first 5 results (name, area, price and link of each).",
    "check": "count>=5:Osaka hotel, each with its name, its area, its price for the stay and a link to it"
   },
