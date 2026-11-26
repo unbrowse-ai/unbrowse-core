@@ -81,6 +81,12 @@ on:
       benchmark_digest:
         description: SHA-256 of that node build
         type: string
+      comparison_candidate_run:
+        description: PR run supplying the build for the same-runner paired comparison
+        type: string
+      comparison_candidate_digest:
+        description: SHA-256 for that PR build
+        type: string
       prove_merge_provenance:
         description: Check merge provenance with the read-only job token
         type: boolean
@@ -122,7 +128,7 @@ jobs:
 
   first-learn:
     name: Measure the first learn once on a fresh node
-    if: github.event_name == 'workflow_dispatch' && inputs.benchmark_arm != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.benchmark_arm != '' && inputs.benchmark_arm != 'pair'
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 15
     permissions:
@@ -154,6 +160,55 @@ jobs:
           path: |
             ${{ runner.temp }}/first-learn/result.json
             ${{ runner.temp }}/first-learn/node.log
+          if-no-files-found: ignore
+
+  paired-learn:
+    name: Compare fresh staging and guest nodes on one Mac
+    if: github.event_name == 'workflow_dispatch' && inputs.benchmark_arm == 'pair'
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-node-build
+          run-id: ${{ inputs.benchmark_run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/staging-build
+          skip-decompress: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-node-build
+          run-id: ${{ inputs.comparison_candidate_run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/candidate-build
+          skip-decompress: true
+      - name: Compare the first learn in both orders
+        env:
+          STAGING_DIGEST: ${{ inputs.benchmark_digest }}
+          CANDIDATE_DIGEST: ${{ inputs.comparison_candidate_digest }}
+        run: |
+          measure() {
+            out="$RUNNER_TEMP/pair/$2"
+            mkdir -p "$out"
+            python3 -I .github/qa/probe-first-learn.py "$1" "$RUNNER_TEMP/$1-build" "$3" "$out" "$4"
+          }
+          measure staging staging-first "$STAGING_DIGEST" 17961
+          measure candidate candidate-second "$CANDIDATE_DIGEST" 17963
+          measure candidate candidate-first "$CANDIDATE_DIGEST" 17965
+          measure staging staging-second "$STAGING_DIGEST" 17967
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paired-first-learn-evidence
+          path: |
+            ${{ runner.temp }}/pair/*/result.json
+            ${{ runner.temp }}/pair/*/node.log
           if-no-files-found: ignore
 
   run-auth-smoke:

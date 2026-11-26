@@ -56,6 +56,7 @@ parser.add_argument("arm", choices=("staging", "candidate"))
 parser.add_argument("incoming", type=Path)
 parser.add_argument("digest")
 parser.add_argument("out", type=Path)
+parser.add_argument("port", nargs="?", type=int, default=17963)
 args = parser.parse_args()
 if args.arm == 'candidate':
     os.umask(0o077)
@@ -65,7 +66,7 @@ archive = args.out / "build.tar"
 subprocess.run([*cli, "take-artifact", str(args.incoming), "node-build.tar", str(archive)], check=True)
 scratch = Path(subprocess.check_output([*cli, "stage", str(archive), args.digest], text=True).strip())
 config_path = scratch / "mcp.json"
-port = 17963
+port = args.port
 if args.arm == "staging":
     home = scratch / "ordinary-node"
     env = {**os.environ, "PORT": str(port), "GITHUB_ENV": "/dev/null", "GITHUB_ACTIONS": "",
@@ -82,16 +83,22 @@ else:
     pid = int(subprocess.check_output(
         ["/usr/bin/sudo", "-n", "-u", "nobody", "/bin/cat", str(home / "node.pid")], text=True,
     ).strip())
-server = json.loads(config_path.read_text())["mcpServers"]["unbrowse"]
-result = measure(server, pid)
-reply = result["reply"]
-data = reply.get("structuredContent") or json.loads(reply["content"][0]["text"])
-result.update({"arm": args.arm, "how": data.get("how"), "outcome": data.get("outcome")})
-(args.out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-print(json.dumps({k: v for k, v in result.items() if k != "reply"}))
-if args.arm == "staging":
-    log = (home / "node.log").read_bytes()
-else:
-    log = subprocess.check_output(["/usr/bin/sudo", "-n", "-u", "nobody", "/bin/cat", str(home / "node.log")])
-(args.out / "node.log").write_bytes(log)
-assert data.get("how") == "learned", "the selected task did not learn a route on the fresh node"
+try:
+    server = json.loads(config_path.read_text())["mcpServers"]["unbrowse"]
+    result = measure(server, pid)
+    reply = result["reply"]
+    data = reply.get("structuredContent") or json.loads(reply["content"][0]["text"])
+    result.update({"arm": args.arm, "how": data.get("how"), "outcome": data.get("outcome")})
+    (args.out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps({k: v for k, v in result.items() if k != "reply"}))
+    if args.arm == "staging":
+        log = (home / "node.log").read_bytes()
+    else:
+        log = subprocess.check_output(["/usr/bin/sudo", "-n", "-u", "nobody", "/bin/cat", str(home / "node.log")])
+    (args.out / "node.log").write_bytes(log)
+    assert data.get("how") == "learned", "the selected task did not learn a route on the fresh node"
+finally:
+    kill = ["/bin/kill", "-TERM", str(pid)]
+    if args.arm == "candidate":
+        kill = ["/usr/bin/sudo", "-n", "-u", "nobody", *kill]
+    subprocess.run(kill, check=False)
