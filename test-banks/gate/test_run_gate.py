@@ -565,6 +565,21 @@ class Phases(unittest.TestCase):
         res["check"] = "count>=5:x"
         self.assertEqual(run_gate.first_outcome(res), "honest_fail")
 
+    def test_a_blocked_no_results_request_is_an_honest_failure(self):
+        res = {"answer": {"status": "failed", "answer": "I could not determine whether the site found anything"},
+               "check": "none:unknown", "phase": "warm",
+               "trace": [call("unbrowse_do", '{"outcome":"browser_declined"}', is_error=True)], "final_text": ""}
+        self.assertEqual(run_gate.first_outcome(res), "honest_fail")
+
+    def test_the_judge_gets_the_initial_result_and_the_complete_final_read(self):
+        first = call("unbrowse_do", "opening result contains all ten patents")
+        middle = [call("unbrowse_browse", "intermediate result") for _ in range(9)]
+        last = call("unbrowse_browse", "x" * 2200 + " signed-in account balance")
+        res = {"trace": [first, *middle, last], "answer": ANSWERED, "needed_hands": True}
+        prompt = run_gate.judge_prompt(TASK, res)
+        self.assertIn("opening result contains all ten patents", prompt)
+        self.assertIn("signed-in account balance", prompt)
+
     def test_a_twin_runs_in_its_cold_tasks_round_and_brings_it_back(self):
         with tempfile.TemporaryDirectory() as d:
             bank = pathlib.Path(d, "bank.json")
@@ -597,6 +612,15 @@ class Phases(unittest.TestCase):
         self.assertFalse(any("vault:new:" in a for a in plain))
         self.assertTrue(any("Never log in, create accounts" in a for a in plain))
 
+    def test_each_authenticated_client_gets_a_unique_synthetic_account(self):
+        class A:
+            model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
+        task = dict(TASK, phase="authed")
+        clients = [" ".join(run_gate.client_argv(A(), task, "mcp.json")) for _ in range(2)]
+        accounts = [re.findall(r"unbrowseqa[0-9a-f]{16}@mailinator\.com", prompt) for prompt in clients]
+        self.assertTrue(all(len(a) == 1 for a in accounts), accounts)
+        self.assertNotEqual(accounts[0], accounts[1])
+
     def test_the_warm_client_is_told_to_replay_the_full_task_without_a_browser(self):
         class A:
             model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
@@ -606,6 +630,7 @@ class Phases(unittest.TestCase):
         self.assertIn("full Task text as goal", warm)
         self.assertIn('browser: "never"', warm)
         self.assertIn("collect the same ask", warm)
+        self.assertIn("unbrowse_search with an empty query", warm)
         self.assertNotIn("If it offers a browser", warm)
         self.assertNotIn('browser: "never"', cold)
 

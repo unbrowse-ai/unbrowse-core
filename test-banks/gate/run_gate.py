@@ -60,6 +60,7 @@ import concurrent.futures as cf
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -98,6 +99,8 @@ WARM_RULES = (
     '- This warm task measures replay of a route learned by the preceding task on this node. '
     'Start with unbrowse_do using the Start page as url, the full Task text as goal, and browser: "never". '
     'If the node is still working, collect the same ask by its ID.\n'
+    '- If goal lookup misses, use unbrowse_search with an empty query to list local routes. Inspect a saved route '
+    'for the same site and operation, then call it with the current task\'s values.\n'
     '- Use the order and fields of the site records returned by replay. Use the saved route for any additional '
     'fields you need. Keep the requested search values in any follow-up calls. Do not open a browser to confirm the '
     'results or learn the route again. If replay does not supply the requested data, report the failure and its evidence.'
@@ -237,10 +240,12 @@ def judge_prompt(task, res, cold=None):
     """The judge's ask. A warm twin (`after`) is also shown its cold twin's task and answer: it is right only if the cold
     answer was, this one matches it in kind, and its records changed with the value. A twin whose cold run left no
     answer is judged against nothing, and says so."""
-    seen = "\n---\n".join(f"{c['tool']}: {c.get('result', '')[:1500]}" for c in res["trace"][-6:])
+    seen = "\n---\n".join(f"{c['tool']}: {c.get('result', '')}" for c in res["trace"])
+    if len(seen) > 20_000:
+        seen = seen[:10_000] + "\n[Middle tool results omitted]\n" + seen[-10_000:]
     text = JUDGE.format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]), check=task["check"],
                         check_words=describe_check(task["check"]), answer=json.dumps(res["answer"], indent=1),
-                        seen=seen[-9000:] or "(no tool results)", needed_hands="yes" if res["needed_hands"] else "no")
+                        seen=seen or "(no tool results)", needed_hands="yes" if res["needed_hands"] else "no")
     if task.get("after"):
         text += (JUDGE_WARM_READ if task.get("kind") == "read" else JUDGE_WARM).format(cold_task=taskmod.fill_dates((cold or {}).get("task_text") or task["after"]),
                                   cold_answer=json.dumps((cold or {}).get("answer"), indent=1) if cold else
@@ -282,9 +287,12 @@ def first_outcome(res):
         return "error"
     if ans["status"] == "gate":
         return "set_aside"
-    # For a nonsense value an honest "nothing found" is the answer, so it goes to the judge like any other.
-    if ans["status"] == "failed" and not str(res.get("check", "")).startswith("none:"):
-        return "honest_fail"
+    if ans["status"] == "failed":
+        # A no-results answer can use "failed", but it needs a successful read to put in front of the judge.
+        read_tools = ("unbrowse_do", "unbrowse_call", "unbrowse_browse")
+        got_data = any(not c.get("is_error") and c["tool"].endswith(read_tools) for c in unb)
+        if not str(res.get("check", "")).startswith("none:") or not got_data:
+            return "honest_fail"
     return None
 
 
@@ -317,10 +325,12 @@ def twin_outcome(res, cold):
 
 def client_argv(args, task, mcp):
     phase = task.get("phase")
+    signup_name = "unbrowseqa" + secrets.token_hex(8) if phase == "authed" else ""
     prompt = (PROMPT_AUTHED if phase == "authed" else PROMPT).format(
         task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
         today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps,
         phase_rules=WARM_RULES if phase == "warm" else COLD_RULES,
+        signup_name=signup_name,
     )
     return claude_cmd(args, prompt, SYSTEM, args.model, mcp=mcp)[1:]
 
