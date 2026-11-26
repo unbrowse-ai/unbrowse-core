@@ -748,7 +748,7 @@ fn things_own(usable: &[&Field], wanted: &[goal::Field], asked: &[String], page:
                         Shape::Money => f.kind == "money",
                         Shape::Link => f.kind == "link",
                         Shape::Date => f.kind == "date",
-                        Shape::Plain => false,
+                        Shape::Plain | Shape::ReleaseVersion => false,
                     }
             })
     };
@@ -809,7 +809,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
         Shape::Money => f.kind == "money",
         Shape::Link => f.kind == "link",
         Shape::Date => f.kind == "date",
-        Shape::Plain => false,
+        Shape::Plain | Shape::ReleaseVersion => false,
     };
     // A look the goal asks for is the record's own: the nearest such field to the record's top, a list on the way
     // counted as a step down. A record's parts (each artist's pictures, each presale's start and end) have that look
@@ -938,7 +938,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
             Shape::Money => f.kind == "money",
             Shape::Link => f.kind == "link",
             Shape::Date => f.kind == "date",
-            Shape::Plain => false,
+            Shape::Plain | Shape::ReleaseVersion => false,
         });
         let mut words = money_word.map(|w| w.word.as_str());
         // A price asked for as it is now: the key's own figure of the moment first, a figure over a span after.
