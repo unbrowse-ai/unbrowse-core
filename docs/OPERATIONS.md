@@ -183,7 +183,8 @@ approved mirror tree again and is the npm trusted publisher. Its existing branch
 checks still govern publication. npm can attest a public repository, so the public workflow keeps `--provenance`.
 When CI passes on public `staging` or a public release branch, a job with workflow-dispatch permission starts the
 release on that branch with the checked commit SHA. GitHub evaluates the signing environment against that branch.
-The release checks out that exact commit and verifies that it belongs to the dispatch branch before building.
+The release stops before checkout if its GitHub event SHA differs from the checked commit. npm uses the event SHA
+for the provenance attestation, so the checkout and attestation name the same source.
 
 | Job | Runner | Does |
 |---|---|---|

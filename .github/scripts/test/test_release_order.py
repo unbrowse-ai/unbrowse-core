@@ -92,29 +92,20 @@ class ReleaseOrder(unittest.TestCase):
         self.assertEqual(run.stdout.splitlines(), ["workflow", "run", "release.yml", "--repo", "unbrowse-ai/unbrowse",
                                                   "--ref", "staging", "-f", f"sha={commit}"])
 
-    def test_release_refuses_a_dispatch_outside_the_approved_branch(self):
+    def test_release_refuses_to_attest_a_different_commit(self):
         steps = self.jobs["version"]["steps"]
-        self.assertEqual(steps[0]["with"]["ref"], "${{ inputs.sha || github.event.workflow_run.head_sha || github.sha }}")
-        step = next(s for s in steps if s.get("name") == "The commit is the branch's")
+        step = steps[0]
+        self.assertEqual(step["name"], "The checked commit is still the branch tip")
+        self.assertEqual(step["if"], "inputs.sha != ''")
         self.assertEqual(step["env"]["WANT"], "${{ inputs.sha }}")
-        with tempfile.TemporaryDirectory() as folder:
-            def git(*args):
-                return subprocess.check_output(["git", *args], cwd=folder, text=True).strip()
-
-            git("init", "-q")
-            commits = []
-            for name in ("before CI", "approved", "after CI"):
-                git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
-                    "commit", "-q", "--allow-empty", "-m", name)
-                commits.append(git("rev-parse", "HEAD"))
-            parent, approved, descendant = commits
-            git("switch", "--detach", "-q", approved)
-            for branch_tip, code in ((approved, 0), (descendant, 0), (parent, 1)):
-                with self.subTest(branch_tip=branch_tip):
-                    result = subprocess.run(["/bin/bash", "-e", "-c", step["run"]], cwd=folder, text=True,
-                                            capture_output=True, env={"PATH": "/usr/bin:/bin", "GITHUB_SHA": branch_tip, "WANT": approved})
-                    self.assertEqual(result.returncode, code, result.stdout + result.stderr)
-            self.assertIn("commit is not on the dispatch branch", result.stdout)
+        self.assertEqual(steps[1]["with"]["ref"], "${{ github.event.workflow_run.head_sha || github.sha }}")
+        approved = "a" * 40
+        for branch_tip, code in ((approved, 0), ("b" * 40, 1)):
+            with self.subTest(branch_tip=branch_tip):
+                result = subprocess.run(["/bin/bash", "-e", "-c", step["run"]], text=True, capture_output=True,
+                                        env={"PATH": "/usr/bin:/bin", "GITHUB_SHA": branch_tip, "WANT": approved})
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        self.assertIn("branch moved after CI", result.stdout)
 
     def test_every_published_file_is_checked_against_the_job_that_made_it(self):
         # The program archives and browser programs are recorded by `platforms`, which runs nothing from a package

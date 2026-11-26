@@ -45,7 +45,7 @@ on:
         type: string
         default: ""
       sha:
-        description: Release only this commit on the branch (set by the hand-over from CI)
+        description: Commit approved by the triggering CI run, which must still be the dispatch branch tip
         type: string
         default: ""
 
@@ -99,21 +99,22 @@ jobs:
       channel: ${{ steps.next.outputs.channel }}
       npm_tag: ${{ steps.next.outputs.npm_tag }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.sha || github.event.workflow_run.head_sha || github.sha }}
-          # Every branch and tag: the version counts from them, and a tag is checked against main and its release branch.
-          fetch-depth: 0
-          persist-credentials: false
-      - name: The commit is the branch's
+      # npm provenance attests GITHUB_SHA. The hand-over may only build when that is the commit CI checked.
+      - name: The checked commit is still the branch tip
         if: inputs.sha != ''
         env:
           WANT: ${{ inputs.sha }}
         run: |
-          if [ "$(git rev-parse HEAD)" != "$WANT" ] || ! git merge-base --is-ancestor "$WANT" "$GITHUB_SHA"; then
-            echo '::error::the checked commit is not on the dispatch branch'
+          if [ "$WANT" != "$GITHUB_SHA" ]; then
+            echo '::error::the branch moved after CI approved the commit'
             exit 1
           fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          # Every branch and tag: the version counts from them, and a tag is checked against main and its release branch.
+          fetch-depth: 0
+          persist-credentials: false
       - id: next
         env:
           REF: ${{ github.event_name == 'workflow_run' && format('refs/heads/{0}', github.event.workflow_run.head_branch) || github.ref }}
