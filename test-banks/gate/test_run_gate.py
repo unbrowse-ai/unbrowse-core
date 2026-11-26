@@ -1227,6 +1227,59 @@ class RunAgain(Fixture):
         self.assertEqual([json.loads(line)["id"] for line in run.stdout.splitlines()], [1, 2])
         self.assertEqual(json.loads(run.stdout.splitlines()[-1])["result"]["tools"], [{"name": "unbrowse_do"}])
 
+    def test_historical_mcp_isolates_transport_failures_and_does_not_block_unrelated_requests(self):
+        import http.server
+        import subprocess
+        import threading
+
+        slow_started = threading.Event()
+        quick_arrived = threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                method = message["method"]
+                if method == "drop":
+                    self.close_connection = True
+                    return
+                result = True
+                if method == "slow":
+                    slow_started.set()
+                    result = quick_arrived.wait(2)
+                if method == "quick":
+                    result = slow_started.wait(2)
+                    quick_arrived.set()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"id": message["id"], "result": result}).encode())
+
+            def log_message(self, *_):
+                pass
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                for methods in (("slow", "quick"), ("drop", "tools/list")):
+                    with self.subTest(methods=methods):
+                        messages = [{"id": i, "method": method} for i, method in enumerate(("initialize", *methods), 1)]
+                        run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
+                                             input="".join(json.dumps(message) + "\n" for message in messages),
+                                             text=True, capture_output=True, timeout=10,
+                                             env={**os.environ, "UNBROWSE_AGENT_TOKEN": "fixture",
+                                                  "UNBROWSE_NODE": f"http://127.0.0.1:{server.server_port}"})
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        replies = {reply["id"]: reply for reply in map(json.loads, run.stdout.splitlines())}
+                        self.assertEqual(set(replies), {1, 2, 3})
+                        self.assertTrue(replies[3]["result"])
+                        if methods[0] == "drop":
+                            self.assertEqual(replies[2]["error"]["code"], -32001)
+                        else:
+                            self.assertTrue(replies[2]["result"], "the quick request must reach the server before the slow one finishes")
+            finally:
+                server.shutdown()
+                worker.join()
+
     def test_historical_resume_downloads_the_tagged_shard(self):
         import yaml
         workflow = HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml"
