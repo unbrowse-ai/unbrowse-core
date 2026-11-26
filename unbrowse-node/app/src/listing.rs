@@ -1137,10 +1137,9 @@ fn next_listing(book: &Book, route_id: &str, content_id: &str, terms: &Terms, ag
 async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str, route_id: &str, description: &str, recipe: &Recipe, fee: f64, again: bool) -> Result<Option<Proven>, String> {
     let d = chain.deployed()?;
     let domain = chain::domain(&d);
-    let bytes = recipe::canonical(recipe);
-    let body = std::str::from_utf8(&bytes).map_err(|_| "the route body is not UTF-8")?;
-    crate::vault::check_route_sharing(keys, &[body, route_id, description])?;
-    let content_id = recipe::save_body(&bytes)?;
+    let body = serde_json::to_value(recipe).map_err(|_| "the route body could not be serialized")?;
+    crate::vault::check_route_sharing(keys, &body, &[route_id, description])?;
+    let content_id = recipe::save_body(&recipe::canonical_json(&body))?;
     // A recipe calls a site, so it lists as a route, naming its site, never as a skill (a listing with no site): a
     // skill that calls a site is fraud (R6.15 (c), spec §76.2 item 7).
     if recipe.site.trim().is_empty() {

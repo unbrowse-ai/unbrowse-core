@@ -931,9 +931,25 @@ fn sharing_passwords(keys: &dyn KeyStore, logins: Vec<Login>) -> Result<Vec<unbr
     Ok(passwords)
 }
 
-pub(crate) fn check_route_sharing(keys: &dyn KeyStore, payloads: &[&str]) -> Result<(), String> {
+pub(crate) fn route_payload_is_safe(payload: &serde_json::Value, safe: &impl Fn(&str) -> bool) -> bool {
+    fn fields(value: &serde_json::Value, dynamic_keys: bool, safe: &impl Fn(&str) -> bool) -> bool {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => safe(text),
+            Value::Array(items) => items.iter().all(|item| fields(item, dynamic_keys, safe)),
+            Value::Object(object) => object.iter().all(|(key, value)| {
+                (!dynamic_keys || safe(key))
+                    && fields(value, dynamic_keys || matches!(key.as_str(), "response" | "response_shape"), safe)
+            }),
+            _ => true,
+        }
+    }
+    fields(payload, false, safe)
+}
+
+pub(crate) fn check_route_sharing(keys: &dyn KeyStore, payload: &serde_json::Value, labels: &[&str]) -> Result<(), String> {
     let safe = route_sharing_guard(keys)?;
-    if payloads.iter().all(|text| safe(text)) {
+    if route_payload_is_safe(payload, &safe) && labels.iter().all(|text| safe(text)) {
         Ok(())
     } else {
         Err("this route cannot be shared because its public data contains a vault password".into())
@@ -2011,15 +2027,21 @@ mod tests {
         add(&keep, "other.example", "short", "stored", Some("q9"), "test").unwrap();
         let derived = reveal(&keep, &keys, "example.com", "me").unwrap();
         let encoded = base64::engine::general_purpose::STANDARD.encode(stored);
-        let body = serde_json::json!({"site": "public.example", "response": { &encoded: "string" }}).to_string();
+        add(&keep, "other.example", "schema", "stored", Some("site"), "test").unwrap();
+        add(&keep, "other.example", "unicode", "stored", Some("ΟΣ"), "test").unwrap();
+        let body = serde_json::json!({"site": "public.example", "response": { &encoded: "string" }});
+        let safe_body = serde_json::json!({"site": "public.example", "endpoint": "https://public.example/items"});
+        let schema_as_data = serde_json::json!({"sign_in": {"steps": [{"response_shape": {"site": "string"}}]}});
         let description = format!("Search with {}", derived.as_str());
-        for payload in [&body, &description, "https://public.example/aq9b"] {
-            let err = check_route_sharing(&keys, &[payload]).unwrap_err();
-            assert_eq!(err, "this route cannot be shared because its public data contains a vault password");
+        let refusal = "this route cannot be shared because its public data contains a vault password";
+        assert_eq!(check_route_sharing(&keys, &body, &[]).unwrap_err(), refusal);
+        assert_eq!(check_route_sharing(&keys, &schema_as_data, &[]).unwrap_err(), refusal);
+        for label in [description.as_str(), "https://public.example/aq9b", "Search ΟΣΑ"] {
+            assert_eq!(check_route_sharing(&keys, &safe_body, &[label]).unwrap_err(), refusal);
         }
-        assert!(check_route_sharing(&keys, &["https://public.example/items", "Search items"]).is_ok());
+        assert!(check_route_sharing(&keys, &safe_body, &["Search items"]).is_ok());
         std::fs::write(&keep.file, "damaged").unwrap();
-        assert!(check_route_sharing(&keys, &["Search items"]).is_err());
+        assert!(check_route_sharing(&keys, &safe_body, &["Search items"]).is_err());
     }
 
     fn given(v: &str) -> std::collections::HashMap<String, String> {
