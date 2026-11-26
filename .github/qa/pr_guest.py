@@ -33,8 +33,10 @@ NODE_TOKEN = re.compile(r"unb_[a-f0-9]{48}")
 QA_ENV = (
     "UNBROWSE_NODE", "UNBROWSE_AGENT_TOKEN", "UNBROWSE_HOME", "UNBROWSE_DEVNET_PORT",
     "UNBROWSE_REPORTS", "UNBROWSE_REPORTS_URL", "UNBROWSE_TELEMETRY", "UNBROWSE_TELEMETRY_URL",
-    "AGENT_BROWSER_FILE_ROOT", "QA_CHROME", "QA_FIXTURES", "QA_SHOTS", "QA_WORK", "PORT",
+    "AGENT_BROWSER_FILE_ROOT", "QA_CHROME", "QA_FIXTURES", "QA_SHOTS", "QA_WORK", "QA_NPM_CLI", "PORT",
 )
+PNG = b"\x89PNG\r\n\x1a\n"
+MAX_PICTURE_BYTES = 16 * 1024 * 1024
 
 
 def unpack_build(archive, digest, build):
@@ -74,7 +76,7 @@ def unpack_build(archive, digest, build):
 def user_switch(home, build, overrides=None):
     # sudo receives a small env, and env -i constructs the guest's entire environment.
     guest_env = {
-        "PATH": GUEST_PATH,
+        "PATH": f"{home.parent / 'kit'}:{GUEST_PATH}",
         "HOME": str(home),
         "TMPDIR": str(home / "tmp"),
         "UNBROWSE_BROWSER": str(build / "agent-browser"),
@@ -151,10 +153,11 @@ def qa_runtime(scratch):
         "QA_CHROME": str(home / "qa-chrome"),
         "QA_WORK": str(home / "work"),
         "QA_SHOTS": str(home / "shots"),
+        "QA_NPM_CLI": str(home / "npm/package/dist/cli.js"),
     }
 
 
-def start_qa(scratch, port, output):
+def start_qa(scratch, port, output, sdk_package=None):
     """Run the existing QA bootstrap as the guest and keep its files out of the runner's environment."""
     scratch = checked_scratch(scratch)
     if not 1024 <= port <= 65533 or port in (7787, 7788):
@@ -162,10 +165,15 @@ def start_qa(scratch, port, output):
     kit = scratch / "kit"
     kit.mkdir(mode=0o755)
     sources = Path(__file__).resolve().parent
-    for name in ("start-node.sh", "qa_tools.py"):
+    for name in ("start-node.sh", "qa_tools.py", "pr_guest.py"):
         shutil.copyfile(sources / name, kit / name)
         (kit / name).chmod(0o644)
     shutil.copytree(sources / "fixtures", kit / "fixtures")
+    if sdk_package:
+        node = shutil.which("node")
+        if not node:
+            raise ValueError("the QA SDK needs Node.js")
+        (kit / "node").symlink_to(Path(node).resolve())
     home, build = scratch / "guest", scratch / "build"
     switch = user_switch(home, build, {
         "PORT": str(port),
@@ -179,6 +187,14 @@ def start_qa(scratch, port, output):
     log = scratch / "qa-bootstrap.log"
     with log.open("xb", opener=owner_only) as bootstrap:
         guest("/bin/mkdir", "-p", str(home / "shots"), stdout=bootstrap, stderr=bootstrap, timeout=30)
+        if sdk_package:
+            # The package is PR data. Feed it into a tar process that has already dropped to the guest user.
+            sdk_dir = str(home / "npm")
+            guest("/bin/mkdir", sdk_dir, stdout=bootstrap, stderr=bootstrap, timeout=30)
+            with sdk_package.open("rb") as package:
+                guest("/usr/bin/tar", "-xzf", "-", "-C", sdk_dir, stdin=package,
+                      stdout=bootstrap, stderr=bootstrap, timeout=30)
+            guest("/usr/bin/test", "-f", qa_runtime(scratch)["QA_NPM_CLI"], timeout=10)
         guest("/bin/sh", str(kit / "start-node.sh"), str(build / "unbrowse-node"), str(build / "unb"),
               str(home / "node"), stdout=bootstrap, stderr=bootstrap, timeout=900)
     key = guest("/usr/bin/head", "-c", "64", str(home / "node/token"),
@@ -198,6 +214,44 @@ def owner_only(path, flags):
     return os.open(path, flags, 0o600)
 
 
+def read_picture(root, name):
+    """Read a bounded, regular PNG as the guest. No directory or file link is followed."""
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts or path.parent not in (PurePosixPath("."), PurePosixPath("steps")):
+        raise ValueError("the picture must be in the QA screenshot directory")
+    if path.suffix != ".png":
+        raise ValueError("the QA picture must be a PNG")
+
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if path.parent.name:
+            steps = os.open(path.parent.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = steps
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+        with os.fdopen(fd, "rb") as picture:
+            info = os.fstat(picture.fileno())
+            if not stat.S_ISREG(info.st_mode) or not len(PNG) <= info.st_size <= MAX_PICTURE_BYTES:
+                raise ValueError("the QA picture must be a bounded regular file")
+            content = picture.read(MAX_PICTURE_BYTES + 1)
+            if len(content) > MAX_PICTURE_BYTES or not content.startswith(PNG):
+                raise ValueError("the QA picture must be a bounded PNG")
+            return content
+    finally:
+        os.close(directory)
+
+
+def copy_picture(scratch, name, destination):
+    scratch = checked_scratch(scratch)
+    home = scratch / "guest"
+    data = subprocess.check_output([
+        *user_switch(home, scratch / "build"), sys.executable, "-I", str(scratch / "kit/pr_guest.py"),
+        "read-picture", str(home / "shots"), name,
+    ], cwd=scratch, env=SUDO_ENV, timeout=20)
+    with destination.open("xb", opener=owner_only) as output:
+        output.write(data)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="operation", required=True)
@@ -212,14 +266,26 @@ def main():
     starting.add_argument("scratch", type=Path)
     starting.add_argument("port", type=int)
     starting.add_argument("mcp_config", type=Path)
+    starting.add_argument("--sdk-package", type=Path)
+    copying = subcommands.add_parser("copy-picture")
+    copying.add_argument("scratch", type=Path)
+    copying.add_argument("name")
+    copying.add_argument("destination", type=Path)
+    reading = subcommands.add_parser("read-picture")
+    reading.add_argument("root", type=Path)
+    reading.add_argument("name")
     options = parser.parse_args()
     try:
         if options.operation == "stage":
             print(stage(options.archive, options.sha256))
         elif options.operation == "run":
             run_guest(options.scratch, options.program, options.args)
+        elif options.operation == "start-qa":
+            print(json.dumps(start_qa(options.scratch, options.port, options.mcp_config, options.sdk_package)))
+        elif options.operation == "copy-picture":
+            copy_picture(options.scratch, options.name, options.destination)
         else:
-            print(json.dumps(start_qa(options.scratch, options.port, options.mcp_config)))
+            sys.stdout.buffer.write(read_picture(options.root, options.name))
     except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError) as error:
         parser.exit(2, f"pr_guest: {error}\n")
 
