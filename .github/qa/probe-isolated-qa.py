@@ -79,3 +79,29 @@ except subprocess.SubprocessError:
     raise
 assert call(json.loads(gate.read_text())["mcpServers"]["unbrowse"], "unbrowse_whoami", {}, canary)
 print("ISOLATED_GATE_OK the existing gate bootstrap opened its bank MCP under the guest identity")
+
+if os.environ.get("OPENCODE_CHATGPT_CREDENTIAL_URL"):
+    launcher = Path(__file__).resolve().parents[1] / "scripts/agent_cli.py"
+    check = subprocess.run(
+        [sys.executable, "-I", str(launcher), "-p",
+         "Call unbrowse_whoami once, and report whether this node recognizes the QA agent.",
+         "--output-format", "stream-json", "--strict-mcp-config", "--mcp-config", str(config_path),
+         "--tools", "", "--allowedTools", "mcp__unbrowse__unbrowse_whoami",
+         "--max-turns", "4", "--max-budget-usd", "0.25", "--no-session-persistence"],
+        text=True, capture_output=True, timeout=180,
+    )
+    assert check.returncode == 0, check.stderr[-1000:]
+    events = [json.loads(line) for line in check.stdout.splitlines() if line.startswith("{")]
+    result = next(event for event in events if event["type"] == "result")
+    assert result["agent_cli"]["model"] == "openai/gpt-6.2-sol#ultrafast-high"
+    assert any(
+        block.get("name") == "mcp__unbrowse__unbrowse_whoami"
+        for event in events if event["type"] == "assistant"
+        for block in event.get("message", {}).get("content", [])
+    )
+    assert any(
+        block["type"] == "tool_result" and block["is_error"] is False
+        for event in events if event["type"] == "user"
+        for block in event.get("message", {}).get("content", [])
+    )
+    print("LIVE_SUBSCRIPTION_OK real scoped credential used by OpenCode GPT-6.2 Sol High with Ultrafast requested and a signed guest MCP result")

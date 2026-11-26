@@ -37,7 +37,17 @@ jobs:
           cp -R skills/unbrowse "$ts/skill"
           (cd "$ts" && npm ci --silent --ignore-scripts && npm run build --silent && npm pack --silent --pack-destination "$RUNNER_TEMP")
           mv "$RUNNER_TEMP"/unbrowse-*.tgz "$RUNNER_TEMP/pr-npm.tgz"
+      - name: Install the pinned OpenCode CLI
+        run: |
+          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
+          echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Start the real QA node and call both MCP adapters
+        env:
+          AGENT_AUTH: chatgpt
+          AGENT_CLI: opencode
+          AGENT_MAX_TOKENS: "120000"
+          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_ACTIONS_CREDENTIAL_URL }}
+          OPENCODE_CHATGPT_GITHUB_JOB_TOKEN: ${{ github.token }}
         run: python3 -I .github/qa/probe-isolated-qa.py "$RUNNER_TEMP/isolation-build" "$RUNNER_TEMP/pr-npm.tgz" "$RUNNER_TEMP/isolated-window.png"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
