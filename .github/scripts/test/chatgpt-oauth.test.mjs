@@ -205,7 +205,11 @@ test('the broker accepts only a live job on the pinned workflow and shares its r
       ...env,
       ACTIONS_BROKER_POLICY: {
         repository: repo, repository_id: '123', owner_id: '456',
-        workflows: [{ ref: workflow, merge_actors: ['42'], events: ['push', 'pull_request'], token_budget: 100 }],
+        workflows: [
+          { ref: workflow, merge_actors: ['42'], events: ['push', 'pull_request'], token_budget: 100 },
+          { ref: repo + '/.github/workflows/trusted.yml@refs/heads/release/*',
+            merge_actors: ['42'], events: ['push'], token_budget: 100 },
+        ],
       },
       SESSION: { idFromName: id => id, get: () => ({ fetch: () => Response.json({ access_token: 'fixture-oauth' }) }) },
     };
@@ -238,5 +242,15 @@ test('the broker accepts only a live job on the pinned workflow and shares its r
     }
     assert.equal((await post()).status, 200);
     assert.equal((await post()).status, 409);
+    assert.equal((await post({
+      job_workflow_ref: undefined, job_workflow_sha: undefined, jti: 'direct-post-merge',
+    })).status, 200);
+
+    const release = ref => ({
+      ref, workflow_ref: repo + '/.github/workflows/release.yml@' + ref,
+      job_workflow_ref: repo + '/.github/workflows/trusted.yml@' + ref, jti: 'released',
+    });
+    assert.equal((await post(release('refs/heads/release/14.2/untrusted'))).status, 401);
+    assert.equal((await post(release('refs/heads/release/14.2'))).status, 200);
   });
 });

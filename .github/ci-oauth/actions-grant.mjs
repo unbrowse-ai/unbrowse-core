@@ -7,7 +7,7 @@ const rsa = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' };
 const identifier = /^[1-9][0-9]{0,19}$/;
 const compact = /^[A-Za-z0-9_-]+$/;
 const commit = /^[a-f0-9]{40}$/;
-const branchRef = /^refs\/heads\/(main|staging)$/;
+const branchRef = /^refs\/heads\/(main|staging|release\/[0-9]+\.[0-9]+)$/;
 const branchEvents = new Set(['push', 'schedule', 'workflow_dispatch', 'workflow_run']);
 
 let keySet;
@@ -59,8 +59,8 @@ function workflowPolicy(claims, policy) {
   const ref = reusable ? claims.job_workflow_ref : claims.workflow_ref;
   const sha = reusable ? claims.job_workflow_sha : claims.workflow_sha;
   if (typeof ref !== 'string' || !commit.test(sha)) return null;
-  const matches = rule => ref === rule.ref && Array.isArray(rule.events) && rule.events.includes(claims.event_name);
-  const pinned = policy.workflows.find(rule => matches(rule) && sha === rule.sha);
+  const listens = rule => Array.isArray(rule.events) && rule.events.includes(claims.event_name);
+  const pinned = policy.workflows.find(rule => ref === rule.ref && sha === rule.sha && listens(rule));
   if (pinned) return { rule: pinned };
 
   // A configured post-merge rule follows the branch's accepted merges, not arbitrary code pushed to its ref.
@@ -70,15 +70,18 @@ function workflowPolicy(claims, policy) {
   const fromRepositoryBranch = value => typeof value === 'string' &&
     value.startsWith(policy.repository + '/.github/workflows/') && value.endsWith('@' + claims.ref);
   if (!fromRepositoryBranch(ref) || !fromRepositoryBranch(claims.workflow_ref)) return null;
-  const merged = policy.workflows.find(rule => matches(rule) && !Object.hasOwn(rule, 'sha') &&
+  const release = branch.startsWith('release/');
+  const releasePattern = release ? ref.slice(0, -claims.ref.length) + 'refs/heads/release/*' : null;
+  const merged = policy.workflows.find(rule => (rule.ref === ref || (release && rule.ref === releasePattern)) &&
+    listens(rule) && !Object.hasOwn(rule, 'sha') &&
     Array.isArray(rule.merge_actors) && rule.merge_actors.length > 0 &&
     rule.merge_actors.every(actor => typeof actor === 'string' && identifier.test(actor)));
-  return merged ? { rule: merged, branch, sha } : null;
+  return merged ? { rule: merged, mergeBases: release ? [branch, 'staging'] : [branch], sha } : null;
 }
 
-async function approvedMerge(api, headers, repositoryId, branch, sha, actors) {
-  const tracked = pull => pull.merge_commit_sha === sha && pull.base?.ref === branch &&
-    String(pull.base.repo?.id) === repositoryId;
+async function approvedMerge(api, headers, repositoryId, bases, sha, actors) {
+  const tracked = pull => pull.merge_commit_sha === sha && bases.includes(pull.base?.ref) &&
+    String(pull.base?.repo?.id) === repositoryId;
   const associated = await readGitHub(api + '/commits/' + sha + '/pulls', headers);
   if (!Array.isArray(associated)) return false;
   const candidate = associated.find(pull => pull.merged_at && tracked(pull) && identifier.test(pull.number));
@@ -129,8 +132,8 @@ export async function githubActionsGrant(headers, configuredPolicy) {
     if (job?.status !== 'in_progress' || String(job.id) !== claims.check_run_id ||
         String(job.run_id) !== claims.run_id || String(job.run_attempt) !== claims.run_attempt ||
         claims.exp * 1000 <= Date.now()) return null;
-    if (source.branch && !await approvedMerge(api, github, policy.repository_id, source.branch, source.sha,
-                                              source.rule.merge_actors)) return null;
+    if (source.mergeBases && !await approvedMerge(api, github, policy.repository_id, source.mergeBases, source.sha,
+                                                  source.rule.merge_actors)) return null;
     if (claims.exp * 1000 <= Date.now()) return null;
     return { runId: claims.run_id, nonce: claims.jti, tokens, budget: source.rule.token_budget, expires: claims.exp * 1000 };
   } catch {
