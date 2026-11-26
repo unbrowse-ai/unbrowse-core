@@ -1316,10 +1316,14 @@ class RunAgain(Fixture):
             try:
                 nested = "[" * 2000 + "]" * 2000
                 oversized_integer = "9" * 5000
-                messages = [json.dumps({"id": 1, "method": "initialize"}), "",
-                            json.dumps({"method": "notifications/initialized"}), "{malformed",
+                messages = ['{"jsonrpc":"2.0","id":1,"method":"initialize"}', "",
+                            '{"jsonrpc":"2.0","method":"notifications/initialized"}', "{malformed",
+                            '{"jsonrpc":"2.0","method":"ping","params":[NaN]}',
                             nested, oversized_integer, "[]", "{}", '{"method":7}',
-                            json.dumps({"id": 2, "method": "tools/list"})]
+                            '{"jsonrpc":"1.0","method":"ping"}', '{"method":"ping"}',
+                            '{"jsonrpc":"2.0","method":"ping","params":null}',
+                            '{"jsonrpc":"2.0","method":"ping","id":true}',
+                            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}']
                 run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
                                      input="\n".join(messages) + "\n",
                                      text=True, capture_output=True, check=True, timeout=10,
@@ -1330,8 +1334,8 @@ class RunAgain(Fixture):
                 worker.join()
         self.assertEqual(requests, [("/mcp", "Bearer fixture", sid) for sid in (None, "test-session", "test-session")])
         replies = [json.loads(line) for line in run.stdout.splitlines()]
-        self.assertEqual([reply["id"] for reply in replies], [1, None, None, None, None, None, None, 2])
-        expected = [-32700]
+        self.assertEqual([reply["id"] for reply in replies], [1] + [None] * 11 + [2])
+        expected = [-32700, -32700]
         for value in (nested, oversized_integer):
             try:
                 json.loads(value)
@@ -1339,7 +1343,7 @@ class RunAgain(Fixture):
                 expected.append(-32700)
             else:
                 expected.append(-32600)  # This decoder parsed JSON that is not a request object.
-        self.assertEqual([reply["error"]["code"] for reply in replies[1:-1]], expected + [-32600] * 3)
+        self.assertEqual([reply["error"]["code"] for reply in replies[1:-1]], expected + [-32600] * 7)
         self.assertEqual(replies[-1]["result"]["tools"], [{"name": "unbrowse_do"}])
 
     def test_historical_mcp_isolates_transport_failures_and_does_not_block_unrelated_requests(self):
@@ -1389,7 +1393,7 @@ class RunAgain(Fixture):
                 messages = [{"id": 1, "method": "initialize"}, {"method": "notifications/initialized"},
                             {"id": 2, "method": "quick"}]
                 run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
-                                     input="".join(json.dumps(message) + "\n" for message in messages),
+                                     input="".join(json.dumps({"jsonrpc": "2.0", **message}) + "\n" for message in messages),
                                      text=True, capture_output=True, check=True, timeout=10,
                                      env={**os.environ, "UNBROWSE_AGENT_TOKEN": "fixture",
                                           "UNBROWSE_NODE": f"http://127.0.0.1:{server.server_port}"})
@@ -1405,7 +1409,7 @@ class RunAgain(Fixture):
                         quick_arrived.clear()
                         messages = [{"id": i, "method": method} for i, method in enumerate(("initialize", *methods), 1)]
                         run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
-                                             input="".join(json.dumps(message) + "\n" for message in messages),
+                                             input="".join(json.dumps({"jsonrpc": "2.0", **message}) + "\n" for message in messages),
                                              text=True, capture_output=True, timeout=10,
                                              env={**os.environ, "UNBROWSE_AGENT_TOKEN": "fixture",
                                                   "UNBROWSE_NODE": f"http://127.0.0.1:{server.server_port}"})
