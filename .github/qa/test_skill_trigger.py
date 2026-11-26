@@ -1,4 +1,5 @@
 """skill_trigger.py scores from the session's own record: the first skill or web tool it reached for."""
+import io
 import json
 import sys
 import tempfile
@@ -19,6 +20,34 @@ OURS = {"unbrowse", "unbrowse-map", "verify-unbrowse"}
 
 
 class SkillTriggerTest(unittest.TestCase):
+    def test_an_mcp_open_counts_as_the_first_skill_choice(self):
+        name = "mcp__ci_skills__open_skill"
+        init = json.dumps({"type": "system", "subtype": "init", "tools": [name]})
+        lines = [init, use(name, skill="unbrowse")]
+        self.assertTrue(skill_trigger.had_skills(lines))
+        self.assertTrue(skill_trigger.judge({"id": "q", "wants": "unbrowse"}, lines, OURS)["pass"])
+        self.assertFalse(skill_trigger.judge({"id": "q", "wants": "none"}, lines, OURS)["pass"])
+
+    def test_the_mcp_opener_only_reads_installed_skills(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            skill = root / "unbrowse" / "SKILL.md"
+            skill.parent.mkdir()
+            body = "---\nname: unbrowse\ndescription: Open an API result.\n---\nActual instructions.\n"
+            skill.write_text(body)
+            requests = [
+                {"id": 1, "method": "tools/list"},
+                {"id": 2, "method": "tools/call", "params": {"name": "open_skill", "arguments": {"skill": "unbrowse"}}},
+                {"id": 3, "method": "tools/call", "params": {"name": "open_skill", "arguments": {"skill": "../../file"}}},
+            ]
+            incoming = io.StringIO("\n".join(map(json.dumps, requests)))
+            outgoing = io.StringIO()
+            skill_trigger.serve_skills(root, incoming, outgoing)
+            available, opened, refused = [json.loads(line)["result"] for line in outgoing.getvalue().splitlines()]
+            self.assertIn("Open an API result.", available["tools"][0]["description"])
+            self.assertEqual(opened["content"][0]["text"], body)
+            self.assertTrue(refused["isError"])
+
     def test_the_right_skill_first_passes(self):
         self.assertTrue(skill_trigger.judge({"id": "a", "wants": "unbrowse"}, [INIT, use("Skill", skill="unbrowse")], OURS)["pass"])
 

@@ -484,6 +484,8 @@ jobs:
       # on each of its pushes until it has merged and staging has passed.
       - name: What the verdict depends on
         id: inputs
+        env:
+          AGENT_CLI: codex
         run: |
           key=$(python3 .github/qa/skill_trigger.py --key)
           echo "key=$key" >> "$GITHUB_OUTPUT"
@@ -504,46 +506,36 @@ jobs:
         if: steps.passed.outputs.cache-hit != 'true'
         with:
           node-version: 26
-      - name: Install the pinned Claude CLI
-        continue-on-error: true
-        if: vars.AGENT_AUTH != 'chatgpt' && steps.passed.outputs.cache-hit != 'true'
-        run: |
-          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
-          # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
-          # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
-          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
-          .github/tools/claude-cli/node_modules/.bin/claude --version
-      # The fallback CLI. Claude Code is tried first; a refusal (a weekly limit, a spent credit) runs this.
       - name: The model CLI (opencode)
         if: steps.passed.outputs.cache-hit != 'true'
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
-      - name: Pick the Claude credential that answers
-        if: vars.AGENT_AUTH != 'chatgpt' && steps.passed.outputs.cache-hit != 'true'
-        id: credential
-        env:
-          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
-          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
+      - name: Install native Codex
+        if: steps.passed.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          npm install --silent --no-audit --no-fund --ignore-scripts --prefix "$RUNNER_TEMP/native-codex" @openai/codex@0.172.0
+          echo "$RUNNER_TEMP/native-codex/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Prepare the sessions
         if: steps.passed.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/skill-project/.claude/skills"
           cp -R skills/*/ "$RUNNER_TEMP/skill-project/.claude/skills/"
           python3 .github/qa/skill_trigger.py --plan "$RUNNER_TEMP/skill-runs/plan.jsonl"
+          jq -n --arg script "$GITHUB_WORKSPACE/.github/qa/skill_trigger.py" \
+            --arg skills "$RUNNER_TEMP/skill-project/.claude/skills" \
+            '{mcpServers: {ci_skills: {command: "python3", args: [$script, "--serve", "--skills", $skills]}}}' \
+            > "$RUNNER_TEMP/skill-mcp.json"
       - name: Run skill trigger sessions
         if: steps.passed.outputs.cache-hit != 'true'
         continue-on-error: true
         env:
+          AGENT_CLI: codex
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_ACCESS_TOKEN || '' }}
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ vars.AGENT_AUTH == 'chatgpt' && secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY || '' }}
-          ANTHROPIC_API_KEY: ${{ vars.AGENT_AUTH != 'chatgpt' && (secrets.ANTHROPIC_API_KEY) || '' }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.AGENT_AUTH != 'chatgpt' && (steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN) || '' }}
+          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
         run: |
           cli="$GITHUB_WORKSPACE/.github/scripts/agent_cli.py"
           out="$RUNNER_TEMP/skill-runs"
@@ -552,7 +544,8 @@ jobs:
             record=$(jq -r .record <<< "$line")
             prompt=$(jq -r .prompt <<< "$line")
             "$cli" -p "$prompt" --output-format stream-json --verbose --setting-sources project \
-              --tools Skill,WebFetch,WebSearch --allowedTools Skill \
+              --strict-mcp-config --mcp-config "$RUNNER_TEMP/skill-mcp.json" \
+              --tools "" --allowedTools mcp__ci_skills__open_skill \
               --max-turns 3 --max-budget-usd 0.25 --no-session-persistence \
               > "$out/$record" 2> "$out/$record.err" < /dev/null &
             while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 1; done

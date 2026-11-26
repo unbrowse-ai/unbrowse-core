@@ -248,7 +248,7 @@ class NativeCodex(unittest.TestCase):
         self.assertEqual(config["unbrowse"]["args"][:2], ["-u", cli.CODEX_ACCESS])
 
     def test_codex_fallback_is_only_available_before_work(self):
-        for outcome in ("ready", "quota", "quota after reasoning"):
+        for outcome in ("ready", "quota", "quota after reasoning", "quota after reasoning before reply"):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
                 d = pathlib.Path(directory)
                 (d / "codex_fixture.py").write_text('''import json
@@ -268,10 +268,16 @@ for line in sys.stdin:
     method = request["method"]
     if method == "initialized":
         continue
+    if method == "turn/start" and outcome == "quota after reasoning before reply":
+        emit({"method": "item/started", "params": {"item": {"type": "reasoning"}}})
+        emit({"id": request["id"], "error": {"message": "quota limit"}})
+        continue
     payload = {"thread": {"id": "test"}} if method == "thread/start" else {}
     emit({"id": request["id"], "result": payload})
     if method != "turn/start":
         continue
+    assert request["params"]["serviceTier"] == "ultrafast"
+    assert request["params"]["effort"] == "high"
     if outcome == "ready":
         emit({"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "codex answered"}}})
         emit({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"total": {
@@ -290,7 +296,7 @@ for line in sys.stdin:
                            "PATH": f"{d}:{os.environ['PATH']}"},
                           ["-p", "check", "--output-format", "stream-json", "--strict-mcp-config"], cwd=d)
                 with self.subTest(stderr=got.stderr):
-                    self.assertEqual(got.returncode, int(outcome == "quota after reasoning"))
+                    self.assertEqual(got.returncode, int(outcome.startswith("quota after reasoning")))
                     stream = [json.loads(line) for line in got.stdout.splitlines()]
                     self.assertEqual(sum(event["type"] == "system" for event in stream), 1)
                     self.assertEqual(stream[-1]["agent_cli"]["cli"], "opencode" if outcome == "quota" else "codex")

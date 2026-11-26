@@ -553,8 +553,10 @@ def run_codex(args: dict, workspace: str, access: str) -> int:
             prompt = f"{args['system']}\n\n{args['prompt']}" if args["system"] else args["prompt"]
             send("turn/start", {"threadId": thread, "effort": "high", "serviceTier": "ultrafast",
                                 "input": [{"type": "text", "text": prompt, "textElements": []}]}, 3)
-            receive(3)
             for event in replies:
+                if event.get("id") == 3 and "error" in event:
+                    failure = event["error"].get("message", "Codex turn could not start")
+                    break
                 method, params = event.get("method"), event.get("params", {})
                 item = params.get("item", {})
                 kind = item.get("type")
