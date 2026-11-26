@@ -2,6 +2,7 @@
 
 import http.client
 import json
+from math import isfinite
 import os
 import sys
 from threading import Lock, Thread
@@ -11,6 +12,22 @@ from urllib.parse import urlsplit
 def send(output_lock, reply):
     with output_lock:
         print(json.dumps(reply), flush=True)
+
+
+def reject_constant(value):
+    raise ValueError(f"{value} is not a JSON value")
+
+
+def valid_request(message):
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        return False
+    if not isinstance(message.get("method"), str):
+        return False
+    if "params" in message and not isinstance(message["params"], (dict, list)):
+        return False
+    request_id = message.get("id")
+    return (request_id is None or type(request_id) in (str, int)
+            or (type(request_id) is float and isfinite(request_id)))
 
 
 def forward(url, headers, line, message, output_lock):
@@ -58,12 +75,12 @@ def main():
             if not line.strip():
                 continue
             try:
-                message = json.loads(line)
+                message = json.loads(line, parse_constant=reject_constant)
             except (ValueError, RecursionError):
                 send(output_lock, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "not JSON"}})
                 continue
-            if not isinstance(message, dict) or not isinstance(message.get("method"), str):
-                send(output_lock, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "expected a request object with a string method"}})
+            if not valid_request(message):
+                send(output_lock, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid JSON-RPC request"}})
                 continue
             if message.get("method") in ("initialize", "notifications/initialized"):
                 if session := forward(url, headers, line, message, output_lock):
