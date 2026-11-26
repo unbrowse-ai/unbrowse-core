@@ -1124,6 +1124,7 @@ pub const Whoami = struct {
     node: []const u8 = "",
     browser: BrowserState = "",
     browser_fetch: bool = false,
+    call_browser: bool = false,
     owner: OwnerReach = "",
 };
 
