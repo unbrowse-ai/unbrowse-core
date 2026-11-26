@@ -667,6 +667,13 @@ jobs:
         run: |
           tree=$(git rev-parse 'HEAD^{tree}')
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          mkdir -p "$GATE/node-xray"
+          for round in "$GATE/runs"/round-*; do
+            log="$RUNNER_TEMP/n${round##*-}/node.log"
+            if [ -f "$log" ]; then
+              grep '^eye ' "$log" > "$GATE/node-xray/${round##*/}.log" || true
+            fi
+          done
           pick="--slice test-banks/gate/slice.json"
           python3 -I test-banks/gate/run_gate.py collect --dir "$GATE/runs" --out "$GATE/results.jsonl"
           python3 -I test-banks/gate/run_gate.py score --out "$GATE/results.jsonl" $pick --md "$GATE/score.md" > /dev/null
@@ -685,6 +692,7 @@ jobs:
             ${{ env.GATE }}/results.jsonl
             ${{ env.GATE }}/score.md
             ${{ env.GATE }}/verdict.md
+            ${{ env.GATE }}/node-xray/*.log
           if-no-files-found: ignore
           retention-days: 30
 

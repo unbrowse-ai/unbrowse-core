@@ -11,7 +11,7 @@ The agent's final JSON:
 {answer}
 ```
 
-The last tool results the agent saw (cut):
+The tool results the agent saw, in time order (long results may be cut):
 {seen}
 
 Did a tool reply say the page needs clicks or typing? {needed_hands}

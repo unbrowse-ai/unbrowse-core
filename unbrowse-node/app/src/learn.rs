@@ -4993,24 +4993,24 @@ fn says_its_name(e: &Exchange, subject: &[String]) -> bool {
     !e.is_main_document() && e.json_body().is_some_and(|v| v.is_object() && named(&v, &subject, 0))
 }
 
-/// The page's own document when it serves the answer in its content: the last main GET that returned substantial
-/// HTML — many links or a long body — the way a server-rendered page (a news front page, a listing, an article)
-/// does. A bare form or login page, with little content, is not kept: it needs interaction, which is browse, not a
-/// route. This is the fallback when no call on the page answers the goal, since the agent pointed at this page.
-fn document_answer(trace: &Trace) -> Option<usize> {
-    (0..trace.exchanges.len()).rev().find(|&i| {
-        let e = &trace.exchanges[i];
-        if !(e.is_main_document() && e.method.eq_ignore_ascii_case("GET") && e.status < 400) || its_data_failed(trace, i) {
-            return false;
+/// The opening document when it serves the answer in its content. A walk can read on into more pages, so use the
+/// first successful main document on the site with substantial HTML. Redirect responses and doors do not answer.
+fn document_answer(trace: &Trace, site: &str) -> Option<usize> {
+    use unbrowse_learn::{identity::on_site, page};
+    trace.exchanges.iter().enumerate().find_map(|(i, e)| {
+        let opened = e.is_main_document() && e.method.eq_ignore_ascii_case("GET")
+            && (200..300).contains(&e.status) && e.url.host_str().is_some_and(|host| on_site(host, site));
+        if !opened || its_data_failed(trace, i) {
+            return None;
         }
-        let Some(body) = e.response_body.as_deref() else { return false };
-        if !unbrowse_learn::page::is_html(body) {
-            return false;
+        let body = e.response_body.as_deref()?;
+        if !page::is_html(body) || page::a_door(e.status, body, &e.url) {
+            return None;
         }
-        let page = unbrowse_learn::page::read(body, &e.url);
+        let page = page::read(body, &e.url);
         let links = page["links"].as_array().map(|a| a.len()).unwrap_or(0);
         let text = page["text"].as_str().map(str::len).unwrap_or(0);
-        links >= 5 || text >= 1000
+        (links >= 5 || text >= 1000).then_some(i)
     })
 }
 
@@ -6031,7 +6031,7 @@ fn walk_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         Err(_) if unbrowse_learn::mint::asked_to_stop() => None,
         // No call answers, but a page the agent opened that serves the answer in its own content is the answer
         // itself: for a server-rendered page the route is just the GET that returns the HTML.
-        Err(_) => document_answer(trace).filter(|&i| passes(i)).map(|i| (i, "the page itself", vec!["the page the agent opened serves the answer in its own content; no call is needed".to_string()])),
+        Err(_) => document_answer(trace, &view.site).filter(|&i| passes(i)).map(|i| (i, "the page itself", vec!["the page the agent opened serves the answer in its own content; no call is needed".to_string()])),
     }
 }
 
@@ -12156,7 +12156,7 @@ mod tests {
         let scores = rule_scores(&trace, &view, goal, &values, &[]);
         let i = match rule_pick(&trace, &view, goal, &values, scores) {
             Ok((i, _)) => i,
-            Err(e) => document_answer(&trace).ok_or(e)?,
+            Err(e) => document_answer(&trace, &site).ok_or(e)?,
         };
         Ok(format!("{} {}", trace.exchanges[i].method, trace.exchanges[i].url.path()))
     }
@@ -12175,6 +12175,21 @@ mod tests {
         // stays browse, not a route.
         let login = walked("GET", "https://the-internet.herokuapp.com/login", r#"<html><body><h2>Login Page</h2><form><input type="text"/><input type="password"/><button>Login</button></form><a href="/">home</a></body></html>"#, true);
         assert!(picked_full("https://the-internet.herokuapp.com/login", "sign in", vec![login]).is_err(), "a bare login form is not a document route");
+    }
+
+    #[test]
+    fn a_page_route_answers_the_opening_document_when_the_walk_reads_on() {
+        let page = |at: &str, kind: &str| {
+            let links: String = (0..30).map(|i| format!("<li><a href='/posts/{kind}-{i}'>An article about {kind} {i}</a></li>")).collect();
+            walked("GET", at, &format!("<html><body><ol>{links}</ol></body></html>"), true)
+        };
+        let first = page("https://news.example/", "new");
+        let later = page("https://news.example/page/5", "old");
+        assert_eq!(picked_full("https://news.example/", "top stories", vec![first.clone(), later.clone()]).as_deref(), Ok("GET /"));
+
+        let mut redirect = page("https://news.example/latest", "redirect");
+        redirect.status = 302;
+        assert_eq!(picked_full("https://news.example/latest", "top stories", vec![redirect, first, later]).as_deref(), Ok("GET /"));
     }
 
     /// A demo bank's accounts overview as it is served: the table's head and foot, its rows left to a script.
