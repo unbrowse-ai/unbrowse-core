@@ -6,6 +6,8 @@ release.
 
 import pathlib
 import shlex
+import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -66,6 +68,53 @@ class ReleaseOrder(unittest.TestCase):
         for command in variable_commands:
             words = shlex.split(command)
             self.assertEqual(words[words.index("--repo") + 1], "unbrowse-ai/unbrowse")
+
+    def test_public_ci_dispatches_from_the_checked_branch_and_commit(self):
+        dispatch = self.jobs["hand-over"]
+        self.assertEqual(dispatch["permissions"], {"actions": "write"})
+        self.assertNotIn("environment", dispatch)
+        self.assertIn("github.event.workflow_run.event == 'push'", dispatch["if"])
+        self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", dispatch["if"])
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", dispatch["if"])
+        self.assertIn("github.repository != 'unbrowse-ai/unbrowse'", self.jobs["version"]["if"])
+        step, = dispatch["steps"]
+        self.assertEqual(step["env"]["SOURCE_REF"], "${{ github.event.workflow_run.head_branch }}")
+        self.assertEqual(step["env"]["SOURCE_SHA"], "${{ github.event.workflow_run.head_sha }}")
+        with tempfile.TemporaryDirectory() as folder:
+            gh = pathlib.Path(folder) / "gh"
+            gh.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            gh.chmod(0o700)
+            commit = "a" * 40
+            run = subprocess.run(["/bin/bash", "-e", "-c", step["run"]], text=True, capture_output=True, env={
+                "PATH": folder + ":/usr/bin:/bin", "GITHUB_REPOSITORY": "unbrowse-ai/unbrowse",
+                "SOURCE_REF": "staging", "SOURCE_SHA": commit,
+            }, check=True)
+        self.assertEqual(run.stdout.splitlines(), ["workflow", "run", "release.yml", "--repo", "unbrowse-ai/unbrowse",
+                                                  "--ref", "staging", "-f", f"sha={commit}"])
+
+    def test_release_refuses_a_dispatch_outside_the_approved_branch(self):
+        steps = self.jobs["version"]["steps"]
+        self.assertEqual(steps[0]["with"]["ref"], "${{ inputs.sha || github.event.workflow_run.head_sha || github.sha }}")
+        step = next(s for s in steps if s.get("name") == "The commit is the branch's")
+        self.assertEqual(step["env"]["WANT"], "${{ inputs.sha }}")
+        with tempfile.TemporaryDirectory() as folder:
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=folder, text=True).strip()
+
+            git("init", "-q")
+            commits = []
+            for name in ("before CI", "approved", "after CI"):
+                git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                    "commit", "-q", "--allow-empty", "-m", name)
+                commits.append(git("rev-parse", "HEAD"))
+            parent, approved, descendant = commits
+            git("switch", "--detach", "-q", approved)
+            for branch_tip, code in ((approved, 0), (descendant, 0), (parent, 1)):
+                with self.subTest(branch_tip=branch_tip):
+                    result = subprocess.run(["/bin/bash", "-e", "-c", step["run"]], cwd=folder, text=True,
+                                            capture_output=True, env={"PATH": "/usr/bin:/bin", "GITHUB_SHA": branch_tip, "WANT": approved})
+                    self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+            self.assertIn("commit is not on the dispatch branch", result.stdout)
 
     def test_every_published_file_is_checked_against_the_job_that_made_it(self):
         # The program archives and browser programs are recorded by `platforms`, which runs nothing from a package
