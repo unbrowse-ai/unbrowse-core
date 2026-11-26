@@ -49,6 +49,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
+          package-manager-cache: false
       - name: Install the pinned OpenCode CLI
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
@@ -205,6 +206,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
+          package-manager-cache: false
       - name: Install the pinned OpenCode CLI
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
@@ -345,6 +347,7 @@ jobs:
         if: steps.passed.outputs.cache-hit != 'true'
         with:
           node-version: 26
+          package-manager-cache: false
       - name: Install the pinned OpenCode CLI
         if: steps.passed.outputs.cache-hit != 'true'
         run: |
