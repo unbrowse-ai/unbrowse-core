@@ -6883,14 +6883,9 @@ fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Si
                 let origin = known_page.as_deref().and_then(|page| url::Url::parse(page.trim()).ok())
                     .map(|page| page.origin().ascii_serialization()).unwrap_or_else(|| format!("https://{site}/"));
                 eye(Eye::Started { walk: id.clone(), url: origin, goal, agent: who.to_string() });
-                let decisions = decisions.into_inner().unwrap_or_else(|err| err.into_inner());
-                let observed_failure = decisions.iter().any(|event| matches!(event, Eye::Failed { .. }));
-                for event in decisions {
-                    eye(event);
-                }
-                if !observed_failure {
-                    eye(Eye::Failed { walk: id, error: "the recorded browser flow ended without an answering route".into() });
-                }
+                let failure = decisions.into_inner().unwrap_or_else(|err| err.into_inner())
+                    .into_iter().find(|event| matches!(event, Eye::Failed { .. }));
+                eye(failure.unwrap_or_else(|| Eye::Failed { walk: id, error: "the recorded browser flow ended without an answering route".into() }));
             }
             None
         }
@@ -7766,7 +7761,10 @@ fn learn_from_flow(
                         let best = passing.iter().position(|s| fills(s.1)).unwrap_or(0);
                         match passing.into_iter().nth(best) {
                             Some((_, i, _, reasons)) => (i, "the rule", reasons),
-                            None => return Ok(Outcome::Nothing("the browsing made no call whose answer answers the goal".into())),
+                            None => {
+                                eye(Eye::Failed { walk: id.to_string(), error: "none of the scored browser calls answered the goal".into() });
+                                return Ok(Outcome::Nothing("the browsing made no call whose answer answers the goal".into()));
+                            }
                         }
                     }
                 },
@@ -13462,6 +13460,20 @@ $(document).ready(function() {
         assert_eq!(walk, failed);
         assert_eq!(url.trim_end_matches('/'), format!("https://{site}"));
         assert_eq!(error, "the captured navigation did not reach the requested page (1 exchanges, main document statuses [404])");
+
+        let candidate = serde_json::json!({"type":"exchange","t":2,"resourceType":"Fetch","tab":"one","entry":{
+            "_resourceType":"Fetch","request":{"method":"GET","url":format!("https://{site}/search/private-candidate-path?q=lamps"),"headers":[]},
+            "response":{"status":200,"headers":[],"content":{"mimeType":"application/json","text":
+                serde_json::json!({"results":[{"name":"Reading lamp","category":"lights"},{"name":"Desk lamp","category":"lights"}]}).to_string()}}
+        }});
+        std::fs::write(&path, format!("{navigate}\n{candidate}\n")).unwrap();
+        let events = std::sync::Mutex::new(Vec::new());
+        assert!(learn_auto(site, "test-flow", Some(3.0), "test", &|event| events.lock().unwrap().push(event)).is_none());
+        let events = events.into_inner().unwrap();
+        let [Eye::Started { .. }, Eye::Failed { error, .. }] = events.as_slice() else {
+            panic!("an unkept flow cannot share its scored candidate paths");
+        };
+        assert_eq!(error, "none of the scored browser calls answered the goal");
     }
 
     /// A message sent by hand: the call that carries what the agent typed is the route, though it answers with
