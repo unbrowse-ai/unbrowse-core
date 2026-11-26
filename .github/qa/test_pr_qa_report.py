@@ -35,6 +35,12 @@ class PRQAReport(unittest.TestCase):
             with self.subTest(checks=checks), self.assertRaises(ValueError):
                 verdict(json.dumps({"checks": checks}), [1, 2])
 
+    def test_a_verdict_note_can_quote_backticks(self):
+        note = "The page returned ```text\nempty\n``` in its response."
+        result = json.dumps({"checks": [{"n": 4, "result": "blocked", "note": note}]})
+        parsed = verdict(f"The check is complete.\n```json\n{result}\n```", [4])
+        self.assertEqual(parsed["checks"][0]["note"], note)
+
     def test_a_refused_session_does_not_leave_a_verdict(self):
         event = {"type": "result", "is_error": True, "result": "{\"checks\":[]}"}
         with self.assertRaisesRegex(ValueError, "successful result"):

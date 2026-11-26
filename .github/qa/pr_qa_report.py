@@ -8,7 +8,8 @@ from pathlib import Path
 
 
 RESULTS = {"pass", "fail", "blocked", "not run"}
-FENCED_JSON = re.compile(r"```json\s*(.*?)```", re.IGNORECASE | re.DOTALL)
+FENCED_JSON = re.compile(r"^[ \t]*```(?:json)?[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*\r?$",
+                         re.IGNORECASE | re.MULTILINE | re.DOTALL)
 
 
 def last_result(events):
