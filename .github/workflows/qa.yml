@@ -183,7 +183,7 @@ jobs:
           skip-decompress: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: pr-node-build
+          name: ${{ inputs.comparison_candidate_run == inputs.benchmark_run && 'qa-node-build' || 'pr-node-build' }}
           run-id: ${{ inputs.comparison_candidate_run }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/candidate-build

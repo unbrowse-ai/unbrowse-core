@@ -71,7 +71,7 @@ if args.arm == "staging":
     home = scratch / "ordinary-node"
     env = {**os.environ, "PORT": str(port), "GITHUB_ENV": "/dev/null", "GITHUB_ACTIONS": "",
            "UNBROWSE_BROWSER": str(scratch / "build/agent-browser")}
-    subprocess.run(["/bin/sh", str(helper.with_name("start-node.sh")),
+    subprocess.run(["/bin/sh", str(helper.with_name("probe-staging-start-node.sh")),
                     str(scratch / "build/unbrowse-node"), str(scratch / "build/unb"), str(home)],
                    env=env, check=True, timeout=540, stdout=subprocess.DEVNULL)
     config_path = home / "mcp.json"
@@ -88,7 +88,8 @@ try:
     result = measure(server, pid)
     reply = result["reply"]
     data = reply.get("structuredContent") or json.loads(reply["content"][0]["text"])
-    result.update({"arm": args.arm, "how": data.get("how"), "outcome": data.get("outcome")})
+    result.update({"arm": args.arm, "build_digest": args.digest,
+                   "how": data.get("how"), "outcome": data.get("outcome")})
     (args.out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps({k: v for k, v in result.items() if k != "reply"}))
     if args.arm == "staging":
