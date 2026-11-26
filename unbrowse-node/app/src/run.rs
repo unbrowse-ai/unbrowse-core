@@ -1288,7 +1288,7 @@ thread_local! {
 
 /// `f`, with this thread's calls opening no browser when `shut`: what a call for an ask that said `browser: never`
 /// runs under. Nothing the call does then opens one: not to sign a step its page's code signs, not to heal, not to
-/// learn a drifted route again. What the browser would have done is left undone, and the call answers as the site did.
+/// learn a drifted route again or retry a page behind its reply. What the browser would have done is left undone.
 pub fn with_the_browser_shut<T>(shut: bool, f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -1498,7 +1498,7 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
             }
         }
     });
-    if let (true, Ok(Some(r))) = (ok, &kept) {
+    if let (true, Ok(Some(r))) = (ok && !browser_shut(), &kept) {
         crate::learn::try_the_page_again(r);
     }
 }
@@ -1509,6 +1509,13 @@ fn beside(keep: impl FnOnce() + Send + 'static) {
     if cfg!(test) {
         return keep();
     }
+    enqueue_sighting(keep);
+}
+
+fn enqueue_sighting(keep: impl FnOnce() + Send + 'static) {
+    // Bookkeeping can retry a route's page. Capture the submitting call's policy before crossing to the queue.
+    let shut = browser_shut();
+    let keep = move || with_the_browser_shut(shut, keep);
     static QUEUE: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
@@ -2081,6 +2088,23 @@ mod tests {
         let (inner, outer_after) = super::with_the_browser_shut(true, || (super::with_the_browser_shut(false, super::browser_shut), super::browser_shut()));
         assert_eq!((inner, outer_after, super::browser_shut()), (false, true, false), "each scope restores what was");
         crate::browsers::for_this_test(None);
+    }
+
+    #[test]
+    fn call_bookkeeping_keeps_its_browser_policy_after_the_reply() {
+        let (sent, got) = std::sync::mpsc::channel();
+        let caller = std::thread::current().id();
+        for shut in [true, false] {
+            let sent = sent.clone();
+            with_the_browser_shut(shut, || enqueue_sighting(move || {
+                sent.send((std::thread::current().id(), browser_shut())).unwrap();
+            }));
+        }
+        for expected in [true, false] {
+            let (worker, shut) = got.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert_ne!(worker, caller);
+            assert_eq!(shut, expected);
+        }
     }
 
     /// A target that answered an error status with a page says what the page says (its title and text), never its
