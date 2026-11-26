@@ -102,7 +102,8 @@ def node_replies(lines):
                     reply = json.loads(text)
                 except (json.JSONDecodeError, TypeError):
                     reply = None
-                tool = names[b["tool_use_id"]]
+                call_id = b["tool_use_id"]
+                tool = names[call_id]
                 if not isinstance(reply, dict):
                     out.append({"tool": tool, "json": False, "mask": carries_mask(text or "")})
                     continue
@@ -111,17 +112,38 @@ def node_replies(lines):
                     # the node says it.
                     for page in reply["pages"]:
                         if isinstance(page, dict):
-                            out.append({"tool": tool, "json": True, "how": page.get("how"), "site": None,
-                                        "path": None, "ok": page.get("ok"), "browser": page.get("browser"),
+                            out.append({"tool": tool, "call_id": call_id, "json": True, "how": page.get("how"), "site": None,
+                                        "path": None, "ok": page.get("ok") if not b.get("is_error") else False,
+                                        "browser": page.get("browser"),
                                         "mask": carries_mask(_answer_fields(page, tool))})
                     continue
                 route = reply.get("route") if isinstance(reply.get("route"), dict) else {}
                 result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
-                out.append({"tool": tool, "json": True, "how": reply.get("how"),
+                how = reply.get("how")
+                if tool == NODE_TOOL + "unbrowse_call":
+                    how = how or "called"
+                    if "ok" in reply:
+                        result = reply
+                out.append({"tool": tool, "call_id": call_id, "json": True, "how": how,
                             "site": route.get("site"), "path": route.get("path"),
-                            "ok": result.get("ok"), "browser": result.get("browser"),
+                            "ok": result.get("ok") if not b.get("is_error") else False, "browser": result.get("browser"),
                             "mask": carries_mask(_answer_fields(reply, tool))})
     return out
+
+
+def answered_values(replies):
+    """Successful route replies in invocation order, including each answered page of a batch."""
+    return [r for r in replies if r.get("ok") is True and r.get("how") in ROUTE_HOWS]
+
+
+def browserless_second(count, last_browser):
+    if count < 2:
+        return f"{count} value(s) answered, so a second value without the browser is unproven"
+    if last_browser is True:
+        return "the last value still needed the browser"
+    if last_browser is not False:
+        return "the last value's reply does not say whether the browser answered"
+    return ""
 
 
 def masks(answer, replies=()):

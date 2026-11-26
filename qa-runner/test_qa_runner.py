@@ -77,8 +77,15 @@ class OnlyTheNodesRightAnswerIsRight(unittest.TestCase):
         calls[-1] = ("mcp__unbrowse__unbrowse_do", {"how": "called", "route": {"site": "s", "path": "/p"},
                                                      "result": {"ok": True, "data": {}}})
         self.assertEqual(judged("right", calls, task={"second_value_browserless": True})["class"], "wrong")
-        calls[-1] = ("mcp__unbrowse__unbrowse_do", reply(browser=False))
-        self.assertEqual(judged("right", calls, task={"second_value_browserless": True})["class"], "right")
+
+    def test_a_successful_direct_call_counts_as_the_second_browserless_value(self):
+        task = {"second_value_browserless": True}
+        calls = [("mcp__unbrowse__unbrowse_do", reply(browser=True)),
+                 ("mcp__unbrowse__unbrowse_call", {"ok": True, "browser": False, "data": {"name": "another value"}})]
+        res = judged("right", calls, task=task)
+        self.assertEqual((res["class"], res["props"]["values_answered"]), ("right", 2))
+        calls[1][1]["browser"] = True
+        self.assertEqual(judged("right", calls, task=task)["class"], "wrong")
 
     def test_the_mask_in_the_nodes_own_answer_is_wrong_though_the_agent_rebuilt_the_value(self):
         # Run 45407169058, steve:airbnb-second-search: the node answered `"results":{"{session}":[…]}` and the agent
@@ -219,6 +226,24 @@ class TheTaskList(unittest.TestCase):
                     self.assertEqual(qr.main(collect), 0)
                     self.assertEqual([(row["id"], row["class"]) for row in qr.rg.load_results(out).values()],
                                      [(cold, "right"), (warm, expected)])
+
+
+class LocalResume(unittest.TestCase):
+    def test_only_results_from_the_same_build_and_runner_can_resume(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            identity = {"sha": "first", "runner": "fixed-runner", "build": "first debug"}
+            self.assertEqual(qr.previous_results(d, identity), {})
+            (root / "run.json").write_text(json.dumps(identity))
+            results = root / "results.jsonl"
+            results.write_text(json.dumps({"id": "t", "node_build": "first debug"}) + "\n")
+            self.assertEqual(set(qr.previous_results(d, identity)), {"t"})
+            for change in ({"sha": "second", "build": "second debug"}, {"runner": "new-runner"}):
+                with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "different build or runner"):
+                    qr.previous_results(d, dict(identity, **change))
+            results.write_text(json.dumps({"id": "t", "node_build": "second debug"}) + "\n")
+            with self.assertRaisesRegex(SystemExit, "include a different build"):
+                qr.previous_results(d, identity)
 
 
 class TheClientReachesTheNodeAsThatCommitsAgentsDid(unittest.TestCase):

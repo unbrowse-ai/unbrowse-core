@@ -19,6 +19,8 @@ import sys
 import tempfile
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 from unittest.mock import Mock, patch
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -307,6 +309,44 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertNotIn({"action": "unbrowse_*", "resource": "*", "effect": "allow"}, rules)
             self.assertIn({"action": "qa_*", "resource": "*", "effect": "allow"}, rules)
             self.assertIn("mcp__qa listed no tools", got.stderr)
+
+    def test_an_older_scratch_node_exposes_its_http_mcp_tools(self):
+        seen = []
+
+        class Node(BaseHTTPRequestHandler):
+            def do_POST(self):
+                ask = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append((self.path, ask["method"], self.headers["Authorization"]))
+                reply = {"jsonrpc": "2.0", "id": ask["id"], "result": {"tools": [{"name": "unbrowse_do"}]}}
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(f"data: {json.dumps(reply)}\n\n".encode())
+
+            def log_message(self, *args):
+                pass
+
+        with tempfile.TemporaryDirectory() as path, HTTPServer(("127.0.0.1", 0), Node) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                d = pathlib.Path(path)
+                mcp = d / "mcp.json"
+                remote = {"type": "http", "url": f"http://127.0.0.1:{server.server_port}/mcp",
+                          "headers": {"Authorization": "Bearer test-only"}}
+                mcp.write_text(json.dumps({"mcpServers": {"unbrowse": remote}}))
+                self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+                got = run(self.env(d), ["-p", "x", "--output-format", "json", "--mcp-config", str(mcp),
+                                        "--allowedTools", "mcp__unbrowse"], cwd=d)
+                self.assertEqual(got.returncode, 0, got.stderr)
+                cfg = json.loads((d / "config.json").read_text())
+                self.assertEqual(cfg["mcp"]["servers"]["unbrowse"], dict(remote, type="remote", oauth=False))
+                self.assertIn({"action": "unbrowse_unbrowse_do", "resource": "*", "effect": "allow"}, cfg["permissions"])
+                self.assertTrue(seen)
+                self.assertEqual(set(seen), {("/mcp", "tools/list", "Bearer test-only")})
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_the_skill_tool_speaks_the_readers_vocabulary(self):
         """skill_trigger.py reads the skill a session opened from Claude's Skill input (`skill`, `command` or

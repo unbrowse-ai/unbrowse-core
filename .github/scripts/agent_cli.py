@@ -279,6 +279,9 @@ def opencode_config(args: dict, servers: dict, model: str) -> str:
         cfg["agents"] = {"title": {"disabled": True}, "compaction": {"model": model}}
     mcp_servers = {}
     for name, server in servers.items():
+        if server.get("type") == "http":
+            mcp_servers[name] = {"type": "remote", "url": server["url"], "headers": server.get("headers", {}), "oauth": False}
+            continue
         environment = server.get("env", {})
         command = [server["command"], *server.get("args", [])]
         if model == SUBSCRIPTION_MODEL and "OPENAI_API_KEY" not in environment:
@@ -296,6 +299,26 @@ def opencode_config(args: dict, servers: dict, model: str) -> str:
     return path
 
 
+def http_mcp_list(server: dict) -> str:
+    """The old scratch node exposes a stateless Streamable HTTP MCP endpoint on loopback."""
+    parts = urlsplit(server["url"])
+    if parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "::1", "localhost") or parts.username is not None:
+        raise OSError("HTTP MCP discovery needs a loopback scratch node")
+    connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=20)
+    try:
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **server.get("headers", {})}
+        target = parts.path or "/"
+        if parts.query:
+            target += "?" + parts.query
+        connection.request("POST", target, json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), headers)
+        reply = connection.getresponse()
+        if reply.status != 200:
+            raise OSError(f"HTTP MCP returned {reply.status}")
+        return reply.read(2_000_000).decode()
+    finally:
+        connection.close()
+
+
 def mcp_tools(servers: dict, said: list[str]) -> list[str]:
     """Each configured server's tools, asked of the server itself (tools/list), as Claude's `mcp__<server>__<tool>`."""
     names: list[str] = []
@@ -308,19 +331,23 @@ def mcp_tools(servers: dict, said: list[str]) -> list[str]:
     ]) + "\n"
     for name, d in servers.items():
         try:
-            p = subprocess.run([d["command"], *d.get("args", [])], input=ask, capture_output=True, text=True,
-                               timeout=20, env=dict(os.environ, **d.get("env", {})))
-        except (OSError, subprocess.TimeoutExpired) as e:
+            if d.get("type") == "http":
+                output = http_mcp_list(d)
+            else:
+                p = subprocess.run([d["command"], *d.get("args", [])], input=ask, capture_output=True, text=True,
+                                   timeout=20, env=dict(os.environ, **d.get("env", {})))
+                output = p.stdout
+        except (OSError, ValueError, http.client.HTTPException, subprocess.TimeoutExpired) as e:
             line = f"agent_cli: MCP server {name} did not answer tools/list ({e})"
             said.append(line)
             print(line, file=sys.stderr, flush=True)
             continue
-        for line in p.stdout.splitlines():
+        for line in output.splitlines():
             try:
-                msg = json.loads(line)
+                msg = json.loads(line.removeprefix("data:"))
             except ValueError:
                 continue
-            if msg.get("id") == 2:
+            if isinstance(msg, dict) and msg.get("id") == 2:
                 for tool in (msg.get("result") or {}).get("tools") or []:
                     names.append(f"mcp__{name}__{tool['name']}")
     return names

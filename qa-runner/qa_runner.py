@@ -69,7 +69,7 @@ def properties(res, lines):
     other = sorted({c["tool"] for c in trace if not c["tool"].startswith(answer_source.NODE_TOOL)
                     and c["tool"] not in answer_source.LOADS_TOOLS})
     replies = node_replies(lines)
-    answered = [r for r in replies if r.get("json") and r.get("ok") is True]
+    answered = answer_source.answered_values(replies)
     found = " ".join(answer_source.masks(res.get("answer"), replies))
     return {
         "on_node": not answer_source.off_node(trace),
@@ -104,13 +104,9 @@ def classify(res, task):
     if task.get("answer_by_route") and not p.get("by_route"):
         lowered.append("no_route: no route answered; the node gave a page to read, not the site's call")
     if task.get("second_value_browserless"):
-        if (p.get("values_answered") or 0) < 2:
-            lowered.append(f"browser: {p.get('values_answered') or 0} value(s) answered, so a second value without the "
-                           "browser is unproven")
-        elif p.get("browser_last") is True:
-            lowered.append("browser: the last value still needed the browser")
-        elif p.get("browser_last") is not False:
-            lowered.append("browser: the last value's reply does not say whether the browser answered")
+        reason = answer_source.browserless_second(p.get("values_answered") or 0, p.get("browser_last"))
+        if reason:
+            lowered.append("browser: " + reason)
     if outcome == "right" and not lowered:
         return "right", []
     return "wrong", ([outcome] if outcome != "right" else []) + lowered
@@ -277,6 +273,23 @@ def run_task(task, a, mcp, raw_dir):
     return res
 
 
+def previous_results(folder, identity):
+    results = os.path.join(folder, "results.jsonl")
+    if not os.path.isfile(results) or not os.path.getsize(results):
+        return {}
+    try:
+        with open(os.path.join(folder, "run.json")) as file:
+            previous = json.load(file)
+    except (OSError, ValueError) as exc:
+        raise SystemExit("existing QA results have no readable run identity") from exc
+    if not isinstance(previous, dict) or any(previous.get(key) != value for key, value in identity.items()):
+        raise SystemExit("existing QA results belong to a different build or runner configuration")
+    rows = rg.load_results(results)
+    if any(row.get("node_build") != identity["build"] for row in rows.values()):
+        raise SystemExit("existing QA results include a different build")
+    return rows
+
+
 def cmd_local(a):
     os.makedirs(a.out, exist_ok=True)
     sha = git("rev-parse", "--verify", a.ref + "^{commit}")
@@ -286,14 +299,17 @@ def cmd_local(a):
             raise SystemExit(f"no {b} in {bins}")
     a.build = f"{sha} debug ({'given: ' + bins if a.bins else 'built by the runner'})"
     a.out_results = os.path.join(a.out, "results.jsonl")
+    with open(a.tasks, "rb") as file:
+        manifest = hashlib.sha256(file.read()).hexdigest()
+    identity = {"sha": sha, "runner": git("rev-parse", "HEAD"), "build": a.build, "tasks_sha256": manifest,
+                "model": a.model, "judge_model": a.judge_model, "max_steps": a.max_steps, "max_turns": a.max_turns}
+    done = previous_results(a.out, identity)
     script, whose = scratch_script(sha, a.out)
     if "has none" in whose:
         os.environ["SETTINGS_V"] = ""  # a node from before its own script read settings with no format version
     stdio = has_stdio_mcp(git("show", f"{sha}:unbrowse-node/app/src/bin/unb.rs"))
     with open(os.path.join(a.out, "run.json"), "w") as f:
-        json.dump({"ref": a.ref, "sha": sha, "bins": bins, "scratch_node": whose, "runner": git("rev-parse", "HEAD"),
-                   "model": a.model, "judge_model": a.judge_model, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, f, indent=1)
-    done = rg.load_results(a.out_results)
+        json.dump(dict(identity, ref=a.ref, bins=bins, scratch_node=whose, at=time.strftime("%Y-%m-%dT%H:%M:%S%z")), f, indent=1)
     todo = [t for t in load_tasks(a.tasks, a.ids) if t["id"] not in done or done[t["id"]].get("class") == "infra"]
     raw = os.path.join(a.out, "raw")
     os.makedirs(raw, exist_ok=True)

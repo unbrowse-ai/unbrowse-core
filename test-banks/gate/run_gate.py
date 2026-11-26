@@ -439,6 +439,9 @@ def judged_outcome(res, verdict, meta):
     if res.get("masks"):
         res["fail_reason"] = "; ".join(res["masks"])
         return "confidently_wrong"
+    if res.get("second_value_problem"):
+        res["fail_reason"] = res["second_value_problem"]
+        return "honest_fail"
     if (res.get("phase") == "authed" or res["needed_hands"]) and verdict.get("finished") is not True:
         return "unfinished"
     # A warm ask the route did not answer is a failure whatever it answered (Lewis, 25 Nov 2026: "needs the browser =
@@ -483,6 +486,8 @@ def client_argv(args, task, mcp, *, paired_cold=False):
     # Some practice forms store usernames in a 20-character column. Keep all 64 random bits.
     signup_name = "ubqa" + secrets.token_hex(8) if phase == "authed" else ""
     cold_rules = PAIRED_COLD_RULES if paired_cold else COLD_RULES
+    if task.get("second_value_browserless"):
+        cold_rules += "\nAsk the second value with the browser explicitly disabled and use its successful route reply."
     prompt = (PROMPT_AUTHED if phase == "authed" else PROMPT).format(
         task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
         today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps,
@@ -500,13 +505,19 @@ def client_result(task, args, lines, err, timed_out, wall_s):
     calls, final, meta = parse_stream(lines)
     if wall_s is None and meta.get("duration_ms"):
         wall_s = meta["duration_ms"] / 1000
+    replies = answer_source.node_replies(lines)
+    second_problem = ""
+    if task.get("second_value_browserless"):
+        answered = answer_source.answered_values(replies)
+        calls_answered = {r["call_id"] for r in answered}
+        second_problem = answer_source.browserless_second(len(calls_answered), answered[-1].get("browser") if answered else None)
     return {"id": task["id"], "source": task["source"], "phase": task.get("phase", "cold"), "after": task.get("after"),
             "check": task["check"], "model": args.model,
             "judge_model": args.judge_model, "node_build": args.build, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "wall_s": round(wall_s or 0, 1), "timed_out": timed_out, "meta": meta,
             "task_text": task.get("task", ""), "final_text": SECRET.sub("[REDACTED]", final or "")[-4000:], "answer": last_json(final),
             "stderr": SECRET.sub("[REDACTED]", err or ""), "tool_calls": len(calls), "trace": calls,
-            "masks": answer_source.masks(last_json(final), answer_source.node_replies(lines))}
+            "masks": answer_source.masks(last_json(final), replies), "second_value_problem": second_problem}
 
 
 def task_cost(res):
