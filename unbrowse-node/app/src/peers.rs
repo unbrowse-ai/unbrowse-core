@@ -253,6 +253,17 @@ impl ServedListings {
     }
 }
 
+fn local_listing_is_safe(listing: &Listing, safe: &impl Fn(&str) -> bool) -> bool {
+    let signed = listing.signed.as_ref()
+        .and_then(|proof| proof.get("listing"))
+        .and_then(|listing| serde_json::from_value::<listing::SignedListing>(listing.clone()).ok());
+    signed.is_some_and(|signed| {
+        [listing.site.as_str(), listing.description.as_str(), &signed.route_id, &signed.site, &signed.terms.description]
+            .into_iter().all(safe)
+            && signed.terms.response.as_ref().is_none_or(|response| crate::vault::route_payload_is_safe(response, true, safe))
+    })
+}
+
 impl Listings for ServedListings {
     async fn site(&self, site: &str) -> Vec<Listing> {
         let Ok(me) = chain::owner_address(self.0.keys.as_ref()) else { return vec![] };
@@ -284,11 +295,7 @@ impl Listings for ServedListings {
         let foreign = out.split_off(own_count);
         if !out.is_empty() {
             let safe = crate::vault::route_sharing_guard(self.0.keys.as_ref());
-            out.retain(|listing| {
-                safe.as_ref().is_ok_and(|safe| {
-                    serde_json::to_value(listing).is_ok_and(|payload| crate::vault::route_payload_is_safe(&payload, safe))
-                })
-            });
+            out.retain(|listing| safe.as_ref().is_ok_and(|safe| local_listing_is_safe(listing, safe)));
         }
         out.extend(foreign);
         out
@@ -794,6 +801,37 @@ pub async fn find(node: &Node, query: &str) -> Option<(Vec<network::NetworkRoute
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_checks_listing_content_without_matching_generated_terms() {
+        let mut signed = listing::SignedListing {
+            route_id: "route-1".into(),
+            site: "shop.example".into(),
+            content_id: "sha256:body".into(),
+            agent_id: "1".into(),
+            version: 1,
+            supersedes: None,
+            terms: listing::Terms {
+                description: "Search items".into(),
+                response: Some(json!({"items": [{"name": "string"}]})),
+                price: listing::Price::default(),
+            },
+            sig: "fixture".into(),
+        };
+        let mut listing = Listing {
+            entry_id: "entry-1".into(),
+            site: signed.site.clone(),
+            description: signed.terms.description.clone(),
+            contributor: "owner".into(),
+            fee: 0.05,
+            signed: Some(json!({"listing": &signed})),
+        };
+        let safe = |text: &str| !text.contains("USDC");
+        assert!(local_listing_is_safe(&listing, &safe));
+        signed.terms.response = Some(json!({"items": [{"USDC": "string"}]}));
+        listing.signed = Some(json!({"listing": signed}));
+        assert!(!local_listing_is_safe(&listing, &safe));
+    }
 
     /// Audit 1118 M17: a lookup tells peer-network strangers the site it asks about, so a page under a name no public
     /// registry hands out (an intranet's, a home network's, a reserved one) is never asked of them; a public site is.

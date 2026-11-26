@@ -885,18 +885,22 @@ impl Written {
         if map.len() >= WRITTEN_KEPT {
             map.clear();
         }
-        let w = std::sync::Arc::new(Written::build(value));
+        let w = std::sync::Arc::new(Written::build(value, false));
         map.insert(value.to_string(), w.clone());
         w
     }
 
     /// Checks a secret even inside longer strings, without putting it in the shared cache.
     pub fn secret(value: &str) -> Written {
-        Written { long: true, ..Written::build(value) }
+        Written::build(value, true)
     }
 
-    fn build(value: &str) -> Written {
-        let forms: Vec<(String, bool)> = if value.is_empty() { Vec::new() } else { written_forms(value).into_iter().filter(|(f, _)| !f.is_empty()).collect() };
+    fn build(value: &str, secret: bool) -> Written {
+        let forms: Vec<(String, bool)> = if value.is_empty() || (!secret && value.trim().is_empty()) {
+            Vec::new()
+        } else {
+            written_forms(value).into_iter().filter(|(f, _)| !f.is_empty()).collect()
+        };
         let mut lower: Vec<(String, bool)> = Vec::new();
         for (f, within) in &forms {
             let l = f.to_lowercase();
@@ -911,13 +915,13 @@ impl Written {
         let replace = (!forms.is_empty())
             .then(|| aho_corasick::AhoCorasick::builder().match_kind(aho_corasick::MatchKind::LeftmostLongest).build(forms.iter().map(|(f, _)| f.as_str())).ok())
             .flatten();
-        Written { forms, detect, replace, long: value.chars().count() >= WRITTEN_ANYWHERE }
+        Written { forms, detect, replace, long: secret || value.chars().count() >= WRITTEN_ANYWHERE }
     }
 
     /// The reader for `value` with no finder, as one that couldn't build reads: for tests of that path.
     #[cfg(test)]
     pub(crate) fn without_finder(value: &str) -> Written {
-        Written { detect: None, replace: None, ..Written::build(value) }
+        Written { detect: None, replace: None, ..Written::build(value, false) }
     }
 
     /// The forms, the value's own first.

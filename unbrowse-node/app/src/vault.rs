@@ -931,25 +931,22 @@ fn sharing_passwords(keys: &dyn KeyStore, logins: Vec<Login>) -> Result<Vec<unbr
     Ok(passwords)
 }
 
-pub(crate) fn route_payload_is_safe(payload: &serde_json::Value, safe: &impl Fn(&str) -> bool) -> bool {
-    fn fields(value: &serde_json::Value, dynamic_keys: bool, safe: &impl Fn(&str) -> bool) -> bool {
-        use serde_json::Value;
-        match value {
-            Value::String(text) => safe(text),
-            Value::Array(items) => items.iter().all(|item| fields(item, dynamic_keys, safe)),
-            Value::Object(object) => object.iter().all(|(key, value)| {
-                (!dynamic_keys || safe(key))
-                    && fields(value, dynamic_keys || matches!(key.as_str(), "response" | "response_shape"), safe)
-            }),
-            _ => true,
-        }
+pub(crate) fn route_payload_is_safe(payload: &serde_json::Value, dynamic_keys: bool, safe: &impl Fn(&str) -> bool) -> bool {
+    use serde_json::Value;
+    match payload {
+        Value::String(text) => safe(text),
+        Value::Array(items) => items.iter().all(|item| route_payload_is_safe(item, dynamic_keys, safe)),
+        Value::Object(object) => object.iter().all(|(key, value)| {
+            (!dynamic_keys || safe(key))
+                && route_payload_is_safe(value, dynamic_keys || matches!(key.as_str(), "response" | "response_shape"), safe)
+        }),
+        _ => true,
     }
-    fields(payload, false, safe)
 }
 
 pub(crate) fn check_route_sharing(keys: &dyn KeyStore, payload: &serde_json::Value, labels: &[&str]) -> Result<(), String> {
     let safe = route_sharing_guard(keys)?;
-    if route_payload_is_safe(payload, &safe) && labels.iter().all(|text| safe(text)) {
+    if route_payload_is_safe(payload, false, &safe) && labels.iter().all(|text| safe(text)) {
         Ok(())
     } else {
         Err("this route cannot be shared because its public data contains a vault password".into())
@@ -2016,6 +2013,13 @@ mod tests {
         let login = Login { site: "example.com".into(), account: "me".into(), kind: "derived".into(), counter: 0, created: 0, code: false, derivation: DERIVATION };
         store::write_json(&path(), &unbrowse_files::VAULT, &vec![login]).unwrap();
         keys
+    }
+
+    #[test]
+    fn sharing_matches_blank_secrets_without_masking_page_whitespace() {
+        use unbrowse_learn::trace::Written;
+        assert!(Written::secret(" ").carries("Search items"));
+        assert_eq!(Written::of(" ").replace_all("Search items", "hidden"), "Search items");
     }
 
     #[test]
