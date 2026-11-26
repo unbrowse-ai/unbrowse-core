@@ -22,6 +22,8 @@ def load(name: str) -> dict:
     return yaml.safe_load((WORKFLOWS / name).read_text())
 
 
+AUTH_MODE = "${{ vars.AGENT_AUTH == 'chatgpt' && 'chatgpt' || vars.AGENT_AUTH }}"
+
 def steps_of(doc: dict):
     """Each step with its job and the env the runner would give it, the workflow's first."""
     wf_env = doc.get("env") or {}
@@ -45,11 +47,7 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                   for path in sorted(WORKFLOWS.glob("*.yml"))
                   for job, step, _ in steps_of(yaml.safe_load(path.read_text()) or {})
                   if str(step.get("uses", "")).startswith("anthropics/claude-code-action@")]
-        # The one exception, named so it stays seen: sdk-polish's polish job may install nothing
-        # (test_sdk_polish_dependency_scripts_cannot_read_write_credentials), so it cannot install the wrapper's CLI
-        # beside its model. It runs only by hand, and stays on Claude's action until its CLI comes from another job.
-        known = ["sdk-polish.yml: job polish, step 'Run Claude Code'"]
-        self.assertEqual(around, known, "these ask Claude directly: run them through .github/scripts/agent_cli.py")
+        self.assertEqual(around, [], "every model job must run through .github/scripts/agent_cli.py")
 
     def test_every_step_that_asks_through_the_wrapper_carries_the_switch(self):
         asking = 0
@@ -64,6 +62,7 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 self.assertIn("AGENT_CLI", env, f"{where} asks the model without AGENT_CLI: the wrapper would run claude")
                 self.assertEqual(env["AGENT_CLI"], "${{ vars.AGENT_CLI }}", where)
                 self.assertIn("AGENT_MODEL", env, where)
+                self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, where)
         self.assertGreater(asking, 0, "no workflow asks through the wrapper any more; say why, not silence")
 
     def test_a_job_that_asks_installs_opencode_whatever_the_switch_says(self):
@@ -90,7 +89,12 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 if not installs:
                     missing.append(where)
                     continue
-                claude_ifs = {str(s.get("if") or "").removesuffix(" && vars.AGENT_CLI != 'opencode'") for s in claude}
+                claude_ifs = {str(s.get("if") or "").replace("vars.AGENT_AUTH != 'chatgpt' && ", "")
+                             .removesuffix(" && vars.AGENT_CLI != 'opencode'")
+                             for s in claude}
+                claude_ifs.difference_update({"vars.AGENT_AUTH != 'chatgpt'", "vars.AGENT_CLI != 'opencode'"})
+                if claude and not claude_ifs:
+                    claude_ifs.add("")
                 for step in installs:
                     cond = str(step.get("if") or "")
                     if "AGENT_CLI == 'opencode'" in cond or 'AGENT_CLI == "opencode"' in cond:
@@ -120,6 +124,25 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
         picker = next(s for s in steps if s.get("id") == "credential")
         self.assertEqual(install.get("if"), picker.get("if"))
         self.assertIn("vars.AGENT_CLI != 'opencode'", install["if"])
+
+    def test_all_model_steps_receive_only_a_step_scoped_oauth_grant(self):
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            doc = yaml.safe_load(path.read_text()) or {}
+            credentials = ("OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY")
+            for secret in credentials:
+                self.assertNotIn(secret, doc.get("env") or {}, path.name)
+            for job in (doc.get("jobs") or {}).values():
+                for secret in credentials:
+                    self.assertNotIn(secret, job.get("env") or {}, path.name)
+            for job, step, env in steps_of(doc):
+                run = str(step.get("run") or "")
+                if not ("agent_cli.py" in run.replace("agent_cli.py --which-model", "") or
+                        '"$CLAUDE_BIN"' in run and "OPENCODE_API_KEY" in (step.get("env") or {})):
+                    continue
+                self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, (path.name, job))
+                for secret in credentials:
+                    self.assertIn(f"secrets.{secret}", (step.get("env") or {}).get(secret, ""),
+                                  (path.name, job, step.get("name")))
 
     def test_every_opencode_install_is_the_cli_the_wrapper_targets(self):
         """The wrapper answers opencode 2.x's events and passes its `--archived`: a 1.x npm package rejects the flag
