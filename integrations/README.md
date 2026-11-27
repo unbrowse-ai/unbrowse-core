@@ -22,6 +22,7 @@ makes another and prints its setup once.
 | ElizaOS | [`elizaos/`](elizaos) | Plugin: a service, an action for each of the node's tools, and two providers | [README](elizaos/README.md) |
 | Apple Intelligence (Mac) | [`apple-intelligence/`](apple-intelligence) | Native macOS Swift package, `unbrowse-apple` CLI, & `UnbrowseIntents.appex`: on-device `FoundationModels` tools (macOS 26+), Touch ID approval, CoreSpotlight indexing, Focus Filters, and 1-click Shortcuts (on-device + Private Cloud Compute) | Bundled in `Unbrowse.app` on Mac, or `swift run` ([README](apple-intelligence/README.md)) |
 | Browser Extension (Chrome, Firefox, Safari) | [`browser-extension/`](browser-extension) | Plasmo cross-browser WebExtension: active-tab route badge, 1-click route learning & replay, and 1-click signed session sharing (`POST /owner/import_session`) | `npm install && npm run build:all` ([README](browser-extension/README.md)) |
+| Raycast (Commands + `@unbrowse` AI) | [`raycast/`](raycast) | Native Raycast extension: 5 launcher & menu-bar commands, 5 Raycast AI tools (`@unbrowse`) with write-route confirmation, and zero-setup `~/.unbrowse` auto-discovery | `npm install && npm run dev` ([README](raycast/README.md)) |
 
 The marketplaces live at the repository root: [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json)
 for Claude Code and [`.agents/plugins/marketplace.json`](../.agents/plugins/marketplace.json) for Codex, which reads

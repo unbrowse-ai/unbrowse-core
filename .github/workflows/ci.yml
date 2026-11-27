@@ -235,6 +235,11 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: integrations/browser-extension
         run: npm test
+      # The Raycast extension's signed-door protocol, ~/.unbrowse discovery, and loopback node client (zero-dep Node test).
+      - name: Agent plugins, the Raycast extension
+        if: ${{ !cancelled() }}
+        working-directory: integrations/raycast
+        run: npm test
       # The Claude Code plugin's hooks module (integrations/claude-code/tests): WebFetch through the node, the receipts,
       # the band with the balance and Add funds, the /unb pane, route tools and watches, in the host's theme colours. Run
       # by the locked CLI's own test kit (.github/tools/claude-cli, lifecycle scripts off) under an empty home: no

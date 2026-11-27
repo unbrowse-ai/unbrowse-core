@@ -10,6 +10,10 @@ integrations/browser-extension/build/
 integrations/browser-extension/.plasmo/
 integrations/browser-extension/node_modules/
 integrations/browser-extension/package-lock.json
+integrations/raycast/dist/
+integrations/raycast/node_modules/
+integrations/raycast/package-lock.json
+integrations/raycast/raycast-env.d.ts
 
 # walks, HARs and jars carry live cookies and tokens
 captures/
