@@ -659,6 +659,23 @@ pub fn page_function(scripts: &[(&str, &str)], producer: &Producer, header: &str
 /// The program that calls a page function on the booted page with a call's own fields (`sign(ctx)`): the registry is
 /// the global array whose `push` the page's runtime replaced, which hands its `require` to a chunk it is pushed, once.
 /// The program is the engine's, written from the route's data; the route carries none (R2.7).
+/// The value a function of the page's own script makes, run on the page `env` holds (its address, markup, answers,
+/// scripts, browser and storage), handed `ctx` as the call's fields: the one runner of a page's function, for the
+/// graph's caller and the body's alike. None when no page code runs here, or the page's code made nothing.
+pub fn call(f: &crate::graph::PageFunction, ctx: &serde_json::Value, env: &crate::generated::Environment) -> Option<String> {
+    let page = env.page_url.as_deref()?;
+    if env.scripts.is_empty() {
+        return None;
+    }
+    let program = render(f);
+    let html = env.html.clone().unwrap_or_default();
+    crate::sandbox::run_program_on_page_many(&program, std::slice::from_ref(ctx), &env.fingerprint, &env.storage, page, &html, &env.answers, &env.scripts)
+        .ok()?
+        .into_iter()
+        .next()
+        .filter(|v| !v.is_empty() && v != "undefined")
+}
+
 pub fn render(f: &crate::graph::PageFunction) -> String {
     use crate::graph::{Arg, CallField};
     let module = if !f.module.is_empty() && f.module.chars().all(|c| c.is_ascii_digit()) { f.module.clone() } else { serde_json::to_string(&f.module).unwrap_or_default() };
@@ -899,16 +916,16 @@ fn window_names(code: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod module_call_tests {
+pub(crate) mod module_call_tests {
     use super::*;
 
     /// A bundler's runtime as the page loads it: a module table, its `require`, a lazy chunk loader that appends a
     /// script, and a chunk array whose `push` the runtime replaced to register what each chunk brings.
-    const RUNTIME: &str = r#"(function(){var modules={},cache={};function req(id){if(cache[id])return cache[id].exports;var m=cache[id]={exports:{}};modules[id](m,m.exports,req);return m.exports}req.d=function(ex,defs){for(var k in defs)Object.defineProperty(ex,k,{enumerable:true,get:defs[k]})};var files={7:"https://cdn.app.example/chunk7.js"},loading={};req.e=function(id){if(loading[id])return loading[id];return loading[id]=new Promise(function(done){var s=document.createElement("script");s.src=files[id];s.onload=function(){done()};document.head.appendChild(s)})};function cb(push,data){var more=data[1];for(var k in more)modules[k]=more[k];if(data[2])data[2](req);return push(data)}var reg=self.webpackChunk_app=self.webpackChunk_app||[];reg.forEach(function(d){cb(function(){},d)});reg.push=cb.bind(null,reg.push.bind(reg))})();"#;
+    pub(crate) const RUNTIME: &str = r#"(function(){var modules={},cache={};function req(id){if(cache[id])return cache[id].exports;var m=cache[id]={exports:{}};modules[id](m,m.exports,req);return m.exports}req.d=function(ex,defs){for(var k in defs)Object.defineProperty(ex,k,{enumerable:true,get:defs[k]})};var files={7:"https://cdn.app.example/chunk7.js"},loading={};req.e=function(id){if(loading[id])return loading[id];return loading[id]=new Promise(function(done){var s=document.createElement("script");s.src=files[id];s.onload=function(){done()};document.head.appendChild(s)})};function cb(push,data){var more=data[1];for(var k in more)modules[k]=more[k];if(data[2])data[2](req);return push(data)}var reg=self.webpackChunk_app=self.webpackChunk_app||[];reg.forEach(function(d){cb(function(){},d)});reg.push=cb.bind(null,reg.push.bind(reg))})();"#;
     /// The page's client: a filter writes the header with the awaited value of an export of its own module, and that
     /// export loads the maker from a chunk on first use.
-    const MAIN: &str = r#"(self.webpackChunk_app=self.webpackChunk_app||[]).push([[1],{100(e,t,r){r.d(t,{kc:()=>a,Ay:()=>c});let i;async function s(p,m){i=i||r.e(7).then(()=>r(200));let g=await i;return g.make(p,m)}async function a(h,p,m){try{return await s((p||"").split("?")[0],m)}catch(x){return "e:"+x}}function c(){return async(t,n)=>{let i={...t};i.headers["x-sig"]=await a(t.host,t.path,t.method);return n(i)}}}}]);"#;
-    const CHUNK: &str = r#"(self.webpackChunk_app=self.webpackChunk_app||[]).push([[7],{200(e,t,r){r.d(t,{make:()=>function(p,m){return "sig:"+p+":"+m}})}}]);"#;
+    pub(crate) const MAIN: &str = r#"(self.webpackChunk_app=self.webpackChunk_app||[]).push([[1],{100(e,t,r){r.d(t,{kc:()=>a,Ay:()=>c});let i;async function s(p,m){i=i||r.e(7).then(()=>r(200));let g=await i;return g.make(p,m)}async function a(h,p,m){try{return await s((p||"").split("?")[0],m)}catch(x){return "e:"+x}}function c(){return async(t,n)=>{let i={...t};i.headers["x-sig"]=await a(t.host,t.path,t.method);return n(i)}}}}]);"#;
+    pub(crate) const CHUNK: &str = r#"(self.webpackChunk_app=self.webpackChunk_app||[]).push([[7],{200(e,t,r){r.d(t,{make:()=>function(p,m){return "sig:"+p+":"+m}})}}]);"#;
 
     /// A value written as the awaited answer of a module's own export (`h["x-sig"] = await a(t.host, t.path,
     /// t.method)`) is made by calling that export through the page's module registry with the call's own host, path

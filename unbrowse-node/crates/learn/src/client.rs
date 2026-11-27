@@ -3244,20 +3244,22 @@ impl Runner {
             // makes goes in that value's place; the site's answer judges it, and a refusal is the recall's, then the
             // browser's (`replay`).
             if let Some(step) = self.steps.get(&req.exchange) {
-                let owned: Vec<(String, String)> = bundle.iter().map(|(u, b)| (u.clone(), b.clone())).collect();
                 let jar: Vec<(String, String)> = page_cookies.split(';').filter_map(|c| c.trim().split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
                 let ctx = crate::generated::context_of(&req.method, req.url.as_str(), req.text(), &jar, &req.headers);
+                let on_this_page = crate::generated::Environment {
+                    fingerprint: fingerprint.clone(),
+                    storage: storage.clone(),
+                    page_url: Some(page.clone()),
+                    html: Some(html.clone()),
+                    answers: answers.clone(),
+                    scripts: bundle.iter().map(|(u, b)| (u.clone(), b.clone())).collect(),
+                };
                 let made: Vec<(String, String)> = step
                     .page_producers
                     .iter()
                     .filter_map(|p| {
                         let (Loc::Header(name), Some(function)) = (&p.loc, p.function.as_ref()) else { return None };
-                        let program = &crate::slice::render(function);
-                        let value = crate::sandbox::run_program_on_page_many(program, std::slice::from_ref(&ctx), &fingerprint, &storage, &page, &html, &answers, &owned)
-                            .ok()?
-                            .into_iter()
-                            .next()
-                            .filter(|v| !v.is_empty() && v != "undefined")?;
+                        let value = crate::slice::call(function, &ctx, &on_this_page)?;
                         eprintln!("   [sign] {} {}: the page's own function made {name}", req.method, req.url.path());
                         Some((name.clone(), value))
                     })
