@@ -537,7 +537,7 @@ export type OwnerNodes = {
 export type OwnerReach = "watching" | "can_open" | "off";
 export type PageAnswer = {
   url: string;
-  how: "called" | "learned" | "network" | "browse" | "error" | "working";
+  how: "called" | "learned" | "network" | "browse" | "error" | "working" | "nothing" | "elsewhere";
   ms: number;
   ok: boolean;
   route_id?: string;

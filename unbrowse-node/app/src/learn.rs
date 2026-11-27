@@ -5565,7 +5565,14 @@ fn still_asked(page: &str) -> Vec<String> {
 /// that stands takes the old one's place (`store::retire_route_for`, as `verify_learned` does); the old route is never
 /// edited. A learn that lands on the same call writes it under its id, as learning a call again does. Err: why it was
 /// not learned again, and nothing changed.
-pub(crate) fn learned_again(route: &Route, values: &HashMap<String, String>, who: &str, node: Option<&crate::Node>) -> Result<Route, String> {
+#[cfg(test)]
+fn learned_again(route: &Route, values: &HashMap<String, String>, who: &str, node: Option<&crate::Node>) -> Result<Route, String> {
+    learned_again_with_browser(route, values, who, node, &mut false)
+}
+
+pub(crate) fn learned_again_with_browser(
+    route: &Route, values: &HashMap<String, String>, who: &str, node: Option<&crate::Node>, browser_used: &mut bool,
+) -> Result<Route, String> {
     let plan = route.body.as_ref().and_then(|b| b.plan.as_ref()).ok_or("the route carries no plan")?;
     // A learn walks the page twice and asks the site several times more: on a site that says it has few asks left,
     // those are the caller's.
@@ -5582,6 +5589,7 @@ pub(crate) fn learned_again(route: &Route, values: &HashMap<String, String>, who
         return Err(format!("its page still asks {name}, which the call does not give"));
     }
     eprintln!("   [call] {} is learned again from its plan: {page}, for {:?}", route.id, plan.goal);
+    *browser_used = true;
     #[cfg(test)]
     let learned = not_learning_again(|| match LEARNER.with(|l| l.borrow().clone()) {
         Some(learner) => learner(&page, &plan.goal),
@@ -11500,6 +11508,21 @@ mod tests {
         let retired = store::load_retired(&old.id).expect("the old route is retired");
         assert_eq!((serde_json::to_value(&retired.graph).unwrap(), retired.body.clone()), (serde_json::to_value(&old.graph).unwrap(), old.body.clone()), "retired as it was learned");
         assert_eq!(store::took_the_place_of(&old.id).map(|r| r.id), Some(new));
+    }
+
+    #[test]
+    fn a_failed_relearn_keeps_browser_evidence_on_the_call() {
+        let _old = crate::learn::own_asks::as_the_old_node();
+        store::scratch_home("failed-relearn-browser");
+        let (base, _) = a_site_on_this_machine(a_shop_whose_search_moved);
+        let route = learned_by_example_on(&base, "/api/search");
+        let values = HashMap::from([("q".to_string(), "green chair".to_string())]);
+        let called = learning_again_by(|_, _| Err("the walk found no route".into()), || {
+            crate::run::call(&route.id, &values, "You")
+        }).unwrap();
+        assert!(!called.ok && called.learned_again.is_none());
+        assert!(called.fell_back.iter().any(|note| note.contains("the walk found no route")));
+        assert!(called.browser);
     }
 
     /// A wall, a door's refusal or a site out of asks is no drift: the call fails and says what the site said, and

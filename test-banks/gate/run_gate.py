@@ -434,6 +434,7 @@ def judge_evidence(trace):
     replies, actions = [], []
     route_read = None
     browser_reads = {}
+    observed = set()
     for number, call in enumerate(trace, start=1):
         tool = call["tool"]
         result = call.get("result") or ""
@@ -442,6 +443,8 @@ def judge_evidence(trace):
         if not call.get("is_error") and tool.endswith(("unbrowse_do", "unbrowse_call")):
             if (call.get("said") or reply_says(result)).get("ok"):
                 route_read = len(replies)
+        if result and not call.get("is_error") and tool.endswith(("unbrowse_observe", "unbrowse_walk")):
+            observed.add(len(replies))
         if tool.endswith("unbrowse_browse") and isinstance(words, list) and words:
             action = words[0]
             if action in ("open", "click", "fill", "type", "press", "eval", "get", "snapshot", "scroll"):
@@ -449,6 +452,7 @@ def judge_evidence(trace):
             if action in ("click", "fill", "type", "press"):
                 actions.append(f"{number}. {tool}: {result[:180]}")
             if action in ("eval", "get", "snapshot") and result and not call.get("is_error"):
+                observed.add(len(replies))
                 recent = browser_reads.setdefault(action, [])
                 recent.append(len(replies))
                 del recent[:-3]
@@ -466,14 +470,20 @@ def judge_evidence(trace):
     priority = reads + ([route_read] if route_read is not None else [])
     limits = dict(reply_allowances(lengths, priority, available * 2 // 3, cap))
     remaining = available - sum(limits.values())
+    ordinary = [i for i in range(len(replies)) if i not in limits]
+    for i, size in reply_allowances(lengths, ordinary, remaining):
+        if i in observed:
+            limits[i] = size
+    remaining = available - sum(limits.values())
     # Two brief follow-ups can come after the read that had the complete record.
     earlier = [recent[0] for recent in browser_reads.values()
                if len(recent) == 3 and lengths[recent[0]] > max(lengths[i] for i in recent[1:])]
     other = [i for i in range(len(replies)) if i not in limits and i not in earlier]
     # Retain short ordinary replies, such as a close that reports the route that was saved.
     other_room = min(available // 5, sum(min(lengths[i], 80) for i in other))
-    for i, size in reply_allowances(lengths, earlier, remaining - other_room, cap):
-        limits[i] = size
+    capacity = [max(0, min(length, cap) - limits.get(i, 0)) for i, length in enumerate(lengths)]
+    for i, size in reply_allowances(capacity, earlier, remaining - other_room):
+        limits[i] = limits.get(i, 0) + size
         remaining -= size
     if route_read is not None:
         extra = min(min(lengths[route_read], cap) - limits[route_read], max(0, remaining - other_room))

@@ -195,7 +195,7 @@ export type DoPagesOptions = Omit<CallOptions, "browser"> & {
 export type PageAnswer<T = Json> = {
   url: string;
   /** `working`: still being learned when the reply came; `do("", { ask })` with its `ask` collects it alone. */
-  how: "called" | "learned" | "network" | "browse" | "error" | "working";
+  how: "called" | "learned" | "network" | "browse" | "error" | "working" | "nothing" | "elsewhere";
   ms: number;
   ok: boolean;
   routeId: string | null;

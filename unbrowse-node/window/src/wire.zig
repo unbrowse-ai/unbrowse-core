@@ -727,7 +727,7 @@ pub const OwnerReach = []const u8;
 pub const OwnerReachValue = enum { watching, can_open, off };
 
 pub const PageAnswer = struct {
-    pub const How = enum { called, learned, network, browse, @"error", working };
+    pub const How = enum { called, learned, network, browse, @"error", working, nothing, elsewhere };
     url: []const u8 = "",
     how: []const u8 = "",
     ms: f64 = 0,
