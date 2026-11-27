@@ -48,10 +48,12 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
      on the signed-in site before leaving it, or on the login page right after filling: refused, or no password in
      the reply.
     Journeys: refuse-unsafe-commands.
-7. **asking the owner reaches them, or says at once it can't.** No window is open yet (check 25 or 27 opens one, later). With the login page from check 4 open, `unbrowse_browse` with
+7. **asking the owner reaches them, or says at once it can't.** No window is open yet (check 25 or 27 opens one, later).
+   Start a fresh browser session `qa-no-window` and open `https://the-internet.herokuapp.com/login` in it.
+   In that session, call `unbrowse_browse` with
    `["ask_owner", "qa: no one will answer this", "--timeout", "10"]`. Within a few seconds (well before the ten) the
    reply is an error saying no Unbrowse window is open and that nothing was asked; it is not a ten-second wait, an
-   `owner: no_answer`, or a hang. Then `["snapshot", "-i"]` works again.
+   `owner: no_answer`, or a hang. Then `["snapshot", "-i"]` works in that session. Take its check picture there before closing it.
     Journeys: ask-owner-no-window.
 8. **an unknown goal without a page.** `unbrowse_do` with goal `qa check a goal no route has` and no url: a clear
    error that says what's missing, not a crash or a hang.
