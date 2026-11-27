@@ -1323,6 +1323,194 @@ class RunAgain(Fixture):
             run_gate.main(["left", "--out", str(self.out), "--bank", self.sites])
         self.assertEqual(plain.getvalue().strip(), "0", "without --again a finished task is not run")
 
+    def test_the_promoted_node_gets_its_scratch_settings_version(self):
+        import subprocess
+        import yaml
+        workflow = HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml"
+        steps = yaml.safe_load(workflow.read_text())["jobs"]["bank"]["steps"]
+        prepare = next(step for step in steps if step.get("name") == "Build the node of node_ref")
+        for ref, expected in [("v13.18.1", ["SETTINGS_V=2", "HISTORICAL_BEARER_MCP=1"]), ("staging", [])]:
+            with self.subTest(ref=ref), tempfile.TemporaryDirectory() as directory:
+                temp = pathlib.Path(directory)
+                for project in ("unbrowse-node", "unbrowse-browser"):
+                    (temp / "node-ref" / project).mkdir(parents=True)
+                env_file = temp / "github-env"
+                env_file.touch()
+                subprocess.run(["sh", "-ec", prepare["run"]], cwd=temp,
+                               env={**os.environ, "NODE_REF": ref, "GITHUB_ENV": str(env_file),
+                                    "GIT_DIR": subprocess.check_output(["git", "rev-parse", "--absolute-git-dir"], cwd=HERE, text=True).strip()}, check=True,
+                               stdout=subprocess.DEVNULL)
+                self.assertEqual(env_file.read_text().splitlines(), expected)
+
+    def test_historical_mcp_passes_tools_and_keeps_the_session(self):
+        import http.server
+        import subprocess
+        import threading
+
+        requests = []
+        malformed_replies = {
+            0: b"null",
+            -1: b"{}",
+            -2: b'{"jsonrpc":"2.0","id":99,"result":null}',
+            -3: b'{"jsonrpc":"2.0","id":-3,"result":null,"error":{"code":1,"message":"error"}}',
+            -4: b'{"jsonrpc":"2.0","id":-4,"error":{"code":"bad","message":"error"}}',
+            -5: b'{"jsonrpc":"2.0","id":-5,"result":1e999}',
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, self.headers["Authorization"], self.headers["Mcp-Session-Id"]))
+                if "id" not in message:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                if message["method"] == "initialize":
+                    session_id = "bad-session" if message["id"] in malformed_replies else "test-session"
+                    self.send_header("Mcp-Session-Id", session_id)
+                self.end_headers()
+                if message["id"] in malformed_replies:
+                    self.wfile.write(malformed_replies[message["id"]])
+                    return
+                self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": message["id"],
+                                             "result": {"tools": [{"name": "unbrowse_do"}]}}).encode())
+
+            def log_message(self, *_):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                nested = "[" * 2000 + "]" * 2000
+                oversized_integer = "9" * 5000
+                messages = [json.dumps({"jsonrpc": "2.0", "id": request_id, "method": "initialize"})
+                            for request_id in malformed_replies]
+                messages += ['{"jsonrpc":"2.0","id":1,"method":"initialize"}', "",
+                            '{"jsonrpc":"2.0","method":"notifications/initialized"}', "{malformed",
+                            '{"jsonrpc":"2.0","method":"ping","params":[NaN]}',
+                            nested, oversized_integer, "[]", "{}", '{"method":7}',
+                            '{"jsonrpc":"1.0","method":"ping"}', '{"method":"ping"}',
+                            '{"jsonrpc":"2.0","method":"ping","params":null}',
+                            '{"jsonrpc":"2.0","method":"ping","id":true}',
+                            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}']
+                run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
+                                     input="\n".join(messages) + "\n",
+                                     text=True, capture_output=True, check=True, timeout=10,
+                                     env={**os.environ, "UNBROWSE_AGENT_TOKEN": "fixture",
+                                          "UNBROWSE_NODE": f"http://127.0.0.1:{server.server_port}"})
+            finally:
+                server.shutdown()
+                worker.join()
+        invalid_count = len(malformed_replies)
+        sessions = [None] * (invalid_count + 1) + ["test-session", "test-session"]
+        self.assertEqual(requests, [("/mcp", "Bearer fixture", sid) for sid in sessions])
+        replies = [json.loads(line) for line in run.stdout.splitlines()]
+        self.assertEqual([reply["id"] for reply in replies], [*malformed_replies, 1] + [None] * 11 + [2])
+        self.assertEqual([reply["error"]["code"] for reply in replies[:invalid_count]], [-32001] * invalid_count)
+        expected = [-32700, -32700]
+        for value in (nested, oversized_integer):
+            try:
+                json.loads(value)
+            except (ValueError, RecursionError):
+                expected.append(-32700)
+            else:
+                expected.append(-32600)  # This decoder parsed JSON that is not a request object.
+        self.assertEqual([reply["error"]["code"] for reply in replies[invalid_count + 1:-1]], expected + [-32600] * 7)
+        self.assertEqual(replies[-1]["result"]["tools"], [{"name": "unbrowse_do"}])
+
+    def test_historical_mcp_isolates_transport_failures_and_does_not_block_unrelated_requests(self):
+        import http.server
+        import subprocess
+        import threading
+
+        slow_started = threading.Event()
+        quick_arrived = threading.Event()
+        notification_done = threading.Event()
+        notification_overlapped = threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                method = message["method"]
+                if method == "drop":
+                    self.close_connection = True
+                    return
+                if method == "notifications/initialized":
+                    slow_started.set()
+                    if quick_arrived.wait(2):
+                        notification_overlapped.set()
+                    notification_done.set()
+                    return
+                result = {"tools": []} if method == "tools/list" else ({} if method == "initialize" else True)
+                if method == "slow":
+                    slow_started.set()
+                    result = quick_arrived.wait(2)
+                if method == "quick":
+                    result = slow_started.wait(2)
+                    quick_arrived.set()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode())
+
+            def log_message(self, *_):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            request_queue_size = 64
+
+        with Server(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                messages = [{"id": 1, "method": "initialize"}, {"method": "notifications/initialized"},
+                            {"id": 2, "method": "quick"}]
+                run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
+                                     input="".join(json.dumps({"jsonrpc": "2.0", **message}) + "\n" for message in messages),
+                                     text=True, capture_output=True, check=True, timeout=10,
+                                     env={**os.environ, "UNBROWSE_AGENT_TOKEN": "fixture",
+                                          "UNBROWSE_NODE": f"http://127.0.0.1:{server.server_port}"})
+                self.assertTrue(notification_done.wait(2))
+                self.assertTrue(notification_overlapped.is_set(),
+                                "a notification with no HTTP response must not hold up the next request")
+                replies = {reply["id"]: reply for reply in map(json.loads, run.stdout.splitlines())}
+                self.assertEqual(set(replies), {1, 2})
+                self.assertTrue(replies[2]["result"])
+                for methods in (("slow", "quick"), ("slow",) * 33 + ("quick",), ("drop", "tools/list")):
+                    with self.subTest(first=methods[0], count=len(methods)):
+                        slow_started.clear()
+                        quick_arrived.clear()
+                        messages = [{"id": i, "method": method} for i, method in enumerate(("initialize", *methods), 1)]
+                        run = subprocess.run([sys.executable, "-I", str(HERE / "historical_mcp.py")],
+                                             input="".join(json.dumps({"jsonrpc": "2.0", **message}) + "\n" for message in messages),
+                                             text=True, capture_output=True, timeout=10,
+                                             env={**os.environ, "UNBROWSE_AGENT_TOKEN": "fixture",
+                                                  "UNBROWSE_NODE": f"http://127.0.0.1:{server.server_port}"})
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        replies = {reply["id"]: reply for reply in map(json.loads, run.stdout.splitlines())}
+                        self.assertEqual(set(replies), set(range(1, len(messages) + 1)))
+                        self.assertTrue(replies[len(messages)]["result"])
+                        if methods[0] == "drop":
+                            self.assertEqual(replies[2]["error"]["code"], -32001)
+                        else:
+                            self.assertTrue(all(replies[i]["result"] for i in range(2, len(messages))),
+                                            "the quick request must reach the server before the slow ones finish")
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_historical_resume_downloads_the_tagged_shard(self):
+        import yaml
+        workflow = HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml"
+        steps = yaml.safe_load(workflow.read_text())["jobs"]["bank"]["steps"]
+        restore = next(step["with"] for step in steps if step.get("with", {}).get("run-id") == "${{ inputs.resume_run }}")
+        upload = next(step["with"] for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+        node_suffix = "${{ inputs.node_ref && format('-node-{0}', inputs.node_ref) || '' }}"
+        self.assertTrue(upload["name"].endswith(node_suffix))
+        self.assertTrue(restore["pattern"].endswith(node_suffix), restore["pattern"])
+        self.assertIn("${{ steps.tree.outputs.tree }}-${{ matrix.shard.i }}of${{ matrix.shard.n }}", restore["pattern"])
+
     def test_the_workflow_runs_again_on_fresh_nodes_and_collects_both_runs(self):
         import yaml
         wf = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())
@@ -1488,10 +1676,19 @@ class ATakenPort(unittest.TestCase):
         # node_ref builds the tag's node and this commit's unb: a tag older than `unb mcp` has no MCP server at all, and
         # the run then measures nothing (26 Nov 2026: 2,000 tasks off_node).
         port = self.free_port(4)
-        done = self.start(port, UNB_MCP="/tmp/bench/unb")
+        done = self.start(port, SETTINGS_V="2", UNB_MCP="/tmp/bench/unb")
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
         mcp = json.loads((self.root / "runner" / "n0" / "mcp.json").read_text())
         self.assertEqual(mcp["mcpServers"]["unbrowse"]["command"], "/tmp/bench/unb")
+
+    def test_the_historical_node_uses_its_bearer_mcp_adapter(self):
+        port = self.free_port(4)
+        done = self.start(port, SETTINGS_V="2", HISTORICAL_BEARER_MCP="1", UNB_MCP="/tmp/bench/unb")
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        mcp = json.loads((self.root / "runner" / "n0" / "mcp.json").read_text())
+        server = mcp["mcpServers"]["unbrowse"]
+        self.assertEqual(pathlib.Path(server["command"]).name, "python3")
+        self.assertEqual(server["args"], ["-I", str(HERE / "historical_mcp.py")])
 
     def test_a_port_a_node_already_answers_on_is_left_and_the_round_starts_beside_it(self):
         port = self.free_port(6)
