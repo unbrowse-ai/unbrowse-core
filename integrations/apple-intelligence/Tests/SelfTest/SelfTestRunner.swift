@@ -36,6 +36,7 @@ final class FakeSignedNode: @unchecked Sendable {
     var respondWithRedirect = false
     var tamperReplySignature = false
     var stillWorkingRemaining = 0
+    var ownerSettings: [String: Any] = ["paused": false, "share_routes": "used", "max_fetch_usdc": 0.05]
 
     init(token: String) throws {
         self.token = token
@@ -188,10 +189,17 @@ final class FakeSignedNode: @unchecked Sendable {
             respBody = Data(#"{"agent":"first","node":"127.0.0.1","browser":"present"}"#.utf8)
         } else if method == "GET", target.hasPrefix("/v1/routes") && !target.contains("/inspect") {
             status = 200
-            respBody = Data(#"{"routes":[{"id":"rt_hn_1","site":"news.ycombinator.com","what":"Search HN stories","method":"GET","path":"/api/v1/search","remote":false}]}"#.utf8)
+            if target.contains("q=") {
+                respBody = Data(#"{"routes":[{"id":"rt_hn_1","site":"news.ycombinator.com","what":"Search HN stories","method":"GET","path":"/api/v1/search","write":false,"remote":false}]}"#.utf8)
+            } else {
+                respBody = Data(#"{"routes":[{"id":"rt_hn_1","site":"news.ycombinator.com","what":"Search HN stories","method":"GET","path":"/api/v1/search","write":false,"remote":false},{"id":"rt_write_1","site":"example.com","what":"Post item","method":"POST","path":"/api/post","write":true,"remote":false}]}"#.utf8)
+            }
         } else if method == "GET", target == "/v1/routes/rt_hn_1/inspect" {
             status = 200
             respBody = Data(#"{"id":"rt_hn_1","inputs":[{"name":"q","kind":"text"}]}"#.utf8)
+        } else if method == "GET", target == "/v1/routes/rt_write_1/inspect" {
+            status = 200
+            respBody = Data(#"{"route":{"id":"rt_write_1","method":"POST"}}"#.utf8)
         } else if method == "POST", target == "/v1/do" {
             status = 200
             lock.lock()
@@ -216,7 +224,20 @@ final class FakeSignedNode: @unchecked Sendable {
             respBody = Data(#"{"logins":[{"ref":"vault:login:example.com:main"}]}"#.utf8)
         } else if method == "POST", target == "/owner/settings" {
             status = 200
-            respBody = Data(#"{"paused":false,"share_routes":"used","max_fetch_usdc":0.05}"#.utf8)
+            lock.lock()
+            let snapshot = ownerSettings
+            lock.unlock()
+            respBody = (try? JSONSerialization.data(withJSONObject: snapshot)) ?? Data("{}".utf8)
+        } else if method == "POST", target == "/owner/save_settings" {
+            if let parsed = try? JSONSerialization.jsonObject(with: Data(bodyData)) as? [String: Any],
+               let next = parsed["settings"] as? [String: Any]
+            {
+                lock.lock()
+                ownerSettings = next
+                lock.unlock()
+            }
+            status = 200
+            respBody = Data(#"{"ok":true}"#.utf8)
         } else {
             status = 404
             respBody = Data(#"{"error":"not found"}"#.utf8)
@@ -564,6 +585,23 @@ struct SelfTestRunner {
         let owner = UnbrowseOwnerClient(nodeURL: fake.baseURL, unbrowseHome: tempHome)
         let settings = try await owner.settings()
         try assertEqual(settings["share_routes"] as? String ?? "", "used")
+
+        // Entering Focus applies pause, sharing off, and fee cap via save_settings (never /owner/set_max_fetch).
+        #if canImport(AppIntents)
+        try await UnbrowseFocusStateStore.apply(owner: owner, pauseNode: true, keepPrivate: true, maxFetchUsdc: 0.0)
+        try assertTrue(!fake.seenRequests.contains(where: { $0.target == "/owner/set_max_fetch" }), "must never call nonexistent /owner/set_max_fetch")
+        let duringFocus = try await owner.settings()
+        try assertEqual(duringFocus["paused"] as? Bool ?? false, true)
+        try assertEqual(duringFocus["share_routes"] as? String ?? "", "off")
+        try assertEqual(duringFocus["max_fetch_usdc"] as? Double ?? -1, 0.0)
+
+        // Leaving Focus (all toggles off / nil) restores the pre-Focus baseline.
+        try await UnbrowseFocusStateStore.apply(owner: owner, pauseNode: false, keepPrivate: false, maxFetchUsdc: nil)
+        let afterFocus = try await owner.settings()
+        try assertEqual(afterFocus["paused"] as? Bool ?? true, false)
+        try assertEqual(afterFocus["share_routes"] as? String ?? "", "used")
+        try assertEqual(afterFocus["max_fetch_usdc"] as? Double ?? -1, 0.05)
+        #endif
     }
 
     static func testClientSignsAndResolvesGrant() async throws {
@@ -586,6 +624,10 @@ struct SelfTestRunner {
         try assertEqual(routes.count, 1)
         try assertEqual(routes[0].id, "rt_hn_1")
         try assertEqual(routes[0].site, "news.ycombinator.com")
+
+        // routeIsWrite must recognize write routes from `/v1/routes` listing even when `/inspect` omits `write`.
+        try assertTrue(await client.routeIsWrite(id: "rt_write_1"), "expected rt_write_1 to be recognized as write")
+        try assertTrue(!(await client.routeIsWrite(id: "rt_hn_1")), "expected rt_hn_1 to be recognized as read-only")
 
         // Literal `+` in search queries must be percent-encoded as `%2B` so form decoders don't turn `C++` into `C  `.
         _ = try await client.search(query: "C++")

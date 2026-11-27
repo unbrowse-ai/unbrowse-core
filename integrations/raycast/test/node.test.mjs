@@ -179,25 +179,27 @@ test("RaycastNodeClient signs requests, encodes '+' as %2B, collects still_worki
         res.end(text);
       };
 
-      if (url.startsWith("/v1/routes?")) {
-        lastSearchUrl = url;
+      if (url === "/v1/routes" || url.startsWith("/v1/routes?")) {
+        if (url.startsWith("/v1/routes?")) lastSearchUrl = url;
         return sendSigned(200, {
           routes: [
             { id: "rt_local", site: "hn.algolia.com", what: "Search HN", method: "GET", write: false },
+            { id: "rt_write", site: "example.com", what: "Post comment", method: "POST", write: true },
             { id: "rt_net", listed_as: { site: "docs.rs", what: "Search crates" } },
           ],
         });
       }
 
-      if (url === "/v1/routes/rt_write") {
+      if (url === "/v1/routes/rt_write/inspect") {
+        // Real node's do_inspect omits `write` and puts it on `/v1/routes` listing.
         return sendSigned(200, {
-          route: { id: "rt_write", site: "example.com", what: "Post comment", write: true, also_sends: ["notify"] },
+          route: { id: "rt_write", site: "example.com", what: "Post comment", method: "POST" },
         });
       }
 
-      if (url === "/v1/routes/rt_local") {
+      if (url === "/v1/routes/rt_local/inspect") {
         return sendSigned(200, {
-          route: { id: "rt_local", site: "hn.algolia.com", what: "Search HN", write: false },
+          route: { id: "rt_local", site: "hn.algolia.com", what: "Search HN", method: "GET" },
         });
       }
 
@@ -252,11 +254,13 @@ test("RaycastNodeClient signs requests, encodes '+' as %2B, collects still_worki
     assert.equal(encodeQueryValue("C++"), "C%2B%2B");
     const routes = await client.searchRoutes("C++");
     assert.equal(lastSearchUrl, "/v1/routes?q=C%2B%2B");
-    assert.equal(routes.length, 2);
-    assert.equal(routes[1].remote, true);
-    assert.equal(routes[1].site, "docs.rs");
-    assert.equal(routes[1].what, "Search crates");
+    assert.equal(routes.length, 3);
+    assert.equal(routes[2].remote, true);
+    assert.equal(routes[2].site, "docs.rs");
+    assert.equal(routes[2].what, "Search crates");
 
+    const inspected = await client.inspectRoute("rt_local");
+    assert.equal(inspected.site, "hn.algolia.com");
     assert.equal(await client.routeIsWrite("rt_write"), true);
     assert.equal(await client.routeIsWrite("rt_local"), false);
 

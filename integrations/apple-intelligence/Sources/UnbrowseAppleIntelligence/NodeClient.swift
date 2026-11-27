@@ -282,14 +282,29 @@ public final class UnbrowseNodeClient: Sendable {
         return try await request(method: "GET", path: "/v1/routes/\(encoded)/inspect")
     }
 
-    /// Returns true if inspecting `id` reports `"write": true` (a state-changing route).
+    /// Returns true if `id` is a write route (checking `/v1/routes` listing where the node
+    /// exposes `"write": true`, as well as `/v1/routes/{id}/inspect` for `write` or `also_sends`).
     public func routeIsWrite(id: String) async -> Bool {
+        if let data = try? await search(query: ""),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let list = obj["routes"] as? [[String: Any]]
+        {
+            for item in list {
+                let candidate = (item["id"] as? String) ?? (item["route_id"] as? String)
+                if candidate == id, (item["write"] as? Bool) == true {
+                    return true
+                }
+            }
+        }
         guard let data = try? await inspectRoute(id: id),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
             return false
         }
-        return (obj["write"] as? Bool) == true
+        if (obj["write"] as? Bool) == true { return true }
+        if let route = obj["route"] as? [String: Any], (route["write"] as? Bool) == true { return true }
+        if let alsoSends = obj["also_sends"] as? [Any], !alsoSends.isEmpty { return true }
+        return false
     }
 
     /// Runs `GET /v1/logins` (`unbrowse_logins`).

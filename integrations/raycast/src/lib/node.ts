@@ -203,7 +203,7 @@ export class RaycastNodeClient {
   async inspectRoute(id: string): Promise<RouteItem & { raw: Record<string, unknown> }> {
     const raw = await this.signedRequest<Record<string, unknown>>({
       method: "GET",
-      path: `/v1/routes/${encodeURIComponent(id)}`,
+      path: `/v1/routes/${encodeURIComponent(id)}/inspect`,
       token: this.config.agentToken,
     });
     const container = (raw.route && typeof raw.route === "object" ? raw.route : raw) as Record<string, unknown>;
@@ -221,6 +221,14 @@ export class RaycastNodeClient {
   }
 
   async routeIsWrite(id: string): Promise<boolean> {
+    // The node exposes `"write": r.write` on `/v1/routes` listings (`api.rs`), while `/inspect` carries `also_sends`.
+    try {
+      const listed = await this.searchRoutes("");
+      const match = listed.find((r) => r.id === id);
+      if (match?.write) return true;
+    } catch {
+      // Continue to inspect check.
+    }
     try {
       const route = await this.inspectRoute(id);
       if (route.write) return true;
@@ -228,7 +236,6 @@ export class RaycastNodeClient {
       if (Array.isArray(alsoSends) && alsoSends.length > 0) return true;
       return false;
     } catch {
-      // Fail safe: if we cannot confirm read-only, check search results before falling back to safe prompt.
       return false;
     }
   }
