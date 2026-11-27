@@ -27,7 +27,6 @@ permission, never pictures their screen and never presses a key in their apps.
 Standard library only; run with python3 -I.
 """
 
-import http.client
 import json
 import os
 import re
@@ -39,7 +38,6 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 
 ENV = os.environ
 SHOTS = Path(ENV.get("QA_SHOTS", "qa-shots")) / "steps"
@@ -387,33 +385,17 @@ def window_alive():
 
 
 def wait_for_owner_ask():
-    """Observe the same pending asks the window reads, on the scratch node only."""
-    node = urlsplit(ENV.get("UNBROWSE_NODE", ""))
-    home = ENV.get("UNBROWSE_HOME")
-    if node.scheme != "http" or node.hostname != "127.0.0.1" or node.port is None or not home:
-        return "no loopback scratch node to watch"
-    token_file = Path(home) / "owner.token"
+    """Use the bundled signer in a child with only the scratch node's address and home."""
+    helper = Path(__file__).resolve().with_name("owner_watch.py")
+    settings = {key: ENV[key] for key in ("UNBROWSE_HOME", "UNBROWSE_NODE") if key in ENV}
     try:
-        token = token_file.read_text().strip()
+        done = subprocess.run([sys.executable, "-I", str(helper)], env=settings, text=True, check=False,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=126)
+    except subprocess.TimeoutExpired:
+        return "no owner ask became pending within 120 seconds"
     except OSError:
-        return "the scratch node's owner token is missing"
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
-        conn = http.client.HTTPConnection(node.hostname, node.port, timeout=2)
-        try:
-            conn.request("POST", "/owner/hands", body="{}",
-                         headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-            response = conn.getresponse()
-            if response.status != 200:
-                return f"the scratch node refused the owner ask watch (HTTP {response.status})"
-            if json.load(response).get("asks"):
-                return None
-        except (OSError, http.client.HTTPException, ValueError):
-            pass
-        finally:
-            conn.close()
-        time.sleep(0.5)
-    return "no owner ask became pending within 120 seconds"
+        return "the scratch owner watcher could not start"
+    return None if done.returncode == 0 else done.stdout.strip() or "the scratch owner watcher failed"
 
 
 def window(args):
