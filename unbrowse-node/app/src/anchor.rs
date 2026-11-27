@@ -286,6 +286,7 @@ pub async fn advance(chain_id: u64) -> Result<Followed, String> {
         return Err(why);
     }
     let mut second_head = None;
+    crate::rpc::vouch_default_witness().await;
     let witness = match crate::rpc::second_url()? {
         // A second that is plainly the first under another name (one domain, or one address: `rpc::independent`) is
         // no witness, whether the owner named it or the network gave it: one server agreeing with itself proves nothing.

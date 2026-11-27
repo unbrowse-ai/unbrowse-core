@@ -820,6 +820,7 @@ impl Chain {
         // sign beside it.
         store::hold_for_process(&dir())?;
         let l = check_or_public(l).await?;
+        crate::rpc::vouch_default_witness().await;
         let file = network_file(l.net)?;
         // Told once at the start, not only when a write is held back: what one RPC alone holds back.
         if let (state @ ("missing" | "misnamed"), Some(held)) = crate::rpc::second_rpc_state() {
