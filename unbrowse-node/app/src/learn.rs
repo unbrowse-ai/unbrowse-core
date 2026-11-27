@@ -9972,6 +9972,43 @@ mod tests {
         assert_eq!(trace.exchanges[i].url.query_pairs().find(|(k, _)| k == "opname").map(|(_, v)| v.to_string()).as_deref(), Some("RestaurantsAvailability"), "the availability call, not the suggestions: {reasons:?}");
     }
 
+    /// Regression, 2026-11-27 (an agent on the Deck asked OpenTable for "list available booking times for an OpenTable
+    /// restaurant on a date for a party size" and got the profile page back, ok: true, its experiences and photos and
+    /// no time). The walk held `RestaurantsAvailability`, the best-scored call, and turned it down: "its answer holds no
+    /// date". The goal's "on a date" says which day to ask about, not a date to give back; read as a field with a date's
+    /// look, it was a shape the slots (minutes from the asked time) never show, and the page, whose experiences carry a
+    /// `startDate`, held it. A word the goal asks with is not a word it asks for.
+    #[test]
+    fn the_words_a_goal_asks_with_are_not_fields_it_asks_for() {
+        let url = "https://book.example/restaurant/profile/1414?dateTime=2026-11-28T19%3A00%3A00&covers=2";
+        let state = serde_json::json!({ "restaurantProfile": { "restaurant": { "restaurantId": 1414, "name": "Ozumo", "experiences": (0..6).map(|i| serde_json::json!({
+            "experienceId": 860200 + i, "name": format!("Experience {i}"), "restaurantId": 1414,
+            "schedule": { "startDate": "2026-12-31", "endDate": null, "minPartySize": 1, "maxPartySize": 10 }
+        })).collect::<Vec<_>>() } } });
+        let html = format!("<html><head><title>Ozumo</title><script>window.__INITIAL_STATE__ = {state};</script></head><body>{}</body></html>", "<p>Ozumo restaurant</p>".repeat(120));
+        let page = main_page(200, url, &html);
+        let availability = Exchange {
+            method: "POST".into(),
+            url: url::Url::parse("https://book.example/dapi/fe/gql?optype=query&opname=RestaurantsAvailability").unwrap(),
+            request_headers: vec![("content-type".into(), "application/json".into())],
+            request_body: Some(serde_json::json!({ "variables": { "restaurantIds": [1414], "date": "2026-11-28", "time": "19:00", "partySize": 2 } }).to_string()),
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(serde_json::json!({ "data": { "availability": [{ "restaurantId": 1414, "availabilityDays": [{ "dayOffset": 0, "slots": ([-30, -15, 0, 15, 30]).iter().map(|m| serde_json::json!({ "isAvailable": true, "timeOffsetMinutes": m, "slotHash": format!("h{m}") })).collect::<Vec<_>>() }] }] } }).to_string()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let trace = Trace { exchanges: vec![page, availability], inputs: vec![] };
+        let site = site_of("book.example");
+        let view = view_of("t", url, &site, &trace, 0);
+        let values = vec!["2026-11-28T19:00:00".to_string(), "2".to_string(), "1414".to_string()];
+        let goal = "list available booking times for an OpenTable restaurant on a date for a party size";
+        let scores = rule_scores(&trace, &view, goal, &values, &[]);
+        let (i, reasons) = rule_pick(&trace, &view, goal, &values, scores).expect("a pick");
+        assert_eq!(trace.exchanges[i].url.query_pairs().find(|(k, _)| k == "opname").map(|(_, v)| v.to_string()).as_deref(), Some("RestaurantsAvailability"), "the availability call, not the profile page: {reasons:?}");
+    }
+
     /// A page is handed over only where someone on it could get further: a sign-in or a wall is what hands are for, and
     /// a page the site says isn't there, or an address never walked, has nothing to click.
     #[test]
