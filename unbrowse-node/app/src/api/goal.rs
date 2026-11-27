@@ -5,6 +5,32 @@ use super::*;
 use crate::learn::Unlearned;
 use crate::outcome::{Outcome, Said};
 
+tokio::task_local! {
+    /// Browser evidence for one goal, including calls that did not supply its final answer.
+    static PAGE_BROWSER_USED: std::cell::Cell<bool>;
+}
+
+pub(super) fn note_page_browser_used() {
+    let _ = PAGE_BROWSER_USED.try_with(|used| used.set(true));
+}
+
+pub(super) fn with_page_browser_evidence<F>(work: F) -> impl std::future::Future<Output = Result<Value, Failed>>
+where
+    F: std::future::Future<Output = Result<Value, Failed>>,
+{
+    let work = Box::pin(work);
+    PAGE_BROWSER_USED.scope(std::cell::Cell::new(false), async move {
+        let mut reply = work.await;
+        if !PAGE_BROWSER_USED.with(std::cell::Cell::get) {
+            return reply;
+        }
+        if let Some(result) = reply.as_mut().ok().and_then(|page| page.get_mut("result")).and_then(Value::as_object_mut) {
+            result.insert("browser".into(), json!(true));
+        }
+        reply
+    })
+}
+
 /// What an agent wants, done the fastest way there is: the route that does it, called; else the call the page makes
 /// for it, learned from one walk of the page and called; else the page itself, open in the node's browser for the
 /// agent to drive (`unbrowse_browse`), which learns from every step. A write that fails is answered as it failed and
@@ -13,7 +39,7 @@ use crate::outcome::{Outcome, Said};
 pub(crate) async fn do_goal_said(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Failed> {
     // `browser: never` holds for everything the ask does, the routes it calls as much as the pages it would walk.
     let shut = matches!(crate::browsers::Use::parse(&body.browser), Ok(crate::browsers::Use::Never));
-    let mut r = call::with_the_browser_shut(shut, do_goal_unsaid(node, a, body)).await;
+    let mut r = with_page_browser_evidence(call::with_the_browser_shut(shut, do_goal_unsaid(node, a, body))).await;
     crate::outcome::stamp("unbrowse_do", &mut r);
     r
 }
@@ -221,10 +247,14 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let confirmed = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || learn::confirm::confirm_by_use(&n.walks, &page, &wanted, &who, &first, &given, Some(&n)))).await;
             node.events.emit("activity", ());
             let confirmation = match confirmed {
-                Ok(Ok(c)) => c,
+                Ok(Ok(c)) => {
+                    note_page_browser_used();
+                    c
+                }
                 // The site turned this value away to another page: it has nothing for it. The route stands as it was,
                 // and nothing that page loads is served.
                 Ok(Err(Unlearned::Elsewhere(why))) => {
+                    note_page_browser_used();
                     crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
                     let mut v = elsewhere(&why);
                     v["route"] = route_json(&route);
@@ -233,6 +263,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 // The browser's walk for this value found nothing: the site answered and has nothing for it. The route
                 // stands as it was.
                 Ok(Err(Unlearned::Nothing(why))) => {
+                    note_page_browser_used();
                     crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
                     let mut v = nothing(&why);
                     v["route"] = route_json(&route);
@@ -264,8 +295,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             };
             match answered {
                 Ok(r) => {
-                    let result = records_for_ask(r, &standing, &ask, &body.fields, whole);
-                    let mut reply = learned_goal_reply(&standing, BY_THE_WALK, result, true);
+                    let mut reply = json!({ "how": "learned", "picked_by": BY_THE_WALK, "route": route_json(&standing), "result": records_for_ask(r, &standing, &ask, &body.fields, whole) });
                     reply["route"]["verdict"] = json!(confirmation.verdict.word());
                     reply["route"]["why"] = json!(confirmation.verdict.why());
                     if standing.id != route.id {
@@ -566,8 +596,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             for old in superseded(&routes, &goal, &url, &route, &companions) {
                 let _ = store::retire_route_for(&old.id, &route.id);
             }
-            let result = own_records(r, &subject, &body.fields);
-            let mut reply = learned_goal_reply(&route, by, result, walked.is_some());
+            let mut reply = json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) });
             if !companions.is_empty() {
                 reply["learned_routes"] = json!(companions);
             }
@@ -635,14 +664,6 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         reply["payment_refused"] = u;
     }
     Ok(reply)
-}
-
-pub(super) fn learned_goal_reply(route: &store::Route, by: &str, mut result: Value, walked: bool) -> Value {
-    // A successful walk can teach the route that answers in a later, browserless call.
-    if walked {
-        result["browser"] = json!(true);
-    }
-    json!({ "how": "learned", "picked_by": by, "route": route_json(route), "result": result })
 }
 
 /// What a page that wasn't answered by loading it came to, and the call to make next: the page itself, open in the
@@ -2064,6 +2085,7 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
     unanswered.answered();
     node.events.emit("activity", ());
     let (route, by, walk) = out?;
+    note_page_browser_used();
     // The route answers now. Behind the answer it is held to a second walk of the page (`learn::verify_learned`):
     // an ask is not kept waiting for an experiment, and the next ask of this site waits for its verdict. A held second
     // look starts no thread and marks no site, so no later ask waits for a verdict.

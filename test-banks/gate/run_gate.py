@@ -422,6 +422,14 @@ def last_json(text):
     return None
 
 
+def reply_allowances(replies, indices, budget, ceiling=JUDGE_TRACE_LIMIT):
+    """Short replies give unused space to the later, longer ones."""
+    for position, i in enumerate(sorted(indices, key=lambda i: len(replies[i]))):
+        size = min(len(replies[i]), ceiling, max(0, budget // (len(indices) - position)))
+        yield i, size
+        budget -= size
+
+
 def judge_evidence(trace):
     replies, actions = [], []
     route_read = None
@@ -443,7 +451,7 @@ def judge_evidence(trace):
             if action in ("eval", "get", "snapshot") and result and not call.get("is_error"):
                 recent = browser_reads.setdefault(action, [])
                 recent.append(len(replies))
-                del recent[:-2]
+                del recent[:-3]
         replies.append(f"{number}. {tool}: {result}")
     separator = "\n---\n"
     seen = separator.join(replies)
@@ -453,30 +461,30 @@ def judge_evidence(trace):
     summary = f"\nBrowser actions by call number:\n{action_summary}\n" if action_summary else ""
     remaining = JUDGE_TRACE_LIMIT - len(summary) - len(separator) * (len(replies) - 1)
     shared_reserve = remaining * 2 // 3
-    if route_read is not None:
-        share = min(remaining // 2, TRACE_RESULT_LIMIT + 128)
-        replies[route_read] = limit_evidence(replies[route_read], max(0, share))
-        remaining -= len(replies[route_read])
-    # Follow-up browser reads can use the same action as the read that found the record.
-    reads = sorted((i for recent in browser_reads.values() for i in recent), key=lambda i: len(replies[i]))
+    # A read that found a record can be followed by shorter checks using the same action.
+    reads = []
+    for recent in browser_reads.values():
+        if len(recent) > 1:
+            reads.append(max(recent[:-1], key=lambda i: len(replies[i])))
+        reads.append(recent[-1])
     other = [i for i in range(len(replies)) if i != route_read and i not in reads]
+    cap = TRACE_RESULT_LIMIT + 128
     reserve = shared_reserve
     if route_read is not None:
-        # Keep the browser reads' share of the old joint reserve when the route can be preserved alongside it.
-        browser_share = shared_reserve * len(reads) // (len(reads) + 1)
-        # Allow a short excerpt from other replies, including a close that reports the saved route.
-        other_room = min(remaining // 5, sum(min(len(replies[i]), 128) for i in other))
-        reserve = min(remaining - other_room, max(remaining * 4 // 5, browser_share))
+        # Keep the browser reads' share of the joint reserve and a short excerpt of other replies.
+        browser_floor = sum(size for i, size in reply_allowances(replies, [*reads, route_read], shared_reserve, cap)
+                            if i != route_read)
+        other_room = min(remaining // 5, sum(min(len(replies[i]), 80) for i in other))
+        route_size = min(cap, remaining - browser_floor - other_room)
+        replies[route_read] = limit_evidence(replies[route_read], max(0, route_size))
+        remaining -= len(replies[route_read])
+        reserve = min(remaining - other_room, max(remaining * 4 // 5, browser_floor))
     reserve = max(reserve, remaining - sum(len(replies[i]) for i in other))
-    for position, i in enumerate(reads):
-        share = reserve // (len(reads) - position)
-        replies[i] = limit_evidence(replies[i], max(0, min(share, TRACE_RESULT_LIMIT + 128)))
-        reserve -= len(replies[i])
-        remaining -= len(replies[i])
-    # Short replies leave room for longer ones, and even middle replies retain an excerpt in time order.
-    for position, i in enumerate(sorted(other, key=lambda i: len(replies[i]))):
-        replies[i] = limit_evidence(replies[i], max(0, remaining // (len(other) - position)))
-        remaining -= len(replies[i])
+    for i, size in reply_allowances(replies, reads, reserve, cap):
+        replies[i] = limit_evidence(replies[i], size)
+        remaining -= size
+    for i, size in reply_allowances(replies, other, remaining):
+        replies[i] = limit_evidence(replies[i], size)
     return separator.join(replies) + summary
 
 
