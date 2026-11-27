@@ -566,6 +566,19 @@ def call(tool, result, is_error=False):
 
 
 class JudgeEvidence(unittest.TestCase):
+    def test_a_followup_using_the_same_read_action_keeps_the_earlier_record(self):
+        trace = [call("unbrowse_browse", "earlier browser result " * 180) for _ in range(20)]
+        read = call("unbrowse_browse", "leading page text " * 38 + "Actual departure 9:56 PM" + " later rows" * 205)
+        read["input"] = {"do": ["eval", "document.body.innerText"]}
+        followup = call("unbrowse_browse", "The flight is en route")
+        followup["input"] = {"do": ["eval", "document.title"]}
+        trace.extend([read, followup])
+
+        evidence = run_gate.judge_evidence(trace)
+        self.assertIn("Actual departure 9:56 PM", evidence)
+        self.assertIn("The flight is en route", evidence)
+        self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_browser_read_keeps_the_record_before_later_inspection(self):
         trace = [call("unbrowse_browse", "earlier browser result " * 180) for _ in range(20)]
         read = call("unbrowse_browse", "leading page text " * 75 + "Actual departure 9:56 PM" + " later rows" * 180)
@@ -638,6 +651,18 @@ class Phases(unittest.TestCase):
     def test_a_warm_ask_the_route_answered_is_not_browsed(self):
         said = '{"how":"called","route":{"id":"r1"},"result":{"ok":true,"browser":false,"data":[1]}}'
         self.assertEqual(run_gate.warm_browser([call("unbrowse_do", said)]), "")
+
+    def test_a_warm_batch_is_scored_from_each_page_and_its_route(self):
+        page = {"how": "called", "route_id": "r1", "ok": True, "browser": False}
+        batch = {"how": "pages", "pages": [page]}
+        replay = dict(call("unbrowse_do", json.dumps(batch)), tool="mcp__unbrowse__unbrowse_do")
+        self.assertEqual(run_gate.warm_browser([replay]), "")
+        self.assertEqual(run_gate.route_evidence([replay], cold=False), {"r1"})
+
+        batch["pages"].append({"how": "learned", "route_id": "r2", "ok": True, "browser": True})
+        learned = call("unbrowse_do", json.dumps(batch))
+        self.assertIn("how=learned", run_gate.warm_browser([learned]))
+        self.assertIn("browser: true", run_gate.warm_browser([learned]))
 
     def test_a_collected_warm_ask_is_scored_by_its_answer(self):
         started = call("unbrowse_do", '{"how":"working","ask":"ask_1"}')
