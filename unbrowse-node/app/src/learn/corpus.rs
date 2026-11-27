@@ -39,9 +39,9 @@ pub(super) struct Learned {
 ///
 /// `visited` is what the kept capture records of where its browser was (`walk::addresses_from_walk`), read as a live
 /// walk's is: a capture without a whole record is None, a walk that may have been at an address with a fragment.
-pub(super) fn read(url: &str, goal: &str, trace: Trace, probes: &[unbrowse_learn::trace::Probe], visited: Option<&[String]>) -> Learned {
+pub(super) fn read(url: &str, goal: &str, trace: Trace, probes: &[unbrowse_learn::trace::Probe], visited: Option<&[String]>, recording: Option<unbrowse_learn::recording::Recording>) -> Learned {
     let none = |why: String| Learned { none: Some(why), ..Learned::default() };
-    let Picked { trace, index, by, route, query_values } = match picked_route(url, goal, trace, probes, visited) {
+    let Picked { trace, index, by, route, query_values } = match picked_route(url, goal, trace, probes, visited, recording) {
         Ok(p) => p,
         Err(why) => return none(why),
     };
@@ -72,7 +72,7 @@ pub(super) struct Picked {
 }
 
 /// The learn of `pick_and_keep` up to the route, from the walk alone: `Err` says why nothing is kept.
-pub(super) fn picked_route(url: &str, goal: &str, mut trace: Trace, probes: &[unbrowse_learn::trace::Probe], visited: Option<&[String]>) -> Result<Picked, String> {
+pub(super) fn picked_route(url: &str, goal: &str, mut trace: Trace, probes: &[unbrowse_learn::trace::Probe], visited: Option<&[String]>, recording: Option<unbrowse_learn::recording::Recording>) -> Result<Picked, String> {
     let Some(host) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)) else { return Err("not a URL".into()) };
     by_loading(goal)?;
     if let Some(why) = page_unreached(&trace, url) {
@@ -90,7 +90,7 @@ pub(super) fn picked_route(url: &str, goal: &str, mut trace: Trace, probes: &[un
     };
     let Some((index, by, _)) = pick else { return Err(NEEDS_HANDS.into()) };
     trace.inputs = walk_inputs(url, &in_path, &trace.exchanges);
-    let route = route_of(&trace, index, goal, url, true, probes, &[], visited)?;
+    let route = with_the_recording(recording, || route_of(&trace, index, goal, url, true, probes, &[], visited))?;
     Ok(Picked { trace, index, by, route, query_values })
 }
 
@@ -98,7 +98,7 @@ pub(super) fn picked_route(url: &str, goal: &str, mut trace: Trace, probes: &[un
 fn read_case(dir: &std::path::Path) -> Result<(Learned, Option<Learned>), String> {
     let walk = case_walk(dir)?;
     let kept = std::fs::read_to_string(dir.join("learned.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
-    Ok((read(&walk.url, &walk.goal, walk.trace, &walk.probes, walk.visited.as_deref()), kept))
+    Ok((read(&walk.url, &walk.goal, walk.trace, &walk.probes, walk.visited.as_deref(), walk.recording), kept))
 }
 
 /// One kept walk as its case folder holds it: the page and goal it was walked for, the capture read as a walk, what
@@ -109,6 +109,8 @@ struct CaseWalk {
     trace: Trace,
     probes: Vec<unbrowse_learn::trace::Probe>,
     visited: Option<Vec<String>>,
+    /// The walk's recording, as the node's learn holds it while it builds the route (`with_the_recording`).
+    recording: Option<unbrowse_learn::recording::Recording>,
 }
 
 fn case_walk(dir: &std::path::Path) -> Result<CaseWalk, String> {
@@ -117,11 +119,17 @@ fn case_walk(dir: &std::path::Path) -> Result<CaseWalk, String> {
     let (url, goal) = (said("url")?, said("goal")?);
     let capture = std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "jsonl")).ok_or("no capture")?;
     let session = capture.file_stem().and_then(|s| s.to_str()).ok_or("the capture has no name")?;
-    let trace = trace_from_walk(dir, session).ok_or("the capture holds no walk")?;
+    // The walk as the node's own learn reads it: its recording, which reads a script the capture cut short whole
+    // from the source the browser parsed; the bare capture only where no recording reads.
+    let recording = unbrowse_learn::recording::Recording::read(dir, session);
+    let trace = match &recording {
+        Some(rec) => (*rec.trace).clone(),
+        None => trace_from_walk(dir, session).ok_or("the capture holds no walk")?,
+    };
     let probes = unbrowse_learn::walk::probes_from_walk(dir, session);
     // Where the kept walk's browser was, as its capture records it: never assumed clean.
     let visited = unbrowse_learn::walk::owners_addresses_from_walk(dir, session);
-    Ok(CaseWalk { url, goal, trace, probes, visited })
+    Ok(CaseWalk { url, goal, trace, probes, visited, recording })
 }
 
 /// The case folders under `root`: `root`'s own cases, or, for a folder of corpora, each corpus's.
@@ -151,7 +159,7 @@ fn what_sources_every_value_on_every_kept_route() {
     let (mut routes, mut by_source, mut leaves) = (0usize, std::collections::BTreeMap::<&'static str, usize>::new(), std::collections::BTreeMap::<String, usize>::new());
     for dir in &cases_under(&root) {
         let Ok(walk) = case_walk(dir) else { continue };
-        let Ok(p) = picked_route(&walk.url, &walk.goal, walk.trace, &walk.probes, walk.visited.as_deref()) else { continue };
+        let Ok(p) = picked_route(&walk.url, &walk.goal, walk.trace, &walk.probes, walk.visited.as_deref(), walk.recording) else { continue };
         routes += 1;
         for step in &p.route.graph.steps {
             for f in &step.fields {
@@ -213,7 +221,7 @@ fn no_kept_walk_leaves_a_value_its_page_made_per_call_kept_on_its_route() {
     for dir in &cases {
         let name = dir.strip_prefix(&root).unwrap_or(dir).display().to_string();
         let Ok(walk) = case_walk(dir) else { continue };
-        let Ok(p) = picked_route(&walk.url, &walk.goal, walk.trace, &walk.probes, walk.visited.as_deref()) else { continue };
+        let Ok(p) = picked_route(&walk.url, &walk.goal, walk.trace, &walk.probes, walk.visited.as_deref(), walk.recording) else { continue };
         routes += 1;
         for (k, _) in p.trace.exchanges[p.index].request_headers.iter().filter(|(k, _)| unbrowse_learn::graph::made_per_call(&p.trace, k)) {
             per_call += 1;
@@ -290,7 +298,7 @@ fn what_a_second_walk_says_of_each_sites_calls() {
         let view = view_of("pairs", url, &walked_site(&first.exchanges, &host), first, 0);
         // No record of where the kept walk's browser was is handed on: the route read here is guarded, as a walk
         // that can't say is, and is only compared, never kept or listed.
-        let picked = read(url, goal, first.clone(), &[], None);
+        let picked = read(url, goal, first.clone(), &[], None, None);
         let mut tally = [0usize; 3];
         let mut hears = Vec::new();
         for c in &view.candidates {
@@ -466,7 +474,7 @@ fn how_many_kept_routes_the_least_chain_would_shorten() {
         let (url, goal) = (said("url"), said("goal"));
         let Some(capture) = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "jsonl"))) else { continue };
         let Some(trace) = capture.file_stem().and_then(|s| s.to_str()).and_then(|s| trace_from_walk(&dir, s)) else { continue };
-        let learned = read(&url, &goal, trace.clone(), &[], None);
+        let learned = read(&url, &goal, trace.clone(), &[], None, None);
         let Some(index) = trace.exchanges.iter().rposition(|e| format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), e.url.path()) == learned.call) else { continue };
         let mut walked = trace.clone();
         let (in_path, _) = path_inputs(&url, &goal, &walked);
@@ -525,7 +533,7 @@ fn what_the_picked_call_changes_between_two_values() {
         let (a, b) = experiment::asked_apart(url, other_url);
         // No record of where either kept walk's browser was is handed on: the routes read here are guarded, and only
         // compared.
-        let (one, two) = (read(url, goal, first.clone(), &[], None), read(other_url, goal, second.clone(), &[], None));
+        let (one, two) = (read(url, goal, first.clone(), &[], None, None), read(other_url, goal, second.clone(), &[], None, None));
         if one.none.is_some() || two.none.is_some() {
             println!("{site}: NOPICK");
             continue;
@@ -606,7 +614,7 @@ fn what_two_walks_agree_the_answer_is() {
             experiment::answer_of_two(t, &candidates, asked, other, other_asked).map(|i| format!("{} {}{}", t.exchanges[i].method, t.exchanges[i].url.host_str().unwrap_or_default(), t.exchanges[i].url.path()))
         };
         let (from_a, from_b) = (agreed(url, first, &a, second, &b), agreed(other_url, second, &b, first, &a));
-        let (one_a, one_b) = (read(url, goal, first.clone(), &[], None).call, read(other_url, goal, second.clone(), &[], None).call);
+        let (one_a, one_b) = (read(url, goal, first.clone(), &[], None, None).call, read(other_url, goal, second.clone(), &[], None, None).call);
         let same = |x: &Option<String>, y: &Option<String>| matches!((x, y), (Some(x), Some(y)) if strike(x, &a) == strike(y, &b));
         let verdict = match (&from_a, &from_b) {
             (None, None) => "NOTHING",
@@ -641,7 +649,7 @@ fn the_recipes_a_second_walk_fits() {
     }
     for (site, walks) in &by_site {
         let [(url, goal, first), (_, _, second)] = &walks[..] else { continue };
-        let one = read(url, goal, first.clone(), &[], None);
+        let one = read(url, goal, first.clone(), &[], None, None);
         let Some(i) = first.exchanges.iter().rposition(|e| format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), e.url.path()) == one.call) else { continue };
         let mut trace = first.clone();
         trace.inputs = walk_inputs(url, &path_inputs(url, goal, &trace).0, &trace.exchanges);
@@ -682,7 +690,7 @@ fn a_kept_walk_reads_its_call_its_inputs_and_its_fields() {
         ],
         inputs: Vec::new(),
     };
-    let learned = read(url, "search the shop for lamps", trace, &[], None);
+    let learned = read(url, "search the shop for lamps", trace, &[], None, None);
     assert_eq!(learned.none, None);
     assert_eq!((learned.call.as_str(), learned.by.as_str()), ("GET shop.example/api/search", "the rule"));
     assert_eq!(learned.inputs, vec!["q".to_string()]);
