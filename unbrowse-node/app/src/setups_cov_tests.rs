@@ -38,7 +38,7 @@ const PUBLIC: &str = "shop.example.com";
 fn keys_with_login() -> unbrowse_core::MemoryStore {
     let keys = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&keys).unwrap();
-    crate::vault::add(&crate::vault_keep(Ok(&keys)).unwrap(), PUBLIC, "me", "stored", Some("hunter2-pass"), "You").unwrap();
+    crate::vault::add(&crate::vault::keep(Ok(&keys)).unwrap(), PUBLIC, "me", "stored", Some("hunter2-pass"), "You").unwrap();
     keys
 }
 
@@ -128,7 +128,7 @@ fn a_taken_sign_in_needs_a_login_the_vault_holds_and_goes_whole_when_it_fails() 
     let e = adopt(PUBLIC, &shared, &bob, &keys_b).unwrap_err();
     assert!(e.contains("couldn't be kept under"), "{e}");
     assert!(load("example.com").is_empty());
-    crate::vault::add(&crate::vault_keep(Ok(&keys_b)).unwrap(), PUBLIC, "bob@mail.example", "stored", Some("bobs-own-pass"), "You").unwrap();
+    crate::vault::add(&crate::vault::keep(Ok(&keys_b)).unwrap(), PUBLIC, "bob@mail.example", "stored", Some("bobs-own-pass"), "You").unwrap();
     adopt(PUBLIC, &shared, &bob, &keys_b).unwrap();
     eprintln!("DBG {:?} {:?}", load("example.com"), load(PUBLIC));
     assert_eq!(load("example.com").len(), 1);
@@ -138,7 +138,7 @@ fn a_taken_sign_in_needs_a_login_the_vault_holds_and_goes_whole_when_it_fails() 
     // It didn't sign in: it goes whole, request and name, so the next call asks the owner again.
     drop_adopted(PUBLIC, &keys_b);
     assert!(load("example.com").is_empty(), "{:?}", load("example.com"));
-    assert!(crate::vault::sign_in(&crate::vault_keep(Ok(&keys_b)).unwrap(), &bob).unwrap().is_none(), "the vault let the request go");
+    assert!(crate::vault::sign_in(&crate::vault::keep(Ok(&keys_b)).unwrap(), &bob).unwrap().is_none(), "the vault let the request go");
     // A login that is for another site, a new one, or a code is not taken at all.
     let elsewhere = crate::vault::Ref::parse("vault:other.example:bob@mail.example").unwrap();
     assert!(adopt(PUBLIC, &shared, &elsewhere, &keys_b).unwrap_err().contains("isn't a login for"));
