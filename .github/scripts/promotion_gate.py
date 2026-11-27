@@ -540,10 +540,17 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
     dropped = [] if slice_mode else sorted(t for t, v in verdicts.items() if v == "right" and t not in set(bank_ids))
     for tid in bank_ids:
         res = results.get(tid)
+        # Browser use is an independent finding. A failed, blocked or unmeasured answer can still have opened one.
+        warm_used_browser = res and (res.get("outcome") == "warm_browsed" or
+                                      (res.get("phase") == "warm" and res.get("warm_browser")))
+        if warm_used_browser:
+            browsed.append(tid)
         if not res or res.get("outcome") == "infra":
             not_run.append(tid)
             continue
         out = res["outcome"]
+        if warm_used_browser and out == "right":
+            out = "warm_browsed"
         if tid in known:
             if out == "right":
                 known_right.append(tid)
@@ -553,17 +560,13 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
         finding = _reread(rereads, res)
         if out == "confidently_wrong" and finding == "check_fault":
             stats["check_fault"] += 1
-        elif out in stats:
+        elif out in stats and out != "warm_browsed":
             stats[out] += 1
         if out == "confidently_wrong" and finding != "check_fault":
             wrong.append(tid)
-        # A warm ask the learned route did not answer (the node walked or browsed it again): Lewis, 25 Nov 2026, "needs
-        # the browser = fail", whatever its reference verdict.
-        if out == "warm_browsed":
-            browsed.append(tid)
         if verdicts.get(tid) == "right" and out == "set_aside":
             blocked.append(tid)
-        elif verdicts.get(tid) == "right" and out == "error":
+        elif out == "error" and (slice_mode or verdicts.get(tid) == "right"):
             unmeasured.append(tid)
         elif verdicts.get(tid) == "right" and out != "right":
             if finding == "regression" or finding == "confirmed_wrong":
@@ -571,6 +574,7 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
             elif finding not in ("not_a_regression", "check_fault"):
                 changed.append(tid)
     stats["not_run"] = len(not_run)
+    stats["warm_browsed"] = len(browsed)
     stats["changed"], stats["regressed"] = len(changed), len(regressed) + len(blocked) + len(dropped)
     if not_run:
         problems.append(f"task bank: {len(not_run)} of {len(bank_ids)} tasks not run or only hit infrastructure "
@@ -594,7 +598,8 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
                         f"right now: changed, to be re-read by hand one site at a time (rereads.json): "
                         f"{', '.join(changed)}")
     if unmeasured:
-        problems.append(f"task bank: {len(unmeasured)} task(s) right on {baseline.get('build') or 'the reference'} "
+        scope = "in the slice" if slice_mode else f"right on {baseline.get('build') or 'the reference'}"
+        problems.append(f"task bank: {len(unmeasured)} task(s) {scope} "
                         f"could not be measured: the model answered nothing (its own words are in the run's log — a "
                         f"spent credential, a refused provider), so nothing is known about these sites: "
                         f"{', '.join(unmeasured)}")
@@ -617,7 +622,7 @@ TOP1K_FLOOR = "test-banks/gate/promoted-1k.json"
 NOT_MEASURED = ("infra", "error")
 # Outcomes the judge read an answer for: the confidently wrong rate's denominator.
 ANSWERED = ("right", "confidently_wrong", "unfinished", "warm_browsed")
-OUTCOMES = ANSWERED + ("set_aside", "honest_fail") + NOT_MEASURED
+MEASURED = ANSWERED + ("set_aside", "honest_fail")
 # The verdict line's order, the slice's ("right N, set aside N, confidently wrong N, honest fail N, error N"): the
 # dashboard's parseVerdict reads it by that shape.
 COUNTED_IN_ORDER = ("right", "set_aside", "confidently_wrong", "honest_fail", "error", "unfinished", "warm_browsed",
@@ -655,6 +660,10 @@ def top1k_counts(final):
     return stats
 
 
+def unmeasured_top1k_count(ids, verdicts):
+    return sum(verdicts.get(tid) not in MEASURED for tid in ids)
+
+
 def _rate(n, d):
     return Fraction(n, d) if d else Fraction(0)
 
@@ -682,7 +691,7 @@ def check_top1k(ids, attempts, floor, meta):
                             "why": str((res.get("judge") or {}).get("why") or res.get("fail_reason") or "")[:300]})
     stats = top1k_counts(final)
     stats["not_run"], stats["not_rerun"], stats["rereads"] = len(missing), len(unrerun), len(rereads)
-    unmeasured = sorted(t for t, o in final.items() if o not in OUTCOMES or o in NOT_MEASURED)
+    unmeasured = sorted(t for t, o in final.items() if o not in MEASURED)
 
     def few(xs):
         return ", ".join(xs[:12]) + (" …" if len(xs) > 12 else "")
@@ -699,6 +708,10 @@ def check_top1k(ids, attempts, floor, meta):
     if not verdicts or floor.get("right") is None:
         problems.append(f"bench: no floor recorded ({TOP1K_FLOOR}). Run the bench on the last promoted build and record "
                         f"it (promotion_gate.py record-1k) before the first promotion")
+        return problems, stats, rereads
+    unmeasured_floor = unmeasured_top1k_count(ids, verdicts)
+    if unmeasured_floor:
+        problems.append(f"bench: floor has {unmeasured_floor} of {len(ids)} tasks missing or unmeasured")
         return problems, stats, rereads
     if not meta.get("runner"):
         problems.append("bench: NOT MEASURED: the run does not say which runner it ran on (meta.json), so it cannot be "
@@ -747,13 +760,18 @@ def cmd_record_1k(a):
     meta = _load_json(a.top1k_meta, {}) or {}
     if not meta.get("runner"):
         raise SystemExit("record-1k: the run's meta.json names no runner; a floor must say where it was taken")
-    verdicts = {i: attempts[i][-1]["outcome"] for i in top1k_ids(cases) if i in attempts}
+    ids = top1k_ids(cases)
+    verdicts = {i: attempts[i][-1]["outcome"] for i in ids if i in attempts}
+    unmeasured = unmeasured_top1k_count(ids, verdicts)
+    if not ids or unmeasured:
+        raise SystemExit(f"record-1k: refusing an incomplete floor: {unmeasured} of {len(ids)} tasks "
+                         "missing or unmeasured")
     stats = top1k_counts(verdicts)
     record = {"build": a.build, "recorded": time.strftime("%Y-%m-%d", time.gmtime()), "runner": meta["runner"],
               "tree": meta.get("tree"), "commit": meta.get("commit"), "node_ref": meta.get("node_ref"),
               "run": meta.get("run"), "right": stats["right"], "answered": stats["answered"],
               "confidently_wrong": stats["confidently_wrong"], "set_aside": stats["set_aside"],
-              "not_measured": stats["not_measured"] + len(top1k_ids(cases)) - len(verdicts), "verdicts": verdicts}
+              "not_measured": stats["not_measured"], "verdicts": verdicts}
     with open(a.out, "w") as f:
         json.dump(record, f, indent=1, sort_keys=True)
         f.write("\n")
@@ -799,9 +817,9 @@ def cmd_check(a):
         if a.slice:
             sl = _load_json(a.slice)
             bank_ids = [i for i in bank_ids if i in set(sl["ids"])]
-            if not any(i in (baseline.get("verdicts") or {}) for i in bank_ids):
-                baseline = {"build": sl.get("reference", {}).get("build"),
-                            "verdicts": sl.get("reference", {}).get("verdicts", {})}
+            reference = sl.get("reference") or {}
+            baseline = {**baseline, "build": baseline.get("build") or reference.get("build"),
+                        "verdicts": {**(reference.get("verdicts") or {}), **(baseline.get("verdicts") or {})}}
         results = load_results(a.bank_results) if a.bank_results and os.path.exists(a.bank_results) else {}
         tp, stats = check_tasks(bank_ids, results, baseline, rereads, slice_mode=bool(a.slice), known=known)
         problems += tp
