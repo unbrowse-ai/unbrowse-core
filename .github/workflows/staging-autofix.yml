@@ -1,5 +1,5 @@
 # Staging went red: an agent reads the failed run and proposes the fix, as a pull request that goes through every check
-# and the self-merge gate like any other. Lewis, 23 November 2026: "can you make ci auto fix such bugs" (after #829,
+# and the merge checks in AGENTS.md like any other. Lewis, 23 November 2026: "can you make ci auto fix such bugs" (after #829,
 # #832, #833 and #837 were each a red staging run read and fixed by hand).
 #
 # Only staging: the run that failed was a push to staging, code already merged by someone with write access. A workflow
@@ -14,8 +14,6 @@
 # workflow_dispatch (a pull request opened with this workflow's token starts no pull_request run). Its body carries a
 # marker for each failure it works on, so a staging that stays red across many pushes gets one fixer, not one per push.
 #
-# Needs a Claude credential as a repository secret, ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN. Without one the job
-# says so and passes.
 name: Staging autofix
 
 on:
@@ -30,12 +28,9 @@ concurrency:
 
 permissions: {}
 
-# The switch between the CLIs that ask the model, carried to every step: agent_cli.py reads it, so the CLI this
-# repository's variables name is the one that runs. Without it the wrapper falls back to claude — which is how the
-# switch was flipped in the variables but never reached a single job (24 Nov 2026).
+# Model calls use ChatGPT subscription OAuth through agent_cli.py.
 env:
-  AGENT_CLI: ${{ vars.AGENT_CLI }}
-  AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+  AGENT_AUTH: chatgpt
 
 jobs:
   place:
@@ -76,24 +71,12 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - id: auth
-        env:
-          API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        run: |
-          if [ -n "$API_KEY$OAUTH_TOKEN" ]; then
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Staging autofix didn't run: add ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN as a repository secret"
-          fi
-      - if: steps.auth.outputs.ok == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
       - name: What failed, and whether a fix is in hand
         id: plan
-        if: steps.auth.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
@@ -103,38 +86,20 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
-      - name: Install the pinned Claude CLI
-        if: steps.plan.outputs.act == 'true'
-        run: |
-          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
-          # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
-          # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
-          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
-          .github/tools/claude-cli/node_modules/.bin/claude --version
-      # The model CLI, when the switch is on opencode: same runner, installed locally, on this job's path.
       - name: The model CLI (opencode)
-        if: vars.AGENT_CLI == 'opencode'
+        if: steps.plan.outputs.act == 'true'
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
-      - name: Pick the Claude credential that answers
-        id: credential
-        if: steps.plan.outputs.act == 'true'
-        env:
-          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
-          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
       # The agent: Read, Edit and Write in the work tree, Glob and Grep to find its way; no shell, no web, no GitHub
       # token, nothing read or written in the runner's temp folder. The node's own tests run in CI on the pull request.
       - name: Propose the fix
         id: claude
         if: steps.plan.outputs.act == 'true'
         env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
+          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
           PROMPT: >-
             A push to staging turned CI red. Read .autofix/run.md (the run and which jobs and steps failed) and
             .autofix/failed.log (the end of each failed step's log), then the code they name, and fix the cause in
@@ -177,7 +142,7 @@ jobs:
           {
             echo "Staging went red: $URL"
             echo
-            echo "**Proposed by the staging autofix.** It read the failed log and edited files only, with no shell, and \`autofix.py guard\` found nothing it loosened. CI and Coverage start on this branch below; it merges only through the self-merge gate."
+            echo "**Proposed by the staging autofix.** It read the failed log and edited files only, with no shell, and \`autofix.py guard\` found nothing it loosened. CI and Coverage start on this branch below; it merges only through the merge checks in AGENTS.md."
             echo
             cat .autofix/summary.md
             echo
@@ -196,7 +161,7 @@ jobs:
           gh workflow run ci.yml -R "$REPO" --ref "$BRANCH"
           gh workflow run coverage.yml -R "$REPO" --ref "$BRANCH"
       - name: Summary
-        if: always() && steps.auth.outputs.ok == 'true'
+        if: always()
         env:
           ACT: ${{ steps.plan.outputs.act || 'false' }}
           GUARD: ${{ steps.guard.outputs.ok || 'not run' }}
