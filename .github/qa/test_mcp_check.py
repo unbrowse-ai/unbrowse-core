@@ -145,10 +145,11 @@ class McpCheckTest(unittest.TestCase):
 
             def launch(args, **_):
                 profile = Path(next(arg.split("=", 1)[1] for arg in args if arg.startswith("--user-data-dir=")))
+                screenshot = Path(next(arg.split("=", 1)[1] for arg in args if arg.startswith("--screenshot=")))
                 profile.mkdir(exist_ok=True)
                 used.append(profile)
                 if len(used) == 2 and used[0] != used[1]:
-                    target.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+                    screenshot.write_bytes(mcp_check.PNG + b"fake" + mcp_check.PNG_END)
 
             with patch.object(mcp_check.subprocess, "run", side_effect=launch):
                 self.assertTrue(mcp_check.chrome_shot("chrome", "file:///page.html", target, shots / ".profile"))
