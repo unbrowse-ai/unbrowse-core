@@ -275,6 +275,121 @@ fn page_made_holes(step: &Step) -> Vec<route::Hole> {
         .collect()
 }
 
+/// What makes a value of a route, read off the way its body makes it (`route.value-dag`): the one reader of where a
+/// value comes from, for the coverage reading over the kept walks and for the opaque leaves the learn says and the
+/// x-ray reads. The order is the cost: a value made of several sources is the dearest of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Source {
+    /// A fixed text, the same for every caller and every call.
+    Constant,
+    /// What the caller writes, or a piece of it, or a fact of their file.
+    Input,
+    /// A value of the session: a cookie, a stored key.
+    Session,
+    /// A place in an earlier step's reply.
+    Answer,
+    /// The clock, or chance.
+    Clock,
+    /// Standard operations over the request and the session: a digest, a table the site ships, a format.
+    Expression,
+    /// The value the first learn's request carried, sent again: a value nothing on the route makes anew.
+    Recalled,
+    /// A function of the page's own script, run for the value.
+    Function,
+    /// A program written for the value, run in the sandbox.
+    Program,
+    /// Only the page's own code makes it: the step's request is the page's.
+    PageCode,
+}
+
+impl Source {
+    /// In the coverage reading's words.
+    pub fn said(self) -> &'static str {
+        match self {
+            Source::Constant => "a constant",
+            Source::Input => "the caller's input",
+            Source::Session => "the session",
+            Source::Answer => "an earlier answer",
+            Source::Clock => "a fresh clock id",
+            Source::Expression => "an expression",
+            Source::Recalled => "the walk's value, recalled",
+            Source::Function => "the page's function",
+            Source::Program => "a program",
+            Source::PageCode => "the page's code alone",
+        }
+    }
+
+    fn of(expr: &Expr, rung: u8) -> Source {
+        let dearest = |parts: &mut dyn Iterator<Item = &Expr>| parts.map(|e| Source::of(e, rung)).max().unwrap_or(Source::Constant);
+        match expr {
+            Expr::Text { .. } => Source::Constant,
+            Expr::Nothing { .. } if rung >= 3 => Source::PageCode,
+            Expr::Nothing { .. } => Source::Constant,
+            Expr::Slot { .. } | Expr::Given { .. } | Expr::File { .. } => Source::Input,
+            Expr::Cookie { .. } | Expr::Stored { .. } => Source::Session,
+            Expr::Read { .. } | Expr::Pick { .. } => Source::Answer,
+            Expr::Fresh { .. } | Expr::Stamp { .. } => Source::Clock,
+            Expr::Sent { .. } | Expr::Hash { .. } | Expr::Hmac { .. } | Expr::Solve { .. } | Expr::Lookup { .. } => Source::Expression,
+            Expr::Recalled { .. } => Source::Recalled,
+            Expr::Function { .. } => Source::Function,
+            Expr::Program { .. } | Expr::ProgramReading { .. } => Source::Program,
+            Expr::Join { parts, .. } => dearest(&mut parts.iter()),
+            Expr::Swap { within, now, .. } => dearest(&mut [within.as_ref(), now.as_ref()].into_iter()),
+            Expr::Slice { of, .. } | Expr::Else { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Format { of, .. } => Source::of(of, rung),
+        }
+    }
+
+    /// What fills a hole: its first way, the one a call tries first. A value seen once with nothing to say what it is
+    /// (an open hole) is the walk's own value, recalled.
+    pub fn of_hole(hole: &route::Hole) -> Source {
+        match hole.ways.first() {
+            Some(way) if hole.open && matches!(way.expr, Expr::Text { .. }) => Source::Recalled,
+            Some(way) => Source::of(&way.expr, way.rung),
+            None => Source::PageCode,
+        }
+    }
+}
+
+/// Every value a graph's steps send, by step and place, and what makes it, read off the body the graph says
+/// (`from_graph`): each hole by its first way, and each value the page's code writes that no way of the body makes as
+/// the page's code alone.
+pub fn sources(graph: &Graph) -> Vec<(usize, Place, Source)> {
+    let mut out = Vec::new();
+    for (i, step) in graph.steps.iter().enumerate() {
+        let said = step_of(graph, step);
+        for hole in &said.holes {
+            out.push((i, hole.at.clone(), Source::of_hole(hole)));
+        }
+        for p in &step.page_producers {
+            let at = place_of(&p.loc);
+            if !said.holes.iter().any(|h| h.at == at) {
+                out.push((i, at, Source::PageCode));
+            }
+        }
+    }
+    out
+}
+
+/// The values of a graph nothing on its route makes anew (`route.value-dag`): only the page's own code makes them, or
+/// the walk shows them made anew on every call and the route only ever recalls the first learn's. Each is
+/// `(step, place, why)`. Read off [`sources`], so the coverage reading and the learn's own line say one thing.
+pub fn opaque_leaves(graph: &Graph, trace: &crate::trace::Trace) -> Vec<(usize, String, &'static str)> {
+    let place = |at: &Place| match loc_of(at) {
+        Loc::Header(h) => format!("header:{}", h.to_ascii_lowercase()),
+        Loc::Query(k) => format!("query:{k}"),
+        Loc::Json(p) => format!("body:{p}"),
+        other => format!("{other:?}").to_ascii_lowercase(),
+    };
+    sources(graph)
+        .into_iter()
+        .filter_map(|(i, at, source)| match source {
+            Source::PageCode => Some((i, place(&at), "only the page's own code makes it")),
+            Source::Recalled if matches!(&at, Place::Header(h) if crate::graph::made_per_call(trace, h)) => Some((i, place(&at), "made anew on every call, only ever recalled")),
+            _ => None,
+        })
+        .collect()
+}
+
 /// One step of a graph as a step of a body.
 pub fn step_of(graph: &Graph, step: &Step) -> route::Step {
     let made_by_the_page = page_made_holes(step);
@@ -1817,6 +1932,65 @@ pub(crate) mod tests {
         assert_eq!(hole("lang").ways[0].expr, Expr::text("en"), "the graph's, as it stands");
         // A body whose every hole a graph says lays nothing: what runs is the graph's own.
         assert!(overlay(&graph, Some(&body_of(vec![script_step("x0", "/api/search", vec![own], &items)]))).laid.is_empty());
+    }
+
+    /// Where each value of a route comes from is read off the way its body makes it (`route.value-dag`), one reader for
+    /// the coverage reading and the opaque leaves: the caller's word, a constant, the session, an earlier answer, the
+    /// clock, a digest, a program, the page's function, the walk's value recalled, the page's code alone. A value made
+    /// of several is the dearest of them. A value is an opaque leaf when only the page's code makes it, or when the walk
+    /// shows it made anew on every call and the route only recalls it; the page's function is no opaque leaf.
+    #[test]
+    fn the_coverage_reading_counts_each_value_by_the_way_its_body_makes_it() {
+        let items = serde_json::json!({ "items": [] });
+        let header = |key: &str| serde_json::json!({ "in": "header", "key": key });
+        let fields = serde_json::json!([
+            query_input("q", "q", "lamp"),
+            { "loc": { "in": "query", "key": "lang" }, "class": "constant", "value": "en", "origin": null },
+            { "loc": header("x-sid"), "class": "minted", "name": "sid" },
+            { "loc": header("x-token"), "class": "derived", "origin": { "exchange": 0, "url": "https://shop.example/api/token", "at": { "from": "json", "pointer": "/t" }, "wrap": ["Bearer ", ""] } },
+            { "loc": header("x-ts"), "class": "fresh", "value": "t-1700000000000", "id": "1700000000000", "clock": "millis" },
+            { "loc": header("x-sign"), "class": "recipe", "recipe": { "algo": "md5", "separator": ";", "parts": [{ "part": "path" }, { "part": "fresh", "template": "{ms}" }] } },
+            { "loc": header("x-gen"), "class": "generated", "program": "function sign(ctx){return ctx.path}", "evidence": { "header": "x-gen", "sightings": 2, "proposed_by": "agent", "evidence_hash": "0" } },
+            { "loc": header("x-req"), "class": "unconfirmed", "value": "r-1" },
+            { "loc": header("x-ab"), "class": "unconfirmed", "value": "ab-1" },
+        ]);
+        let mut step = graph_step_at(1, "/api/search?q={q}&lang=en", fields, &items);
+        step["page_producers"] = serde_json::json!([
+            { "loc": header("x-made"), "producer": { "script": "https://shop.example/app.js", "at": 0 }, "recalled": "m-1",
+              "function": { "module": "100", "export": "kc", "args": [{ "from": "call", "field": "path" }] } },
+            { "loc": header("x-boot"), "producer": { "script": "https://shop.example/app.js", "at": 9 } },
+        ]);
+        let graph = the_graph(vec![graph_step_at(0, "/api/token", serde_json::json!([]), &serde_json::json!({ "t": "x" })), step]);
+        let sources: Vec<(String, Source)> = sources(&graph).into_iter().filter(|(i, _, _)| *i == 1).map(|(_, at, s)| (at.to_string(), s)).collect();
+        let of = |place: &str| sources.iter().find(|(at, _)| at.contains(place)).map(|(_, s)| *s);
+        assert_eq!(of("q"), Some(Source::Input));
+        assert_eq!(of("lang"), Some(Source::Constant));
+        assert_eq!(of("x-sid"), Some(Source::Session));
+        assert_eq!(of("x-token"), Some(Source::Answer), "a reply's value inside text of the walk's");
+        assert_eq!(of("x-ts"), Some(Source::Clock));
+        assert_eq!(of("x-sign"), Some(Source::Expression), "a digest over the request and the clock");
+        assert_eq!(of("x-gen"), Some(Source::Program));
+        assert_eq!(of("x-req"), Some(Source::Recalled));
+        assert_eq!(of("x-made"), Some(Source::Function));
+        assert_eq!(of("x-boot"), Some(Source::PageCode));
+
+        // x-req goes out anew on each of two calls the walk made; x-ab the same on both.
+        let call = |req: &str| Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/api/search?q=lamp".parse().unwrap(),
+            request_headers: vec![("x-req".into(), req.into()), ("x-ab".into(), "ab-1".into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        let trace = crate::trace::Trace { exchanges: vec![call("r-1"), call("r-2")], inputs: vec![] };
+        let leaves: Vec<(String, &str)> = opaque_leaves(&graph, &trace).into_iter().map(|(_, place, why)| (place, why)).collect();
+        assert_eq!(leaves, vec![("header:x-req".to_string(), "made anew on every call, only ever recalled"), ("header:x-boot".to_string(), "only the page's own code makes it")]);
+        assert_eq!(crate::graph::opaque_leaves(&graph, &trace).len(), 2, "the graph's reading is this one");
     }
 
     /// A read the site refuses is made again one way down for each value the page makes anew on every call (a hole with

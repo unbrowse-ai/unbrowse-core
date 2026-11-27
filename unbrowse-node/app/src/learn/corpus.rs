@@ -148,9 +148,9 @@ fn cases_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 /// Where every value on every kept route comes from (`route.value-dag`), read off every kept walk with no site asked:
-/// each value a route's steps send, counted by its source (an input, a constant, an earlier answer, the session, a
-/// recipe, a program, the page's function, a fresh clock id, the walk's value recalled, or the page's code alone), and
-/// the opaque leaves (`graph::opaque_leaves`) by where they sit. Prints; it judges nothing. `UNBROWSE_CORPUS` as above.
+/// each value a route's steps send, counted by the way the route's body makes it (`body::sources`: an input, a
+/// constant, the session, an earlier answer, the clock, an expression, the walk's value recalled, the page's function,
+/// a program, or the page's code alone), and the opaque leaves (`body::opaque_leaves`) by where they sit. Prints; it judges nothing. `UNBROWSE_CORPUS` as above.
 #[test]
 fn what_sources_every_value_on_every_kept_route() {
     let _offline = unbrowse_learn::http::offline();
@@ -161,25 +161,9 @@ fn what_sources_every_value_on_every_kept_route() {
         let Ok(walk) = case_walk(dir) else { continue };
         let Ok(p) = picked_route(&walk.url, &walk.goal, walk.trace, &walk.probes, walk.visited.as_deref(), walk.recording) else { continue };
         routes += 1;
-        for step in &p.route.graph.steps {
-            for f in &step.fields {
-                use unbrowse_learn::graph::Class as C;
-                let source = match &f.class {
-                    C::Input { .. } | C::Piece { .. } | C::File { .. } => "the caller's input",
-                    C::Constant { .. } => "a constant",
-                    C::Derived { .. } | C::CookieIn { .. } => "an earlier answer",
-                    C::Minted { .. } => "the session",
-                    C::Recipe { .. } => "a recipe",
-                    C::Generated { .. } => "a program",
-                    C::Fresh { .. } => "a fresh clock id",
-                    C::Unconfirmed { .. } => "the walk's value, recalled",
-                    C::Computed | C::Script { .. } => "the page's code alone",
-                };
-                *by_source.entry(source).or_default() += 1;
-            }
-            for pp in &step.page_producers {
-                *by_source.entry(if pp.function.is_some() { "the page's function" } else { "the page's code alone" }).or_default() += 1;
-            }
+        // Each value by the way the route's body makes it: the one reader of where a value comes from.
+        for (_, _, source) in unbrowse_learn::body::sources(&p.route.graph) {
+            *by_source.entry(source.said()).or_default() += 1;
         }
         for (_, place, why) in unbrowse_learn::graph::opaque_leaves(&p.route.graph, &p.trace) {
             *leaves.entry(format!("{place} ({why})")).or_default() += 1;
