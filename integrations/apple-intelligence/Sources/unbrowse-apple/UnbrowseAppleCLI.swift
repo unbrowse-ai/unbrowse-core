@@ -33,13 +33,19 @@ struct UnbrowseAppleCLI {
             case "spotlight":
                 try await runSpotlight(Array(args.dropFirst()))
             default:
-                fputs("unbrowse-apple: unknown command '\(command)'\n\n", stderr)
+                writeStderr("unbrowse-apple: unknown command '\(command)'\n\n")
                 printUsage()
                 exit(2)
             }
         } catch {
-            fputs("error: \(error.localizedDescription)\n", stderr)
+            writeStderr("error: \(error.localizedDescription)\n")
             exit(1)
+        }
+    }
+
+    private static func writeStderr(_ message: String) {
+        if let data = message.data(using: .utf8) {
+            FileHandle.standardError.write(data)
         }
     }
 
@@ -296,10 +302,12 @@ struct UnbrowseAppleCLI {
             switch args[i] {
             case "--goal":
                 i += 1
-                if i < args.count { goal = args[i] }
+                guard i < args.count else { throw UnbrowseError.invalidJSON("missing value after --goal") }
+                goal = args[i]
             case "--url":
                 i += 1
-                if i < args.count { url = args[i] }
+                guard i < args.count else { throw UnbrowseError.invalidURL("missing value after --url") }
+                url = args[i]
             case "--clipboard":
                 useClipboard = true
             case "--copy":
@@ -348,7 +356,10 @@ struct UnbrowseAppleCLI {
         var requireTouchID = false
         var i = 1
         while i < args.count {
-            if args[i] == "--inputs", i + 1 < args.count {
+            if args[i] == "--inputs" {
+                guard i + 1 < args.count else {
+                    throw UnbrowseError.invalidJSON("missing JSON object after --inputs")
+                }
                 inputsRaw = args[i + 1]
                 i += 2
             } else if args[i] == "--touch-id" {

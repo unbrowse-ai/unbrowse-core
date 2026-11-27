@@ -272,7 +272,9 @@ struct SelfTestRunner {
                 print("PASS  \(name)")
                 passed += 1
             } catch {
-                fputs("FAIL  \(name): \(error)\n", stderr)
+                if let errData = "FAIL  \(name): \(error)\n".data(using: .utf8) {
+                    FileHandle.standardError.write(errData)
+                }
                 failed += 1
             }
         }
@@ -438,6 +440,23 @@ struct SelfTestRunner {
         try assertTrue(tinyOut.count <= 120, "tiny write compaction exceeded 120 chars (\(tinyOut.count)): \(tinyOut)")
         try assertTrue(tinyOut.contains("\"possible_commit\":true"), "possible_commit lost on null-data failed write: \(tinyOut)")
         try assertTrue(tinyOut.contains("\"retry\":\"check_first\""), "retry lost on null-data failed write: \(tinyOut)")
+
+        // Non-read side-effect warning (`also_sends`) must be preserved on both `do` and `call` envelopes.
+        let doAlsoSends: [String: Any] = [
+            "how": "called",
+            "route": ["id": "rt_side_effect", "also_sends": ["POST /api/cart/add"]],
+            "result": ["ok": true, "data": ["items": 1]],
+        ]
+        let doAlsoOut = ResponseCompactor.compactJSON(try JSONSerialization.data(withJSONObject: doAlsoSends), maxChars: 800)
+        try assertTrue(doAlsoOut.contains("also_sends") && doAlsoOut.contains("POST \\/api\\/cart\\/add") || doAlsoOut.contains("POST /api/cart/add"), "also_sends lost on do: \(doAlsoOut)")
+
+        let callAlsoSends: [String: Any] = [
+            "ok": true,
+            "data": ["items": 1],
+            "also_sends": ["POST /api/cart/add"],
+        ]
+        let callAlsoOut = ResponseCompactor.compactJSON(try JSONSerialization.data(withJSONObject: callAlsoSends), maxChars: 800)
+        try assertTrue(callAlsoOut.contains("also_sends"), "also_sends lost on call: \(callAlsoOut)")
     }
 
     static func testClientCollectsStillWorkingAsk() async throws {
@@ -509,6 +528,14 @@ struct SelfTestRunner {
         let pccActions = pccParsed?["WFWorkflowActions"] as? [[String: Any]] ?? []
         try assertEqual(pccActions.count, 4, "expected Ask + Run Shell Script + Use Model (PCC) + Show Result")
         try assertEqual(pccActions[2]["WFWorkflowActionIdentifier"] as? String ?? "", "is.workflow.actions.askllm")
+
+        // Passing an existing directory to resolveOutputURL must place the shortcut inside it, never replace the directory.
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ub-shortcut-dir-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let resolved = ShortcutInstaller.resolveOutputURL(tempDir, mode: .onDevice)
+        try assertEqual(resolved.deletingLastPathComponent().standardizedFileURL, tempDir.standardizedFileURL)
+        try assertEqual(resolved.lastPathComponent, "Ask Unbrowse.shortcut")
     }
 
     static func testNativeMacCapabilities() async throws {
@@ -559,6 +586,11 @@ struct SelfTestRunner {
         try assertEqual(routes.count, 1)
         try assertEqual(routes[0].id, "rt_hn_1")
         try assertEqual(routes[0].site, "news.ycombinator.com")
+
+        // Literal `+` in search queries must be percent-encoded as `%2B` so form decoders don't turn `C++` into `C  `.
+        _ = try await client.search(query: "C++")
+        let plusTarget = fake.seenRequests.last(where: { $0.target.hasPrefix("/v1/routes") })?.target ?? ""
+        try assertTrue(plusTarget.contains("q=C%2B%2B"), "expected %2B encoding for literal plus, got: \(plusTarget)")
 
         let doResp = try await client.doGoal(goal: "search HN stories", url: "https://hn.algolia.com/?q=swift")
         try assertTrue(String(data: doResp, encoding: .utf8)?.contains("Swift 6 on macOS") == true)

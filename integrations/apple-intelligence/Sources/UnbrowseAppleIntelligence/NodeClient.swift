@@ -334,7 +334,14 @@ public final class UnbrowseNodeClient: Sendable {
         let basePath = components.path == "/" ? "" : components.path
         components.path = basePath + (path.hasPrefix("/") ? path : "/\(path)")
         if !queryItems.isEmpty {
-            components.queryItems = queryItems
+            // Percent-encode literal `+` as `%2B` so form-style query decoders (Axum Query) don't turn `C++` into `C  `.
+            var allowed = CharacterSet.urlQueryAllowed
+            allowed.remove(charactersIn: "+&=?")
+            components.percentEncodedQuery = queryItems.map { item in
+                let k = item.name.addingPercentEncoding(withAllowedCharacters: allowed) ?? item.name
+                let v = (item.value ?? "").addingPercentEncoding(withAllowedCharacters: allowed) ?? (item.value ?? "")
+                return "\(k)=\(v)"
+            }.joined(separator: "&")
         }
         guard let url = components.url else {
             throw UnbrowseError.invalidURL("\(configuration.nodeURL.absoluteString)\(path)")
