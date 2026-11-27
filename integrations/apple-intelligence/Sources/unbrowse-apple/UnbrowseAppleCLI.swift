@@ -72,10 +72,12 @@ struct UnbrowseAppleCLI {
 
     private static func runStatus(jsonMode: Bool) async throws {
         let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        let compiledWithFM: Bool
         let aiAvailable: Bool
         let aiSummary: String
 
         #if canImport(FoundationModels)
+        compiledWithFM = true
         if #available(macOS 26.0, *) {
             let status = UnbrowseAppleIntelligenceAgent.availability()
             aiAvailable = status.isAvailable
@@ -85,6 +87,7 @@ struct UnbrowseAppleCLI {
             aiSummary = "requires macOS 26.0 or later for on-device FoundationModels"
         }
         #else
+        compiledWithFM = false
         aiAvailable = false
         aiSummary = "built without FoundationModels SDK (requires macOS 26 SDK)"
         #endif
@@ -105,6 +108,7 @@ struct UnbrowseAppleCLI {
             let payload: [String: Any] = [
                 "macos": osVersion,
                 "apple_intelligence": [
+                    "compiled_with_foundation_models": compiledWithFM,
                     "available": aiAvailable,
                     "status": aiSummary,
                 ],
@@ -211,6 +215,9 @@ struct UnbrowseAppleCLI {
         let client = UnbrowseNodeClient()
         let data = try await client.doGoal(goal: finalGoal, url: url)
         print(String(data: data, encoding: .utf8) ?? "")
+        if UnbrowseResponseStatus.indicatesFailure(data) {
+            exit(1)
+        }
     }
 
     private static func runSearch(_ args: [String]) async throws {
@@ -246,5 +253,8 @@ struct UnbrowseAppleCLI {
         let client = UnbrowseNodeClient()
         let data = try await client.callRoute(id: routeId, inputs: inputs)
         print(String(data: data, encoding: .utf8) ?? "")
+        if UnbrowseResponseStatus.indicatesFailure(data) {
+            exit(1)
+        }
     }
 }
