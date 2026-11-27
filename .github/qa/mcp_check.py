@@ -33,12 +33,14 @@ import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")  # spec: 1-128 characters, letters, digits, _ - .
 PNG = b"\x89PNG\r\n\x1a\n"
+PNG_END = b"\0\0\0\0IEND\xaeB`\x82"
 MAX_LIST_BYTES = 64_000  # a client holds the whole list in every turn's context
 
 
@@ -235,8 +237,11 @@ def schema_problem(error):
     return f"reply breaks its schema at {where}: {message[:240]} (schema {'/'.join(map(str, error.schema_path))})"
 
 
-def is_png(path):
-    return path.is_file() and path.read_bytes()[:8] == PNG
+def is_png(path, *, complete=False):
+    if not path.is_file():
+        return False
+    image = path.read_bytes()
+    return image.startswith(PNG) and (not complete or image.endswith(PNG_END))
 
 
 def draw_card(card, title, said, answer):
@@ -258,17 +263,22 @@ def chrome_shot(chrome, url, target, profile):
     unsandboxed = ["--no-sandbox"] if os.environ.get("QA_CHROME_NO_SANDBOX") == "1" else []
     # Twice: on a busy Mac a headless Chrome now and then exits with no picture of a local page (QA 44915399195,
     # do-data-url's card). A picture is not a verdict, so a second try changes no step's result but its picture.
-    for _ in range(2):
-        try:
-            subprocess.run(
-                [chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--window-size=1280,900",
-                 *unsandboxed, f"--user-data-dir={profile}", f"--screenshot={target}", url],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90, check=False,
-            )  # fmt: skip
-        except subprocess.TimeoutExpired:
-            continue
-        if is_png(target):
-            return True
+    target.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        for attempt in range(2):
+            screenshot = Path(folder) / f"{attempt}.png"
+            try:
+                subprocess.run(
+                    [chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--window-size=1280,900",
+                     *unsandboxed, f"--user-data-dir={profile}", f"--screenshot={screenshot}", url],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90, check=False,
+                )  # fmt: skip
+            except subprocess.TimeoutExpired:
+                # Chrome can finish writing the screenshot before it gets stuck exiting.
+                pass
+            if is_png(screenshot, complete=True):
+                screenshot.replace(target)
+                return True
     return False
 
 
@@ -285,15 +295,19 @@ def shoot(mcp, chrome, shots, step, saved):
         url = fill(spec.get("url"), saved) if spec.get("url") else None
     why = None
     if session:
-        reply = mcp.request("tools/call", {"name": "unbrowse_browse", "arguments": {"do": ["screenshot", str(target)], "session": session}}, timeout=60)
-        text = reply_of(reply.get("result"))[2]
-        if not is_png(target):
-            for found in re.findall(r"(/[^\s\"']+\.png)", text):
-                if is_png(Path(found)):
-                    shutil.copyfile(found, target)
-                    break
-        if is_png(target):
-            return target, "the node's browser", None
+        target.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(dir=shots) as folder:
+            screenshot = Path(folder) / target.name
+            reply = mcp.request("tools/call", {"name": "unbrowse_browse", "arguments": {"do": ["screenshot", str(screenshot)], "session": session}}, timeout=60)
+            text = reply_of(reply.get("result"))[2]
+            if not is_png(screenshot):
+                for found in re.findall(r"(/[^\s\"']+\.png)", text):
+                    if is_png(Path(found)):
+                        shutil.copyfile(found, screenshot)
+                        break
+            if is_png(screenshot):
+                screenshot.replace(target)
+                return target, "the node's browser", None
         if not url:
             got = mcp.request("tools/call", {"name": "unbrowse_browse", "arguments": {"do": ["get", "url"], "session": session}}, timeout=60)
             url = (re.findall(r"https?://[^\s\"'\\]+", reply_of(got.get("result"))[2]) or [None])[0]
