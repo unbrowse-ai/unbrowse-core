@@ -1,14 +1,17 @@
 """qa_tools.py: QA's terminal runs only the product's listed commands, hands them nothing but the node's own settings,
 scrubs keys from what comes back, and pictures and logs every call. No node: fake programs stand in."""
+import http.server
 import json
 import re
 import os
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 TMP = Path(tempfile.mkdtemp())
 os.environ.update({"QA_SHOTS": str(TMP / "shots"), "QA_WORK": str(TMP / "work"), "QA_FIXTURES": str(TMP / "fixtures"),
@@ -153,6 +156,7 @@ class Window(unittest.TestCase):
     """The window draws itself: no screen is read, no key reaches another app, on a person's own Mac or anywhere."""
 
     def setUp(self):
+        (TMP / "shots").mkdir(exist_ok=True)
         path = TMP / "bin/unbrowse-window"
         path.write_text(WINDOW)
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
@@ -182,6 +186,8 @@ class Window(unittest.TestCase):
         err, text = call("window", {"action": "click", "text": "Nope", "wait_s": 0.1})
         self.assertTrue(err)
         self.assertIn("TextNotFound", text)
+        self.assertIn("current picture: ", text)
+        self.assertTrue(qa_tools.is_png(Path(text.rsplit("current picture: ", 1)[1])))
         call("window", {"action": "click", "text": "Add a card", "wait_s": 0.1})
         self.assertIn("--nanoui-script=live:3;click:Vault;live:2;click:Add a card;live:2", self.runs()[-1])
         call("window", {"action": "click", "text": "Money", "wait_s": 0.1})
@@ -206,6 +212,48 @@ class Window(unittest.TestCase):
         drawn = self.runs()[-1]
         self.assertIn("--nanoui-wait=0 ", drawn)
         self.assertTrue(drawn.endswith("--nanoui-script=live:3;live:9"), drawn)
+
+    def test_a_picture_waits_for_the_real_owner_ask(self):
+        qa_tools.SHOTS.parent.mkdir(parents=True, exist_ok=True)
+        err, text = call("window", {"action": "open", "wait_s": 0.2})
+        self.assertFalse(err, text)
+        first_poll = threading.Event()
+        pending = threading.Event()
+        requests = []
+
+        class Hands(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append((self.path, self.headers["Authorization"]))
+                self.rfile.read(int(self.headers["Content-Length"]))
+                asks = [{"id": "pending"}] if pending.is_set() else []
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"asks": asks}).encode())
+                first_poll.set()
+
+            def log_message(self, *_):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Hands) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                with patch.dict(os.environ, UNBROWSE_NODE=f"http://127.0.0.1:{server.server_port}"):
+                    err, text = call("window", {"action": "shot", "when_owner_asks": True, "name": "pending-ask"})
+                    self.assertFalse(err, text)
+                    self.assertTrue(first_poll.wait(3), text)
+                    target = Path(text.rsplit(" at ", 1)[1])
+                    self.assertFalse(target.exists())
+                    pending.set()
+                    deadline = time.monotonic() + 4
+                    while not target.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(qa_tools.is_png(target))
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertTrue(all(request == ("/owner/hands", "Bearer owner-token-zyxwvu987") for request in requests))
+        self.assertIn("--nanoui-script=live:3", self.runs()[-1])
 
     def test_a_step_that_changed_the_node_is_not_done_again(self):
         call("window", {"action": "open", "wait_s": 0.2})
