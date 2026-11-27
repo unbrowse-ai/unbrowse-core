@@ -53,9 +53,9 @@ CREATE VIEW ours AS
   SELECT 'ffffffffffffffffffffffffffffffff' AS install_id, 'gate' AS why
   UNION SELECT value, 'listed' FROM ours_list WHERE kind = 'install'
   UNION SELECT DISTINCT e.install_id, 'listed version' FROM events e JOIN ours_list l ON l.kind = 'version' AND l.value = e.version
-  UNION SELECT DISTINCT install_id, 'source build' FROM events WHERE version LIKE '0.%'
-  UNION SELECT DISTINCT install_id, 'test build' FROM events
-    WHERE instr(version, '-') > 0 AND version NOT IN (SELECT version FROM offered_list)
+  -- one term for both builds: Cloudflare's SQLite takes at most 5 terms in a compound SELECT (test/d1.mjs)
+  UNION SELECT DISTINCT install_id, CASE WHEN version LIKE '0.%' THEN 'source build' ELSE 'test build' END FROM events
+    WHERE version LIKE '0.%' OR (instr(version, '-') > 0 AND version NOT IN (SELECT version FROM offered_list))
   UNION SELECT DISTINCT install_id, 'internal tag' FROM events WHERE from_tag IN ('internal', 'dev', 'ci', 'test');
 
 -- Bug reports (POST /v1/reports). A report's text is never kept here: it goes into the public GitHub issue. What is

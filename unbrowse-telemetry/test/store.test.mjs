@@ -3,11 +3,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
 
 import { handle, KEEP_DAYS } from "../src/index.js";
 import { client, migrate, namedQueries } from "../src/sql.js";
-import { fakeStore, sqlExec } from "./d1.mjs";
+import { cloudflareSqlite, fakeStore, sqlExec } from "./d1.mjs";
 
 const QUERIES = readFileSync(new URL("../queries.sql", import.meta.url), "utf8");
 const TOKEN = "an-admin-token-of-length";
@@ -15,7 +14,7 @@ const GATE = "f".repeat(32);
 const ID = "0123456789abcdef0123456789abcdef";
 
 function store(opts) {
-  const db = new DatabaseSync(":memory:");
+  const db = cloudflareSqlite();
   db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
   return { db, env: { TELEMETRY_DB: client(fakeStore(db, opts)), QUERIES, ADMIN_TOKEN: TOKEN } };
 }
@@ -123,7 +122,7 @@ const OLD_EVENTS = `CREATE TABLE events (id INTEGER PRIMARY KEY, received_hour I
   error_class TEXT)`;
 
 test("a store made before from_tag gets the column, keeps its rows, and the next start changes nothing", async () => {
-  const db = new DatabaseSync(":memory:");
+  const db = cloudflareSqlite();
   db.exec(OLD_EVENTS);
   db.exec("INSERT INTO events (received_hour, event, version, os, install_id, outcome) VALUES (3600, 'node_start', '1.0.0', 'linux', '" + ID + "', 'ok')");
   // As the store starts: schema.sql, then the migration. Twice, as every start does it.
@@ -143,7 +142,7 @@ test("a store made before from_tag gets the column, keeps its rows, and the next
 });
 
 test("a column another start added meanwhile is not an error; any other failure is", () => {
-  const db = new DatabaseSync(":memory:");
+  const db = cloudflareSqlite();
   db.exec(OLD_EVENTS);
   const exec = sqlExec(db);
   // The look says the column is missing, and by the ALTER it is there: as two starts racing.
@@ -420,4 +419,15 @@ test("period counts the last 7, 30 or 90 days against the days before, real and 
   assert.deepEqual(by["previous|real"], { active: 1, new_installs: 1, calling: 1, first_good: 1, calls: 1, ok_calls: 1 });
   assert.deepEqual(by["current|ours"], { active: 1, new_installs: 1, calling: 1, first_good: 1, calls: 1, ok_calls: 1 });
   for (const bad of ["", "?days=14", "?days=7;DROP", "?days=400"]) assert.equal((await handle(get(`period${bad}`), env)).status, 400, bad);
+});
+
+// UNB-315, staging gate 2026-11-27: a sixth UNION term in the `ours` view ("test build") made the Durable Object's
+// start fail on Cloudflare's SQLite ("too many terms in compound SELECT"), so every batch and every question answered 503.
+test("the store starts on Cloudflare's SQLite: schema.sql and every named question fit its compound SELECT limit", async () => {
+  const { env } = store();
+  assert.equal((await handle(post([event()]), env)).status, 204);
+  for (const name of Object.keys(namedQueries(QUERIES))) {
+    const q = name === "install" ? `install?id=${ID}` : name === "period" ? "period?days=30" : name;
+    assert.equal((await handle(get(q), env)).status, 200, name);
+  }
 });
