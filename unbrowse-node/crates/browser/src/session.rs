@@ -2141,7 +2141,7 @@ pub async fn mint_noting_browser(opts: MintOptions, note: Option<fn()>) -> Resul
 /// [`mint`] with the asks it has already made: a recursive walk counts them, so a site that keeps refusing ends in an
 /// answer instead of a new browser.
 async fn mint_at(opts: MintOptions, asked: u8, note: Option<fn()>) -> Result<MintedSession, String> {
-    use crate::cdp::chrome::{launch_chrome, LaunchOptions};
+    use crate::cdp::chrome::{launch_chrome_noting_spawn, LaunchOptions};
     use crate::cdp::client::CdpClient;
 
     // Attach when the caller names a browser, launch only when it does not.
@@ -2175,10 +2175,7 @@ async fn mint_at(opts: MintOptions, asked: u8, note: Option<fn()>) -> Result<Min
             launch.profile = opts.profile.clone();
             launch.args = opts.args.clone();
             launch.executable_path = opts.executable_path.clone();
-            let chrome = launch_chrome(&launch)?;
-            if let Some(note) = note {
-                note();
-            }
+            let chrome = launch_chrome_noting_spawn(&launch, note)?;
             (CdpClient::connect(&chrome.ws_url).await?, Some(chrome))
         }
     };

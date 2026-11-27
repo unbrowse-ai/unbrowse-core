@@ -207,8 +207,14 @@ fn counted(said: &str) -> usize {
 /// Takes `s`'s steps through `act` (a browser command) and `vault` (a fill the vault types). A sign-in's first field
 /// not being on its page means the site didn't ask: the session is alive, and nothing is typed. One whose last login
 /// field is still there after it was sent didn't take.
+#[cfg(test)]
 fn steps(s: &Setup, act: &mut dyn FnMut(&[String]) -> Result<String, String>, vault: &mut dyn FnMut(&[String]) -> Result<String, String>) -> Result<(), String> {
+    steps_with_browser(s, act, vault, &mut false)
+}
+
+fn steps_with_browser(s: &Setup, act: &mut dyn FnMut(&[String]) -> Result<String, String>, vault: &mut dyn FnMut(&[String]) -> Result<String, String>, browser: &mut bool) -> Result<(), String> {
     act(&command(&["open", &s.page]))?;
+    *browser = true;
     let aimed = |f: fn(&Step) -> bool| s.steps.iter().filter(|x| f(x)).filter_map(Step::at).next_back();
     if s.kind == Kind::SignIn {
         if let Some(first) = s.steps.iter().find_map(Step::at) {
@@ -250,6 +256,10 @@ fn steps(s: &Setup, act: &mut dyn FnMut(&[String]) -> Result<String, String>, va
 /// Runs `s` for `site`, leaving the browser open: the caller ends it with `browse::heal_done`. `node` opens the vault; a
 /// choice needs none.
 pub fn run(s: &Setup, site: &str, who: &str, node: Option<&crate::Node>) -> Result<(), String> {
+    run_with_browser(s, site, who, node, &mut false)
+}
+
+fn run_with_browser(s: &Setup, site: &str, who: &str, node: Option<&crate::Node>, browser: &mut bool) -> Result<(), String> {
     if resting(site, s.kind) {
         return Err(match s.kind {
             Kind::SignIn => "signing in didn't take a while ago, so the node isn't trying again yet".into(),
@@ -264,7 +274,7 @@ pub fn run(s: &Setup, site: &str, who: &str, node: Option<&crate::Node>) -> Resu
     if s.kind == Kind::Choice {
         rest(site, s.kind);
     }
-    let done = steps(s, &mut act, &mut vault);
+    let done = steps_with_browser(s, &mut act, &mut vault, browser);
     if done.is_err() {
         rest(site, s.kind);
     }
@@ -286,25 +296,27 @@ pub fn run(s: &Setup, site: &str, who: &str, node: Option<&crate::Node>) -> Resu
     done
 }
 
-/// Runs `s`, ends the browsing, and hands back the session it left for `host`.
-pub fn earn(s: &Setup, host: &str, site: &str, who: &str, node: Option<&crate::Node>) -> Option<HashMap<String, String>> {
-    let done = run(s, site, who, node);
+/// Runs `s`, ends the browsing, and reports the session it earned and whether it opened the page.
+pub fn earn(s: &Setup, host: &str, site: &str, who: &str, node: Option<&crate::Node>) -> (Option<HashMap<String, String>>, bool) {
+    let mut browser = false;
+    let done = run_with_browser(s, site, who, node, &mut browser);
     if done.is_ok() {
         crate::learn::refresh_jar(host, site);
     }
     crate::browse::heal_done(site);
-    match done {
+    let jar = match done {
         Ok(()) => Some(store::read_json(&store::jar_path(host), &unbrowse_files::JAR)),
         Err(e) => {
             eprintln!("   [setup] {site}: {e}");
             None
         }
-    }
+    };
+    (jar, browser)
 }
 
 /// What a call hands the route client: signs the site in again, when the node knows how. `tried` says the call went
 /// through it, for the caller to read the call's own answer as whether it took (`judged_by_the_call`).
-pub fn signing_in(site: String, host: String, who: String, node: Option<Arc<crate::Node>>, tried: Arc<AtomicBool>, spent: Arc<AtomicBool>) -> Option<Box<dyn FnMut() -> Option<HashMap<String, String>> + Send>> {
+pub fn signing_in(site: String, host: String, who: String, node: Option<Arc<crate::Node>>, tried: Arc<AtomicBool>, spent: Arc<AtomicBool>, browser: Arc<AtomicBool>) -> Option<Box<dyn FnMut() -> Option<HashMap<String, String>> + Send>> {
     let s = load(&site).into_iter().find(|s| s.kind == Kind::SignIn)?;
     Some(Box::new(move || {
         // The login this call sent by the sign-in's own request and the site didn't take (`signing_in_plainly`) is the
@@ -313,7 +325,11 @@ pub fn signing_in(site: String, host: String, who: String, node: Option<Arc<crat
             return None;
         }
         tried.store(true, Ordering::Relaxed);
-        earn(&s, &host, &site, &who, node.as_deref())
+        let (jar, opened) = earn(&s, &host, &site, &who, node.as_deref());
+        if opened {
+            browser.store(true, Ordering::Relaxed);
+        }
+        jar
     }))
 }
 
@@ -704,6 +720,23 @@ pub(crate) mod tests {
     fn a_page_still_asking_after_the_login_went_is_a_failure() {
         let (done, _, _) = play(&sign_in(), 1, 1);
         assert!(done.unwrap_err().contains("still asks"));
+    }
+
+    #[test]
+    fn a_missing_choice_selector_still_counts_an_open_browser() {
+        let mut choice = sign_in();
+        choice.kind = Kind::Choice;
+        for opens in [true, false] {
+            let mut browser = false;
+            let mut act = |args: &[String]| match args[0].as_str() {
+                "open" if opens => Ok(String::new()),
+                "open" => Err("the page could not open".to_string()),
+                _ => Err("the selector is gone".to_string()),
+            };
+            let mut vault = |_: &[String]| panic!("no vault action should be reached");
+            assert!(steps_with_browser(&choice, &mut act, &mut vault, &mut browser).is_err());
+            assert_eq!(browser, opens);
+        }
     }
 
     /// The walk that exposed it: a slow site was still on the sign-in page at a fixed wait, which read as a wrong password
@@ -1123,7 +1156,7 @@ pub(crate) mod tests {
         let kept = seal("shop.example", read_sign_in(), Some(&keys));
         store::write_json(&path("spent.example"), &unbrowse_files::SETUPS, &vec![kept.clone()]).unwrap();
         let (tried, spent) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
-        let mut by_the_browser = signing_in("spent.example".into(), "spent.example".into(), "agent".into(), None, tried.clone(), spent).expect("a sign-in is kept");
+        let mut by_the_browser = signing_in("spent.example".into(), "spent.example".into(), "agent".into(), None, tried.clone(), spent, Arc::default()).expect("a sign-in is kept");
         assert!(by_the_browser().is_none() && !tried.load(Ordering::Relaxed), "nothing was typed");
         // The node's key isn't open: nothing is sent, and no login is spent.
         assert!(matches!(natively(&kept, "spent.example", "spent.example", "agent", None), Native::NotSent));

@@ -1156,6 +1156,10 @@ async fn ws_browser_pid(ws_url: &str, timeout: Duration) -> Option<u32> {
 }
 
 pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
+    launch_chrome_noting_spawn(options, None)
+}
+
+pub(crate) fn launch_chrome_noting_spawn(options: &LaunchOptions, note: Option<fn()>) -> Result<ChromeProcess, String> {
     let chrome_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
         None => find_chrome().ok_or_else(|| {
@@ -1209,7 +1213,7 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
     let mut last_err = String::new();
 
     for attempt in 1..=max_attempts {
-        match try_launch_chrome(&chrome_path, effective_options) {
+        match try_launch_chrome(&chrome_path, effective_options, note) {
             Ok(mut process) => {
                 // Transfer profile temp dir ownership to ChromeProcess for cleanup on Drop.
                 // The try_launch_chrome temp_user_data_dir is None here because we set profile
@@ -1320,15 +1324,15 @@ fn pipe_wait(windows: bool) -> Duration {
     Duration::from_secs(if windows { 10 } else { 30 })
 }
 
-fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<ChromeProcess, String> {
+fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions, note: Option<fn()>) -> Result<ChromeProcess, String> {
     let windows = cfg!(windows);
     let first = if windows && PIPE_SILENT.load(std::sync::atomic::Ordering::Relaxed) { Debugger::Port } else { Debugger::Pipe };
-    match try_launch_chrome_on(chrome_path, options, first) {
+    match try_launch_chrome_on(chrome_path, options, first, note) {
         Err(e) => match fallback_after(first, &e, windows) {
             Some(next) => {
                 PIPE_SILENT.store(true, std::sync::atomic::Ordering::Relaxed);
                 let _ = writeln!(std::io::stderr(), "[chrome] {e}; trying its debugger on a port instead");
-                try_launch_chrome_on(chrome_path, options, next).map_err(|port| format!("{e}; on a port: {port}"))
+                try_launch_chrome_on(chrome_path, options, next, note).map_err(|port| format!("{e}; on a port: {port}"))
             }
             None => Err(e),
         },
@@ -1354,7 +1358,7 @@ fn devtools_address(content: &str) -> Option<String> {
     path.starts_with("/devtools/browser/").then(|| format!("ws://127.0.0.1:{port}{path}"))
 }
 
-fn try_launch_chrome_on(chrome_path: &Path, options: &LaunchOptions, debugger: Debugger) -> Result<ChromeProcess, String> {
+fn try_launch_chrome_on(chrome_path: &Path, options: &LaunchOptions, debugger: Debugger, note: Option<fn()>) -> Result<ChromeProcess, String> {
     let ChromeArgs {
         args,
         user_data_dir,
@@ -1502,6 +1506,9 @@ fn try_launch_chrome_on(chrome_path: &Path, options: &LaunchOptions, debugger: D
     })?;
     // Noted at once, before it answers: a launch whose process stops while the browser starts leaves it too.
     super::launched::opened(child.id(), &user_data_dir);
+    if let Some(note) = note {
+        note();
+    }
 
     // A runtime-dir Chrome may be reattached by a later daemon; record which
     // process it is so that daemon can tell it from whatever else answers on
@@ -2847,7 +2854,7 @@ mod reattach_tests {
             args: vec!["--remote-debugging-port=9222".into(), "--disable-blink-features=Foo".into()],
             ..Default::default()
         };
-        let chrome = try_launch_chrome(&executable, &options).unwrap();
+        let chrome = try_launch_chrome(&executable, &options, None).unwrap();
         let args = std::fs::read_to_string(profile.path().join("args")).unwrap();
         assert!(args.lines().any(|a| a == "--remote-debugging-pipe"), "{args}");
         assert!(!args.contains("--remote-debugging-port"), "no port, even one asked for: {args}");
@@ -2869,7 +2876,7 @@ mod reattach_tests {
         let executable = super::fake_chrome(fixture.path(), "exec sleep 60");
         let profile = tempfile::tempdir().unwrap();
         let options = LaunchOptions { profile: Some(profile.path().to_string_lossy().into_owned()), ..Default::default() };
-        let mut chrome = try_launch_chrome(&executable, &options).unwrap();
+        let mut chrome = try_launch_chrome(&executable, &options, None).unwrap();
         let pid = chrome.id();
         chrome.share(BrowserHold::take(profile.path()));
         let other = BrowserHold::take(profile.path());
@@ -2900,7 +2907,10 @@ mod reattach_tests {
         }
         let profile = tempfile::tempdir().unwrap();
         let options = LaunchOptions { profile: Some(profile.path().to_string_lossy().into_owned()), ..Default::default() };
-        let err = try_launch_chrome(&executable, &options).err().unwrap();
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SPAWNED: AtomicBool = AtomicBool::new(false);
+        let err = try_launch_chrome(&executable, &options, Some(|| SPAWNED.store(true, Ordering::Relaxed))).err().unwrap();
+        assert!(SPAWNED.load(Ordering::Relaxed), "the browser ran before exiting");
         assert!(err.contains("exit code: 3") && err.contains("FATAL: cannot start"), "{err}");
     }
 
@@ -2919,7 +2929,7 @@ mod reattach_tests {
         }
         let profile = tempfile::tempdir().unwrap();
         let options = LaunchOptions { profile: Some(profile.path().to_string_lossy().into_owned()), ..Default::default() };
-        let err = try_launch_chrome(&executable, &options).err().unwrap();
+        let err = try_launch_chrome(&executable, &options, None).err().unwrap();
         assert!(err.contains("exit code: 3") && err.contains("FATAL: cannot start"), "{err}");
     }
 
@@ -2941,7 +2951,7 @@ mod reattach_tests {
         }
         let profile = tempfile::tempdir().unwrap();
         let options = LaunchOptions { profile: Some(profile.path().to_string_lossy().into_owned()), ..Default::default() };
-        let mut chrome = try_launch_chrome_on(&executable, &options, Debugger::Port).unwrap();
+        let mut chrome = try_launch_chrome_on(&executable, &options, Debugger::Port, None).unwrap();
         assert_eq!(chrome.ws_url, "ws://127.0.0.1:41234/devtools/browser/abc");
         let args = std::fs::read_to_string(profile.path().join("args")).unwrap();
         assert!(args.lines().any(|a| a == "--remote-debugging-port=0") && !args.contains("--remote-debugging-pipe"), "{args}");
@@ -2956,7 +2966,7 @@ mod reattach_tests {
         let profile = tempfile::tempdir().unwrap();
         let options = LaunchOptions { headless: true, profile: Some(profile.path().to_string_lossy().into_owned()), ..Default::default() };
         let started = std::time::Instant::now();
-        let chrome = try_launch_chrome_on(&executable, &options, Debugger::Port).unwrap();
+        let chrome = try_launch_chrome_on(&executable, &options, Debugger::Port, None).unwrap();
         assert!(started.elapsed() < Duration::from_secs(25), "{:?}", started.elapsed());
         assert!(chrome.ws_url.starts_with("ws://127.0.0.1:") && chrome.ws_url.contains("/devtools/browser/"), "{}", chrome.ws_url);
         let port: u16 = chrome.ws_url.split(':').nth(2).unwrap().split('/').next().unwrap().parse().unwrap();
@@ -3181,7 +3191,7 @@ exec sleep 60"#,
             headless: true,
             ..Default::default()
         };
-        let mut chrome = try_launch_chrome(&executable, &options).unwrap();
+        let mut chrome = try_launch_chrome(&executable, &options, None).unwrap();
         std::env::remove_var("AGENT_BROWSER_RUNTIME_DIR");
         let profile = runtime.path().to_path_buf();
         assert!(chrome.ws_url.starts_with("ws://127.0.0.1:"), "{}", chrome.ws_url);

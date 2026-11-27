@@ -653,6 +653,21 @@ class JudgeEvidence(unittest.TestCase):
         self.assertIn("Matched text verified", evidence)
         self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
 
+    def test_route_topup_keeps_the_saved_route_inside_a_long_close_reply(self):
+        reads = []
+        for action in ("snapshot", "eval", "get"):
+            for _ in range(2):
+                reply = call("unbrowse_browse", "s" * 7970)
+                reply["input"] = {"do": [action]}
+                reads.append(reply)
+        route = call("unbrowse_do", json.dumps({"how": "called", "result": {"ok": True, "data": "r" * 7900}}))
+        closed = call("unbrowse_browse", json.dumps({"output": "x" * 900,
+            "learned": [{"route_id": "learned-during-close"}], "note": "y" * 1050}))
+        closed["input"] = {"do": ["close"]}
+        evidence = run_gate.judge_evidence([*reads, route, closed])
+        self.assertIn("learned-during-close", evidence)
+        self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_route_topup_keeps_evidence_from_an_earlier_site_reply(self):
         earlier = call("unbrowse_do", json.dumps({"how": "called", "result": {
             "ok": True, "data": ("e" * 1000 + "Earlier result verified").ljust(7900, "r"),
