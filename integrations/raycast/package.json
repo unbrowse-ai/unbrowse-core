@@ -1,0 +1,183 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "unbrowse",
+  "title": "Unbrowse",
+  "description": "Turn any website into fast browserless API calls from Raycast and Raycast AI using your local Unbrowse node.",
+  "icon": "command-icon.png",
+  "author": "unbrowse",
+  "categories": [
+    "Developer Tools",
+    "Productivity",
+    "Web"
+  ],
+  "license": "Apache-2.0",
+  "preferences": [
+    {
+      "name": "nodeUrl",
+      "title": "Node URL",
+      "description": "Address of your local Unbrowse node.",
+      "type": "textfield",
+      "default": "http://127.0.0.1:7788",
+      "placeholder": "http://127.0.0.1:7788",
+      "required": false
+    },
+    {
+      "name": "unbrowseDir",
+      "title": "Unbrowse Data Directory",
+      "description": "Directory containing bridges/first, bridges/agent-*.token, and owner.token for zero-setup discovery.",
+      "type": "textfield",
+      "default": "~/.unbrowse",
+      "placeholder": "~/.unbrowse",
+      "required": false
+    },
+    {
+      "name": "agentToken",
+      "title": "Agent Token (Optional Override)",
+      "description": "Leave blank to auto-discover from ~/.unbrowse/bridges/first or bridges/agent-0.token.",
+      "type": "password",
+      "required": false
+    },
+    {
+      "name": "ownerToken",
+      "title": "Owner Token (Optional Override)",
+      "description": "Leave blank to auto-discover from ~/.unbrowse/owner.token (used for Manage Sessions).",
+      "type": "password",
+      "required": false
+    }
+  ],
+  "commands": [
+    {
+      "name": "ask-unbrowse",
+      "title": "Ask Unbrowse",
+      "subtitle": "Unbrowse",
+      "description": "Ask your local Unbrowse node to accomplish any goal on a website without opening a browser.",
+      "mode": "view",
+      "arguments": [
+        {
+          "name": "goal",
+          "placeholder": "What do you want from the web?",
+          "type": "text",
+          "required": false
+        },
+        {
+          "name": "url",
+          "placeholder": "Optional site URL (https://...)",
+          "type": "text",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "search-routes",
+      "title": "Search Unbrowse Routes",
+      "subtitle": "Unbrowse",
+      "description": "Search learned local and network Unbrowse API routes and replay them with inputs.",
+      "mode": "view"
+    },
+    {
+      "name": "walk-site",
+      "title": "Walk & Learn Site",
+      "subtitle": "Unbrowse",
+      "description": "Walk a website with your local Unbrowse node to discover and learn its API routes.",
+      "mode": "view",
+      "arguments": [
+        {
+          "name": "url",
+          "placeholder": "https://example.com",
+          "type": "text",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "manage-sessions",
+      "title": "Manage Site Sessions",
+      "subtitle": "Unbrowse",
+      "description": "View, import, or forget signed-in site sessions stored on your local Unbrowse node.",
+      "mode": "view"
+    },
+    {
+      "name": "node-status",
+      "title": "Unbrowse Node Status",
+      "subtitle": "Unbrowse",
+      "description": "Show local Unbrowse node status and route count in the macOS menu bar.",
+      "mode": "menu-bar"
+    }
+  ],
+  "tools": [
+    {
+      "name": "unbrowse-do",
+      "title": "Ask Unbrowse",
+      "description": "Accomplish a natural-language goal on a website using your local Unbrowse node's browserless API routes."
+    },
+    {
+      "name": "unbrowse-search",
+      "title": "Search Unbrowse Routes",
+      "description": "Search local and network Unbrowse API routes by keyword, domain, or capability."
+    },
+    {
+      "name": "unbrowse-call",
+      "title": "Call Unbrowse Route",
+      "description": "Replay a specific Unbrowse route by ID with structured inputs. Prompts for confirmation on write routes."
+    },
+    {
+      "name": "unbrowse-walk",
+      "title": "Walk & Learn Website",
+      "description": "Walk a webpage with your local Unbrowse node to discover and learn reusable API routes."
+    },
+    {
+      "name": "unbrowse-sessions",
+      "title": "List Site Sessions",
+      "description": "List active signed-in website sessions available to your local Unbrowse node."
+    }
+  ],
+  "ai": {
+    "instructions": "Use Unbrowse to fetch live web data or call website APIs via the user's local Unbrowse node without launching a full browser. Prefer `unbrowse-search` followed by `unbrowse-call` when a reusable route already exists for the site; use `unbrowse-do` for open-ended goals or new sites; use `unbrowse-walk` when the user asks to learn a specific URL. Never invent route IDs or credentials, and respect confirmation prompts for any write route.",
+    "evals": [
+      {
+        "input": "@unbrowse search my routes for hacker news",
+        "expected": [
+          {
+            "callsTool": {
+              "name": "unbrowse-search",
+              "arguments": {
+                "query": "hacker news"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "input": "@unbrowse find top stories about Swift on news.ycombinator.com",
+        "expected": [
+          {
+            "callsTool": {
+              "name": "unbrowse-do"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "dependencies": {
+    "@raycast/api": "^1.93.0",
+    "@raycast/utils": "^1.19.1"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "^1.0.11",
+    "@types/node": "22.10.10",
+    "@types/react": "19.0.10",
+    "eslint": "^8.57.0",
+    "prettier": "^3.4.2",
+    "typescript": "^5.7.3"
+  },
+  "scripts": {
+    "build": "ray build -e dist",
+    "dev": "ray develop",
+    "fix-lint": "ray lint --fix",
+    "lint": "ray lint",
+    "publish": "npx @raycast/api@latest publish",
+    "test": "node --experimental-strip-types --test test/*.test.mjs",
+    "typecheck": "tsc --noEmit"
+  }
+}
