@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
 MISS = "steps.passed.outputs.cache-hit != 'true'"
 KEY_STEP = 'key=$(python3 .github/qa/skill_trigger.py --key)\n          echo "key=$key" >> "$GITHUB_OUTPUT"'
-SPENDS = re.compile(r"claude-cli|claude-credential\.sh|\"\$cli\" -p|skill_trigger\.py --(?:plan|score)|secrets\.")
+SPENDS = re.compile(r"@opencode/cli|claude-cli|claude-credential\.sh|\"\$cli\" -p|skill_trigger\.py --(?:plan|score)|secrets\.")
 
 
 def condition(step):
@@ -129,20 +129,17 @@ class Workflows(unittest.TestCase):
                 self.assertIn("lookup-only: true", steps[look])
                 self.assertNotIn("restore-keys", steps[look], "only an exact match is a pass")
                 preflight = [s for s in steps[1:key] if "name: Check the subscription OAuth grant" in s]
-                if name == "pr-agent-checks.yml":
-                    self.assertEqual(len(preflight), 1)
-                    self.assertEqual(condition(preflight[0]), "vars.AGENT_AUTH == 'chatgpt'")
-                    self.assertEqual(preflight[0].strip().splitlines()[-1].strip(),
-                                     "run: python3 -I .github/scripts/agent_cli.py --check-subscription")
-                else:
-                    self.assertEqual(preflight, [])
+                self.assertEqual(len(preflight), 1)
+                self.assertEqual(condition(preflight[0]), "")
+                self.assertEqual(preflight[0].strip().splitlines()[-1].strip(),
+                                 "run: python3 -I .github/scripts/agent_cli.py --check-subscription")
                 self.assertFalse(any(SPENDS.search(code(s)) for s in steps[1:key] if s not in preflight),
                                  "nothing is spent before the lookup")
                 self.assertEqual(unguarded(steps), [])
 
     def test_the_guard_check_can_fail(self):
         steps = jobs(self.qa)["skills"]["steps"]
-        broken = [s.replace(" && " + MISS, "") if "name: Run skill trigger sessions" in s else s for s in steps]
+        broken = [s.replace("        if: " + MISS + "\n", "") if "name: Run skill trigger sessions" in s else s for s in steps]
         self.assertEqual(unguarded(broken), ["- name: Run skill trigger sessions"])
         broken = [s.replace(" && " + MISS, "") if "name: Verdict" in s else s for s in steps]
         self.assertEqual(unguarded(broken), ["- name: Verdict"])
@@ -150,7 +147,7 @@ class Workflows(unittest.TestCase):
     def test_the_nightly_run_asks_the_model_whatever_was_kept(self):
         steps = jobs(self.qa)["skills"]["steps"]
         look = condition(next(s for s in steps if "id: passed" in s))
-        self.assertEqual(look, "steps.auth.outputs.ok == 'true' && github.event_name != 'schedule'")
+        self.assertEqual(look, "github.event_name != 'schedule'")
         ok = {"steps": {"auth": {"outputs": {"ok": "true"}}}}
         self.assertFalse(evaluate(look, {**NIGHTLY, **ok}))
         self.assertTrue(evaluate(look, {**PUSH, **ok}))

@@ -14,7 +14,7 @@ scratch node's MCP with a real model as the client and as the judge.
 | `fixtures/hand-audits-2026-11-18.json` | The seven answers the checks called confidently wrong on 17-18 Nov, with what a person found on each site; the bank's checks must agree with them (`test_run_gate.py`). |
 | `slice.json` | The 20 tasks selected for PR and staging CI: 12 cold tasks, five browserless warm tasks, and three fresh-account reads on public practice sites. It records prior verdicts where measured and marks the remaining cases `new`. |
 | `promoted.json` | The last promoted build's verdict per task and its pass count: the floor. Empty until the first promotion under the gate; `promotion_gate.py record` writes it, in a pull request Lewis approves. |
-| `promoted-1k.json` | The bench's floor: the last promoted build's run of the top 1,000 sites, on the runner kind the release runs on (`runner`), its right count, confidently wrong count over answered, and each task's verdict (the rerun reads them). Not yet recorded: until it is, the release gate refuses. `promotion_gate.py record-1k` writes it from a run's `results.jsonl` and `meta.json`, in a pull request Lewis approves. |
+| `promoted-1k.json` | The bench's floor: the last promoted build's run of the top 1,000 sites, on the runner kind the release runs on (`runner`), its right count, confidently wrong count over answered, and each task's verdict (the rerun reads them). Not yet recorded: until it is, the release gate refuses. `promotion_gate.py record-1k` writes it from a run's `results.jsonl` and `meta.json` once every task has a measured verdict, in a pull request Lewis approves. |
 | `rereads.json` | Hand re-reads: `{"id", "answer_sha", "finding", "by", "date", "note"}`, finding one of `not_a_regression`, `regression`, `check_fault`, `confirmed_wrong`. A re-read clears or confirms exactly one answer (its `answer_sha`, from `promotion_gate.py`). |
 | `fixtures/staging-2026-11-17/` | Staging 7071ae02 as measured on 17 Nov 2026 (programme 887958 step 1): the coverage summary and the 22 bank results. The gate must refuse it (promotion-gate.yml checks that on every pull request). Those 22 results were scored by the check's rule, before the judge existed. |
 
@@ -26,7 +26,15 @@ run said nothing, counted by `score` as UNMEASURED, never as free), and `score` 
 
 Outcomes: `right`, `set_aside` (the site blocked it; never a pass), `confidently_wrong` (answered, the judge found the
 check unmet; must be 0), `unfinished` (the page needed clicks the agent did not finish), `honest_fail`, `error` (no final
-answer), `infra` (no server, or no verdict from the judge: rerun, never scored).
+answer), `infra` (no server, no verdict from the judge, or the model's own credential refusing the ask: rerun, never
+scored). A credential's refusal (`usage limit reached`, a spent balance, a refused key) is the run's, not the site's: that
+task is `infra`, and `run` stops at the first one naming it, so a spent window costs one ask instead of every task behind
+it (26 Nov 2026: run 45750120438 filed 1,970 task errors whose every ask was the same refusal).
+
+A **rate limit** (`429`, `too many requests`, `overloaded`) is the one refusal a wait fixes, so the ask is waited out and
+asked again, each wait twice the last to a 300 s cap: `GATE_RETRY_TRIES` (default 4) and `GATE_RETRY_BASE_S` (default 5)
+set it. An ask still limited after every wait is `infra` — a rerun retries it — and the run goes on, because one lane's
+congestion is not the next lane's verdict.
 
 Where it runs:
 

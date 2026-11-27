@@ -23,7 +23,7 @@ cashing out ([ONBOARDING.md](../../docs/ONBOARDING.md#2-linking-a-wallet-optiona
 ## Install
 
 ```
-/plugin marketplace add unbrowse-ai/unbrowse-core
+/plugin marketplace add unbrowse-ai/unbrowse
 /plugin install unbrowse@unbrowse
 ```
 
