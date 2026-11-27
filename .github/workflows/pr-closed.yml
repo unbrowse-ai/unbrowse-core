@@ -53,6 +53,10 @@ jobs:
     timeout-minutes: 10
     permissions:
       actions: write
+      # The merged pull request's statusCheckRollup is what it judges, and GitHub gives it only with these two: without
+      # them every merge failed here before judging ("Resource not accessible by integration", 45449059793).
+      checks: read
+      statuses: read
       contents: write
       pull-requests: write
     steps:
