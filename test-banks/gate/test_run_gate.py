@@ -1080,9 +1080,21 @@ class Phases(unittest.TestCase):
         cold = " ".join(run_gate.client_argv(args, TASK, "mcp.json", paired_cold=True))
         warm = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json"))
         self.assertIn('use do: ["snapshot"] on the same browser site', cold)
-        self.assertIn("Continue only if the snapshot shows the requested page", cold)
+        self.assertIn("Continue in that tab when the snapshot shows the requested page, or a page on the way to it", cold)
+        self.assertIn("use that visible control in the same tab", cold)
+        self.assertNotIn("Continue only if the snapshot shows the requested page", cold)
         self.assertIn("verify the query on the result list itself", warm)
         self.assertIn("keep the site's order even when individual titles omit the search words", warm)
+
+    def test_the_warm_fallback_stays_on_the_route_the_cold_ask_saved(self):
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
+                               claude="claude", judge_model="sonnet")
+        warm = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json"))
+        self.assertIn("call the route the goal call replied with again", warm)
+        self.assertIn("whose saved goal (its what) is this Task's read", warm)
+        self.assertIn("Never call a second route for the same read", warm)
 
     def test_a_warm_direct_call_reports_browser_fallback(self):
         call = {"tool": "mcp__unbrowse__unbrowse_call", "result": '{"ok":true,"browser":true}'}
