@@ -461,7 +461,8 @@ jobs:
           mkdir -p "$kit/bin" qa-work
           cp unbrowse-node/target/debug/unbrowse-node unbrowse-node/target/debug/unb "$kit/bin/"
           cp unbrowse-node/window/zig-out/bin/unbrowse-window "$kit/bin/" 2>/dev/null || echo "::warning::the window didn't build: checks 25 to 27 are blocked"
-          cp .github/qa/qa_tools.py "$kit/"
+          cp .github/qa/qa_tools.py .github/qa/owner_watch.py "$kit/"
+          cp -R unbrowse-sdk/python/src/unbrowse "$kit/"
           cp -R .github/qa/fixtures "$kit/fixtures"
           jq --arg py "$(command -v python3)" --arg kit "$kit" --arg ws "$GITHUB_WORKSPACE" --arg home "$UNBROWSE_HOME" \
             --arg chrome "$QA_CHROME" --arg npm "$RUNNER_TEMP/npm/global/package/dist/cli.js" --arg display "${DISPLAY:-}" \
