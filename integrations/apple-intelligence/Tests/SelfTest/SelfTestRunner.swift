@@ -35,7 +35,7 @@ final class FakeSignedNode: @unchecked Sendable {
     private(set) var seenRequests: [(method: String, target: String, body: String, hadAuthHeader: Bool)] = []
     var respondWithRedirect = false
     var tamperReplySignature = false
-    var returnStillWorkingOnce = false
+    var stillWorkingRemaining = 0
 
     init(token: String) throws {
         self.token = token
@@ -195,10 +195,10 @@ final class FakeSignedNode: @unchecked Sendable {
         } else if method == "POST", target == "/v1/do" {
             status = 200
             lock.lock()
-            let deferOnce = returnStillWorkingOnce
-            if deferOnce { returnStillWorkingOnce = false }
+            let deferNow = stillWorkingRemaining > 0
+            if deferNow { stillWorkingRemaining -= 1 }
             lock.unlock()
-            if deferOnce {
+            if deferNow {
                 respBody = Data(#"{"how":"working","outcome":"still_working","ask":"ask_0123456789abcdef","phase":"learning"}"#.utf8)
             } else if bodyText.contains("ask_0123456789abcdef") {
                 respBody = Data(#"{"how":"learned","route_id":"rt_hn_1","result":{"ok":true,"data":{"hits":[{"title":"Collected After Still Working","points":999}]}}}"#.utf8)
@@ -420,20 +420,41 @@ struct SelfTestRunner {
         try assertTrue(tightOut.count <= tightBudget, "tight write compaction exceeded budget (\(tightOut.count) > \(tightBudget)): \(tightOut)")
         try assertTrue(tightOut.contains("\"possible_commit\":true"), "possible_commit lost under tight budget: \(tightOut)")
         try assertTrue(tightOut.contains("\"retry\":\"never\""), "retry lost under tight budget: \(tightOut)")
+
+        // Failed write with data: null and a 150-char error under a 120-char budget must still preserve both safety warnings.
+        let failedNullDataWrite: [String: Any] = [
+            "ok": false,
+            "data": NSNull(),
+            "error": String(repeating: "upstream gateway timeout while finalizing write - ", count: 4),
+            "possible_commit": true,
+            "retry": "check_first",
+        ]
+        let tinyOut = ResponseCompactor.compactJSON(try JSONSerialization.data(withJSONObject: failedNullDataWrite), maxChars: 120)
+        try assertTrue(tinyOut.count <= 120, "tiny write compaction exceeded 120 chars (\(tinyOut.count)): \(tinyOut)")
+        try assertTrue(tinyOut.contains("\"possible_commit\":true"), "possible_commit lost on null-data failed write: \(tinyOut)")
+        try assertTrue(tinyOut.contains("\"retry\":\"check_first\""), "retry lost on null-data failed write: \(tinyOut)")
     }
 
     static func testClientCollectsStillWorkingAsk() async throws {
         let token = "unb_test_still_working_token_1234"
         let fake = try FakeSignedNode(token: token)
         defer { fake.stop() }
-        fake.returnStillWorkingOnce = true
+        fake.stillWorkingRemaining = 2
 
         let client = UnbrowseNodeClient(configuration: UnbrowseConfiguration(nodeURL: fake.baseURL, token: token))
-        let data = try await client.doGoal(goal: "slow first learn", url: "https://example.com/slow")
+        let started = Date()
+        let data = try await client.doGoal(
+            goal: "slow first learn",
+            url: "https://example.com/slow",
+            initialBackoff: 0.05,
+            maxBackoff: 0.10
+        )
+        let elapsed = Date().timeIntervalSince(started)
         let text = String(data: data, encoding: .utf8) ?? ""
         try assertTrue(text.contains("Collected After Still Working"), "expected collected answer, got: \(text)")
+        try assertTrue(elapsed >= 0.12, "expected backoff between rapid still_working polls, elapsed=\(elapsed)")
         let doBodies = fake.seenRequests.filter { $0.target == "/v1/do" }.map(\.body)
-        try assertEqual(doBodies.count, 2, "expected initial /v1/do plus collect /v1/do")
+        try assertEqual(doBodies.count, 3, "expected initial /v1/do plus two collect polls")
         try assertTrue(doBodies[1].contains("ask_0123456789abcdef"), "expected collect request with ask ID, got: \(doBodies[1])")
     }
 
@@ -492,6 +513,25 @@ struct SelfTestRunner {
         for req in fake.seenRequests {
             try assertTrue(!req.hadAuthHeader, "signed client must never send Authorization")
         }
+
+        // Verify bridges/first pointer is honoured when agent 0 was revoked and agent 1 is first.
+        let tempHomeFirst = FileManager.default.temporaryDirectory.appendingPathComponent("ub-ai-first-\(UUID().uuidString)")
+        let bridgesFirst = tempHomeFirst.appendingPathComponent("bridges")
+        try FileManager.default.createDirectory(at: bridgesFirst, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempHomeFirst) }
+        try "1\n".write(to: bridgesFirst.appendingPathComponent("first"), atomically: true, encoding: .utf8)
+        try "unb_agent_one_grant_token".write(to: bridgesFirst.appendingPathComponent("agent-1.token"), atomically: true, encoding: .utf8)
+        let firstCfg = UnbrowseConfiguration(nodeURL: fake.baseURL, token: nil, unbrowseHome: tempHomeFirst)
+        try assertEqual(try firstCfg.resolveToken(), "unb_agent_one_grant_token", "bridges/first must select agent-1.token")
+
+        // Verify network listings using listed_as.{site,what} parse cleanly for Shortcuts display.
+        let netJSON = Data(#"{"routes":[{"id":"0xabcdef123456","remote":true,"listed_as":{"site":"crates.io","what":"Search Rust crates"}}]}"#.utf8)
+        let parsedNet = UnbrowseNodeClient.parseRouteSummaries(from: netJSON)
+        try assertEqual(parsedNet.count, 1)
+        try assertEqual(parsedNet[0].site, "crates.io")
+        try assertEqual(parsedNet[0].description, "Search Rust crates")
+        try assertEqual(parsedNet[0].title, "crates.io: Search Rust crates")
+        try assertTrue(parsedNet[0].remote)
     }
 
     static func testClientRefusesTamperedRepliesAndRedirects() async throws {
@@ -551,6 +591,9 @@ struct SelfTestRunner {
         let inspectTool = UnbrowseInspectTool(client: client)
         let inspectOut = try await inspectTool.call(arguments: try GeneratedContent(json: #"{"routeId":"rt_hn_1"}"#))
         try assertTrue(inspectOut.contains("rt_hn_1"))
+        // A 404 on unbrowse_inspect must return structured JSON error so the on-device model can recover.
+        let missingInspect = try await inspectTool.call(arguments: try GeneratedContent(json: #"{"routeId":"nonexistent_route"}"#))
+        try assertTrue(missingInspect.contains("\"ok\":false") && missingInspect.contains("404"), "expected recoverable 404 JSON, got \(missingInspect)")
 
         let openTool = UnbrowseOpenTool(client: client)
         let openOut = try await openTool.call(arguments: try GeneratedContent(json: #"{"query":"unbrowse://news.ycombinator.com"}"#))

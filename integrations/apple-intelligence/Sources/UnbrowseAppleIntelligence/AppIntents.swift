@@ -18,9 +18,15 @@ public struct UnbrowseRouteEntity: AppEntity, Sendable {
     public var path: String
 
     public var displayRepresentation: DisplayRepresentation {
-        DisplayRepresentation(
+        let subtitleText: String
+        if path.isEmpty {
+            subtitleText = site.isEmpty ? "Network route" : "\(site) (network route)"
+        } else {
+            subtitleText = "\(method) \(site)\(path)"
+        }
+        return DisplayRepresentation(
             title: "\(title)",
-            subtitle: "\(method) \(site)\(path)"
+            subtitle: "\(subtitleText)"
         )
     }
 

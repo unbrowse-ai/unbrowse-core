@@ -96,12 +96,12 @@ public struct UnbrowseSearchTool: Tool {
     public typealias Output = String
 
     public let name = "unbrowse_search"
-    public let description = "Search learned and network Unbrowse routes by task or site name."
+    public let description = "List or search learned and network Unbrowse routes on the local node. Pass an empty query \"\" to list all available routes."
     public let parameters: GenerationSchema = makeObjectSchema(
         name: "UnbrowseSearchArguments",
-        description: "Search query for unbrowse_search.",
+        description: "Optional search query for unbrowse_search.",
         properties: [
-            stringProp("query", description: "Search query naming the site or task, e.g. 'hacker news stories' or 'github issues'."),
+            stringProp("query", description: "Optional search query naming the site or task (e.g. 'hacker news'). Leave empty to list all routes.", optional: true),
         ]
     )
 
@@ -114,9 +114,10 @@ public struct UnbrowseSearchTool: Tool {
     }
 
     public func call(arguments: GeneratedContent) async throws -> String {
-        let query = (try? arguments.value(String.self, forProperty: "query")) ?? ""
-        let data = try await client.search(query: query)
-        return ResponseCompactor.compactJSON(data, maxChars: maxChars)
+        let query = ((try? arguments.value(String?.self, forProperty: "query")) ?? nil) ?? ""
+        return try await runToolCall(maxChars: maxChars) {
+            try await client.search(query: query)
+        }
     }
 }
 
@@ -126,12 +127,12 @@ public struct UnbrowseCallTool: Tool {
     public typealias Output = String
 
     public let name = "unbrowse_call"
-    public let description = "Call a known Unbrowse route by its id with optional JSON inputs."
+    public let description = "Call a known Unbrowse route by its exact id with optional JSON inputs."
     public let parameters: GenerationSchema = makeObjectSchema(
         name: "UnbrowseCallArguments",
         description: "Route id and optional JSON inputs for unbrowse_call.",
         properties: [
-            stringProp("routeId", description: "The route id returned by unbrowse_search or unbrowse_do."),
+            stringProp("routeId", description: "The exact route id returned by unbrowse_search or unbrowse_do."),
             stringProp("inputsJSON", description: "Optional JSON object of route input parameters, e.g. '{\"q\":\"swift\"}'.", optional: true),
         ]
     )
@@ -146,10 +147,11 @@ public struct UnbrowseCallTool: Tool {
 
     public func call(arguments: GeneratedContent) async throws -> String {
         let routeId = try arguments.value(String.self, forProperty: "routeId")
-        let inputsJSON = try? arguments.value(String?.self, forProperty: "inputsJSON")
-        let inputs = try parseJSONObject(inputsJSON ?? nil)
-        let data = try await client.callRoute(id: routeId, inputs: inputs)
-        return ResponseCompactor.compactJSON(data, maxChars: maxChars)
+        let inputsJSON = (try? arguments.value(String?.self, forProperty: "inputsJSON")) ?? nil
+        return try await runToolCall(maxChars: maxChars) {
+            let inputs = try parseJSONObject(inputsJSON)
+            return try await client.callRoute(id: routeId, inputs: inputs)
+        }
     }
 }
 
@@ -159,12 +161,12 @@ public struct UnbrowseInspectTool: Tool {
     public typealias Output = String
 
     public let name = "unbrowse_inspect"
-    public let description = "Inspect a route's inputs and steps by route id before calling it."
+    public let description = "Inspect one specific route's inputs and steps by its exact route id (call unbrowse_search first to list routes)."
     public let parameters: GenerationSchema = makeObjectSchema(
         name: "UnbrowseInspectArguments",
         description: "Route id for unbrowse_inspect.",
         properties: [
-            stringProp("routeId", description: "The route id to inspect."),
+            stringProp("routeId", description: "The exact route id from unbrowse_search to inspect."),
         ]
     )
 
@@ -178,8 +180,9 @@ public struct UnbrowseInspectTool: Tool {
 
     public func call(arguments: GeneratedContent) async throws -> String {
         let routeId = try arguments.value(String.self, forProperty: "routeId")
-        let data = try await client.inspectRoute(id: routeId)
-        return ResponseCompactor.compactJSON(data, maxChars: maxChars)
+        return try await runToolCall(maxChars: maxChars) {
+            try await client.inspectRoute(id: routeId)
+        }
     }
 }
 
@@ -208,8 +211,9 @@ public struct UnbrowseOpenTool: Tool {
 
     public func call(arguments: GeneratedContent) async throws -> String {
         let query = try arguments.value(String.self, forProperty: "query")
-        let data = try await client.openLink(query: query)
-        return ResponseCompactor.compactJSON(data, maxChars: maxChars)
+        return try await runToolCall(maxChars: maxChars) {
+            try await client.openLink(query: query)
+        }
     }
 }
 
@@ -237,8 +241,9 @@ public struct UnbrowseLoginsTool: Tool {
     }
 
     public func call(arguments: GeneratedContent) async throws -> String {
-        let data = try await client.logins()
-        return ResponseCompactor.compactJSON(data, maxChars: maxChars)
+        return try await runToolCall(maxChars: maxChars) {
+            try await client.logins()
+        }
     }
 }
 
@@ -264,8 +269,9 @@ public struct UnbrowseWhoamiTool: Tool {
     }
 
     public func call(arguments: GeneratedContent) async throws -> String {
-        let data = try await client.whoami()
-        return ResponseCompactor.compactJSON(data, maxChars: maxChars)
+        return try await runToolCall(maxChars: maxChars) {
+            try await client.whoami()
+        }
     }
 }
 
@@ -369,6 +375,14 @@ private func runToolCall(maxChars: Int, _ body: () async throws -> Data) async t
             return text
         }
         return "{\"ok\":false,\"status\":\(status)}"
+    } catch let UnbrowseError.invalidJSON(message) {
+        let errObj: [String: Any] = ["ok": false, "error": message]
+        if let data = try? JSONSerialization.data(withJSONObject: errObj, options: [.sortedKeys]),
+           let text = String(data: data, encoding: .utf8)
+        {
+            return text
+        }
+        return "{\"ok\":false,\"error\":\"invalid JSON\"}"
     }
 }
 
