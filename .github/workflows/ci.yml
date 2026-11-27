@@ -384,7 +384,7 @@ jobs:
       # tests in Chrome and the node's contract with this browser. coverage.yml runs the same pass measured; a test
       # in `src/native/unbrowse/tests-not-run.tsv` is skipped there and here, each with why (UNB-208).
       - name: ffmpeg for the CLI's recording tests
-        run: command -v ffmpeg || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null; }
+        run: command -v ffmpeg || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg > /dev/null; }
       - name: Test the CLI in a real browser
         working-directory: unbrowse-browser/cli
         env:
@@ -419,7 +419,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
-          components: clippy
       # BoringSSL with Chrome's extensions, vendored by the script (vendor/ isn't committed): made once per patch.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: vendor
@@ -433,6 +432,12 @@ jobs:
           workspaces: |
             unbrowse-node -> target
             unbrowse-browser/cli -> target
+      - name: Cache Chrome for Testing
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.agent-browser/browsers
+          key: agent-browser-chrome-${{ runner.os }}-${{ hashFiles('unbrowse-browser/cli/Cargo.lock') }}
+          restore-keys: agent-browser-chrome-${{ runner.os }}-
       # The learner's end-to-end tests drive the real browser through a test shop; without a build they fail, never
       # skip. The browser fetches Chrome for Testing when the runner has no Chrome.
       - name: Build the browser
@@ -445,17 +450,17 @@ jobs:
       # Agents as an OS user of their own, for real: the user is made, reads none of the owner's secrets, runs a
       # program with its own token, and is removed (scripts/agent-user-e2e.sh).
       - name: Agents' OS user, end to end
-        run: cargo build --locked -p unbrowse-node-app --bin unbrowse-node && sh scripts/agent-user-e2e.sh target/debug/unbrowse-node
+        run: cargo build --locked -p unbrowse-node-app --bins && sh scripts/agent-user-e2e.sh target/debug/unbrowse-node
       # `unb connect` on a machine the hosted Unbrowse set up, for real: a fresh node leaves the v1 key's
       # ~/.unbrowse/config.json byte-identical, and connect shows, checks against the node, replaces and undoes, with no
       # token on a command line (scripts/connect-e2e.sh).
       - name: Connect, end to end
-        run: cargo build --locked -p unbrowse-node-app --bins && sh scripts/connect-e2e.sh target/debug/unbrowse-node target/debug/unb
+        run: sh scripts/connect-e2e.sh target/debug/unbrowse-node target/debug/unb
       # The install with no terminal (UNB-266): with only a GUI app's PATH, the window's Connect (`agent_connect`)
       # writes Claude Code, Claude Desktop, Cursor and Codex, each entry answers with the node's tools, a stopped node
       # is started by the entry, no token is written anywhere, and undo puts every file back (scripts/install-e2e.sh).
       - name: Install with no terminal, end to end
-        run: cargo build --locked -p unbrowse-node-app --bins && sh scripts/install-e2e.sh target/debug/unbrowse-node target/debug/unb
+        run: sh scripts/install-e2e.sh target/debug/unbrowse-node target/debug/unb
       # The MCP entries an older Unbrowse wrote (`npx -y unbrowse mcp`, `… dist/cli.js mcp --account x`), run against
       # this build through the npm command: they list the node's tools at its default address, and the old hosted
       # sign-in is left byte-identical (scripts/legacy-mcp-e2e.sh).
@@ -470,7 +475,7 @@ jobs:
     name: Node lint (clippy)
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     defaults:
       run:
@@ -628,7 +633,7 @@ jobs:
         run: if command -v python3 >/dev/null; then python3 -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"; else python -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"; fi
       - name: Build the node
         working-directory: unbrowse-node
-        run: cargo build --workspace --all-targets --locked
+        run: cargo build --workspace --bins --locked
       - name: Find the browsers
         working-directory: unbrowse-node
         run: cargo test --locked -p unbrowse-node-app --bin unbrowse-node browsers
