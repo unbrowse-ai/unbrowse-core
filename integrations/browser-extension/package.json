@@ -1,0 +1,56 @@
+{
+  "name": "@unbrowse/browser-extension",
+  "displayName": "Unbrowse",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Learn website API routes, run learned routes, and share signed-in site sessions with your local Unbrowse node across Chrome, Firefox, and Safari.",
+  "author": "Unbrowse",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "plasmo dev",
+    "dev:firefox": "plasmo dev --target=firefox-mv3",
+    "dev:safari": "plasmo dev --target=safari-mv3",
+    "build": "plasmo build --target=chrome-mv3",
+    "build:chrome": "plasmo build --target=chrome-mv3",
+    "build:firefox": "plasmo build --target=firefox-mv3",
+    "build:safari": "plasmo build --target=safari-mv3",
+    "build:all": "npm run build:chrome && npm run build:firefox && npm run build:safari",
+    "package:chrome": "plasmo package --target=chrome-mv3",
+    "package:firefox": "plasmo package --target=firefox-mv3",
+    "test": "node --experimental-strip-types --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "plasmo": "^0.90.5",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "typescript": "^5.7.2"
+  },
+  "manifest": {
+    "name": "Unbrowse",
+    "description": "Turn any website you browse into reusable API routes and share site sessions with your local Unbrowse node.",
+    "permissions": [
+      "activeTab",
+      "tabs",
+      "storage",
+      "contextMenus",
+      "cookies"
+    ],
+    "host_permissions": [
+      "http://127.0.0.1/*",
+      "http://localhost/*",
+      "<all_urls>"
+    ],
+    "browser_specific_settings": {
+      "gecko": {
+        "id": "extension@unbrowse.ai",
+        "strict_min_version": "109.0"
+      }
+    }
+  }
+}

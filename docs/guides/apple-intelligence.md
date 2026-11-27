@@ -52,10 +52,18 @@ Pass `--json` for machine-readable output (`{"ok": true, "model": "apple-intelli
 Generate, Apple-sign (via `/usr/bin/shortcuts sign --mode anyone`), and open a ready-to-import **Ask Unbrowse** shortcut in one command:
 
 ```sh
-unbrowse-apple shortcut
+unbrowse-apple shortcut                  # on-device Apple Intelligence + macOS Services / Quick Actions
+unbrowse-apple shortcut --mode pcc       # Private Cloud Compute ("Use Model") for >4K-token pages
 ```
 
-Click **Add Shortcut** in Shortcuts to trigger on-device Apple Intelligence + Unbrowse from **Siri**, **Spotlight**, the **Menu Bar**, or **Quick Actions**.
+Click **Add Shortcut** in Shortcuts to trigger Apple Intelligence + Unbrowse from **Siri**, **Spotlight**, **Services / Quick Actions** (right-click any selected link or text in Safari, Mail, Notes, or Slack), or the **Menu Bar**.
+
+### Touch ID approval, CoreSpotlight indexing, and Focus Filters
+
+- **Touch ID (`LocalAuthentication`)**: pass `--touch-id` to `unbrowse-apple call`, or export `UNBROWSE_TOUCH_ID=1` to require Touch ID automatically before any `write: true` route runs. `UnbrowseCallIntent` also prompts Touch ID automatically for write routes.
+- **Spotlight (`CoreSpotlight` + `IndexedEntity`)**: run `unbrowse-apple spotlight` to index your learned routes into `Cmd+Space` Spotlight (`--clear` removes them).
+- **Focus Filters (`SetFocusFilterIntent`)**: `UnbrowseFocusFilter` lets macOS Focus modes (Work, Personal, Do Not Disturb) automatically pause the node, turn off route sharing, or lower your max USDC route fetch cap.
+- **Browser Extension (Chrome, Firefox, Safari)**: see [`integrations/browser-extension/`](../../integrations/browser-extension/README.md) for the Plasmo extension that learns routes and shares signed-in site sessions directly from your browser.
 
 ### Native `UnbrowseIntents.appex` in `Unbrowse.app` and Swift macOS apps
 

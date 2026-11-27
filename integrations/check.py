@@ -24,7 +24,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
-SKIP = {"node_modules", "dist", "__pycache__", ".git", ".build"}
+SKIP = {"node_modules", "dist", "__pycache__", ".git", ".build", ".plasmo", "build"}
 
 problems = []
 
