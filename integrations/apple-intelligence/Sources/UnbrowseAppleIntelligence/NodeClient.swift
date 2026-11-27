@@ -68,14 +68,15 @@ public struct UnbrowseConfiguration: Sendable {
     public let nodeURL: URL
     public let token: String?
     public let unbrowseHome: URL
-    public let agentIndex: Int
+    /// Explicit agent index, or `nil` to resolve the node's first agent via `~/.unbrowse/bridges/first` (falling back to 0).
+    public let agentIndex: Int?
     public let verifyReplySignature: Bool
 
     public init(
         nodeURL: URL? = nil,
         token: String? = nil,
         unbrowseHome: URL? = nil,
-        agentIndex: Int = 0,
+        agentIndex: Int? = nil,
         verifyReplySignature: Bool = true
     ) {
         let env = ProcessInfo.processInfo.environment
@@ -115,19 +116,36 @@ public struct UnbrowseConfiguration: Sendable {
     }
 
     /// Resolves the agent token from explicit config, `UNBROWSE_AGENT_TOKEN`, or the owner's grant file
-    /// (`~/.unbrowse/bridges/agent-<index>.token`, written by `unbrowse connect` and the Unbrowse app).
+    /// (`~/.unbrowse/bridges/first` → `agent-<first>.token`, else `agent-0.token`, matching `unb mcp --agent first`).
     public func resolveToken() throws -> String {
         if let token, !token.isEmpty {
             return token
         }
-        let grant = unbrowseHome
-            .appendingPathComponent("bridges")
-            .appendingPathComponent("agent-\(agentIndex).token")
-        if let data = try? Data(contentsOf: grant),
-           let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty
-        {
-            return raw
+        let bridges = unbrowseHome.appendingPathComponent("bridges")
+        var candidateIndices: [Int] = []
+        if let explicit = agentIndex {
+            candidateIndices.append(explicit)
+        } else {
+            let firstFile = bridges.appendingPathComponent("first")
+            if let data = try? Data(contentsOf: firstFile),
+               let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let firstIdx = Int(raw)
+            {
+                candidateIndices.append(firstIdx)
+            }
+            if !candidateIndices.contains(0) {
+                candidateIndices.append(0)
+            }
+        }
+
+        for idx in candidateIndices {
+            let grant = bridges.appendingPathComponent("agent-\(idx).token")
+            if let data = try? Data(contentsOf: grant),
+               let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty
+            {
+                return raw
+            }
         }
         throw UnbrowseError.missingToken(
             "Open Unbrowse.app (or run `unbrowse connect`) to write the agent grant, or set UNBROWSE_AGENT_TOKEN."
@@ -163,15 +181,18 @@ public final class UnbrowseNodeClient: Sendable {
     }
 
     /// Runs `POST /v1/do` (`unbrowse_do`).
-    /// When `waitMs` is nil and the node answers `still_working` (slow first-time learn > 45 s),
-    /// automatically collects the finished result using the returned `ask` ID until completion or `maxCollectWait`.
+    /// When `waitMs` is nil and the node answers `still_working` (slow first-time learn > 45 s or profile contention),
+    /// automatically collects the finished result using the returned `ask` ID with backoff on rapid replies until
+    /// completion or `maxCollectWait`.
     public func doGoal(
         goal: String,
         url: String? = nil,
         inputs: [String: Any]? = nil,
         waitMs: Int? = nil,
         ask: String? = nil,
-        maxCollectWait: TimeInterval = 300
+        maxCollectWait: TimeInterval = 300,
+        initialBackoff: TimeInterval = 0.5,
+        maxBackoff: TimeInterval = 2.0
     ) async throws -> Data {
         var payload: [String: Any] = [:]
         if let ask, !ask.isEmpty {
@@ -188,14 +209,30 @@ public final class UnbrowseNodeClient: Sendable {
         if let waitMs {
             payload["wait_ms"] = waitMs
         }
+        let firstStarted = Date()
         var response = try await request(method: "POST", path: "/v1/do", body: payload)
         guard waitMs == nil else {
             return response
         }
 
         let deadline = Date().addingTimeInterval(maxCollectWait)
+        var lastElapsed = Date().timeIntervalSince(firstStarted)
+        var backoff = max(0.01, initialBackoff)
         while Date() < deadline, let pendingAsk = Self.pendingAskID(in: response) {
+            // If the node answered immediately (e.g., browser profile contention hurry signal),
+            // back off before polling again so we never flood the local node.
+            if lastElapsed < 1.0 {
+                let remaining = deadline.timeIntervalSinceNow
+                if remaining <= 0 { break }
+                let delay = min(backoff, remaining)
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                backoff = min(backoff * 2.0, maxBackoff)
+            } else {
+                backoff = max(0.01, initialBackoff)
+            }
+            let started = Date()
             response = try await request(method: "POST", path: "/v1/do", body: ["ask": pendingAsk])
+            lastElapsed = Date().timeIntervalSince(started)
         }
         return response
     }
@@ -371,11 +408,19 @@ public final class UnbrowseNodeClient: Sendable {
 
         return items.compactMap { item in
             guard let id = item["id"] as? String ?? item["route_id"] as? String else { return nil }
-            let site = (item["site"] as? String) ?? (item["domain"] as? String) ?? ""
-            let what = (item["what"] as? String) ?? (item["description"] as? String) ?? (item["name"] as? String) ?? id
-            let method = (item["method"] as? String) ?? "GET"
+            let listed = item["listed_as"] as? [String: Any]
+            let remote = (item["remote"] as? Bool) ?? (listed != nil)
+            let site = (item["site"] as? String)
+                ?? (item["domain"] as? String)
+                ?? (listed?["site"] as? String)
+                ?? ""
+            let what = (item["what"] as? String)
+                ?? (item["description"] as? String)
+                ?? (listed?["what"] as? String)
+                ?? (item["name"] as? String)
+                ?? id
+            let method = (item["method"] as? String) ?? (remote ? "NETWORK" : "GET")
             let path = (item["path"] as? String) ?? ""
-            let remote = (item["remote"] as? Bool) ?? false
             let title = site.isEmpty ? what : "\(site): \(what)"
             return UnbrowseRouteSummary(
                 id: id,
