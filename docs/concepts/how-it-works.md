@@ -23,7 +23,7 @@ The node links `agent-browser-core` directly as a Rust library (`unbrowse-node/c
 
 ## Two ways an agent uses Unbrowse
 
-- **`unbrowse do "<goal>" --url <page>`** — The primary path. The node checks its own routes first, then checks the peer index for a proven route on that site, and otherwise walks the page once to learn a new route. You get structured JSON back. Running your own or cached routes is free; fetching another contributor's route from the index pays its fee once in USDC (and automatically buys and stakes a share of that route's coin for you).
+- **`unbrowse do "<goal>" --url <page>`** — The primary path. The node checks its own routes first, then checks the peer index for a proven route on that site, and otherwise walks the page once to learn a new route. You get structured JSON back. Running your own or cached routes is free; fetching another contributor's route from the index pays its fee once in USDC (and automatically buys and locks a stake in that route for you).
 - **`unbrowse browse <command…>`** — When a task requires multi-step clicks, forms, or signing in, the agent drives the node's browser step by step. Every action is captured so that what needed a browser today becomes a direct route tomorrow.
 
 Always go **through the node** rather than an outside browser: only traffic observed by the node becomes a reusable route.
@@ -46,7 +46,7 @@ Gates are detected dynamically from each walk's own traffic (`Trace::door`) — 
 **Built:**
 - The five-step pipeline: `mint()` and `walk_har()` in `unbrowse-node/crates/browser/src/session.rs`; `build()` (`graph.rs`) and `RouteClient` (`client.rs`) in `unbrowse-node/crates/learn`; orchestration in `unbrowse-node/app/src/learn.rs` and `run.rs`.
 - Interactive browser capture: `unbrowse-node/app/src/browse.rs`.
-- Route-coin settlement and ranking integration: `unbrowse-node/app/src/chain/coins.rs` and `rank/coin.rs`.
+- Route-staking settlement and ranking integration: `unbrowse-node/app/src/chain/coins.rs` and `rank/coin.rs`.
 
 **Differences & gaps:**
 - Values computed dynamically by page JavaScript are tagged `browser` and computed in the caller's browser at call time (`recipe::Source`) rather than via a standalone script sandbox.

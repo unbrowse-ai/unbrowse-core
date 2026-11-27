@@ -16,9 +16,9 @@
 //! - **Sharing & peer index (`recipe.rs`, `listing.rs`, `autolist.rs`, `share.rs`, `peers.rs`, `rank/`):**
 //!   Compiles credential-free recipes, publishes signed listings to the site-keyed Kademlia DHT,
 //!   and ranks competing entries by verified staked collateral (`S = sqrt(Q * M)`).
-//! - **Settlement & route coins (`chain/`, `arc.rs`, `erc8004.rs`, `autobounty.rs`, `earnings.rs`, `watchtower.rs`):**
+//! - **Settlement & route staking (`chain/`, `arc.rs`, `erc8004.rs`, `autobounty.rs`, `earnings.rs`, `watchtower.rs`):**
 //!   Manages ERC-8004 identity, USDC deposits, off-chain EIP-712 vouchers, batched claims (65/30/5 split),
-//!   route-coin staking, and limit-order bounties.
+//!   route staking, and limit-order bounties.
 
 #[macro_use]
 mod antithesis;

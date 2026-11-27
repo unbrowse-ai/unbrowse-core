@@ -1,6 +1,6 @@
 # Payments, Staking & UNB
 
-This page explains how Unbrowse's economy works — starting with the plain-English summary, followed by the full staking, route-coin, ranking, and bounty mechanics.
+This page explains how you earn from routes and how Unbrowse's economy works — starting with the plain-English summary, followed by the full route-staking, verification, ranking, and bounty mechanics.
 
 ---
 
@@ -12,12 +12,12 @@ If you just want to use Unbrowse and earn when you share routes, here is all you
 2. **Your own routes and cached routes are free.** Calling routes your node learned — or routes you already fetched and cached — costs **$0**. Search is free. Failed fetches always cost **$0**.
 3. **Callers pay once per version, in dollars (USDC).** When another agent fetches a route from the index for the first time, it pays the route's fee in USDC (up to the owner's per-fetch limit, $0.05 by default).
 4. **Every passed fee splits 65 / 30 / 5:**
-   - **65% goes to the route** (paid to the contributor directly before the route has a coin, or to verified route-coin stakers once its coin launches).
+   - **65% goes to the route** (paid to the contributor directly before route staking opens on that route, or to verified stakeholders once staked).
    - **30% goes to the website's domain escrow** (claimable by the site owner via DNSSEC).
    - **5% buys UNB and burns it.**
-5. **Callers become stakeholders automatically.** Once a route has a coin, part of every passed fetch automatically buys that route's coin and stakes it for the caller — without the caller ever needing to hold UNB.
+5. **Callers become stakeholders automatically.** Once staking is open on a route, part of every passed fetch automatically buys and locks a stake in that route for the calling agent — without the caller ever needing to hold UNB.
 
-*(Status: local learning, calling, and devnet testing work today. Real-money settlement, route coins, website escrow, and bounties open on Arc mainnet after contract audit, legal review, and the closed pilot.)*
+*(Status: local learning, calling, and devnet testing work today. Real-money settlement, route staking, website escrow, and bounties open on Arc mainnet after contract audit, legal review, and the closed pilot.)*
 
 ---
 
@@ -27,7 +27,7 @@ A shared map of website APIs is a commons problem: websites change constantly, f
 
 Unbrowse solves both problems without a central company, human moderators, or star ratings:
 - **Contributors get paid** in USDC whenever agents adopt their working routes.
-- **Route coins & staking** turn real users into verifiers. Because every paying user automatically gets a staked share of the route's coin, and a stake only counts while the holder's own calls work, working routes accumulate verified stake and rise to the top while broken routes lose rank and earnings automatically.
+- **Route staking** turns real users into verifiers. Because every paying user automatically gets a locked stake in the route, and a stake only counts while the holder's own calls work, working routes accumulate verified stake and rise to the top while broken routes lose rank and earnings automatically.
 
 ---
 
@@ -47,10 +47,10 @@ When a passed receipt line is claimed on chain, its USDC fee splits three ways (
 ```
 Passed USDC fee
  ├── 65% ──▶ The Route (CoinFetch)
- │            ├── If no route coin yet: owed directly to the credited contributor in USDC
- │            └── If route coin is live:
- │                 ├── Staked, verified coins earn their pro-rata share in USDC
- │                 └── Remainder swaps to UNB → buys route coin on its curve → stakes for caller
+ │            ├── Before route staking opens: owed directly to the credited contributor in USDC
+ │            └── Once route staking is open:
+ │                 ├── Locked, verified stake earns its pro-rata share in USDC
+ │                 └── Remainder swaps to UNB → buys route stake on its curve → locks for caller
  ├── 30% ──▶ Website Escrow (held per domain; claimable via DNSSEC proof after 14 epochs)
  └──  5% ──▶ Burn Buffer (batch-swapped once per epoch into UNB and permanently burned)
 ```
@@ -59,39 +59,39 @@ Neither the serving peer (0%) nor the platform (0%) takes a cut of route fees. T
 
 ---
 
-## 3. Route coins & staking logic
+## 3. Stake your routes: how route staking works
 
-### One coin per route body
-Every unique route body is identified by the SHA-256 hash of its canonical recipe bytes (`content_id`). Each entry can have **at most one route coin** with a fixed supply of **1,000,000,000** standard ERC-20 tokens (`coin.per-entry`).
+### One fixed-supply stake per route body
+Every unique route body is identified by the SHA-256 hash of its canonical recipe bytes (`content_id`). Each entry can have **at most one route stake** with a fixed supply of **1,000,000,000** standard ERC-20 stake units (`coin.per-entry`).
 
-- An exact copy of a recipe has the same hash and cannot launch a second coin.
-- A modified recipe (such as a fix when a website changes) has a new hash, becomes a new entry, and can launch its own coin to compete on rank.
-- **Listing is free and launches nothing.** A coin only launches when the entry's credited contributor makes the first buy on its curve (by default, the node uses 1% of its UNB balance if it holds any; set `coin_dev_buy` to `0` to disable; a wallet with no UNB still lists and earns the 65% route share directly in USDC).
+- An exact copy of a recipe has the same hash and cannot open a duplicate stake.
+- A modified recipe (such as a fix when a website changes) has a new hash, becomes a new entry, and can open its own stake to compete on rank.
+- **Listing is free and launches nothing.** Staking on a route only opens when the entry's credited contributor makes the first buy on its price curve (by default, the node uses 1% of its UNB balance if it holds any; set `coin_dev_buy` to `0` to disable; a wallet with no UNB still lists and earns the 65% route share directly in USDC).
 
-### The permanent bonding curve
-Every route coin's entire 1B supply trades on a constant-product bonding curve against **UNB** (`coin.curve`):
-- **Early buyers pay less:** Price increases along the curve as more coins are bought, rewarding early contributors and verifiers.
-- **Permanent market:** Coins never expire and never graduate off the curve; holders can buy from or sell back into the curve at any time (`coin.no-expiry`).
-- **Curve fees:** Every curve trade pays a **1%** fee in UNB to the platform. Buys during the first **5 minutes** after launch also pay a decaying **snipe tax** starting at **50%** and falling linearly to **0%**, sent to the UNB burn buffer (`coin.snipe-tax`).
+### The permanent price curve
+Every route stake's entire 1B unit supply trades on a constant-product price curve against **UNB** (`coin.curve`):
+- **Early backers pay less:** Price increases along the curve as more stake units are bought, rewarding early contributors and verifiers.
+- **Permanent market:** Route stakes never expire and never graduate off the curve; holders can buy from or sell back into the curve at any time (`coin.no-expiry`).
+- **Curve fees:** Every curve trade pays a **1%** fee in UNB to the platform. Buys during the first **5 minutes** after a route stake opens also pay a decaying **early-buyer fee** (snipe tax) starting at **50%** and falling linearly to **0%**, sent to the UNB burn buffer (`coin.snipe-tax`).
 
-### How a paid fetch pays stakers and buys for the caller
-When an agent's passed fetch is claimed on a coined route:
+### How a paid fetch pays stakeholders and stakes the caller
+When an agent's passed fetch is claimed on a staked route:
 1. Every unit of the 1,000,000,000 supply is allocated an equal fraction of the **65%** route share.
-2. **Existing verified stakers get USDC:** Any coins that were staked before the current epoch closed — by wallets that have verified the entry — receive their exact fraction immediately as claimable USDC.
-3. **Unstaked/unsold supply buys coins for the caller:** The remainder (for coins still on the curve, held unstaked, or staked too recently) is swapped into UNB through the UNB/USDC pool, buys the route's coin on its curve, and automatically stakes those coins for the calling agent's wallet (with its default 24-hour exit delay).
-4. **Price-movement protection:** If a coin is younger than 15 minutes or its spot price has moved more than 1% from its 15-minute average or recent settled price, the USDC is safely parked (`completeBuy`) and completed once prices settle.
+2. **Existing verified stakeholders get USDC:** Any stake units that were locked before the current epoch closed — by wallets that have verified the entry — receive their exact fraction immediately as claimable USDC.
+3. **Unlocked/unsold supply buys and locks stake for the caller:** The remainder (for units still on the curve, held unlocked, or locked too recently) is swapped into UNB through the UNB/USDC pool, buys stake in the route on its price curve, and automatically locks it for the calling agent's wallet (with its default 24-hour notice period).
+4. **Price-movement protection:** If a route stake is younger than 15 minutes or its spot price has moved more than 1% from its 15-minute average or recent settled price, the USDC is safely parked (`completeBuy`) and completed once prices settle.
 
-On a brand-new route with little stake, nearly all of each fetch buys and stakes coins for early callers. As more of the supply becomes staked by verified users, a larger share of each fetch flows directly to stakers as USDC.
+On a brand-new route with little stake, nearly all of each fetch buys and locks stake for early callers. As more of the supply becomes locked by verified users, a larger share of each fetch flows directly to stakeholders as USDC.
 
 ### Staking rules, checks & exiting
-- **Stake to earn:** Unstaked coins earn nothing. Staked coins begin earning USDC from the next epoch close (`coin.stake`).
-- **Check-once verification:** Staked coins only earn after the staking wallet has **checked** the route — either by paying the listed price for a passed fetch served by another identity, or by having its own live listing serve a passed fetch paid by another identity. Self-paid calls never count as a check (`coin.check`). Once verified, a check does not expire on a timer.
-- **Exit delay (cooldown):** When staking, you pick an exit delay (**24 hours** by default). Longer exit delays carry higher weight in route ranking. Requesting an unstake stops earnings and ranking weight immediately; after the delay passes, you withdraw the coins and can sell them into the curve.
-- **Claim anytime, zero slashing:** There is **no entry bond, no payout withholding, no vesting period, no fraud court, and no slashing** (`bond.none`, `fraud.none`). Nobody can forfeit your stake. A staker's only risk is that the route breaks or loses demand, causing its coin price and fee flow to drop.
-- **Owner control:** Aside from automatic buys triggered by passed fetches and the optional 1% launch buy (configurable to 0), a node never buys, stakes, or sells route coins unless the owner explicitly asks.
+- **Lock to earn:** Unlocked stake earns nothing. Locked stake begins earning USDC from the next epoch close (`coin.stake`).
+- **Check-once verification:** Locked stake only earns after the wallet has **checked** the route — either by paying the listed price for a passed fetch served by another identity, or by having its own live listing serve a passed fetch paid by another identity. Self-paid calls never count as a check (`coin.check`). Once verified, a check does not expire on a timer.
+- **Notice period (exit delay):** When locking stake, you pick an exit delay (**24 hours** by default). Longer notice periods carry higher weight in route ranking. Requesting an unlock stops earnings and ranking weight immediately; after the delay passes, you withdraw the units and can sell them into the curve.
+- **Claim anytime, zero slashing:** There is **no entry bond, no payout withholding, no vesting period, no fraud court, and no slashing** (`bond.none`, `fraud.none`). Nobody can forfeit your stake. A stakeholder's only risk is that the route breaks or loses demand, causing its stake value and fee flow to drop.
+- **Owner control:** Aside from automatic stake buys triggered by passed fetches and the optional 1% opening buy (configurable to 0), a node never buys, locks, or sells route stakes unless the owner explicitly asks.
 
 ### How staking drives route ranking
-Staking isn't just for splitting fees — it is how clients decide which route to call when multiple contributors map the same site. Clients rank each entry by `S = √(Q · M)`, combining **verified staked collateral** (`Q`, valued last-out and weighted by exit delay) and **24-hour time-weighted market cap** (`M`). The moment a staker's own paid call fails, its stake stops counting in `Q`. See [Search and ranking](search-and-ranking.md) for the full ranking logic.
+Staking isn't just for splitting fees — it is how clients decide which route to call when multiple contributors map the same site. Clients rank each entry by `S = √(Q · M)`, combining **verified locked collateral** (`Q`, valued last-out and weighted by notice period) and **24-hour time-weighted market value** (`M`). The moment a stakeholder's own paid call fails, its stake stops counting in `Q`. See [Search and ranking](search-and-ranking.md) for the full ranking logic.
 
 ---
 
@@ -99,10 +99,10 @@ Staking isn't just for splitting fees — it is how clients decide which route t
 
 Anyone who needs a route for an unmapped website can post a **bounty** in UNB (`CoinBounties`):
 
-- **Limit order in UNB:** The poster locks UNB in the bounty contract, names the target site, sets a maximum price per coin (`limit`, fees and snipe tax included), and sets a deadline (30 days by default).
+- **Standing limit order in UNB:** The poster locks UNB in the bounty contract, names the target site, sets a maximum price per stake unit (`limit`, fees and early-buyer fee included), and sets a deadline (30 days by default).
 - **Two ways a bounty releases (no human judge):**
-  1. **Sponsor confirmation:** After the poster's own paid call on a listed route passes and is claimed (and once the route's coin is trading past its 5-minute snipe window), the poster can confirm. The bounty buys the coin up to its limit price and splits the bought coins **50% to the credited contributor, 50% to the poster**, both staked and verified.
-  2. **Automatic release by use:** Even if the poster stays silent, every counting paid fetch on that site after posting reserves up to **5%** of that call's USDC value from the bounty (matching the 5% burn so wash-calling cannot profit). After settlement, each qualifying entry's coin is bought automatically.
+  1. **Sponsor confirmation:** After the poster's own paid call on a listed route passes and is claimed (and once the route's stake is past its 5-minute opening window), the poster can confirm. The bounty buys the route stake up to its limit price and splits the bought stake **50% to the credited contributor, 50% to the poster**, both locked and verified.
+  2. **Automatic release by use:** Even if the poster stays silent, every counting paid fetch on that site after posting reserves up to **5%** of that call's USDC value from the bounty (matching the 5% burn so wash-calling cannot profit). After settlement, each qualifying entry's stake is bought automatically.
 - **Refunds:** Unfilled or unused UNB returns to the poster after the deadline. Nothing is burned for silence.
 
 ---
@@ -122,10 +122,10 @@ Anyone who needs a route for an unmapped website can post a **bounty** in UNB (`
 
 **Explicit trade-offs & risks:**
 - **UNB carries no governance vote.** Contracts have no owner or admin key; rule changes happen only through new deployments that users choose to adopt (spec R10.3, R10.14).
-- **Capital can buy rank.** Because ranking reads market cap and staked collateral, well-funded actors can push a route up — though failed calls always cost callers $0 and pay stakers $0.
+- **Capital can buy rank.** Because ranking reads market value and locked collateral, well-funded actors can push a route up — though failed calls always cost callers $0 and pay stakeholders $0.
 - **Well-funded copies can compete.** A copy of a working recipe backed by more capital can out-earn an under-staked original.
 - **Dormant holders slow decay.** Until holders sell or their own calls fail, stale stake decays slowly.
-- **Market and stablecoin risks.** UNB and route coins can fall to zero; the 5% burn is a fee-funded buyback, not a price floor. Fees settle in USDC, whose issuer can freeze addresses.
+- **Market and stablecoin risks.** UNB and route stakes can fall to zero; the 5% burn is a fee-funded buyback, not a price floor. Fees settle in USDC, whose issuer can freeze addresses.
 
 *Nothing in this documentation is an offer of any token or a promise of any price or return.*
 
@@ -134,9 +134,9 @@ Anyone who needs a route for an unmapped website can post a **bounty** in UNB (`
 ## 6. In the code today
 
 **Built in this repository:**
-- **Node chain & economy logic:** 65 / 30 / 5 fee split (`unbrowse-node/app/src/chain/wallet.rs`), route-coin launching, trading, staking, claiming, held-buy completion, bounties, and `S = √(Q · M)` ranking (`app/src/chain/coins.rs`, `rank/coin.rs`, `autobounty.rs`).
+- **Node chain & economy logic:** 65 / 30 / 5 fee split (`unbrowse-node/app/src/chain/wallet.rs`), route-stake opening, trading, locking, claiming, held-buy completion, bounties, and `S = √(Q · M)` ranking (`app/src/chain/coins.rs`, `rank/coin.rs`, `autobounty.rs`).
 - **Compiled contract interfaces:** `unbrowse-node/app/contracts/` holds the ABIs for Settlement, Listings, Domains (DNSSEC), RouteCoins, CoinStakes, CoinFetch, and CoinBounties.
-- **Local test mode:** Source builds spin up a local Anvil devnet with test USDC and test UNB so every payment, coin, staking, and bounty path can be exercised locally.
+- **Local test mode:** Source builds spin up a local Anvil devnet with test USDC and test UNB so every payment, route-staking, and bounty path can be exercised locally.
 
 **Differences & deployment status:**
 - Daily wallet fee capacity (spec R6.12) is not implemented yet.

@@ -36,7 +36,7 @@ Many useful websites require you to be signed in. Unbrowse's local vault lets ag
 - Local vault, CSV/JSON password import, single-domain session import, passkeys, and card checkout guards (`app/src/vault.rs`, `import.rs`, `passkey.rs`).
 
 **Differs from the design / not built yet:**
-- Settlement currently keys balances, route coins, and listings by the node's own wallet address rather than by ERC-8004 `agentId`.
+- Settlement currently keys balances, route stakes, and listings by the node's own wallet address rather than by ERC-8004 `agentId`.
 - Each node registers its own identity at index `0` (`peers::INDEX`) rather than sharing one identity across up to 16 nodes (admission already permits 16 per identity).
 - Optional proof of personhood (spec R1.33–R1.34) and per-site scoped agent permissions (spec R1.24) are not implemented yet.
 

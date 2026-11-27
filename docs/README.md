@@ -28,7 +28,7 @@ code is what runs, and these docs describe the code.
 | | [Three parties, one node](concepts/the-node.md) | Agents, contributors and websites; what a node does; the fee split |
 | | [Routes and the registry](concepts/routes-and-registry.md) | What a route and its body are, signed listings and roots, and the map kept peer to peer |
 | | [Search and ranking](concepts/search-and-ranking.md) | How an entry is picked, what happens when it fails, and gaming |
-| | [Payments and UNB](concepts/payments-and-unb.md) | USDC for use, route coins and UNB, staking, failed uses, bounties, the burn, supply |
+| | [Payments, Staking & UNB](concepts/payments-and-unb.md) | USDC for use, staking your routes and UNB, failed uses, bounties, the burn, supply |
 | | [Identity and the vault](concepts/identity-and-vault.md) | The wallet, the root key, agent keys, and sign-ins held by reference |
 | | [Decentralised from launch](concepts/decentralised.md) | Admission by identity, changing a network nobody runs, and the chain |
 | | [The papers](concepts/papers.md) | The papers, and where the code differs from each concept |
