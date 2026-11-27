@@ -45,7 +45,19 @@ What happens under the hood:
 
 Pass `--json` for machine-readable output (`{"ok": true, "model": "apple-intelligence-on-device", "answer": "..."}`), `--clipboard` to attach a copied URL or text from the macOS clipboard, `--copy` to copy the answer back to the clipboard, and `--notify` for a macOS Notification Center banner when the call completes.
 
-## 3. Use in Shortcuts, Siri, and Spotlight
+## 3. Type to Siri (`⌘ ⌘`), Shortcuts, and Spotlight
+
+### Double-tap Command (`⌘ ⌘`) — Type to Siri
+
+Double-tapping `⌘` on macOS opens Apple Intelligence's **Type to Siri** bar. Unbrowse works inside `⌘ ⌘` in two ways:
+
+1. **Right now (1-click Shortcut)**: run `unbrowse-apple shortcut` and click **Add Shortcut**. Then double-tap `⌘ ⌘` and type **`Ask Unbrowse`** — Siri prompts for your question (and automatically picks up any URL on your clipboard) and shows the grounded on-device answer in the Siri card.
+2. **Zero-setup from `Unbrowse-macos-arm64.dmg` (`UnbrowseIntents.appex`)**: Xcode-built Mac releases embed `Unbrowse.app/Contents/PlugIns/UnbrowseIntents.appex` with extracted `Metadata.appintents`, registering native Type to Siri phrases automatically when you drag `Unbrowse.app` into Applications:
+   - **`Ask Unbrowse`** / **`Use Unbrowse`** — runs on-device Apple Intelligence with Unbrowse tools (`macOS 26+`)
+   - **`List Unbrowse routes`** / **`Search routes in Unbrowse`** — lists routes directly in the Siri card
+   - **`Run <route name> in Unbrowse`** — autocompletes and runs any learned `UnbrowseRouteEntity` by name (with Touch ID on write routes)
+
+> **macOS platform note:** Apple requires every third-party `AppShortcut` phrase in Type to Siri (`⌘ ⌘`) to include the app name (`Unbrowse`). Apple does not allow third-party apps or MCP servers to intercept un-prefixed general Siri queries.
 
 ### One-click Apple Shortcut (`unbrowse-apple shortcut`)
 
