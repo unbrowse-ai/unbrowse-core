@@ -2,27 +2,26 @@
 //! an agent"). An agent key lets an agent act on a site the owner is signed in to; it never lets it carry the session
 //! away. Every answer an agent gets, over HTTP or MCP, crosses [`Held::value`] in `api::run_primitive`, so a page the
 //! agent reads, a script it runs, a walk's list of calls, a route's answer and an error all say `{session}` where a
-//! value the node holds as a session stood.
+//! credential the node holds stood.
 //!
-//! What counts, read when the answer is made:
-//! - every value in every jar the node keeps (`jars/`): the cookies, the header tokens, the storage values the
-//!   learner marked as the session's (`graph::session_headers`, `graph::session_storage`), the cookies an import left in
-//!   the jar alone, and every value of the page storage kept beside a jar (`.json.storage`), marked or not;
-//! - every cookie the cookie store of each running site browser holds, HttpOnly or not, for any domain
-//!   (`browse::session_cookies`): a superset of the site's own registrable domain;
-//! - a cookie, or a value in HTTP's own credential fields, a route carries as a fixed value;
-//! - what each walk's capture held in a session's own places ([`note_trace`]): its cookies, its credential fields, and
-//!   a token-shaped value in any other header; kept in memory, since a walk's browser may have closed before its
-//!   answer goes out;
-//! - what a walk was handed and sent back in any other place (`provenance::session_values`: a value an answer of the
-//!   walk delivered that a later request sent, in an address, a header or a body), until the site says it again
-//!   ([`said_again`]). That reading is the learner's, and it says how a value is made again, not whose it is: a path,
-//!   a file name, a scheme and a build number are handed back by every page that loads its own parts, as a login
-//!   answer's token is. What tells them apart is the site itself: the node's own call, made again from the root with no
-//!   browser, is a separate request, and a value its answer says again is what the site says each time it is asked,
-//!   never what it handed one walk to hold. An answer the browser gave is read the same way against a plain request
-//!   of the page it came from, with no session at all ([`ask_again`]). A value no such answer says (a token made for the walk, a nonce of one
-//!   load) stays held. A value in a session's own place stays held whatever any answer says.
+//! A credential is what a site issued to this visitor and takes back as who they are. It is read from where a value
+//! sits, not from what text it is, since what sits elsewhere is content that answers say too:
+//! - **A credential's own place holds one whatever it looks like.** The browser attaches a cookie to every request of
+//!   its site, and a client attaches HTTP's credential fields (`Authorization` and the like) and a token-shaped header
+//!   to its calls, whatever they ask: a value there is the site's word for who is asking, however short or plain
+//!   (a session id of digits alone, a 13-character CSRF token). Held: every cookie of every jar and every running
+//!   site browser; the values the learner moved into a jar from a header or the page's storage
+//!   (`graph::session_headers`, `graph::session_storage`), since a call sends them as it sends a cookie; a cookie or a
+//!   credential field a route carries as a fixed value; and what each walk's capture held in those places.
+//! - **Anywhere else, a value is held only when no one could have written it** ([`unguessable`]): long and random
+//!   enough that only the site's own minting makes it. That covers the page's storage, kept beside a jar (a token a
+//!   page keeps in `localStorage`, and a token inside a JSON value it keeps there), and what a walk was handed by an
+//!   answer and sent back in an address or a body (`provenance::session_values`: a login answer's refresh token). A
+//!   search the page saved, a path, an item's number, an image's address, a word: a person or the page wrote those,
+//!   anyone may be shown them, and none signs anyone in.
+//! - **What the caller asked with is never masked** ([`callers_words`], [`Held::sparing`]): a value the agent sent
+//!   itself (its goal, the page's address, an input, a word it typed) is its own, and saying it back gives it nothing.
+//!   Only a held value equal to one of those words is spared, so no part of a credential is ever told.
 //!
 //! A value is masked whole however it is written (`trace::written_forms`, the one list of it: as itself, percent- or
 //! form-encoded, as JSON or markup escapes it, as base64). A flag or a value shorter than [`SHORTEST`] carries nothing that signs anyone in
@@ -52,27 +51,16 @@ pub(crate) const SAID: &str = "{session}";
 
 /// The most values [`note_trace`] keeps; the oldest go first.
 const NOTED_MOST: usize = 4096;
-/// Session values the walks' captures held in a session's own places (a cookie, a credential field, a token-shaped
-/// header), the newest last.
+/// What the walks' captures held as credentials: what sat in a credential's own place (a cookie, a credential field, a
+/// token-shaped header), and what a walk was handed and sent back that no one could have written ([`unguessable`]),
+/// the newest last.
 static NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// What the walks were handed and sent back in any other place, the newest last: held until the site says it again
-/// ([`said_again`]).
-static HANDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// The most values [`said_again`] remembers the site saying again; the oldest go first.
-const SAID_AGAIN_MOST: usize = 16384;
-/// What the node's own calls were told again, the newest last: a later walk handed one of these holds nothing by it.
-static SAID_AGAIN: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// The pages each value in [`HANDED`] was handed by: the addresses of the documents its walk read with a GET, which
-/// the node may ask again itself ([`ask_again`]).
-static HANDED_BY: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
-/// The pages [`ask_again`] has asked, the newest last, at most [`NOTED_MOST`]: each is asked once.
-static ASKED_AGAIN: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// The most pages one answer has [`ask_again`] ask.
-const ASK_AGAIN_MOST: usize = 2;
-/// How long [`ask_again`] waits for one page.
-const ASK_AGAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-/// The layers [`said_again`] last read an answer with: the finders of what was handed back then.
-static HANDED_KEPT: Mutex<Vec<std::sync::Arc<Layer>>> = Mutex::new(Vec::new());
+
+/// The fewest characters of a value no one could have written ([`unguessable`]).
+const UNGUESSABLE_SHORTEST: usize = 12;
+/// The fewest bits of a value no one could have written, read from its length and the characters it is written in:
+/// enough that a page saying it by chance, or a person typing it, doesn't happen.
+const UNGUESSABLE_BITS: f64 = 60.0;
 
 /// Whether a short value is a site's setting rather than a credential: under [`ANYWHERE`] characters, and plain words
 /// only, joined by `-` or `_` (`en-us`, `en_US`, `none`, `dark`), as `provenance::a_plain_word` reads a word: letters
@@ -95,6 +83,20 @@ fn a_dotted_name(v: &str) -> bool {
     let part = |p: &str| (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()) || unbrowse_learn::provenance::a_plain_word(p);
     let labels: Vec<&str> = v.split('.').collect();
     labels.len() >= 2 && labels.iter().all(|l| !l.is_empty() && l.split('-').all(part))
+}
+
+/// Whether a value, read as itself and with its address escapes undone, carries nothing a visitor was issued: shorter
+/// than [`SHORTEST`] (`%7B%7D` is `{}`), a site's setting ([`a_setting`]), a dotted name ([`a_dotted_name`]) or a
+/// cookie's domain written as one (`.allrecipes.com`, RFC 6265's leading dot), or a page's path of plain words under
+/// [`ANYWHERE`] (`/pricing`, `/en/help`, the page a visitor landed on). Cookies hold each (UNB-300), and each took the
+/// same text out of every answer that said it.
+fn carries_nothing(v: &str) -> bool {
+    let d = percent_encoding::percent_decode_str(v.trim()).decode_utf8_lossy().into_owned();
+    let page_path = |p: &str| {
+        p.len() > 1 && p.chars().count() < ANYWHERE && p.starts_with('/') && p[1..].split('/').all(|s| s.is_empty() || a_setting(s)) && p[1..].split('/').any(|s| !s.is_empty())
+    };
+    let nothing = |x: &str| x.chars().count() < SHORTEST || a_setting(x) || a_dotted_name(x.strip_prefix('.').unwrap_or(x)) || page_path(x);
+    nothing(v.trim()) || nothing(&d)
 }
 
 /// The most layers the mask is kept in ([`layered`]): each is read once for every text of an answer.
@@ -149,17 +151,23 @@ impl Layer {
         values.dedup();
         let (mut anywhere, mut whole): (Vec<(String, u32)>, Vec<(String, u32)>) = (Vec::new(), Vec::new());
         for (i, v) in values.iter().enumerate() {
-            if v.trim().is_empty() || unbrowse_learn::slots::bound_by_key(v) || v.chars().count() < SHORTEST || a_setting(v) || a_dotted_name(v) {
+            if v.trim().is_empty() || unbrowse_learn::slots::bound_by_key(v) || carries_nothing(v) {
                 continue;
             }
             let long = v.chars().count() >= ANYWHERE;
             // The forms alone (`trace::written_forms`): a reader of one value (`trace::Written`) builds two finders of
             // its own for them, which nothing here reads.
             for (f, within) in unbrowse_learn::trace::written_forms(v) {
-                if f.chars().count() >= SHORTEST {
-                    let to = if long || within { &mut anywhere } else { &mut whole };
-                    to.push((f, i as u32));
+                let n = f.chars().count();
+                if n < SHORTEST {
+                    continue;
                 }
+                // A form found inside longer text by nature (a piece of base64) is a run of characters any long code
+                // holds by chance when it is short: the four-character piece of a short cookie of one site took the
+                // middle out of another site's image ids (Steve, UNB-300). A short one is matched where it stands
+                // whole, as a short value is.
+                let to = if long || (within && n >= ANYWHERE) { &mut anywhere } else { &mut whole };
+                to.push((f, i as u32));
             }
         }
         Ok(Layer { anywhere: Finder::of(anywhere)?, whole: Finder::of(whole)?, values })
@@ -253,6 +261,8 @@ fn layered(kept: &[std::sync::Arc<Layer>], values: &[String]) -> Result<Vec<std:
 /// for each, which of its values are still held (none said: all of them).
 pub(crate) struct Held {
     layers: Vec<(std::sync::Arc<Layer>, Option<Vec<bool>>)>,
+    /// Held values this answer leaves as they are: the caller's own words ([`Held::sparing`]).
+    spared: std::collections::BTreeSet<String>,
 }
 
 impl Held {
@@ -261,7 +271,7 @@ impl Held {
     /// what a test holds a layered mask against.
     #[cfg(test)]
     pub(crate) fn of(values: impl IntoIterator<Item = String>) -> Result<Held, String> {
-        Ok(Held { layers: vec![(std::sync::Arc::new(Layer::of(values.into_iter().collect())?), None)] })
+        Ok(Held { layers: vec![(std::sync::Arc::new(Layer::of(values.into_iter().collect())?), None)], spared: Default::default() })
     }
 
     /// `layers` as the mask of `values` (in order): a value a layer was built for and the node no longer holds is not
@@ -275,7 +285,14 @@ impl Held {
                 (layer, (!all).then_some(still))
             })
             .collect();
-        Held { layers }
+        Held { layers, spared: Default::default() }
+    }
+
+    /// This mask for an answer to a caller who sent `words` ([`callers_words`]): a held value equal to one of them is
+    /// left as it is. The caller sent it, so saying it back tells the caller nothing it lacked; a value only partly
+    /// equal to a word is masked as ever, so no piece of a credential is told.
+    pub(crate) fn sparing(&self, words: &[String]) -> Held {
+        Held { layers: self.layers.clone(), spared: words.iter().filter(|w| w.chars().count() >= SHORTEST).cloned().collect() }
     }
 
     /// Where a value still held stands in `text`, by one finder of each layer (`pick`), where `counts` lets it: the
@@ -289,7 +306,10 @@ impl Held {
                 finder
                     .ac
                     .find_overlapping_iter(text)
-                    .filter(|m| still.as_ref().is_none_or(|still| still[finder.of[m.pattern().as_usize()] as usize]))
+                    .filter(|m| {
+                        let of = finder.of[m.pattern().as_usize()] as usize;
+                        still.as_ref().is_none_or(|still| still[of]) && !self.spared.contains(&layer.values[of])
+                    })
                     .map(|m| (m.start(), m.end()))
                     .filter(|(s, e)| counts(*s, *e)),
             );
@@ -333,38 +353,6 @@ impl Held {
         Held::said(&out, &whole)
     }
 
-    /// The values still held that stand in `v`, in any string of it, a key too: each as the mask would find it (a long
-    /// one, or a form that sits inside longer text, anywhere; a short one where it stands whole).
-    fn standing(&self, v: &Value, found: &mut std::collections::BTreeSet<String>) {
-        match v {
-            Value::String(s) => self.standing_in(s, found),
-            Value::Array(items) => items.iter().for_each(|i| self.standing(i, found)),
-            Value::Object(m) => m.iter().for_each(|(k, i)| {
-                self.standing_in(k, found);
-                self.standing(i, found);
-            }),
-            _ => {}
-        }
-    }
-
-    /// [`Held::standing`], of one text.
-    fn standing_in(&self, text: &str, found: &mut std::collections::BTreeSet<String>) {
-        let alnum_at = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-        for (layer, still) in &self.layers {
-            for (finder, whole) in [(layer.anywhere.as_ref(), false), (layer.whole.as_ref(), true)] {
-                let Some(finder) = finder.filter(|f| f.ac.is_match(text)) else { continue };
-                for m in finder.ac.find_overlapping_iter(text) {
-                    let of = finder.of[m.pattern().as_usize()] as usize;
-                    let held = still.as_ref().is_none_or(|still| still[of]);
-                    let stands = !whole || (!alnum_at(text[..m.start()].chars().next_back()) && !alnum_at(text[m.end()..].chars().next()));
-                    if held && stands {
-                        found.insert(layer.values[of].clone());
-                    }
-                }
-            }
-        }
-    }
-
     /// `v` with every string in it, keys too, said through [`Held::text`].
     pub(crate) fn value(&self, v: Value) -> Value {
         if self.layers.iter().all(|(l, _)| l.anywhere.is_none() && l.whole.is_none()) {
@@ -385,7 +373,6 @@ pub(crate) fn read() -> Result<std::sync::Arc<Held>, String> {
     let mut values = jar_values()?;
     values.extend(route_values());
     values.extend(NOTED.locked().iter().cloned());
-    values.extend(HANDED.locked().iter().cloned());
     values.extend(crate::browse::session_cookies()?);
     values.sort_unstable();
     values.dedup();
@@ -400,9 +387,10 @@ pub(crate) fn read() -> Result<std::sync::Arc<Held>, String> {
 /// The layers [`read`] masked the last answer with.
 static KEPT: Mutex<Vec<std::sync::Arc<Layer>>> = Mutex::new(Vec::new());
 
-/// Every value of every jar the node keeps: `<name>.json` (name to value), `<name>.json.only` (name to a value and
-/// how long it lasts) and `<name>.json.storage` (the page's storage). The jar's other files say where and how a cookie
-/// goes, never a value. No jar folder, or no such file, is nothing held. A folder or a file that is there and can't be
+/// The credentials of every jar the node keeps: every value of `<name>.json` (name to value: the cookies, and what the
+/// learner moved there from a header or the page's storage) and `<name>.json.only` (name to a value and how long it
+/// lasts), each in a credential's own place; and of `<name>.json.storage` (the page's storage), what no one could have
+/// written ([`stored_credentials`]). The jar's other files say where and how a cookie goes, never a value. No jar folder, or no such file, is nothing held. A folder or a file that is there and can't be
 /// read, isn't JSON, or was written by a newer build is an error: what it holds can't be hidden, so the answer isn't
 /// given. A file of the right name whose JSON isn't a jar's shape (a stale file of another kind left in the folder) is
 /// no jar: nothing this build sends as a session comes from it, and it is passed over.
@@ -426,15 +414,16 @@ fn jar_values() -> Result<Vec<String>, String> {
         let found = match kind {
             ".json" => texts(Some(&v)),
             ".json.only" => v.as_object().and_then(|m| m.values().map(|o| o.get("value").and_then(Value::as_str).map(String::from)).collect()),
-            // What the page kept in its storage when the session was minted, marked as the session's or not: a token a
-            // page keeps in `localStorage` is held there, whatever the learner made of it.
+            // What the page kept in its storage when the session was minted: the browser sends none of it by itself, so
+            // it is held where no one could have written it (a token a page keeps in `localStorage`), and a search it
+            // saved, a setting or a count is left alone.
             _ => match (texts(v.get("local")), texts(v.get("session"))) {
                 (Some(mut l), Some(s)) => {
                     l.extend(s);
-                    Some(l)
+                    Some(stored_credentials(l))
                 }
-                (Some(l), None) if v.get("session").is_none() => Some(l),
-                (None, Some(s)) if v.get("local").is_none() => Some(s),
+                (Some(l), None) if v.get("session").is_none() => Some(stored_credentials(l)),
+                (None, Some(s)) if v.get("local").is_none() => Some(stored_credentials(s)),
                 _ => None,
             },
         };
@@ -458,12 +447,13 @@ fn route_values() -> Vec<String> {
         .collect()
 }
 
-/// Notes what a walk's capture held as the session, for [`read`]. What sat in a session's own place is held
-/// ([`note`]): each cookie the walk's browser sent or was set, what sat in HTTP's credential fields (the token alone
-/// too, after its scheme), and a token-shaped value of any other request header but HTTP's representation fields
-/// (`recipe::session_shaped`). What the walk was handed and sent back anywhere else, by the learner's own reading
-/// (`provenance::session_values`: a value an answer delivered that a later request sent), is held until the site says
-/// it again ([`handed`], [`said_again`]).
+/// Notes what a walk's capture held as credentials, for [`read`]: what sat in a credential's own place (each cookie the
+/// walk's browser sent or was set, what sat in HTTP's credential fields, the token alone too after its scheme, and a
+/// token-shaped value of any other request header but HTTP's representation fields, `recipe::session_shaped`); and
+/// what the walk was handed by an answer and sent back in a named place, a query's value, a body or a header
+/// (`provenance::session_values`, the learner's own reading), where no one could have written it ([`unguessable`]): a
+/// token the site minted, not a piece of the page's own paths, an item's number or a search word, which every answer
+/// of the site may say.
 pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
     let mut own: Vec<String> = Vec::new();
     for ex in &trace.exchanges {
@@ -483,18 +473,70 @@ pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
             }
         }
     }
-    // The learner's reading of the walk: its cookies again, and every value an answer delivered that a later request
-    // sent back, in any position. A cookie's value is the session's by its place; the rest was handed back.
-    let back: Vec<String> = unbrowse_learn::provenance::session_values(trace).into_iter().filter(|v| !own.contains(v)).collect();
-    // The pages the walk read: what handed its values to it, and what the node can ask again itself.
-    let mut pages: Vec<String> = Vec::new();
-    for ex in trace.exchanges.iter().filter(|e| e.is_main_document() && e.method == "GET" && (200..300).contains(&e.status) && matches!(e.url.scheme(), "http" | "https")) {
-        if !pages.iter().any(|p| p == ex.url.as_str()) {
-            pages.push(ex.url.to_string());
-        }
-    }
+    // A piece of an address's path names a place on the site, the same for everyone the page sends there (a part's
+    // folder, a file's hashed name): what the site issues to one visitor rides in a named place, a query's value, a
+    // body or a header.
+    let pathed: Vec<String> = trace
+        .exchanges
+        .iter()
+        .flat_map(|ex| ex.url.path_segments().into_iter().flatten().map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect::<Vec<_>>())
+        .collect();
+    let in_a_path = |v: &str| pathed.iter().any(|p| p == v || p.contains(v));
+    // What the site's own scripts carry is its code, the same for every visitor who loads them: a query's operation
+    // name, a field's name, a host it calls. A credential is minted for one visitor and isn't in a script anyone fetches.
+    let scripts: Vec<&str> = trace.exchanges.iter().filter(|ex| shared_script(ex)).filter_map(|ex| ex.response_body.as_deref()).collect();
+    let in_a_script = |v: &str| scripts.iter().any(|s| s.contains(v));
+    let answers: Vec<Value> = trace.exchanges.iter().filter_map(unbrowse_learn::trace::Exchange::own_json).collect();
+    let listed = |v: &str| answers.iter().any(|a| listed_among_others(v, a));
+    let back: Vec<String> = unbrowse_learn::provenance::session_values(trace)
+        .into_iter()
+        .filter(|v| !own.contains(v) && !in_a_path(v) && unguessable(v) && !in_a_script(v) && !listed(v))
+        .collect();
     note(own);
-    handed_by(back, &pages);
+    note(back);
+}
+
+/// Whether `ex` is a script the site serves alike to everyone who loads it: one a cache shared between visitors may
+/// keep (RFC 9111 §5.2.2: `private` and `no-store` say an answer is one visitor's) and that issues no cookie. A script
+/// written for one visitor (a `/session.js` setting a token) says so in the same headers, and its values stay held.
+fn shared_script(ex: &unbrowse_learn::trace::Exchange) -> bool {
+    let script = ex.resource_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("script"));
+    let one_visitors = ex.response_header("cache-control").is_some_and(|c| {
+        c.split(',').map(|d| d.trim().split('=').next().unwrap_or("").to_ascii_lowercase()).any(|d| d == "private" || d == "no-store")
+    });
+    script && !one_visitors && ex.response_header("set-cookie").is_none()
+}
+
+/// Whether an answer listed `v` among others of its kind: a list of texts that holds it and another, or a list of
+/// records one of which holds it under a name another record holds something else under (each suggestion its own place
+/// id, each result its own item id). What a page sends back from such a list is the visitor's pick, which every visitor
+/// who picks the same gets; a credential is issued alone, not offered as one of a list (Steve, UNB-300: the place id of
+/// Osaka, from the site's own suggestions, read `place_id={session}`).
+/// A list under a name that says secret (`unbrowse_detector::secret_name`: a page of the visitor's own `api_keys`, each
+/// record's `token`) is a list of credentials, and stays held.
+fn listed_among_others(v: &str, answer: &Value) -> bool {
+    listed_under("", v, answer)
+}
+
+fn listed_under(name: &str, v: &str, answer: &Value) -> bool {
+    match answer {
+        Value::Array(items) => {
+            let texts: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            if !unbrowse_detector::secret_name(name) && texts.contains(&v) && texts.iter().any(|t| *t != v) {
+                return true;
+            }
+            let records: Vec<&serde_json::Map<String, Value>> = items.iter().filter_map(Value::as_object).collect();
+            let named = records.iter().flat_map(|r| r.iter()).filter(|(k, x)| x.as_str() == Some(v) && !unbrowse_detector::secret_name(k)).map(|(k, _)| k);
+            for k in named {
+                if records.iter().any(|r| r.get(k).and_then(Value::as_str).is_some_and(|x| x != v)) {
+                    return true;
+                }
+            }
+            items.iter().any(|i| listed_under(name, v, i))
+        }
+        Value::Object(m) => m.iter().any(|(k, i)| listed_under(k, v, i)),
+        _ => false,
+    }
 }
 
 /// Whether the mask would leave `v` alone whoever held it: nothing to keep.
@@ -502,7 +544,7 @@ fn kept_by_none(v: &str) -> bool {
     unbrowse_learn::slots::bound_by_key(v) || v.chars().count() < SHORTEST
 }
 
-/// Keeps `values` for [`read`], the newest last, at most [`NOTED_MOST`]: what sat in a session's own place.
+/// Keeps `values` for [`read`], the newest last, at most [`NOTED_MOST`].
 pub(crate) fn note(values: impl IntoIterator<Item = String>) {
     let mut noted = NOTED.locked();
     for v in values {
@@ -516,136 +558,216 @@ pub(crate) fn note(values: impl IntoIterator<Item = String>) {
     noted.drain(..over);
 }
 
-/// Keeps `values` for [`read`] until the site says them again ([`said_again`]), the newest last, at most
-/// [`NOTED_MOST`]: what a walk was handed and sent back outside a session's own places. One the site already said
-/// again to the node's own call is what it says each time it is asked, and is not kept.
-#[cfg(test)]
-pub(crate) fn handed(values: impl IntoIterator<Item = String>) {
-    handed_by(values, &[]);
-}
-
-/// [`handed`]'s keeping, with the `pages` whose walk handed the values: the documents it read with a GET.
-fn handed_by(values: impl IntoIterator<Item = String>, pages: &[String]) {
-    let again = SAID_AGAIN.locked();
-    let mut handed = HANDED.locked();
-    let mut by = HANDED_BY.locked();
-    for v in values {
-        if kept_by_none(&v) || again.contains(&v) {
-            continue;
-        }
-        handed.retain(|n| *n != v);
-        handed.push(v.clone());
-        if !pages.is_empty() {
-            match by.iter_mut().find(|(held, _)| *held == v) {
-                Some((_, at)) => at.extend(pages.iter().filter(|p| !at.contains(p)).cloned().collect::<Vec<_>>()),
-                None => by.push((v, pages.to_vec())),
-            }
-        }
+/// Whether `v` is a value no one could have written: at least [`UNGUESSABLE_SHORTEST`] characters, with letters, and
+/// random enough for [`UNGUESSABLE_BITS`] by its length and the characters it is written in; not a path or an address
+/// (it has no `/` and no space), not a dotted name or version ([`a_dotted_name`]), and not plain text (every run of
+/// letters a plain word, every number short: `iphone 13`, `en-us-preferences`). A site mints such a value for one
+/// visitor, and nothing else makes it: a page doesn't say it by chance and a person doesn't type it. What has no
+/// letters is a number however it is grouped (an id, an order's number, a time) and is said by pages.
+pub(crate) fn unguessable(v: &str) -> bool {
+    let v = v.trim();
+    let n = v.chars().count();
+    if n < UNGUESSABLE_SHORTEST || v.chars().any(|c| c.is_whitespace() || c == '/') || !v.chars().any(|c| c.is_alphabetic()) || a_dotted_name(v) || plain_text(v) {
+        return false;
     }
-    let over = handed.len().saturating_sub(NOTED_MOST);
-    handed.drain(..over);
-    by.retain(|(v, _)| handed.contains(v));
-}
-
-/// What a walk was handed and sent back ([`handed`]) that stands in `answer`, found as the mask would find it, in
-/// every form it is written. Nothing where the finders can't be built: everything handed back then stays held.
-fn handed_in(answer: &Value) -> std::collections::BTreeSet<String> {
-    let mut found = std::collections::BTreeSet::new();
-    let mut values: Vec<String> = HANDED.locked().clone();
-    if values.is_empty() {
-        return found;
-    }
-    values.sort_unstable();
-    values.dedup();
-    let mut kept = HANDED_KEPT.locked();
-    let Ok(layers) = layered(&kept, &values) else { return found };
-    *kept = layers.clone();
-    Held::over(layers, &values).standing(answer, &mut found);
-    found
-}
-
-/// Whether `answer` says a value a walk was handed and sent back that no call of the node's own has been told again
-/// yet: the mask would take it out, and the site's next answer to the node may say it is the page's own.
-pub(crate) fn says_handed(answer: &Value) -> bool {
-    !handed_in(answer).is_empty()
-}
-
-/// Before `answer` goes to an agent: where it says what a walk was handed and sent back ([`says_handed`]), the node
-/// asks the pages that walk read once more itself, plainly, over its own transport with no browser, no cookie and
-/// nothing of the walk's (as `learn::learn_plain` asks a page before it is ever walked), and what such an answer says
-/// again is no longer held ([`said_again`]). An answer the browser gave (a page read, a snapshot, a walk's list of
-/// calls) is the walk's own session speaking and tells nothing by itself; the plain request is one apart from it, from
-/// a visitor with no session at all, so a page a sign-in keeps answers it with its door and everything it handed the
-/// walk stays held. Each page is asked once, at most [`ASK_AGAIN_MOST`] for one answer, each within
-/// [`ASK_AGAIN_WAIT`]; a page that doesn't answer, or a host the owner excluded, releases nothing.
-pub(crate) fn ask_again(answer: &Value) {
-    let found = handed_in(answer);
-    if found.is_empty() {
-        return;
-    }
-    let pages: Vec<String> = {
-        let by = HANDED_BY.locked();
-        let mut asked = ASKED_AGAIN.locked();
-        let mut pages: Vec<String> = Vec::new();
-        // The newest page first: the one the answer in hand most likely reads.
-        for page in by.iter().filter(|(v, _)| found.contains(v)).flat_map(|(_, at)| at.iter().rev()) {
-            if pages.len() < ASK_AGAIN_MOST && !asked.contains(page) && !pages.contains(page) {
-                pages.push(page.clone());
-            }
-        }
-        asked.extend(pages.iter().cloned());
-        let over = asked.len().saturating_sub(NOTED_MOST);
-        asked.drain(..over);
-        pages
+    let hex = v.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    let has = |f: fn(&char) -> bool| v.chars().any(|c| f(&c));
+    let alphabet = if hex {
+        16
+    } else {
+        [(has(char::is_ascii_digit), 10), (has(char::is_ascii_lowercase), 26), (has(char::is_ascii_uppercase), 26), (has(|c| !c.is_ascii_alphanumeric()), 4)]
+            .into_iter()
+            .filter(|(present, _)| *present)
+            .map(|(_, size)| size)
+            .sum()
     };
-    for page in pages {
-        if let Some(body) = asked_plainly(&page) {
-            said_again(&Value::String(body));
+    n as f64 * f64::from(alphabet).log2() >= UNGUESSABLE_BITS
+}
+
+/// Whether `v` reads as text: every run of letters a plain word (`provenance::a_plain_word`) and every number at most
+/// six digits.
+fn plain_text(v: &str) -> bool {
+    let mut runs = v.split(|c: char| !c.is_alphanumeric()).filter(|r| !r.is_empty()).peekable();
+    runs.peek().is_some() && runs.all(|r| unbrowse_learn::provenance::a_plain_word(r) || (r.len() <= 6 && r.chars().all(|c| c.is_ascii_digit())))
+}
+
+/// The fewest characters of a text inside a page's stored record that is held without a name saying it is a secret:
+/// a token a page keeps under a plain name is a long one (a JWT, an access token).
+const STORED_TOKEN_SHORTEST: usize = 32;
+
+/// What of the page's stored `values` no one could have written ([`unguessable`]): a value itself, or, for one the page
+/// keeps as JSON, each text inside it that sits in a credential's place: under a name that says it is a secret
+/// (`unbrowse_detector::secret_name`: a stored `accessToken`, a `session_token`), or long enough to be a token whatever
+/// it is called ([`STORED_TOKEN_SHORTEST`]). The rest of the record is the page's own state, the same words the site
+/// answers with: Booking keeps the type of the last page seen (`lastPageType: searchResults`), and holding it took that
+/// name out of every site's answers (Steve, UNB-300).
+fn stored_credentials(values: Vec<String>) -> Vec<String> {
+    fn texts(name: &str, v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) if unbrowse_detector::secret_name(name) || s.chars().count() >= STORED_TOKEN_SHORTEST => out.push(s.clone()),
+            Value::Array(items) => items.iter().for_each(|i| texts(name, i, out)),
+            Value::Object(m) => m.iter().for_each(|(k, i)| texts(k, i, out)),
+            _ => {}
         }
     }
+    let mut out = Vec::new();
+    for v in values {
+        match serde_json::from_str::<Value>(&v) {
+            Ok(parsed @ (Value::Object(_) | Value::Array(_))) => texts("", &parsed, &mut out),
+            _ => out.push(v),
+        }
+    }
+    out.retain(|v| unguessable(v));
+    out
 }
 
-/// What `page` answers a plain GET over the node's own transport, with nothing of any session: none for an address
-/// that isn't a site's, a host the owner excluded, a request that fails or runs past [`ASK_AGAIN_WAIT`], or an answer
-/// that isn't a 2xx.
-fn asked_plainly(page: &str) -> Option<String> {
-    let url = url::Url::parse(page).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
-    let host = url.host_str()?;
-    if crate::store::load_settings().excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(host, e)) {
-        return None;
+/// The words an agent asked with in `args`, the call it made: its goal, the page's address, the inputs it gave, a
+/// batch's pages, a search's query, the commands it sent the browser (a word it typed) and the text it typed into a
+/// check. Each whole, each of its words, and an address's pieces as read (its path, its path with its query, as written
+/// and as read, each piece of its path, each value of its query): a site keeps the page asked under any of them (a
+/// cookie of the last page seen). What the call carries otherwise (an answer to say back, a route's id) is not the
+/// caller's asking.
+pub(crate) fn callers_words(args: &Value) -> Vec<String> {
+    fn put(text: &str, out: &mut Vec<String>) {
+        let decode = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
+        let mut pieces = vec![text.to_string()];
+        if let Ok(url) = url::Url::parse(text) {
+            let with_query = url.query().map_or_else(|| url.path().to_string(), |q| format!("{}?{q}", url.path()));
+            pieces.extend([url.path().to_string(), decode(url.path()), decode(&with_query), with_query]);
+            pieces.extend(url.path_segments().into_iter().flatten().map(decode));
+            pieces.extend(url.query_pairs().map(|(_, v)| v.into_owned()));
+        }
+        for piece in pieces {
+            out.extend(piece.split_whitespace().map(String::from));
+            out.push(piece);
+        }
     }
-    let mut transport = unbrowse_learn::http::ChromeFetch::new().ok()?;
-    transport.until(Some(std::time::Instant::now() + ASK_AGAIN_WAIT));
-    let req = unbrowse_learn::replay::Request { method: "GET".into(), url, exchange: 0, headers: Vec::new(), body: None };
-    let got = unbrowse_learn::replay::Fetch::fetch(&mut transport, &req).ok()?;
-    (200..300).contains(&got.status).then(|| got.response_body.unwrap_or_default())
-}
-
-/// Reads `answer`, what a site answered the node's own call with no browser, for what a walk was handed and sent back
-/// ([`handed`]): a value it says again is no longer held as a session's. The call is a request apart from every walk,
-/// made again from the route's root, so what its answer says is what the site says each time it is asked (a path, a
-/// file name, a scheme, the site's own name), and what a walk alone was handed (a token made for it, a nonce of one
-/// page load) is not in it. What sits in a session's own place (a cookie, a credential field, a jar) is not read here
-/// and stays held whatever the answer says: a site that says a visitor's cookie back in its page says it on every call.
-///
-/// Never called with an answer the browser gave: that is the walk's own session speaking, not a request apart.
-pub(crate) fn said_again(answer: &Value) {
-    let found = handed_in(answer);
-    if found.is_empty() {
-        return;
+    fn all(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => put(s, out),
+            Value::Array(items) => items.iter().for_each(|i| all(i, out)),
+            Value::Object(m) => m.values().for_each(|i| all(i, out)),
+            _ => {}
+        }
     }
-    HANDED.locked().retain(|v| !found.contains(v));
-    HANDED_BY.locked().retain(|(v, _)| !found.contains(v));
-    let mut again = SAID_AGAIN.locked();
-    again.retain(|a| !found.contains(a));
-    again.extend(found);
-    let over = again.len().saturating_sub(SAID_AGAIN_MOST);
-    again.drain(..over);
+    let mut out = Vec::new();
+    for field in ["goal", "url", "inputs", "pages", "query", "do", "text"] {
+        if let Some(v) = args.get(field) {
+            all(v, &mut out);
+        }
+    }
+    out.retain(|w| w.chars().count() >= SHORTEST);
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value no one could have written is long, has letters, and is random by its length and its characters: what a
+    /// site mints for one visitor. A number however it is grouped, a path or an address, a version, a word or words,
+    /// and anything short are what pages say and people type.
+    #[test]
+    fn only_what_no_one_could_have_written_is_unguessable() {
+        for minted in ["eyJhbGciOiJIUzI1NiJ9.c2Vzc2lvbg.sig42", "r3freshTokenZ1x3c5v7b9Q", "h4ndle9921kq", "3f2a9c21-77e4-4b1a-9d0e-5a6b7c8d9e0f", "J9wTBX1FgwHOJcADoprD6Tk3Ea9Zcuf"] {
+            assert!(unguessable(minted), "{minted}");
+        }
+        for written in [
+            "b550m",
+            "1795314547",
+            "357-8168052-7913742",
+            "/wp-catalog-parts-7q/list.js",
+            "https://www.amazon.sg/s?k=b550m",
+            "registry.npmjs.org",
+            "19.0.0-rc.1",
+            "authenticated-user-preferences",
+            "iphone 13 pro max",
+            "h4ndle992kq",
+        ] {
+            assert!(!unguessable(written), "{written}");
+        }
+    }
+
+    /// What a page keeps in its storage is held where no one could have written it: a token kept whole, and a token
+    /// inside a JSON value the page keeps; never the JSON as a whole, a saved search, a count or a setting.
+    #[test]
+    fn a_stored_token_is_held_and_the_rest_of_the_store_is_not() {
+        let stored = stored_credentials(vec![
+            "b550m".to_string(),
+            r#"{"w4":{"date":1795315053212,"value":"10|b550m"}}"#.to_string(),
+            "st0rageTok3n88291xQ".to_string(),
+            r#"{"user":{"refreshToken":"rEfr3shInsideJson55kw","name":"lewis","visits":12}}"#.to_string(),
+            "1795318141358".to_string(),
+            "dark".to_string(),
+        ]);
+        assert_eq!(sorted(stored), sorted(vec!["st0rageTok3n88291xQ".to_string(), "rEfr3shInsideJson55kw".to_string()]));
+    }
+
+    /// A page's stored record is its own state: the type of the last page it showed, a search's id, a count. What of it
+    /// is held is what sits in a credential's place, under a name that says secret, or a text long enough to be a token
+    /// whatever its name. Steve, UNB-300: Booking keeps `lastPageType: searchResults` in its session storage, and an
+    /// Airbnb answer's `results` then read `{session}`.
+    #[test]
+    fn a_pages_own_record_in_its_storage_is_not_its_session() {
+        let long = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI0MiJ9.Q2xQ8vA1zYp";
+        let stored = stored_credentials(vec![
+            r#"{"accommodations":{"lastPageType":"searchResults","lastSearch":"ParisHotelsLatest","pageTypes":["searchResults","hotelPage"]}}"#.to_string(),
+            r#"{"auth":{"accessToken":"aT0k3nQx9Zw2Lp7v","expires":1795315053212}}"#.to_string(),
+            format!(r#"{{"state":{{"blob":"{long}"}}}}"#),
+        ]);
+        assert_eq!(sorted(stored), sorted(vec!["aT0k3nQx9Zw2Lp7v".to_string(), long.to_string()]));
+    }
+
+    /// A short value's base64 is a run of four or five characters, the kind any long code holds by chance. Steve,
+    /// UNB-300: a four-character cookie of another site took `UwOD` out of the middle of every Airbnb photo's id
+    /// (`Hosting-U3RheVN1…MTI3Nj{session}g4OTIz…`), the piece `5088` makes. The short value is still masked where it
+    /// stands whole, and a long one wherever its base64 is.
+    #[test]
+    fn a_short_values_piece_of_base64_never_masks_another_sites_ids() {
+        let held = Held::of(["5088".to_string(), "Zq9xSessionToken77".to_string()]).unwrap();
+        let photo = "https://a0.muscache.com/im/pictures/hosting/Hosting-U3RheVN1cHBseUxpc3Rpbmc6MTI3NjUwODg4OTIzOTUwNzU3OQ%3D%3D/original/04d86abe.jpeg";
+        assert_eq!(held.text(photo), photo);
+        assert_eq!(held.text("code 5088 here"), "code {session} here", "the short value is still masked whole");
+        assert_eq!(held.text(r#"{"pin":"NTA4OA=="}"#), r#"{"pin":"{session}"}"#, "and so is its base64, where it stands whole");
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode("xx Zq9xSessionToken77 yy");
+        assert!(held.text(&b64).contains("{session}"), "a long value inside base64 is still masked: {b64}");
+    }
+
+    /// A cookie that holds nothing a visitor was issued is left alone however it is written: an empty record
+    /// percent-encoded (`%7B%7D`, `{}`), the page a visitor landed on (`/pricing`), the domain a cookie is scoped to
+    /// (`.allrecipes.com`). Lewis's node held each in a jar, and the node's own list of routes read `variables={session}`,
+    /// `path: {session}` and `site: www{session}` (UNB-300). A path or a value that reads as a token is still masked.
+    #[test]
+    fn a_cookie_that_holds_a_page_a_domain_or_nothing_is_left_in_its_answers() {
+        let held = Held::of(["%7B%7D", "/pricing", "/singapore", ".allrecipes.com", "/aB3xZ9kQ", "Zq9xSessionToken77"].map(String::from)).unwrap();
+        for said in ["/graphql?variables=%7B%7D&extensions=%7B%7D", "/pricing", "/singapore/{path[1]}", "www.allrecipes.com"] {
+            assert_eq!(held.text(said), said);
+        }
+        assert_eq!(held.text("/aB3xZ9kQ"), "{session}", "a path that reads as a token is still masked");
+        assert_eq!(held.text("t=Zq9xSessionToken77"), "t={session}");
+    }
+
+    /// The words a call asked with are its goal, its address and the pieces of it, its inputs, a batch's pages, a query,
+    /// the commands it sent the browser and the text it typed; never what else the call carries.
+    #[test]
+    fn the_callers_words_are_what_it_asked_with() {
+        let words = callers_words(&serde_json::json!({
+            "goal": "cheapest b550m board",
+            "url": "https://www.amazon.sg/s?k=b550m%20am4&page=2",
+            "inputs": { "q": "x570 tomahawk" },
+            "pages": [{ "url": "https://shop.example/item/1795314547" }, "https://other.example/?q=lamps"],
+            "do": ["fill", "e3", "ryzen 5600g"],
+            "answer": { "secret": "NotAskedWithThis99" },
+            "route_id": "6e65b4ca4f4afd7a",
+        }));
+        for w in ["b550m", "b550m am4", "cheapest b550m board", "x570 tomahawk", "tomahawk", "1795314547", "lamps", "ryzen 5600g", "5600g", "fill", "/s?k=b550m%20am4&page=2", "/s?k=b550m am4&page=2", "/item/1795314547"] {
+            assert!(words.iter().any(|x| x == w), "{w} in {words:?}");
+        }
+        assert!(!words.iter().any(|x| x.contains("NotAskedWithThis99") || x == "6e65b4ca4f4afd7a"), "{words:?}");
+    }
 
     /// A jar holds a site's settings beside its session: a short value of plain words (a language, a state, a theme)
     /// signs no one in, and masking it took the same words out of the site's own answers. A short token, with digits or

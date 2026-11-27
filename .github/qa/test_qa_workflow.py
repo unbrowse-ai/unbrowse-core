@@ -176,7 +176,7 @@ class QaWorkflowTest(unittest.TestCase):
             self.assertEqual([n for n in needs_of(text, job) if n != "place"], ["build"], job)
             self.assertNotRegex(self.conditions[job], r"always\(\)|cancelled\(\)|failure\(\)", f"{job} would run past a skipped build")
         self.assertNotIn("if:", text.split("\n  place:\n", 1)[1].split("\n    steps:\n", 1)[0])
-        self.assertEqual(self.conditions["report"], "always() && needs.qa.outputs.ran == 'true'")
+        self.assertEqual(self.conditions["report"], "always() && needs.qa.result != 'skipped'")
         self.assertFalse(evaluate("needs.qa.outputs.ran == 'true'", looked_up(PUSH, "true")))
         self.assertNotIn("passed", self.conditions)  # the lookup itself runs on every event
 
@@ -200,6 +200,68 @@ class QaWorkflowTest(unittest.TestCase):
         self.assertTrue(evaluate(dashboard, looked_up(PUSH, "false")))
         self.assertTrue(evaluate(dashboard, looked_up(NIGHTLY, "true")))
         self.assertIn("passed", needs_of(WORKFLOW.read_text(), "dashboard"))
+
+
+class OnePlaceJobTest(unittest.TestCase):
+    """QA's place job hands out the Mac once for the whole run, the slice included (UNB-235): gate-bank.yml's own place
+    job skips the run it is in, so it put the slice on the Mac beside Claude QA's shard 4 (dispatch 44948600956)."""
+
+    def test_the_slice_is_placed_by_qa_and_handed_to_the_gate_bank(self):
+        text = WORKFLOW.read_text()
+        self.assertIn("place_jobs.py slice=mac ", text)
+        self.assertIn("      slice: ${{ steps.place.outputs.slice }}\n", text)
+        bank = text.split("\n  bank:\n", 1)[1].split("\n  report:\n", 1)[0]
+        self.assertIn("runs_on: ${{ needs.place.outputs.slice }}", bank)
+        self.assertIn("place", needs_of(text, "bank"))
+        gate = WORKFLOW.with_name("gate-bank.yml").read_text().split("\n  place:\n", 1)[1].split("\n  bank:\n", 1)[0]
+        self.assertIn("PLACED: ${{ inputs.runs_on }}", gate)
+        self.assertIn('echo "bank=$PLACED" >> "$GITHUB_OUTPUT"', gate)
+        self.assertIn("python3 -I .github/scripts/place_jobs.py bank=mac", gate)
+
+    def test_only_the_nightly_run_uses_the_mac(self):
+        # A push has 15 minutes; the Mac took 9 min 36 s to download the build on dispatch 44948600956.
+        self.assertIn("MAC_POOL: ${{ github.event_name == 'schedule' && vars.MAC_RUNNER || '' }}", WORKFLOW.read_text())
+
+
+def scrub_head(text):
+    """The Scrub step's lines that pick up the agent's report, up to the cost: shell only, safe to run in a temp dir."""
+    block = text.split("- name: Scrub the report", 1)[1].split("run: |\n", 1)[1]
+    return block.split('if [ -n "$EXECUTION" ]', 1)[0].split("# What the run cost", 1)[0]
+
+
+class ScrubReadsTheReportTest(unittest.TestCase):
+    """PR #792's run passed all 27 checks but wrote both files into WORK (qa-work/), so the verdict read 'no verdict'."""
+
+    def run_scrub(self, workflow, setup):
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"; out = Path(tmp) / "temp"
+            (root / "qa-work").mkdir(parents=True); out.mkdir()
+            setup(root)
+            subprocess.run(["bash", "-e", "-c", scrub_head(workflow.read_text())], cwd=root, check=True,
+                           env={"RUNNER_TEMP": str(out), "PATH": "/usr/bin:/bin"})
+            return (out / "qa-out/qa-verdict.json").read_text(), (out / "qa-out/qa-report.md").read_text()
+
+    def test_a_report_written_into_work_is_read(self):
+        def setup(root):
+            (root / "qa-work/qa-verdict.json").write_text('{"pass": true, "checks": [{"n": 1}]}')
+            (root / "qa-work/qa-report.md").write_text("1 pass")
+        for workflow in (WORKFLOW, WORKFLOW.with_name("pr-agent-checks.yml")):
+            with self.subTest(workflow=workflow.name):
+                verdict, report = self.run_scrub(workflow, setup)
+                self.assertIn('"pass": true', verdict)
+                self.assertEqual(report, "1 pass")
+
+    def test_the_root_report_wins_and_a_planted_link_is_not_followed(self):
+        def setup(root):
+            (root / "secret.json").write_text('{"pass": true, "planted": 1}')
+            (root / "qa-work/qa-verdict.json").symlink_to(root / "secret.json")
+            (root / "qa-report.md").write_text("root report")
+            (root / "qa-work/qa-report.md").write_text("work report")
+        verdict, report = self.run_scrub(WORKFLOW, setup)
+        self.assertNotIn("planted", verdict)
+        self.assertIn('"pass": false', verdict)
+        self.assertEqual(report, "root report")
 
 
 if __name__ == "__main__":

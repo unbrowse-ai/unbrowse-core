@@ -1,4 +1,5 @@
-//! Connects the MCP clients on this machine to the node: Claude Code, Claude Desktop, Cursor and Codex, each through its
+//! Connects the MCP clients on this machine to the node: Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI,
+//! opencode and the rest of `ALL` (22 agent apps and command-line agents), each through its
 //! own config file, with no terminal. The window's Connect button (`agent_connect`) and `unb connect --client` both come
 //! here. Every client gets the same stdio entry, `<unb> mcp --agent first` with the node's address in its environment:
 //! no token in any file, argument or line printed, since `unb mcp` reads the agent's token from the owner's grant.
@@ -26,9 +27,75 @@ pub enum Client {
     ClaudeDesktop,
     Cursor,
     Codex,
+    VsCode,
+    Windsurf,
+    Devin,
+    GeminiCli,
+    Antigravity,
+    QwenCode,
+    CopilotCli,
+    FactoryDroid,
+    Kiro,
+    Warp,
+    Amp,
+    Opencode,
+    KiloCode,
+    Augment,
+    Junie,
+    Cline,
+    RooCode,
+    LmStudio,
+    Hermes,
+    OpenClaw,
+    ElizaOs,
 }
 
-pub const ALL: [Client; 4] = [Client::ClaudeCode, Client::ClaudeDesktop, Client::Cursor, Client::Codex];
+pub const ALL: [Client; 25] = [
+    Client::ClaudeCode,
+    Client::ClaudeDesktop,
+    Client::Cursor,
+    Client::Codex,
+    Client::VsCode,
+    Client::Windsurf,
+    Client::Devin,
+    Client::GeminiCli,
+    Client::Antigravity,
+    Client::QwenCode,
+    Client::CopilotCli,
+    Client::FactoryDroid,
+    Client::Kiro,
+    Client::Warp,
+    Client::Amp,
+    Client::Opencode,
+    Client::KiloCode,
+    Client::Augment,
+    Client::Junie,
+    Client::Cline,
+    Client::RooCode,
+    Client::LmStudio,
+    Client::Hermes,
+    Client::OpenClaw,
+    Client::ElizaOs,
+];
+
+/// How a client keeps one server, read from its own docs and the files it writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// `{command, args, env}`.
+    Plain,
+    /// The same, naming its transport: `"type": "stdio"` (Claude Code, VS Code).
+    Stdio,
+    /// GitHub Copilot CLI: `"type": "local"`, and every tool the server lists (`"tools": ["*"]`).
+    CopilotLocal,
+    /// opencode and Kilo Code: `{type: "local", command: [program, args…], environment}`.
+    Local,
+    /// Codex's `[mcp_servers.unbrowse]` table.
+    Toml,
+    /// Hermes Agent's `mcp_servers:` in YAML, `{command, args, env}`.
+    Yaml,
+    /// Set up per project, in code (ElizaOS's characters): found and named, never written.
+    Manual,
+}
 
 impl Client {
     pub fn id(self) -> &'static str {
@@ -37,6 +104,27 @@ impl Client {
             Client::ClaudeDesktop => "claude_desktop",
             Client::Cursor => "cursor",
             Client::Codex => "codex",
+            Client::VsCode => "vscode",
+            Client::Windsurf => "windsurf",
+            Client::Devin => "devin",
+            Client::GeminiCli => "gemini_cli",
+            Client::Antigravity => "antigravity",
+            Client::QwenCode => "qwen_code",
+            Client::CopilotCli => "copilot_cli",
+            Client::FactoryDroid => "factory_droid",
+            Client::Kiro => "kiro",
+            Client::Warp => "warp",
+            Client::Amp => "amp",
+            Client::Opencode => "opencode",
+            Client::KiloCode => "kilo_code",
+            Client::Augment => "augment",
+            Client::Junie => "junie",
+            Client::Cline => "cline",
+            Client::RooCode => "roo_code",
+            Client::LmStudio => "lm_studio",
+            Client::Hermes => "hermes",
+            Client::OpenClaw => "openclaw",
+            Client::ElizaOs => "elizaos",
         }
     }
 
@@ -46,51 +134,220 @@ impl Client {
             Client::ClaudeDesktop => "Claude Desktop",
             Client::Cursor => "Cursor",
             Client::Codex => "Codex",
+            Client::VsCode => "VS Code",
+            Client::Windsurf => "Windsurf",
+            Client::Devin => "Devin",
+            Client::GeminiCli => "Gemini CLI",
+            Client::Antigravity => "Antigravity",
+            Client::QwenCode => "Qwen Code",
+            Client::CopilotCli => "GitHub Copilot CLI",
+            Client::FactoryDroid => "Factory Droid",
+            Client::Kiro => "Kiro",
+            Client::Warp => "Warp",
+            Client::Amp => "Amp",
+            Client::Opencode => "opencode",
+            Client::KiloCode => "Kilo Code",
+            Client::Augment => "Augment",
+            Client::Junie => "Junie",
+            Client::Cline => "Cline",
+            Client::RooCode => "Roo Code",
+            Client::LmStudio => "LM Studio",
+            Client::Hermes => "Hermes Agent",
+            Client::OpenClaw => "OpenClaw",
+            Client::ElizaOs => "ElizaOS",
         }
     }
 
-    /// A client by its id, or as a command line spells it (`claude-desktop`).
+    /// A client by its id, or as a command line spells it (`claude-desktop`, `gemini-cli`).
     pub fn from_id(id: &str) -> Option<Client> {
         let id = id.trim().to_ascii_lowercase().replace('-', "_");
         ALL.into_iter().find(|c| c.id() == id)
     }
 
-    /// Whether the client reads its config only as it starts, so a running one needs reopening. Claude Code and Codex
-    /// start a new process for each session, which reads it afresh.
+    /// Whether the client reads its config only as it starts, so a running one needs reopening. A command-line agent
+    /// (Claude Code, Codex, Gemini CLI, opencode…) starts a new process for each session, which reads it afresh, and Kiro
+    /// and Factory Droid read the file again when it changes.
     pub fn restart_needed(self) -> bool {
-        matches!(self, Client::ClaudeDesktop | Client::Cursor)
+        matches!(
+            self,
+            Client::ClaudeDesktop
+                | Client::Cursor
+                | Client::VsCode
+                | Client::Windsurf
+                | Client::Devin
+                | Client::Antigravity
+                | Client::Warp
+                | Client::Augment
+                | Client::Junie
+                | Client::Cline
+                | Client::RooCode
+                | Client::LmStudio
+                | Client::Hermes
+                | Client::OpenClaw
+        )
+    }
+
+    /// Whether the client is set up per project rather than once for the machine, so Connect has no file to write:
+    /// the app names it and says how.
+    pub fn manual(self) -> bool {
+        self.shape() == Shape::Manual
+    }
+
+    fn shape(self) -> Shape {
+        match self {
+            Client::Codex => Shape::Toml,
+            Client::ClaudeCode | Client::VsCode => Shape::Stdio,
+            Client::CopilotCli => Shape::CopilotLocal,
+            Client::Opencode | Client::KiloCode => Shape::Local,
+            Client::Hermes => Shape::Yaml,
+            Client::ElizaOs => Shape::Manual,
+            _ => Shape::Plain,
+        }
+    }
+
+    /// Where in its JSON file the client keeps its servers: `mcpServers` for most.
+    fn servers_at(self) -> &'static [&'static str] {
+        match self {
+            Client::VsCode => &["servers"],
+            Client::Amp => &["amp.mcpServers"],
+            Client::Opencode | Client::OpenClaw => &["mcp", "servers"],
+            Client::KiloCode => &["mcp"],
+            _ => &["mcpServers"],
+        }
     }
 
     /// The file its MCP servers are kept in.
     pub fn config(self, m: &Machine) -> PathBuf {
+        let h = &m.home;
         match self {
             Client::ClaudeCode => m.claude_json(),
-            Client::ClaudeDesktop => claude_desktop_dir(m).join("claude_desktop_config.json"),
-            Client::Cursor => m.home.join(".cursor").join("mcp.json"),
+            Client::ClaudeDesktop => app_dir(m, "Claude").join("claude_desktop_config.json"),
+            Client::Cursor => h.join(".cursor").join("mcp.json"),
             Client::Codex => m.codex_toml(),
+            Client::VsCode => vscode_user(m).join("mcp.json"),
+            Client::Windsurf => h.join(".codeium").join("windsurf").join("mcp_config.json"),
+            Client::Devin => devin_dir(m).join("mcp_config.json"),
+            Client::GeminiCli => h.join(".gemini").join("settings.json"),
+            Client::Antigravity => h.join(".gemini").join("config").join("mcp_config.json"),
+            Client::QwenCode => h.join(".qwen").join("settings.json"),
+            Client::CopilotCli => h.join(".copilot").join("mcp-config.json"),
+            Client::FactoryDroid => h.join(".factory").join("mcp.json"),
+            Client::Kiro => h.join(".kiro").join("settings").join("mcp.json"),
+            Client::Warp => h.join(".warp").join(".mcp.json"),
+            Client::Amp => config_home(m).join("amp").join("settings.json"),
+            Client::Opencode => json_or_jsonc(&config_home(m).join("opencode"), "opencode"),
+            Client::KiloCode => json_or_jsonc(&config_home(m).join("kilo"), "kilo"),
+            Client::Augment => h.join(".augment").join("settings.json"),
+            Client::Junie => h.join(".junie").join("mcp").join("mcp.json"),
+            Client::Cline => vscode_user(m).join("globalStorage").join("saoudrizwan.claude-dev").join("settings").join("cline_mcp_settings.json"),
+            Client::RooCode => vscode_user(m).join("globalStorage").join("rooveterinaryinc.roo-cline").join("settings").join("mcp_settings.json"),
+            Client::LmStudio => h.join(".lmstudio").join("mcp.json"),
+            Client::Hermes => h.join(".hermes").join("config.yaml"),
+            Client::OpenClaw => h.join(".openclaw").join("openclaw.json"),
+            // Each ElizaOS project keeps its own characters: there is no file of the machine's.
+            Client::ElizaOs => PathBuf::new(),
         }
     }
 
-    /// Whether the client is installed here: the folder it keeps its settings in exists.
+    /// Whether the client is installed here: its program is, by the app or command its installer puts in place
+    /// (`Machine::programs`), or by the VS Code extension it is. A settings folder alone isn't: other tools make them
+    /// (a skills sync writes `~/.hermes/skills` and `~/.kiro/skills` on a machine with neither installed), and only an
+    /// installed agent is connected.
     pub fn found(self, m: &Machine) -> bool {
         match self {
-            Client::ClaudeCode => m.claude_json().exists() || m.claude_dir().exists(),
-            Client::ClaudeDesktop => claude_desktop_dir(m).exists(),
-            Client::Cursor => m.home.join(".cursor").exists(),
-            Client::Codex => m.codex_toml().parent().is_some_and(Path::exists),
+            // Claude Code writes `~/.claude.json` itself, and nothing else does.
+            Client::ClaudeCode => m.claude_json().exists() || program(m, self.programs()),
+            Client::Cline => vscode_extension(m, "saoudrizwan.claude-dev-"),
+            Client::RooCode => vscode_extension(m, "rooveterinaryinc.roo-cline-"),
+            _ => program(m, self.programs()),
+        }
+    }
+
+    /// The app bundles and commands that say the client is installed (Cline and Roo Code are VS Code extensions).
+    pub fn programs(self) -> &'static [&'static str] {
+        match self {
+            Client::ClaudeCode => &["claude"],
+            Client::ClaudeDesktop => &["Claude.app", "Claude.exe", "claude-desktop"],
+            Client::Cursor => &["Cursor.app", "cursor", "cursor-agent"],
+            Client::Codex => &["codex", "Codex.app"],
+            Client::VsCode => &["Visual Studio Code.app", "code"],
+            Client::Windsurf => &["Windsurf.app", "windsurf"],
+            Client::Devin => &["Devin.app", "devin"],
+            Client::GeminiCli => &["gemini"],
+            Client::Antigravity => &["Antigravity.app", "antigravity", "agy"],
+            Client::QwenCode => &["qwen"],
+            Client::CopilotCli => &["copilot"],
+            Client::FactoryDroid => &["droid"],
+            Client::Kiro => &["Kiro.app", "kiro", "kiro-cli"],
+            Client::Warp => &["Warp.app", "warp"],
+            Client::Amp => &["amp"],
+            Client::Opencode => &["opencode", "OpenCode.app"],
+            Client::KiloCode => &["kilo", "kilocode"],
+            Client::Augment => &["auggie"],
+            Client::Junie => &["junie"],
+            Client::Cline | Client::RooCode => &[],
+            Client::LmStudio => &["LM Studio.app", "lms"],
+            Client::Hermes => &["hermes"],
+            Client::OpenClaw => &["openclaw"],
+            Client::ElizaOs => &["elizaos"],
         }
     }
 }
 
-/// Claude Desktop's folder: Application Support on a Mac, `%APPDATA%` on Windows, the config home elsewhere.
-fn claude_desktop_dir(m: &Machine) -> PathBuf {
+/// Whether one of `names` (an app bundle or a command) is in one of the folders programs are looked for in.
+fn program(m: &Machine, names: &[&str]) -> bool {
+    m.programs.iter().any(|d| {
+        names.iter().any(|n| {
+            let p = d.join(n);
+            if n.ends_with(".app") {
+                return p.is_dir();
+            }
+            p.is_file() || (cfg!(windows) && ["exe", "cmd"].iter().any(|x| p.with_extension(x).is_file()))
+        })
+    })
+}
+
+/// Whether a VS Code extension whose folder starts with `prefix` (`publisher.name-`) is installed.
+fn vscode_extension(m: &Machine, prefix: &str) -> bool {
+    std::fs::read_dir(m.home.join(".vscode").join("extensions"))
+        .map(|d| d.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with(prefix)))
+        .unwrap_or(false)
+}
+
+/// The config home: `XDG_CONFIG_HOME`, else `~/.config`, where opencode, Kilo Code, Amp and Devin keep theirs on every OS.
+fn config_home(m: &Machine) -> PathBuf {
+    m.xdg_config_home.clone().unwrap_or_else(|| m.home.join(".config"))
+}
+
+/// A desktop app's folder: Application Support on a Mac, `%APPDATA%` on Windows, the config home elsewhere.
+fn app_dir(m: &Machine, name: &str) -> PathBuf {
     if cfg!(target_os = "macos") {
-        m.home.join("Library").join("Application Support").join("Claude")
+        m.home.join("Library").join("Application Support").join(name)
     } else if cfg!(windows) {
-        m.home.join("AppData").join("Roaming").join("Claude")
+        m.home.join("AppData").join("Roaming").join(name)
     } else {
-        m.xdg_config_home.clone().unwrap_or_else(|| m.home.join(".config")).join("Claude")
+        config_home(m).join(name)
     }
+}
+
+/// VS Code's user folder, where its own `mcp.json` is and its extensions (Cline, Roo Code) keep their settings.
+fn vscode_user(m: &Machine) -> PathBuf {
+    app_dir(m, "Code").join("User")
+}
+
+fn devin_dir(m: &Machine) -> PathBuf {
+    if cfg!(windows) {
+        m.home.join("AppData").join("Roaming").join("devin")
+    } else {
+        config_home(m).join("devin")
+    }
+}
+
+/// `<dir>/<stem>.json`, or the `.jsonc` one when only that is there.
+fn json_or_jsonc(dir: &Path, stem: &str) -> PathBuf {
+    let json = dir.join(format!("{stem}.json"));
+    let jsonc = dir.join(format!("{stem}.jsonc"));
+    if !json.exists() && jsonc.exists() { jsonc } else { json }
 }
 
 /// The entry a client starts: `unb mcp --agent first`, the node's address in its environment.
@@ -98,13 +355,50 @@ pub fn entry(unb: &Path, node: &str) -> Value {
     json!({ "command": unb.display().to_string(), "args": ["mcp", "--agent", "first"], "env": { "UNBROWSE_NODE": node } })
 }
 
-/// The entry as `client` keeps it: Claude Code names its transport, the others take the bare entry.
+/// The entry as `client` keeps it.
 fn entry_for(client: Client, entry: &Value) -> Value {
     let mut e = entry.clone();
-    if client == Client::ClaudeCode {
-        e["type"] = json!("stdio");
+    match client.shape() {
+        Shape::Plain | Shape::Toml | Shape::Yaml | Shape::Manual => {}
+        Shape::Stdio => e["type"] = json!("stdio"),
+        Shape::CopilotLocal => {
+            e["type"] = json!("local");
+            e["tools"] = json!(["*"]);
+        }
+        Shape::Local => {
+            let mut command = vec![entry["command"].clone()];
+            command.extend(entry["args"].as_array().cloned().unwrap_or_default());
+            return json!({ "type": "local", "command": command, "environment": entry["env"].clone() });
+        }
     }
     e
+}
+
+/// A client's entry as `{command, args, env}` (and `url`, for a remote one), whatever shape it keeps it in, so entries
+/// are compared and classified the same way for every client.
+fn canonical(client: Client, have: &Value) -> Value {
+    if client.shape() != Shape::Local {
+        return have.clone();
+    }
+    let mut e = Map::new();
+    match have.get("command") {
+        Some(Value::Array(words)) => {
+            if let Some(first) = words.first() {
+                e.insert("command".into(), first.clone());
+            }
+            e.insert("args".into(), Value::Array(words.iter().skip(1).cloned().collect()));
+        }
+        Some(other) => {
+            e.insert("command".into(), other.clone());
+        }
+        None => {}
+    }
+    for (from, to) in [("environment", "env"), ("url", "url")] {
+        if let Some(v) = have.get(from) {
+            e.insert(to.into(), v.clone());
+        }
+    }
+    Value::Object(e)
 }
 
 fn same(a: &Value, b: &Value) -> bool {
@@ -122,24 +416,36 @@ pub struct Status {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Set up per project, so there is nothing for Connect to write: `note` says how.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manual: bool,
+    /// When the app last reached this node (unix seconds), by the name it gives at MCP `initialize` (`heard::stamp`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heard: Option<u64>,
 }
+
+/// What an owner does for ElizaOS, which keeps its plugins in each project's character.
+pub const ELIZA_NOTE: &str = "set up in each project: add @unbrowse/plugin-unbrowse to your character's plugins (integrations/elizaos)";
 
 /// Every client this machine could have, found or not, and whether each is connected to the node by `entry`.
 pub fn clients(m: &Machine, entry: &Value) -> Vec<Status> {
     ALL.into_iter()
         .map(|c| {
+            if c.manual() {
+                return Status { id: c.id(), name: c.name(), found: c.found(m), connected: false, path: String::new(), note: Some(ELIZA_NOTE.into()), manual: true, heard: None };
+            }
             let file = c.config(m);
-            let (connected, note) = match current(c, &file) {
+            let (connected, note) = match current(c, &file).map(|h| h.map(|h| canonical(c, &h))) {
                 Err(e) => (false, Some(e)),
                 Ok(None) => (false, None),
-                Ok(Some(have)) if same(&have, &entry_for(c, entry)) => (true, None),
+                Ok(Some(have)) if same(&have, entry) => (true, None),
                 Ok(Some(have)) => match legacy::classify(&have, &m.node) {
                     Kind::Unknown => (false, Some(format!("{} already has an \"unbrowse\" server that Unbrowse didn't add: it is left as it is", c.name()))),
                     Kind::Legacy => (false, Some("an older Unbrowse's server is there: Connect replaces it".into())),
                     Kind::Core => (false, Some("an Unbrowse server for another address or agent is there: Connect replaces it".into())),
                 },
             };
-            Status { id: c.id(), name: c.name(), found: c.found(m), connected, path: file.display().to_string(), note }
+            Status { id: c.id(), name: c.name(), found: c.found(m), connected, path: file.display().to_string(), note, manual: false, heard: None }
         })
         .collect()
 }
@@ -159,7 +465,7 @@ fn parse_json(file: &Path, text: Option<&str>) -> Result<Map<String, Value>, Str
         None | Some("") => Ok(Map::new()),
         Some(t) => match serde_json::from_str::<Value>(t) {
             Ok(Value::Object(o)) => Ok(o),
-            _ => Err(format!("{} isn't a JSON object, so it was left as it is", file.display())),
+            _ => Err(format!("{} isn't plain JSON (it may hold comments), so it was left as it is: add the unbrowse server there by hand", file.display())),
         },
     }
 }
@@ -170,7 +476,12 @@ fn current(c: Client, file: &Path) -> Result<Option<Value>, String> {
     let text = read_text(file)?;
     match c {
         Client::Codex => codex_entry(file, text.as_deref().unwrap_or("")),
-        _ => Ok(parse_json(file, text.as_deref())?.get("mcpServers").and_then(|s| s.get(NAME)).cloned()),
+        Client::Hermes => Ok(yaml_entry(text.as_deref().unwrap_or(""))),
+        Client::ElizaOs => Ok(None),
+        _ => {
+            let doc = Value::Object(parse_json(file, text.as_deref())?);
+            Ok(c.servers_at().iter().try_fold(&doc, |v, k| v.get(*k)).and_then(|s| s.get(NAME)).cloned())
+        }
     }
 }
 
@@ -255,6 +566,8 @@ fn codex_table(entry: &Value) -> String {
 /// to put back in its place, as `undo` restores it.
 fn rewrite(c: Client, file: &Path, text: Option<&str>, to: Option<&Value>, previous: Option<&str>) -> Result<String, String> {
     match c {
+        Client::Hermes => yaml_rewrite(file, text.unwrap_or(""), to, previous),
+        Client::ElizaOs => Err(format!("ElizaOS is {ELIZA_NOTE}")),
         Client::Codex => {
             let (kept, _) = codex_without(text.unwrap_or(""));
             let mut out = kept.trim_end().to_string();
@@ -275,10 +588,10 @@ fn rewrite(c: Client, file: &Path, text: Option<&str>, to: Option<&Value>, previ
             Ok(out)
         }
         _ => {
-            let mut doc = parse_json(file, text)?;
-            let servers = doc.entry("mcpServers").or_insert_with(|| json!({}));
-            let Some(servers) = servers.as_object_mut() else {
-                return Err(format!("{}'s mcpServers isn't an object, so it was left as it is", file.display()));
+            let mut doc = Value::Object(parse_json(file, text)?);
+            let at = c.servers_at();
+            let Some(servers) = servers_mut(&mut doc, at) else {
+                return Err(format!("{}'s {} isn't an object, so it was left as it is", file.display(), at.join(".")));
             };
             match to {
                 Some(e) => {
@@ -288,9 +601,127 @@ fn rewrite(c: Client, file: &Path, text: Option<&str>, to: Option<&Value>, previ
                     servers.remove(NAME);
                 }
             }
-            serde_json::to_string_pretty(&Value::Object(doc)).map(|s| s + "\n").map_err(|e| e.to_string())
+            serde_json::to_string_pretty(&doc).map(|s| s + "\n").map_err(|e| e.to_string())
         }
     }
+}
+
+// ---- Hermes Agent's YAML ----
+//
+// No YAML library: Hermes's `mcp_servers:` is edited as lines, and only in the shapes this can read back for sure (the
+// key absent, `mcp_servers: {}`, or a block of children). Anything else is left alone and named, for the owner to edit.
+// The entry is written in flow style with JSON's quoting, which YAML reads as the same strings, list and map.
+
+/// The line that opens the top-level `mcp_servers:`, and what follows its colon (a comment taken off).
+fn yaml_header(lines: &[&str]) -> Option<(usize, String)> {
+    lines.iter().position(|l| l.starts_with("mcp_servers:")).map(|i| (i, lines[i]["mcp_servers:".len()..].split(" #").next().unwrap_or("").trim().to_string()))
+}
+
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+/// The lines under the header that belong to it: up to the next line at the margin.
+fn yaml_children(lines: &[&str], header: usize) -> std::ops::Range<usize> {
+    let end = (header + 1..lines.len()).find(|&i| !lines[i].trim().is_empty() && indent(lines[i]) == 0).unwrap_or(lines.len());
+    header + 1..end
+}
+
+/// `unbrowse:` under `mcp_servers:`: its line range and its text.
+fn yaml_block(text: &str) -> Option<(std::ops::Range<usize>, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (h, _) = yaml_header(&lines)?;
+    let kids = yaml_children(&lines, h);
+    let start = kids.clone().find(|&i| lines[i].trim_start().starts_with(&format!("{NAME}:")) && lines[i].trim_start()[NAME.len() + 1..].trim().is_empty())?;
+    let ci = indent(lines[start]);
+    let end = (start + 1..kids.end).find(|&i| !lines[i].trim().is_empty() && indent(lines[i]) <= ci).unwrap_or(kids.end);
+    Some((start..end, lines[start..end].iter().map(|l| format!("{l}\n")).collect()))
+}
+
+/// Hermes's `unbrowse` entry as `{command, args, env}`, read from the keys connect writes. One it can't read that way
+/// comes back as an unreadable command, which no Unbrowse wrote, so it is left alone.
+fn yaml_entry(text: &str) -> Option<Value> {
+    let (_, block) = yaml_block(text)?;
+    let mut e = Map::new();
+    for line in block.lines().skip(1) {
+        let Some((k, v)) = line.trim().split_once(':') else { continue };
+        let v = v.trim();
+        let value = serde_json::from_str::<Value>(v).unwrap_or_else(|_| json!(v.trim_matches(|c| c == '"' || c == '\'')));
+        e.insert(k.trim().to_string(), value);
+    }
+    if !e.get("args").is_none_or(Value::is_array) || !e.get("env").is_none_or(Value::is_object) {
+        e.insert("command".into(), json!("(not readable)"));
+    }
+    Some(Value::Object(e))
+}
+
+/// The entry's lines at `pad`, its keys as far in again, as the servers beside it are written.
+fn yaml_entry_lines(entry: &Value, pad: usize) -> Vec<String> {
+    let (p, q) = (" ".repeat(pad), " ".repeat(pad * 2));
+    let json = |v: &Value| serde_json::to_string(v).unwrap_or_default();
+    vec![
+        format!("{p}{NAME}:"),
+        format!("{q}command: {}", json(&entry["command"])),
+        format!("{q}args: {}", json(&entry["args"])),
+        format!("{q}env: {}", json(&entry["env"])),
+    ]
+}
+
+fn yaml_rewrite(file: &Path, text: &str, to: Option<&Value>, previous: Option<&str>) -> Result<String, String> {
+    let by_hand = || format!("{} keeps mcp_servers in a form this can't edit safely, so it was left as it is: add the unbrowse server there by hand", file.display());
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if let Some((range, _)) = yaml_block(text) {
+        lines.drain(range);
+    }
+    let add: Vec<String> = match (to, previous) {
+        (Some(_), _) => Vec::new(),
+        (None, Some(p)) if !p.trim().is_empty() => p.lines().map(str::to_string).collect(),
+        _ => Vec::new(),
+    };
+    let view: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let header = yaml_header(&view);
+    let header_at = match header {
+        Some((i, rest)) if rest.is_empty() || rest == "{}" => {
+            lines[i] = "mcp_servers:".into();
+            i
+        }
+        Some(_) => return Err(by_hand()),
+        // Nothing to put back where there was no `mcp_servers:`: the file stays without one.
+        None if to.is_none() && add.is_empty() => return Ok(if lines.is_empty() { String::new() } else { lines.join("\n") + "\n" }),
+        None => {
+            if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push("mcp_servers:".into());
+            lines.len() - 1
+        }
+    };
+    let view: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let kids = yaml_children(&view, header_at);
+    let pad = kids.clone().find(|&i| !view[i].trim().is_empty() && !view[i].trim_start().starts_with('#')).map(|i| indent(view[i])).unwrap_or(2);
+    if pad == 0 {
+        return Err(by_hand());
+    }
+    let new = match to {
+        Some(e) => yaml_entry_lines(e, pad),
+        None => add,
+    };
+    lines.splice(header_at + 1..header_at + 1, new);
+    let view: Vec<&str> = lines.iter().map(String::as_str).collect();
+    if !yaml_children(&view, header_at).any(|i| !view[i].trim().is_empty() && !view[i].trim_start().starts_with('#')) {
+        lines[header_at] = "mcp_servers: {}".into();
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Ok(out)
+}
+
+/// The object at `at` in `doc`, made on the way where it isn't there yet; None where something else is in its place.
+fn servers_mut<'a>(mut doc: &'a mut Value, at: &[&str]) -> Option<&'a mut Map<String, Value>> {
+    for k in at {
+        doc = doc.as_object_mut()?.entry(k.to_string()).or_insert_with(|| json!({}));
+    }
+    doc.as_object_mut()
 }
 
 /// Writes `text` to `file` whole or not at all (a file beside it, renamed over it), keeping the file's mode; a new file
@@ -416,15 +847,21 @@ fn run_claude(claude: &Path, home: &Path, args: &[String]) -> Result<(), String>
 /// Claude Code is changed through its CLI (`claude`) when there is one, since a running Claude Code rewrites its file;
 /// without one its file is edited.
 pub fn write(client: Client, m: &Machine, entry: &Value, at: &str, claude: Option<&Path>) -> Result<Option<Change>, String> {
+    if client.manual() {
+        return Err(format!("ElizaOS is {ELIZA_NOTE}"));
+    }
+    if !client.found(m) {
+        return Err(format!("{} isn't installed on this computer, so nothing was written for it", client.name()));
+    }
     let file = client.config(m);
     let want = entry_for(client, entry);
     let text = read_text(&file)?;
     let have = current(client, &file)?;
-    if let Some(have) = &have {
-        if same(have, &want) {
+    if let Some(have) = have.as_ref().map(|h| canonical(client, h)) {
+        if same(&have, entry) {
             return Ok(None);
         }
-        if legacy::classify(have, &m.node) == Kind::Unknown {
+        if legacy::classify(&have, &m.node) == Kind::Unknown {
             return Err(format!("{} already has an \"unbrowse\" server that Unbrowse didn't add, so it was left as it is: remove it in {} to connect this node", client.name(), file.display()));
         }
     }
@@ -448,8 +885,12 @@ pub fn write(client: Client, m: &Machine, entry: &Value, at: &str, claude: Optio
         _ => write_whole(&file, &new)?,
     }
     let new = read_text(&file)?.unwrap_or(new);
-    let previous_text = if client == Client::Codex { codex_without(text.as_deref().unwrap_or("")).1 } else { String::new() };
-    let previous = if client == Client::Codex { Value::Null } else { have.unwrap_or(Value::Null) };
+    let previous_text = match client {
+        Client::Codex => codex_without(text.as_deref().unwrap_or("")).1,
+        Client::Hermes => yaml_block(text.as_deref().unwrap_or("")).map(|(_, b)| b).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let previous = if matches!(client, Client::Codex | Client::Hermes) { Value::Null } else { have.unwrap_or(Value::Null) };
     Ok(Some(Change { client: client.id().into(), file, previous, previous_text, created: text.is_none(), backup, written: new }))
 }
 
@@ -629,8 +1070,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("unb-connect-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let m = Machine { home: dir.clone(), claude_config_dir: None, codex_home: None, unbrowse_config_dir: None, xdg_config_home: None, node: NODE.into() };
+        let m = Machine { home: dir.clone(), claude_config_dir: None, codex_home: None, unbrowse_config_dir: None, xdg_config_home: None, node: NODE.into(), programs: vec![dir.join("programs")] };
         (Home(dir), m)
+    }
+
+    /// Installs `c` as its installer would leave it, as far as `found` looks: its app or command, or its extension.
+    fn install(m: &Machine, c: Client) {
+        match c {
+            Client::Cline => std::fs::create_dir_all(m.home.join(".vscode/extensions/saoudrizwan.claude-dev-3.40.0")).unwrap(),
+            Client::RooCode => std::fs::create_dir_all(m.home.join(".vscode/extensions/rooveterinaryinc.roo-cline-3.30.1")).unwrap(),
+            _ => {
+                let first = c.programs()[0];
+                let p = m.programs[0].join(first);
+                if first.ends_with(".app") { std::fs::create_dir_all(p).unwrap() } else { put(&p, "#!/bin/sh\n") }
+            }
+        }
     }
 
     fn put(path: &Path, text: &str) {
@@ -646,9 +1100,15 @@ mod tests {
         Ok(12)
     }
 
+    /// The four clients connect began with, each set up as its installer leaves it by `every_client_installed`.
+    const FOUR: [Client; 4] = [Client::ClaudeCode, Client::ClaudeDesktop, Client::Cursor, Client::Codex];
+
     fn every_client_installed(m: &Machine) {
+        for c in FOUR {
+            install(m, c);
+        }
         put(&m.home.join(".claude.json"), r#"{"numStartups": 3, "mcpServers": {"github": {"command": "gh-mcp"}}}"#);
-        std::fs::create_dir_all(claude_desktop_dir(m)).unwrap();
+        std::fs::create_dir_all(app_dir(m, "Claude")).unwrap();
         put(&m.home.join(".cursor/mcp.json"), r#"{"mcpServers": {"linear": {"url": "https://mcp.linear.app/sse"}}}"#);
         put(&m.home.join(".codex/config.toml"), "model = \"o4\"\n\n[mcp_servers.github]\ncommand = \"gh-mcp\"\n\n[profiles.fast]\nmodel = \"mini\"\n");
     }
@@ -660,7 +1120,7 @@ mod tests {
         let (_h, m) = home("all");
         every_client_installed(&m);
         let rec = m.home.join("records");
-        let got = connect(&m, &ALL, &ours(), &rec, "20261121T000000Z", None, &mut ok);
+        let got = connect(&m, &FOUR, &ours(), &rec, "20261121T000000Z", None, &mut ok);
         assert!(got.iter().all(|o| o.ok), "{got:?}");
         assert_eq!(got.iter().filter(|o| o.restart_needed).map(|o| o.id).collect::<Vec<_>>(), ["claude_desktop", "cursor"]);
         let cc: Value = serde_json::from_str(&std::fs::read_to_string(m.home.join(".claude.json")).unwrap()).unwrap();
@@ -679,10 +1139,10 @@ mod tests {
         assert_eq!(doc["mcp_servers"]["github"]["command"].as_str(), Some("gh-mcp"));
         assert_eq!(doc["mcp_servers"]["unbrowse"]["command"].as_str(), Some("/Applications/Unbrowse.app/Contents/MacOS/unb"));
         assert_eq!(doc["mcp_servers"]["unbrowse"]["env"]["UNBROWSE_NODE"].as_str(), Some(NODE));
-        let list = clients(&m, &ours());
-        assert!(list.iter().all(|s| s.found && s.connected && s.note.is_none()), "{list:?}");
+        let list: Vec<Status> = clients(&m, &ours()).into_iter().filter(|s| FOUR.iter().any(|c| c.id() == s.id)).collect();
+        assert!(list.len() == 4 && list.iter().all(|s| s.found && s.connected && s.note.is_none()), "{list:?}");
         // A second run changes nothing and keeps no record.
-        let again = connect(&m, &ALL, &ours(), &rec, "20261121T000001Z", None, &mut ok);
+        let again = connect(&m, &FOUR, &ours(), &rec, "20261121T000001Z", None, &mut ok);
         assert!(again.iter().all(|o| o.ok));
         assert!(!rec.join("20261121T000001Z.json").exists());
     }
@@ -711,6 +1171,7 @@ mod tests {
     #[test]
     fn an_entry_not_ours_stays_and_an_old_one_is_replaced() {
         let (_h, m) = home("theirs");
+        install(&m, Client::Cursor);
         put(&m.home.join(".cursor/mcp.json"), r#"{"mcpServers": {"unbrowse": {"command": "my-fork", "args": ["serve"]}}}"#);
         put(&m.home.join(".claude.json"), r#"{"mcpServers": {"unbrowse": {"command": "npx", "args": ["-y", "unbrowse", "mcp"]}}}"#);
         let before = std::fs::read_to_string(m.home.join(".cursor/mcp.json")).unwrap();
@@ -743,10 +1204,10 @@ mod tests {
     fn undo_puts_every_file_back() {
         let (_h, m) = home("undo");
         every_client_installed(&m);
-        let before: Vec<Option<String>> = ALL.iter().map(|c| std::fs::read_to_string(c.config(&m)).ok()).collect();
+        let before: Vec<Option<String>> = FOUR.iter().map(|c| std::fs::read_to_string(c.config(&m)).ok()).collect();
         assert!(before[1].is_none(), "Claude Desktop has no config file yet");
         let rec = m.home.join("records");
-        connect(&m, &ALL, &ours(), &rec, "20261121T000000Z", None, &mut ok);
+        connect(&m, &FOUR, &ours(), &rec, "20261121T000000Z", None, &mut ok);
         // Claude Code writes its own file in between: that write survives the undo.
         let cc = m.home.join(".claude.json");
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&cc).unwrap()).unwrap();
@@ -754,7 +1215,7 @@ mod tests {
         std::fs::write(&cc, serde_json::to_string(&v).unwrap()).unwrap();
         let restored = undo(&rec).unwrap();
         assert_eq!(restored.len(), 4);
-        let after: Vec<Option<String>> = ALL.iter().map(|c| std::fs::read_to_string(c.config(&m)).ok()).collect();
+        let after: Vec<Option<String>> = FOUR.iter().map(|c| std::fs::read_to_string(c.config(&m)).ok()).collect();
         assert_eq!(after[1..], before[1..], "Claude Desktop, Cursor and Codex as they were");
         let cc: Value = serde_json::from_str(&std::fs::read_to_string(m.home.join(".claude.json")).unwrap()).unwrap();
         assert_eq!(cc["numStartups"], 4);
@@ -766,6 +1227,7 @@ mod tests {
     #[test]
     fn codex_old_table_is_replaced_and_comes_back() {
         let (_h, m) = home("codex");
+        install(&m, Client::Codex);
         let old = "model = \"o4\"\n\n[mcp_servers.unbrowse]\ncommand = \"npx\"\nargs = [\"-y\", \"unbrowse\", \"mcp\"]\n\n[mcp_servers.unbrowse.env]\nUNBROWSE_CONFIG_DIR = \"/x\"\n\n[tui]\ntheme = \"dark\"\n";
         put(&m.home.join(".codex/config.toml"), old);
         let rec = m.home.join("records");
@@ -781,6 +1243,8 @@ mod tests {
     #[test]
     fn a_malformed_or_inline_config_is_left_alone() {
         let (_h, m) = home("bad");
+        install(&m, Client::Cursor);
+        install(&m, Client::Codex);
         put(&m.home.join(".cursor/mcp.json"), "{ not json");
         put(&m.home.join(".codex/config.toml"), "mcp_servers = { github = { command = \"gh\" } }\n");
         let got = connect(&m, &[Client::Cursor, Client::Codex], &ours(), &m.home.join("records"), "20261121T000000Z", None, &mut ok);
@@ -795,6 +1259,7 @@ mod tests {
     fn backups_are_private_and_modes_kept() {
         use std::os::unix::fs::PermissionsExt;
         let (_h, m) = home("mode");
+        install(&m, Client::Cursor);
         let f = m.home.join(".cursor/mcp.json");
         put(&f, "{}");
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -805,12 +1270,161 @@ mod tests {
         assert_eq!(std::fs::read_to_string(b).unwrap(), "{}");
     }
 
+    /// Every harness connect knows is set up here (its folder, and some with servers of their own), the way it keeps its
+    /// servers: one Connect writes each in the shape it reads, keeps what was there, lists each connected, and Undo puts
+    /// every file back as it was.
     #[test]
-    fn clients_are_found_by_their_folders() {
+    fn every_harness_gets_the_entry_in_its_own_shape_and_undo_takes_it_back() {
+        let (_h, m) = home("every");
+        every_client_installed(&m);
+        let every: Vec<Client> = ALL.into_iter().filter(|c| !c.manual()).collect();
+        for c in &every {
+            install(&m, *c);
+        }
+        put(&Client::Hermes.config(&m), "model: hermes-4\nmcp_servers: {}\n");
+        put(&m.home.join(".gemini/settings.json"), r#"{"mcpServers": {"nanomon": {"command": "nanomon"}}}"#);
+        put(&Client::Opencode.config(&m), r#"{"$schema": "https://opencode.ai/config.json", "mcp": {"servers": {"scratch": {"type": "local", "command": ["python3", "bridge.py"]}}}}"#);
+        put(&Client::VsCode.config(&m), r#"{"servers": {"github": {"type": "http", "url": "https://api.githubcopilot.com/mcp/"}}, "inputs": []}"#);
+        put(&Client::Amp.config(&m), r#"{"amp.dangerouslyAllowAll": false}"#);
+        let before: Vec<(Client, Option<String>)> = every.iter().map(|c| (*c, std::fs::read_to_string(c.config(&m)).ok())).collect();
+        let rec = m.home.join("records");
+        let got = connect(&m, &every, &ours(), &rec, "20261122T000000Z", None, &mut ok);
+        assert!(got.iter().all(|o| o.ok), "{got:?}");
+        let read = |c: Client| -> Value { serde_json::from_str(&std::fs::read_to_string(c.config(&m)).unwrap()).unwrap() };
+        let unb = "/Applications/Unbrowse.app/Contents/MacOS/unb";
+        for c in every.iter().copied() {
+            if matches!(c, Client::Codex | Client::Hermes) {
+                continue;
+            }
+            let doc = read(c);
+            let at = c.servers_at().iter().fold(&doc, |v, k| &v[*k]);
+            let e = &at[NAME];
+            match c {
+                Client::Opencode | Client::KiloCode => {
+                    assert_eq!(e["type"], "local", "{}", c.name());
+                    assert_eq!(e["command"], json!([unb, "mcp", "--agent", "first"]), "{}", c.name());
+                    assert_eq!(e["environment"]["UNBROWSE_NODE"], NODE, "{}", c.name());
+                    assert!(e.get("args").is_none() && e.get("env").is_none(), "{}: {e}", c.name());
+                }
+                _ => {
+                    assert_eq!(e["command"], unb, "{}: {doc}", c.name());
+                    assert_eq!(e["args"], json!(["mcp", "--agent", "first"]), "{}", c.name());
+                    assert_eq!(e["env"]["UNBROWSE_NODE"], NODE, "{}", c.name());
+                }
+            }
+        }
+        assert_eq!(read(Client::VsCode)["servers"]["unbrowse"]["type"], "stdio");
+        assert_eq!(read(Client::VsCode)["servers"]["github"]["url"], "https://api.githubcopilot.com/mcp/");
+        assert_eq!(read(Client::VsCode)["inputs"], json!([]));
+        assert_eq!(read(Client::CopilotCli)["mcpServers"]["unbrowse"]["type"], "local");
+        assert_eq!(read(Client::CopilotCli)["mcpServers"]["unbrowse"]["tools"], json!(["*"]));
+        assert_eq!(read(Client::Opencode)["$schema"], "https://opencode.ai/config.json");
+        assert_eq!(read(Client::Opencode)["mcp"]["servers"]["scratch"]["command"], json!(["python3", "bridge.py"]));
+        assert_eq!(read(Client::Amp)["amp.dangerouslyAllowAll"], false);
+        assert_eq!(read(Client::GeminiCli)["mcpServers"]["nanomon"]["command"], "nanomon");
+        let hermes = std::fs::read_to_string(Client::Hermes.config(&m)).unwrap();
+        assert_eq!(hermes, format!("model: hermes-4\nmcp_servers:\n  unbrowse:\n    command: \"{unb}\"\n    args: [\"mcp\",\"--agent\",\"first\"]\n    env: {{\"UNBROWSE_NODE\":\"{NODE}\"}}\n"));
+        let list: Vec<Status> = clients(&m, &ours()).into_iter().filter(|s| !s.manual).collect();
+        assert!(list.len() == 24 && list.iter().all(|s| s.found && s.connected && s.note.is_none()), "{list:?}");
+        assert!(connect(&m, &every, &ours(), &rec, "20261122T000001Z", None, &mut ok).iter().all(|o| o.ok));
+        assert!(!rec.join("20261122T000001Z.json").exists(), "a second run changed something");
+        undo(&rec).unwrap();
+        for (c, was) in before {
+            assert_eq!(std::fs::read_to_string(c.config(&m)).ok(), was, "{} wasn't put back", c.name());
+        }
+    }
+
+    /// A settings folder isn't an installed agent: a skills sync makes `~/.hermes/skills`, `~/.kiro/skills` and the like
+    /// on a machine with neither. Only the program says it is there, and nothing is written for one that isn't.
+    #[test]
+    fn only_an_installed_agent_is_found_or_connected() {
+        let (_h, m) = home("installed");
+        for d in [".hermes/skills", ".kiro/skills", ".openclaw/skills", ".gemini", ".codeium/windsurf", ".config/devin", ".junie", ".augment"] {
+            std::fs::create_dir_all(m.home.join(d)).unwrap();
+        }
+        assert!(clients(&m, &ours()).iter().all(|s| !s.found), "{:?}", clients(&m, &ours()));
+        let got = connect(&m, &[Client::Kiro, Client::Hermes], &ours(), &m.home.join("records"), "20261122T000000Z", None, &mut ok);
+        assert!(got.iter().all(|o| !o.ok && o.error.as_deref().unwrap().contains("isn't installed on this computer")), "{got:?}");
+        assert!(!Client::Kiro.config(&m).exists() && !Client::Hermes.config(&m).exists());
+        install(&m, Client::Kiro);
+        install(&m, Client::Hermes);
+        let found: Vec<&str> = clients(&m, &ours()).into_iter().filter(|s| s.found).map(|s| s.id).collect();
+        assert_eq!(found, ["kiro", "hermes"]);
+        assert!(connect(&m, &[Client::Kiro, Client::Hermes], &ours(), &m.home.join("records"), "20261122T000001Z", None, &mut ok).iter().all(|o| o.ok));
+        assert_eq!(Client::from_id("gemini-cli"), Some(Client::GeminiCli));
+        assert_eq!(Client::from_id("lm-studio"), Some(Client::LmStudio));
+    }
+
+    /// ElizaOS keeps its plugins in each project's character: found, it is named with what to do, and never written.
+    #[test]
+    fn elizaos_is_named_with_its_setup_and_never_written() {
+        let (_h, m) = home("eliza");
+        install(&m, Client::ElizaOs);
+        let s = clients(&m, &ours()).into_iter().find(|s| s.id == "elizaos").unwrap();
+        assert!(s.found && s.manual && !s.connected && s.note.as_deref().unwrap().contains("@unbrowse/plugin-unbrowse"), "{s:?}");
+        let got = connect(&m, &[Client::ElizaOs], &ours(), &m.home.join("records"), "20261122T000000Z", None, &mut ok);
+        assert!(!got[0].ok && got[0].error.as_deref().unwrap().contains("each project"), "{got:?}");
+        assert_eq!(serde_json::to_value(&s).unwrap()["manual"], true);
+    }
+
+    /// Hermes's YAML is written only in the shapes it can be read back in: added under a block of other servers at their
+    /// indent, put back as it was, and an inline map it can't edit safely is left alone.
+    #[test]
+    fn hermes_yaml_is_edited_only_where_it_reads_back() {
+        let (_h, m) = home("hermes");
+        install(&m, Client::Hermes);
+        let file = Client::Hermes.config(&m);
+        let rec = m.home.join("records");
+        // A block of servers four spaces in, with a comment: ours goes in at their indent, and theirs stays.
+        let text = "# my agent\nmcp_servers:\n    github:\n        command: gh-mcp\nmodel: x\n";
+        put(&file, text);
+        assert!(connect(&m, &[Client::Hermes], &ours(), &rec, "20261122T000000Z", None, &mut ok)[0].ok);
+        let now = std::fs::read_to_string(&file).unwrap();
+        assert!(now.starts_with("# my agent\nmcp_servers:\n    unbrowse:\n        command: \"/Applications/Unbrowse.app/Contents/MacOS/unb\"\n"), "{now}");
+        assert!(now.contains("    github:\n        command: gh-mcp\nmodel: x\n"), "{now}");
+        assert!(clients(&m, &ours()).iter().find(|s| s.id == "hermes").unwrap().connected);
+        // Hermes rewrote its file since: undo takes out only ours.
+        std::fs::write(&file, format!("{now}theme: dark\n")).unwrap();
+        undo(&rec).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{text}theme: dark\n"));
+        // No mcp_servers at all: added at the end; and the empty one comes back as `{}` once ours is taken out.
+        put(&file, "model: x\n");
+        assert!(connect(&m, &[Client::Hermes], &ours(), &rec, "20261122T000001Z", None, &mut ok)[0].ok);
+        let now = std::fs::read_to_string(&file).unwrap();
+        assert!(now.starts_with("model: x\n\nmcp_servers:\n  unbrowse:\n"), "{now}");
+        assert_eq!(yaml_rewrite(&file, &now, None, None).unwrap(), "model: x\n\nmcp_servers: {}\n");
+        // A map written inline is the owner's to edit.
+        put(&file, "mcp_servers: {github: {command: gh-mcp}}\n");
+        let got = connect(&m, &[Client::Hermes], &ours(), &rec, "20261122T000002Z", None, &mut ok);
+        assert!(!got[0].ok && got[0].error.as_deref().unwrap().contains("by hand"), "{got:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mcp_servers: {github: {command: gh-mcp}}\n");
+        // An unbrowse server someone else wrote there is left alone.
+        put(&file, "mcp_servers:\n  unbrowse:\n    url: https://example.com/mcp\n");
+        let got = connect(&m, &[Client::Hermes], &ours(), &rec, "20261122T000003Z", None, &mut ok);
+        assert!(!got[0].ok, "{got:?}");
+    }
+
+    /// A config written with comments (opencode's `.jsonc`) is never rewritten, since writing it back would drop them:
+    /// it is named, and left as it was.
+    #[test]
+    fn a_config_with_comments_is_left_as_it_was() {
+        let (_h, m) = home("jsonc");
+        install(&m, Client::Opencode);
+        let jsonc = m.home.join(".config/opencode/opencode.jsonc");
+        let text = "// my settings\n{ \"model\": \"x\" }\n";
+        put(&jsonc, text);
+        assert_eq!(Client::Opencode.config(&m), jsonc);
+        let got = connect(&m, &[Client::Opencode], &ours(), &m.home.join("records"), "20261122T000000Z", None, &mut ok);
+        assert!(!got[0].ok && got[0].error.as_deref().unwrap_or("").contains("may hold comments"), "{got:?}");
+        assert_eq!(std::fs::read_to_string(&jsonc).unwrap(), text);
+    }
+
+    #[test]
+    fn clients_are_found_by_their_programs() {
         let (_h, m) = home("found");
         assert!(clients(&m, &ours()).iter().all(|s| !s.found && !s.connected));
-        std::fs::create_dir_all(m.home.join(".cursor")).unwrap();
-        std::fs::create_dir_all(m.home.join(".codex")).unwrap();
+        install(&m, Client::Cursor);
+        install(&m, Client::Codex);
         let found: Vec<&str> = clients(&m, &ours()).into_iter().filter(|s| s.found).map(|s| s.id).collect();
         assert_eq!(found, ["cursor", "codex"]);
         assert_eq!(Client::from_id("claude-desktop"), Some(Client::ClaudeDesktop));
@@ -849,3 +1463,7 @@ mod tests {
         assert!(e.contains("couldn't start"), "{e}");
     }
 }
+
+#[cfg(test)]
+#[path = "connect_cov_tests.rs"]
+mod connect_cov_tests;

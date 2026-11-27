@@ -33,7 +33,7 @@ builds, so wall times run high.
 | TypeScript SDK | `unbrowse-sdk/typescript/` | `npm ci && npm test` | 48 passed | `sdk-typescript` |
 | Python SDK | `unbrowse-sdk/python/` | `python -m unittest discover -s tests -v` | 34 passed | `sdk-python` (3.9, 3.13) |
 | The native window | `unbrowse-node/window/` | `zig build test && zig build` | not run here: no Zig 0.17.0 | `window`; `elsewhere` builds it |
-| Telemetry worker | `unbrowse-telemetry/` | `node --test test/*.test.mjs` | 9 passed | `telemetry` |
+| Telemetry worker | `unbrowse-telemetry/` | `node --test test/*.test.mjs` | 9 passed | `short` job, step "Telemetry worker" |
 | Landing worker | the unbrowse-landing repository | `npm test` | 41 passed, the Anvil ones included (31 October 2026, the watchtower's included) | not here |
 | Test bank | `test-banks/popular-sites/` | `python3 -m unittest discover -s test-banks/popular-sites -p 'test_*.py'` | 16 passed | no |
 | QA by an agent | `.github/qa/checklist.md` | `qa.yml` | needs a Claude secret | nightly on staging, and by hand |
@@ -58,6 +58,9 @@ request that made the change).
   manual run, a pull request into a branch other than staging, main or a release branch.
 - **The workflows' own scripts** (`.github/scripts/test`) are tested by `ci.yml`'s `papers` job on every push and
   pull request.
+- **Seven checks of under a minute each** (the agent plugins, the route x-ray, the verify skill's CLI, the
+  requirements the source holds, the browser dashboard, the telemetry worker and the RPC gateway) are steps of one
+  job, `short`. Each step runs whatever the others did and carries the name the check had.
 
 ---
 
@@ -183,8 +186,7 @@ Two of them print what they measure:
 
 ## 4. The contracts (forge)
 
-The suites, the invariants and the 6-decimal runs are described in the
-[contracts reference](../unbrowse-settlement/README.md) §8 and §9.
+The Foundry contract test suites, invariants, and 6-decimal runs live in the separate settlement contracts directory (`unbrowse-settlement/`, excluded from the public mirror). When working in a checkout that includes `unbrowse-settlement/`:
 
 ```sh
 cd unbrowse-settlement

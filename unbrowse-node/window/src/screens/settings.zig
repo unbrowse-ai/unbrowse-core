@@ -62,6 +62,12 @@ pub fn view(a: *App, c: *ui.Context) void {
     browser(a, c);
     look.rule(c);
     mapping(a, c, s);
+    look.rule(c);
+    {
+        const sec = section(c, "This window", "What the window shows. The basic screens are Agents, Money, Vault and Settings, and the Browser when a site needs you.");
+        defer sec.end();
+        toggle(a, c, "Show advanced screens", "Adds the node's map, live walks, your routes, the full activity log and the leaderboard to the sidebar.", a.advanced(), "advanced");
+    }
     // Advanced: launching the owner's entries' coins, which spends their UNB by itself.
     look.rule(c);
     {
@@ -128,19 +134,19 @@ fn remote(a: *App, c: *ui.Context) void {
 /// A linked wallet, which is optional: signed in with email or Google in the browser, linked to this node by one
 /// signature. The node needs none: it is on the network with its own wallet (spec §86).
 fn account(a: *App, c: *ui.Context) void {
-    const sec = section(c, "Linked wallet", "Your node has its own Arc wallet and needs no account. Link a wallet with email or Google in your browser and withdrawals go to it. This node keeps only the signature that links them.");
+    const sec = section(c, "Your account", "Your node needs no account to run. Sign in with email or Google in your browser and it earns under your account, and withdrawals go there. This node keeps only the signature that links them.");
     defer sec.end();
     const l = a.store.get(.link_status) orelse return look.body(c, "Reading…");
     if (l.owner) |owner| {
         {
             const r = ui.div(c).row().wFull().gap(8).itemsCenter();
             defer r.end();
-            look.label(c, "Linked");
-            look.mono(c, c.print("Wallet {s}", .{@import("../fmt.zig").short(c.alloc(), owner)}), null);
+            look.label(c, "Signed in");
+            look.mono(c, c.print("Account {s}", .{@import("../fmt.zig").short(c.alloc(), owner)}), null);
             ui.spacer(c);
-            if (look.secondary(c, "Unlink", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+            if (look.secondary(c, "Sign out", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
         }
-        look.small(c, "Your node lists and earns under this wallet. Every listing waits until the wallet signs it, under Money: nothing is shared until you do.");
+        look.small(c, "Your node lists and earns under this account. Every listing waits for you to approve it, under Money: nothing is shared until you do.");
     } else wallet.signIn(a, c);
 }
 
@@ -352,7 +358,7 @@ fn same(a: ?[]const u8, b: []const u8) bool {
 }
 
 /// "https://www.ocbc.com/x" → "www.ocbc.com".
-fn hostOf(c: *ui.Context, v: []const u8) []const u8 {
+pub fn hostOf(c: *ui.Context, v: []const u8) []const u8 {
     var s = std.mem.trim(u8, v, " \t");
     for ([_][]const u8{ "https://", "http://" }) |p| if (std.ascii.startsWithIgnoreCase(s, p)) {
         s = s[p.len..];

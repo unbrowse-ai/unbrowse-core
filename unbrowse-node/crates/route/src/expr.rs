@@ -280,6 +280,8 @@ impl Area {
 pub enum At {
     Json { pointer: String },
     Header { name: String },
+    /// The `key` value of the query of the address the `name` header hands over (a redirect's `location`).
+    HeaderQuery { name: String, key: String },
     SetCookie { name: String },
     /// In text such as a page: after the `nth` occurrence of `before`, counted from zero, up to `after`.
     Text {

@@ -17,8 +17,9 @@ UNMEASURED; target set once the baseline is read.
   v13.18.1 (2026-11-06), has them.
 - `.github/scripts/package-macos.sh` builds the DMG with `hdiutil` (UDZO, HFS+, the app beside an `/Applications`
   link). It signs with `codesign` (a Developer ID when `MACOS_SIGN_IDENTITY` is set, otherwise ad hoc), and it
-  notarizes and staples with `notarytool` / `stapler` when `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` are
-  set.
+  notarizes and staples with `notarytool` / `stapler` with an App Store Connect team key (`APPLE_API_KEY`,
+  `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`), a keychain profile (`NOTARY_PROFILE`), or `APPLE_ID`, `APPLE_TEAM_ID` and
+  `APPLE_APP_PASSWORD`, the first that is set. A submission Apple doesn't accept fails the build with its log.
 - `Unbrowse.app/Contents/MacOS` holds `unbrowse-window`, `unbrowse-node` and `unb` (`package-macos.sh:33`). The
   window starts the node from beside itself, detached, and the node outlives the window (`window/src/api.zig:242`).
 - `unb connect` (`app/src/bin/unb.rs:669`, `bin/unb/migrate.rs`) registers the node with **Claude Code only**, through
@@ -158,9 +159,31 @@ add one only if peer-network uptime needs the node running when no agent is.
 `.pkg` installers, a Homebrew cask, a LaunchAgent / login item, Windows and Linux installers, and changes to the
 update channel (`updates.yml`).
 
+## The rest of the install (2026-11-23)
+
+Everything above is about the *agent*: an MCP entry in each app's config. It left two things a drag-install doesn't do
+and this design didn't cover — the skill, and the commands on the PATH — until
+[`unbrowse-node/app/src/install.rs`](../../unbrowse-node/app/src/install.rs) (Lewis, 23 November 2026: "installing the
+unbrowse dmg should automatically install the skill and cli into path etc"):
+
+- **The skill** goes into the skills folder of every agent found on the machine (`Client::found` is the reader of
+  "installed"), from the copy the binary carries, on the first start after the terms are accepted and again when a
+  newer build carries a different skill. A folder that isn't a copy an Unbrowse install wrote is moved to
+  `unbrowse-kept` beside the skills folder, never deleted.
+- **The commands** — `unb`, `unbrowse-node`, `unbrowse` — are linked into `~/.local/bin`, at the programs of the
+  install that is running, with one guarded PATH line added to the shell's login file when it doesn't name that folder
+  already. A program running from a disk image or a translocated copy links nothing (the link would break with the
+  image) and says to open the app from Applications first.
+- It is the setup step `tools` (so the window, `onboard status` and `unbrowse_setup` all show it, with the owner's yes
+  in the node's dialog), `unb install [--skill|--commands|--dry-run]`, `unb skill [dir]` and `unb where`.
+
+Not covered: Windows (the commands stay in the installer's folder; nothing adds it to the user PATH yet), and a
+Homebrew cask, which would do the same two things in a formula instead.
+
 ## Open, owner's to answer
 
-- **Notarization needs `APPLE_ID` and an app-specific `APPLE_APP_PASSWORD` in the repo's release secrets.** Without
+- **Notarization needs an App Store Connect team key (`APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`) in the
+  repo's release secrets** (or `APPLE_ID` with an app-specific `APPLE_APP_PASSWORD`). Without
   them, step 1 of the install flow still needs System Settings › Open Anyway, and the goal's "no terminal step"
   holds but "opens like any app" doesn't. This is needed before step 6 (release), not before steps 3–5.
 - The UNB-152 keychain prompts on first launch (one per secret per build) add prompts to this flow until that

@@ -9,13 +9,37 @@
 //!   share one browser each act on their own page.
 //! - [`fill`]: a value bound to a site (a login, a code, a card) goes only into a checked field of it.
 //! - [`eval`]: `eval --timeout <ms>` lets a script that waits take longer than 30 s.
+//! - [`world`]: a caller's script runs in an isolated world of its own, where the site's session reads as
+//!   `{session}` and nothing reaches the page's own world; a command that activates an element never runs a
+//!   script address in the page's world.
 //! - [`busy`]: the node's own questions are answered while an agent's command holds the daemon.
 
 pub mod busy;
 pub mod capture;
 pub mod eval;
 pub mod fill;
+pub mod network;
+pub mod saved;
 pub mod tab;
+pub mod world;
+#[cfg(test)]
+mod contract;
+#[cfg(test)]
+mod surface;
+#[cfg(test)]
+mod flags_table;
+#[cfg(test)]
+mod chrome_search;
+#[cfg(test)]
+mod features;
+#[cfg(test)]
+mod handlers_e2e;
+#[cfg(test)]
+mod world_e2e;
+#[cfg(test)]
+mod provider_stubs;
+#[cfg(test)]
+mod webdriver_stub;
 
 /// What the fork keeps for a daemon, as one field of upstream's `DaemonState`.
 #[derive(Default)]

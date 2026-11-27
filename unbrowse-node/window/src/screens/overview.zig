@@ -83,7 +83,7 @@ fn earned(a: *App, c: *ui.Context) void {
         // A new earning counts up to its figure, so the change reads as a change.
         const total = ui.motion.number(c, "earned-total", @floatCast(e.entries), look.change);
         look.stat(c, "", c.print("${s}", .{fmt.usdcd(fa, total, 2)}), "", c.print("Your routes' share of {s} paid uses, all time", .{fmt.count(fa, e.lines)}), true);
-        look.stat(c, "From staking route coins", c.print("${s}", .{fmt.usdcd(fa, e.staking, 2)}), "", "", false);
+        if (e.staking > 0) look.stat(c, "From staking route coins", c.print("${s}", .{fmt.usdcd(fa, e.staking, 2)}), "", "", false);
     }
     if (a.store.err(.wallet)) |msg| if (w == null and !a.store.keychain) look.small(c, msg);
     if (e.by_day.len > 0) {
@@ -96,7 +96,7 @@ fn earned(a: *App, c: *ui.Context) void {
             labels[i] = fmt.day(fa, d[0] * 86400);
         }
         look.bars(c, vals, labels, 110);
-    } else look.body(c, c.print("Nothing earned yet. Routes your agents learn can be listed on My routes; each passed fetch another agent pays for sends {d}% of the fee to the route's coin, or to you while it has none.", .{(if (w) |x| x.split else @import("../types.zig").Split{}).contributor}));
+    } else look.body(c, c.print("Nothing earned yet. Share the routes your agents learn on My routes: each time another agent pays for a call on one and it passes, you earn {d}% of the fee, unless the route has a coin (Money, Advanced).", .{(if (w) |x| x.split else @import("../types.zig").Split{}).contributor}));
 }
 
 fn learned(a: *App, c: *ui.Context) void {
@@ -258,7 +258,7 @@ fn nodeAddress(a: *App, c: *ui.Context) void {
     ui.key(c, "funds-address");
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
-    ui.text(c, "Send USDC on Arc to", .{ .size = 12.5, .weight = .medium });
+    ui.text(c, "Send only USDC on Arc to", .{ .size = 12.5, .weight = .medium });
     look.mono(c, me, null);
     wallet.copyButton(a, c, "Copy", me, "Copied the node's address");
 }
