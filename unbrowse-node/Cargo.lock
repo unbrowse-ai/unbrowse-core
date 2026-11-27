@@ -8762,7 +8762,6 @@ dependencies = [
  "percent-encoding",
  "psl",
  "qrcode",
- "regex",
  "reqwest 0.12.28",
  "reqwest 0.13.5",
  "rustls",
