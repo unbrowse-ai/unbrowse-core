@@ -71,9 +71,13 @@ pub fn stands_on_one_sighting(route: &Route) -> bool {
 }
 
 /// Whether an ask with `given` asks `route` for the values it was learned on, so the walk that taught it made this
-/// very ask: no input is given another value than the one the walk sent (`moved`).
+/// very ask: every route input supplied in `given` matches the value the walk sent (including 1-character values,
+/// empty strings, or inputs the walk had no default for).
 pub fn asks_as_walked(route: &Route, given: &HashMap<String, String>) -> bool {
-    moved(route, given).is_empty()
+    route.inputs.iter().all(|i| match given.get(&i.name) {
+        Some(now) => i.default.as_deref() == Some(now.as_str()),
+        None => true,
+    })
 }
 
 /// The values `given` asks of `route` in place of those it was learned on: each input's name, the value it was
