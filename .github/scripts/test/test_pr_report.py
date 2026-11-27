@@ -223,6 +223,7 @@ class Pictures(unittest.TestCase):
         one = self.a.write("1/qa-screenshots/check-14.png", PNG + b"a")
         same = self.a.write("2/qa-screenshots/check-14.png", PNG + b"a")
         changed = self.a.write("3/qa-screenshots/check-14.png", PNG + b"b")
+        put.prefetch([one, same, changed])
         u1, u2, u3 = put(one), put(same), put(changed)
         self.assertEqual(u1, u2, "the same picture from another run is the one already put")
         self.assertNotEqual(u1, u3, "a picture a later commit changed is never shown as the old one")
@@ -273,6 +274,37 @@ class TheComment(unittest.TestCase):
         R.api = lambda path, **kw: answers[path]
         self.assertEqual(R.pull_of_run("o/r", 5)[0], 896)
         self.assertEqual(R.pull_of_run("o/r", 6)[0], 903)
+
+
+    def test_gather_skips_failed_jobs_for_green_runs_and_artifacts_for_non_artifact_workflows(self):
+        asked = []
+        pr_doc = {"head": {"sha": "abc123456789"}}
+        runs_doc = {"workflow_runs": [
+            {"id": 10, "name": "CI", "status": "completed", "conclusion": "success", "run_attempt": 1, "html_url": "https://example/10"},
+            {"id": 11, "name": "Coverage", "status": "completed", "conclusion": "failure", "run_attempt": 1, "html_url": "https://example/11"},
+            {"id": 12, "name": "PR check (no credential)", "status": "completed", "conclusion": "success", "run_attempt": 1, "html_url": "https://example/12"},
+        ]}
+        def fake_api(path, **kw):
+            asked.append(path)
+            if path == "repos/o/r/pulls/9":
+                return pr_doc
+            if "/actions/runs?head_sha=" in path:
+                return runs_doc
+            if path.endswith("/jobs?per_page=100"):
+                return {"jobs": [{"name": "Coverage, node", "conclusion": "failure", "html_url": "https://example/j", "steps": [{"name": "Tests", "conclusion": "failure"}]}]}
+            if path.endswith("/artifacts?per_page=100"):
+                return {"artifacts": []}
+            raise AssertionError(f"unexpected api call: {path}")
+        R.api = fake_api
+        with tempfile.TemporaryDirectory() as d:
+            body = R.gather("o/r", 9, pathlib.Path(d), lambda p: None)
+        self.assertNotIn("repos/o/r/actions/runs/10/jobs?per_page=100", asked)
+        self.assertNotIn("repos/o/r/actions/runs/12/jobs?per_page=100", asked)
+        self.assertIn("repos/o/r/actions/runs/11/jobs?per_page=100", asked)
+        self.assertNotIn("repos/o/r/actions/runs/10/artifacts?per_page=100", asked)
+        self.assertNotIn("repos/o/r/actions/runs/11/artifacts?per_page=100", asked)
+        self.assertIn("repos/o/r/actions/runs/12/artifacts?per_page=100", asked)
+        self.assertIn("Coverage, node", body)
 
 
 if __name__ == "__main__":
