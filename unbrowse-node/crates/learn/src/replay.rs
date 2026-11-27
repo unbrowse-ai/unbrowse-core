@@ -419,6 +419,14 @@ impl Fetch for HttpFetch {
     }
 }
 
+/// Whether a status is the site refusing what the request sent (malformed, unknown, no longer there): a 4xx other than
+/// a session's refusal (401, 403), which signing in again answers, and other than 429, a site out of asks. The one
+/// reader for "did the site refuse what was sent, or who sent it": a drift (`client::a_drift`) and a recalled value the
+/// site refused both ask it.
+pub(crate) fn refuses_what_was_sent(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 401 | 403 | 429)
+}
+
 /// What a request says, for a question about the values in it: its address and its body, percent-decoded and
 /// lowercased. One reader for the question "does this request carry this value?", whether it is the request the route
 /// built, a step sent as the route builds it, or the call the page's own code made.
@@ -1084,7 +1092,10 @@ fn run(
             let recalls_the_walk = step.fields.iter().any(|f| matches!(f.loc, Loc::Header(_)) && matches!(f.class, Class::Unconfirmed { .. }));
             // Only a read: a step that may change the site is never made again, by the browser or anything else, for a
             // refusal of what it sent (the write rule, `ledger::writes`, is the one reader of that).
-            if (recalled_at == Some(n) || (recalls_the_walk && (400..500).contains(&ex.status))) && !crate::ledger::writes(step) {
+            // Only a refusal of what was sent is the recalled value's: a session's refusal (401, 403) is the session's to
+            // renew, and a site out of asks (429) refuses nothing that was sent. A header with no source may be any
+            // header the walk saw (a tracing id), so it never takes a session's refusal from the session.
+            if (recalled_at == Some(n) || (recalls_the_walk && refuses_what_was_sent(ex.status))) && !crate::ledger::writes(step) {
                 eprintln!("   [replay] step {} {} answered {} to the recalled value: the browser makes it", n, req.url.path(), ex.status);
                 let loc = step.page_producers.first().map(|p| p.loc.clone()).unwrap_or(Loc::Url);
                 return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
@@ -2080,6 +2091,12 @@ mod tests {
         assert!(matches!(replay(&recalled, &HashMap::new(), &mut Site { status: 404 }), Err(ReplayError::NeedsBrowser { step: 1, .. })), "a refused recall is the browser's");
         let constant = graph(serde_json::json!({ "class": "constant", "value": "v1" }));
         assert!(matches!(replay(&constant, &HashMap::new(), &mut Site { status: 404 }), Err(ReplayError::Failed { status: 404, .. })), "a step that recalls nothing fails as it did");
+        // A session's refusal (401, 403) is the session's to renew, and a site out of asks (429) is not refusing the
+        // value: neither is the recalled value's, so each fails as it did and the caller renews the session or waits.
+        for status in [401, 403, 429] {
+            let e = replay(&recalled, &HashMap::new(), &mut Site { status });
+            assert!(matches!(e, Err(ReplayError::Failed { status: s, .. }) if s == status), "{status} is not the recalled value's: {e:?}");
+        }
     }
 
     /// A value at a path segment fills that segment: a `..` or `.` never walks the request to another path of the site,
