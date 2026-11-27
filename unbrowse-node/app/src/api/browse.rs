@@ -93,6 +93,15 @@ fn actions_for(role: &str) -> Vec<&'static str> {
     }
 }
 
+fn site_for_background_learn(result: Result<&str, &str>, stopped: bool, previous: impl FnOnce() -> Option<String>) -> Option<String> {
+    match result {
+        Ok(site) => Some(site.into()),
+        Err(agent_browser_core::session::STOPPED) => None,
+        Err(_) if stopped => None,
+        Err(_) => previous(),
+    }
+}
+
 pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String, named: &str) -> Result<Value, Fail> {
     // A command whose words came as one item is the agent's to resend, said before any browser starts.
     if let Some(said) = crate::browse::words_run_together(&args) {
@@ -143,8 +152,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     let n = node.clone();
     // The step ends on its ask's stop flag (`mint::stops_with`): a wait for the site's profile, a walk it starts.
     let stop = super::mcp::ask_stop();
+    let command_stop = stop.clone();
     super::asks::phase("browse");
-    let out = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || {
+    let out = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(command_stop, || {
         let (goal, session) = (goal2, session2);
         let named = Some(site.as_str()).filter(|s| !s.is_empty());
         let on = crate::browse::site(&args, named, &session)?;
@@ -162,11 +172,14 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         }
         // The flow being left (a tab closing, another page opening) is learned before the reply, so the reply names
         // what it learned: the agent judges it (`unbrowse_judge`) before a goal calls it.
-        let leaving = (learning && (closes || leaves)).then(|| learn::leaving(&on, &session, started));
+        let leaving = (leaves || (learning && closes)).then(|| learn::leaving(&on, &session, started));
         if learning && (closes || leaves) {
             if let Some((r, sent)) = learn::learn_auto(&on, &session, Some(started), &who2, &eye2) {
                 crate::browse::credit_learned(&on, &session, &r.id, sent);
             }
+        }
+        if unbrowse_learn::mint::asked_to_stop() {
+            return Err(agent_browser_core::session::STOPPED.into());
         }
         if closes {
             crate::browse::set_goal(&on, &session, "");
@@ -199,7 +212,14 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             (None, None) => crate::browse::act(&args, named, &who2, &session),
         };
         if let Some(leaving) = leaving {
-            leaving.over(done.is_ok());
+            let reached = leaving.over(done.is_ok(), learning);
+            if leaves && reached {
+                // The command can stop after the tab already reached its new page. Record the goal before returning.
+                crate::browse::set_goal(&on, &session, &goal);
+                if done.is_err() {
+                    crate::browse::browsed(&session, &on);
+                }
+            }
         }
         if let (Ok(_), Ok(keys), false) = (&done, n.key(), card_held) {
             crate::passkey::on_browse(&on, keys);
@@ -343,19 +363,11 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     node.events.emit("activity", ());
     // A command that timed out may still have done its work (a page that never goes quiet still loaded): the node
     // learns from what the browser did either way.
-    let on = match &out {
-        Ok((on, ..)) => Some(on.clone()),
-        Err(_) => crate::browse::last_site(&session),
-    };
-    if let (true, Some(on)) = (leaves && !learning, &on) {
-        crate::browse::set_goal(on, &session, &goal);
-    }
+    let stopped = stop.load(std::sync::atomic::Ordering::Relaxed);
+    let on = site_for_background_learn(out.as_ref().map(|(on, ..)| on.as_str()).map_err(String::as_str), stopped, || crate::browse::last_site(&session));
     if let (true, false, Some(on)) = (learning, closes, on) {
         let (n, session) = (node.clone(), session.clone());
         tokio::task::spawn_blocking(move || {
-            if leaves {
-                crate::browse::set_goal(&on, &session, &goal);
-            }
             // What the command set off lands in the log once it settles, and is learned from here, after the reply. A
             // page just opened set nothing off: it is learned when the agent leaves it, under the goal it was opened
             // for, and reported then.
@@ -465,7 +477,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         if crate::solver::configured().is_some() {
             notes.push(SOLVER_CONFIGURED);
         }
-        notes.push("Before ask_owner, try unbrowse_challenge: it shows you the page's check as a picture and takes your clicks one step at a time (look, click, drag, hold, type, press, done). What the picture can't settle (a sign-in, a code only a person has) is the owner's.");
+        notes.push("Before ask_owner, try unbrowse_challenge: it shows you the page's check as a picture and takes your clicks one step at a time (look, click, drag, hold, type, press, solve, done). What the picture can't settle (a sign-in, a code only a person has) is the owner's.");
     }
     if !notes.is_empty() {
         reply["note"] = json!(notes.join(" "));
@@ -480,9 +492,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
 /// is met when it stands in the way, with unbrowse_challenge.
 /// Said when a clearable check needs clearing and the owner configured a captcha solver: the node has a last
 /// source for the wall beyond a person. The owner is still never asked to solve it.
-pub(super) const SOLVER_CONFIGURED: &str = "A captcha solver is configured: the node can meet this check with it, no person needed.";
+pub(super) const SOLVER_CONFIGURED: &str = "A captcha solver is configured: unbrowse_challenge solve meets a checkbox, invisible or Turnstile check with it, no person needed.";
 
-pub(super) const CARRIES_A_CHECK: &str = "This page carries a check for a person (a widget among its own fields): it is the page asked for. Fill and click as usual; when the check stands in the way (a submit stays disabled, or the check opens), meet it with unbrowse_challenge (look, click, done) before ask_owner.";
+pub(super) const CARRIES_A_CHECK: &str = "This page carries a check for a person (a widget among its own fields): it is the page asked for. Fill and click as usual; when the check stands in the way (a submit stays disabled, or the check opens), meet it with unbrowse_challenge (solve first, else look, click, done) before ask_owner.";
 
 /// The sessions with a learn waiting to start, by site: `learn_after` adds one, `learn_starts` takes it out as the
 /// learn begins reading, so a step that comes while a learn runs queues the next and one that comes before it starts
@@ -1037,6 +1049,16 @@ pub(super) async fn do_challenge(
 #[cfg(test)]
 mod observe_tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_command_error_does_not_fall_back_to_the_last_site() {
+        let previous = || Some("before.example".to_string());
+        assert_eq!(site_for_background_learn(Err(agent_browser_core::session::STOPPED), false, previous), None);
+        assert_eq!(site_for_background_learn(Err("the browser did not start"), true, previous), None);
+        assert_eq!(site_for_background_learn(Err("the browser timed out"), false, previous).as_deref(), Some("before.example"));
+        assert_eq!(site_for_background_learn(Ok("after.example"), false, previous).as_deref(), Some("after.example"));
+        assert_eq!(site_for_background_learn(Ok("after.example"), true, previous).as_deref(), Some("after.example"));
+    }
 
     /// Loom's library, opened signed in, was told "a check that asks for a person, not the page asked for": its first
     /// HTML is an app's shell with a check's widget in it. At the address asked, a page that renders its own controls

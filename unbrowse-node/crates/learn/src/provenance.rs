@@ -1051,41 +1051,31 @@ fn pointer_volatile(pointer: &str) -> bool {
     })
 }
 
-/// The one scalar leaf named `name` across the page's JSON documents, if exactly one carries it: a value whose
-/// container is volatile is still named by its own field. Two leaves of the same name say nothing about which is the
-/// value's, so an ambiguous name is not read.
+/// The one scalar value named `name` across the page's JSON documents: a value whose container is volatile is still
+/// named by its own field. A name that sits in several places holding one value is that value (a page's state that
+/// keeps its page-view id beside each listing); two values under one name say nothing about which is the value's, so
+/// such a name is not read.
 fn unique_leaf_named<'v>(docs: &'v [Value], name: &str) -> Option<&'v Value> {
-    fn walk<'v>(v: &'v Value, name: &str, found: &mut Option<&'v Value>, count: &mut usize) {
+    fn unambiguous<'v>(v: &'v Value, name: &str, found: &mut Option<&'v Value>) -> bool {
         match v {
             Value::Object(m) => {
                 for (k, val) in m {
                     if k == name && !matches!(val, Value::Object(_) | Value::Array(_) | Value::Null) {
-                        *count += 1;
-                        if *count == 1 {
-                            *found = Some(val);
+                        if *found.get_or_insert(val) != val {
+                            return false;
                         }
+                    } else if !unambiguous(val, name, found) {
+                        return false;
                     }
-                    walk(val, name, found, count);
                 }
+                true
             }
-            Value::Array(a) => {
-                for val in a {
-                    walk(val, name, found, count);
-                }
-            }
-            _ => {}
+            Value::Array(a) => a.iter().all(|val| unambiguous(val, name, found)),
+            _ => true,
         }
     }
     let mut found = None;
-    let mut count = 0;
-    for d in docs {
-        walk(d, name, &mut found, &mut count);
-    }
-    if count == 1 {
-        found
-    } else {
-        None
-    }
+    if docs.iter().all(|doc| unambiguous(doc, name, &mut found)) { found } else { None }
 }
 
 /// Reads the value at `at` from a response: how replay takes a derived value from a fresh
@@ -1224,6 +1214,20 @@ mod tests {
         assert_eq!(extract(&ex, &ptr).as_deref(), Some("pv-fresh"));
         let amb = exchange("GET", "https://www.example.com/search", &[], None, r#"{"a":{"pageViewId":"p1"},"b":{"pageViewId":"p2"}}"#);
         assert_eq!(extract(&amb, &ptr), None, "two leaves of the same name say nothing about which is the value's");
+    }
+
+    /// A leaf name that sits in several places of the page, all holding one value, is that value: a page's state that
+    /// keeps its page-view id beside each of its listings. booking.com's results page in PR 905's and 923's slices
+    /// (25 Nov 2026) carried `pageViewId` two or three times with one value, so the route learned on Tokyo read none
+    /// for Osaka, refused its own call, and walked again. Two values under one name are still not read.
+    #[test]
+    fn a_leaf_name_repeated_with_one_value_is_that_value() {
+        let ptr = At::Json { pointer: "/SponsoredListingData:787dd5c0-4ed1-422d-ab9a-c847955556a1_26/pageViewId".into() };
+        let page = r#"{"SponsoredListingData:aa11_3":{"pageViewId":"pv-fresh","rank":1},"SponsoredListingData:bb22_9":{"pageViewId":"pv-fresh","rank":2},"ROOT_QUERY":{"x":1}}"#;
+        let ex = exchange("GET", "https://www.example.com/searchresults.html", &[], None, page);
+        assert_eq!(extract(&ex, &ptr).as_deref(), Some("pv-fresh"));
+        let two = exchange("GET", "https://www.example.com/searchresults.html", &[], None, r#"{"S:a_1":{"pageViewId":"p1"},"S:b_2":{"pageViewId":"p2"}}"#);
+        assert_eq!(extract(&two, &ptr), None, "two values under one name say nothing about which is the value's");
     }
 
     /// A value an answer of the walk delivered that a later request sent back, in any position, is the session's: a
