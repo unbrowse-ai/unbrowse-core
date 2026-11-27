@@ -3239,6 +3239,33 @@ impl Runner {
             if let Some(made) = made_last {
                 self.sandbox_pages.borrow_mut().insert(page.clone(), made);
             }
+            // The page booted and made no call for this step: its own function for each value it writes, called with
+            // this call's own fields (`PageProducer::call`), is the recompute that remains, with no browser. A value it
+            // makes goes in that value's place; the site's answer judges it, and a refusal is the recall's, then the
+            // browser's (`replay`).
+            if let Some(step) = self.steps.get(&req.exchange) {
+                let owned: Vec<(String, String)> = bundle.iter().map(|(u, b)| (u.clone(), b.clone())).collect();
+                let jar: Vec<(String, String)> = page_cookies.split(';').filter_map(|c| c.trim().split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+                let ctx = crate::generated::context_of(&req.method, req.url.as_str(), req.text(), &jar, &req.headers);
+                let made: Vec<(String, String)> = step
+                    .page_producers
+                    .iter()
+                    .filter_map(|p| {
+                        let (Loc::Header(name), Some(program)) = (&p.loc, p.call.as_ref()) else { return None };
+                        let value = crate::sandbox::run_program_on_page_many(program, std::slice::from_ref(&ctx), &fingerprint, &storage, &page, &html, &answers, &owned)
+                            .ok()?
+                            .into_iter()
+                            .next()
+                            .filter(|v| !v.is_empty() && v != "undefined")?;
+                        eprintln!("   [sign] {} {}: the page's own function made {name}", req.method, req.url.path());
+                        Some((name.clone(), value))
+                    })
+                    .collect();
+                if !made.is_empty() {
+                    self.reach(crate::rung::Rung::Function);
+                    return Some(crate::sandbox::Signed { method: req.method.clone(), url: req.url.to_string(), headers: made, body: req.body.clone(), modules: Vec::new(), values: Vec::new(), by: crate::rung::Rung::Function });
+                }
+            }
         }
         // A plain read the page's own code made no call for is the route's to send: `Fetch::sign_request` already says
         // None here means the step goes out as the route builds it, and the site's answer says whether it needed the
@@ -5469,6 +5496,7 @@ mod tests {
                 loc: Loc::Header("x-canva-analytics".into()),
                 producer: crate::signing::Producer { script: "https://shop.example/app.js".into(), at: 12, frame: false },
                 recalled: None,
+                call: None,
             }],
             exchange: 2,
             method: "POST".into(),

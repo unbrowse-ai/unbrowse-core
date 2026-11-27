@@ -493,7 +493,25 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
             // What the first learn's request carried there is kept beside the producer: the call recalls it when the page's
             // code makes nothing (`replay`), and the site's answer says whether it still holds.
             let recalled = walked_value(&field.class).or_else(|| loc_value(call, &field.loc));
-            page_producers.push(crate::graph::PageProducer { loc: field.loc.clone(), producer: producer.clone(), recalled });
+            // The page's own function for the value, called with the call's own fields, where the write site is a
+            // module export's awaited answer: kept when it ran on the walk's page (its values are per call, so it
+            // differs from the walk's: the site judges each).
+            let page_call = crate::slice::module_call(&scripts, &producer, name).filter(|program| {
+                let samples = call.map(|ex| samples_for(name, ex, trace, probes, history)).unwrap_or_default();
+                // The page booted with every script the walk loaded, as a call boots it with the route's: a function that
+                // loads its module on first use finds the chunk the page loaded, with no network to fetch it from here.
+                let with_the_walks = crate::generated::Environment { scripts: scripts.iter().map(|(u, b)| (u.to_string(), b.to_string())).collect(), ..env.clone() };
+                let verdict = if samples.is_empty() { crate::generated::Verdict::Failed("no sighting".into()) } else { crate::generated::verify(program, &samples, &with_the_walks) };
+                let ran = !matches!(verdict, crate::generated::Verdict::Failed(_));
+                if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                    match &verdict {
+                        crate::generated::Verdict::Failed(why) => eprintln!("   [sign] {name}: the page's own function, called with the call's fields, did not run on the walk's page: {why} ({program})"),
+                        _ => eprintln!("   [sign] {name}: the page's own function, called with the call's fields, ran on the walk's page"),
+                    }
+                }
+                ran
+            });
+            page_producers.push(crate::graph::PageProducer { loc: field.loc.clone(), producer: producer.clone(), recalled, call: page_call });
             field.class = Class::Computed;
             found += 1;
         }
@@ -501,7 +519,7 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
         for f in step.fields.iter() {
             if let Class::Script { producer } = &f.class {
                 if !page_producers.iter().any(|p| p.loc == f.loc) {
-                    page_producers.push(crate::graph::PageProducer { loc: f.loc.clone(), producer: producer.clone(), recalled: None });
+                    page_producers.push(crate::graph::PageProducer { loc: f.loc.clone(), producer: producer.clone(), recalled: None, call: None });
                 }
             }
         }

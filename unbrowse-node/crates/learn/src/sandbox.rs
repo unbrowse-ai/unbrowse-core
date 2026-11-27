@@ -1132,15 +1132,30 @@ const tags = [];
 // made at run time (`createElement('div'); id='root'; appendChild`), so it is in no markup the walk carried, and a
 // lookup by id must still find it. These are the shim's own realm-isolated nodes, not a real DOM's.
 const created = [];
+// The document as a tree, as a browser's parser builds it: each tag knows its parent (an index into `tags`, -1 for the
+// top) and its child nodes in order (`{ t: index }` for an element, `{ text }` for the text between tags). A void
+// element and a self-closed one hold nothing; a closing tag closes the nearest open element of its name.
+const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+const top = { kids: [] };
 const parseTags = (src) => {
   let i = 0;
   const lower = src.toLowerCase();
+  const open = [];
+  const holder = () => (open.length ? tags[open[open.length - 1]] : top);
   while (i < src.length) {
     const at = src.indexOf('<', i);
+    if (at > i || at < 0) { const t = src.slice(i, at < 0 ? src.length : at); if (t) holder().kids.push({ text: t }); }
     if (at < 0) break;
     if (src.startsWith('<!--', at)) { const e = src.indexOf('-->', at); i = e < 0 ? src.length : e + 3; continue; }
     const c = src[at + 1] || '';
-    if (c === '!' || c === '?' || c === '/') { const e = src.indexOf('>', at); i = e < 0 ? src.length : e + 1; continue; }
+    if (c === '/') {
+      const e = src.indexOf('>', at);
+      const name = (src.slice(at + 2, e < 0 ? src.length : e).match(/^([a-zA-Z][-a-zA-Z0-9]*)/) || [])[1];
+      if (name) { const k = open.map((n) => tags[n].tag).lastIndexOf(name.toLowerCase()); if (k >= 0) open.length = k; }
+      i = e < 0 ? src.length : e + 1;
+      continue;
+    }
+    if (c === '!' || c === '?') { const e = src.indexOf('>', at); i = e < 0 ? src.length : e + 1; continue; }
     const e = src.indexOf('>', at);
     if (e < 0) break;
     const inner = src.slice(at + 1, e);
@@ -1151,29 +1166,59 @@ const parseTags = (src) => {
     const re = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*("([^"]*)"|'([^']*)'|([^\s"'>]+))/g;
     let a;
     while ((a = re.exec(inner))) attrs[a[1].toLowerCase()] = a[3] !== undefined ? a[3] : a[4] !== undefined ? a[4] : a[5];
+    const parent = open.length ? open[open.length - 1] : -1;
     if (tag === 'script' || tag === 'style') {
       const close = lower.indexOf('</' + tag, e + 1);
-      tags.push({ tag, attrs, start: at, end: e + 1, close: close < 0 ? src.length : close });
+      const body = src.slice(e + 1, close < 0 ? src.length : close);
+      tags.push({ tag, attrs, start: at, end: e + 1, close: close < 0 ? src.length : close, parent, kids: body ? [{ text: body }] : [] });
+      holder().kids.push({ t: tags.length - 1 });
       i = close < 0 ? src.length : close;
+      const shut = src.indexOf('>', i);
+      i = shut < 0 ? src.length : shut + 1;
       continue;
     }
-    tags.push({ tag, attrs, start: at, end: e + 1, close: -1 });
+    tags.push({ tag, attrs, start: at, end: e + 1, close: -1, parent, kids: [] });
+    holder().kids.push({ t: tags.length - 1 });
+    if (!VOID.has(tag) && !/\/\s*$/.test(inner)) open.push(tags.length - 1);
     i = e + 1;
   }
 };
 parseTags(spec.html || '');
-const matches = (el, sel) => {
-  sel = String(sel || '').trim();
-  let m = sel.match(/^([a-zA-Z][-a-zA-Z0-9]*)$/);
-  if (m) return el.tag === m[1].toLowerCase();
-  m = sel.match(/^#([\w-]+)$/);
-  if (m) return el.attrs.id === m[1];
-  m = sel.match(/^(?:([a-zA-Z][-a-zA-Z0-9]*))?\[([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]*))\]$/);
+// A selector as a browser reads one, for the shapes a page's own code asks with: a comma list of compound selectors,
+// each a tag (or `*`), an `#id`, `.class`es and `[attr]`s with any of the attribute operators. A selector with a
+// combinator (a descendant, a child) matches nothing here, as before. `tagOf` and `attrOf` read the node at hand.
+const selects = (sel, tagOf, attrOf) => String(sel || '').split(',').some((one) => {
+  const part = one.trim();
+  if (!part || /[\s>+~](?![^\[]*\])/.test(part)) return false;
+  const re = /^(\*|[a-zA-Z][-a-zA-Z0-9]*)?((?:#[\w-]+|\.[\w-]+|\[[^\]]+\])*)$/;
+  const m = part.match(re);
   if (!m) return false;
-  const want = m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : m[5];
-  return (!m[1] || el.tag === m[1].toLowerCase()) && el.attrs[m[2].toLowerCase()] === want;
-};
+  if (m[1] && m[1] !== '*' && String(tagOf() || '').toLowerCase() !== m[1].toLowerCase()) return false;
+  const bits = m[2].match(/#[\w-]+|\.[\w-]+|\[[^\]]+\]/g) || [];
+  return bits.every((b) => {
+    if (b[0] === '#') return attrOf('id') === b.slice(1);
+    if (b[0] === '.') return String(attrOf('class') || '').split(/\s+/).includes(b.slice(1));
+    const a = b.slice(1, -1).match(/^\s*([\w:-]+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\s]*)))?\s*$/);
+    if (!a) return false;
+    const have = attrOf(a[1].toLowerCase());
+    if (!a[2]) return have !== null && have !== undefined;
+    if (have === null || have === undefined) return false;
+    const want = a[3] !== undefined ? a[3] : a[4] !== undefined ? a[4] : a[5];
+    const v = String(have);
+    switch (a[2]) {
+      case '=': return v === want;
+      case '~=': return v.split(/\s+/).includes(want);
+      case '|=': return v === want || v.startsWith(want + '-');
+      case '^=': return want !== '' && v.startsWith(want);
+      case '$=': return want !== '' && v.endsWith(want);
+      case '*=': return want !== '' && v.includes(want);
+    }
+    return false;
+  });
+});
+const matches = (el, sel) => selects(sel, () => el.tag, (k) => (k in el.attrs ? el.attrs[k] : null));
 const elementOf = (el) => {
+  if (el._node) return el._node;
   const src = spec.html || '';
   // A parsed element is an element to a page's own framework too: React's `createRoot` refuses anything whose
   // `nodeType` is not 1 (error #299), and the mount node is one of these.
@@ -1189,55 +1234,44 @@ const elementOf = (el) => {
   // element has a parent that can take it, as a browser's document does. The inserted script is the page's own; the
   // harness's loader runs it when it is a harness node, and a third-party tag's no-op keeps the boot going.
   out.parentNode = out.parentNode || { insertBefore: (n) => n, appendChild: (n) => n, removeChild: (n) => n, replaceChild: (n) => n, childNodes: [], removeChildNode: noop };
-  const merged = Object.assign({}, dom(), out);
+  const baseDom = dom();
+  const merged = Object.assign({}, baseDom, out);
   // `dom()` holds ownerDocument as a non-enumerable getter, so the copy above drops it; a framework's `createRoot`
   // reads `node.ownerDocument` on the mount node it looked up by id, and the read of undefined stops the render.
   // Re-hold it here as a getter (not evaluated now: the document is still being built when the first tags are parsed).
   Object.defineProperty(merged, 'ownerDocument', { configurable: true, get: () => (typeof g !== 'undefined' ? g.document : null) });
-  // Sibling navigation on parsed tags: inline scripts frequently inspect `document.currentScript.previousElementSibling`
-  // or call `document.currentScript.remove()` during hydration. Skip container ancestors (`html`, `head`, `body`).
+  // Its place in the tree: its children and child nodes (text too), its parent, its siblings, and the descendants a
+  // scoped query reads. Read when asked, so a node is built once and the tree is walked only where the page walks it.
+  el._node = merged;
+  // The served attributes answer first, then what the page set on the node since (`setAttribute`).
+  const later = { get: baseDom.getAttribute, has: baseDom.hasAttribute };
+  merged.getAttribute = (k) => { const n = String(k).toLowerCase(); if (n in el.attrs) return el.attrs[n]; const v = later.get ? later.get.call(merged, k) : null; return v === undefined ? null : v; };
+  merged.hasAttribute = (k) => String(k).toLowerCase() in el.attrs || !!(later.has && later.has.call(merged, k));
+  const kids = () => (el.kids || []).map((k) => (k.t !== undefined ? elementOf(tags[k.t]) : { nodeType: 3, nodeName: '#text', textContent: k.text, nodeValue: k.text, data: k.text, parentNode: merged }));
+  const elements = () => (el.kids || []).filter((k) => k.t !== undefined).map((k) => elementOf(tags[k.t]));
+  const below = () => { const out = []; const walk = (t) => { for (const k of t.kids || []) if (k.t !== undefined) { out.push(tags[k.t]); walk(tags[k.t]); } }; walk(el); return out; };
   const tagIdx = tags.indexOf(el);
-  if (tagIdx >= 0) {
-    const prevTag = () => {
-      for (let j = tagIdx - 1; j >= 0; j--) {
-        const p = tags[j];
-        if (p.tag === 'html' || p.tag === 'head' || p.tag === 'body') continue;
-        if (p.close >= 0 && el.start != null && p.close > el.start) continue;
-        return elementOf(p);
-      }
-      return null;
-    };
-    const nextTag = () => {
-      const after = el.close >= 0 ? el.close : el.end;
-      for (let j = tagIdx + 1; j < tags.length; j++) {
-        const n = tags[j];
-        if (n.start != null && after != null && n.start < after) continue;
-        return elementOf(n);
-      }
-      return null;
-    };
-    Object.defineProperty(merged, 'previousElementSibling', { configurable: true, get: prevTag });
-    Object.defineProperty(merged, 'previousSibling', { configurable: true, get: prevTag });
-    Object.defineProperty(merged, 'nextElementSibling', { configurable: true, get: nextTag });
-    Object.defineProperty(merged, 'nextSibling', { configurable: true, get: nextTag });
-  }
+  const siblings = () => ((el.parent >= 0 ? tags[el.parent] : top).kids || []).filter((k) => k.t !== undefined).map((k) => k.t);
+  const prevEl = () => { const s = siblings(); const p = s.indexOf(tagIdx); return p > 0 ? elementOf(tags[s[p - 1]]) : null; };
+  const nextEl = () => { const s = siblings(); const p = s.indexOf(tagIdx); return p >= 0 && p + 1 < s.length ? elementOf(tags[s[p + 1]]) : null; };
+  const fake = merged.parentNode;
+  const tree = {
+    children: () => elements(), childNodes: () => kids(), firstChild: () => kids()[0] || null, lastChild: () => kids().slice(-1)[0] || null,
+    firstElementChild: () => elements()[0] || null, lastElementChild: () => elements().slice(-1)[0] || null, childElementCount: () => elements().length,
+    parentElement: () => (el.parent >= 0 ? elementOf(tags[el.parent]) : null), parentNode: () => (el.parent >= 0 ? elementOf(tags[el.parent]) : fake),
+    previousElementSibling: prevEl, previousSibling: prevEl, nextElementSibling: nextEl, nextSibling: nextEl,
+    className: () => el.attrs.class || '', classList: () => { const c = String(el.attrs.class || '').split(/\s+/).filter(Boolean); return Object.assign(c, { contains: (x) => c.includes(x) }); },
+  };
+  for (const [k, f] of Object.entries(tree)) Object.defineProperty(merged, k, { configurable: true, enumerable: false, get: f });
+  merged.querySelector = (sel) => { const t = below().find((x) => matches(x, sel)); return t ? elementOf(t) : null; };
+  merged.querySelectorAll = (sel) => below().filter((x) => matches(x, sel)).map(elementOf);
+  merged.getElementsByTagName = (t) => merged.querySelectorAll(t);
+  if (fake && typeof merged.insertBefore !== 'function') merged.insertBefore = fake.insertBefore;
   return merged;
 };
 // A selector read on a live node the page created (its id and attributes are its own, set after it was made), the
 // same shapes `matches` reads on a parsed tag.
-const matchesNode = (n, sel) => {
-  sel = String(sel || '').trim();
-  let m = sel.match(/^([a-zA-Z][-a-zA-Z0-9]*)$/);
-  if (m) return String(n.tagName || '').toLowerCase() === m[1].toLowerCase();
-  m = sel.match(/^#([\w-]+)$/);
-  if (m) return n.id === m[1];
-  m = sel.match(/^(?:([a-zA-Z][-a-zA-Z0-9]*))?\[([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]*))\]$/);
-  if (!m) return false;
-  const want = m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : m[5];
-  const key = m[2].toLowerCase();
-  const val = key === 'id' ? n.id : (n.getAttribute ? n.getAttribute(m[2]) : null);
-  return (!m[1] || String(n.tagName || '').toLowerCase() === m[1].toLowerCase()) && val === want;
-};
+const matchesNode = (n, sel) => selects(sel, () => n.tagName, (k) => (k === 'id' ? (n.id || null) : k === 'class' ? (n.className || (n.getAttribute ? n.getAttribute('class') : null)) : (n.getAttribute ? n.getAttribute(k) : null)));
 const q = (sel) => { const el = tags.find((t) => matches(t, sel)); if (el) return elementOf(el); return created.find((n) => matchesNode(n, sel)) || null; };
 const qa = (sel) => tags.filter((t) => matches(t, sel)).map(elementOf).concat(created.filter((n) => matchesNode(n, sel)));
 // What any node a page touches can do: a script it inserts, a node it removes, a listener it adds. A page's boot code
@@ -1539,6 +1573,9 @@ try {
 try { g.ReadableStream = ReadableStream; g.TextDecoder = TextDecoder; g.TextEncoder = TextEncoder; } catch (e) {}
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 g.Worker = UbWorker; g.SharedWorker = UbWorker;
+// A program's answer still to come is the page still working: the quiet time stops while it is pending and starts
+// again when it comes (`run_program_on_page_many` waits on each answer through this).
+Object.defineProperty(g, '__ub_working', { configurable: false, enumerable: false, value: (p) => { if (settleTimer) clearTimeout(settleTimer); return Promise.resolve(p).finally(() => arm()); } });
 nudge(g.document);
 // A bundle keeps its module graph behind a closure, but a chunk's push hands it out: webpack replaces the chunk
 // array's `push` with a callback, and every factory it copies is called with `(module, exports, require)`. Watching
@@ -3260,7 +3297,7 @@ pub fn run_program_on_page_many(program: &str, samples: &[serde_json::Value], fi
     // A CommonJS shim and the primitives only inside the program's own scope: the page-shaped runtime stays a browser,
     // and a program that answers through `module.exports` still works.
     let body = format!(
-        ";(function(){{var module={{exports:{{}}}},exports=module.exports;var md5=function(v){{return crypto.createHash('md5').update(String(v)).digest('hex')}},sha1=function(v){{return crypto.createHash('sha1').update(String(v)).digest('hex')}},sha256=function(v){{return crypto.createHash('sha256').update(String(v)).digest('hex')}},sha512=function(v){{return crypto.createHash('sha512').update(String(v)).digest('hex')}},hmacSha256=function(k,v){{return crypto.createHmac('sha256',String(k)).update(String(v)).digest('hex')}},base64=function(v){{return Buffer.from(String(v),'utf8').toString('base64')}},base64url=function(v){{return Buffer.from(String(v),'utf8').toString('base64url')}},hex=function(v){{return Buffer.from(String(v),'utf8').toString('hex')}};{program}\n;window.__ub_values=[];var __ub_samples={samples_json};\nfor(var __ub_i=0;__ub_i<__ub_samples.length;__ub_i++){{try{{var __ub_v=(typeof sign==='function')?sign(__ub_samples[__ub_i]):((typeof module.exports==='function')?module.exports(__ub_samples[__ub_i]):undefined);window.__ub_values.push(String(__ub_v));}}catch(e){{window.__ub_values.push('');}}}}\nfetch('{path}',{{method:'POST',headers:{{'x-generated':String(window.__ub_values[0]||'')}}}});}})();"
+        ";(function(){{var module={{exports:{{}}}},exports=module.exports;var md5=function(v){{return crypto.createHash('md5').update(String(v)).digest('hex')}},sha1=function(v){{return crypto.createHash('sha1').update(String(v)).digest('hex')}},sha256=function(v){{return crypto.createHash('sha256').update(String(v)).digest('hex')}},sha512=function(v){{return crypto.createHash('sha512').update(String(v)).digest('hex')}},hmacSha256=function(k,v){{return crypto.createHmac('sha256',String(k)).update(String(v)).digest('hex')}},base64=function(v){{return Buffer.from(String(v),'utf8').toString('base64')}},base64url=function(v){{return Buffer.from(String(v),'utf8').toString('base64url')}},hex=function(v){{return Buffer.from(String(v),'utf8').toString('hex')}};{program}\n;if(window.__ub_ran)return;Object.defineProperty(window,'__ub_ran',{{value:true}});window.__ub_values=[];var __ub_samples={samples_json};\n(async function(){{for(var __ub_i=0;__ub_i<__ub_samples.length;__ub_i++){{try{{var __ub_v=(typeof sign==='function')?sign(__ub_samples[__ub_i]):((typeof module.exports==='function')?module.exports(__ub_samples[__ub_i]):undefined);if(__ub_v&&typeof __ub_v.then==='function')__ub_v=await (typeof window.__ub_working==='function'?window.__ub_working(__ub_v):__ub_v);window.__ub_values.push(String(__ub_v));}}catch(e){{window.__ub_values.push('');}}}}\nfetch('{path}',{{method:'POST',headers:{{'x-generated':String(window.__ub_values[0]||'')}}}});}})();}})();"
     );
     // The page's own scripts first, in load order, then the program: a global the page defines (a class, its own
     // encoder) exists for a program that calls it. This is the page's runtime as an opaque leaf; the verifier decides.
@@ -3269,6 +3306,9 @@ pub fn run_program_on_page_many(program: &str, samples: &[serde_json::Value], fi
     let asked = Request { method: "POST".into(), url: format!("{origin}{path}").parse().map_err(|e: url::ParseError| e.to_string())?, exchange: 0, headers: vec![], body: None };
     let signed = sign_in(Some(&runtime), settle_ms(), &bundle, page_url, &asked, "", storage, html, fingerprint, answers, None, true)
         .ok_or_else(|| "the page sandbox made no generated call".to_string())?;
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [sign] program on the page: {} value(s) for {} call(s), {} empty", signed.values.len(), samples.len(), signed.values.iter().filter(|v| v.is_empty()).count());
+    }
     if !signed.values.is_empty() {
         return Ok(signed.values);
     }
@@ -3949,6 +3989,51 @@ mod tests {
         let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
         assert_eq!(sig, Some("sig-w-ready"), "{:?}", signed.headers);
+    }
+
+    /// A program whose value comes after a wait of its own (a chunk it loads, a timer) is waited for, for every call
+    /// it is asked, however long the whole takes: a page is still working while a program's answer is pending, and
+    /// the sandbox's quiet time starts again when it comes. Read as quiet, the run ended after the first answers and
+    /// the verifier saw fewer values than it asked for (a timeline site's own function, 27 November 2026).
+    #[test]
+    fn a_program_that_waits_is_waited_for_on_every_call() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let program = "function sign(ctx){ return new Promise(function (done) { setTimeout(function () { done('v' + ctx.path); }, 1500); }); }";
+        let ctx = |p: &str| crate::generated::context_of("GET", &format!("https://shop.example.com{p}"), None, &[], &[]);
+        let made = run_program_on_page_many(program, &[ctx("/a"), ctx("/b"), ctx("/c")], &serde_json::Value::Null, &Storage::default(), "https://shop.example.com/", "<html><head></head><body></body></html>", &[], &[]).expect("values");
+        assert_eq!(made, vec!["v/a".to_string(), "v/b".to_string(), "v/c".to_string()]);
+    }
+
+    /// A page whose code reads its own markup as a tree (elements found by an id's prefix, then walked by their
+    /// children to a path's `d`, a meta's content found by name) signs with what that markup holds: the page's
+    /// document is a tree of the elements it was served, each knowing its parent and its children, as a browser's
+    /// parser builds it. A timeline site's transaction id is made from such a walk, and on a flat list of tags its
+    /// own code threw reading `childNodes` of an element it never found (27 November 2026).
+    #[test]
+    fn a_page_that_walks_its_own_markup_as_a_tree_signs_with_what_it_holds() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let html = r#"<html><head><meta name="site-key" content="k-123" /><link rel="manifest" href="/m.json"></head><body><div id="root"></div><svg viewBox="0 0 24 24" id="anim-0" class="a b"><g><path d="M1 2L3 4"></path></g></svg><svg id="anim-1" class="b"><g><path d="M0 0"/><path d="M5 6L7 8"/></g></svg><p>one <b>two</b> three</p></body></html>"#;
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            (function () {
+                var anims = document.querySelectorAll("[id^='anim-']");
+                var d = anims[1].children[0].children[1].getAttribute('d');
+                var key = document.querySelector("meta[name='site-key']").getAttribute('content');
+                var g = anims[0].childNodes[0];
+                var shape = [anims.length, g.nodeName, g.parentElement.id, g.firstElementChild.getAttribute('d'), document.querySelectorAll('.b').length,
+                             document.querySelector('p').childNodes.length, document.querySelector('p').childNodes[0].nodeType, anims[1].querySelectorAll('path').length].join('|');
+                fetch('/api/search?q=kettle', { headers: { 'x-sig': key + ':' + d + ':' + shape } });
+            })();
+        "#.into())];
+        let asked = request("GET", "https://shop.example.com/api/search?q=kettle", None);
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), html, &serde_json::Value::Null, None).expect("the page's signed call");
+        let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
+        assert_eq!(sig, Some("k-123:M5 6L7 8:2|G|anim-0|M1 2L3 4|2|3|3|2"), "{:?}", signed.headers);
     }
 
     /// A page that asks whether it has the focus, as a visible page does before it reports itself, still signs: the
