@@ -354,6 +354,13 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
     }
     let parsed: url::Url = url.trim().parse().map_err(|e| format!("not a URL: {e}"))?;
     let host = parsed.host_str().ok_or("the URL has no host")?.to_string();
+    // A page a test walked (`walked_in_test`) is walked as the test said, with no browser: held as the walk, as below.
+    #[cfg(test)]
+    if let Some(trace) = WALKED_IN_TEST.locked().iter().find(|(page, _)| page == url).map(|(_, t)| t.clone()) {
+        let view = view_of(id, url, &walked_site(&trace.exchanges, &host), &trace, 0);
+        keep_walk(&mut walks.0.locked(), id.to_string(), Walk { url: url.to_string(), trace: trace.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
+        return Ok(view);
+    }
     // A site whose door has just refused this node's browser is rested, not asked again at once: every ask a door
     // refuses makes it surer of the next, and a walk asks in up to four browsers.
     if let Some(left) = REFUSED.locked().get(&site_of(&host)).and_then(|at| rest_left(at.elapsed())) {
@@ -521,6 +528,23 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
     }
     keep_walk(&mut walks.0.locked(), id.clone(), Walk { url: url.to_string(), trace, probes, recording, at: std::time::Instant::now(), addresses });
     Ok(view)
+}
+
+/// Pages a test walks: a walk of one is the trace the test gave for it (`walk_read`), and nothing is launched. A test
+/// has no browser, and its site is made up.
+#[cfg(test)]
+static WALKED_IN_TEST: Mutex<Vec<(String, Trace)>> = Mutex::new(Vec::new());
+
+/// Makes a walk of `url` be `trace`, for every test that walks it.
+#[cfg(test)]
+pub(crate) fn walks_in_test(url: &str, trace: Trace) {
+    WALKED_IN_TEST.locked().push((url.to_string(), trace));
+}
+
+/// Whether a walk of `url` is one a test gave (`walks_in_test`): the node needs no browser for it.
+#[cfg(test)]
+pub(crate) fn walked_in_test(url: &str) -> bool {
+    WALKED_IN_TEST.locked().iter().any(|(page, _)| page == url)
 }
 
 /// How long a site is rested after its door refuses a walk.

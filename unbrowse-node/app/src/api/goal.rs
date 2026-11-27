@@ -418,7 +418,14 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             // Past here the page is walked: the browser, or `browser_missing` saying what it lacks. A route called before it
             // whose call failed is said with that, so an agent that can't let the browser in still hears why the route
             // didn't answer (a route from the network that signs in, on a node whose vault holds no login for the site).
-            ready(node, crate::browsers::Need::Walk, browser).await.map_err(|(status, e)| (status, tried_first(e, refused_first.as_deref())))?;
+            // A page a test walked needs no browser (`learn::walks_in_test`).
+            #[cfg(test)]
+            let walked_in_test = learn::walked_in_test(&url);
+            #[cfg(not(test))]
+            let walked_in_test = false;
+            if !walked_in_test {
+                ready(node, crate::browsers::Need::Walk, browser).await.map_err(|(status, e)| (status, tried_first(e, refused_first.as_deref())))?;
+            }
             learn_page(node, &a.name, &url, &goal).await.map(|(route, by, walk)| {
                 walked = Some(walk);
                 (route, by)
