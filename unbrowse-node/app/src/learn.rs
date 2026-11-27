@@ -3067,74 +3067,113 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
         let sends = |v: &str| unbrowse_learn::trace::carries_whole(target.url.as_str(), v) || target.request_body.as_deref().is_some_and(|b| unbrowse_learn::trace::carries_whole(b, v));
         let says_back = |v: &str| target.own_json().is_some_and(|json| longest_list(&json) >= 2 && said_lines(&json, &[]).iter().filter(|line| line.contains(&v.to_lowercase())).count() >= 2);
         let asks = on_load && asked.iter().any(|v| sends(v) && says_back(v));
-        // Nor is one the site's own reads set to the same cookie state: an answer to a GET of the same site in this
-        // walk setting every cookie this answer sets (same name, value, scope, flags and lifetime) is the site keeping
-        // its session on each answer, as it does for a visit. A cookie only this call's answer set, or one whose value,
-        // scope or expiry this call changed, is still the call's own.
-        #[derive(PartialEq, Eq, Hash)]
+        // Nor is one the site's own earlier reads already put in the browser at the exact same cookie state: simulating
+        // the browser's cookie jar chronologically through `trace.exchanges[..index]`, if every cookie `target` sets
+        // was already live in the jar from a same-site GET/HEAD (with identical value, scope, flags and lifetime, and
+        // not later overwritten before `target`), `target` is only re-sending the site's session refresh. Any new
+        // cookie, changed value/scope/expiry/flags, post-target GET, or reversion of an overwritten cookie stays a write.
+        #[derive(Clone, PartialEq, Eq, Hash)]
         enum CookieExpiry {
             Session,
             MaxAge(i64),
             Expires(i64),
         }
-        #[derive(PartialEq, Eq, Hash)]
-        struct CookieState {
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct CookieKey {
             name: String,
-            value: String,
             host_only: bool,
             domain: String,
             path: String,
+        }
+        #[derive(Clone, PartialEq, Eq)]
+        struct CookieValue {
+            value: String,
             http_only: bool,
             secure: bool,
+            partitioned: bool,
             same_site: Option<String>,
             expiry: CookieExpiry,
         }
-        let cookie_states = |e: &unbrowse_learn::trace::Exchange| -> Vec<CookieState> {
+        let accepted_cookies = |e: &unbrowse_learn::trace::Exchange| -> Vec<(CookieKey, CookieValue)> {
             let host = e.url.host_str().unwrap_or_default().to_ascii_lowercase();
+            let https = e.url.scheme().eq_ignore_ascii_case("https");
+            let default_path = e.url.path().rsplit_once('/').map(|(d, _)| d).filter(|d| !d.is_empty()).unwrap_or("/").to_string();
             e.response_headers
                 .iter()
                 .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
                 .filter_map(|(_, line)| {
-                    let (name, value) = line.split(';').next()?.trim().split_once('=')?;
-                    let (host_only, domain) = match agent_browser_core::session::set_cookie_domain(line) {
-                        Some(d) => (false, d),
+                    let (raw_name, raw_value) = line.split(';').next()?.split_once('=')?;
+                    let (name, value) = (raw_name.trim(), raw_value.trim());
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let (mut domain_attr, mut path_attr, mut max_age, mut expires, mut same_site) = (None, None, None, None, None);
+                    let (mut http_only, mut secure, mut partitioned) = (false, false, false);
+                    for attr in line.split(';').skip(1) {
+                        let (k, v) = attr.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((attr.trim(), ""));
+                        if k.eq_ignore_ascii_case("domain") && !v.is_empty() {
+                            domain_attr = Some(v.trim_start_matches('.').to_ascii_lowercase());
+                        } else if k.eq_ignore_ascii_case("path") && v.starts_with('/') {
+                            path_attr = Some(v.to_string());
+                        } else if k.eq_ignore_ascii_case("max-age") {
+                            if let Ok(secs) = v.parse::<i64>() {
+                                max_age = Some(secs.max(0));
+                            }
+                        } else if k.eq_ignore_ascii_case("expires") {
+                            if let Some(secs) = unbrowse_learn::http::cookie_date(v) {
+                                expires = Some(secs.round() as i64);
+                            }
+                        } else if k.eq_ignore_ascii_case("samesite") && !v.is_empty() {
+                            same_site = Some(v.to_ascii_lowercase());
+                        } else if k.eq_ignore_ascii_case("httponly") {
+                            http_only = true;
+                        } else if k.eq_ignore_ascii_case("secure") {
+                            secure = true;
+                        } else if k.eq_ignore_ascii_case("partitioned") {
+                            partitioned = true;
+                        }
+                    }
+                    if (secure || partitioned) && !https {
+                        return None;
+                    }
+                    let (host_only, domain) = match domain_attr {
+                        Some(d) => {
+                            let valid = !host.is_empty() && (host == d || (host.ends_with(&format!(".{d}")) && unbrowse_learn::identity::same_site(&d, &host)));
+                            if !valid {
+                                return None;
+                            }
+                            (false, format!(".{d}"))
+                        }
                         None => (true, host.clone()),
                     };
-                    let attr = |key: &str| {
-                        line.split(';').skip(1).find_map(|a| {
-                            let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
-                            k.eq_ignore_ascii_case(key).then(|| v.to_string())
-                        })
-                    };
-                    let expiry = match attr("max-age").and_then(|v| v.parse::<i64>().ok()) {
-                        Some(secs) => CookieExpiry::MaxAge(secs.max(0)),
-                        None => match attr("expires").and_then(|v| unbrowse_learn::http::cookie_date(&v)) {
-                            Some(secs) => CookieExpiry::Expires(secs.round() as i64),
+                    let expiry = match max_age {
+                        Some(secs) => CookieExpiry::MaxAge(secs),
+                        None => match expires {
+                            Some(secs) => CookieExpiry::Expires(secs),
                             None => CookieExpiry::Session,
                         },
                     };
-                    Some(CookieState {
-                        name: name.to_string(),
-                        value: value.to_string(),
-                        host_only,
-                        domain,
-                        path: unbrowse_learn::http::cookie_path(line, &e.url),
-                        http_only: unbrowse_learn::http::cookie_http_only(line),
-                        secure: line.split(';').skip(1).any(|a| a.trim().eq_ignore_ascii_case("secure")),
-                        same_site: attr("samesite").filter(|v| !v.is_empty()).map(|v| v.to_ascii_lowercase()),
-                        expiry,
-                    })
+                    Some((
+                        CookieKey { name: name.to_string(), host_only, domain, path: path_attr.unwrap_or_else(|| default_path.clone()) },
+                        CookieValue { value: value.to_string(), http_only, secure, partitioned, same_site, expiry },
+                    ))
                 })
                 .collect()
         };
-        let set_here = cookie_states(&target);
-        let by_reads: std::collections::HashSet<CookieState> = trace
-            .exchanges
-            .iter()
-            .filter(|e| matches!(e.method.as_str(), "GET" | "HEAD") && e.url.host_str().is_some_and(|h| target.url.host_str().is_some_and(|t| unbrowse_learn::identity::same_site(h, t))))
-            .flat_map(cookie_states)
-            .collect();
-        let the_sites = on_load && !set_here.is_empty() && set_here.iter().all(|state| by_reads.contains(state));
+        let mut prior_jar: std::collections::HashMap<CookieKey, (CookieValue, bool)> = std::collections::HashMap::new();
+        for e in trace.exchanges.iter().take(index) {
+            let from_read = matches!(e.method.as_str(), "GET" | "HEAD")
+                && e.url.host_str().is_some_and(|h| target.url.host_str().is_some_and(|t| unbrowse_learn::identity::same_site(h, t)));
+            for (k, v) in accepted_cookies(e) {
+                prior_jar.insert(k, (v, from_read));
+            }
+        }
+        let set_here = accepted_cookies(&target);
+        let raw_set_count = target.response_headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).count();
+        let the_sites = on_load
+            && !set_here.is_empty()
+            && set_here.len() == raw_set_count
+            && set_here.iter().all(|(k, v)| prior_jar.get(k).is_some_and(|(prev, from_read)| *from_read && prev == v));
         if asks || the_sites || (again.clone().count() >= 2 && again.clone().any(|e| e.set_cookies().is_empty())) {
             step.sets_cookie = false;
         }
@@ -14053,6 +14092,20 @@ $(document).ready(function() {
             is_write(vec![("set-cookie".into(), "sess=s1; Path=/".into()), ("set-cookie".into(), "pass=p2; Path=/; Max-Age=60".into())]),
             "a cookie whose expiry the call changed is still its own"
         );
+        // A later GET refreshing the cookie this call minted does not prove the browser already held it before the call.
+        let mut after_get = walked("GET", root, "<html><body>Restaurants</body></html>", true);
+        after_get.response_headers = vec![("set-cookie".into(), "sess=s2; Path=/".into()), ("set-cookie".into(), "pass=p2; Path=/; Max-Age=7200".into())];
+        let post_minted = Trace {
+            exchanges: vec![page.clone(), call(after_get.response_headers.clone()), after_get.clone()],
+            inputs: walk_inputs(root, &[], &[]),
+        };
+        assert!(route_of(&post_minted, 1, "list restaurants with a table for 2", root, true, &[], &[], None).unwrap().write, "a post-target GET cannot waive a cookie the call minted");
+        // An earlier GET whose cookie was overwritten before this call does not waive reverting back to the old value.
+        let overwritten = Trace {
+            exchanges: vec![page, after_get, call(refresh)],
+            inputs: walk_inputs(root, &[], &[]),
+        };
+        assert!(route_of(&overwritten, 2, "list restaurants with a table for 2", root, true, &[], &[], None).unwrap().write, "reverting an overwritten cookie is still the call's own");
     }
 
     /// A search the page sends as a POST by itself while it loads, nothing done on it, answering with data, is kept
