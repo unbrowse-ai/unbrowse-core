@@ -3161,7 +3161,12 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
                 .collect()
         };
         let mut prior_jar: std::collections::HashMap<CookieKey, (CookieValue, bool)> = std::collections::HashMap::new();
-        for e in trace.exchanges.iter().take(index) {
+        let target_pos = walked
+            .exchanges
+            .iter()
+            .position(|e| e.method == target.method && e.url == target.url && e.request_body == target.request_body)
+            .unwrap_or(index);
+        for e in walked.exchanges.iter().take(target_pos) {
             let from_read = matches!(e.method.as_str(), "GET" | "HEAD")
                 && e.url.host_str().is_some_and(|h| target.url.host_str().is_some_and(|t| unbrowse_learn::identity::same_site(h, t)));
             for (k, v) in accepted_cookies(e) {
@@ -14102,10 +14107,23 @@ $(document).ready(function() {
         assert!(route_of(&post_minted, 1, "list restaurants with a table for 2", root, true, &[], &[], None).unwrap().write, "a post-target GET cannot waive a cookie the call minted");
         // An earlier GET whose cookie was overwritten before this call does not waive reverting back to the old value.
         let overwritten = Trace {
-            exchanges: vec![page, after_get, call(refresh)],
+            exchanges: vec![page.clone(), after_get.clone(), call(refresh.clone())],
             inputs: walk_inputs(root, &[], &[]),
         };
         assert!(route_of(&overwritten, 2, "list restaurants with a table for 2", root, true, &[], &[], None).unwrap().write, "reverting an overwritten cookie is still the call's own");
+        // Preceding static assets stripped from `lean` must neither include `target` nor leak a post-target GET into `prior_jar`.
+        let mut img = walked("GET", "https://www.dine.example/logo.png", "PNG", false);
+        img.response_mime = "image/png".into();
+        let with_assets_refresh = Trace {
+            exchanges: vec![page.clone(), img.clone(), img.clone(), call(refresh)],
+            inputs: walk_inputs(root, &[], &[]),
+        };
+        assert!(!route_of(&with_assets_refresh, 3, "list restaurants with a table for 2", root, true, &[], &[], None).unwrap().write, "preceding assets must not break genuine refresh waiver");
+        let with_assets_post_mint = Trace {
+            exchanges: vec![page, img.clone(), img, call(after_get.response_headers.clone()), after_get],
+            inputs: walk_inputs(root, &[], &[]),
+        };
+        assert!(route_of(&with_assets_post_mint, 3, "list restaurants with a table for 2", root, true, &[], &[], None).unwrap().write, "preceding assets must not leak a post-target GET into prior_jar");
     }
 
     /// A search the page sends as a POST by itself while it loads, nothing done on it, answering with data, is kept
