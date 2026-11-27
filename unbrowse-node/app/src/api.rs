@@ -816,7 +816,7 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
             report::internal_error(p.tool, args.get("route_id").and_then(Value::as_str), m);
         }
     }
-    let mut r = r.map_err(|(status, error)| Failed { status, error, said, why, ask });
+    let mut r = r.map_err(|(status, error)| Failed { status, error, said, why, ask, browser: false });
     // One place for both surfaces: every reply of a tool that names outcomes leaves with one.
     crate::outcome::stamp(p.tool, &mut r);
     r

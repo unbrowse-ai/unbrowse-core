@@ -443,7 +443,7 @@ def judge_evidence(trace):
         if not call.get("is_error") and tool.endswith(("unbrowse_do", "unbrowse_call")):
             if (call.get("said") or reply_says(result)).get("ok"):
                 route_read = len(replies)
-        if result and not call.get("is_error") and tool.endswith(("unbrowse_observe", "unbrowse_walk")):
+        if result and not call.get("is_error") and tool.endswith(("unbrowse_do", "unbrowse_call", "unbrowse_observe", "unbrowse_walk")):
             observed.add(len(replies))
         if tool.endswith("unbrowse_browse") and isinstance(words, list) and words:
             action = words[0]
