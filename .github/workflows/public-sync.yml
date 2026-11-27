@@ -27,7 +27,7 @@ jobs:
   sync:
     name: Sync the public tree into unbrowse-ai/unbrowse
     if: github.repository == 'unbrowse-ai/unbrowse-core'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     environment: public-sync
     timeout-minutes: 20
     steps:
