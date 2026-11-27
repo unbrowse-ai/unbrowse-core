@@ -223,6 +223,10 @@ jobs:
           rm -rf unbrowse-node unbrowse-browser
           mv node-ref/unbrowse-node node-ref/unbrowse-browser .
           rm -rf node-ref
+          if [ "$NODE_REF" = v13.18.1 ]; then
+            echo "SETTINGS_V=2" >> "$GITHUB_ENV"
+            echo "HISTORICAL_BEARER_MCP=1" >> "$GITHUB_ENV"
+          fi
           echo "the node's code and its browser are $NODE_REF's; the bench is $(git rev-parse --short HEAD)'s"
         env:
           NODE_REF: ${{ inputs.node_ref }}
@@ -233,7 +237,7 @@ jobs:
         with:
           run-id: ${{ inputs.resume_run }}
           github-token: ${{ github.token }}
-          pattern: gate-bank-top1k-${{ steps.tree.outputs.tree }}-${{ matrix.shard.i }}of${{ matrix.shard.n }}
+          pattern: gate-bank-top1k-${{ steps.tree.outputs.tree }}-${{ matrix.shard.i }}of${{ matrix.shard.n }}${{ inputs.node_ref && format('-node-{0}', inputs.node_ref) || '' }}
           path: ${{ runner.temp }}/resume
       - if: ${{ env.SCOPE == 'top1k' && inputs.resume_run != '' }}
         name: Keep the earlier run's results
@@ -308,10 +312,8 @@ jobs:
         run: |
           cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
           cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
-          # node_ref: the node and its browser are the tag's, the client's MCP server is this bench's. A tag older than
-          # `unb mcp` (v13.18.1 has none) leaves every client with no node tool and the run measures nothing (26 Nov
-          # 2026: 2,000 tasks off_node). Two binaries, each built from the code that has it.
-          if [ -n "${NODE_REF:-}" ]; then
+          # The historical build takes a bearer MCP adapter. Other tagged nodes use this bench's signed MCP client.
+          if [ -n "${NODE_REF:-}" ] && [ "${HISTORICAL_BEARER_MCP:-0}" != 1 ]; then
             git worktree add --detach "$RUNNER_TEMP/bench" HEAD
             cargo build --locked --manifest-path "$RUNNER_TEMP/bench/unbrowse-node/Cargo.toml" --bin unb
             cp "$RUNNER_TEMP/bench/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unb-bench"
