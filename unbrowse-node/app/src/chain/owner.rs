@@ -282,10 +282,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             _ => Err("unbrowse-node chain kept [release <key>]".into()),
         },
         Some(name) if args.len() == 1 && chain::names().contains(&name) => {
-            let _held = store::settings_held();
-            let mut s = store::load_settings();
-            s.chain = name.into();
-            store::save_settings(&s).map(|_| {
+            chain::pick(name).map(|_| {
                 println!("{name}: the node runs on it from its next start (`unbrowse restart` now)");
                 if let Some(env) = std::env::var("UNBROWSE_CHAIN").ok().filter(|e| !e.trim().is_empty() && e != name) {
                     println!("UNBROWSE_CHAIN={env} is set in this shell, and a node started from it runs on {env} instead");
