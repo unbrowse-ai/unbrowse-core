@@ -35,6 +35,7 @@ final class FakeSignedNode: @unchecked Sendable {
     private(set) var seenRequests: [(method: String, target: String, body: String, hadAuthHeader: Bool)] = []
     var respondWithRedirect = false
     var tamperReplySignature = false
+    var returnStillWorkingOnce = false
 
     init(token: String) throws {
         self.token = token
@@ -193,7 +194,17 @@ final class FakeSignedNode: @unchecked Sendable {
             respBody = Data(#"{"id":"rt_hn_1","inputs":[{"name":"q","kind":"text"}]}"#.utf8)
         } else if method == "POST", target == "/v1/do" {
             status = 200
-            respBody = Data(#"{"ok":true,"route_id":"rt_hn_1","data":{"hits":[{"title":"Swift 6 on macOS","points":312}]}}"#.utf8)
+            lock.lock()
+            let deferOnce = returnStillWorkingOnce
+            if deferOnce { returnStillWorkingOnce = false }
+            lock.unlock()
+            if deferOnce {
+                respBody = Data(#"{"how":"working","outcome":"still_working","ask":"ask_0123456789abcdef","phase":"learning"}"#.utf8)
+            } else if bodyText.contains("ask_0123456789abcdef") {
+                respBody = Data(#"{"how":"learned","route_id":"rt_hn_1","result":{"ok":true,"data":{"hits":[{"title":"Collected After Still Working","points":999}]}}}"#.utf8)
+            } else {
+                respBody = Data(#"{"ok":true,"route_id":"rt_hn_1","data":{"hits":[{"title":"Swift 6 on macOS","points":312}]}}"#.utf8)
+            }
         } else if method == "POST", target == "/v1/routes/rt_hn_1/call" {
             status = 200
             respBody = Data(#"{"ok":true,"data":{"hits":[{"title":"Apple Intelligence local tools","points":420}]}}"#.utf8)
@@ -240,6 +251,9 @@ struct SelfTestRunner {
             ("generated_tool_registry_matches_node_primitives", testGeneratedToolRegistry),
             ("compactor_omits_binary_images_and_fits_on_device_budget", testCompaction),
             ("client_signs_resolves_grant_and_never_sends_bearer", testClientSignsAndResolvesGrant),
+            ("client_collects_still_working_ask_to_completion", testClientCollectsStillWorkingAsk),
+            ("app_intents_resolves_unfetched_network_route_ids", testAppIntentsResolvesUnfetchedNetworkRoute),
+            ("cli_response_status_detects_ok_false_and_non_null_error", testResponseFailureDetection),
             ("client_refuses_tampered_replies_and_redirects", testClientRefusesTamperedRepliesAndRedirects),
             ("foundation_models_tools_work_end_to_end", testFoundationModelsTools),
             ("live_apple_intelligence_calls_unbrowse_tool_when_available", testLiveAppleIntelligenceIfAvailable),
@@ -390,6 +404,62 @@ struct SelfTestRunner {
         let callWriteOut = ResponseCompactor.compactJSON(try JSONSerialization.data(withJSONObject: callWriteFail), maxChars: 800)
         try assertTrue(callWriteOut.contains("\"possible_commit\":true"), "possible_commit preserved on call: \(callWriteOut)")
         try assertTrue(callWriteOut.contains("\"retry\":\"never\""), "retry preserved on call: \(callWriteOut)")
+
+        // Huge write receipt must still preserve possible_commit and retry under a tight character budget.
+        let hugeReceipt: [String: Any] = [
+            "ok": true,
+            "possible_commit": true,
+            "retry": "never",
+            "data": [
+                "receipt_id": "ord_99999",
+                "items": (0..<30).map { ["line": $0, "summary": String(repeating: "receipt-detail-", count: 25)] },
+            ],
+        ]
+        let tightBudget = 360
+        let tightOut = ResponseCompactor.compactJSON(try JSONSerialization.data(withJSONObject: hugeReceipt), maxChars: tightBudget)
+        try assertTrue(tightOut.count <= tightBudget, "tight write compaction exceeded budget (\(tightOut.count) > \(tightBudget)): \(tightOut)")
+        try assertTrue(tightOut.contains("\"possible_commit\":true"), "possible_commit lost under tight budget: \(tightOut)")
+        try assertTrue(tightOut.contains("\"retry\":\"never\""), "retry lost under tight budget: \(tightOut)")
+    }
+
+    static func testClientCollectsStillWorkingAsk() async throws {
+        let token = "unb_test_still_working_token_1234"
+        let fake = try FakeSignedNode(token: token)
+        defer { fake.stop() }
+        fake.returnStillWorkingOnce = true
+
+        let client = UnbrowseNodeClient(configuration: UnbrowseConfiguration(nodeURL: fake.baseURL, token: token))
+        let data = try await client.doGoal(goal: "slow first learn", url: "https://example.com/slow")
+        let text = String(data: data, encoding: .utf8) ?? ""
+        try assertTrue(text.contains("Collected After Still Working"), "expected collected answer, got: \(text)")
+        let doBodies = fake.seenRequests.filter { $0.target == "/v1/do" }.map(\.body)
+        try assertEqual(doBodies.count, 2, "expected initial /v1/do plus collect /v1/do")
+        try assertTrue(doBodies[1].contains("ask_0123456789abcdef"), "expected collect request with ask ID, got: \(doBodies[1])")
+    }
+
+    static func testAppIntentsResolvesUnfetchedNetworkRoute() async throws {
+        #if canImport(AppIntents)
+        guard #available(macOS 14.0, *) else { return }
+        let token = "unb_test_intents_network_route"
+        let fake = try FakeSignedNode(token: token)
+        defer { fake.stop() }
+
+        let client = UnbrowseNodeClient(configuration: UnbrowseConfiguration(nodeURL: fake.baseURL, token: token))
+        let remoteEntryID = "0x9f3a2b1c4d5e6f708192a3b4c5d6e7f8"
+        let entities = try await UnbrowseRouteEntityQuery.resolveEntities(for: ["rt_hn_1", remoteEntryID], using: client)
+        try assertEqual(entities.count, 2, "both local and unfetched network route IDs must resolve")
+        try assertEqual(entities[0].id, "rt_hn_1")
+        try assertEqual(entities[1].id, remoteEntryID)
+        #endif
+    }
+
+    static func testResponseFailureDetection() async throws {
+        try assertTrue(!UnbrowseResponseStatus.indicatesFailure(Data(#"{"ok":true,"data":{"stories":[]},"error":null,"retry":"as_is"}"#.utf8)))
+        try assertTrue(!UnbrowseResponseStatus.indicatesFailure(Data(#"{"how":"called","result":{"ok":true,"error":null,"data":{}}}"#.utf8)))
+        try assertTrue(UnbrowseResponseStatus.indicatesFailure(Data(#"{"ok":false,"error":"route_failed"}"#.utf8)))
+        try assertTrue(UnbrowseResponseStatus.indicatesFailure(Data(#"{"ok":false}"#.utf8)))
+        try assertTrue(UnbrowseResponseStatus.indicatesFailure(Data(#"{"how":"called","result":{"ok":false,"error":"http 403"}}"#.utf8)))
+        try assertTrue(UnbrowseResponseStatus.indicatesFailure(Data(#"{"error":{"code":"owner_unavailable"}}"#.utf8)))
     }
 
     static func testClientSignsAndResolvesGrant() async throws {

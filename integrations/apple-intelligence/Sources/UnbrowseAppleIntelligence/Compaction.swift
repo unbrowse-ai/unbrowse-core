@@ -33,9 +33,89 @@ public enum ResponseCompactor {
         if let serialized = try? JSONSerialization.data(withJSONObject: tighter, options: [.sortedKeys]),
            let text = String(data: serialized, encoding: .utf8)
         {
+            if text.count <= maxChars {
+                return text
+            }
+            if let dict = tighter as? [String: Any],
+               let bounded = fitDictionaryPreservingEnvelope(dict, maxChars: maxChars)
+            {
+                return bounded
+            }
             return truncate(text, maxChars: maxChars)
         }
         return truncate(String(data: data, encoding: .utf8) ?? "", maxChars: maxChars)
+    }
+
+    /// When a response object still exceeds `maxChars`, reserve space for top-level safety and status
+    /// keys (`possible_commit`, `retry`, `ok`, `error`, `how`, `route_id`, `outcome`, `ask`) so
+    /// sorted-key truncation of `data` can never clip off write-safety warnings.
+    private static func fitDictionaryPreservingEnvelope(_ dict: [String: Any], maxChars: Int) -> String? {
+        guard dict["data"] != nil else { return nil }
+        let priorityKeys = ["ok", "error", "possible_commit", "retry", "how", "route_id", "outcome", "ask"]
+        var shell: [String: Any] = [:]
+        for key in priorityKeys {
+            if let val = dict[key], !(val is NSNull) {
+                shell[key] = val
+            }
+        }
+        guard !shell.isEmpty else { return nil }
+
+        let dataText: String
+        if let rawData = dict["data"],
+           JSONSerialization.isValidJSONObject(rawData),
+           let serialized = try? JSONSerialization.data(withJSONObject: rawData, options: [.sortedKeys]),
+           let str = String(data: serialized, encoding: .utf8)
+        {
+            dataText = str
+        } else if let str = dict["data"] as? String {
+            dataText = str
+        } else {
+            dataText = "\(dict["data"] ?? "")"
+        }
+
+        var probe = shell
+        probe["data"] = ""
+        guard let probeBytes = try? JSONSerialization.data(withJSONObject: probe, options: [.sortedKeys]),
+              let probeStr = String(data: probeBytes, encoding: .utf8)
+        else {
+            return nil
+        }
+
+        // Account for JSON escaping overhead conservatively when slicing `data` into the remaining budget.
+        let remaining = maxChars - probeStr.count
+        if remaining > 48 {
+            var candidateBudget = remaining
+            for _ in 0..<4 {
+                shell["data"] = truncate(dataText, maxChars: candidateBudget)
+                if let out = try? JSONSerialization.data(withJSONObject: shell, options: [.sortedKeys]),
+                   let str = String(data: out, encoding: .utf8)
+                {
+                    if str.count <= maxChars {
+                        return str
+                    }
+                    let excess = str.count - maxChars
+                    candidateBudget = max(0, candidateBudget - excess - 8)
+                    if candidateBudget <= 40 { break }
+                } else {
+                    break
+                }
+            }
+        }
+
+        shell["data"] = "[truncated]"
+        if let out = try? JSONSerialization.data(withJSONObject: shell, options: [.sortedKeys]),
+           let str = String(data: out, encoding: .utf8),
+           str.count <= maxChars
+        {
+            return str
+        }
+        shell.removeValue(forKey: "data")
+        if let out = try? JSONSerialization.data(withJSONObject: shell, options: [.sortedKeys]),
+           let str = String(data: out, encoding: .utf8)
+        {
+            return str
+        }
+        return nil
     }
 
     /// Unwrap verbose node envelopes (`{how, route, result: {ok, data, ...}}`) so the on-device

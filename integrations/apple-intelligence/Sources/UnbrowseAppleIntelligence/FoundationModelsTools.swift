@@ -61,6 +61,7 @@ public struct UnbrowseDoTool: Tool {
         properties: [
             stringProp("goal", description: "What data or action you want from the website, in plain words."),
             stringProp("url", description: "Optional full https:// URL of a page that performs the goal.", optional: true),
+            stringProp("ask", description: "Optional ask ID from a still_working reply to collect its finished answer.", optional: true),
         ]
     )
 
@@ -79,11 +80,12 @@ public struct UnbrowseDoTool: Tool {
     }
 
     public func call(arguments: GeneratedContent) async throws -> String {
-        let goal = try arguments.value(String.self, forProperty: "goal")
+        let goal = (try? arguments.value(String.self, forProperty: "goal")) ?? ""
         let modelURL = (try? arguments.value(String?.self, forProperty: "url")) ?? nil
+        let ask = (try? arguments.value(String?.self, forProperty: "ask")) ?? nil
         let effectiveURL = (modelURL?.isEmpty == false) ? modelURL : defaultURL
         return try await runToolCall(maxChars: maxChars) {
-            try await client.doGoal(goal: goal, url: effectiveURL)
+            try await client.doGoal(goal: goal, url: effectiveURL, ask: ask)
         }
     }
 }

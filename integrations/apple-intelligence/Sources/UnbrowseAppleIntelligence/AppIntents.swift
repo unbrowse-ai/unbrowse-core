@@ -39,16 +39,24 @@ public struct UnbrowseRouteEntityQuery: EntityStringQuery {
     public init() {}
 
     public func entities(for identifiers: [String]) async throws -> [UnbrowseRouteEntity] {
-        let client = UnbrowseNodeClient()
+        try await Self.resolveEntities(for: identifiers, using: UnbrowseNodeClient())
+    }
+
+    public static func resolveEntities(
+        for identifiers: [String],
+        using client: UnbrowseNodeClient
+    ) async throws -> [UnbrowseRouteEntity] {
         let local = (try? await client.searchRoutes(query: "")) ?? []
         var byID = Dictionary(uniqueKeysWithValues: local.map { ($0.id, UnbrowseRouteEntity(summary: $0)) })
         var resolved: [UnbrowseRouteEntity] = []
-        for id in identifiers {
+        for rawID in identifiers {
+            let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else { continue }
             if let hit = byID[id] {
                 resolved.append(hit)
                 continue
             }
-            // Fall back to search by id or route inspect so saved network routes also resolve.
+            // Fall back to search by id or route inspect so saved routes with metadata resolve cleanly.
             if let searched = try? await client.searchRoutes(query: id),
                let match = searched.first(where: { $0.id == id })
             {
@@ -76,7 +84,24 @@ public struct UnbrowseRouteEntityQuery: EntityStringQuery {
                 let entity = UnbrowseRouteEntity(summary: summary)
                 byID[id] = entity
                 resolved.append(entity)
+                continue
             }
+            // An unfetched network route saved in a Shortcut is keyed by its entry ID and is neither
+            // stored locally nor indexed by ID in search/inspect. Preserve its ID as a placeholder
+            // entity so Shortcuts still reaches UnbrowseCallIntent.perform() and fetches it on call.
+            let label = id.count > 16 ? "\(id.prefix(12))…" : id
+            let fallback = UnbrowseRouteSummary(
+                id: id,
+                site: "network",
+                title: "Unbrowse Route \(label)",
+                description: "Network route \(id)",
+                method: "POST",
+                path: "",
+                remote: true
+            )
+            let entity = UnbrowseRouteEntity(summary: fallback)
+            byID[id] = entity
+            resolved.append(entity)
         }
         return resolved
     }

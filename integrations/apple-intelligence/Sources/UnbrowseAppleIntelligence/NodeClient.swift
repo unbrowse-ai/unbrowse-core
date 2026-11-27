@@ -158,20 +158,61 @@ public final class UnbrowseNodeClient: Sendable {
         self.configuration = configuration
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 120
-        config.timeoutIntervalForResource = 180
+        config.timeoutIntervalForResource = 360
         self.session = URLSession(configuration: config, delegate: noRedirectDelegate, delegateQueue: nil)
     }
 
     /// Runs `POST /v1/do` (`unbrowse_do`).
-    public func doGoal(goal: String, url: String? = nil, inputs: [String: Any]? = nil) async throws -> Data {
-        var payload: [String: Any] = ["goal": goal]
-        if let url, !url.isEmpty {
-            payload["url"] = url
+    /// When `waitMs` is nil and the node answers `still_working` (slow first-time learn > 45 s),
+    /// automatically collects the finished result using the returned `ask` ID until completion or `maxCollectWait`.
+    public func doGoal(
+        goal: String,
+        url: String? = nil,
+        inputs: [String: Any]? = nil,
+        waitMs: Int? = nil,
+        ask: String? = nil,
+        maxCollectWait: TimeInterval = 300
+    ) async throws -> Data {
+        var payload: [String: Any] = [:]
+        if let ask, !ask.isEmpty {
+            payload["ask"] = ask
+        } else {
+            payload["goal"] = goal
+            if let url, !url.isEmpty {
+                payload["url"] = url
+            }
+            if let inputs, !inputs.isEmpty {
+                payload["inputs"] = inputs
+            }
         }
-        if let inputs, !inputs.isEmpty {
-            payload["inputs"] = inputs
+        if let waitMs {
+            payload["wait_ms"] = waitMs
         }
-        return try await request(method: "POST", path: "/v1/do", body: payload)
+        var response = try await request(method: "POST", path: "/v1/do", body: payload)
+        guard waitMs == nil else {
+            return response
+        }
+
+        let deadline = Date().addingTimeInterval(maxCollectWait)
+        while Date() < deadline, let pendingAsk = Self.pendingAskID(in: response) {
+            response = try await request(method: "POST", path: "/v1/do", body: ["ask": pendingAsk])
+        }
+        return response
+    }
+
+    private static func pendingAskID(in data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let outcome = obj["outcome"] as? String
+        let how = obj["how"] as? String
+        guard outcome == "still_working" || how == "working" else {
+            return nil
+        }
+        guard let ask = obj["ask"] as? String, !ask.isEmpty else {
+            return nil
+        }
+        return ask
     }
 
     /// Runs `GET /v1/routes?q=` (`unbrowse_search`).
@@ -357,5 +398,31 @@ public final class UnbrowseNodeClient: Sendable {
         }
         let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (text?.isEmpty == false) ? text : nil
+    }
+}
+
+/// Checks whether a 200 OK JSON body from the local Unbrowse node represents a failed call or goal
+/// (e.g. `ok: false` or a non-null `error`, either at top level or inside `result`).
+/// Matches `unb`'s failure check (`unbrowse-node/app/src/bin/unb.rs`: `"error": null` is not a failure).
+public enum UnbrowseResponseStatus {
+    public static func indicatesFailure(_ data: Data) -> Bool {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        if let ok = obj["ok"] as? Bool, !ok {
+            return true
+        }
+        if let err = obj["error"], !(err is NSNull) {
+            return true
+        }
+        if let result = obj["result"] as? [String: Any] {
+            if let ok = result["ok"] as? Bool, !ok {
+                return true
+            }
+            if let err = result["error"], !(err is NSNull) {
+                return true
+            }
+        }
+        return false
     }
 }
