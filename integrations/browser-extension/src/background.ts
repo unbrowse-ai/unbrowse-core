@@ -72,7 +72,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
   try {
     if (info.menuItemId === MENU_LEARN) {
-      await client.walkPage(pageUrl, `Read ${host}`);
+      await client.doGoal(`Read ${host}`, pageUrl);
       if (tab?.id) await updateBadgeForTab(tab.id, pageUrl);
     } else if (info.menuItemId === MENU_SHARE_SESSION) {
       await client.importSession(host);
@@ -145,9 +145,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return;
     }
     if (msg?.type === "LEARN_PAGE") {
-      const result = msg.goal
-        ? await client.doGoal(msg.goal, msg.url)
-        : await client.walkPage(msg.url);
+      const host = hostFromUrl(msg.url) || "this site";
+      const goal = typeof msg.goal === "string" && msg.goal.trim() ? msg.goal.trim() : `Read ${host}`;
+      const result = await client.doGoal(goal, msg.url);
       sendResponse({ ok: true, result });
       return;
     }

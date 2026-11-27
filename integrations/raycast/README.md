@@ -31,6 +31,18 @@ Raycast automatically imports the extension in development mode. To create a pro
 npm run build
 ```
 
+## Install into Nanolight (macOS)
+
+If you use [Nanolight](https://nanolight.dev) (which loads Raycast extensions from `~/Library/Application Support/Nanolight/extensions/`), bundle and install Unbrowse directly with one command:
+
+```sh
+cd integrations/raycast
+npm install
+npm run install:nanolight
+```
+
+Then restart Nanolight (or reload extensions) — **Ask Unbrowse**, **Search Unbrowse Routes**, **Walk & Learn Site**, **Manage Site Sessions**, and **Unbrowse Node Status** appear immediately.
+
 ## Testing
 
 Zero-dependency Node 22+ unit tests (Keccak-256 + HMAC Rust vector parity, `~/.unbrowse` auto-discovery, `+` query encoding, `still_working` ask collection, write-route detection, session import/forget, redirect & tampered-reply refusal):

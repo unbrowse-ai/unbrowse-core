@@ -48,15 +48,24 @@ function Popup() {
     setBusy(true);
     setStatusMsg("Learning route from current page…");
     setOutput("");
-    const resp = await sendMsg<{ ok: boolean; result?: unknown; error?: string }>({
+    const resp = await sendMsg<{ ok: boolean; result?: Record<string, unknown>; error?: string }>({
       type: "LEARN_PAGE",
       url: state.url,
       goal: goal.trim() || undefined,
     });
     setBusy(false);
     if (resp?.ok) {
-      setStatusMsg("Route learned.");
-      setOutput(JSON.stringify(resp.result, null, 2).slice(0, 2000));
+      const res = resp.result ?? {};
+      const errMsg = typeof res.error === "string" && res.error ? res.error : null;
+      const savedId = typeof res.route_id === "string" && res.route_id ? res.route_id : null;
+      if (res.ok === false || errMsg) {
+        setStatusMsg(errMsg || "Learn did not save a route.");
+      } else if (savedId) {
+        setStatusMsg(`Learned route ${savedId}.`);
+      } else {
+        setStatusMsg("Finished goal (check output below).");
+      }
+      setOutput(JSON.stringify(res, null, 2).slice(0, 2000));
       await refresh();
     } else {
       setStatusMsg(resp?.error || "Failed to learn page.");
@@ -204,7 +213,7 @@ function Popup() {
             <div style={{ flex: 1 }}>
               <div style={styles.cardTitle}>{state?.host || "Current tab"}</div>
               <div style={styles.cardMeta}>
-                Browser holds {state?.browserCookieCount ?? 0} cookies · Node holds{" "}
+                This browser: {state?.browserCookieCount ?? 0} cookies · Node:{" "}
                 {currentSession ? `${currentSession.cookies} cookies` : "no session"}
               </div>
             </div>
@@ -213,12 +222,21 @@ function Popup() {
               disabled={busy || !state?.host || !config.ownerToken}
               style={styles.primaryBtn}
             >
-              Share
+              Import
             </button>
           </div>
+          {typeof navigator !== "undefined" &&
+            (/Firefox\//i.test(navigator.userAgent) ||
+              (/Safari\//i.test(navigator.userAgent) && !/Chrome|Chromium|Edg\//i.test(navigator.userAgent))) && (
+              <div style={styles.notice}>
+                Note: <code>import_session</code> checks installed Chromium browsers first, then Firefox and Safari. If
+                you are signed into <b>{state?.host || "this site"}</b> in Chrome/Chromium with another account, the
+                node will import that Chromium session instead of this browser&apos;s tab.
+              </div>
+            )}
           <div style={styles.muted}>
-            Session sharing calls <code>POST /owner/import_session</code> on your local node. Cookies stay on your
-            machine and are never sent to any cloud server.
+            Calls <code>POST /owner/import_session</code> on your local node to import this site&apos;s cookies from
+            your local browser stores (Chromium first, then Firefox and Safari). Cookies stay on your machine.
           </div>
 
           {state?.sessions.length ? (

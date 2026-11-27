@@ -65,9 +65,12 @@ public final class UnbrowseOwnerClient: Sendable {
         try await command("save_settings", args: ["settings": settings])
     }
 
+    /// Updates `max_fetch_usdc` inside `/owner/save_settings` (matching `Settings::max_fetch_usdc`).
     @discardableResult
     public func setMaxFetch(usdc: Double) async throws -> Data {
-        try await command("set_max_fetch", args: ["usdc": usdc])
+        var current = try await settings()
+        current["max_fetch_usdc"] = max(0, usdc)
+        return try await saveSettings(current)
     }
 
     @discardableResult

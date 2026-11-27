@@ -27,19 +27,26 @@ export const confirmation: Tool.Confirmation<Input> = async (input) => {
   const { client } = createNodeClient();
   const displayInputs = input.inputsJson?.trim() || "{}";
   try {
-    const inspected = await client.inspectRoute(input.routeId);
+    const [listed, inspected] = await Promise.all([
+      client.searchRoutes("").catch(() => []),
+      client.inspectRoute(input.routeId),
+    ]);
+    const listMatch = listed.find((r) => r.id === input.routeId);
     const alsoSends =
       inspected.raw.also_sends ?? (inspected.raw.route as Record<string, unknown> | undefined)?.also_sends;
-    const hasSideEffects = inspected.write || (Array.isArray(alsoSends) && alsoSends.length > 0);
+    const hasSideEffects =
+      Boolean(listMatch?.write) || inspected.write || (Array.isArray(alsoSends) && alsoSends.length > 0);
     if (!hasSideEffects) {
       return undefined;
     }
+    const site = inspected.site || listMatch?.site || "";
+    const what = inspected.what || listMatch?.what || input.routeId;
     return {
       style: Action.Style.Destructive,
-      message: `Run write route "${inspected.what}" on ${inspected.site || input.routeId}?`,
+      message: `Run write route "${what}" on ${site || input.routeId}?`,
       info: [
         { name: "Route ID", value: input.routeId },
-        ...(inspected.site ? [{ name: "Site", value: inspected.site }] : []),
+        ...(site ? [{ name: "Site", value: site }] : []),
         { name: "Inputs", value: displayInputs },
       ],
     };
