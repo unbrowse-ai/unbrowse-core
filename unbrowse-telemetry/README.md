@@ -177,6 +177,8 @@ installs in, and label every row `who`: `real` or `ours`. The site's `/admin` re
 and our testing beside them (UNB-315): installs active, new, calling and getting a first good call by day and week;
 weekly cohorts and who called again 1, 2 and 4 weeks on; each version's installs, calls, ok calls, call times and
 error classes; each tool and error class by week; and the hero test's arms by week.
+`period?days=7|30|90` is the range against the same number of days before it (`period` current or previous, with
+`who`): installs active, new, calling and getting a first good call, calls and ok calls.
 
 `install` is the one question that takes a value: `GET /v1/stats/install?id=<install id>` (32 hex, checked, then bound
 as a value, never written into the SQL) answers one install's first and last seen hour, first source tag, first tool
