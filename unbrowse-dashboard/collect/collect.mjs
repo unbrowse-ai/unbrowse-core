@@ -10,12 +10,12 @@
 // Markers: DASHBOARD_POST_OK run=… metrics=… sites=…   DASHBOARD_BACKFILL_OK runs=… posted=… metrics=… failed=0
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { checkRecord } from "../src/lib/record.mjs";
 import { sign } from "../src/lib/sign.mjs";
-import { ARTIFACTS, WORKFLOWS, metricsFrom } from "./parse.mjs";
+import { ARTIFACTS, WORKFLOWS, metricsFrom, resultCostLine } from "./parse.mjs";
 
 const REPO = process.env.GITHUB_REPOSITORY || "unbrowse-ai/unbrowse-core";
 const TRUSTED_EVENTS = new Set(["push", "schedule", "workflow_dispatch"]);
@@ -34,14 +34,42 @@ function args(argv) {
 const gh = (...a) => execFileSync("gh", a, { encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] });
 const ghJson = (path) => JSON.parse(gh("api", path));
 
-function readTree(dir, prefix) {
+// Each line of a file, read a piece at a time so a file of any size never sits in memory whole.
+function eachLine(path, fn) {
+  const fd = openSync(path, "r");
+  try {
+    const buf = Buffer.alloc(1 << 20);
+    let rest = Buffer.alloc(0);
+    for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0; ) {
+      const chunk = rest.length ? Buffer.concat([rest, buf.subarray(0, n)]) : buf.subarray(0, n);
+      let start = 0;
+      for (let i; (i = chunk.indexOf(10, start)) !== -1; start = i + 1) fn(chunk.toString("utf8", start, i));
+      rest = Buffer.from(chunk.subarray(start));
+    }
+    if (rest.length) fn(rest.toString("utf8"));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// An artifact's files that hold numbers, as text. A results.jsonl is kept as its cost lines alone, whatever its size
+// (a full run of the top 1,000 sites writes one past 8 MiB); anything else past 8 MiB is left out.
+export function readTree(dir, prefix) {
   const files = {};
   const walk = (d) => {
     for (const name of readdirSync(d)) {
       const p = join(d, name);
       const st = statSync(p);
+      const key = `${prefix}/${relative(dir, p)}`;
       if (st.isDirectory()) walk(p);
-      else if (/\.(md|json|jsonl)$/.test(name) && st.size < 8 << 20) files[`${prefix}/${relative(dir, p)}`] = readFileSync(p, "utf8");
+      else if (name === "results.jsonl") {
+        const kept = [];
+        eachLine(p, (line) => {
+          const slim = resultCostLine(line);
+          if (slim) kept.push(slim);
+        });
+        files[key] = kept.join("\n");
+      } else if (/\.(md|json|jsonl)$/.test(name) && st.size < 8 << 20) files[key] = readFileSync(p, "utf8");
     }
   };
   walk(dir);

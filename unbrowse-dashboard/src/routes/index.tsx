@@ -7,6 +7,7 @@ import { useState } from "react";
 import { Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { isBranch } from "~/lib/api.mjs";
 import { listRuns } from "~/lib/db.mjs";
+import { TOP1K_COUNTS } from "~/lib/record.mjs";
 
 const REPO = "https://github.com/unbrowse-ai/unbrowse-core";
 const BRANCHES = ["staging", "main", "all"];
@@ -43,6 +44,17 @@ const C = {
   failed: "#f08c00",
   unknown: "#dee2e6",
   line: "#364fc7",
+};
+const COUNT_COLOR: Record<string, string> = {
+  right: C.right,
+  wrong: C.wrong,
+  aside: C.aside,
+  error: C.failed,
+  fail: C.unknown,
+  unfinished: "#fab005",
+  browsed: "#74c0fc",
+  infra: "#868e96",
+  notrun: "#495057",
 };
 const WF_COLOR: Record<string, string> = { CI: "#364fc7", Coverage: "#0ca678", QA: "#ae3ec9", "Gate bank": "#f76707", "Gate 1k": "#e8590c" };
 
@@ -185,13 +197,15 @@ function Dashboard() {
   const week = Date.now() - 7 * 86400_000;
   const weekCost = costed.filter((r) => Date.parse(r.finished_at) >= week).reduce((s, r) => s + r.metrics.cost_usd, 0);
 
-  const bench = (p: "slice" | "full" | "top1k"): Series[] => [
+  const bench = (p: "slice" | "full"): Series[] => [
     { key: `${p}_right`, name: "right", color: C.right },
     { key: `${p}_wrong`, name: "wrong", color: C.wrong },
     { key: `${p}_aside`, name: "set aside", color: C.aside },
     { key: `${p}_error`, name: "error", color: C.failed },
     { key: `${p}_fail`, name: "honest fail", color: C.unknown },
   ];
+  // Every category the top 1,000 sites' verdict counts, so a bar is as tall as the run's tasks.
+  const top1kSeries: Series[] = TOP1K_COUNTS.map((c) => ({ key: `top1k_${c.key}`, name: c.key === "wrong" ? "wrong" : c.label, color: COUNT_COLOR[c.key] }));
   const score = (r: Run | undefined, p: string) => (r ? `${m(r, `${p}_right`)}/${m(r, `${p}_tasks`)}` : undefined);
   const workflows = Object.keys(WF_COLOR).filter((w) => runs.some((r) => r.workflow === w && r.wall_s != null));
   const wall = runs.filter((r) => r.wall_s != null).map((r) => ({ run_id: r.run_id, label: when(r.finished_at), [r.workflow]: Math.max(1, Math.round((r.wall_s as number) / 60)) }));
@@ -219,7 +233,7 @@ function Dashboard() {
             <Stacked runs={full} series={bench("full")} />
           </Panel>
           <Panel title="Top 1,000 sites" empty={!top1k.length} value={score(last(top1k), "top1k")}>
-            <Stacked runs={top1k} series={bench("top1k")} />
+            <Stacked runs={top1k} series={top1kSeries} />
           </Panel>
           <Panel title="Agent QA" empty={!qa.length} value={last(qa) && `${m(last(qa), "qa_checks_pass")}/${m(last(qa), "qa_checks_total")}`}>
             <Stacked

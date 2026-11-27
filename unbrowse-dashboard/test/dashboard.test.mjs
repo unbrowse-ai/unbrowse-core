@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { recordFromRun } from "../collect/collect.mjs";
+import { readTree, recordFromRun } from "../collect/collect.mjs";
 import { ARTIFACTS, WORKFLOWS, metricsFrom, parseCoverage, parseQa, parseResultsCost, parseVerdict } from "../collect/parse.mjs";
 import { handleApi } from "../src/lib/api.mjs";
-import { checkRecord } from "../src/lib/record.mjs";
+import { TOP1K_COUNTS, checkRecord } from "../src/lib/record.mjs";
 import { sign, verify } from "../src/lib/sign.mjs";
 import { fakeD1 } from "./d1.mjs";
 
@@ -47,7 +49,7 @@ test("the live-site bank is not collected, and the top 1,000 sites' gate is", ()
   const page = readFileSync(new URL("../src/routes/index.tsx", import.meta.url), "utf8");
   for (const gone of ["30 hard sites", "Live-site bank", '"Bank"', "hard_wrong", "bank_total"]) assert.ok(!page.includes(gone), gone);
   const top = metricsFrom("Gate bank", { "gate-1k-abc/verdict.md": fx("top1k-verdict.md"), "gate-1k-abc/results.jsonl": fx("slice-results.jsonl.txt") });
-  assert.deepEqual(top.metrics, { top1k_right: 1210, top1k_aside: 301, top1k_wrong: 40, top1k_fail: 352, top1k_error: 0, top1k_tasks: 2000, cost_usd: 0.2782 });
+  assert.deepEqual(top.metrics, { top1k_right: 1210, top1k_aside: 301, top1k_wrong: 40, top1k_fail: 352, top1k_error: 0, top1k_unfinished: 12, top1k_browsed: 85, top1k_infra: 0, top1k_notrun: 0, top1k_tasks: 2000, cost_usd: 0.2782 });
   assert.ok(page.includes('has("top1k_tasks")'));
   const rec = recordFromRun({ ...run, id: 3, name: "Gate bank" }, { "gate-1k-abc/verdict.md": fx("top1k-verdict.md") });
   assert.equal(rec.metrics.top1k_right, 1210);
@@ -58,6 +60,45 @@ test("the live-site bank is not collected, and the top 1,000 sites' gate is", ()
   assert.equal(release.metrics.top1k_right, 1210);
   assert.equal(checkRecord(release).error, undefined);
   assert.ok(page.includes('r.workflow === "Gate 1k"'), "the panel reads Gate 1k's runs too");
+});
+
+// A full run of the top 1,000 sites writes one results.jsonl for all 2,000 tasks, answers and tool traces included,
+// and that file runs past 8 MiB. Its spend is still the run's spend: reading it must not depend on its size.
+test("a run's cost is read from a results file however large it is", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dash-test-"));
+  try {
+    const trace = "x".repeat(4200);
+    const row = (i) => JSON.stringify({ id: `t${i}`, answer: trace, meta: { total_cost_usd: 0.01 }, judge_meta: { total_cost_usd: 0.002 } });
+    const p = join(dir, "results.jsonl");
+    writeFileSync(p, Array.from({ length: 2000 }, (_, i) => row(i)).join("\n") + "\n");
+    assert.ok(statSync(p).size > 8 << 20, "the fixture is past 8 MiB");
+    writeFileSync(join(dir, "verdict.md"), fx("top1k-verdict.md"));
+    const files = readTree(dir, "gate-1k-abc");
+    const { metrics } = metricsFrom("Gate 1k", files);
+    assert.equal(metrics.cost_usd, 24, "2,000 tasks at $0.012 each");
+    assert.equal(metrics.top1k_right, 1210);
+    assert.ok(files["gate-1k-abc/results.jsonl"].length < 1 << 20, "only what the cost needs is kept in memory");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The top 1,000 sites' verdict counts every task under one category, and its chart stacks every one: a bar is as tall
+// as the run's tasks, so a task unfinished, answered warm through the browser, lost to infrastructure or not run shows
+// instead of disappearing.
+test("the top 1,000 sites' categories add up to its tasks, and the chart stacks each", () => {
+  const v = parseVerdict(fx("top1k-verdict.md"), TOP1K_COUNTS);
+  assert.equal(TOP1K_COUNTS.reduce((s, c) => s + (v[c.key] ?? 0), 0), v.tasks);
+  // The categories are promotion_gate.py's, in its order, then the tasks with no result.
+  const gate = readFileSync(new URL("../../.github/scripts/promotion_gate.py", import.meta.url), "utf8");
+  const counted = gate.match(/^COUNTED_IN_ORDER = \(([^)]*)\)/m)[1].match(/"([a-z_]+)"/g).map((w) => w.slice(1, -1).replaceAll("_", " "));
+  assert.deepEqual(TOP1K_COUNTS.map((c) => c.label), [...counted, "not run"]);
+  const rec = recordFromRun({ ...run, id: 5, name: "Gate 1k" }, { "gate-1k-abc/verdict.md": fx("top1k-verdict.md") });
+  assert.equal(checkRecord(rec).error, undefined);
+  assert.equal(rec.metrics.top1k_unfinished, 12);
+  assert.equal(rec.metrics.top1k_browsed, 85);
+  const page = readFileSync(new URL("../src/routes/index.tsx", import.meta.url), "utf8");
+  assert.ok(page.includes("TOP1K_COUNTS.map") && page.includes("series={top1kSeries}"), "the top 1,000 chart stacks every category");
 });
 
 test("a workflow's artifacts become metrics under the right scope", () => {
