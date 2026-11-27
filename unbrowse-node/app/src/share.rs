@@ -659,6 +659,13 @@ async fn release_within(node: &Node, from: PeerId, content_id: &str, payment: &[
     if whose == Whose::Own && !ours.contains(&e.contributor) {
         return Err("the entry is another contributor's".into());
     }
+    let local_body = if ours.contains(&e.contributor) {
+        let body = serde_json::from_slice(&bytes).map_err(|_| "this node doesn't serve that body")?;
+        crate::vault::check_route_sharing(node.keys.as_ref(), &body, &[]).map_err(|_| "this node doesn't serve that body")?;
+        Some(body)
+    } else {
+        None
+    };
     network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units, seen, &head).await?;
     #[cfg(test)]
     {
@@ -674,9 +681,8 @@ async fn release_within(node: &Node, from: PeerId, content_id: &str, payment: &[
     // give can carry the release past the voucher's closing epoch after it was judged open.
     // -- last chain read --
     network::still_open_now(&node.chain, v.epoch, &head).await?;
-    if ours.contains(&e.contributor) {
-        let body = serde_json::from_slice(&bytes).map_err(|_| "this node doesn't serve that body")?;
-        crate::vault::check_route_sharing(node.keys.as_ref(), &body, &[]).map_err(|_| "this node doesn't serve that body")?;
+    if let Some(body) = local_body.as_ref() {
+        crate::vault::check_route_sharing(node.keys.as_ref(), body, &[]).map_err(|_| "this node doesn't serve that body")?;
     }
     // The line's place in the books, reserved before the body goes out (R7-CHAIN-1): refused, nothing is released.
     // Old notes go only by a witnessed epoch (R7-CHAIN-2), read with the voucher just now (`verify_body_voucher`).
