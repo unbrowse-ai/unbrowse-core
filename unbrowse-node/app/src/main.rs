@@ -1,3 +1,25 @@
+//! The Unbrowse local node (`unbrowse-node`), listening on `127.0.0.1:7788`.
+//!
+//! One process turns websites into reusable HTTP routes, protects secrets locally,
+//! connects to the peer-to-peer route index, and settles USDC fees on Arc:
+//!
+//! - **Agent API (`api/`, `apischema.rs`, `connect.rs`):** HTTP (`/v1/*`) and MCP (`/mcp`)
+//!   endpoints authenticated by capped, HMAC-signed agent keys (`agents.rs`).
+//! - **Owner API (`commands.rs`, `owner_dialog.rs`, `hands.rs`):** `/owner/*` control plane
+//!   used by the native Zig window, including live browser handoff and checkout approvals.
+//! - **Learning & execution (`learn.rs`, `run.rs`, `browse.rs`, `browsers.rs`, `solver.rs`):**
+//!   Links `unbrowse-browser` and `unbrowse-learn` in-process (`mint -> walk -> trace -> route -> call`)
+//!   with automatic browser fallback and relearning when sites drift.
+//! - **Vault & local state (`vault.rs`, `import.rs`, `passkey.rs`, `checkout.rs`, `store.rs`):**
+//!   OS-keystore root key, symbolic `vault:` login/card references, per-host cookie jars,
+//!   and website passkeys that never leave the machine.
+//! - **Sharing & peer index (`recipe.rs`, `listing.rs`, `autolist.rs`, `share.rs`, `peers.rs`, `rank/`):**
+//!   Compiles credential-free recipes, publishes signed listings to the site-keyed Kademlia DHT,
+//!   and ranks competing entries by verified staked collateral (`S = sqrt(Q * M)`).
+//! - **Settlement & route staking (`chain/`, `arc.rs`, `erc8004.rs`, `autobounty.rs`, `earnings.rs`, `watchtower.rs`):**
+//!   Manages ERC-8004 identity, USDC deposits, off-chain EIP-712 vouchers, batched claims (65/30/5 split),
+//!   route staking, and limit-order bounties.
+
 #[macro_use]
 mod antithesis;
 mod agents;
@@ -10,6 +32,7 @@ mod connect;
 #[allow(dead_code)]
 mod legacy;
 mod signed_client;
+mod redeem;
 mod solver;
 mod applinks;
 mod arc;
@@ -319,6 +342,8 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
     // Keeping card security codes changes only through `keep_card_codes`, which asks the owner before it goes on and
     // forgets every code as it goes off: a save from a stale read turns it neither way.
     settings.keep_card_codes = kept.keep_card_codes;
+    // A chain the window moves is the owner's pick; a save from a window that doesn't know the field keeps the choice.
+    settings.chain_chosen = kept.chain_chosen || settings.chain != kept.chain;
     store::check_max_fetch(settings.max_fetch_usdc)?;
     if settings.coin_dev_buy_bps > 10_000 {
         return Err("the listing's first buy is a share of the wallet's UNB, in basis points: 0 (none) to 10,000 (all of it)".into());
@@ -1163,6 +1188,14 @@ fn main() {
                     link::note_joined(&me.address);
                 }
                 link::tell(&n, "node_started");
+                // A node on a network nobody picked is offered this build's, on the owner's yes alone (UNB-99). Its
+                // own task: the dialog waits on the owner.
+                let offer = n.clone();
+                tokio::spawn(async move {
+                    if chain::offer_on_start(build_config::default_chain(), std::env::var("UNBROWSE_CHAIN").ok(), offer.key().ok()).await {
+                        let _ = update::restart(&offer);
+                    }
+                });
                 // The first agent key, made by the node itself so agents connect with no key for the owner to make
                 // (`unb connect`); local, no chain write. Then its grants kept current, hourly.
                 if let Ok(keys) = n.key() {

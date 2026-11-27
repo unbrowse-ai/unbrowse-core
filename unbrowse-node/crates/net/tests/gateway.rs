@@ -193,11 +193,12 @@ async fn a_link_to_an_address_where_no_gateway_listens_is_down_not_dialling_for_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_never_trusts_a_peer_that_is_not_the_gateway_it_was_given() {
     let gateway = Gateway::start(Keypair::generate_ed25519(), 0).await;
-    // The link is told another peer ID for this address: noise checks the peer it dials, so it never connects.
+    // The dialler rejects the unexpected peer ID. The listening peer may briefly see an inbound connection
+    // while the dialler is closing it, so the rejection must be checked on the link itself.
     let someone_else = PeerId::random();
     let link = Link::start(Keypair::generate_ed25519(), someone_else, gateway.address(), Arc::new(Door::default()), "unbrowse-node-link".into()).unwrap();
-    state_is(&link, |s| matches!(s, LinkState::Down(_)), "Down").await;
-    assert!(gateway.connected.borrow().is_empty(), "the gateway was never reached under a peer ID it doesn't have");
+    let LinkState::Down(why) = state_is(&link, |s| matches!(s, LinkState::Down(_)), "Down").await else { unreachable!() };
+    assert!(why.starts_with(&format!("Dial error: Unexpected peer ID {} ", gateway.peer)), "the dialler should reject the gateway's actual peer ID: {why}");
 }
 
 #[derive(Default)]
