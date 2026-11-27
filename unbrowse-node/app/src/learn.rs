@@ -1064,8 +1064,10 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
     // The calls that answer the page with data: an ack (`{}`), a beacon or a call reporting the page itself (its
     // address, and what the address holds, carried along) isn't the page asking its backend for what it was asked.
     let candidates: Vec<&Exchange> = trace.exchanges.iter().filter(|e| is_candidate(e, &site)).collect();
-    // When a data call names the page's own record, infer that route's path values from the record requests.
-    // A neighbouring call may ask for the page's section to choose a banner without making it a caller input.
+    let answering: Vec<&Exchange> = candidates.iter().copied().filter(|e| !reports_the_page(&e.url, e.request_body.as_deref(), &address)).collect();
+    // When a data call names the page's own record, infer handed-on path values from the record requests so a
+    // neighbouring banner/section call does not turn the section into a caller input; `said_back` still inspects
+    // all answering calls so prerequisite lookup calls keep their echoed path inputs.
     let records: Vec<&Exchange> = segs.iter().rfind(|part| !part.is_empty()).filter(|_| wants_one(goal)).map(|slug| {
         candidates.iter().copied().filter(|e| {
             !e.is_main_document()
@@ -1073,11 +1075,7 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
                 && answers_own_slug(e, slug)
         }).collect()
     }).unwrap_or_default();
-    let answering = if records.is_empty() {
-        candidates.into_iter().filter(|e| !reports_the_page(&e.url, e.request_body.as_deref(), &address)).collect()
-    } else {
-        records
-    };
+    let handoff = if records.is_empty() { &answering } else { &records };
     // A piece written the way a form writes (`coffee+shops`) is what was asked, spaces and all, where a call the page
     // made sends it so (`q=coffee shops`): the caller's value is the spaced one, which the call sends.
     let sent_as_a_value = |v: &str| {
@@ -1133,7 +1131,7 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
         }
     }
     let handed_on = |piece: &str| {
-        answering.iter().any(|e| {
+        handoff.iter().any(|e| {
             unbrowse_learn::slots::slots(e)
                 .iter()
                 .any(|s| !matches!(s.loc, unbrowse_learn::Loc::Path(_) | unbrowse_learn::Loc::Header(_)) && holds_as_a_value(&s.value, piece))
@@ -3930,13 +3928,17 @@ fn model_stands(model: Option<usize>, top: Option<(f64, usize)>, score_of: impl 
     model.is_some_and(|i| top.is_none_or(|(best, at)| at == i || score_of(i).is_some_and(|s| s + 1.0 >= best)))
 }
 
-/// An article call sends its slug as a field of its own and answers with the slug's words in the title.
+/// An article call sends its slug as a field of its own and answers with a title-sized leaf whose words are almost all the slug's.
 fn answers_own_slug(e: &Exchange, value: &str) -> bool {
     value.split('-').filter(|word| word.chars().count() >= 3).take(3).count() == 3
         && sends_as_its_own(e, value)
         && e.own_json().is_some_and(|answer| {
             unbrowse_learn::slots::json_leaves(&answer).iter().any(|(_, text)| {
-                text.contains(char::is_whitespace) && unbrowse_learn::page::says_most_of(text, value)
+                let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3).collect();
+                text.contains(char::is_whitespace)
+                    && !words.is_empty()
+                    && unbrowse_learn::page::says_most_of(text, value)
+                    && words.iter().filter(|w| unbrowse_learn::trace::carries_whole(value, w)).count() * 5 >= words.len() * 4
             })
         })
 }
@@ -3972,15 +3974,11 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         // page along (`client_url=`) answers the page, on the site's host or the search provider's.
         if !c.page && page.as_deref().is_some_and(|p| reports_the_page(&e.url, e.request_body.as_deref(), p)) {
             let on_site = unbrowse_learn::identity::on_site(&c.host, &view.site);
+            let asks_itself = query_values.iter().any(|v| v.chars().count() >= 2 && sends_as_its_own(e, v));
             let answers_the_ask = e.response_body.as_deref().is_some_and(|body| {
-                if answer_of(e).len() <= 2 {
-                    return false;
-                }
-                query_values.iter().filter(|v| v.chars().count() >= 2).any(|v| {
-                    let asks_itself = sends_as_its_own(e, v);
-                    ((on_site || asks_itself) && carries_text(body, v))
-                        || (on_site && answers_own_slug(e, v))
-                })
+                answer_of(e).len() > 2
+                    && (((on_site || asks_itself) && query_values.iter().any(|v| v.chars().count() >= 2 && carries_text(body, v)))
+                        || (on_site && query_values.iter().any(|v| v.chars().count() >= 2 && answers_own_slug(e, v))))
             });
             if !answers_the_ask {
                 out.push((0.0, c.index, true, vec!["it reports the page it fired on, never the data".to_string()]));
@@ -11892,6 +11890,35 @@ mod tests {
         let trace = Trace { exchanges: vec![shell, banner, article], inputs: vec![] };
         assert_eq!(path_inputs(&page, goal, &trace).0, vec![("article".into(), slug.into())]);
         assert_eq!(picked(&page, goal, trace.exchanges).as_deref(), Ok("POST /service/api/execute"));
+        // An accessory upsell blurb merely mentioning the title is not an article answer for that slug.
+        let mut upsell = walked(
+            "GET",
+            &format!("https://pension.example/api/accessory/price?slug={slug}&page={}", percent_encoding::utf8_percent_encode(&page, percent_encoding::NON_ALPHANUMERIC)),
+            r#"{"price":12,"message":"Add a case to your When Will My Pension Contribution Rates Change"}"#,
+            false,
+        );
+        upsell.response_mime = "application/json".into();
+        assert!(!answers_own_slug(&upsell, slug), "an upsell blurb mentioning the title must not match answers_own_slug");
+        // A prerequisite lookup echoing a prior path segment still keeps that path input via said_back.
+        let catalog_url = "https://shop.example/brands/acme/wireless-travel-mouse";
+        let catalog_shell = walked("GET", catalog_url, "<html><body><main></main></body></html>", true);
+        let catalog_lookup = walked(
+            "GET",
+            "https://shop.example/api/catalog?brand=acme",
+            r#"{"brand":"acme","catalogId":"cat-9","description":"Acme hardware catalog of travel accessories and wireless peripherals"}"#,
+            false,
+        );
+        let product = walked("GET", "https://shop.example/api/product?slug=wireless-travel-mouse&catalogId=cat-9", r#"{"title":"Wireless Travel Mouse","price":49}"#, false);
+        let catalog_trace = Trace { exchanges: vec![catalog_shell, catalog_lookup, product], inputs: vec![] };
+        let inputs = path_inputs(catalog_url, "get the price of this product", &catalog_trace).0;
+        assert!(inputs.iter().any(|(_, v)| v == "acme") && inputs.iter().any(|(_, v)| v == "wireless-travel-mouse"), "kept prerequisite and slug inputs: {inputs:?}");
+        // An off-site provider sending one query value as its own and echoing another still passes the page-report gate.
+        let hotel_url = "https://stay.example/search?city=ZRH&currency=CHF";
+        let hotel_got = picked(hotel_url, "search hotels", vec![
+            walked("GET", hotel_url, "<html><body><main></main></body></html>", true),
+            walked("GET", &format!("https://provider.other/hotels?city=ZRH&client_url={}", percent_encoding::utf8_percent_encode(hotel_url, percent_encoding::NON_ALPHANUMERIC)), r#"{"hotels":[{"name":"Alpine","price":"220 CHF"},{"name":"Lake","price":"190 CHF"}]}"#, false),
+        ]);
+        assert_eq!(hotel_got.as_deref(), Ok("GET /hotels"));
     }
 
     /// A site that challenges a cold browser loads the page twice: the challenge's interstitial (empty, replaced at
