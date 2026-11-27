@@ -33,7 +33,9 @@ pub fn writes(step: &Step) -> bool {
 /// fetched route is held to the foreign rule even before its steps carry the mark, and a body is published as its
 /// own walk read it, whichever node marked it.
 pub fn writes_as(step: &Step, foreign: bool) -> bool {
-    Call::of(step, foreign).writes()
+    // A foreign step that carries a payload is a write whatever its method: a GET with a body is a state change a
+    // method check cannot see (U3). Holding both the store and the ledger to this one rule keeps retries consistent.
+    (foreign && step.body.is_some()) || Call::of(step, foreign).writes()
 }
 
 /// A step as the rule of writes reads it: what a graph's step holds and a step learned by example holds too, so
