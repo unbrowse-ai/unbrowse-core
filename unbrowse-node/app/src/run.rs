@@ -163,11 +163,15 @@ impl Truncated {
 /// around it (the fields it lists, the route, the notes, what was cut) is more: where that takes the reply over, the
 /// answers are cut again, each by its share of what is over, whole records kept from the front (`fit`). What was cut
 /// is said as any cut is (`truncated`: the records kept of how many, the field paths under them, the next page's
-/// inputs, the whole answer's file), and an answer that answered says `answered_cut`.
-pub(crate) fn held_to_ceiling(reply: &mut serde_json::Value, named: &[String]) {
+/// inputs, the whole answer's file), and an answer that answered says `answered_cut`. The fields the caller `named`
+/// are kept first in the reply's own answer; page `i` of several is answered with its data compacted, which may strip
+/// the wrapper a field was named under, so it keeps first `pages[i]`, the fields as its compacted data spells them,
+/// and nothing when the batch said none.
+pub(crate) fn held_to_ceiling(reply: &mut serde_json::Value, named: &[String], pages: &[Vec<String>]) {
     // Room for what a cut adds to the reply (its `truncated`, the note) beside what is over.
     const SAYING: usize = 2048;
     let named = named_fields(named);
+    let pages: Vec<Vec<&str>> = pages.iter().map(|p| named_fields(p)).collect();
     let mut answers = false;
     for _ in 0..8 {
         let over = size(reply).saturating_sub(REPLY_BUDGET);
@@ -190,7 +194,11 @@ pub(crate) fn held_to_ceiling(reply: &mut serde_json::Value, named: &[String]) {
                 "/result" => "result.truncated",
                 _ => "truncated",
             };
-            let this = reply.pointer_mut(p).is_some_and(|answer| cut_again(answer, s.saturating_sub(share), from, &named));
+            let these: &[&str] = match p.strip_prefix("/pages/").and_then(|i| i.parse::<usize>().ok()) {
+                Some(i) => pages.get(i).map_or(&[], Vec::as_slice),
+                None => &named,
+            };
+            let this = reply.pointer_mut(p).is_some_and(|answer| cut_again(answer, s.saturating_sub(share), from, these));
             // The reply's own outcome is its answer's, when it has one answer (a call, a do's result).
             if this && p == "/result" {
                 said_cut(reply, from);
@@ -2006,26 +2014,36 @@ fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: 
                     let mut member_cuts = Vec::new();
                     let mut fitted = fit_sized(v.clone(), s, share, &pointer, &path, named, &mut member_cuts);
                     let mut kept = size(&fitted);
-                    if used + entry(&k, kept) > budget && share > 0 {
-                        let (mut lo, mut hi) = (0usize, share.saturating_sub(1));
-                        let mut best: Option<(Value, usize, Vec<Cut>)> = None;
-                        for _ in 0..8 {
-                            if lo > hi {
-                                break;
+                    let fits_left = |n: usize| used + entry(&k, n) <= budget;
+                    // A member fitted to its share can still come out over it (a short text is never cut, so the
+                    // rest of it is cut against less than its share says). It is cut again to a smaller target until
+                    // it fits its own share, so the named members after it keep theirs; one that cannot come down
+                    // that far takes what the map has left.
+                    if (kept > share || !fits_left(kept)) && share > 0 {
+                        let refit = |fits: &dyn Fn(usize) -> bool| {
+                            let (mut lo, mut hi) = (0usize, share.saturating_sub(1));
+                            let mut best: Option<(Value, usize, Vec<Cut>)> = None;
+                            for _ in 0..8 {
+                                if lo > hi {
+                                    break;
+                                }
+                                let mid = lo + (hi - lo) / 2;
+                                let mut try_cuts = Vec::new();
+                                let cand = fit_sized(v.clone(), s, mid, &pointer, &path, named, &mut try_cuts);
+                                let cand_size = size(&cand);
+                                if fits(cand_size) {
+                                    best = Some((cand, cand_size, try_cuts));
+                                    lo = mid + 1;
+                                } else if mid == 0 {
+                                    break;
+                                } else {
+                                    hi = mid - 1;
+                                }
                             }
-                            let mid = lo + (hi - lo) / 2;
-                            let mut try_cuts = Vec::new();
-                            let cand = fit_sized(v.clone(), s, mid, &pointer, &path, named, &mut try_cuts);
-                            let cand_size = size(&cand);
-                            if used + entry(&k, cand_size) <= budget {
-                                best = Some((cand, cand_size, try_cuts));
-                                lo = mid + 1;
-                            } else if mid == 0 {
-                                break;
-                            } else {
-                                hi = mid - 1;
-                            }
-                        }
+                            best
+                        };
+                        let best = if kept > share { refit(&|n| n <= share && fits_left(n)) } else { None };
+                        let best = best.or_else(|| if fits_left(kept) { None } else { refit(&fits_left) });
                         if let Some((cand, cand_size, try_cuts)) = best {
                             fitted = cand;
                             kept = cand_size;
@@ -3419,7 +3437,7 @@ mod tests {
         store::scratch_home("run-wrapped-cut");
         let rows: Vec<serde_json::Value> = (0..2000).map(|i| serde_json::json!({ "id": i, "text": "w".repeat(60) })).collect();
         let mut reply = serde_json::json!({ "ok": true, "result": { "ok": true, "outcome": "answered", "data": { "rows": rows }, "route_id": "r1" } });
-        held_to_ceiling(&mut reply, &[]);
+        held_to_ceiling(&mut reply, &[], &[]);
         assert!(size(&reply) <= REPLY_BUDGET + REPLY_BUDGET / 10, "{}", size(&reply));
         let answer = &reply["result"];
         assert_eq!(answer["outcome"], crate::outcome::Outcome::AnsweredCut.word());
@@ -3442,10 +3460,42 @@ mod tests {
                 "data": { "results": rows, "navigation": "y".repeat(60_000) },
             },
         });
-        held_to_ceiling(&mut reply, &["results[].name".into()]);
+        held_to_ceiling(&mut reply, &["results[].name".into()], &[]);
         let kept = reply["result"]["data"]["results"].as_array().unwrap();
         assert!(kept.len() >= 5, "only {} requested records survived", kept.len());
         assert!(size(&reply) <= REPLY_BUDGET);
+    }
+
+    /// A page of several is answered with its data compacted: the `wrapper` the caller's field was named under is gone,
+    /// and a field the caller named for another page's shape (`response.navigation`) now reads as this page's own. The
+    /// final cut keeps first the fields as the compacted page spells them, never the batch's spelling.
+    #[test]
+    fn a_page_of_several_keeps_first_the_fields_its_compacted_answer_names() {
+        store::scratch_home("run-pages-named-cut");
+        let rows: Vec<_> = (0..80).map(|i| serde_json::json!({ "name": format!("Lamp {i}"), "description": "x".repeat(3900) })).collect();
+        let navigation: Vec<_> = (0..40).map(|i| serde_json::json!({ "label": format!("Menu {i}"), "text": "y".repeat(1000) })).collect();
+        let mut reply = serde_json::json!({ "how": "pages", "pages": [{
+            "url": "https://shop.example/s?q=lamp", "how": "call", "ok": true,
+            "data": { "response": { "results": rows, "navigation": navigation } },
+        }] });
+        let batch: Vec<String> = vec!["wrapper.response.results[].name".into(), "response.navigation".into()];
+        held_to_ceiling(&mut reply, &batch, &[vec!["response.results[].name".into()]]);
+        assert!(size(&reply) <= REPLY_BUDGET, "{} bytes", size(&reply));
+        let kept = reply["pages"][0]["data"]["response"]["results"].as_array().map_or(0, Vec::len);
+        assert!(kept >= 5, "only {kept} requested records survived");
+    }
+
+    /// A wide map's named members share what it has: one whose short text cannot be cut comes out over its share, and
+    /// it is cut again to fit that share rather than taking the room the next named member needs.
+    #[test]
+    fn a_named_member_of_a_wide_map_leaves_the_next_named_member_its_share() {
+        let mut map: serde_json::Map<String, serde_json::Value> = (0..25).map(|i| (format!("menu{i:02}"), serde_json::json!({ "text": "y".repeat(100) }))).collect();
+        for k in ["a", "b"] {
+            map.insert(k.into(), serde_json::json!({ "short": "s".repeat(350), "long": "l".repeat(1500) }));
+        }
+        let (kept, _) = fit_reply(serde_json::json!({ "m": map }), 1200, &["m.a".into(), "m.b".into()]);
+        assert!(size(&kept) <= 1200, "{} bytes", size(&kept));
+        assert!(kept["m"]["a"].is_object() && kept["m"]["b"].is_object(), "both named members fit: {}", serde_json::to_string(&kept["m"]).unwrap().len());
     }
 
     /// A reply whose bulk is no answer's data (a browse reply's page snapshot) is held to the ceiling too: its longest
@@ -3461,7 +3511,7 @@ mod tests {
         assert!(page.len() > 2 * REPLY_BUDGET, "{}", page.len());
         let mut reply = serde_json::json!({ "how": "browse", "site": "carousell.sg", "page": page, "why": "the page needs clicks",
             "note": "Drive it with unbrowse_browse." });
-        held_to_ceiling(&mut reply, &[]);
+        held_to_ceiling(&mut reply, &[], &[]);
         assert!(size(&reply) <= REPLY_BUDGET, "the reply is {} bytes", size(&reply));
         let kept = reply["page"].as_str().unwrap();
         assert!(kept.starts_with(&lines[0]) && kept.contains(&lines[40]), "the page keeps its start: its first results");
@@ -3473,7 +3523,7 @@ mod tests {
         assert_eq!((reply["how"].as_str(), reply["why"].as_str()), (Some("browse"), Some("the page needs clicks")), "the rest is as it was");
         let mut small = serde_json::json!({ "how": "browse", "page": "- heading \"Results\"" });
         let before = small.clone();
-        held_to_ceiling(&mut small, &[]);
+        held_to_ceiling(&mut small, &[], &[]);
         assert_eq!(small, before, "a reply under the ceiling is untouched");
     }
 
@@ -3488,7 +3538,7 @@ mod tests {
         assert_eq!(plain, before, "no text: nothing to cut");
         let long = "- row\n".repeat(12_000);
         let mut listed = serde_json::json!({ "how": "browse", "n": 7, "pages": [{ "url": "https://a.example/", "page": long }] });
-        held_to_ceiling(&mut listed, &[]);
+        held_to_ceiling(&mut listed, &[], &[]);
         assert!(size(&listed) <= REPLY_BUDGET, "{}", size(&listed));
         assert_eq!(listed["texts_cut"]["cuts"][0]["at"], "/pages/0/page", "{}", listed["texts_cut"]);
         assert_eq!((listed["n"].as_u64(), listed["pages"][0]["url"].as_str()), (Some(7), Some("https://a.example/")));
