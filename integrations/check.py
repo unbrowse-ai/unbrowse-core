@@ -24,7 +24,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
-SKIP = {"node_modules", "dist", "__pycache__", ".git"}
+SKIP = {"node_modules", "dist", "__pycache__", ".git", ".build"}
 
 problems = []
 
@@ -165,6 +165,12 @@ openclaw_pkg = load_json(HERE / "openclaw" / "package.json") or {}
 for f in openclaw_pkg.get("files", []):
     if f != "dist":
         must_exist(HERE / "openclaw" / f, "openclaw/package.json's files")
+
+must_exist(HERE / "apple-intelligence" / "Package.swift", "Apple Intelligence Swift package")
+must_exist(
+    HERE / "apple-intelligence" / "Sources" / "UnbrowseAppleIntelligence" / "GeneratedTools.swift",
+    "Apple Intelligence generated tool list",
+)
 
 # ---- the skill and its copies ----
 

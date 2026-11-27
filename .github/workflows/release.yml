@@ -272,8 +272,11 @@ jobs:
         # A bundle's version is numbers alone (CFBundleShortVersionString): a prerelease's is its X.Y.Z.
         run: zig build app -Doptimize=ReleaseSafe -Dcpu=baseline -Dversion="${VERSION%%-*}"
       - if: startsWith(matrix.platform, 'darwin')
+        name: Build Apple Intelligence integration (macOS)
+        run: sh integrations/apple-intelligence/Scripts/build-apple-intelligence.sh
+      - if: startsWith(matrix.platform, 'darwin')
         name: Archive unsigned Mac build inputs
-        run: tar -czf mac-inputs.tar.gz unbrowse-node/target/release/unbrowse-node unbrowse-node/target/release/unb unbrowse-browser/cli/target/release/agent-browser unbrowse-node/window/zig-out/Unbrowse.app && shasum -a 256 mac-inputs.tar.gz > mac-inputs.tar.gz.sha256
+        run: tar -czf mac-inputs.tar.gz unbrowse-node/target/release/unbrowse-node unbrowse-node/target/release/unb unbrowse-browser/cli/target/release/agent-browser unbrowse-node/window/zig-out/Unbrowse.app integrations/apple-intelligence/.build/dist && shasum -a 256 mac-inputs.tar.gz > mac-inputs.tar.gz.sha256
       - if: startsWith(matrix.platform, 'darwin')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

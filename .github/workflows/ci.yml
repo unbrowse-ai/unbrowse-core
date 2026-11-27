@@ -461,6 +461,11 @@ jobs:
       # sign-in is left byte-identical (scripts/legacy-mcp-e2e.sh).
       - name: Old MCP entries, end to end
         run: (cd ../unbrowse-sdk/typescript && npm ci --ignore-scripts && npm run build) && sh scripts/legacy-mcp-e2e.sh target/debug/unbrowse-node target/debug/unb ../unbrowse-sdk/typescript/dist/cli.js
+      # Native macOS Apple Intelligence integration (integrations/apple-intelligence): Keccak-256 token_key,
+      # signed request/reply vectors, context-budget compaction, App Intents and FoundationModels tools.
+      - name: Apple Intelligence integration (macOS)
+        working-directory: integrations/apple-intelligence
+        run: swift run unbrowse-apple-tests
 
   # The node's lint, beside its tests rather than before them (UNB-235: 71 s off the Node job of push 44917313656).
   # Clippy's defaults, less the lints `[workspace.lints.clippy]` in unbrowse-node/Cargo.toml turns off with its reasons.

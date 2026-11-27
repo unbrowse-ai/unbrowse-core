@@ -147,6 +147,28 @@ The steps follow each app's own help pages as of November 2026; their menus move
 Then give Claude Code the skill: a global npm install puts it in `~/.claude/skills/unbrowse`; otherwise
 `unbrowse skill` ([the-skill.md](../reference/the-skill.md)).
 
+## Apple Intelligence (Mac)
+
+On Apple silicon Macs, Unbrowse connects natively to **Apple Intelligence**, **Siri**, **Spotlight**, and
+**Shortcuts** via [`integrations/apple-intelligence/`](../../integrations/apple-intelligence/README.md):
+
+- **On-device Apple Intelligence CLI (`unbrowse-apple`, macOS 26+):** runs Apple's on-device `FoundationModels`
+  (`SystemLanguageModel.default`) equipped with Unbrowse tools (`unbrowse_do`, `unbrowse_search`, `unbrowse_call`,
+  `unbrowse_inspect`, `unbrowse_open`, `unbrowse_logins`, `unbrowse_whoami`). Every call is signed with HMAC-SHA256
+  using `~/.unbrowse/bridges/agent-0.token` (or `UNBROWSE_AGENT_TOKEN`); no cloud LLM key is needed:
+
+  ```sh
+  unbrowse-apple status
+  unbrowse-apple ask "What are the top Rust stories on Hacker News?" --url "https://hn.algolia.com/?q=rust"
+  ```
+
+- **Shortcuts, Siri, and Spotlight (`AppIntents`):** exposes `Ask Website with Unbrowse`, `Search Unbrowse Routes`,
+  `Run Unbrowse Route`, `Ask Apple Intelligence with Unbrowse`, and `UnbrowseRouteEntity`. On macOS 26 you can also
+  chain `unbrowse-apple do` with Shortcuts' built-in **Use Model** Apple Intelligence action.
+- **Swift apps:** pass `UnbrowseTools.all()` directly into `LanguageModelSession(model: .default, tools: UnbrowseTools.all())`.
+
+Full walkthrough: [Apple Intelligence on Mac](apple-intelligence.md).
+
 ## Any other MCP client
 
 Clients the app doesn't write (Zed, whose settings are JSONC; Continue and Goose; Crush; JetBrains AI Assistant and

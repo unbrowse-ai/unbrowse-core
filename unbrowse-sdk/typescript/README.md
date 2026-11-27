@@ -14,7 +14,7 @@ script talks to it.
 **Install the app** (no Node or npm needed): [Mac](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-macos-arm64.dmg) · [Windows](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-windows-x64-setup.exe) ·
 [Linux](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/unbrowse_amd64.deb) · [Linux ARM](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/unbrowse_arm64.deb). Every file with its SHA-256 is on [the release](https://github.com/unbrowse-ai/unbrowse/releases/latest); the guide is at
 [unbrowse.ai/#install](https://unbrowse.ai/#install). The window starts the node (MCP at `http://127.0.0.1:7788/mcp`) and connects your
-agents and a remote MCP address.
+agents and a remote MCP address. On Apple silicon Macs, the app also bundles `unbrowse-apple` for native Apple Intelligence (`FoundationModels` on macOS 26+) and macOS App Intents (Siri, Spotlight, and Shortcuts).
 
 **Or with npm** (Node 20.3+):
 

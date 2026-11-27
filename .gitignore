@@ -5,6 +5,7 @@
 target/
 node_modules/
 dist/
+integrations/apple-intelligence/.build/
 
 # walks, HARs and jars carry live cookies and tokens
 captures/

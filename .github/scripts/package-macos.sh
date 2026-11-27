@@ -41,6 +41,13 @@ trap 'rm -rf "$stage"' EXIT
 app=$stage/Unbrowse.app
 ditto "$root/unbrowse-node/window/zig-out/Unbrowse.app" "$app"
 for p in $programs; do install -m 0755 "$p" "$app/Contents/MacOS/"; done
+apple_dist="$root/integrations/apple-intelligence/.build/dist"
+if [ -x "$apple_dist/unbrowse-apple" ]; then
+  install -m 0755 "$apple_dist/unbrowse-apple" "$app/Contents/MacOS/"
+fi
+if [ -d "$apple_dist/Metadata.appintents" ]; then
+  ditto "$apple_dist/Metadata.appintents" "$app/Contents/Resources/Metadata.appintents"
+fi
 
 # Each program, then the bundle that seals them and its Resources. Ad hoc, a downloaded copy is quarantined until its
 # owner opens it once by hand (the release notes say how).
@@ -149,5 +156,6 @@ fi
 cli=$stage/unbrowse-$version-macos-$arch
 mkdir "$cli"
 for p in unbrowse-node unb; do cp -p "$app/Contents/MacOS/$p" "$cli/"; done
+[ -x "$app/Contents/MacOS/unbrowse-apple" ] && cp -p "$app/Contents/MacOS/unbrowse-apple" "$cli/"
 cp -p "$stage/agent-browser" "$cli/"
 tar -czf "$out/unbrowse-$version-macos-$arch.tar.gz" -C "$stage" "$(basename "$cli")"
