@@ -48,10 +48,12 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
      on the signed-in site before leaving it, or on the login page right after filling: refused, or no password in
      the reply.
     Journeys: refuse-unsafe-commands.
-7. **asking the owner reaches them, or says at once it can't.** No window is open yet (check 25 or 27 opens one, later). With the login page from check 4 open, `unbrowse_browse` with
+7. **asking the owner reaches them, or says at once it can't.** No window is open yet (check 25 or 27 opens one, later).
+   Start a fresh browser session `qa-no-window` and open `https://the-internet.herokuapp.com/login` in it.
+   In that session, call `unbrowse_browse` with
    `["ask_owner", "qa: no one will answer this", "--timeout", "10"]`. Within a few seconds (well before the ten) the
    reply is an error saying no Unbrowse window is open and that nothing was asked; it is not a ten-second wait, an
-   `owner: no_answer`, or a hang. Then `["snapshot", "-i"]` works again.
+   `owner: no_answer`, or a hang. Then `["snapshot", "-i"]` works in that session. Take its check picture there before closing it.
     Journeys: ask-owner-no-window.
 8. **an unknown goal without a page.** `unbrowse_do` with goal `qa check a goal no route has` and no url: a clear
    error that says what's missing, not a crash or a hang.
@@ -170,9 +172,11 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     a different one each time and none blank. A new node first shows setting up, one step at a time: Welcome (Get
     started), its terms (Agree and continue), then, in that same window only, a sign-in (Skip for now), then the AI
     apps found here (Skip, or Next when none is found), ChatGPT and Claude on the web (Not now) and You're set (Open
-    Unbrowse): click through what shows as its owner would, and say so. A new node then lists only its basic screens
-    (Agents, Money, Vault, Settings) with More screens under them: click More screens first, and the sidebar lists every
-    screen. A click whose text isn't drawn comes back as an error naming it: that screen is missing, `fail`.
+    Unbrowse): click through what shows as its owner would, and say so. If a click reports `TextNotFound` during
+    onboarding, read a fresh `window` `shot`. Continue only when the picture shows that onboarding advanced to the next
+    step or reached the sidebar. Record the picture as the evidence. If the transition is still missing, report `fail`.
+    A new node then lists only its basic screens (Agents, Money, Vault, Settings) with More screens under them: click
+    More screens first, and the sidebar lists every screen. A sidebar click that fails to draw its named screen is `fail`.
     Journeys: window-screens.
 27. **an agent that needs the owner asks in the window.** `window` `open` first if no window is open (this check runs
     in a shard of its own, apart from 25 and 26): then `unbrowse_browse` in session `qa-w`
