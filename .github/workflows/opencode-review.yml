@@ -11,13 +11,11 @@
 # without it.
 #
 # Knobs, all repository settings, no org:
-#   secret OPENCODE_API_KEY      an OpenCode Console key (opencode.ai/console); absent, the job warns and passes
-#   var    OPENCODE_MODEL        default opencode/claude-sonnet-5-5
 #   var    OPENCODE_REVIEW       push (default) | manual (dispatch or the `review` label) | off
 #   label  no-review             leave this pull request alone; label `review` asks for one in manual mode
 # A draft and a fork's pull request get no automatic review; dispatch one for a draft with `gh workflow run`.
 #
-# Cost is in the run: `opencode run --format json` reports each step's cost and the summary adds it up.
+# Cost is in the run: the stream's result event reports it, and the summary says it.
 name: Code review
 
 on:
@@ -36,6 +34,10 @@ concurrency:
   cancel-in-progress: true
 
 permissions: {}
+
+# Model calls use ChatGPT subscription OAuth through agent_cli.py.
+env:
+  AGENT_AUTH: chatgpt
 
 jobs:
   place:
@@ -83,28 +85,13 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - id: auth
-        env:
-          KEY: ${{ secrets.OPENCODE_API_KEY }}
-        run: |
-          if [ -n "$KEY" ]; then
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Code review didn't run: add OPENCODE_API_KEY as a repository secret (an OpenCode Console key)"
-          fi
-      # The script that answers it, from staging: a job starts with an empty work tree (run 45318046756: "can't open
-      # file .github/scripts/review_plan.py").
-      - if: steps.auth.outputs.ok == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: staging
           persist-credentials: false
-          sparse-checkout: .github/scripts/review_plan.py
-          sparse-checkout-cone-mode: false
       # Which pull request, and whether it may be reviewed at all.
       - name: The pull request to review
         id: plan
-        if: steps.auth.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -117,12 +104,6 @@ jobs:
           else
             python3 -I .github/scripts/review_plan.py --repo "$REPO" --mode "$MODE" --run "$RUN_ID"
           fi
-      # staging's tree: the rules, the scripts, and the base the change is read against. The only code that runs.
-      - if: steps.plan.outputs.act == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: staging
-          persist-credentials: false
       # The pull request's own commit, as data, with its history so the merge base is here.
       - if: steps.plan.outputs.act == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -152,15 +133,13 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
-      # The pinned CLI, from the lockfile, its own install script linking the platform binary (the same rule as the
-      # Claude CLI in qa.yml), and `--version` proving it runs before any key is in reach.
       - name: Install the pinned opencode CLI
         if: steps.plan.outputs.act == 'true'
         run: |
-          npm ci --silent --ignore-scripts --prefix .github/tools/opencode
+          npm ci --ignore-scripts --prefix .github/tools/opencode
           node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs
           .github/tools/opencode/node_modules/.bin/opencode --version
-      # The agent's own config and prompt, from staging, into a home of its own: the pull request configures nothing.
+          echo "$GITHUB_WORKSPACE/.github/tools/opencode/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Place the agent's config
         if: steps.plan.outputs.act == 'true'
         run: |
@@ -171,12 +150,19 @@ jobs:
         if: steps.plan.outputs.act == 'true'
         env:
           HOME: ${{ runner.temp }}/opencode-home
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          MODEL: ${{ vars.OPENCODE_MODEL || 'opencode/claude-sonnet-5-5' }}
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
+          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
         run: |
-          timeout 30m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived \
-            --agent review --format json --model "$MODEL" \
-            "Review the change in review.diff. Answer as your instructions say." \
+          # The wrapper applies these permissions in OpenCode. The agent reads anywhere in the
+          # checkout and changes nothing, runs no shell, fetches nothing and reads no .env.
+          timeout 30m python3 -I .github/scripts/agent_cli.py \
+            -p "Review the change in review.diff. Answer as your instructions say." \
+            --append-system-prompt "$(awk 'NR==1 && /^---$/ {f=1; next} f && /^---$/ {f=0; next} !f' .github/opencode/agents/review.md)" \
+            --output-format stream-json --verbose --strict-mcp-config --setting-sources project --no-session-persistence \
+            --tools Read,Grep,Glob --allowedTools "Read,Grep,Glob" \
+            --disallowedTools "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Read(**/.env),Read(**/.env.*)" \
+            --max-turns 60 \
             > "$RUNNER_TEMP/review/events.jsonl" < /dev/null
         # A non-zero exit (a refused key, a model that is gone) still leaves an answer file to read, and the check says
         # what happened rather than the run hanging.
@@ -185,9 +171,12 @@ jobs:
       - name: Read the answer
         id: render
         if: steps.plan.outputs.act == 'true'
-        run: python3 -I .github/scripts/code_review.py --events "$RUNNER_TEMP/review/events.jsonl" \
-          --diff review.diff --pr "${{ steps.plan.outputs.pr }}" --head "${{ steps.plan.outputs.head }}" \
-          --tree pr --out "$RUNNER_TEMP/review"
+        env:
+          PR: ${{ steps.plan.outputs.pr }}
+          HEAD: ${{ steps.plan.outputs.head }}
+        run: |
+          python3 -I .github/scripts/code_review.py --events "$RUNNER_TEMP/review/events.jsonl" \
+            --diff review.diff --pr "$PR" --head "$HEAD" --tree pr --out "$RUNNER_TEMP/review"
       - name: Post the review
         if: steps.plan.outputs.act == 'true'
         env:
