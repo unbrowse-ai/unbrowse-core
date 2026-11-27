@@ -44,6 +44,7 @@ REGENERATE = "python3 unbrowse-sdk/codegen/generate.py"
 OPENCLAW = ROOT / "integrations" / "openclaw" / "openclaw.plugin.json"
 HERMES_YAML = ROOT / "integrations" / "hermes" / "plugin.yaml"
 HERMES_TOOLS = ROOT / "integrations" / "hermes" / "tools.py"
+APPLE_TOOLS = ROOT / "integrations" / "apple-intelligence" / "Sources" / "UnbrowseAppleIntelligence" / "GeneratedTools.swift"
 
 
 def header(prefix: str, run: str, rest: str) -> List[str]:
@@ -858,6 +859,55 @@ def hermes_tools_file(api: Schema) -> str:
     return out
 
 
+def swift_str(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def apple_tools_file(api: Schema) -> str:
+    out: List[str] = header(
+        "//",
+        f"`{REGENERATE}`",
+        "Every agent primitive the local Unbrowse node serves, for Apple Intelligence tools and CLI discovery.",
+    ) + [
+        "",
+        "import Foundation",
+        "",
+        "public struct UnbrowseToolDescriptor: Sendable, Equatable {",
+        "    public let name: String",
+        "    public let method: String",
+        "    public let path: String",
+        "    public let description: String",
+        "    public let replaySafe: Bool",
+        "}",
+        "",
+        "public enum UnbrowseGeneratedTools {",
+        "    public static let toolNames: [String] = [",
+    ]
+    for p in served(api):
+        out.append(f"        {swift_str(p['tool'])},")
+    out += [
+        "    ]",
+        "",
+        "    public static let all: [UnbrowseToolDescriptor] = [",
+    ]
+    for p in served(api):
+        desc = tool_description(p).replace("\n", " ").strip()
+        replay_safe = "true" if p["method"] == "GET" else "false"
+        out.append("        UnbrowseToolDescriptor(")
+        out.append(f"            name: {swift_str(p['tool'])},")
+        out.append(f"            method: {swift_str(p['method'])},")
+        out.append(f"            path: {swift_str(p['path'])},")
+        out.append(f"            description: {swift_str(desc)},")
+        out.append(f"            replaySafe: {replay_safe}")
+        out.append("        ),")
+    out += [
+        "    ]",
+        "}",
+        "",
+    ]
+    return "\n".join(out)
+
+
 def skill_copies() -> List[Tuple[Path, Callable[[Schema], str]]]:
     """The copies `integrations/sync-skills.py` makes of `skills/unbrowse`, as outputs of this generator."""
     import importlib.util
@@ -1066,6 +1116,7 @@ OUTPUTS: List[Tuple[Path, Callable[[Schema], str]]] = [
     (OPENCLAW, openclaw_file),
     (HERMES_YAML, hermes_yaml_file),
     (HERMES_TOOLS, hermes_tools_file),
+    (APPLE_TOOLS, apple_tools_file),
     (ZIG_OUT, zig_file),
     *skill_copies(),
 ]

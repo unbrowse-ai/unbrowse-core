@@ -287,7 +287,11 @@ pub fn commands(home: &Path, programs: &Path, dry: bool) -> Result<(Vec<Placed>,
     {
         let mut placed = Vec::new();
         let want = |name: &str| if name == "unbrowse" { programs.join(exe("unb")) } else { programs.join(exe(name)) };
-        for name in ["unb", "unbrowse-node", "unbrowse"] {
+        let mut names = vec!["unb", "unbrowse-node", "unbrowse"];
+        if exists(&programs.join(exe("unbrowse-apple"))) {
+            names.push("unbrowse-apple");
+        }
+        for name in names {
             let link = bin.join(exe(name));
             let to = want(name);
             // The program that lives in this very folder is its own command: a link here would point at itself, and

@@ -20,6 +20,7 @@ makes another and prints its setup once.
 | OpenClaw | [`openclaw/`](openclaw) | Plugin: the node's tools as native agent tools, and the skill | `openclaw plugins install npm:@unbrowse/openclaw-plugin --accept-capabilities` (once published; [README](openclaw/README.md) installs it from here) |
 | Hermes Agent | [`hermes/`](hermes) | Plugin: the node's tools in an `unbrowse` toolset, and the skill | `hermes plugins install unbrowse-ai/unbrowse-core/integrations/hermes --enable`, with the Python SDK ([README](hermes/README.md)) |
 | ElizaOS | [`elizaos/`](elizaos) | Plugin: a service, an action for each of the node's tools, and two providers | [README](elizaos/README.md) |
+| Apple Intelligence (Mac) | [`apple-intelligence/`](apple-intelligence) | Native macOS Swift package & `unbrowse-apple` CLI: on-device `FoundationModels` tools (macOS 26+) and `AppIntents` for Siri, Spotlight, and Shortcuts | Bundled in `Unbrowse.app` on Mac, or `swift run` ([README](apple-intelligence/README.md)) |
 
 The marketplaces live at the repository root: [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json)
 for Claude Code and [`.agents/plugins/marketplace.json`](../.agents/plugins/marketplace.json) for Codex, which reads
@@ -31,8 +32,9 @@ its own before Claude Code's.
   Hermes and ElizaOS build their tools from the SDK's generated tool layer (`unbrowse/tools` in TypeScript,
   `unbrowse.adapters` in Python), which `unbrowse-sdk/codegen/generate.py` writes from
   [`unbrowse-node/agent-api.json`](../unbrowse-node/agent-api.json). Nothing here copies the node's words by hand. The
-  names each plugin declares up front (OpenClaw's `contracts.tools`, Hermes's `provides_tools` and `TOOL_NAMES`) are
-  checked against `agent-api.json`, so a tool the node adds fails CI until they name it.
+  names each plugin declares up front (OpenClaw's `contracts.tools`, Hermes's `provides_tools` and `TOOL_NAMES`, and
+  Apple Intelligence's `GeneratedTools.swift`) are checked against `agent-api.json`, so a tool the node adds fails CI
+  until they name it.
 - **The skill.** Claude Code links `skills/unbrowse`. Codex, OpenClaw and Hermes carry copies, because each skips or
   can't follow a link when it installs a plugin. After changing `skills/unbrowse`, run
   `python3 integrations/sync-skills.py` and commit what it writes; CI fails on a stale copy.
@@ -49,6 +51,7 @@ python3 integrations/check.py                                   # CI: manifests,
 (cd unbrowse-sdk/typescript && npm ci && npm run build)          # the SDK, which the next two build against
 (cd integrations/openclaw && npm install && npm test)
 (cd integrations/elizaos && npm install && npm test)
+(cd integrations/apple-intelligence && swift run unbrowse-apple-tests) # CI (macOS)
 claude plugin validate . && claude plugin validate ./integrations/claude-code
 ```
 

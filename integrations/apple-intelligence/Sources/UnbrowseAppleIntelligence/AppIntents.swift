@@ -1,0 +1,215 @@
+import Foundation
+
+#if canImport(AppIntents)
+import AppIntents
+
+/// Native macOS App Entity representing a learned or network Unbrowse route.
+/// Exposed to Siri, Spotlight, and Shortcuts pickers.
+@available(macOS 14.0, *)
+public struct UnbrowseRouteEntity: AppEntity, Sendable {
+    public static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Unbrowse Route")
+    public static let defaultQuery = UnbrowseRouteEntityQuery()
+
+    public var id: String
+    public var site: String
+    public var title: String
+    public var routeDescription: String
+    public var method: String
+    public var path: String
+
+    public var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(
+            title: "\(title)",
+            subtitle: "\(method) \(site)\(path)"
+        )
+    }
+
+    public init(summary: UnbrowseRouteSummary) {
+        self.id = summary.id
+        self.site = summary.site
+        self.title = summary.title
+        self.routeDescription = summary.description
+        self.method = summary.method
+        self.path = summary.path
+    }
+}
+
+@available(macOS 14.0, *)
+public struct UnbrowseRouteEntityQuery: EntityStringQuery {
+    public init() {}
+
+    public func entities(for identifiers: [String]) async throws -> [UnbrowseRouteEntity] {
+        let wanted = Set(identifiers)
+        let client = UnbrowseNodeClient()
+        let routes = try await client.searchRoutes(query: "")
+        return routes.filter { wanted.contains($0.id) }.map(UnbrowseRouteEntity.init(summary:))
+    }
+
+    public func entities(matching string: String) async throws -> [UnbrowseRouteEntity] {
+        let client = UnbrowseNodeClient()
+        let routes = try await client.searchRoutes(query: string)
+        return routes.map(UnbrowseRouteEntity.init(summary:))
+    }
+
+    public func suggestedEntities() async throws -> [UnbrowseRouteEntity] {
+        let client = UnbrowseNodeClient()
+        let routes = try await client.searchRoutes(query: "")
+        return Array(routes.prefix(12)).map(UnbrowseRouteEntity.init(summary:))
+    }
+}
+
+/// App Intent: Run an Unbrowse goal against a website (`unbrowse_do`).
+/// Chainable in Shortcuts with macOS 26's "Use Model" Apple Intelligence action.
+@available(macOS 14.0, *)
+public struct UnbrowseDoIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Ask Website with Unbrowse"
+    public static let description = IntentDescription(
+        "Fetch live structured data from a website through your local Unbrowse node over plain HTTP.",
+        categoryName: "Web"
+    )
+    public static let openAppWhenRun: Bool = false
+
+    @Parameter(title: "Goal", description: "What you want from the website in plain words.")
+    public var goal: String
+
+    @Parameter(title: "Website URL", description: "Optional https:// URL of a page that performs the goal.")
+    public var url: URL?
+
+    public init() {}
+
+    public init(goal: String, url: URL? = nil) {
+        self.goal = goal
+        self.url = url
+    }
+
+    public func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        let client = UnbrowseNodeClient()
+        let data = try await client.doGoal(goal: goal, url: url?.absoluteString)
+        let output = String(data: data, encoding: .utf8) ?? ""
+        return .result(value: output)
+    }
+}
+
+/// App Intent: Search learned and network Unbrowse routes (`unbrowse_search`).
+@available(macOS 14.0, *)
+public struct UnbrowseSearchIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Search Unbrowse Routes"
+    public static let description = IntentDescription(
+        "Find learned website routes on this Mac and the Unbrowse network.",
+        categoryName: "Web"
+    )
+    public static let openAppWhenRun: Bool = false
+
+    @Parameter(title: "Query", description: "Site or task to search for.")
+    public var query: String
+
+    public init() {}
+
+    public init(query: String) {
+        self.query = query
+    }
+
+    public func perform() async throws -> some IntentResult & ReturnsValue<[UnbrowseRouteEntity]> {
+        let client = UnbrowseNodeClient()
+        let routes = try await client.searchRoutes(query: query)
+        return .result(value: routes.map(UnbrowseRouteEntity.init(summary:)))
+    }
+}
+
+/// App Intent: Call a learned Unbrowse route by id (`unbrowse_call`).
+@available(macOS 14.0, *)
+public struct UnbrowseCallIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Run Unbrowse Route"
+    public static let description = IntentDescription(
+        "Call a learned Unbrowse route directly over HTTP with optional JSON inputs.",
+        categoryName: "Web"
+    )
+    public static let openAppWhenRun: Bool = false
+
+    @Parameter(title: "Route", description: "The learned Unbrowse route to run.")
+    public var route: UnbrowseRouteEntity
+
+    @Parameter(title: "Inputs JSON", description: "Optional JSON object of route inputs, e.g. {\"q\":\"rust\"}.")
+    public var inputsJSON: String?
+
+    public init() {}
+
+    public init(route: UnbrowseRouteEntity, inputsJSON: String? = nil) {
+        self.route = route
+        self.inputsJSON = inputsJSON
+    }
+
+    public func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        let inputs = try parseJSONObject(inputsJSON)
+        let client = UnbrowseNodeClient()
+        let data = try await client.callRoute(id: route.id, inputs: inputs)
+        let output = String(data: data, encoding: .utf8) ?? ""
+        return .result(value: output)
+    }
+}
+
+#if canImport(FoundationModels)
+/// App Intent (macOS 26+): Ask Apple Intelligence on-device with Unbrowse tools enabled.
+@available(macOS 26.0, *)
+public struct UnbrowseAskAppleIntelligenceIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Ask Apple Intelligence with Unbrowse"
+    public static let description = IntentDescription(
+        "Use macOS's on-device Apple Intelligence model with Unbrowse tools to answer a question from live websites.",
+        categoryName: "Intelligence"
+    )
+    public static let openAppWhenRun: Bool = false
+
+    @Parameter(title: "Prompt", description: "Question or task for Apple Intelligence.")
+    public var prompt: String
+
+    @Parameter(title: "Website URL", description: "Optional starting URL for Unbrowse.")
+    public var url: URL?
+
+    public init() {}
+
+    public init(prompt: String, url: URL? = nil) {
+        self.prompt = prompt
+        self.url = url
+    }
+
+    public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        let agent = UnbrowseAppleIntelligenceAgent()
+        let answer = try await agent.ask(prompt, url: url?.absoluteString)
+        return .result(value: answer, dialog: IntentDialog(stringLiteral: answer))
+    }
+}
+#endif
+
+/// Built-in Siri and Spotlight phrases for Unbrowse.
+@available(macOS 14.0, *)
+public struct UnbrowseShortcuts: AppShortcutsProvider {
+    public static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: UnbrowseDoIntent(),
+            phrases: [
+                "Ask a website with \(.applicationName)",
+                "Fetch website data with \(.applicationName)",
+            ],
+            shortTitle: "Ask Website",
+            systemImageName: "globe"
+        )
+        AppShortcut(
+            intent: UnbrowseSearchIntent(),
+            phrases: [
+                "Search routes in \(.applicationName)",
+                "Find a route in \(.applicationName)",
+            ],
+            shortTitle: "Search Routes",
+            systemImageName: "magnifyingglass"
+        )
+        AppShortcut(
+            intent: UnbrowseCallIntent(),
+            phrases: [
+                "Run a route with \(.applicationName)",
+            ],
+            shortTitle: "Run Route",
+            systemImageName: "bolt.fill"
+        )
+    }
+}
+#endif

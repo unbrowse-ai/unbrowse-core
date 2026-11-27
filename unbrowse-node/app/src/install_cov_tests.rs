@@ -122,6 +122,18 @@ fn the_commands_are_links_to_the_programs_of_the_install_that_made_them() {
     }
 }
 
+/// When the Mac app bundles `unbrowse-apple` beside `unb`, `install` puts it in `~/.local/bin` with the rest.
+#[cfg(unix)]
+#[test]
+fn unbrowse_apple_is_linked_when_present_beside_unb() {
+    let (_s, m) = machine("links-apple", &["claude"]);
+    std::fs::write(m.programs[0].join("unbrowse-apple"), "#!/bin/sh\n").unwrap();
+    let (placed, _bin) = commands(&m.home, &m.programs[0], false).unwrap();
+    assert_eq!(placed.len(), 4);
+    let link = m.home.join(".local/bin/unbrowse-apple");
+    assert_eq!(std::fs::read_link(&link).unwrap(), m.programs[0].join("unbrowse-apple"));
+}
+
 /// The PATH line goes in once, into the file this shell reads, and a file that already names `~/.local/bin` is left
 /// exactly as it was, whatever put the line there.
 #[test]

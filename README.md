@@ -24,6 +24,7 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 | Use it | [Download the app](#install) for Mac, Windows or Linux; or `npm install -g unbrowse` |
 | Build from this repo | [Run from source](#run-from-source) |
 | Connect an agent (Claude Code, Cursor, …) | [Connect an agent](#connect-an-agent) |
+| Use with Apple Intelligence on Mac (Siri, Shortcuts, `FoundationModels`) | [Apple Intelligence on Mac](docs/guides/apple-intelligence.md) · [`integrations/apple-intelligence/`](integrations/apple-intelligence) |
 | Change the code | The [repository map](#whats-here), then the `README.md` in the directory you are touching |
 | Understand the idea | [docs/concepts/](docs/concepts/why-unbrowse.md): the concepts in plain words, from the papers, each ending with what the code does today and where it differs |
 | Read the design | [papers/](papers/README.md): the whitepaper, the economy, selection and the protocol specification, which is normative for the design |
@@ -53,7 +54,9 @@ Codex, VS Code, Gemini CLI, opencode, Hermes, OpenClaw and 15 more, whichever ar
 and gives ChatGPT and Claude on the web an address for this node, with the steps to add it. No terminal, Node or npm.
 
 - **Mac:** open the disk image and drag Unbrowse onto Applications, then open it. It is signed with Unbrowse's
-  Developer ID and notarized by Apple, so it opens like any app.
+  Developer ID and notarized by Apple, so it opens like any app. On Apple silicon Macs it also bundles
+  `unbrowse-apple` for native Apple Intelligence (`FoundationModels` on macOS 26+) and macOS App Intents (Siri,
+  Shortcuts, and Spotlight; [Apple Intelligence guide](docs/guides/apple-intelligence.md)).
 - **Windows:** run the setup. It installs for your user alone, with no administrator prompt, and opens Unbrowse when it
   finishes. It is not code-signed, so SmartScreen asks once: More info, then Run anyway.
 - **Linux:** `sudo apt install ./unbrowse_amd64.deb`, then open Unbrowse from your apps menu. The window needs GTK 4.
@@ -159,8 +162,23 @@ export UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
 unbrowse connect                        # starts the node if needed, registers your first agent with Claude Code
 ```
 
-Claude Code, Codex, OpenClaw, Hermes Agent and ElizaOS also take the node as a plugin, with the skill:
+Claude Code, Codex, OpenClaw, Hermes Agent, ElizaOS, and Apple Intelligence on Mac also take the node natively:
 [integrations/](integrations/README.md).
+
+### Apple Intelligence on Mac
+
+On Apple silicon Macs running macOS 26+ with Apple Intelligence enabled, `unbrowse-apple` gives Apple's on-device
+Foundation Model direct access to live websites through your local Unbrowse node — no cloud LLM API key needed:
+
+```bash
+unbrowse-apple status                                                           # check Apple Intelligence and the local node
+unbrowse-apple ask "Top Rust stories on Hacker News" --url "https://hn.algolia.com/?q=rust"
+```
+
+The Mac app and Swift package ([`integrations/apple-intelligence/`](integrations/apple-intelligence)) also expose
+macOS `AppIntents` for **Siri**, **Spotlight**, and **Shortcuts** (chainable with Shortcuts' **Use Model** Apple
+Intelligence action), plus `UnbrowseTools.all()` for any Swift app using `FoundationModels.LanguageModelSession`. Full
+setup and examples: [docs/guides/apple-intelligence.md](docs/guides/apple-intelligence.md).
 
 The node serves MCP at `POST /mcp` and the same actions over HTTP on `127.0.0.1:7788`
 ([unbrowse-node/README.md](unbrowse-node/README.md#the-agent-api)). A global `npm install` also puts the agent skill in
@@ -185,7 +203,7 @@ A polyglot repository, not a single-language monorepo. Each directory is its own
 | [`unbrowse-settlement/`](unbrowse-settlement) | The settlement contracts that pay contributors, sites and the network for each call | Solidity | [README](unbrowse-settlement/README.md) |
 | [`unbrowse-telemetry/`](unbrowse-telemetry) | The worker that takes nodes' anonymous usage events ([what is sent](#usage-telemetry)) | JavaScript | [README](unbrowse-telemetry/README.md) |
 | [`skills/`](skills) | Agent skills that teach an agent to use the node | Markdown | [README](skills/README.md) |
-| [`integrations/`](integrations) | The node as a plugin for Claude Code, Codex, OpenClaw, Hermes Agent and ElizaOS | TypeScript, Python | [README](integrations/README.md) |
+| [`integrations/`](integrations) | The node as a native plugin for Claude Code, Codex, OpenClaw, Hermes Agent, ElizaOS, and Apple Intelligence on Mac | TypeScript, Python, Swift | [README](integrations/README.md) |
 | [`papers/`](papers) | The design: the whitepaper, the economy, selection and the protocol specification, as Markdown and PDF | Markdown, PDF | [README](papers/README.md) |
 | [`docs/`](docs) | The docs: concepts, getting started, guides, reference, and the system docs | Markdown | [README](docs/README.md) |
 
