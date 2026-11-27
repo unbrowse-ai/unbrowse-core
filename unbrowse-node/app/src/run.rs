@@ -695,9 +695,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             let sends: Vec<&str> = route.graph.steps.iter().flat_map(|s| &s.fields).filter_map(|f| if let unbrowse_learn::Loc::Cookie(c) = &f.loc { Some(c.as_str()) } else { None }).collect();
             let jar: HashMap<String, String> = store::read_json(&store::jar_path(&root_host), &unbrowse_files::JAR);
             if let Some(choice) = crate::setups::load(&site).into_iter().find(|s| s.lost_from(&sends, &|c| jar.contains_key(c))).filter(|_| !crate::learn::own_asks::held_at(crate::learn::own_asks::Ask::Setups, "run::setups::earn")) {
-                let (jar, opened) = crate::setups::earn(&choice, &root_host, &site, who, None);
-                chose_in_browser |= opened;
-                if let Some(earned) = jar {
+                if let Some(earned) = crate::setups::earn(&choice, &root_host, &site, who, None, &mut chose_in_browser) {
                     client.absorb(earned);
                     chose = true;
                 }
@@ -738,9 +736,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         };
         // The site answered with the page that asks what the owner already chose: it is chosen again, and asked again.
         if let Some(choice) = answer.as_ref().ok().filter(|_| can_choose).and_then(|v| crate::setups::load(&site).into_iter().find(|s| s.asked_by(v))).filter(|_| !crate::learn::own_asks::held_at(crate::learn::own_asks::Ask::Setups, "run::setups::earn")) {
-            let (jar, opened) = crate::setups::earn(&choice, &root_host, &site, who, None);
-            chose_in_browser |= opened;
-            if let Some(jar) = jar {
+            if let Some(jar) = crate::setups::earn(&choice, &root_host, &site, who, None, &mut chose_in_browser) {
                 client.absorb(jar);
                 chose = true;
                 (answer, ledger) = client.call_with_ledger(&values);

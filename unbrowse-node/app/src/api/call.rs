@@ -759,6 +759,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     node.events.tell("call", &started.end(&r, paid));
     node.events.emit("activity", ());
     let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated, "fields": r.fields, "browser": r.browser });
+    if let Some(replacement) = &r.learned_again {
+        out["learned_again"] = json!(replacement);
+    }
     if let Some(more) = &r.more {
         out["more"] = json!(more);
     }

@@ -215,6 +215,7 @@ def reply_says(text):
             "learned": [row["route_id"] for row in learned if isinstance(row, dict) and isinstance(row.get("route_id"), str)]
                        if isinstance(learned, list) else [],
             "companions": [route for route in companions if isinstance(route, str)] if isinstance(companions, list) else [],
+            "page_text": isinstance(reply.get("url"), str) and isinstance(reply.get("text"), str) and bool(reply["text"].strip()),
             "answered_empty": reply.get("outcome") == "answered_empty",
             "ok": meta[-1].get("ok") is True}
 
@@ -436,6 +437,12 @@ def judge_evidence(trace):
     browser_reads = {}
     observed = set()
     closes = set()
+
+    def remember_read(group, index):
+        recent = browser_reads.setdefault(group, [])
+        recent.append(index)
+        del recent[:-3]
+
     for number, call in enumerate(trace, start=1):
         tool = call["tool"]
         result = call.get("result") or ""
@@ -444,8 +451,15 @@ def judge_evidence(trace):
         if not call.get("is_error") and tool.endswith(("unbrowse_do", "unbrowse_call")):
             if (call.get("said") or reply_says(result)).get("ok"):
                 route_read = len(replies)
-        if result and not call.get("is_error") and tool.endswith(("unbrowse_do", "unbrowse_call", "unbrowse_observe", "unbrowse_walk")):
-            observed.add(len(replies))
+        if result and not call.get("is_error"):
+            if tool.endswith(("unbrowse_do", "unbrowse_call", "unbrowse_observe", "unbrowse_walk")):
+                observed.add(len(replies))
+            if tool.startswith("mcp__unbrowse") and not tool.endswith("unbrowse_browse"):
+                said = call.get("said") or {}
+                if "page_text" not in said:
+                    said = reply_says(result)
+                if said.get("page_text"):
+                    remember_read("page text", len(replies))
         if tool.endswith("unbrowse_browse") and isinstance(words, list) and words:
             action = words[0]
             if action in ("open", "click", "fill", "type", "press", "eval", "get", "snapshot", "scroll"):
@@ -459,9 +473,7 @@ def judge_evidence(trace):
                 else:
                     observed.add(len(replies))
                     if action in ("eval", "get", "snapshot"):
-                        recent = browser_reads.setdefault(action, [])
-                        recent.append(len(replies))
-                        del recent[:-3]
+                        remember_read(action, len(replies))
         replies.append(f"{number}. {tool}: {result}")
     separator = "\n---\n"
     seen = separator.join(replies)
@@ -473,10 +485,10 @@ def judge_evidence(trace):
     lengths = [len(reply) for reply in replies]
     cap = TRACE_RESULT_LIMIT + 128
     reads = [i for recent in browser_reads.values() for i in recent[-2:]]
-    # Two brief follow-ups can come after the read that had the complete record.
+    # A read can carry more evidence than both brief follow-ups combined.
     earlier = [recent[0] for recent in browser_reads.values()
-               if len(recent) == 3 and lengths[recent[0]] > max(lengths[i] for i in recent[1:])]
-    priority = reads + earlier + ([route_read] if route_read is not None else [])
+               if len(recent) == 3 and lengths[recent[0]] > sum(lengths[i] for i in recent[1:])]
+    priority = list(dict.fromkeys(reads + earlier + ([route_read] if route_read is not None else [])))
     limits = dict(reply_allowances(lengths, priority, available * 2 // 3, cap))
     remaining = available - sum(limits.values())
     ordinary = [i for i in range(len(replies)) if i not in limits]

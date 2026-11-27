@@ -266,7 +266,8 @@ fn run_with_browser(s: &Setup, site: &str, who: &str, node: Option<&crate::Node>
             Kind::Choice => "making the site's choice didn't take a while ago, so the node isn't trying again yet".to_string(),
         });
     }
-    let mut act = |args: &[String]| crate::browse::act(args, Some(site), who, crate::browse::HEAL);
+    let mut used_browser = false;
+    let mut act = |args: &[String]| crate::browse::act_noting_browser(args, Some(site), who, crate::browse::HEAL, Some(&mut used_browser));
     let mut vault = |args: &[String]| {
         let node = node.ok_or("nothing here can open the vault")?;
         typed_at_rest(site, s.kind, || crate::browse::fill_from_vault(args, Some(site), who, crate::browse::HEAL, node.key()?, false))
@@ -275,6 +276,7 @@ fn run_with_browser(s: &Setup, site: &str, who: &str, node: Option<&crate::Node>
         rest(site, s.kind);
     }
     let done = steps_with_browser(s, &mut act, &mut vault, browser);
+    *browser |= used_browser;
     if done.is_err() {
         rest(site, s.kind);
     }
@@ -296,22 +298,20 @@ fn run_with_browser(s: &Setup, site: &str, who: &str, node: Option<&crate::Node>
     done
 }
 
-/// Runs `s`, ends the browsing, and reports the session it earned and whether it opened the page.
-pub fn earn(s: &Setup, host: &str, site: &str, who: &str, node: Option<&crate::Node>) -> (Option<HashMap<String, String>>, bool) {
-    let mut browser = false;
-    let done = run_with_browser(s, site, who, node, &mut browser);
+/// Runs `s`, ends the browsing, and returns the session it earned. Records browser use even on failure.
+pub fn earn(s: &Setup, host: &str, site: &str, who: &str, node: Option<&crate::Node>, browser: &mut bool) -> Option<HashMap<String, String>> {
+    let done = run_with_browser(s, site, who, node, browser);
     if done.is_ok() {
         crate::learn::refresh_jar(host, site);
     }
     crate::browse::heal_done(site);
-    let jar = match done {
+    match done {
         Ok(()) => Some(store::read_json(&store::jar_path(host), &unbrowse_files::JAR)),
         Err(e) => {
             eprintln!("   [setup] {site}: {e}");
             None
         }
-    };
-    (jar, browser)
+    }
 }
 
 /// What a call hands the route client: signs the site in again, when the node knows how. `tried` says the call went
@@ -325,10 +325,9 @@ pub fn signing_in(site: String, host: String, who: String, node: Option<Arc<crat
             return None;
         }
         tried.store(true, Ordering::Relaxed);
-        let (jar, opened) = earn(&s, &host, &site, &who, node.as_deref());
-        if opened {
-            browser.store(true, Ordering::Relaxed);
-        }
+        let mut opened = false;
+        let jar = earn(&s, &host, &site, &who, node.as_deref(), &mut opened);
+        browser.fetch_or(opened, Ordering::Relaxed);
         jar
     }))
 }

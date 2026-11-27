@@ -1694,6 +1694,11 @@ pub(crate) fn browsed(session: &str, site: &str) {
 /// profile: no window appears unless the door needs a person. `close` closes the session's tab, and the browser with
 /// it once no other session has a tab there.
 pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Result<String, String> {
+    act_noting_browser(args, site, who, session, None)
+}
+
+/// A setup can use the browser and still fail, so record the command separately from its result.
+pub(crate) fn act_noting_browser(args: &[String], site: Option<&str>, who: &str, session: &str, browser: Option<&mut bool>) -> Result<String, String> {
     let (site, opened) = site_for(args, site, session)?;
     // An ask on a site whose browser has gone has no page for the owner to act on: it would lock every agent out of
     // the site until it lapsed. Opening the page again ends it (the asker hears no_answer) and starts afresh.
@@ -1721,7 +1726,11 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         if session != HEAL && !owners {
             sweep(&site, Some(&tab));
         }
-        let out = Said::of(run(&site, Some(&tab), &script_timeout_first(args))?);
+        let ran = run(&site, Some(&tab), &script_timeout_first(args))?;
+        if let Some(browser) = browser {
+            *browser |= ran.status.success() || cdp_of(&site).is_some();
+        }
+        let out = Said::of(ran);
         if out.ok {
             let mut opened = OPENED.locked();
             if !opened.contains(&site) {

@@ -2123,11 +2123,6 @@ fn carries_what_was_asked(sent: &str, asked: &[String]) -> bool {
 /// browser running forever; attached browsers are always
 /// left under their original owner's control.
 pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
-    mint_noting_browser(opts, None).await
-}
-
-/// A mint that reports when it launches or connects to a browser, including walks that later fail.
-pub async fn mint_noting_browser(opts: MintOptions, note: Option<fn()>) -> Result<MintedSession, String> {
     // How many browsers one walk may ask the site in: the remembered one, one that remembers nothing, a window, and a
     // window that remembers nothing. A site that refuses all four has answered in every browser the walk can be, and
     // asking again is the loop the door wait and the retries exist to end.
@@ -2135,12 +2130,28 @@ pub async fn mint_noting_browser(opts: MintOptions, note: Option<fn()>) -> Resul
     if asked_to_stop(&opts) {
         return Err(STOPPED.to_string());
     }
-    mint_at(opts, 0, note).await
+    mint_at(opts, 0).await
+}
+
+tokio::task_local! {
+    static MINT_BROWSER_NOTE: fn();
+}
+
+/// A mint that reports when it launches or connects to a browser, including walks that later fail.
+pub async fn mint_noting_browser(opts: MintOptions, note: Option<fn()>) -> Result<MintedSession, String> {
+    match note {
+        Some(note) => MINT_BROWSER_NOTE.scope(note, mint(opts)).await,
+        None => mint(opts).await,
+    }
+}
+
+fn note_browser_started() {
+    let _ = MINT_BROWSER_NOTE.try_with(|note| note());
 }
 
 /// [`mint`] with the asks it has already made: a recursive walk counts them, so a site that keeps refusing ends in an
 /// answer instead of a new browser.
-async fn mint_at(opts: MintOptions, asked: u8, note: Option<fn()>) -> Result<MintedSession, String> {
+async fn mint_at(opts: MintOptions, asked: u8) -> Result<MintedSession, String> {
     use crate::cdp::chrome::{launch_chrome_noting_spawn, LaunchOptions};
     use crate::cdp::client::CdpClient;
 
@@ -2164,9 +2175,7 @@ async fn mint_at(opts: MintOptions, asked: u8, note: Option<fn()>) -> Result<Min
                     .ok_or("cdp endpoint has no webSocketDebuggerUrl")?
             };
             let client = CdpClient::connect(&ws).await?;
-            if let Some(note) = note {
-                note();
-            }
+            note_browser_started();
             (client, None)
         }
         None => {
@@ -2175,7 +2184,7 @@ async fn mint_at(opts: MintOptions, asked: u8, note: Option<fn()>) -> Result<Min
             launch.profile = opts.profile.clone();
             launch.args = opts.args.clone();
             launch.executable_path = opts.executable_path.clone();
-            let chrome = launch_chrome_noting_spawn(&launch, note)?;
+            let chrome = launch_chrome_noting_spawn(&launch, Some(note_browser_started))?;
             (CdpClient::connect(&chrome.ws_url).await?, Some(chrome))
         }
     };
@@ -3007,7 +3016,7 @@ async fn walk_tab(
                         retry.profile = Some(clean.clone());
                         retry.adopt = Some(remembered);
                         let throwaway = Throwaway(Some(clean));
-                        let walked = Box::pin(mint_at(retry, asked + 1, None)).await;
+                        let walked = Box::pin(mint_at(retry, asked + 1)).await;
                         // This browser was refused and closed. Even when the
                         // walk goes on to leave a *headed* browser open for a
                         // person, that is another browser and another profile:
@@ -3039,7 +3048,7 @@ async fn walk_tab(
                             retry.profile = Some(clean.clone());
                             retry.adopt = Some(remembered);
                             let throwaway = Throwaway(Some(clean));
-                            let walked = Box::pin(mint_at(retry, asked + 1, None)).await;
+                            let walked = Box::pin(mint_at(retry, asked + 1)).await;
                             // A refusal that ends the walk left no memory worth
                             // keeping. One left open for a person is the
                             // handoff's to remove when its window closes
@@ -3049,7 +3058,7 @@ async fn walk_tab(
                             }
                             return walked;
                         }
-                        return Box::pin(mint_at(retry, asked + 1, None)).await;
+                        return Box::pin(mint_at(retry, asked + 1)).await;
                     }
                     Next::WindowClean => {
                         let remembered = opts.adopt.clone().or_else(|| opts.profile.clone()).unwrap_or_default();
@@ -3060,7 +3069,7 @@ async fn walk_tab(
                         retry.profile = Some(clean.clone());
                         retry.adopt = opts.adopt.clone().or_else(|| opts.profile.clone());
                         let throwaway = Throwaway(Some(clean));
-                        let walked = Box::pin(mint_at(retry, asked + 1, None)).await;
+                        let walked = Box::pin(mint_at(retry, asked + 1)).await;
                         // A refusal that ends the walk left no memory worth keeping; one left open for a person
                         // keeps its profile for whatever they finish there.
                         if !walked.as_ref().is_err_and(|e| !e.contains("browser left open")) {
@@ -3068,7 +3077,7 @@ async fn walk_tab(
                         }
                         return walked;
                     }
-                    Next::Window => return Box::pin(mint_at(MintOptions { headed: true, ..opts.clone() }, asked + 1, None)).await,
+                    Next::Window => return Box::pin(mint_at(MintOptions { headed: true, ..opts.clone() }, asked + 1)).await,
                     Next::Stop if site_refused(&state) => "the browser is closed: only a window could ask again, and the owner keeps windows off".to_string(),
                     Next::Stop => "the page never answered, so the site refused nothing: the browser is closed and its profile stays as it was".to_string(),
                 }

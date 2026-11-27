@@ -34,6 +34,8 @@
   "api::tests::a_profile_wait_never_outlasts_the_reply",
   "api::tests::a_reply_is_never_over_the_ceiling",
   "api::tests::a_batch_names_its_ask_and_each_page_its_own",
+  "api::tests::a_batch_joining_a_standalone_empty_walk_keeps_browser_evidence",
+  "api::tests::a_batch_reports_a_browser_that_exits_during_the_walk",
   "api::tests::a_routes_records_are_read_on_its_answer_whole_not_on_the_replys_view",
   "api::tests::after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_call",
   "api::tests::a_walk_and_its_replay_return_the_same_saved_records",
