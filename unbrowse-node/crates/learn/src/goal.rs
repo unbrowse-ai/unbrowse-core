@@ -86,11 +86,17 @@ pub fn fields(goal: &str) -> Vec<Field> {
     // ask with (`for a party size and a date`), not when the goal goes on to a verb (`and list the title`).
     for part in tail.split(',') {
         let mut asking_with = false;
+        // A seeking word met, and no condition since: its "for" names what is sought (`search ebay for laptop prices`).
+        let mut seeking = false;
         let words: Vec<&str> = part.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
         for (at, &w) in words.iter().enumerate() {
-            let before = at.checked_sub(1).map(|b| words[b]);
-            if CONDITIONS.contains(&w) && !(w == "for" && before.is_some_and(|b| SEEKS.contains(&b))) {
+            if SEEKS.contains(&w) {
+                seeking = true;
+            } else if w == "for" && seeking {
+                seeking = false;
+            } else if CONDITIONS.contains(&w) {
                 asking_with = true;
+                seeking = false;
             } else if matches!(w, "and" | "or" | "then") && !words.get(at + 1).is_some_and(|next| THINGS.contains(next)) {
                 asking_with = false;
             }
@@ -112,8 +118,9 @@ pub fn fields(goal: &str) -> Vec<Field> {
 /// The words that seek what follows their "for": `search for`, `look for`, `check for`.
 const SEEKS: [&str; 8] = ["search", "searching", "look", "looking", "check", "hunt", "shop", "ask"];
 
-/// The words that start another thing named, as `a date` does after `for a party size and`.
-const THINGS: [&str; 5] = ["a", "an", "the", "its", "their"];
+/// The words that start another thing named, as `a date` does after `for a party size and`. Not `the`, `its` or
+/// `their`: those point back at the results (`and their prices`, `and the date of each`), which is what is asked for.
+const THINGS: [&str; 2] = ["a", "an"];
 
 /// The words after which a goal says what to ask about, not what to give back: `times for a party size on a date`.
 const CONDITIONS: [&str; 13] = ["on", "for", "at", "in", "by", "near", "during", "between", "within", "before", "after", "until", "since"];
@@ -1102,6 +1109,13 @@ mod tests {
         assert!(prices.iter().any(|f| f.word == "prices" && f.shape == Shape::Money), "{:?}", words(&prices));
         let version = fields("check for the latest version of react");
         assert!(version.iter().any(|f| f.word == "version" && f.shape == Shape::ReleaseVersion), "{:?}", words(&version));
+        let laptops = fields("search ebay for laptop prices");
+        assert!(laptops.iter().any(|f| f.word == "prices" && f.shape == Shape::Money), "{:?}", words(&laptops));
+        // What follows "and their" or "and the" is the results' own: asked for, with its shape.
+        let hotels = fields("list hotels in paris and their prices");
+        assert!(hotels.iter().any(|f| f.word == "prices" && f.shape == Shape::Money), "{:?}", words(&hotels));
+        let events = fields("list events in singapore and the date of each");
+        assert!(events.iter().any(|f| f.word == "date" && f.shape == Shape::Date), "{:?}", words(&events));
     }
 
     #[test]
