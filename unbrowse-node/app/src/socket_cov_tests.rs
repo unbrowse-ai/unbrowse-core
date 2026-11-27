@@ -231,7 +231,7 @@ fn a_site_holding_a_card_is_sent_no_frame() {
 fn a_route_with_no_socket_is_not_a_socket_route() {
     store::scratch_home("socket-none");
     let mut r = route(None, true, "https://example.com/");
-    let c = call(&mut r, &HashMap::new(), "agent");
+    let c = call(&mut r, &HashMap::new(), "agent", true);
     assert_eq!(c.answer.unwrap_err(), "not a socket route");
     assert!(!c.possible_commit);
 }
@@ -242,7 +242,7 @@ fn a_call_missing_a_value_opens_no_socket() {
     store::scratch_home("socket-call-missing");
     let (port, seen) = socket(None, |_| vec![], None);
     let mut r = route(Some(route_at(port, vec![text("a"), input("who")], &[], false)), true, "https://example.com/");
-    let c = call(&mut r, &HashMap::new(), "agent");
+    let c = call(&mut r, &HashMap::new(), "agent", true);
     assert_eq!(c.answer.unwrap_err(), "the route needs a value for who");
     assert!(!c.possible_commit);
     assert!(seen.frames.lock().unwrap().is_empty());
@@ -254,13 +254,13 @@ fn a_call_answered_says_a_write_may_have_landed() {
     store::scratch_home("socket-call-ok");
     let (port, seen) = socket(None, |_| vec!["{\"ok\":1}".into()], None);
     let mut r = route(Some(route_at(port, vec![text("{\"to\":\""), input("to"), text("\"}")], &[], false)), true, "https://example.com/");
-    let c = call(&mut r, &values(&[("to", "ann")]), "agent");
+    let c = call(&mut r, &values(&[("to", "ann")]), "agent", true);
     assert_eq!(c.answer.unwrap(), json!({"ok": 1}));
     assert!(c.possible_commit);
     assert_eq!(*seen.frames.lock().unwrap(), vec!["{\"to\":\"ann\"}".to_string()]);
     let (port, _) = socket(None, |_| vec!["{\"ok\":1}".into()], None);
     let mut r = route(Some(route_at(port, vec![text("{}")], &[], false)), false, "https://example.com/");
-    assert!(!call(&mut r, &HashMap::new(), "agent").possible_commit, "a read changes nothing");
+    assert!(!call(&mut r, &HashMap::new(), "agent", true).possible_commit, "a read changes nothing");
 }
 
 /// A frame the socket took and got no answer for is never sent twice: the call fails there, without opening the
@@ -270,7 +270,7 @@ fn a_frame_taken_without_answer_is_not_healed_but_may_have_landed() {
     store::scratch_home("socket-call-taken");
     let (port, _) = socket(None, |_| vec![], Some(1));
     let mut r = route(Some(route_at(port, vec![text("{}")], &[], false)), true, "https://example.com/");
-    let c = call(&mut r, &HashMap::new(), "agent");
+    let c = call(&mut r, &HashMap::new(), "agent", true);
     assert_eq!(c.answer.unwrap_err(), "the socket took the frame but said nothing back");
     assert!(c.possible_commit);
 }
@@ -283,7 +283,7 @@ fn a_refused_socket_whose_page_cannot_open_says_both() {
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     // The page is this machine's own: the node's browser never browses it.
     let mut r = route(Some(route_at(free, vec![text("{}")], &[], false)), true, "http://127.0.0.1/");
-    let c = call(&mut r, &HashMap::new(), "agent");
+    let c = call(&mut r, &HashMap::new(), "agent", true);
     let err = c.answer.unwrap_err();
     assert!(err.starts_with("the socket refused:"), "{err}");
     assert!(err.contains("; and "), "{err}");
@@ -297,7 +297,7 @@ fn a_socket_with_no_origin_is_not_healed() {
     let mut s = route_at(1, vec![text("{}")], &[], false);
     s.url = "no origin".into();
     let mut r = route(Some(s), false, "https://example.com/");
-    let c = call(&mut r, &HashMap::new(), "agent");
+    let c = call(&mut r, &HashMap::new(), "agent", true);
     assert!(c.answer.unwrap_err().starts_with("the socket's address:"));
 }
 
