@@ -34,11 +34,11 @@ same lines streaming, tool calls included), so every reader of it (`qa/costs.py`
                                              server (`--standalone`); each server's tools are queried
                                              (tools/list) for the init event, so a run whose server never answered
                                              says so instead of claiming the tools.
-                        --strict-mcp-config  a home of its own for the child, so a global config's servers, skills
-                                             and plugins cannot leak into a run that asked for only these ones.
+                        --strict-mcp-config  use a private home and disable project config discovery so only the
+                                             explicitly supplied MCP servers are loaded.
                         --system-prompt      like --append-system-prompt: comes before the prompt.
                         --no-session-persistence   `--archived`, so a CI run stays out of the list.
-                        --setting-sources project   the project config is read anyway.
+                        --setting-sources project   OpenCode discovers project config unless strict MCP is set.
                         --model              a name with a provider (`provider/model`) is carried over; a bare Claude
                                              alias (`sonnet`) is Claude's vocabulary and becomes AGENT_MODEL, and the
                                              log and the job summary say so. A Claude model is refused outright:
@@ -56,7 +56,9 @@ A flag that cannot be honoured exactly is refused by name, never quietly dropped
 """
 from __future__ import annotations
 
+import base64
 import fcntl
+import http.client
 import json
 import os
 import shutil
@@ -64,11 +66,34 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 BILLED_TOKENS_DEFAULT = 2_000_000
 # The repository variable AGENT_MODEL names the same model; a run without it says it fell back here (UNB-248: 23-24 Nov
 # 2026 QA ran on a flash model nobody had chosen for it).
 DEFAULT_MODEL = "opencode-go/deepseek-v4-pro"
+SUBSCRIPTION_MODEL = "openai/gpt-6.2-sol#ultrafast-high"
+MODEL_KEYS = ("OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+# A gated model is not in the public registry opencode resolves a name against: OrcaRouter gives a key 229 models and the
+# world 213, and its security models (OrcaCyber Zero 1.5) are among the gated ones, so opencode says "Model unavailable"
+# before it sends anything. Declare the router and the model in the config this script writes, with the key the step
+# holds, and the name runs. `baseURL` is the router's OpenAI-compatible endpoint.
+ROUTERS = {
+    "orcarouter": {
+        "name": "OrcaRouter",
+        "npm": "@ai-sdk/openai-compatible",
+        "baseURL": "https://api.orcarouter.ai/v1",
+        "key": "ORCAROUTER_API_KEY",
+        "models": {
+            "orca/orcacyber-zero-1.5": {
+                "name": "OrcaCyber Zero 1.5 (OrcaRouter)",
+                "limit": {"context": 1_000_000, "output": 32_768},
+                "tool_call": True,
+                "reasoning": True,
+            },
+        },
+    },
+}
 CLAUDE_FAMILIES = ("claude", "sonnet", "opus", "haiku", "fable")
 
 # Claude's tool name to opencode 2.x's permission action. 2.x folds write and patch into `edit`, calls bash `shell`
@@ -256,18 +281,39 @@ def name_each_server_tool(args: dict, servers: dict) -> None:
     args["allowed"] = out
 
 
-def opencode_config(args: dict, servers: dict) -> str:
+def opencode_config(args: dict, servers: dict, model: str) -> str:
     """The config this run needs, in a folder of its own, handed to the child as `OPENCODE_CONFIG`. Runs side by side
     share the checkout they run in, so a config written there is another run's, or gone once the run that wrote it
     ends (the gate's slice runs three clients at once: they came up with no MCP tool at all, PR agent checks
-    45328727914). The checkout's own `opencode.json`, if it has one, is still read by the child as its project config."""
+    45328727914)."""
     name_each_server_tool(args, servers)
     cfg: dict = {"update": "disable", "snapshots": False, "formatter": False}
-    cfg["mcp"] = {"servers": {
-        name: {"type": "local", "command": [d["command"], *d.get("args", [])],
-               "environment": d.get("env", {}), "enabled": True}
-        for name, d in servers.items()
-    }}
+    if model == SUBSCRIPTION_MODEL:
+        cfg["providers"] = {"openai": {"models": {"gpt-6.2-sol": {"variants": [{
+            "id": "ultrafast-high",
+            "settings": {"reasoningEffort": "high"},
+            "body": {"service_tier": "ultrafast", "store": False},
+        }]}}}}
+        # The Responses endpoint accepts a delegated OAuth bearer for ChatGPT plan usage.
+        cfg["providers"]["openai"]["settings"] = {"baseURL": "https://api.openai.com/v1"}
+        cfg["agents"] = {"title": {"disabled": True}, "compaction": {"model": model}}
+    router = ROUTERS.get(model.split("/", 1)[0])
+    if router and model.split("/", 1)[1] in router["models"]:
+        cfg.setdefault("providers", {})[model.split("/", 1)[0]] = {
+            "npm": router["npm"],
+            "name": router["name"],
+            "settings": {"baseURL": router["baseURL"], "apiKey": "{env:" + router["key"] + "}"},
+            "models": {model.split("/", 1)[1]: router["models"][model.split("/", 1)[1]]},
+        }
+    mcp_servers = {}
+    for name, server in servers.items():
+        environment = server.get("env", {})
+        command = [server["command"], *server.get("args", [])]
+        if model == SUBSCRIPTION_MODEL and "OPENAI_API_KEY" not in environment:
+            # OpenCode's local MCP launcher inherits the model process's environment.
+            command = ["/usr/bin/env", "-u", "OPENAI_API_KEY", *command]
+        mcp_servers[name] = {"type": "local", "command": command, "environment": environment, "enabled": True}
+    cfg["mcp"] = {"servers": mcp_servers}
     permission = rules(args)
     if permission:
         cfg["permissions"] = permission
@@ -338,6 +384,8 @@ def is_claude(model: str) -> bool:
 
 def pick_model(asked: str | None, env: dict) -> tuple[str, list[str]]:
     """The model opencode runs, and a line for each way it differs from what was asked. Refuses a Claude model."""
+    if (env.get("AGENT_AUTH") or "").casefold() == "chatgpt":
+        return SUBSCRIPTION_MODEL, []
     notes: list[str] = []
     switch = (env.get("AGENT_MODEL") or "").strip()
     if asked and "/" in asked:
@@ -375,13 +423,55 @@ def announce(lines: list[str]) -> None:
             f.writelines(f"- agent_cli: {line}\n" for line in lines)
 
 
-def run_opencode(args: dict, workspace: str) -> int:
+def fetch_subscription_access(url: str, key: str) -> str:
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme != "https" or not parts.hostname or parts.username is not None or
+                parts.path != "/v1/chatgpt-access" or parts.query or parts.fragment):
+            raise Refused("expected the HTTPS ChatGPT credential endpoint")
+        connection = http.client.HTTPSConnection(parts.netloc, timeout=40)
+    except ValueError:
+        raise Refused("expected the HTTPS ChatGPT credential endpoint") from None
+    try:
+        connection.request("POST", parts.path, headers={"Authorization": "Bearer " + key})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise Refused(f"ChatGPT credentials could not be issued (HTTP {response.status})")
+        return json.loads(response.read(16384))["access_token"]
+    except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError):
+        raise Refused("ChatGPT credentials could not be retrieved") from None
+    finally:
+        connection.close()
+
+
+def subscription_access() -> str:
+    token = os.environ.pop("OPENCODE_CHATGPT_ACCESS_TOKEN", "")
+    key = os.environ.pop("OPENCODE_CHATGPT_CREDENTIAL_KEY", "")
+    url = os.environ.get("OPENCODE_CHATGPT_CREDENTIAL_URL", "")
+    if not token and key and url:
+        token = fetch_subscription_access(url, key)
+    try:
+        _, encoded, _ = token.split(".")
+        claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        if (claims["iss"].rstrip("/") == "https://auth.openai.com" and
+                claims["aud"] == "https://api.openai.com/v1" and
+                "chatgpt.tokens.use.direct" in claims["scope"].split() and
+                type(claims["exp"]) is int and type(claims["iat"]) is int and
+                time.time() < claims["exp"] and 0 < claims["exp"] - claims["iat"] <= 3660):
+            return token
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    raise Refused("expected a current OpenCode ChatGPT OAuth access token with plan usage enabled")
+
+
+def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
+    subscription = tempfile.TemporaryDirectory(prefix="agent-cli-subscription-") if access else None
     model, notes = pick_model(args["model"], os.environ)
     print(f"agent_cli: opencode runs {model}", file=sys.stderr, flush=True)
     announce(notes)
     prompt = args["prompt"] if not args["system"] else f"{args['system']}\n\n{args['prompt']}"
     servers = mcp_servers(args)
-    written = opencode_config(args, servers)
+    written = opencode_config(args, servers, model)
     # A private server (`--standalone`): 2.x otherwise serves every run on the machine from one background service,
     # and a run gets what that service holds.
     argv = ["opencode", "--standalone", "run", "--format", "json", "-m", model, "--archived", prompt]
@@ -390,12 +480,17 @@ def run_opencode(args: dict, workspace: str) -> int:
         argv.insert(-1, "--auto")
     env = dict(os.environ)
     env["OPENCODE_CONFIG"] = written
+    if subscription:
+        env["XDG_DATA_HOME"] = subscription.name
+        # OpenCode's Responses transport sends this variable as the bearer. The token carries ChatGPT plan scope.
+        env["OPENAI_API_KEY"] = access
     home = None
     if "--strict-mcp-config" in args["passive"]:
-        # Only the MCP servers given: a global config's servers, skills and plugins don't leak in. The model's key
-        # comes from OPENCODE_API_KEY, so there is nothing else this home is needed for.
+        # The Mac runner still discovered the owner's .opencode as project config with a private HOME. That config
+        # defined the same MCP server name as the gate's scratch node. Keep the explicit OPENCODE_CONFIG as the source.
         home = tempfile.mkdtemp(prefix="agent-cli-home-")
         env["HOME"] = home
+        env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
     tokens_cap = args["tokens"]
     turns_cap = args["max_turns"]
     started = time.time()
@@ -492,6 +587,8 @@ def run_opencode(args: dict, workspace: str) -> int:
         shutil.rmtree(os.path.dirname(written), ignore_errors=True)
         if home:
             shutil.rmtree(home, ignore_errors=True)
+        if subscription:
+            subscription.cleanup()
     if stopped:
         print(f"agent_cli: stopped at {stopped}", file=sys.stderr, flush=True)
     result = {
@@ -658,8 +755,19 @@ def main(argv: list[str]) -> int:
         announce(notes)
         print(model)
         return 0
-    if (os.environ.get("AGENT_CLI") or "claude") == "claude":
+    use_subscription = (os.environ.get("AGENT_AUTH") or "").casefold() == "chatgpt"
+    if use_subscription:
+        for key in MODEL_KEYS:
+            os.environ.pop(key, None)
+    elif (os.environ.get("AGENT_CLI") or "claude") == "claude":
         return run_claude(argv)
+    if use_subscription and argv == ["--check-subscription"]:
+        try:
+            subscription_access()
+        except Refused as error:
+            print(f"::error::agent_cli: {error}", file=sys.stderr)
+            return 2
+        return 0
     args = parse(argv)
     # The caller's directory, not GITHUB_WORKSPACE: the skill sessions cd into a project of their own before asking,
     # and the config and the child belong where the caller stands.
@@ -668,6 +776,8 @@ def main(argv: list[str]) -> int:
         print("agent_cli: AGENT_CLI=opencode but no `opencode` on PATH", file=sys.stderr)
         return 127
     try:
+        if use_subscription:
+            return run_opencode(args, workspace, subscription_access())
         return run_opencode(args, workspace)
     except Refused as e:
         print(f"::error::agent_cli: refused: {e}", file=sys.stderr)
