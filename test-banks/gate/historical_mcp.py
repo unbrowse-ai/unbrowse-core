@@ -46,7 +46,7 @@ def valid_reply(answer, request_id):
     if type(answer["id"]) is bool or answer["id"] != request_id:
         return False
     if "result" in answer:
-        return "error" not in answer
+        return "error" not in answer and isinstance(answer["result"], dict)
     error = answer.get("error")
     return (isinstance(error, dict) and type(error.get("code")) is int
             and isinstance(error.get("message"), str))
@@ -69,7 +69,9 @@ def forward(url, headers, line, message, output_lock):
             if not valid_reply(answer, message["id"]):
                 raise ValueError("MCP reply has an invalid response envelope")
             if "result" in answer:
-                session = response.getheader("mcp-session-id")
+                sessions = [value.strip() for value in (response.headers.get_all("mcp-session-id") or []) if value.strip()]
+                if len(sessions) == 1:
+                    session = sessions[0]
         else:
             problem = f"HTTP {response.status}"
     except (OSError, http.client.HTTPException):
