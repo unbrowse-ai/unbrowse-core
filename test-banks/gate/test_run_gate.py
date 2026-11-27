@@ -1443,7 +1443,7 @@ class RunAgain(Fixture):
                         notification_overlapped.set()
                     notification_done.set()
                     return
-                result = True
+                result = {"tools": []} if method == "tools/list" else ({} if method == "initialize" else True)
                 if method == "slow":
                     slow_started.set()
                     result = quick_arrived.wait(2)
