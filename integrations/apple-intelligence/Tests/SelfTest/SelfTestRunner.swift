@@ -254,7 +254,6 @@ struct SelfTestRunner {
             ("client_collects_still_working_ask_to_completion", testClientCollectsStillWorkingAsk),
             ("app_intents_resolves_unfetched_network_route_ids", testAppIntentsResolvesUnfetchedNetworkRoute),
             ("cli_response_status_detects_ok_false_and_non_null_error", testResponseFailureDetection),
-            ("notch_geometry_anchors_hardware_notch_and_external_displays", testNotchGeometry),
             ("shortcut_installer_generates_valid_binary_workflow_plist", testShortcutWorkflowPlist),
             ("client_refuses_tampered_replies_and_redirects", testClientRefusesTamperedRepliesAndRedirects),
             ("foundation_models_tools_work_end_to_end", testFoundationModelsTools),
@@ -483,33 +482,6 @@ struct SelfTestRunner {
         try assertTrue(UnbrowseResponseStatus.indicatesFailure(Data(#"{"ok":false}"#.utf8)))
         try assertTrue(UnbrowseResponseStatus.indicatesFailure(Data(#"{"how":"called","result":{"ok":false,"error":"http 403"}}"#.utf8)))
         try assertTrue(UnbrowseResponseStatus.indicatesFailure(Data(#"{"error":{"code":"owner_unavailable"}}"#.utf8)))
-    }
-
-    static func testNotchGeometry() async throws {
-        // 14-inch MacBook Pro (1512x982 logical) with ~192pt hardware camera notch at top center.
-        let mbp = NotchGeometry.compute(
-            screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
-            auxiliaryTopLeft: CGRect(x: 0, y: 944, width: 660, height: 38),
-            auxiliaryTopRight: CGRect(x: 852, y: 944, width: 660, height: 38),
-            safeAreaTop: 38
-        )
-        try assertTrue(mbp.hasHardwareNotch, "MacBook Pro display must detect hardware notch")
-        try assertEqual(Int(mbp.notchWidth), 192, "notch width")
-        try assertEqual(Int(mbp.collapsedFrame.maxY), 982, "collapsed HUD anchored flush to top bezel")
-        try assertEqual(Int(mbp.expandedFrame.maxY), 982, "expanded HUD anchored flush to top bezel")
-        try assertTrue(mbp.expandedFrame.width > mbp.collapsedFrame.width, "expanded HUD widens smoothly")
-        try assertTrue(mbp.expandedFrame.height > mbp.collapsedFrame.height, "expanded HUD drops below notch")
-
-        // Non-notch external monitor (2560x1440, no auxiliary top areas).
-        let ext = NotchGeometry.compute(
-            screenFrame: CGRect(x: 0, y: 0, width: 2560, height: 1440),
-            auxiliaryTopLeft: nil,
-            auxiliaryTopRight: nil,
-            safeAreaTop: 0
-        )
-        try assertTrue(!ext.hasHardwareNotch, "external monitor must not claim hardware notch")
-        try assertEqual(Int(ext.collapsedFrame.midX), 1280, "pill centered horizontally")
-        try assertEqual(Int(ext.collapsedFrame.maxY), 1440, "pill flush to top edge")
     }
 
     static func testShortcutWorkflowPlist() async throws {

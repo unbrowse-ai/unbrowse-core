@@ -45,19 +45,7 @@ What happens under the hood:
 
 Pass `--json` for machine-readable output (`{"ok": true, "model": "apple-intelligence-on-device", "answer": "..."}`), `--clipboard` to attach a copied URL or text from the macOS clipboard, `--copy` to copy the answer back to the clipboard, and `--notify` for a macOS Notification Center banner when the call completes.
 
-## 3. MacBook Notch HUD & Menu Bar (`unbrowse-apple notch`)
-
-Launch a native SwiftUI/AppKit Dynamic Island HUD anchored flush with the MacBook Pro / Air camera notch (or top-center pill on external displays):
-
-```sh
-unbrowse-apple notch
-```
-
-- **Ambient notch wings**: shows live local node status and route count beside the camera notch.
-- **Hover, click, or drag-and-drop**: click the notch — or drag any URL from Safari, Chrome, Arc, or Slack onto the notch — to expand an on-device Apple Intelligence prompt panel with one-click clipboard URL paste and answer copy.
-- **Menu bar companion**: adds a sparkles status item to toggle the notch HUD, refresh routes, or install the Apple Shortcut.
-
-## 4. Use in Shortcuts, Siri, and Spotlight
+## 3. Use in Shortcuts, Siri, and Spotlight
 
 ### One-click Apple Shortcut (`unbrowse-apple shortcut`)
 

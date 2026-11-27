@@ -28,8 +28,6 @@ struct UnbrowseAppleCLI {
                 try await runSearch(Array(args.dropFirst()))
             case "call":
                 try await runCall(Array(args.dropFirst()))
-            case "notch":
-                await runNotch()
             case "shortcut":
                 try runShortcut(Array(args.dropFirst()))
             default:
@@ -55,9 +53,6 @@ struct UnbrowseAppleCLI {
               Run macOS's on-device Apple Intelligence model with Unbrowse tools.
               --clipboard attaches a URL (or text) from the macOS clipboard; --copy copies the answer.
               Requires Apple Silicon and macOS 26+ with Apple Intelligence enabled.
-
-          unbrowse-apple notch
-              Launch the native MacBook Notch Dynamic Island HUD and Menu Bar companion.
 
           unbrowse-apple shortcut [--out <path>] [--no-open]
               Generate, Apple-sign, and open "Ask Unbrowse.shortcut" in Apple Shortcuts
@@ -226,19 +221,6 @@ struct UnbrowseAppleCLI {
         }
         #endif
         throw UnbrowseError.appleIntelligenceUnavailable("requires macOS 26.0+ with Apple Intelligence enabled")
-    }
-
-    private static func runNotch() async {
-        #if canImport(AppKit) && canImport(SwiftUI)
-        if #available(macOS 14.0, *) {
-            await MainActor.run {
-                NotchHUDController.launch()
-            }
-            return
-        }
-        #endif
-        fputs("unbrowse-apple notch requires macOS 14.0+ with AppKit and SwiftUI\n", stderr)
-        exit(1)
     }
 
     private static func runShortcut(_ args: [String]) throws {

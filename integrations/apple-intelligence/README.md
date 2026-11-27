@@ -8,8 +8,8 @@ Apple's on-device language model runs locally on Apple silicon with no cloud API
 
 | Piece | What it does | Requirements |
 |---|---|---|
-| `unbrowse-apple` CLI | On-device Apple Intelligence (`ask`, `--clipboard`, `--copy`, `--notify`), MacBook Notch Dynamic Island HUD (`notch`), 1-click Apple Shortcut installer (`shortcut`), readiness check (`status`), and signed route calls (`do`, `search`, `call`, `tools`) | Apple silicon Mac, macOS 26+ with Apple Intelligence enabled for `ask`; macOS 14+ for `notch`/`shortcut`/`do`/`search`/`call` |
-| `UnbrowseAppleIntelligence` Swift library | Drop-in `FoundationModels.Tool` array (`UnbrowseTools.all()`), on-device `UnbrowseAppleIntelligenceAgent`, `ShortcutInstaller`, `MacClipboard`, `NotchGeometry`, and signed `UnbrowseNodeClient` | Swift 6, macOS 26+ for `FoundationModels`, macOS 14+ for client & intents |
+| `unbrowse-apple` CLI | On-device Apple Intelligence (`ask`, `--clipboard`, `--copy`, `--notify`), 1-click Apple Shortcut installer (`shortcut`), readiness check (`status`), and signed route calls (`do`, `search`, `call`, `tools`) | Apple silicon Mac, macOS 26+ with Apple Intelligence enabled for `ask`; macOS 14+ for `shortcut`/`do`/`search`/`call` |
+| `UnbrowseAppleIntelligence` Swift library | Drop-in `FoundationModels.Tool` array (`UnbrowseTools.all()`), on-device `UnbrowseAppleIntelligenceAgent`, `ShortcutInstaller`, `MacClipboard`, and signed `UnbrowseNodeClient` | Swift 6, macOS 26+ for `FoundationModels`, macOS 14+ for client & intents |
 | `UnbrowseIntents.appex` (`AppIntents`) | Native `AppIntentsExtension` (`Ask Website with Unbrowse`, `Search Unbrowse Routes`, `Run Unbrowse Route`, `Ask Apple Intelligence with Unbrowse`, `UnbrowseRouteEntity`, `UnbrowseShortcuts`) bundled inside `Unbrowse.app/Contents/PlugIns/` on Xcode builds | macOS 14+ (macOS 26+ for the on-device model intent) |
 
 ## Quick start
@@ -22,11 +22,10 @@ Apple's on-device language model runs locally on Apple silicon with no cloud API
 unbrowse-apple status
 ```
 
-3. Ask Apple Intelligence on-device, launch the MacBook Notch HUD, or install the Apple Shortcut:
+3. Ask Apple Intelligence on-device or install the Apple Shortcut:
 
 ```sh
 unbrowse-apple ask "What are the top Rust stories on Hacker News right now?" --url "https://hn.algolia.com/?q=rust"
-unbrowse-apple notch       # MacBook Notch Dynamic Island HUD + Menu Bar companion (supports URL drag-and-drop)
 unbrowse-apple shortcut    # builds, Apple-signs, and opens Ask Unbrowse.shortcut in Shortcuts
 ```
 
