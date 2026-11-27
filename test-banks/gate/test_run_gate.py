@@ -602,6 +602,22 @@ class JudgeEvidence(unittest.TestCase):
         self.assertIn("The flight is en route", evidence)
         self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
 
+    def test_two_short_followups_keep_the_substantive_browser_read(self):
+        trace = [call("unbrowse_browse", "earlier browser result " * 180) for _ in range(20)]
+        answers = [
+            "leading page text " * 100 + "Verified completion" + " later rows" * 165,
+            "First follow-up",
+            "Latest status",
+        ]
+        for answer in answers:
+            read = call("unbrowse_browse", answer)
+            read["input"] = {"do": ["eval", "document.body.innerText"]}
+            trace.append(read)
+        evidence = run_gate.judge_evidence(trace)
+        self.assertIn("Verified completion", evidence)
+        self.assertIn("Latest status", evidence)
+        self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_four_browser_reads_keep_snapshot_evidence_alongside_a_route(self):
         reads = []
         for action in ("snapshot", "eval"):
@@ -630,12 +646,14 @@ class JudgeEvidence(unittest.TestCase):
                 read = call("unbrowse_browse", "b" * 7970)
                 read["input"] = {"do": [action]}
                 reads.append(read)
+        reads[0]["result"] = "b" * 1200 + "Browser completion proof" + "b" * 6746
         route = call("unbrowse_do", json.dumps({"how": "called", "result": {
             "ok": True, "data": "c" * 5000 + "Route answer" + "d" * 2900,
         }}))
         closed = call("unbrowse_browse", "Saved route: retained-on-close")
         closed["input"] = {"do": ["close"]}
         evidence = run_gate.judge_evidence([*actions, *reads, route, closed])
+        self.assertIn("Browser completion proof", evidence)
         self.assertIn("Saved route: retained-on-close", evidence)
         self.assertIn("Route answer", evidence)
         self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)

@@ -678,6 +678,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
             return Err(e);
         }
     };
+    if r.browser || r.learned_again.is_some() {
+        super::goal::note_page_browser_used();
+    }
     // A request the rule refused was never sent, so the call was never made: no line, passed or failed, and the body
     // is set aside so the entry is skipped (R2.28). The place the fetch took under the cap is given back.
     if let (Some(why), Some(f)) = (&r.refused, &route.fetched) {

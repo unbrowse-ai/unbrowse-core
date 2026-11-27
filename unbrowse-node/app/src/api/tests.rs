@@ -45,17 +45,39 @@ fn a_route_an_agent_is_shown_carries_no_body() {
     assert_eq!(shown, route_json(&route));
 }
 
-#[test]
-fn a_batched_learn_reports_browser_use_before_a_browserless_call() {
-    let route = route("items", "shop.example", "list the items", &[]);
+#[tokio::test]
+async fn a_batched_learn_reports_browser_use_before_a_browserless_call() {
     let url = "https://shop.example/items";
-    let call = json!({ "ok": true, "route_id": "items", "browser": false, "data": [1] });
     for walked in [true, false] {
-        let learned = goal::learned_goal_reply(&route, "the rule", call.clone(), walked);
-        let page = page_answer(url, std::time::Duration::ZERO, Ok(learned));
+        let learned = goal::with_page_browser_evidence(async {
+            if walked {
+                goal::note_page_browser_used();
+            }
+            Ok(json!({ "how": "learned", "route": { "id": "items" },
+                "result": { "ok": true, "route_id": "items", "browser": false, "data": [1] } }))
+        }).await;
+        let page = page_answer(url, std::time::Duration::ZERO, learned);
         assert_eq!(page["browser"], walked);
         assert_eq!(page["route_id"], "items");
     }
+}
+
+#[tokio::test]
+async fn a_batched_replay_reports_browser_use_from_an_earlier_route() {
+    let url = "https://shop.example/items";
+    let plain_reply = || Ok(json!({ "how": "called", "route": { "id": "selected" },
+        "result": { "ok": true, "route_id": "executed", "browser": false, "data": [1] } }));
+    let (browser, plain) = tokio::join!(
+        goal::with_page_browser_evidence(async {
+            goal::note_page_browser_used();
+            tokio::task::yield_now().await;
+            plain_reply()
+        }),
+        goal::with_page_browser_evidence(async { plain_reply() }),
+    );
+    let page = |reply| page_answer(url, std::time::Duration::ZERO, reply);
+    assert_eq!(page(browser)["browser"], true);
+    assert_eq!(page(plain)["browser"], false);
 }
 
 /// The owner's window is told what a picture is by what it is: a PNG (what a window off a Mac draws) as a PNG.
