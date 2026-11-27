@@ -1406,7 +1406,7 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     // session's — kept in the jar by name, with no producer and no page. The answer is the proof, never the walk's
     // value matching.
     if live && !route.write {
-        route = mint_if_the_site_answers(route, trace);
+        route = mint_if_the_site_answers(route, &trace);
     }
     if unbrowse_learn::goal::opens_with_a_read(what) && route.write {
         return Err("the page's candidate changes state, so it cannot answer a read-only goal".into());
