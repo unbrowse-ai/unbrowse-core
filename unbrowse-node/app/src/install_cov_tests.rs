@@ -338,12 +338,42 @@ fn the_nodes_site_files_in_the_skill_are_ours_and_survive_an_install() {
     let codex = m.home.join(".codex/skills/unbrowse");
     std::fs::create_dir_all(claude.join("sites")).unwrap();
     std::fs::write(claude.join("sites/INDEX.md"), "# Sites this node has tools for\n").unwrap();
-    std::fs::write(claude.join(".gitignore"), "sites/\n").unwrap();
+    std::fs::write(claude.join("sites").join(super::SITES_WRITTEN), "INDEX.md\n").unwrap();
+    std::fs::write(claude.join(".gitignore"), super::SITES_IGNORE).unwrap();
     assert_eq!(copies(&m), vec![claude.clone(), codex.clone()]);
     let again = run(&m, &m.programs[0], Parts { skill: true, commands: false }, false);
     assert!(again.skill.iter().all(|p| p.kept.is_none()), "nothing is the owner's: {again:?}");
     assert_eq!(read_at(&claude.join("sites/INDEX.md")), "# Sites this node has tools for\n");
-    assert_eq!(read_at(&claude.join(".gitignore")), "sites/\n");
+    assert_eq!(read_at(&claude.join(".gitignore")), super::SITES_IGNORE);
     std::fs::write(codex.join("SKILL.md"), "the owner's edit").unwrap();
     assert_eq!(copies(&m), vec![claude], "an edited copy is the owner's: the node writes nothing into it");
+}
+
+/// Only what the node wrote under the copy is the install's: a note of the owner's under `sites/`, a `.gitignore` the
+/// owner edited, or a link where `sites` would be makes the copy the owner's, so the node writes nothing into it and a
+/// reinstall keeps it aside instead of writing over it.
+#[test]
+fn an_owners_file_or_a_link_among_the_nodes_writes_makes_the_copy_theirs() {
+    let (_s, m) = machine("sites-owner", &["claude"]);
+    run(&m, &m.programs[0], Parts { skill: true, commands: false }, false);
+    let claude = m.home.join(".claude/skills/unbrowse");
+    std::fs::create_dir_all(claude.join("sites")).unwrap();
+    std::fs::write(claude.join("sites").join(super::SITES_WRITTEN), "INDEX.md\n").unwrap();
+    std::fs::write(claude.join("sites/INDEX.md"), "# Sites\n").unwrap();
+    assert_eq!(copies(&m), vec![claude.clone()]);
+    std::fs::write(claude.join("sites/my-notes.md"), "mine").unwrap();
+    assert!(copies(&m).is_empty(), "an owner's note under sites/ makes the copy theirs");
+    std::fs::remove_file(claude.join("sites/my-notes.md")).unwrap();
+    std::fs::write(claude.join(".gitignore"), "node_modules/\n").unwrap();
+    assert!(copies(&m).is_empty(), "an owner's .gitignore makes the copy theirs");
+    std::fs::remove_file(claude.join(".gitignore")).unwrap();
+    assert_eq!(copies(&m), vec![claude.clone()]);
+    #[cfg(unix)]
+    {
+        let elsewhere = m.home.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::remove_dir_all(claude.join("sites")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, claude.join("sites")).unwrap();
+        assert!(copies(&m).is_empty(), "a linked sites folder is not the node's");
+    }
 }

@@ -15,8 +15,8 @@ use serde_json::Value;
 /// How long the node waits after a route changed before it rewrites the site files, so a burst is one write.
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// What `.gitignore` says.
-const IGNORE: &str = "# Written by the Unbrowse node: the site files name this machine's sites and goals. Never commit them.\nsites/\n";
+// What `.gitignore` says, and the list of what the node wrote under `sites/`: `install` keeps both.
+use crate::install::SITES_IGNORE as IGNORE;
 
 static DIRTY: AtomicBool = AtomicBool::new(false);
 
@@ -109,32 +109,68 @@ pub fn files_of(entries: &[Value]) -> Vec<(String, String)> {
     out
 }
 
+use crate::install::SITES_WRITTEN as WRITTEN;
+
+/// Whether `path` is a link (followed by nothing here) rather than a file or folder of its own.
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false)
+}
+
 /// Writes `files` into `dir/sites` and the `.gitignore` beside them, removing a site file no route stands for now;
-/// whether anything changed. A file already as it should be is not written again.
+/// whether anything changed. A file already as it should be is not written again. Only what the node wrote is its
+/// own: `sites/.written` records those names, and a file it doesn't name (the owner's own notes, a file of the same
+/// name made by hand) is never replaced or removed. A `.gitignore` the node didn't write is left as it is, and a link
+/// at `sites`, `.gitignore` or any file the node would write is refused, never written through.
 pub fn write_into(dir: &Path, files: &[(String, String)]) -> Result<bool, String> {
     let sites = dir.join("sites");
+    let ignore = dir.join(".gitignore");
+    for p in [&sites, &ignore] {
+        if is_link(p) {
+            return Err(format!("{} is a link: the node writes only into a folder of its own", p.display()));
+        }
+    }
     std::fs::create_dir_all(&sites).map_err(|e| format!("{}: {e}", sites.display()))?;
+    let record = sites.join(WRITTEN);
+    if is_link(&record) {
+        return Err(format!("{} is a link: the node writes only into a folder of its own", record.display()));
+    }
+    let before: Vec<String> = std::fs::read_to_string(&record).unwrap_or_default().lines().map(str::to_string).filter(|n| !n.is_empty()).collect();
     let mut changed = false;
     let mut put = |path: &Path, text: &str| -> Result<(), String> {
+        if is_link(path) {
+            return Err(format!("{} is a link: the node writes only into a folder of its own", path.display()));
+        }
         if std::fs::read_to_string(path).ok().as_deref() != Some(text) {
             std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
             changed = true;
         }
         Ok(())
     };
-    put(&dir.join(".gitignore"), IGNORE)?;
-    for (name, text) in files {
-        put(&sites.join(name), text)?;
+    match std::fs::read_to_string(&ignore) {
+        Ok(text) if text != IGNORE => {}
+        _ => put(&ignore, IGNORE)?,
     }
-    let keep: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
-    for entry in std::fs::read_dir(&sites).map_err(|e| e.to_string())?.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.ends_with(".md") && !keep.contains(&name.as_str()) {
-            std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
-            changed = true;
+    let (mut written, mut removed) = (Vec::new(), false);
+    for (name, text) in files {
+        let path = sites.join(name);
+        if path.exists() && !before.contains(name) {
+            continue;
+        }
+        put(&path, text)?;
+        written.push(name.clone());
+    }
+    for name in &before {
+        if !written.contains(name) && name.ends_with(".md") && !name.contains(['/', '\\']) {
+            let path = sites.join(name);
+            if !is_link(&path) && path.is_file() {
+                std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+                removed = true;
+            }
         }
     }
-    Ok(changed)
+    let list: String = written.iter().map(|n| format!("{n}\n")).collect();
+    put(&record, &list)?;
+    Ok(changed || removed)
 }
 
 #[cfg(test)]
@@ -179,6 +215,39 @@ mod tests {
         assert_eq!(write_into(&dir, &one), Ok(true));
         assert!(!dir.join("sites/b.example.md").exists(), "a site no route stands for leaves");
         assert_eq!(std::fs::read_to_string(dir.join("SKILL.md")).unwrap(), "the skill");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the owner keeps in the skill's folder is theirs: a `.gitignore` of their own and a note under `sites/`
+    /// survive every rewrite, a file the node never wrote is not written over, and a link where the node would write
+    /// is refused, not followed.
+    #[test]
+    fn the_owners_own_files_and_links_are_never_written_or_removed() {
+        let dir = std::env::temp_dir().join(format!("skill-sites-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sites")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(dir.join("sites/my-notes.md"), "mine").unwrap();
+        std::fs::write(dir.join("sites/a.example.md"), "my own a.example notes").unwrap();
+        let both = files_of(&[entry("a_example__x_aaaaaa", "a.example", "a", serde_json::json!([])), entry("b_example__x_bbbbbb", "b.example", "b", serde_json::json!([]))]);
+        assert_eq!(write_into(&dir, &both), Ok(true));
+        assert_eq!(std::fs::read_to_string(dir.join(".gitignore")).unwrap(), "node_modules/\n", "the owner's ignore file is theirs");
+        assert_eq!(std::fs::read_to_string(dir.join("sites/a.example.md")).unwrap(), "my own a.example notes", "a file the node didn't write isn't written over");
+        assert!(dir.join("sites/b.example.md").is_file() && dir.join("sites/INDEX.md").is_file());
+        assert_eq!(write_into(&dir, &files_of(&[])), Ok(true));
+        assert!(!dir.join("sites/b.example.md").exists(), "a file the node wrote leaves when no route stands for it");
+        assert_eq!(std::fs::read_to_string(dir.join("sites/my-notes.md")).unwrap(), "mine", "the owner's note stays");
+        assert!(dir.join("sites/a.example.md").is_file(), "the owner's same-named file stays");
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            let linked = dir.join("linked");
+            std::fs::create_dir_all(&linked).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, linked.join("sites")).unwrap();
+            assert!(write_into(&linked, &both).is_err(), "a linked sites folder is refused");
+            assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing was written through the link");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

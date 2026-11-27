@@ -50,6 +50,34 @@ const SKILL_FILE: &str = "SKILL.md";
 /// counts them as its own and leaves them where they are.
 pub const NODE_WRITES: &[&str] = &["sites", ".gitignore"];
 
+/// The `.gitignore` the node writes beside `sites/` (`skill_sites`).
+pub const SITES_IGNORE: &str = "# Written by the Unbrowse node: the site files name this machine's sites and goals. Never commit them.\nsites/\n";
+
+/// The list, inside `sites/`, of the files the node wrote there (`skill_sites`): only these are ever replaced or removed.
+pub const SITES_WRITTEN: &str = ".written";
+
+/// Whether what is at `dir/<name>` (one of [`NODE_WRITES`]) is exactly what the node keeps there: a `.gitignore` saying
+/// only [`SITES_IGNORE`], or a `sites` folder of its own holding nothing but the files [`SITES_WRITTEN`] names. A link,
+/// an edited ignore file or a file of the owner's under `sites` is not the node's, so the copy isn't an install's.
+fn is_the_nodes(dir: &Path, name: &str) -> bool {
+    let path = dir.join(name);
+    if is_link(&path) {
+        return false;
+    }
+    match name {
+        ".gitignore" => fs::read_to_string(&path).ok().as_deref() == Some(SITES_IGNORE),
+        "sites" => {
+            let Ok(entries) = fs::read_dir(&path) else { return false };
+            let written: Vec<String> = fs::read_to_string(path.join(SITES_WRITTEN)).unwrap_or_default().lines().map(str::to_string).collect();
+            entries.flatten().all(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                !is_link(&e.path()) && e.path().is_file() && (n == SITES_WRITTEN || written.contains(&n))
+            })
+        }
+        _ => false,
+    }
+}
+
 /// SHA-256 of the skill this program carries, as hex: what `settings.tools_skill` holds, so a newer skill is put in
 /// place once and not on every start.
 pub fn skill_hash() -> String {
@@ -209,7 +237,7 @@ fn ours(dir: &Path) -> bool {
     let mut seen = 0;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name == RECORD || NODE_WRITES.contains(&name.as_str()) {
+        if name == RECORD || (NODE_WRITES.contains(&name.as_str()) && is_the_nodes(dir, &name)) {
             continue;
         }
         let Some(want) = written.get(&name).and_then(|v| v.as_str()) else { return false };
