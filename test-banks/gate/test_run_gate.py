@@ -643,6 +643,18 @@ class JudgeEvidence(unittest.TestCase):
         self.assertIn("confirmed", evidence)
         self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
 
+    def test_tools_that_return_page_text_keep_the_seen_record(self):
+        snapshots = [call("unbrowse_browse", "s" * 7970) for _ in range(2)]
+        for snapshot in snapshots:
+            snapshot["input"] = {"do": ["snapshot"]}
+        latest = call("unbrowse_do", json.dumps({"result": {"ok": True, "data": "r" * 4900}}))
+        text = ("x" * 800 + "Actual departure observed").ljust(1500, "y")
+        observed = call("unbrowse_challenge", json.dumps({"url": "https://example.com/", "text": text}))
+        ordinary = [call("unbrowse_search", "f" * 7970) for _ in range(20)]
+        evidence = run_gate.judge_evidence([*snapshots, latest, *ordinary, observed, observed])
+        self.assertIn("Actual departure observed", evidence)
+        self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_the_two_latest_browser_reads_keep_their_allowance_when_lengths_tie(self):
         reads = []
         for marker in ("earlier", "Required completion", "latest"):
@@ -653,6 +665,16 @@ class JudgeEvidence(unittest.TestCase):
         evidence = run_gate.judge_evidence([*reads, *ordinary])
         self.assertIn("Required completion", evidence)
         self.assertIn("latest", evidence)
+
+    def test_nearly_equal_snapshots_keep_the_two_newest_full_allowances(self):
+        reads = []
+        for length, marker in ((8000, "earlier"), (7999, "Verified result"), (7999, "Current result")):
+            read = call("unbrowse_browse", ("x" * 4500 + marker).ljust(length, "y"))
+            read["input"] = {"do": ["snapshot"]}
+            reads.append(read)
+        evidence = run_gate.judge_evidence([*reads, call("unbrowse_observe", "z" * 8000)])
+        self.assertIn("Verified result", evidence)
+        self.assertIn("Current result", evidence)
 
     def test_a_route_reply_keeps_room_for_a_browser_observation(self):
         click = call("unbrowse_browse", "Done")

@@ -41,6 +41,17 @@ where
     })
 }
 
+async fn watch_browser_walk<T: Send + 'static>(stop: Arc<std::sync::atomic::AtomicBool>, work: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
+    let (answer, walked) = tokio::task::spawn_blocking(move || {
+        unbrowse_learn::mint::stops_with(stop, || learn::with_browser_walk_evidence(work))
+    })
+    .await?;
+    if walked {
+        note_page_browser_used();
+    }
+    Ok(answer)
+}
+
 /// What an agent wants, done the fastest way there is: the route that does it, called; else the call the page makes
 /// for it, learned from one walk of the page and called; else the page itself, open in the node's browser for the
 /// agent to drive (`unbrowse_browse`), which learns from every step. A write that fails is answered as it failed and
@@ -252,16 +263,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let began = std::time::Instant::now();
             let (n, who, page, wanted, first, given) = (node.clone(), a.name.clone(), url.clone(), goal.clone(), route.clone(), inputs.clone());
             // The browser's walk for the value ends on the ask's stop flag, as a learn's does.
-            let stop = super::mcp::ask_stop();
             super::asks::phase("confirm");
-            let confirmed = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || {
-                learn::with_browser_walk_evidence(|| learn::confirm::confirm_by_use(&n.walks, &page, &wanted, &who, &first, &given, Some(&n)))
-            })).await.map(|(confirmed, walked)| {
-                if walked {
-                    note_page_browser_used();
-                }
-                confirmed
-            });
+            let confirmed = watch_browser_walk(super::mcp::ask_stop(), move || learn::confirm::confirm_by_use(&n.walks, &page, &wanted, &who, &first, &given, Some(&n))).await;
             node.events.emit("activity", ());
             let confirmation = match confirmed {
                 Ok(Ok(c)) => c,
@@ -307,7 +310,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             };
             match answered {
                 Ok(r) => {
-                    let mut reply = json!({ "how": "learned", "picked_by": BY_THE_WALK, "route": route_json(&standing), "result": records_for_ask(r, &standing, &ask, &body.fields, whole) });
+                    let mut reply = json!({ "how": "learned", "picked_by": "the browser, for this value", "route": route_json(&standing), "result": records_for_ask(r, &standing, &ask, &body.fields, whole) });
                     reply["route"]["verdict"] = json!(confirmation.verdict.word());
                     reply["route"]["why"] = json!(confirmation.verdict.why());
                     if standing.id != route.id {
@@ -2082,7 +2085,7 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
     // outlives the request's future, so the future's end is passed in as a flag, and the profile it held goes back.
     let stop = super::mcp::ask_stop();
     let unanswered = super::mcp::StopsUnlessAnswered(Some(stop.clone()));
-    let (out, walked) = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || {
+    let out = watch_browser_walk(stop, move || {
         let events = n.events.clone();
         // Pictures are their own small event (the window fetches the bytes); the rest is the eye's.
         let eye = move |e: learn::Eye| match &e {
@@ -2090,13 +2093,10 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
             _ => events.tell("eye", &e),
         };
         // `learn::save_learned` logs what became of the route: learned, or an old record that stood.
-        learn::with_browser_walk_evidence(|| learn::learn_goal_walked(&n.walks, &url, &goal, &who, &eye, Some(&n)))
-    }))
+        learn::learn_goal_walked(&n.walks, &url, &goal, &who, &eye, Some(&n))
+    })
     .await
     .map_err(|e| Unlearned::Hands(e.to_string()))?;
-    if walked {
-        note_page_browser_used();
-    }
     unanswered.answered();
     node.events.emit("activity", ());
     let (route, by, walk) = out?;

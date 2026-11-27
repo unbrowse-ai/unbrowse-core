@@ -131,6 +131,51 @@ async fn a_batched_failed_walk_keeps_browser_evidence() {
     crate::apischema::check(&types["PageAnswer"], &page, &types).unwrap();
 }
 
+/// A browser that starts then exits before opening DevTools still counts for that page.
+#[cfg(unix)]
+#[test]
+fn a_batch_reports_a_browser_that_exits_during_the_walk() {
+    const CHILD: &str = "UNBROWSE_TEST_BATCH_BROWSER_EXITS";
+    const TEST: &str = "api::tests::a_batch_reports_a_browser_that_exits_during_the_walk";
+    let fixture = if let Some(path) = std::env::var_os(CHILD) {
+        std::path::PathBuf::from(path)
+    } else {
+        let fixture = store::scratch_home("batch-browser-fixture");
+        let cli = fixture.join("unavailable-cli");
+        std::fs::write(&cli, "").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, &fixture)
+            .env("UNBROWSE_BROWSER", cli)
+            .env_remove("UNBROWSE_CDP")
+            .status().unwrap();
+        let _ = std::fs::remove_dir_all(fixture);
+        assert!(status.success(), "the isolated batch test failed: {status}");
+        return;
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let browser = fixture.join("browser");
+    let started = browser.with_extension("started");
+    std::fs::write(&browser, "#!/bin/sh\nprintf started > \"$0.started\"\nexit 44\n").unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (home, rt, node, agent, port) = node_and_site_with_browser("batch-browser-exits",
+        vec![(200, "<html><body><button>Find things</button></body></html>")],
+        Some(browser.display().to_string()));
+    let url = format!("http://127.0.0.1:{port}/find");
+    let ask = |browser: &str| {
+        let body = DoBody { goal: "list the things".into(), url: String::new(), inputs: HashMap::new(), session: String::new(), browser: browser.into(), fields: Vec::new(), many: true, budget_usdc: None };
+        let args = json!({ "pages": [&url] });
+        rt.block_on(do_pages_asked(&node, &agent, body, pages_arg(&args), &args)).unwrap()["pages"][0].clone()
+    };
+    let declined = ask("never");
+    assert!(declined.get("browser").is_none() && !started.exists(), "{declined}");
+    let page = ask("auto");
+    assert!(started.exists(), "the browser process started: {page}");
+    assert_eq!(page["browser"], true, "{page}");
+    assert_ne!(page["outcome"], "answered", "{page}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// The owner's window is told what a picture is by what it is: a PNG (what a window off a Mac draws) as a PNG.
 #[test]
 fn a_picture_is_served_as_what_it_is() {
@@ -3327,10 +3372,17 @@ fn a_route_another_node_listed_signs_in_only_as_this_nodes_own_owner() {
 /// A node with an agent, for a goal run straight through `do_goal`, and a site on this machine that answers each
 /// request with the next of `answers` (status and body), the last one from then on.
 fn node_and_site(name: &str, answers: Vec<(u16, &'static str)>) -> (std::path::PathBuf, tokio::runtime::Runtime, Arc<Node>, agents::Agent, u16) {
+    node_and_site_with_browser(name, answers, None)
+}
+
+fn node_and_site_with_browser(name: &str, answers: Vec<(u16, &'static str)>, browser: Option<String>) -> (std::path::PathBuf, tokio::runtime::Runtime, Arc<Node>, agents::Agent, u16) {
     use std::io::{BufRead, Write};
     let home = store::scratch_home(name);
     let h = home.clone();
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || {
+        store::use_home(&h);
+        crate::browsers::for_this_test(browser.clone());
+    }).build().unwrap();
     store::use_home(&home);
     store::save_settings(&store::Settings { fetch_browser: false, ..store::Settings::default() }).unwrap();
     let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
