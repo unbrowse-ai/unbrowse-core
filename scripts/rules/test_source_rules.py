@@ -281,6 +281,7 @@ OFF_THE_CALL_PATH = {
     "rpc.unbrowse.ai": "chain RPC gateway for signed-in nodes (settlement, not calls); falls back to Arc's public RPC, off with UNBROWSE_GATEWAY=off",
     "rpc.mainnet.arc.io": "Arc's public chain RPC",
     "rpc.testnet.arc.io": "Arc's public chain RPC (testnet)",
+    "arc-rpc.publicnode.com": "Allnodes' public Arc mainnet RPC, the second RPC a node not signed in checks chain reads against (settlement, not calls); the owner's check_rpc replaces it",
     "faucet.circle.com": "a link shown to the owner for test USDC",
     "registry.npmjs.org": "the update check",
     "accounts.google.com": "a site a passkey sign-in names (a site, not a service of ours)",
