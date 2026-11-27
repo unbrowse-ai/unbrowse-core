@@ -576,6 +576,19 @@ class JudgeEvidence(unittest.TestCase):
         self.assertIn("Requested record", evidence)
         self.assertEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
 
+    def test_route_reserve_does_not_crowd_out_earlier_browser_snapshot_evidence(self):
+        snap1 = call("unbrowse_browse", "a" * 3300 + "SNAP_COMPLETION_PROOF" + "b" * 4650)
+        snap1["input"] = {"do": ["snapshot"]}
+        snap2 = call("unbrowse_browse", "c" * 7970)
+        snap2["input"] = {"do": ["snapshot"]}
+        route = call("unbrowse_do", json.dumps({"how": "called", "result": {
+            "ok": True, "data": "d" * 7900,
+        }}))
+        other = call("unbrowse_search", "e" * 7970)
+        evidence = run_gate.judge_evidence([snap1, snap2, route, other])
+        self.assertIn("SNAP_COMPLETION_PROOF", evidence)
+        self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_a_followup_using_the_same_read_action_keeps_the_earlier_record(self):
         trace = [call("unbrowse_browse", "earlier browser result " * 180) for _ in range(20)]
         read = call("unbrowse_browse", "leading page text " * 38 + "Actual departure 9:56 PM" + " later rows" * 205)

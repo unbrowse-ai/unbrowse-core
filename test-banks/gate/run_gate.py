@@ -459,7 +459,8 @@ def judge_evidence(trace):
     # Follow-up browser reads can use the same action as the read that found the record.
     reads = sorted((i for recent in browser_reads.values() for i in recent), key=lambda i: len(replies[i]))
     other = [i for i in range(len(replies)) if i != route_read and i not in reads]
-    reserve = max(remaining * 2 // 3, remaining - sum(len(replies[i]) for i in other))
+    ratio_num, ratio_den = (4, 5) if route_read is not None else (2, 3)
+    reserve = max(remaining * ratio_num // ratio_den, remaining - sum(len(replies[i]) for i in other))
     for position, i in enumerate(reads):
         share = reserve // (len(reads) - position)
         replies[i] = limit_evidence(replies[i], max(0, min(share, TRACE_RESULT_LIMIT + 128)))
