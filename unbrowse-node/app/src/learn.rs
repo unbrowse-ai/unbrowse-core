@@ -1182,9 +1182,10 @@ pub fn data_names(data: &serde_json::Value, subject: &[String]) -> bool {
 /// join values said back one by one (`2024-01-01:2024-06-30`).
 /// The page itself carries every piece of its address by being asked for it, so where its own state says a piece back,
 /// the piece may be the thing it shows (`/package/react`, its state naming `react`) or the kind of thing it is: a
-/// word the goal names (`an OpenTable restaurant`) is the kind, the site's word for its pages, and OpenTable's
-/// `/restaurant/profile/1414`, embedding photos whose source is "restaurant", made the route word a caller's value
-/// (UNB-314). Another call carrying the piece says whose it is either way.
+/// word the goal names (`an OpenTable restaurant`) standing before the address's last piece is the kind, the site's
+/// word for its pages, and OpenTable's `/restaurant/profile/1414`, embedding photos whose source is "restaurant",
+/// made the route word a caller's value (UNB-314). The last piece is the thing the page shows (`goal::thing_of`),
+/// whatever the goal says of it (`list versions of react`). Another call carrying the piece says whose it is either way.
 fn said_back(segs: &[String], answering: &[&Exchange], page: &url::Url, goal: &str) -> std::collections::BTreeSet<usize> {
     let mut out = std::collections::BTreeSet::new();
     let named = words(goal);
@@ -1204,7 +1205,8 @@ fn said_back(segs: &[String], answering: &[&Exchange], page: &url::Url, goal: &s
         let is_leaf = |v: &str| leaves.iter().any(|l| l == v);
         for (i, seg) in segs.iter().enumerate() {
             let piece = seg.to_lowercase();
-            if piece.len() < 2 || !carried(&piece) || (itself && the_kind(&piece)) {
+            let last = segs.iter().rposition(|s| !s.is_empty()) == Some(i);
+            if piece.len() < 2 || !carried(&piece) || (itself && !last && the_kind(&piece)) {
                 continue;
             }
             let whole = is_leaf(&piece);
@@ -10138,6 +10140,7 @@ mod tests {
         let state = serde_json::json!({ "windowVariables": { "__STATE__": { "package": { "name": "react", "versions": ["19.0.0", "18.3.1"] } } } });
         let shown = Trace { exchanges: vec![main_page(200, pkg, &format!("<html><head><title>react</title><script type=\"application/json\">{state}</script></head><body><p>react</p></body></html>"))], inputs: vec![] };
         assert_eq!(path_inputs(pkg, "list versions of a package", &shown).0, vec![("package".to_string(), "react".to_string())]);
+        assert_eq!(path_inputs(pkg, "list versions of react", &shown).0, vec![("package".to_string(), "react".to_string())], "the goal naming the thing shown");
         let site = site_of("book.example");
         let view = view_of("t", url, &site, &trace, 0);
         let values = asked_values(url, &path);
