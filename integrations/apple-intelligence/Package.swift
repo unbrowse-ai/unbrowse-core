@@ -15,6 +15,10 @@ let package = Package(
             name: "unbrowse-apple",
             targets: ["unbrowse-apple"]
         ),
+        .executable(
+            name: "UnbrowseIntents",
+            targets: ["UnbrowseIntents"]
+        ),
     ],
     targets: [
         .target(
@@ -28,6 +32,14 @@ let package = Package(
             name: "unbrowse-apple",
             dependencies: ["UnbrowseAppleIntelligence"],
             path: "Sources/unbrowse-apple",
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
+        .executableTarget(
+            name: "UnbrowseIntents",
+            dependencies: ["UnbrowseAppleIntelligence"],
+            path: "Sources/UnbrowseIntents",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
             ]

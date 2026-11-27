@@ -43,23 +43,35 @@ What happens under the hood:
 3. The node replays the learned route over plain HTTP (or learns it once from the page if no route exists yet) and returns a signed reply (`unbrowse/reply/v1`).
 4. `ResponseCompactor` shapes the JSON response to fit Apple Intelligence's on-device 4,096-token context window, and the on-device model answers using the real site data.
 
-Pass `--json` for machine-readable output (`{"ok": true, "model": "apple-intelligence-on-device", "answer": "..."}`).
+Pass `--json` for machine-readable output (`{"ok": true, "model": "apple-intelligence-on-device", "answer": "..."}`), `--clipboard` to attach a copied URL or text from the macOS clipboard, `--copy` to copy the answer back to the clipboard, and `--notify` for a macOS Notification Center banner when the call completes.
 
-## 3. Use in Shortcuts, Siri, and Spotlight
+## 3. MacBook Notch HUD & Menu Bar (`unbrowse-apple notch`)
 
-### Chain Unbrowse with Shortcuts' "Use Model" action (macOS 26+)
+Launch a native SwiftUI/AppKit Dynamic Island HUD anchored flush with the MacBook Pro / Air camera notch (or top-center pill on external displays):
 
-Shortcuts on macOS 26 includes Apple's built-in **Use Model** action (On-Device or Private Cloud Compute). You can combine it with `unbrowse-apple` in two steps:
+```sh
+unbrowse-apple notch
+```
 
-1. Add **Run Shell Script** running `~/.local/bin/unbrowse-apple do --goal "top stories" --url "https://hn.algolia.com/?q=apple"` (or `unbrowse-apple ask "..."`).
-2. Add **Use Model**, pass the output of step 1 as input, and write your instruction (for example: *"List the top 5 stories with titles and links as bullet points"*).
-3. Send the result to **Show Result**, **Create Note**, **Add Reminder**, or **Copy to Clipboard**, and trigger it from Siri, Spotlight, or the menu bar.
+- **Ambient notch wings**: shows live local node status and route count beside the camera notch.
+- **Hover, click, or drag-and-drop**: click the notch — or drag any URL from Safari, Chrome, Arc, or Slack onto the notch — to expand an on-device Apple Intelligence prompt panel with one-click clipboard URL paste and answer copy.
+- **Menu bar companion**: adds a sparkles status item to toggle the notch HUD, refresh routes, or install the Apple Shortcut.
 
-Because Unbrowse returns clean structured JSON instead of megabytes of HTML, the on-device model gets high-signal data while staying well inside its token limit.
+## 4. Use in Shortcuts, Siri, and Spotlight
 
-### Native `AppIntents` in Swift macOS apps
+### One-click Apple Shortcut (`unbrowse-apple shortcut`)
 
-The `UnbrowseAppleIntelligence` Swift package also provides four macOS `AppIntents` and a `UnbrowseRouteEntity` type ready to compile into any Swift macOS app or App Intents extension built with Xcode:
+Generate, Apple-sign (via `/usr/bin/shortcuts sign --mode anyone`), and open a ready-to-import **Ask Unbrowse** shortcut in one command:
+
+```sh
+unbrowse-apple shortcut
+```
+
+Click **Add Shortcut** in Shortcuts to trigger on-device Apple Intelligence + Unbrowse from **Siri**, **Spotlight**, the **Menu Bar**, or **Quick Actions**.
+
+### Native `UnbrowseIntents.appex` in `Unbrowse.app` and Swift macOS apps
+
+When built with Xcode (such as macOS 26 release builds of `Unbrowse-macos-arm64.dmg`), `Unbrowse.app` also embeds `Contents/PlugIns/UnbrowseIntents.appex` with extracted `Metadata.appintents`, registering four native actions directly in **Siri**, **Spotlight**, and **Shortcuts** the moment you drag `Unbrowse.app` into Applications. The same `AppIntents` types are exported by the `UnbrowseAppleIntelligence` Swift package for any third-party Swift macOS app:
 
 | Action | Siri / Spotlight phrase | What it does |
 |---|---|---|
