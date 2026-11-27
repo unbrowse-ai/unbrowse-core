@@ -1,9 +1,27 @@
 // One CI run as the dashboard keeps it. The collector builds it, the Worker checks it before it is stored.
 
+// A bank verdict's counts, as gate.py prints them: "right 7, set aside 1, confidently wrong 1, honest fail 0, error 0".
+export const BANK_COUNTS = [
+  { key: "right", label: "right" },
+  { key: "aside", label: "set aside" },
+  { key: "wrong", label: "confidently wrong" },
+  { key: "fail", label: "honest fail" },
+  { key: "error", label: "error" },
+];
+// The top 1,000 sites' verdict counts each task under exactly one of these (promotion_gate.py's COUNTED_IN_ORDER, then
+// the tasks with no result), so together they are its tasks.
+export const TOP1K_COUNTS = [
+  ...BANK_COUNTS,
+  { key: "unfinished", label: "unfinished" },
+  { key: "browsed", label: "warm browsed" },
+  { key: "infra", label: "infra" },
+  { key: "notrun", label: "not run" },
+];
+
 export const METRICS = [
   "slice_right", "slice_aside", "slice_wrong", "slice_fail", "slice_error", "slice_tasks",
   "full_right", "full_aside", "full_wrong", "full_fail", "full_error", "full_tasks",
-  "top1k_right", "top1k_aside", "top1k_wrong", "top1k_fail", "top1k_error", "top1k_tasks",
+  ...TOP1K_COUNTS.map((c) => `top1k_${c.key}`), "top1k_tasks",
   "qa_pass", "qa_checks_pass", "qa_checks_total",
   "cost_usd",
   "coverage_pct", "coverage_covered", "coverage_total",
