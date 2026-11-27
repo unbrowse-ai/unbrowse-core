@@ -86,17 +86,19 @@ pub fn fields(goal: &str) -> Vec<Field> {
     // ask with (`for a party size and a date`), not when the goal goes on to a verb (`and list the title`).
     for part in tail.split(',') {
         let mut asking_with = false;
-        // A seeking word met, and no condition since: its "for" names what is sought (`search ebay for laptop prices`).
-        let mut seeking = false;
+        // A seeking word's "for", with at most two words between, names what is sought (`search ebay for laptop prices`); further
+        // on, the goal has said what it seeks and the "for" asks with something (`search available booking times for
+        // a date`).
+        let mut sought_at: Option<usize> = None;
         let words: Vec<&str> = part.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
         for (at, &w) in words.iter().enumerate() {
             if SEEKS.contains(&w) {
-                seeking = true;
-            } else if w == "for" && seeking {
-                seeking = false;
+                sought_at = Some(at);
+            } else if w == "for" && sought_at.is_some_and(|s| at - s <= 3) {
+                sought_at = None;
             } else if CONDITIONS.contains(&w) {
                 asking_with = true;
-                seeking = false;
+                sought_at = None;
             } else if matches!(w, "and" | "or" | "then") && !words.get(at + 1).is_some_and(|next| THINGS.contains(next)) {
                 asking_with = false;
             }
@@ -1109,6 +1111,8 @@ mod tests {
         assert!(prices.iter().any(|f| f.word == "prices" && f.shape == Shape::Money), "{:?}", words(&prices));
         let version = fields("check for the latest version of react");
         assert!(version.iter().any(|f| f.word == "version" && f.shape == Shape::ReleaseVersion), "{:?}", words(&version));
+        let later = fields("search available booking times for a date and party size");
+        assert!(later.iter().all(|f| f.shape == Shape::Plain), "{:?}", words(&later));
         let laptops = fields("search ebay for laptop prices");
         assert!(laptops.iter().any(|f| f.word == "prices" && f.shape == Shape::Money), "{:?}", words(&laptops));
         // What follows "and their" or "and the" is the results' own: asked for, with its shape.

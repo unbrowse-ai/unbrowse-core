@@ -1188,8 +1188,14 @@ pub fn data_names(data: &serde_json::Value, subject: &[String]) -> bool {
 /// whatever the goal says of it (`list versions of react`). Another call carrying the piece says whose it is either way.
 fn said_back(segs: &[String], answering: &[&Exchange], page: &url::Url, goal: &str) -> std::collections::BTreeSet<usize> {
     let mut out = std::collections::BTreeSet::new();
-    let named = words(goal);
-    let the_kind = |piece: &str| named.iter().any(|w| w == piece || w.strip_suffix('s') == Some(piece) || piece.strip_suffix('s') == Some(w.as_str()));
+    // The goal's words for a kind of thing: one it names with "a", "an", "each", "every" or "any" a word or two before
+    // (`an OpenTable restaurant`, `a package`). A word it names bare (`react`, `r/rust`) is the thing itself.
+    let said: Vec<String> = goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
+    let named: Vec<&String> = (0..said.len())
+        .filter(|&j| said[j].chars().count() >= 3 && (j.saturating_sub(2)..j).any(|i| matches!(said[i].as_str(), "a" | "an" | "each" | "every" | "any")))
+        .map(|j| &said[j])
+        .collect();
+    let the_kind = |piece: &str| named.iter().any(|w| *w == piece || w.strip_suffix('s') == Some(piece) || piece.strip_suffix('s') == Some(w.as_str()));
     for e in answering {
         let itself = e.url.host_str() == page.host_str() && e.url.path() == page.path();
         let Some(answer) = e.json_body() else { continue };
@@ -10141,6 +10147,11 @@ mod tests {
         let shown = Trace { exchanges: vec![main_page(200, pkg, &format!("<html><head><title>react</title><script type=\"application/json\">{state}</script></head><body><p>react</p></body></html>"))], inputs: vec![] };
         assert_eq!(path_inputs(pkg, "list versions of a package", &shown).0, vec![("package".to_string(), "react".to_string())]);
         assert_eq!(path_inputs(pkg, "list versions of react", &shown).0, vec![("package".to_string(), "react".to_string())], "the goal naming the thing shown");
+        // A thing the goal names bare, anywhere in the address, is the caller's too.
+        let top = "https://forum.example/r/rust/top";
+        let state = serde_json::json!({ "windowVariables": { "__STATE__": { "community": { "name": "rust" }, "posts": [{ "title": "Rust 2.0", "community": "rust" }] } } });
+        let listed = Trace { exchanges: vec![main_page(200, top, &format!("<html><head><title>rust</title><script type=\"application/json\">{state}</script></head><body><p>rust</p></body></html>"))], inputs: vec![] };
+        assert!(path_inputs(top, "list top posts in r/rust", &listed).0.iter().any(|(_, v)| v == "rust"), "{:?}", path_inputs(top, "list top posts in r/rust", &listed).0);
         let site = site_of("book.example");
         let view = view_of("t", url, &site, &trace, 0);
         let values = asked_values(url, &path);
