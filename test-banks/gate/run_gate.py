@@ -473,7 +473,10 @@ def judge_evidence(trace):
     lengths = [len(reply) for reply in replies]
     cap = TRACE_RESULT_LIMIT + 128
     reads = [i for recent in browser_reads.values() for i in recent[-2:]]
-    priority = reads + ([route_read] if route_read is not None else [])
+    # Two brief follow-ups can come after the read that had the complete record.
+    earlier = [recent[0] for recent in browser_reads.values()
+               if len(recent) == 3 and lengths[recent[0]] > max(lengths[i] for i in recent[1:])]
+    priority = reads + earlier + ([route_read] if route_read is not None else [])
     limits = dict(reply_allowances(lengths, priority, available * 2 // 3, cap))
     remaining = available - sum(limits.values())
     ordinary = [i for i in range(len(replies)) if i not in limits]
@@ -482,10 +485,7 @@ def judge_evidence(trace):
         if i in observed:
             limits[i] = size
     remaining = available - sum(limits.values())
-    # Two brief follow-ups can come after the read that had the complete record.
-    earlier = [recent[0] for recent in browser_reads.values()
-               if len(recent) == 3 and lengths[recent[0]] > max(lengths[i] for i in recent[1:])]
-    other = [i for i in range(len(replies)) if i not in limits and i not in earlier]
+    other = [i for i in range(len(replies)) if i not in limits]
     # Retain short ordinary replies while restoring the earlier read.
     def short_room(indices):
         return min(available // 5, sum(min(lengths[i], 80) for i in indices))

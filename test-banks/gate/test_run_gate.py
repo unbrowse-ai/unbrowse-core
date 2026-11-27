@@ -618,6 +618,31 @@ class JudgeEvidence(unittest.TestCase):
         self.assertIn("Latest status", evidence)
         self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
 
+    def test_the_substantive_read_gets_room_alongside_large_snapshots(self):
+        def browser_reply(action, payload):
+            reply = call("unbrowse_browse", payload)
+            reply["input"] = {"do": [action]}
+            return reply
+
+        trace = [call("unbrowse_do", "x" * 410) for _ in range(2)]
+        for length in (8000, 5095, 4499):
+            trace.append(call("unbrowse_do", "x" * length))
+        trace.extend(browser_reply("click", "x" * 477) for _ in range(6))
+        trace.extend(browser_reply("snapshot", "s" * length) for length in (135, 3950, 4477))
+        trace.extend(browser_reply("eval", "e" * length) for length in (1386, 1481))
+        trace.append(call("unbrowse_call", json.dumps({"result": {"ok": True, "data": "r" * 1240}})))
+        trace.extend([
+            browser_reply("eval", ("a" * 2384 + "Verified departure time").ljust(3303, "b")),
+            browser_reply("eval", "c" * 677),
+            browser_reply("snapshot", "s" * 5648),
+            browser_reply("eval", "d" * 817),
+            browser_reply("close", json.dumps({"learned": [{"route_id": "confirmed"}]})),
+        ])
+        evidence = run_gate.judge_evidence(trace)
+        self.assertIn("Verified departure time", evidence)
+        self.assertIn("confirmed", evidence)
+        self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_the_two_latest_browser_reads_keep_their_allowance_when_lengths_tie(self):
         reads = []
         for marker in ("earlier", "Required completion", "latest"):
