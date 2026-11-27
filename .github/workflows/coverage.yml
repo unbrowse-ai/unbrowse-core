@@ -164,22 +164,15 @@ jobs:
             primitives::tests::every_person_row_asks_the_owner_and_never_runs_headless >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::a primitive-matrix row failed under coverage: see the log artifact"
           cargo llvm-cov --locked -p unbrowse-node-app --bin unbrowse-node --no-fail-fast --no-report -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::the live view test failed under coverage"
           # Every test marked `needs Anvil`, each in its own OS process in parallel (they set the process's chain and
-          # bind ephemeral ports via testchain::free_port; LLVM_PROFILE_FILE uses %p so profiles never collide). They run
-          # against the test binary the measured runs above built (cargo llvm-cov's own, in target/llvm-cov-target: the
-          # build is already done, so this only names it), and write their profiles beside that build's, so the one
-          # report below reads every test's. `cargo llvm-cov show-env` here pointed the build and the report at target/
-          # instead: the node was built a second time there and the report read only these tests' profiles, so no unit
-          # test of the node was counted (a line only a unit test runs read 0, on staging too).
-          anvil_bin=$(CARGO_TERM_COLOR=never cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-report -- --list 2>&1 >/dev/null \
-            | sed -nE 's/.*Running unittests src\/main\.rs \((.*)\)$/\1/p' | tail -n1)
-          [ -x "$anvil_bin" ] || { echo "::error::the measured build's node test binary wasn't found ($anvil_bin)"; exit 1; }
-          echo "Anvil tests run on $anvil_bin"
+          # bind ephemeral ports via testchain::free_port; LLVM_PROFILE_FILE uses %p so profiles never collide).
+          eval "$(cargo llvm-cov show-env --export-prefix)"
+          anvil_bin=$(cargo test -p unbrowse-node-app --bin unbrowse-node --locked --no-run --message-format=json \
+            | python3 -I -c 'import json,sys; bins=[m["executable"] for l in sys.stdin if l.startswith("{") for m in [json.loads(l)] if m.get("reason")=="compiler-artifact" and m.get("executable") and m.get("profile",{}).get("test")]; print(bins[-1])')
           "$anvil_bin" --ignored --list 2>/dev/null \
             | python3 -I ../.github/scripts/anvil_tests.py app/src > "$RUNNER_TEMP/cov/anvil-tests.txt"
           echo "Anvil tests: $(wc -l < "$RUNNER_TEMP/cov/anvil-tests.txt")"
           [ -s "$RUNNER_TEMP/cov/anvil-tests.txt" ] || echo "::warning::no test marked needs Anvil was found"
-          LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/unbrowse-node-anvil-%p-%10m.profraw" \
-            python3 -I ../.github/scripts/anvil_tests.py --run --binary "$anvil_bin" --tests "$RUNNER_TEMP/cov/anvil-tests.txt" \
+          python3 -I ../.github/scripts/anvil_tests.py --run --binary "$anvil_bin" --tests "$RUNNER_TEMP/cov/anvil-tests.txt" \
             --log "$RUNNER_TEMP/cov/rust-node.log" --jobs 6
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-node.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-node.lcov"
