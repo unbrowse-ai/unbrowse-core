@@ -2,7 +2,7 @@
 // (ai-sdk.ts, langchain.ts, mastra.ts, openai-agents.ts) only wraps these in its framework's tool type.
 import { UnbrowseNode, type UnbrowseNodeOptions } from "../client.js";
 import { UnbrowseError } from "../http.js";
-import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs } from "../generated.js";
+import type { AgentPrimitives, PrimitiveArgs } from "../generated.js";
 import { TOOLS, type ToolName, type ToolSpec } from "./tools.js";
 
 export { TOOLS, type ToolName, type ToolSpec, type InputSchema } from "./tools.js";
@@ -94,8 +94,7 @@ export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown
     // names is one of this client's.
     if ("session" in spec.inputSchema.properties) args.session = args.session ? `${node.session}:${args.session}` : node.session;
     const tool = spec.name as keyof AgentPrimitives;
-    const req = primitiveRequest(tool, args as PrimitiveArgs<typeof tool>);
-    return await node.request(req.method, req.path, req.body);
+    return await node.primitive(tool, args as PrimitiveArgs<typeof tool>);
   } catch (e) {
     return toolError(e);
   }

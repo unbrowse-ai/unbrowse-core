@@ -7,6 +7,8 @@ caps itself, because dropping them would loosen a check rather than swap a produ
 """
 from __future__ import annotations
 
+import base64
+import importlib.util
 import json
 import os
 import pathlib
@@ -15,7 +17,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import Mock, patch
 
 HERE = pathlib.Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "agent_cli.py"
@@ -416,6 +420,95 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             argv = self.argv(d)
             self.assertEqual(argv[argv.index("-m") + 1], "opencode-go/kimi-k3")
+
+    def test_the_subscription_model_requests_ultrafast_with_high_reasoning(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            model = "openai/gpt-6.2-sol#ultrafast-high"
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d, AGENT_MODEL=model), ["-p", "x", "--output-format", "json",
+                                                      "--strict-mcp-config"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            argv = self.argv(d)
+            self.assertEqual(argv[argv.index("-m") + 1], model)
+            config = json.loads((d / "config.json").read_text())
+            variants = config["providers"]["openai"]["models"]["gpt-6.2-sol"]["variants"]
+            self.assertIn({"id": "ultrafast-high", "settings": {"reasoningEffort": "high"},
+                           "body": {"service_tier": "ultrafast", "store": False}}, variants)
+
+    def test_a_gated_router_model_is_declared_with_the_router_and_names_its_key(self):
+        # OrcaRouter lists 229 models to a key and 213 to the world: its gated security models are not in the registry
+        # opencode resolves a name against, so the run declares the router and the model. The config names the key's
+        # variable, never the key.
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d, AGENT_MODEL="orcarouter/orca/orcacyber-zero-1.5", ORCAROUTER_API_KEY="sk-orca-test"),
+                      ["-p", "x", "--output-format", "json", "--strict-mcp-config"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(self.argv(d)[self.argv(d).index("-m") + 1], "orcarouter/orca/orcacyber-zero-1.5")
+            routed = json.loads((d / "config.json").read_text())["providers"]["orcarouter"]
+            self.assertEqual(routed["settings"]["baseURL"], "https://api.orcarouter.ai/v1")
+            self.assertEqual(routed["settings"]["apiKey"], "{env:ORCAROUTER_API_KEY}")
+            self.assertIn("orca/orcacyber-zero-1.5", routed["models"])
+            self.assertNotIn("sk-orca-test", (d / "config.json").read_text(), "the config holds the key itself")
+
+    def test_chatgpt_uses_only_a_current_plan_oauth_access_grant(self):
+        def token(**overrides):
+            now = int(time.time())
+            claims = {"iss": "https://auth.openai.com", "aud": "https://api.openai.com/v1",
+                      "scope": "chatgpt.tokens.use.direct", "iat": now, "exp": now + 3600}
+            claims.update(overrides)
+            payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            return f"fixture.{payload}.signature"
+
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            fake(d, "opencode",
+                 f'cp "$OPENCODE_CONFIG" "{d / "config.json"}"\n'
+                 'printf "%s\\n" "$OPENAI_API_KEY" "$OPENCODE_API_KEY" "$OPENCODE_CHATGPT_ACCESS_TOKEN" > '
+                 f'"{d / "keys.txt"}"\n'
+                 "printf '%s\\n' '{\"type\":\"text\",\"part\":{\"text\":\"ok\"}}'\n")
+            env = self.env(d, AGENT_AUTH="ChatGPT", AGENT_CLI="claude", AGENT_MODEL="opencode/wrong",
+                           OPENCODE_CHATGPT_ACCESS_TOKEN="", OPENCODE_API_KEY="wrong", OPENAI_API_KEY="wrong")
+            mcp_config = d / "mcp.json"
+            mcp_config.write_text(json.dumps({"mcpServers": {"node": {"command": "unb", "args": ["mcp"]}}}))
+            args = ["-p", "x", "--output-format", "json", "--strict-mcp-config", "--mcp-config", str(mcp_config)]
+            for invalid in ("", "paid-api-key", token(scope="openid"), token(aud="https://unrelated.example"),
+                            token(exp=int(time.time()) - 1), token(exp=int(time.time()) + 86400)):
+                env["OPENCODE_CHATGPT_ACCESS_TOKEN"] = invalid
+                refused = run(env, ["--check-subscription"], cwd=d)
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn("expected a current OpenCode ChatGPT OAuth access token", refused.stderr)
+            self.assertFalse((d / "config.json").exists())
+            env["OPENCODE_CHATGPT_ACCESS_TOKEN"] = token()
+            result = run(env, args, cwd=d)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((d / "keys.txt").read_text().splitlines(), [env["OPENCODE_CHATGPT_ACCESS_TOKEN"], "", ""])
+            config = json.loads((d / "config.json").read_text())
+            self.assertEqual(config["providers"]["openai"]["settings"]["baseURL"], "https://api.openai.com/v1")
+            self.assertEqual(config["mcp"]["servers"]["node"]["command"],
+                             ["/usr/bin/env", "-u", "OPENAI_API_KEY", "unb", "mcp"])
+            self.assertEqual(json.loads(result.stdout)["agent_cli"]["model"], "openai/gpt-6.2-sol#ultrafast-high")
+
+    def test_the_credential_endpoint_returns_an_access_grant_without_following_redirects(self):
+        spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        url = "https://credentials.example/v1/chatgpt-access"
+        with patch.object(cli.http.client, "HTTPSConnection") as connect:
+            connection = connect.return_value
+            connection.getresponse.return_value = Mock(status=200, read=lambda _: b'{"access_token":"fixture"}')
+            self.assertEqual(cli.fetch_subscription_access(url, "fixture-key"), "fixture")
+            connection.request.assert_called_once_with("POST", "/v1/chatgpt-access",
+                                                       headers={"Authorization": "Bearer fixture-key"})
+            connection.getresponse.return_value = Mock(status=307)
+            with self.assertRaisesRegex(cli.Refused, "HTTP 307"):
+                cli.fetch_subscription_access(url, "fixture-key")
+            self.assertEqual(connect.call_count, 2)
+            with self.assertRaisesRegex(cli.Refused, "expected the HTTPS"):
+                cli.fetch_subscription_access("http://credentials.example/v1/chatgpt-access", "fixture-key")
+            self.assertEqual(connect.call_count, 2)
 
     def test_the_system_prompt_reaches_the_model(self):
         with tempfile.TemporaryDirectory() as d:
