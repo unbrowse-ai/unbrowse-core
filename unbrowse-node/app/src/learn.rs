@@ -1389,19 +1389,18 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     // A learn by example reads the sender script's constants from this walk's recording (`the_sender_script`): set
     // for the route build, cleared after, so no other build reads a walk's recording that is not its own.
     let stored = stored_of_others(&guard, walk, &w.url);
-    let trace: &Trace = &trace;
-    let mut route = with_the_recording(w.recording.clone(), || with_the_others_stored(stored, || route_of(trace, index, what, &w.url, true, &w.probes, &history, w.addresses.as_deref())))?;
+    let mut route = with_the_recording(w.recording.clone(), || with_the_others_stored(stored, || route_of(&trace, index, what, &w.url, true, &w.probes, &history, w.addresses.as_deref())))?;
     // The answer is one only the site's own code reads (a ciphered or obfuscated reply): the decoder the page uses is
     // cut from the script that read it and carried on the route, so the call reads the answer as the page did. Built
     // from the one walk here (the site is the judge at call time); a second walk, where the learn gets one, holds it
     // to every reply (`lab::Lab::decoder`).
-    attach_a_decoder(&mut route, trace, w.recording.as_deref());
+    attach_a_decoder(&mut route, &trace, w.recording.as_deref());
     // The values a caller named for the walk through the API: a shared route carries none of them as a default, but they
     // are the caller's own word, not what the owner's browsing gave a page, so `session_gave` stays false.
     route.given = extra.iter().map(|(name, _)| name.trim().to_string()).filter(|n| !n.is_empty()).collect();
     // A cookie the walk's own later calls carried is the session's: put it in the jar and name it, so a one-time
     // bootstrap that set it need not run again. The later step then reads the jar, and the bootstrap is skippable.
-    mint_walked_cookies(&mut route, trace);
+    mint_walked_cookies(&mut route, &trace);
     // One live trial, at learn time: a route whose header the page's code makes is asked with the walk's own value on
     // a different call. A site that answers has not checked that value against the call, so the header is the
     // session's — kept in the jar by name, with no producer and no page. The answer is the proof, never the walk's
