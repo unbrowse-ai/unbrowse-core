@@ -566,6 +566,24 @@ def call(tool, result, is_error=False):
 
 
 class JudgeEvidence(unittest.TestCase):
+    def test_browser_read_keeps_the_record_before_later_inspection(self):
+        trace = [call("unbrowse_browse", "earlier browser result " * 180) for _ in range(20)]
+        read = call("unbrowse_browse", "leading page text " * 75 + "Actual departure 9:56 PM" + " later rows" * 180)
+        read["input"] = {"do": ["eval", "document.body.innerText"]}
+        snapshot = call("unbrowse_browse", "later page snapshot " * 300)
+        snapshot["input"] = {"do": ["snapshot"]}
+        title = call("unbrowse_browse", "Page title")
+        title["input"] = {"do": ["get", "title"]}
+        close = call("unbrowse_browse", "Tab closed")
+        close["input"] = {"do": ["close"]}
+        trace.extend([read, snapshot, title, close])
+
+        evidence = run_gate.judge_evidence(trace)
+        self.assertIn("Actual departure 9:56 PM", evidence)
+        self.assertIn("Page title", evidence)
+        self.assertIn("Tab closed", evidence)
+        self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_a_long_trace_keeps_the_middle_rows_of_the_final_site_read(self):
         rows = "Earlier service\n" * 240 + "26 November departure 9:45 PM, departure estimated\n" + "Later service\n" * 200
         read = call("unbrowse_do", json.dumps({"how":"learned", "result":{"ok":True,"data":{"text":rows}}}))

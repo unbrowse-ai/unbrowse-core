@@ -409,7 +409,7 @@ def last_json(text):
 
 def judge_evidence(trace):
     replies, actions = [], []
-    last_read = None
+    last_reads = {}
     for number, call in enumerate(trace, start=1):
         tool = call["tool"]
         result = call.get("result") or ""
@@ -417,13 +417,15 @@ def judge_evidence(trace):
         words = arguments.get("do") if isinstance(arguments, dict) else None
         if not call.get("is_error") and tool.endswith(("unbrowse_do", "unbrowse_call")):
             if (call.get("said") or reply_says(result)).get("ok"):
-                last_read = len(replies)
+                last_reads["route"] = len(replies)
         if tool.endswith("unbrowse_browse") and isinstance(words, list) and words:
             action = words[0]
             if action in ("open", "click", "fill", "type", "press", "eval", "get", "snapshot", "scroll"):
                 tool = f"{tool} ({action})"
             if action in ("click", "fill", "type", "press"):
                 actions.append(f"{number}. {tool}: {result[:180]}")
+            if action in ("eval", "get", "snapshot") and result and not call.get("is_error"):
+                last_reads[action] = len(replies)
         replies.append(f"{number}. {tool}: {result}")
     separator = "\n---\n"
     seen = separator.join(replies)
@@ -432,12 +434,15 @@ def judge_evidence(trace):
     action_summary = "\n".join(actions)[:2_000]
     summary = f"\nBrowser actions by call number:\n{action_summary}\n" if action_summary else ""
     remaining = JUDGE_TRACE_LIMIT - len(summary) - len(separator) * (len(replies) - 1)
-    other = list(range(len(replies)))
-    if last_read is not None:
-        # Earlier navigation and discovery can fill the trace while the final read holds the requested records.
-        replies[last_read] = limit_evidence(replies[last_read], max(0, min(remaining // 2, TRACE_RESULT_LIMIT + 128)))
-        remaining -= len(replies[last_read])
-        other.remove(last_read)
+    # Keep the final reply from each read action. A later title or snapshot can follow the read that found the record.
+    reads = sorted(last_reads.values(), key=lambda i: len(replies[i]))
+    reserve = remaining // 2
+    for position, i in enumerate(reads):
+        share = reserve // (len(reads) - position)
+        replies[i] = limit_evidence(replies[i], max(0, min(share, TRACE_RESULT_LIMIT + 128)))
+        reserve -= len(replies[i])
+        remaining -= len(replies[i])
+    other = [i for i in range(len(replies)) if i not in reads]
     # Short replies leave room for longer ones, and even middle replies retain an excerpt in time order.
     for position, i in enumerate(sorted(other, key=lambda i: len(replies[i]))):
         replies[i] = limit_evidence(replies[i], max(0, remaining // (len(other) - position)))
