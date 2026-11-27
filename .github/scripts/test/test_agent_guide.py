@@ -84,6 +84,18 @@ class AgentGuide(unittest.TestCase):
         policy = json.loads((ROOT / ".github/self-merge.json").read_text())
         self.assertNotIn("countersign_paths_extra", policy)
 
+    def test_authorized_agent_merges_use_the_github_guard_on_the_verified_head(self):
+        merge = self.guide.split("## Self-merging PRs", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("gh pr checks", merge)
+        self.assertIn("gh pr merge", merge)
+        self.assertIn("--match-head-commit", merge)
+        self.assertIn("every check", merge)
+        self.assertIn("independent review", merge)
+        self.assertIn("independent PASS", merge)
+        self.assertIn("Agents do not approve PRs", merge)
+        self.assertIn("Missing or unreadable evidence blocks the merge", merge)
+        self.assertNotIn("pr-gate", merge)
+
 
 if __name__ == "__main__":
     unittest.main()
