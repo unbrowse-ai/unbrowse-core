@@ -1693,7 +1693,13 @@ fn sendings(trace: &Trace, name: &str) -> (usize, HashMap<String, usize>) {
 /// Whether the walk shows the page writing the header `name` anew on each call: sent on two calls at least, and no
 /// value went out on two different calls. Such a value is computed per call; a route that keeps one and sends it again
 /// sends a value the page would never have sent, and the site may refuse it.
+///
+/// A request's content type is never one: it says how that request's body is written (the classifier keeps each
+/// request's own), so two calls that send two kinds of body show two values without either being made per call.
 pub fn made_per_call(trace: &Trace, name: &str) -> bool {
+    if name.eq_ignore_ascii_case("content-type") {
+        return false;
+    }
     let (sent, calls_of) = sendings(trace, name);
     sent >= 2 && calls_of.values().all(|&n| n == 1)
 }
@@ -1732,13 +1738,20 @@ pub fn kept_though_made_per_call(graph: &Graph, trace: &Trace) -> Vec<(usize, St
 pub fn keep_per_call_values_for_a_producer(graph: &mut Graph, trace: &Trace) -> Vec<String> {
     let mut put_back: Vec<String> = Vec::new();
     for step in &mut graph.steps {
+        // The value put back is the one this step's own request carried, never another call's of the same name.
+        let own = trace.exchanges.get(step.exchange).map(slots).unwrap_or_default();
         for f in &mut step.fields {
             let Loc::Header(name) = &f.loc else { continue };
             if !matches!(f.class, Class::Minted { .. } | Class::Constant { .. }) || !made_per_call(trace, name) {
                 continue;
             }
-            let walked = trace.exchanges.iter().rev().flat_map(slots).find(|s| matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name))).map(|s| s.value);
-            let Some(value) = walked else { continue };
+            let walked = own.iter().find(|s| matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name))).map(|s| s.value.clone());
+            let Some(value) = walked.or_else(|| match &f.class {
+                Class::Constant { value, .. } => Some(value.clone()),
+                _ => None,
+            }) else {
+                continue;
+            };
             f.class = Class::Unconfirmed { value };
             if !put_back.iter().any(|n| n.eq_ignore_ascii_case(name)) {
                 put_back.push(name.to_ascii_lowercase());
@@ -2139,6 +2152,45 @@ mod session_header_tests {
             assert!(matches!(class("authorization"), Some(Class::Minted { .. })), "the bearer every call sends stays the session's: {:?}", class("authorization"));
             assert!(matches!(class("x-once"), Some(Class::Constant { .. })), "one sending says nothing about how it is made: {:?}", class("x-once"));
         }
+    }
+
+    /// A header put back for a producer keeps the value its own step's request carried, never another step's: a walk
+    /// whose JSON save and form search each send their own content type and their own per-call id has each step keep
+    /// its own. A request's content type says how its body is written: it is never a value the page makes per call,
+    /// whatever the other calls sent.
+    #[test]
+    fn a_value_put_back_for_a_producer_is_its_own_steps_value() {
+        let call = |path: &str, kind: &str, sig: &str| Exchange {
+            method: "POST".into(),
+            url: format!("https://app.example{path}").parse().unwrap(),
+            request_headers: vec![("content-type".into(), kind.into()), ("x-request-sig".into(), sig.into())],
+            request_body: Some("a=1".into()),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"data":{"items":[{"id":1}]}}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let trace = Trace {
+            exchanges: vec![call("/api/save", "application/json", "Sig-save-aaaaaaaaaaaa"), call("/api/search", "application/x-www-form-urlencoded", "Sig-search-bbbbbbbbbb")],
+            inputs: vec![],
+        };
+        let step = |exchange: usize, path: &str, kind: &str| -> serde_json::Value {
+            serde_json::json!({ "exchange": exchange, "method": "POST", "status": 200, "url": format!("https://app.example{path}"), "needs_browser": false, "fields": [
+                { "loc": { "in": "header", "key": "content-type" }, "class": "constant", "value": kind, "origin": null },
+                { "loc": { "in": "header", "key": "x-request-sig" }, "class": "minted", "name": "x-request-sig" }
+            ]})
+        };
+        let mut g: Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [step(0, "/api/save", "application/json"), step(1, "/api/search", "application/x-www-form-urlencoded")] })).unwrap();
+        let put_back = keep_per_call_values_for_a_producer(&mut g, &trace);
+        let class = |n: usize, name: &str| g.steps[n].fields.iter().find(|f| matches!(&f.loc, Loc::Header(h) if h == name)).map(|f| f.class.clone());
+        assert!(!made_per_call(&trace, "content-type"), "a content type is how the body is written, not a value made per call");
+        assert_eq!(class(0, "content-type"), Some(Class::Constant { value: "application/json".into(), origin: None }), "the JSON save keeps its own content type");
+        assert_eq!(class(1, "content-type"), Some(Class::Constant { value: "application/x-www-form-urlencoded".into(), origin: None }));
+        assert_eq!(class(0, "x-request-sig"), Some(Class::Unconfirmed { value: "Sig-save-aaaaaaaaaaaa".into() }), "the save's own id, not the search's");
+        assert_eq!(class(1, "x-request-sig"), Some(Class::Unconfirmed { value: "Sig-search-bbbbbbbbbb".into() }));
+        assert_eq!(put_back, vec!["x-request-sig".to_string()]);
     }
 
     /// Contract, over generated walks: for any number of calls, any of them relayed by a worker (sent twice the same),

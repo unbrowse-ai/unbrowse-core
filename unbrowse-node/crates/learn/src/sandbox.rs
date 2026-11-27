@@ -849,7 +849,10 @@ const streamOf = (text) => {
 };
 const responseOf = (r) => {
   const h = new Map((r && r.headers) || []);
-  const body = (r && r.body) || '';
+  // A body the page holds as bytes (a blob it made) is answered as those bytes: its text is read from them, and its
+  // byte readers never go through text, which would turn a byte that is not UTF-8 into a replacement character.
+  const raw = r && r.bytes instanceof Uint8Array ? r.bytes : null;
+  const body = raw ? fromUtf8(raw, false).text : (r && r.body) || '';
   // A response that carries an event stream says so: a page's SSE reader checks the content-type before it reads, and a
   // bridge answer that lost the header would stop it at the stream. The body says what it is.
   if (!h.has('content-type')) {
@@ -858,8 +861,8 @@ const responseOf = (r) => {
   }
   return { ok: !!(r && r.status >= 200 && r.status < 300), status: (r && r.status) || 0,
     headers: { get: (k) => (h.has(String(k).toLowerCase()) ? h.get(String(k).toLowerCase()) : null), forEach: (f) => h.forEach((v, k) => f(v, k)) },
-    body: streamOf(body), bodyUsed: false,
-    arrayBuffer: async () => new TextEncoder().encode(body).buffer,
+    body: raw ? new ReadableStream({ start(c) { try { c.enqueue(raw.slice()); } catch (e) {} c.close(); } }) : streamOf(body), bodyUsed: false,
+    arrayBuffer: async () => (raw ? raw.slice().buffer : new TextEncoder().encode(body).buffer),
     text: async () => body, json: async () => JSON.parse(body || '{}'), clone() { return this; } };
 };
 // A bundle's lazily loaded chunk: fetched from the node (the same line as its fetch), run in this context, and its
@@ -926,6 +929,9 @@ const loadModule = async (abs, src) => {
   const heldModule = async (specifier, base) => {
     let dep = String(specifier);
     try { dep = new URL(specifier, base).href; } catch (e) {}
+    // A blob the page made is its own module source: the address names data the page holds, never the network's.
+    const made = blobs.get(String(specifier)) || blobs.get(dep);
+    if (made) return loadModule(blobs.has(String(specifier)) ? String(specifier) : dep, fromUtf8(made._b, false).text);
     const held = carried.get(dep);
     if (held != null) return loadModule(dep, held);
     // A module the route does not carry is asked of the site. When that answer is not a file, the specifier and the
@@ -1092,7 +1098,7 @@ const doFetch = async (input, init) => {
   let abs = String(url);
   try { abs = new URL(String(url), spec.pageUrl).href; } catch (e) {}
   const made = blobs.get(String(url)) || blobs.get(abs);
-  if (made) return responseOf({ status: 200, body: fromUtf8(made._b, false).text, headers: [['content-type', made.type || 'application/octet-stream']] });
+  if (made) return responseOf({ status: 200, bytes: made._b, headers: [['content-type', made.type || 'application/octet-stream']] });
   const said = answered(abs);
   if (said) return responseOf({ status: said.status, body: said.body, headers: [['content-type', said.mime || 'application/json']] });
   if (net) {
@@ -1303,11 +1309,24 @@ const canvasEl = () => {
 // A frame the page makes has a window of its own: the standard globals of a fresh page (its own `Date`, `JSON`,
 // `Math`), a document, and the page that made it as its parent. A script that checks the page's clock against a
 // frame's, or measures something in a frame, finds the frame there instead of throwing before the page's call.
+// Each frame's built-ins are its own realm's, as a browser gives every frame its own `Date`: a page that wraps the clock
+// in one frame and makes another for a clean one finds it clean, and nothing a frame's code changes reaches the
+// shim's own built-ins.
+const FRAME_BUILTINS = ['Date', 'Math', 'JSON', 'Object', 'Array', 'Function', 'String', 'Number', 'Boolean', 'RegExp', 'Error', 'TypeError', 'RangeError', 'Promise', 'Symbol', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Proxy', 'Reflect', 'ArrayBuffer', 'DataView', 'Uint8Array', 'Uint16Array', 'Uint32Array', 'Int8Array', 'Int16Array', 'Int32Array', 'Float32Array', 'Float64Array', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI', 'Intl'];
+const frameBuiltins = () => {
+  try {
+    const realm = {};
+    vm.createContext(realm);
+    const own = vm.runInContext('({' + FRAME_BUILTINS.map((n) => n + ': typeof ' + n + " === 'undefined' ? undefined : " + n).join(', ') + '})', realm, { filename: 'frame' });
+    if (own && typeof own.Date === 'function') return own;
+  } catch (e) {}
+  return { Date, Math, JSON, Object, Array, Function, String, Number, Boolean, RegExp, Error, TypeError, RangeError, Promise, Symbol, Map, Set, WeakMap, WeakSet, Proxy, Reflect, ArrayBuffer, DataView, Uint8Array, Uint16Array, Uint32Array, Int8Array, Int16Array, Int32Array, Float32Array, Float64Array, parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent, encodeURI, decodeURI,
+    Intl: typeof Intl === 'undefined' ? undefined : Intl };
+};
 const frameWindow = () => {
   const d = { readyState: 'complete', title: '', cookie: '', createElement: (t) => create(t), createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), body: el(), head: el(), documentElement: el(), addEventListener: noop, removeEventListener: noop, querySelector: () => null, querySelectorAll: () => [], getElementById: () => null };
-  const w = { Date, Math, JSON, Object, Array, Function, String, Number, Boolean, RegExp, Error, TypeError, RangeError, Promise, Symbol, Map, Set, WeakMap, WeakSet, Proxy, Reflect, ArrayBuffer, DataView, Uint8Array, Uint16Array, Uint32Array, Int8Array, Int16Array, Int32Array, Float32Array, Float64Array, parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent, encodeURI, decodeURI,
-    Intl: typeof Intl === 'undefined' ? undefined : Intl, document: d, frames: [], length: 0, addEventListener: noop, removeEventListener: noop, postMessage: noop,
-    get parent() { return g; }, get top() { return g; }, get navigator() { return g.navigator; }, get location() { return g.location; } };
+  const w = Object.assign(frameBuiltins(), { document: d, frames: [], length: 0, addEventListener: noop, removeEventListener: noop, postMessage: noop });
+  for (const [k, f] of [['parent', () => g], ['top', () => g], ['navigator', () => g.navigator], ['location', () => g.location]]) Object.defineProperty(w, k, { get: f, enumerable: true, configurable: true });
   w.window = w; w.self = w; w.globalThis = w; d.defaultView = w;
   return w;
 };
@@ -2850,32 +2869,76 @@ fn run_confined(program: &str, kind: &str, shim: &str, spec: &serde_json::Value,
         .stdout(Stdio::piped())
         .stderr(if debug { Stdio::piped() } else { Stdio::null() });
     let mut child = cmd.spawn().ok()?;
-    if let Some(said) = child.stderr.take() {
-        relay_console(said);
+    let relayed = child.stderr.take().map(relay_console);
+    let out = converse(&mut child, net, page, limits);
+    // What the run said is on the node's log before its call is handed back: the run is gone, so its console has
+    // closed and the relay ends with what is left in the pipe. A relay that does not end soon is not waited for.
+    if let Some(done) = relayed {
+        let _ = done.recv_timeout(RELAY_DRAIN);
     }
-    converse(&mut child, net, page, limits)
+    out
 }
+
+/// The longest a finished run waits for its console relay to write what is left.
+const RELAY_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The most of a run's console the debug switch relays to the node's own log.
 const CONSOLE_RELAYED: usize = 256 * 1024;
 
 /// Relays what a confined run wrote to its console onto the node's own log, line by line, up to [`CONSOLE_RELAYED`]
-/// bytes, and reads (and drops) the rest so the run never blocks on a full pipe.
-fn relay_console(said: std::process::ChildStderr) {
+/// bytes, and reads (and drops) the rest so the run never blocks on a full pipe. The receiver hears once the run's
+/// console has closed and everything relayed is written.
+fn relay_console(said: std::process::ChildStderr) -> std::sync::mpsc::Receiver<()> {
+    let (done, ended) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        use std::io::BufRead;
-        let mut relayed = 0usize;
-        for line in std::io::BufReader::new(said).lines() {
-            let Ok(line) = line else { break };
-            if relayed < CONSOLE_RELAYED {
-                relayed += line.len() + 1;
-                // The process's own stderr, written straight: the node's log, wherever it points.
-                use std::io::Write;
-                let _ = writeln!(std::io::stderr().lock(), "{line}");
-            }
-        }
+        #[cfg(test)]
+        std::thread::sleep(std::time::Duration::from_millis(RELAY_HELD_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)));
+        relay(said, &mut std::io::stderr(), CONSOLE_RELAYED);
+        let _ = done.send(());
     });
+    ended
 }
+
+/// Writes what `said` says onto `to`, a whole line at a time, up to `cap` bytes, and reads (and drops) the rest. What
+/// is held is never more than the cap: a line longer than what is left of it is cut there (and ended), and nothing
+/// after the cap is kept, however long its lines.
+fn relay(said: impl std::io::Read, to: &mut dyn std::io::Write, cap: usize) {
+    use std::io::BufRead;
+    let mut said = std::io::BufReader::with_capacity(8 * 1024, said);
+    let (mut relayed, mut line) = (0usize, Vec::new());
+    let mut write = |line: &mut Vec<u8>, relayed: &mut usize| {
+        if line.is_empty() {
+            return;
+        }
+        if !line.ends_with(b"\n") {
+            line.push(b'\n');
+        }
+        let _ = to.write_all(line);
+        *relayed += line.len();
+        line.clear();
+    };
+    loop {
+        let buf = match said.fill_buf() {
+            Ok([]) => break,
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let upto = buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1);
+        let room = cap.saturating_sub(relayed + line.len());
+        line.extend_from_slice(&buf[..upto.min(room)]);
+        let ended = buf[upto - 1] == b'\n';
+        said.consume(upto);
+        if ended || relayed + line.len() >= cap {
+            write(&mut line, &mut relayed);
+        }
+    }
+    write(&mut line, &mut relayed);
+}
+
+/// How long a test holds the console relay before it writes: a relay that ends after the run must still be waited for.
+#[cfg(test)]
+static RELAY_HELD_IN_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Runs one of the node's own helper scripts (the slicer's parser) on adversarial input, in the same confined runtime
 /// page code runs in: `files` written into a fresh private run folder (never an existing path, never through a file
@@ -3592,7 +3655,10 @@ mod tests {
             let saved = libc::dup(2);
             libc::dup2(file.as_raw_fd(), 2);
             std::env::set_var("UNBROWSE_SIGN_DEBUG", "1");
+            // The relay is held past the run's end: the sandbox waits for what it relays before it hands the call back.
+            RELAY_HELD_IN_TEST.store(300, std::sync::atomic::Ordering::Relaxed);
             let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None);
+            RELAY_HELD_IN_TEST.store(0, std::sync::atomic::Ordering::Relaxed);
             std::env::remove_var("UNBROWSE_SIGN_DEBUG");
             libc::dup2(saved, 2);
             libc::close(saved);
@@ -3603,6 +3669,96 @@ mod tests {
         let signed = signed.expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
         assert_eq!(sig, Some("sig-6"), "{:?}", signed.headers);
+    }
+
+    /// The console relay holds the node's log to its cap whatever one line is: a page that prints one line far past
+    /// the cap has the log get no more than the cap, and the rest is still read, so the run never blocks on its pipe.
+    #[test]
+    fn a_console_line_past_the_cap_is_cut_to_the_cap_and_the_rest_is_still_read() {
+        let mut said = vec![b'x'; 3 * 64 * 1024];
+        said.push(b'\n');
+        said.extend_from_slice(b"after\n");
+        let mut reader = std::io::Cursor::new(said.clone());
+        let mut log: Vec<u8> = Vec::new();
+        relay(&mut reader, &mut log, 64 * 1024);
+        assert!(log.len() <= 64 * 1024 + 1, "the log got {} bytes past a cap of {}", log.len(), 64 * 1024);
+        assert!(!log.is_empty(), "the cap's worth reached the log");
+        assert_eq!(reader.position() as usize, said.len(), "the rest was read and dropped");
+    }
+
+    /// A page that fetches a blob of bytes it made reads back those bytes, every one, through `arrayBuffer()` and
+    /// through the body's stream: a byte that is not UTF-8 (0xFF) is the page's data, never a replacement character.
+    /// A page that hashes the bytes it made signs with the hash of what it made.
+    #[test]
+    fn a_page_reads_its_own_binary_blob_back_byte_for_byte() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            (function () {
+                var u = URL.createObjectURL(new Blob([new Uint8Array([255, 0, 128, 65])], { type: 'application/octet-stream' }));
+                Promise.all([
+                    fetch(u).then(function (r) { return r.arrayBuffer(); }),
+                    fetch(u).then(function (r) { return r.body.getReader().read(); }).then(function (c) { return c.value; })
+                ]).then(function (got) {
+                    var said = Array.from(new Uint8Array(got[0])).join('.') + '-' + Array.from(new Uint8Array(got[1])).join('.');
+                    var q = new URLSearchParams(location.search).get('q') || '';
+                    fetch('/api/search?q=' + q, { headers: { 'x-sig': 'sig-' + said } });
+                });
+            })();
+        "#.into())];
+        let asked = request("GET", "https://shop.example.com/api/search?q=kettle", None);
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's signed call");
+        let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
+        assert_eq!(sig, Some("sig-255.0.128.65-255.0.128.65"), "{:?}", signed.headers);
+    }
+
+    /// An ES module that imports a module it assembled as a blob gets that module: the blob's address names source the
+    /// page holds, for a module's `import()` as for a script's, and never goes to the network.
+    #[test]
+    fn a_module_imports_the_blob_module_the_page_made() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            export const booted = true;
+            const u = URL.createObjectURL(new Blob(["export const said = 'from-the-blob';"], { type: 'text/javascript' }));
+            import(u).then((m) => {
+                const q = new URLSearchParams(location.search).get('q') || '';
+                fetch('/api/search?q=' + q, { headers: { 'x-sig': 'sig-' + m.said } });
+            });
+        "#.into())];
+        let asked = request("GET", "https://shop.example.com/api/search?q=kettle", None);
+        let mut net = |_: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
+        assert_eq!(sig, Some("sig-from-the-blob"), "{:?}", signed.headers);
+    }
+
+    /// Each frame the page makes has built-ins of its own, as a browser's do: a page that wraps one frame's clock and
+    /// makes a second frame for a clean one finds the second clean, and the page's own `Date` is neither frame's.
+    #[test]
+    fn each_frame_the_page_makes_has_its_own_built_ins() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            (function () {
+                var frame = function () { var f = document.createElement('iframe'); document.body.appendChild(f); return f.contentWindow; };
+                var a = frame(), b = frame();
+                a.Date.now = function () { return 1; };
+                var clean = b.Date.now() !== 1 && Date.now() !== 1 && a.Date !== b.Date && b.Date !== Date;
+                var q = new URLSearchParams(location.search).get('q') || '';
+                fetch('/api/search?q=' + q, { headers: { 'x-sig': 'sig-' + clean } });
+            })();
+        "#.into())];
+        let asked = request("GET", "https://shop.example.com/api/search?q=kettle", None);
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's signed call");
+        let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
+        assert_eq!(sig, Some("sig-true"), "{:?}", signed.headers);
     }
 
     /// A bundle that reads what the page had in front of it — a key in `localStorage`, a nonce in the cookie — signs
