@@ -214,6 +214,9 @@ final class FakeSignedNode: @unchecked Sendable {
         } else if method == "GET", target == "/v1/logins" {
             status = 200
             respBody = Data(#"{"logins":[{"ref":"vault:login:example.com:main"}]}"#.utf8)
+        } else if method == "POST", target == "/owner/settings" {
+            status = 200
+            respBody = Data(#"{"paused":false,"share_routes":"used","max_fetch_usdc":0.05}"#.utf8)
         } else {
             status = 404
             respBody = Data(#"{"error":"not found"}"#.utf8)
@@ -255,6 +258,7 @@ struct SelfTestRunner {
             ("app_intents_resolves_unfetched_network_route_ids", testAppIntentsResolvesUnfetchedNetworkRoute),
             ("cli_response_status_detects_ok_false_and_non_null_error", testResponseFailureDetection),
             ("shortcut_installer_generates_valid_binary_workflow_plist", testShortcutWorkflowPlist),
+            ("spotlight_biometric_and_owner_client_native_mac_features", testNativeMacCapabilities),
             ("client_refuses_tampered_replies_and_redirects", testClientRefusesTamperedRepliesAndRedirects),
             ("foundation_models_tools_work_end_to_end", testFoundationModelsTools),
             ("live_apple_intelligence_calls_unbrowse_tool_when_available", testLiveAppleIntelligenceIfAvailable),
@@ -496,6 +500,43 @@ struct SelfTestRunner {
         let shellParams = actions[1]["WFWorkflowActionParameters"] as? [String: Any]
         let script = shellParams?["Script"] as? String ?? ""
         try assertTrue(script.contains("unbrowse-apple ask --clipboard"), "expected unbrowse-apple ask in shortcut script")
+        let types = dict["WFWorkflowTypes"] as? [String] ?? []
+        try assertTrue(types.contains("QuickActions") && types.contains("ActionExtension"), "expected macOS Services/QuickActions types")
+
+        // Private Cloud Compute shortcut chains unbrowse-apple do into is.workflow.actions.askllm.
+        let pccData = try ShortcutInstaller.buildUnsignedWorkflowData(mode: .privateCloudCompute)
+        let pccParsed = try PropertyListSerialization.propertyList(from: pccData, options: [], format: nil) as? [String: Any]
+        let pccActions = pccParsed?["WFWorkflowActions"] as? [[String: Any]] ?? []
+        try assertEqual(pccActions.count, 4, "expected Ask + Run Shell Script + Use Model (PCC) + Show Result")
+        try assertEqual(pccActions[2]["WFWorkflowActionIdentifier"] as? String ?? "", "is.workflow.actions.askllm")
+    }
+
+    static func testNativeMacCapabilities() async throws {
+        // CoreSpotlight descriptor generation.
+        let sample = [
+            UnbrowseRouteSummary(id: "rt_1", site: "crates.io", title: "crates.io: Search crates", description: "Search Rust crates", method: "GET", path: "/api/v1/crates"),
+        ]
+        let descs = MacSpotlightIndexer.descriptors(for: sample)
+        try assertEqual(descs.count, 1)
+        try assertEqual(descs[0].uniqueIdentifier, "unbrowse://crates.io/rt_1")
+        try assertEqual(descs[0].domainIdentifier, "network.unbrowse.routes")
+        try assertTrue(descs[0].keywords.contains("crates.io"))
+
+        // Biometric gate status must always respond cleanly (even in headless CI VMs).
+        let bio = MacBiometricGate.status()
+        try assertTrue(!bio.detail.isEmpty)
+
+        // Owner client resolves ~/.unbrowse/owner.token and signs POST /owner/settings.
+        let ownerToken = "unb_owner_test_token_abcdef123456"
+        let fake = try FakeSignedNode(token: ownerToken)
+        defer { fake.stop() }
+        let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("ub-owner-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+        try ownerToken.write(to: tempHome.appendingPathComponent("owner.token"), atomically: true, encoding: .utf8)
+        let owner = UnbrowseOwnerClient(nodeURL: fake.baseURL, unbrowseHome: tempHome)
+        let settings = try await owner.settings()
+        try assertEqual(settings["share_routes"] as? String ?? "", "used")
     }
 
     static func testClientSignsAndResolvesGrant() async throws {

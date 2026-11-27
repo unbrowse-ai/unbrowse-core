@@ -6,6 +6,10 @@ target/
 node_modules/
 dist/
 integrations/apple-intelligence/.build/
+integrations/browser-extension/build/
+integrations/browser-extension/.plasmo/
+integrations/browser-extension/node_modules/
+integrations/browser-extension/package-lock.json
 
 # walks, HARs and jars carry live cookies and tokens
 captures/

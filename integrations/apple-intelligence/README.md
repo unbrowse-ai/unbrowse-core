@@ -8,8 +8,8 @@ Apple's on-device language model runs locally on Apple silicon with no cloud API
 
 | Piece | What it does | Requirements |
 |---|---|---|
-| `unbrowse-apple` CLI | On-device Apple Intelligence (`ask`, `--clipboard`, `--copy`, `--notify`), 1-click Apple Shortcut installer (`shortcut`), readiness check (`status`), and signed route calls (`do`, `search`, `call`, `tools`) | Apple silicon Mac, macOS 26+ with Apple Intelligence enabled for `ask`; macOS 14+ for `shortcut`/`do`/`search`/`call` |
-| `UnbrowseAppleIntelligence` Swift library | Drop-in `FoundationModels.Tool` array (`UnbrowseTools.all()`), on-device `UnbrowseAppleIntelligenceAgent`, `ShortcutInstaller`, `MacClipboard`, and signed `UnbrowseNodeClient` | Swift 6, macOS 26+ for `FoundationModels`, macOS 14+ for client & intents |
+| `unbrowse-apple` CLI | On-device Apple Intelligence (`ask`, `--clipboard`, `--copy`, `--notify`), Touch ID approval (`call --touch-id`), CoreSpotlight route indexing (`spotlight`), 1-click Apple Shortcut installer (`shortcut` + `--mode pcc` Private Cloud Compute), readiness check (`status`), and signed route calls (`do`, `search`, `call`, `tools`) | Apple silicon Mac, macOS 26+ with Apple Intelligence enabled for `ask`; macOS 14+ for `shortcut`/`spotlight`/`do`/`search`/`call` |
+| `UnbrowseAppleIntelligence` Swift library | Drop-in `FoundationModels.Tool` array (`UnbrowseTools.all()`), on-device `UnbrowseAppleIntelligenceAgent`, `MacBiometricGate` (Touch ID), `MacSpotlightIndexer`, `UnbrowseFocusFilter`, `ShortcutInstaller`, `MacClipboard`, `UnbrowseOwnerClient`, and signed `UnbrowseNodeClient` | Swift 6, macOS 26+ for `FoundationModels`, macOS 14+ for client & intents |
 | `UnbrowseIntents.appex` (`AppIntents`) | Native `AppIntentsExtension` (`Ask Website with Unbrowse`, `Search Unbrowse Routes`, `Run Unbrowse Route`, `Ask Apple Intelligence with Unbrowse`, `UnbrowseRouteEntity`, `UnbrowseShortcuts`) bundled inside `Unbrowse.app/Contents/PlugIns/` on Xcode builds | macOS 14+ (macOS 26+ for the on-device model intent) |
 
 ## Quick start

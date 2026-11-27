@@ -282,6 +282,16 @@ public final class UnbrowseNodeClient: Sendable {
         return try await request(method: "GET", path: "/v1/routes/\(encoded)/inspect")
     }
 
+    /// Returns true if inspecting `id` reports `"write": true` (a state-changing route).
+    public func routeIsWrite(id: String) async -> Bool {
+        guard let data = try? await inspectRoute(id: id),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return false
+        }
+        return (obj["write"] as? Bool) == true
+    }
+
     /// Runs `GET /v1/logins` (`unbrowse_logins`).
     public func logins() async throws -> Data {
         try await request(method: "GET", path: "/v1/logins")

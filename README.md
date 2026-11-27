@@ -101,12 +101,13 @@ Native plugins with built-in agent skills are also available for Claude Code, Co
 On Apple silicon Macs running macOS 26+ with Apple Intelligence enabled, `unbrowse-apple` gives Apple's on-device Foundation Model direct access to live websites through your local Unbrowse node — no cloud LLM API key needed:
 
 ```bash
-unbrowse-apple status                                                           # check Apple Intelligence and the local node
+unbrowse-apple status                                                           # check Apple Intelligence, Touch ID, and local node
 unbrowse-apple ask "Top Rust stories on Hacker News" --url "https://hn.algolia.com/?q=rust"
-unbrowse-apple shortcut                                                         # sign and open Ask Unbrowse.shortcut in Apple Shortcuts
+unbrowse-apple shortcut                                                         # sign and open Ask Unbrowse.shortcut (--mode pcc for Private Cloud Compute)
+unbrowse-apple spotlight                                                        # index learned routes into Cmd+Space Spotlight
 ```
 
-Use `unbrowse-apple` from Terminal or **Apple Shortcuts** (`unbrowse-apple shortcut` for one-click Siri, Spotlight, and Menu Bar setup, plus native `UnbrowseIntents.appex` in Xcode-built Mac releases). Embed [`integrations/apple-intelligence/`](integrations/apple-intelligence) in any macOS Swift app for `UnbrowseTools.all()` (`FoundationModels`) and `AppIntents`. Full setup and examples: [docs/guides/apple-intelligence.md](docs/guides/apple-intelligence.md).
+Use `unbrowse-apple` from Terminal, **Apple Shortcuts / Services** (`unbrowse-apple shortcut` for one-click Siri, Spotlight, Quick Actions, and Private Cloud Compute setup, plus native `UnbrowseIntents.appex` and `UnbrowseFocusFilter` in Xcode-built Mac releases), or require **Touch ID** on write routes (`unbrowse-apple call <id> --touch-id`). For **Chrome, Firefox, and Safari**, install the Plasmo browser extension in [`integrations/browser-extension/`](integrations/browser-extension) to discover/learn routes and share signed-in site sessions with your local node. Full Mac guide: [docs/guides/apple-intelligence.md](docs/guides/apple-intelligence.md).
 
 ### Useful local commands
 

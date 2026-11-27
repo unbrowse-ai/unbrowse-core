@@ -30,6 +30,8 @@ struct UnbrowseAppleCLI {
                 try await runCall(Array(args.dropFirst()))
             case "shortcut":
                 try runShortcut(Array(args.dropFirst()))
+            case "spotlight":
+                try await runSpotlight(Array(args.dropFirst()))
             default:
                 fputs("unbrowse-apple: unknown command '\(command)'\n\n", stderr)
                 printUsage()
@@ -54,9 +56,13 @@ struct UnbrowseAppleCLI {
               --clipboard attaches a URL (or text) from the macOS clipboard; --copy copies the answer.
               Requires Apple Silicon and macOS 26+ with Apple Intelligence enabled.
 
-          unbrowse-apple shortcut [--out <path>] [--no-open]
-              Generate, Apple-sign, and open "Ask Unbrowse.shortcut" in Apple Shortcuts
-              for 1-click Siri, Spotlight, and Menu Bar setup.
+          unbrowse-apple shortcut [--mode on-device|pcc] [--out <path>] [--no-open]
+              Generate, Apple-sign, and open an Unbrowse shortcut in Apple Shortcuts for 1-click
+              Siri, Spotlight, Services / Quick Actions, and Menu Bar setup.
+              --mode pcc chains unbrowse-apple do into Private Cloud Compute ("Use Model").
+
+          unbrowse-apple spotlight [--clear]
+              Index learned Unbrowse routes into macOS CoreSpotlight (Cmd+Space), or clear them.
 
           unbrowse-apple do --goal "<goal>" [--url <https://...>] [--clipboard] [--copy] [--notify]
               Call POST /v1/do on the local Unbrowse node with signed headers.
@@ -64,8 +70,9 @@ struct UnbrowseAppleCLI {
           unbrowse-apple search "<query>"
               Search learned and network Unbrowse routes (GET /v1/routes).
 
-          unbrowse-apple call <route-id> [--inputs '<json>']
+          unbrowse-apple call <route-id> [--inputs '<json>'] [--touch-id]
               Call a learned route by id (POST /v1/routes/<id>/call).
+              --touch-id (or UNBROWSE_TOUCH_ID=1 on write routes) prompts Touch ID before running.
 
           unbrowse-apple tools [--json]
               List the node primitives registered with Apple Intelligence.
@@ -111,6 +118,8 @@ struct UnbrowseAppleCLI {
             nodeSummary = error.localizedDescription
         }
 
+        let bio = MacBiometricGate.status()
+
         if jsonMode {
             let payload: [String: Any] = [
                 "macos": osVersion,
@@ -118,6 +127,11 @@ struct UnbrowseAppleCLI {
                     "compiled_with_foundation_models": compiledWithFM,
                     "available": aiAvailable,
                     "status": aiSummary,
+                ],
+                "touch_id": [
+                    "available": bio.available,
+                    "kind": bio.kind.rawValue,
+                    "detail": bio.detail,
                 ],
                 "node": [
                     "url": client.configuration.nodeURL.absoluteString,
@@ -131,6 +145,7 @@ struct UnbrowseAppleCLI {
         } else {
             print("macOS:              \(osVersion)")
             print("Apple Intelligence: \(aiAvailable ? "available" : "unavailable") (\(aiSummary))")
+            print("Touch ID / Auth:    \(bio.detail)")
             print("Unbrowse node:      \(client.configuration.nodeURL.absoluteString) (\(nodeOK ? "connected" : "unreachable"))")
             if !nodeOK {
                 print("  note: \(nodeSummary)")
@@ -226,6 +241,7 @@ struct UnbrowseAppleCLI {
     private static func runShortcut(_ args: [String]) throws {
         var outPath: String?
         var openInApp = true
+        var mode: ShortcutInstaller.Mode = .onDevice
         var i = 0
         while i < args.count {
             switch args[i] {
@@ -233,6 +249,12 @@ struct UnbrowseAppleCLI {
                 i += 1
                 guard i < args.count else { throw UnbrowseError.invalidJSON("missing path after --out") }
                 outPath = args[i]
+            case "--mode":
+                i += 1
+                guard i < args.count, let parsed = ShortcutInstaller.Mode(rawValue: args[i]) else {
+                    throw UnbrowseError.invalidJSON("expected --mode on-device or --mode pcc")
+                }
+                mode = parsed
             case "--no-open":
                 openInApp = false
             default:
@@ -241,13 +263,25 @@ struct UnbrowseAppleCLI {
             i += 1
         }
         let targetURL = outPath.map { URL(fileURLWithPath: $0) }
-        let signed = try ShortcutInstaller.installAndOpen(outputURL: targetURL, openInApp: openInApp)
+        let signed = try ShortcutInstaller.installAndOpen(outputURL: targetURL, mode: mode, openInApp: openInApp)
         if openInApp {
-            print("Signed and opened Apple Shortcut: \(signed.path)")
-            print("Click \"Add Shortcut\" in Shortcuts to enable Siri, Spotlight, and Menu Bar access.")
+            print("Signed and opened Apple Shortcut (\(mode.rawValue)): \(signed.path)")
+            print("Click \"Add Shortcut\" in Shortcuts to enable Siri, Spotlight, Services, and Menu Bar access.")
         } else {
-            print("Signed Apple Shortcut: \(signed.path)")
+            print("Signed Apple Shortcut (\(mode.rawValue)): \(signed.path)")
         }
+    }
+
+    private static func runSpotlight(_ args: [String]) async throws {
+        if args.contains("--clear") {
+            try await MacSpotlightIndexer.clear()
+            print("Cleared Unbrowse routes from macOS Spotlight.")
+            return
+        }
+        let client = UnbrowseNodeClient()
+        let routes = try await client.searchRoutes(query: "")
+        let count = try await MacSpotlightIndexer.index(routes: routes)
+        print("Indexed \(count) Unbrowse routes into macOS Spotlight (\(MacSpotlightIndexer.domainIdentifier)).")
     }
 
     private static func runDo(_ args: [String]) async throws {
@@ -311,11 +345,15 @@ struct UnbrowseAppleCLI {
             throw UnbrowseError.invalidJSON("Usage: unbrowse-apple call <route-id> [--inputs '<json>']")
         }
         var inputsRaw: String?
+        var requireTouchID = false
         var i = 1
         while i < args.count {
             if args[i] == "--inputs", i + 1 < args.count {
                 inputsRaw = args[i + 1]
                 i += 2
+            } else if args[i] == "--touch-id" {
+                requireTouchID = true
+                i += 1
             } else {
                 i += 1
             }
@@ -330,6 +368,18 @@ struct UnbrowseAppleCLI {
             inputs = obj
         }
         let client = UnbrowseNodeClient()
+        let envTouchID = ProcessInfo.processInfo.environment["UNBROWSE_TOUCH_ID"] == "1"
+        let needsTouchID: Bool
+        if requireTouchID {
+            needsTouchID = true
+        } else if envTouchID {
+            needsTouchID = await client.routeIsWrite(id: routeId)
+        } else {
+            needsTouchID = false
+        }
+        if needsTouchID {
+            try await MacBiometricGate.authorize(reason: "Approve Unbrowse route call '\(routeId)'")
+        }
         let data = try await client.callRoute(id: routeId, inputs: inputs)
         print(String(data: data, encoding: .utf8) ?? "")
         if UnbrowseResponseStatus.indicatesFailure(data) {

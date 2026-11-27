@@ -199,21 +199,32 @@ public struct UnbrowseCallIntent: AppIntent {
     @Parameter(title: "Inputs JSON", description: "Optional JSON object of route inputs, e.g. {\"q\":\"rust\"}.")
     public var inputsJSON: String?
 
+    @Parameter(title: "Require Touch ID", description: "Prompt with Touch ID before executing this route.", default: false)
+    public var requireTouchID: Bool
+
     public init() {}
 
-    public init(route: UnbrowseRouteEntity, inputsJSON: String? = nil) {
+    public init(route: UnbrowseRouteEntity, inputsJSON: String? = nil, requireTouchID: Bool = false) {
         self.route = route
         self.inputsJSON = inputsJSON
+        self.requireTouchID = requireTouchID
     }
 
     public func perform() async throws -> some IntentResult & ReturnsValue<String> {
         let inputs = try parseJSONObject(inputsJSON)
         let client = UnbrowseNodeClient()
+        let isWrite = await client.routeIsWrite(id: route.id)
+        if requireTouchID || isWrite {
+            try await MacBiometricGate.authorize(reason: "Approve Unbrowse route '\(route.title)'")
+        }
         let data = try await client.callRoute(id: route.id, inputs: inputs)
         let output = String(data: data, encoding: .utf8) ?? ""
         return .result(value: output)
     }
 }
+
+@available(macOS 15.0, *)
+extension UnbrowseRouteEntity: IndexedEntity {}
 
 #if canImport(FoundationModels)
 /// App Intent (macOS 26+): Ask Apple Intelligence on-device with Unbrowse tools enabled.

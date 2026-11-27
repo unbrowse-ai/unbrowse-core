@@ -20,7 +20,8 @@ makes another and prints its setup once.
 | OpenClaw | [`openclaw/`](openclaw) | Plugin: the node's tools as native agent tools, and the skill | `openclaw plugins install npm:@unbrowse/openclaw-plugin --accept-capabilities` (once published; [README](openclaw/README.md) installs it from here) |
 | Hermes Agent | [`hermes/`](hermes) | Plugin: the node's tools in an `unbrowse` toolset, and the skill | `hermes plugins install unbrowse-ai/unbrowse/integrations/hermes --enable`, with the Python SDK ([README](hermes/README.md)) |
 | ElizaOS | [`elizaos/`](elizaos) | Plugin: a service, an action for each of the node's tools, and two providers | [README](elizaos/README.md) |
-| Apple Intelligence (Mac) | [`apple-intelligence/`](apple-intelligence) | Native macOS Swift package & `unbrowse-apple` CLI: on-device `FoundationModels` tools (macOS 26+) and `AppIntents` for Siri, Spotlight, and Shortcuts | Bundled in `Unbrowse.app` on Mac, or `swift run` ([README](apple-intelligence/README.md)) |
+| Apple Intelligence (Mac) | [`apple-intelligence/`](apple-intelligence) | Native macOS Swift package, `unbrowse-apple` CLI, & `UnbrowseIntents.appex`: on-device `FoundationModels` tools (macOS 26+), Touch ID approval, CoreSpotlight indexing, Focus Filters, and 1-click Shortcuts (on-device + Private Cloud Compute) | Bundled in `Unbrowse.app` on Mac, or `swift run` ([README](apple-intelligence/README.md)) |
+| Browser Extension (Chrome, Firefox, Safari) | [`browser-extension/`](browser-extension) | Plasmo cross-browser WebExtension: active-tab route badge, 1-click route learning & replay, and 1-click signed session sharing (`POST /owner/import_session`) | `npm install && npm run build:all` ([README](browser-extension/README.md)) |
 
 The marketplaces live at the repository root: [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json)
 for Claude Code and [`.agents/plugins/marketplace.json`](../.agents/plugins/marketplace.json) for Codex, which reads
