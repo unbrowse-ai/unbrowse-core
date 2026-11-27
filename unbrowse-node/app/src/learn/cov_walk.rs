@@ -382,7 +382,7 @@ fn a_call_chosen_from_a_walk_is_kept_as_a_route_and_told() {
         let (page, trace) = a_walk_of(&base, word);
         keep_walk(&mut walks.0.locked(), id.into(), a_walk_in_memory(&page, trace, age));
     }
-    walks.0.locked().get_mut("w1").unwrap().trace.inputs = vec![Input::new("recorded", "original")];
+    std::sync::Arc::make_mut(&mut walks.0.locked().get_mut("w1").unwrap().trace).inputs = vec![Input::new("recorded", "original")];
     let assert_recorded_inputs = || {
         let guard = walks.0.locked();
         let inputs = &guard.get("w1").unwrap().trace.inputs;

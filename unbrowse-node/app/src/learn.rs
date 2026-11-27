@@ -1412,7 +1412,6 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     if unbrowse_learn::goal::opens_with_a_read(what) && route.write {
         return Err("the page's candidate changes state, so it cannot answer a read-only goal".into());
     }
-    drop(build);
     drop(guard);
     save_learned(route, who)
 }
