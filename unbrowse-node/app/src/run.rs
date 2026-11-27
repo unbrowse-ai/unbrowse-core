@@ -1972,28 +1972,33 @@ fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: 
             if members.len() > MANY_MEMBERS && sizes[sizes.len() / 2] > room / members.len() {
                 let total = members.len();
                 let entry = |k: &str, s: usize| size(&Value::String(k.to_string())) + 1 + s + 1;
-                let named_size = firsts.iter().map(|&i| entry(&members[i].0, members[i].2)).sum::<usize>();
-                let named_keys = firsts.iter().map(|&i| entry(&members[i].0, 0)).sum::<usize>();
-                let mut named_room = budget.saturating_sub(2 + named_keys);
-                let mut remaining_named = firsts.len();
+                let mut named_entries = Vec::new();
+                let mut later = Vec::new();
+                for (i, (k, v, s)) in members.into_iter().enumerate() {
+                    if firsts.contains(&i) {
+                        named_entries.push((k, v, s, paths[i].clone()));
+                    } else {
+                        later.push((k, v, s));
+                    }
+                }
+                // Smallest-first max-min fair shares across requested members before considering the rest, so a short
+                // requested field hands its unused room to larger requested fields instead of unrequested `later` entries.
+                named_entries.sort_by_key(|(_, _, s, _)| *s);
+                let mut remaining_keys: usize = named_entries.iter().map(|(k, _, _, _)| entry(k, 0)).sum();
+                let mut remaining_named = named_entries.len();
                 let mut used = 2;
                 let mut out = serde_json::Map::new();
                 let mut full = false;
-                // Reserve room for requested members before considering the rest, recursing when a requested member
-                // holds too much data to fit as a whole.
-                let mut later = Vec::new();
-                for (i, (k, v, s)) in members.into_iter().enumerate() {
-                    if !firsts.contains(&i) {
-                        later.push((k, v, s));
-                        continue;
-                    }
-                    let share = if named_size + 2 <= budget { s } else { named_room / remaining_named };
+                for (k, v, s, path) in named_entries {
+                    let key_cost = entry(&k, 0);
+                    let room_for_named = budget.saturating_sub(used + remaining_keys);
+                    let share = s.min(room_for_named / remaining_named);
+                    remaining_keys = remaining_keys.saturating_sub(key_cost);
                     remaining_named -= 1;
                     let pointer = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
                     let mut member_cuts = Vec::new();
-                    let v = fit_sized(v, s, share, &pointer, &paths[i], named, &mut member_cuts);
+                    let v = fit_sized(v, s, share, &pointer, &path, named, &mut member_cuts);
                     let kept = size(&v);
-                    named_room = named_room.saturating_sub(kept);
                     if used + entry(&k, kept) <= budget {
                         used += entry(&k, kept);
                         cuts.extend(member_cuts);
@@ -2841,9 +2846,13 @@ mod tests {
             .collect();
         let rows: Vec<_> = (0..100).map(|i| serde_json::json!({"name": format!("Lamp {i}"), "text": "x".repeat(1100)})).collect();
         state.insert("search".into(), serde_json::json!({"results":rows}));
-        let (kept, _) = fit_reply(serde_json::json!({ "state": state }), 8 * 1024, &["state.search.results[].name".into()]);
+        state.insert("total_count".into(), serde_json::json!(100));
+        let (kept, _) = fit_reply(serde_json::json!({ "state": state }), 8 * 1024, &["state.search.results[].name".into(), "state.total_count".into()]);
         assert!(size(&kept) <= 8 * 1024, "{} bytes", size(&kept));
-        assert_eq!(kept["state"]["search"]["results"][0]["name"], "Lamp 0");
+        assert_eq!(kept["state"]["total_count"], 100);
+        let records = kept["state"]["search"]["results"].as_array().unwrap();
+        assert!(records.len() >= 6 && size(&kept["state"]["search"]) > 6 * 1024, "small requested member should not starve larger requested member: only {} kept ({} bytes)", records.len(), size(&kept["state"]["search"]));
+        assert_eq!(records[0]["name"], "Lamp 0");
     }
 
     #[test]
