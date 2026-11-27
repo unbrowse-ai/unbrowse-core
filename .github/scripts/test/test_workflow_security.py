@@ -162,7 +162,8 @@ def _by_hand_on_the_pool(job, runner):
     return isinstance(runner, list) and "self-hosted" in runner and bool(BY_HAND.match(str(job.get("if", ""))))
 
 
-OPENCODE_INSTALL = "npm ci --silent --ignore-scripts --prefix .github/tools/opencode"
+OPENCODE_INSTALL = re.compile(r"npm ci (?:--silent )?--ignore-scripts --prefix \.github/tools/opencode\b")
+CLAUDE_INSTALL = re.compile(r"npm ci (?:--silent )?--ignore-scripts --prefix \.github/tools/claude-cli\b")
 
 
 def _opencode_agent_problems(text, kind):
@@ -186,7 +187,8 @@ def _opencode_agent_problems(text, kind):
         cond = " ".join(str(job.get("if", "")).split())
         if guard not in cond:
             problems.append(f"job {name}: its `if` doesn't hold it to a pull request from this repository")
-        if "secrets.OPENCODE_API_KEY" in yaml.safe_dump(job) and job.get("environment") != env:
+        if any(k in yaml.safe_dump(job) for k in ("secrets.OPENCODE_API_KEY", "secrets.OPENCODE_CHATGPT_ACCESS_TOKEN", "secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.ANTHROPIC_API_KEY")) \
+                and job.get("environment") != env:
             problems.append(f"job {name}: the model key outside the {env} environment")
         steps = [s for s in (job.get("steps") or []) if isinstance(s, dict)]
         for st in steps:
@@ -217,8 +219,29 @@ def _opencode_agent_problems(text, kind):
                     problems.append(f"job {name}: the agent runs in the runner's own home")
                 if any("github.token" in str(v) for v in step_env.values()):
                     problems.append(f"job {name}: the agent holds a GitHub token")
-            if "secrets.OPENCODE_API_KEY" in str(st.get("env") or {}) and "opencode run" not in run_text \
-                    and str(st.get("id")) != "auth":
+            through_switch = "agent_cli.py" in run_text and "--which-model" not in run_text
+            if through_switch:
+                # The agent through agent_cli.py (Claude Code, or opencode on the switch): its own home, no GitHub
+                # token, no shell, no web, and edits only where its job needs them.
+                step_env = st.get("env") or {}
+                if "runner.temp" not in str(step_env.get("HOME", "")):
+                    problems.append(f"job {name}: the agent runs in the runner's own home")
+                if any("github.token" in str(v) for v in step_env.values()):
+                    problems.append(f"job {name}: the agent holds a GitHub token")
+                flags = dict(re.findall(r'--(tools|allowedTools|disallowedTools)\s+"?([^"\s]+)"?', run_text))
+                tools = set(flags.get("tools", "").split(","))
+                allowed = [x for x in flags.get("allowedTools", "").split(",") if x]
+                denied = set(flags.get("disallowedTools", "").split(","))
+                if not {"Bash", "WebFetch", "WebSearch"} <= denied or "Bash" in tools:
+                    problems.append(f"job {name}: the agent may run a shell or fetch the web")
+                edits = [x for x in allowed if x.split("(")[0] in ("Edit", "Write")]
+                if kind == "review" and (tools & {"Edit", "Write", "NotebookEdit"} or edits):
+                    problems.append(f"job {name}: the reviewer can edit")
+                if kind == "steward" and (not edits or any(not re.fullmatch(r"(Edit|Write)\(pr/\*\*\)", x) for x in edits)):
+                    problems.append(f"job {name}: the steward may edit outside pr/")
+            keys = ("secrets.OPENCODE_API_KEY", "secrets.OPENCODE_CHATGPT_ACCESS_TOKEN", "secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.ANTHROPIC_API_KEY")
+            if any(k in str(st.get("env") or {}) for k in keys) and "opencode run" not in run_text \
+                    and not through_switch and str(st.get("id")) not in ("auth", "credential"):
                 problems.append(f"job {name}: step {st.get('name', st.get('id', '?'))} holds the model key")
         names = [str(s.get("id") or s.get("name", "")) for s in steps]
         pushes = [i for i, s in enumerate(steps) if "git push" in str(s.get("run", ""))]
@@ -333,7 +356,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         workflows = [
             *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
         ]
-        secret_names = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENCODE_API_KEY")
+        secret_names = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENCODE_API_KEY", "OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY")
         for workflow in workflows:
             for step in workflow.read_text().split("      - ")[1:]:
                 if not any(f"secrets.{name}" in step for name in secret_names):
@@ -341,10 +364,9 @@ class WorkflowSecurityTest(unittest.TestCase):
                 self.assertNotRegex(step, r"(?m)^\s*run:.*(?:test-banks/|\.github/qa/|npm install)", str(workflow))
                 self.assertNotIn("npm install", step, str(workflow))
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
-        self.assertIn("npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli", qa)
         self.assertIn("name: Run tool choice sessions", qa)
         model_step = qa.split("      - name: Run tool choice sessions\n", 1)[1].split("      - name:", 1)[0]
-        self.assertIn("secrets.ANTHROPIC_API_KEY", model_step)
+        self.assertIn("secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY", model_step)
         self.assertNotIn("python3", model_step)
         self.assertNotIn("test-banks/", model_step)
 
@@ -355,7 +377,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         installs = re.compile(
             r"\b(?:npm\s+(?:install|i|ci|exec|update)|npx|pnpm\s+(?:install|i|add|dlx)|yarn(?:\s+(?:install|add|dlx))?|bunx?(?:\s+(?:install|add|x))?|pip3?\s+install|python3?\s+-m\s+pip|pipx|uvx?|cargo\s+install|brew\s+install|apt(?:-get)?\s+install|curl|wget)\b"
         )
-        model = re.compile(r"secrets\s*\.\s*(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*|OPENCODE_API_KEY)", re.IGNORECASE)
+        model = re.compile(r"secrets\s*\.\s*(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*|OPENCODE_API_KEY|OPENCODE_CHATGPT_ACCESS_TOKEN|OPENCODE_CHATGPT_CREDENTIAL_KEY)", re.IGNORECASE)
         workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]
         for path in workflows:
             doc = yaml.safe_load(path.read_text()) or {}
@@ -384,7 +406,7 @@ class WorkflowSecurityTest(unittest.TestCase):
                     continue
                 self.assertIn("CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude", step, str(workflow))
                 before = steps[:n]
-                installs = [s for s in before if "npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli" in s]
+                installs = [s for s in before if CLAUDE_INSTALL.search(s)]
                 self.assertTrue(installs, f"{workflow}: the locked CLI is installed before the picker runs")
                 self.assertTrue(all("secrets." not in s for s in installs), f"{workflow}: the CLI is installed with no secret")
 
@@ -392,10 +414,9 @@ class WorkflowSecurityTest(unittest.TestCase):
         # With lifecycle scripts off, the CLI's bin is a stub that answers every ask with "claude native binary not
         # installed": three nights of QA and every agent job failed on it, read as refused tokens (UNB-235). The CLI's
         # own install.cjs, from the locked package, links the binary in; `--version` proves it runs before any secret.
-        install = "npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli"
         for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             for step in workflow.read_text().split("      - ")[1:]:
-                if install not in step:
+                if not CLAUDE_INSTALL.search(step):
                     continue
                 self.assertIn("node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs", step, str(workflow))
                 self.assertIn(".github/tools/claude-cli/node_modules/.bin/claude --version", step, str(workflow))
@@ -406,9 +427,14 @@ class WorkflowSecurityTest(unittest.TestCase):
         polish = workflow.split("  polish:\n", 1)[1]
         self.assertIn("permissions: {}", workflow)
         self.assertIn("persist-credentials: false", polish)
-        self.assertNotRegex(polish, r"(?m)^\s*run:.*\b(?:npm|pnpm|pip|cargo)\s+(?:ci|install|add)\b")
-        self.assertNotIn("npm ci", polish)
-        self.assertIn("Do not install dependencies", polish)
+        before, model = polish.split("      - name: Draft the hand-written SDK changes\n", 1)
+        self.assertNotIn("secrets.", before)
+        for line in before.splitlines():
+            if "npm ci" in line:
+                self.assertIn("npm ci --ignore-scripts --prefix .github/tools/", line)
+        self.assertNotRegex(model, r"(?m)^\s*run:.*\b(?:npm|pnpm|pip|cargo)\s+(?:ci|install|add)\b")
+        self.assertNotIn("npm ci", model)
+        self.assertIn("Do not install dependencies", model)
 
     def test_release_secret_jobs_use_immutable_action_refs(self):
         from importlib.util import spec_from_file_location
@@ -487,10 +513,12 @@ class WorkflowSecurityTest(unittest.TestCase):
                 "the key outside its environment": ("    environment: opencode-steward\n", ""),
                 "the root checked out at the pull request": ("          ref: staging\n", "          ref: ${{ steps.who.outputs.head_sha }}\n"),
                 "the pull request somewhere else": ("          path: pr\n", "          path: prsrc\n"),
-                "another agent": ("--agent steward", "--agent build"),
+                "a shell for the agent": ("--tools Read,Grep,Glob,Edit,Write ", "--tools Read,Grep,Glob,Edit,Write,Bash "),
+                "edits outside pr/": ("Edit(pr/**)", "Edit(**)"),
+                "the web for the agent": ("--disallowedTools \"Bash,NotebookEdit,WebFetch,", "--disallowedTools \"Bash,NotebookEdit,"),
                 "the agent in the runner's home": ("          HOME: ${{ runner.temp }}/opencode-home\n", ""),
-                "the agent holding a GitHub token": ("          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n",
-                                                     "          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n          GH_TOKEN: ${{ github.token }}\n"),
+                "the agent holding a GitHub token": ("          HOME: ${{ runner.temp }}/opencode-home\n",
+                                                     "          HOME: ${{ runner.temp }}/opencode-home\n          GH_TOKEN: ${{ github.token }}\n"),
                 "a forced push": ('git push "https', 'git push --force "https'),
                 "a push without the guard": ("steps.plan.outputs.act == 'true' && steps.guard.outputs.ok == 'true'", "steps.plan.outputs.act == 'true'"),
                 "a token kept": ("          path: pr\n          persist-credentials: false", "          path: pr\n          persist-credentials: true"),
@@ -501,10 +529,13 @@ class WorkflowSecurityTest(unittest.TestCase):
                 "the key outside its environment": ("    environment: opencode-review\n", ""),
                 "the root checked out at the pull request": ("          ref: staging\n", "          ref: ${{ steps.plan.outputs.head }}\n"),
                 "the pull request somewhere else": ("          path: pr\n", "          path: prsrc\n"),
-                "another agent": ("--agent review", "--agent build"),
+                "an editing reviewer": ("--tools Read,Grep,Glob ", "--tools Read,Grep,Glob,Edit "),
+                "a shell for the reviewer": ("--disallowedTools \"Bash,", "--disallowedTools \""),
+                "the Claude key in another step": ("        run: |\n          python3 -I .github/scripts/code_review.py",
+                                                   "          T: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n        run: |\n          python3 -I .github/scripts/code_review.py"),
                 "the agent in the runner's home": ("          HOME: ${{ runner.temp }}/opencode-home\n", ""),
-                "the agent holding a GitHub token": ("          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n",
-                                                     "          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}\n          GH_TOKEN: ${{ github.token }}\n"),
+                "the agent holding a GitHub token": ("          HOME: ${{ runner.temp }}/opencode-home\n",
+                                                     "          HOME: ${{ runner.temp }}/opencode-home\n          GH_TOKEN: ${{ github.token }}\n"),
             }),
         }
         for kind, (workflow, cases) in broken.items():
@@ -542,7 +573,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         # stub that answers every ask with "postinstall script was not run"), and --version proves it before any secret.
         for workflow in (REVIEW, STEWARD):
             text = workflow.read_text()
-            install = [s for s in text.split("      - ") if OPENCODE_INSTALL in s]
+            install = [s for s in text.split("      - ") if OPENCODE_INSTALL.search(s)]
             self.assertEqual(len(install), 1, workflow.name)
             self.assertIn("node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs", install[0])
             self.assertIn(".github/tools/opencode/node_modules/.bin/opencode --version", install[0])
@@ -589,7 +620,7 @@ class WorkflowSecurityTest(unittest.TestCase):
             for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
                 steps = [s for s in job.get("steps", []) if isinstance(s, dict)]
                 # An agent runs through the action or the pinned CLI (Claude QA moved to the CLI: the action takes no push).
-                if not any(str(s.get("uses", "")).startswith("anthropics/claude-code-action@") or ".github/tools/claude-cli/node_modules/.bin/claude\" -p" in str(s.get("run", "")) or "agent_cli.py\" -p" in str(s.get("run", "")) or "\"$cli\" -p" in str(s.get("run", "")) for s in steps):
+                if not any(str(s.get("uses", "")).startswith("anthropics/claude-code-action@") or ".github/tools/claude-cli/node_modules/.bin/claude\" -p" in str(s.get("run", "")) or "agent_cli.py -p" in str(s.get("run", "")) or "agent_cli.py\" -p" in str(s.get("run", "")) or "\"$cli\" -p" in str(s.get("run", "")) for s in steps):
                     continue
                 where = f"{path.name}: job {name}"
                 agents += 1
@@ -744,21 +775,22 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertIn('if [ "$DRAFT" != false ]; then', run)
         self.assertIn('if [ "$SAME_REPO" != true ]; then', run)
         self.assertIn(f'length == {len(others)} and (to_entries | all(.value.result == "success"))', run)
+        self.assertIn(f'length == {len(others)} and .scope.result == "success" and .security.result == "success"', run)
         env = verdict["steps"][0]["env"]
         self.assertEqual(env["DRAFT"], "${{ github.event.pull_request.draft }}")
         self.assertEqual(env["SAME_REPO"], "${{ github.event.pull_request.head.repo.full_name == github.repository }}")
+        self.assertEqual(env["QA_SCOPE"], "${{ needs.scope.outputs.qa }}")
         self.assertEqual(env["RESULTS"], "${{ toJSON(needs) }}")
 
     def test_pr_agent_checks_a_missing_credential_fails_rather_than_passes(self):
-        # qa.yml warns and passes with no credential; a required check that passed that way would prove nothing.
         jobs = self._pr_doc()["jobs"]
         for name in ("qa", "skills"):
-            auth = jobs[name]["steps"][0]
-            self.assertEqual(auth.get("id"), "auth")
-            self.assertIn("exit 1", str(auth["run"]), f"job {name}")
-            self.assertNotIn("::warning::", str(auth["run"]), f"job {name}")
-            for step in jobs[name]["steps"][1:]:
-                self.assertNotIn("steps.auth.outputs.ok", str(step.get("if", "")), f"job {name}: a step skipped for want of a credential")
+            steps = jobs[name]["steps"]
+            auth = next(step for step in steps if step.get("name") == "Check the subscription OAuth grant")
+            self.assertEqual(auth["run"], "python3 -I .github/scripts/agent_cli.py --check-subscription")
+            self.assertNotIn("if", auth)
+            self.assertFalse(auth.get("continue-on-error"))
+            self.assertEqual(steps.index(auth), 1, f"{name}: check the grant immediately after checkout")
 
     def test_no_fork_pull_request_reaches_a_local_pool_slot(self):
         # UNB-166. The repository is private, forking is off and fork pull requests run no workflow (repo settings,
@@ -894,15 +926,18 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertTrue(doc["concurrency"]["cancel-in-progress"])
         self.assertIn("github.event.pull_request.number", doc["concurrency"]["group"])
         jobs = doc["jobs"]
-        self.assertEqual(set(jobs), {"check", "coverage", "verdict"})
+        self.assertEqual(set(jobs), {"scope", "check", "coverage", "verdict"})
         # A draft is the point: no job waits for ready, so nothing is held back for want of a credential.
-        for name in ("check", "coverage"):
+        for name in ("scope", "coverage"):
             self.assertNotIn("if", jobs[name], f"job {name} is skipped for some pull requests")
+        self.assertIn("needs.scope.result != 'success' || needs.scope.outputs.qa == 'true'", jobs["check"]["if"])
+        self.assertNotIn("draft", jobs["check"]["if"])
         self.assertEqual(jobs["verdict"]["if"], "always()")
-        self.assertEqual(jobs["verdict"]["needs"], ["check", "coverage"])
+        self.assertEqual(jobs["verdict"]["needs"], ["scope", "check", "coverage"])
         run = jobs["verdict"]["steps"][-1]["run"]
-        self.assertIn("length == 2", run)
+        self.assertIn("length == 3", run)
         self.assertIn('all(.value.result == "success")', run)
+        self.assertIn('.scope.result == "success" and .coverage.result == "success"', run)
         self.assertIn("PR_CHECK_OK", run.splitlines()[-1], "the marker prints last, after both results were read")
 
     def test_pr_check_holds_no_credential(self):

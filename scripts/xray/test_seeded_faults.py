@@ -235,6 +235,8 @@ LOG_SEEDS = {
 
 # name: the log's lines for a learn that kept no route: its findings are the pick's, with no route to sit on.
 PICK_SEEDS = {
+    'browser-flow-landing': [eye(kind='started', walk='w8', url='https://www.shop.example', goal=GOAL, agent='t'),
+                             eye(kind='failed', walk='w8', error='the captured navigation did not reach the requested page (3 exchanges, main document statuses [200, 404])')],
     # The door took the walk's calls before any was scored, and the learn kept nothing (hn.algolia.com on staging
     # c1907d01b: a shell read as a check, every call taken, "a check asks a person").
     'door-took-the-walk': [eye(kind='started', walk='w9', url='https://www.shop.example/find?q=lamps', goal=GOAL, agent='t'),
@@ -346,11 +348,12 @@ class EachFaultRaisesItsFindingAlone(Seeded):
 
     def test_each_fault_in_a_learn_that_kept_nothing_raises_its_finding_and_no_other(self):
         import xray_log as G
+        details = {'door-took-the-walk': '2 refused', 'browser-flow-landing': 'main document statuses [200, 404]'}
         for name, lines in PICK_SEEDS.items():
             with self.subTest(finding=name):
                 learned, = G.read(self.file(name + '.log', lines))
                 self.assertEqual([f for f, _ in G.findings(learned)], [name])
-                self.assertIn('2 refused', dict(G.findings(learned))[name])
+                self.assertIn(details[name], dict(G.findings(learned))[name])
 
     def test_each_fault_the_tree_says_raises_its_finding_and_no_other(self):
         for name, said in TREE_SEEDS.items():
