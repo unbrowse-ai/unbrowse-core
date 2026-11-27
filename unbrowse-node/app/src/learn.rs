@@ -10082,7 +10082,7 @@ mod tests {
         let url = "https://book.example/restaurant/profile/1414?dateTime=2026-11-28T19%3A00%3A00&covers=2";
         let state = serde_json::json!({ "restaurantProfile": {
             "restaurant": { "restaurantId": 1414, "name": "Ozumo" },
-            "gallery": { "photos": ((0..8)).map(|i| serde_json::json!({ "id": format!("p{i}"), "source": "restaurant" })).collect::<Vec<_>>() }
+            "gallery": { "photos": (0..8).map(|i| serde_json::json!({ "id": format!("p{i}"), "source": "restaurant" })).collect::<Vec<_>>() }
         } });
         let links: String = ["Top 10 Sushi Restaurants", "100 Bay Area Restaurants", "Top 100 Restaurants", "Restaurants Near Me", "Restaurants Open Now", "San Francisco restaurants"]
             .iter()
