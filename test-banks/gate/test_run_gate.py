@@ -641,6 +641,19 @@ class JudgeEvidence(unittest.TestCase):
         evidence = run_gate.judge_evidence([click, snapshot, snapshot, route, observation])
         self.assertIn("Completion verified", evidence)
 
+    def test_route_topup_keeps_evidence_from_an_earlier_site_reply(self):
+        earlier = call("unbrowse_do", json.dumps({"how": "called", "result": {
+            "ok": True, "data": ("e" * 1000 + "Earlier result verified").ljust(7900, "r"),
+        }}))
+        snapshot = call("unbrowse_browse", "s" * 7970)
+        snapshot["input"] = {"do": ["snapshot"]}
+        observation = call("unbrowse_observe", "o" * 7970)
+        route = call("unbrowse_do", json.dumps({"how": "called", "result": {
+            "ok": True, "data": "r" * 7900,
+        }}))
+        evidence = run_gate.judge_evidence([earlier, snapshot, snapshot, observation, route])
+        self.assertIn("Earlier result verified", evidence)
+
     def test_four_browser_reads_keep_snapshot_evidence_alongside_a_route(self):
         reads = []
         for action in ("snapshot", "eval"):

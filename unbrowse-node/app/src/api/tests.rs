@@ -99,6 +99,20 @@ async fn a_batched_empty_walk_keeps_browser_evidence() {
     }
 }
 
+#[tokio::test]
+async fn a_batched_failed_walk_keeps_browser_evidence() {
+    let failed = goal::with_page_browser_evidence(true, async {
+        goal::note_page_browser_used();
+        Err(Failed::new(StatusCode::BAD_GATEWAY, "the page is gone",
+            crate::outcome::Said::new(crate::outcome::Outcome::Gone, "learn.gone")))
+    }).await;
+    let page = page_answer("https://shop.example/items", std::time::Duration::ZERO, failed);
+    assert_eq!(page["outcome"], "gone");
+    assert_eq!(page["browser"], true);
+    let types = crate::apischema::types();
+    crate::apischema::check(&types["PageAnswer"], &page, &types).unwrap();
+}
+
 /// The owner's window is told what a picture is by what it is: a PNG (what a window off a Mac draws) as a PNG.
 #[test]
 fn a_picture_is_served_as_what_it_is() {

@@ -168,17 +168,19 @@ pub(crate) struct Failed {
     pub(crate) why: Option<String>,
     /// The ask it answers (`api::asks`).
     pub(crate) ask: Option<String>,
+    /// Whether the goal used the browser before it failed. Batch page replies carry it when known.
+    pub(crate) browser: bool,
 }
 
 impl From<(StatusCode, String)> for Failed {
     fn from((status, error): (StatusCode, String)) -> Failed {
-        Failed { status, error, said: None, why: None, ask: None }
+        Failed { status, error, said: None, why: None, ask: None, browser: false }
     }
 }
 
 impl Failed {
     pub(crate) fn new(status: StatusCode, error: impl Into<String>, said: Said) -> Failed {
-        Failed { status, error: error.into(), said: Some(said), why: None, ask: None }
+        Failed { status, error: error.into(), said: Some(said), why: None, ask: None, browser: false }
     }
 
     /// The status and the words alone, for a caller that reads only those.

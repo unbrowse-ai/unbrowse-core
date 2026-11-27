@@ -343,6 +343,31 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     walk_read(walks, url, id, who, eye).map_err(|why| why.to_string())
 }
 
+thread_local! {
+    static WALK_BROWSER_USED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn note_walk_browser_used() {
+    WALK_BROWSER_USED.with(|used| {
+        if used.get().is_some() {
+            used.set(Some(true));
+        }
+    });
+}
+
+/// Report a mint that the walk reached, even when the walk returned an error.
+pub(crate) fn with_browser_walk_evidence<T>(work: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WALK_BROWSER_USED.with(|used| used.set(self.0.map(|outer| outer || used.get().unwrap_or(false))));
+        }
+    }
+    let _restore = Restore(WALK_BROWSER_USED.with(|used| used.replace(Some(false))));
+    let result = work();
+    (result, WALK_BROWSER_USED.with(|used| used.get().unwrap_or(false)))
+}
+
 /// The same, a walk that failed said as what stood in its way (`walk_failed`).
 fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result<WalkView, Unlearned> {
     // A public peer never walks a page: a walk launches a browser, whatever `browsers::current` says (UNB-234).
@@ -400,6 +425,7 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
     let jar = std::thread::scope(|scope| {
         scope.spawn(|| follow(&log, &id, &site_of(&host), page.as_deref(), &done, eye));
         scope.spawn(|| pictures.into_iter().for_each(|f| eye(Eye::Frame(walks.1.put(&id, f)))));
+        note_walk_browser_used();
         let mut jar = mint.mint(&parsed);
         // An interactive door the engine left open in a window is the owner's to pass. The walk waits for them and
         // resumes in that same browser: the accepted session is theirs, and the route is learned from it. A bank with
@@ -5589,14 +5615,14 @@ pub(crate) fn learned_again_with_browser(
         return Err(format!("its page still asks {name}, which the call does not give"));
     }
     eprintln!("   [call] {} is learned again from its plan: {page}, for {:?}", route.id, plan.goal);
-    *browser_used = true;
     #[cfg(test)]
-    let learned = not_learning_again(|| match LEARNER.with(|l| l.borrow().clone()) {
+    let (learned, walked) = with_browser_walk_evidence(|| not_learning_again(|| match LEARNER.with(|l| l.borrow().clone()) {
         Some(learner) => learner(&page, &plan.goal),
         None => Err("no learner for this test".into()),
-    });
+    }));
     #[cfg(not(test))]
-    let learned = not_learning_again(|| learn_the_page_again(&page, &plan.goal, who, node));
+    let (learned, walked) = with_browser_walk_evidence(|| not_learning_again(|| learn_the_page_again(&page, &plan.goal, who, node)));
+    *browser_used |= walked;
     let _ = (who, node);
     let standing = learned?;
     if standing.id != route.id {
@@ -11517,12 +11543,37 @@ mod tests {
         let (base, _) = a_site_on_this_machine(a_shop_whose_search_moved);
         let route = learned_by_example_on(&base, "/api/search");
         let values = HashMap::from([("q".to_string(), "green chair".to_string())]);
-        let called = learning_again_by(|_, _| Err("the walk found no route".into()), || {
+        let called = learning_again_by(|_, _| {
+            note_walk_browser_used();
+            Err("the walk found no route".into())
+        }, || {
             crate::run::call(&route.id, &values, "You")
         }).unwrap();
         assert!(!called.ok && called.learned_again.is_none());
         assert!(called.fell_back.iter().any(|note| note.contains("the walk found no route")));
         assert!(called.browser);
+    }
+
+    #[test]
+    fn a_relearn_skipped_during_cooldown_keeps_the_call_browserless() {
+        let _old = crate::learn::own_asks::as_the_old_node();
+        store::scratch_home("rested-relearn-browser");
+        let (base, _) = a_site_on_this_machine(a_shop_whose_search_moved);
+        let route = learned_by_example_on(&base, "/api/search");
+        let parsed = url::Url::parse(&base).unwrap();
+        let site = site_of(parsed.host_str().unwrap());
+        REFUSED.locked().insert(site.clone(), std::time::Instant::now());
+        let values = HashMap::from([("q".to_string(), "green chair".to_string())]);
+        let learner = |page: &str, _: &str| {
+            let refused = walk_read(&Walks::default(), page, "rested", "You", &|_| {})
+                .err().expect("the site is on cooldown");
+            Err(refused.to_string())
+        };
+        let called = learning_again_by(learner, || crate::run::call(&route.id, &values, "You"));
+        REFUSED.locked().remove(&site);
+        let called = called.unwrap();
+        assert!(called.fell_back.iter().any(|note| note.contains("is rested")));
+        assert!(!called.browser);
     }
 
     /// A wall, a door's refusal or a site out of asks is no drift: the call fails and says what the site said, and
