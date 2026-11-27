@@ -81,12 +81,17 @@ pub fn fields(goal: &str) -> Vec<Field> {
     // its conditions: the values the page was asked with. They stay fields, but none of them is a shape the answer must
     // show: an availability call answers a date's slots without saying the date back. A condition ends where the goal
     // goes on to say more (`for lamp and list the title, price and link`: the price and the link are asked for).
+    // A word that seeks takes its object with "for" (`search for flight prices`, `check for the latest version`): that
+    // is what is asked for, not a condition. And a condition goes on past "and" when what follows is another thing to
+    // ask with (`for a party size and a date`), not when the goal goes on to a verb (`and list the title`).
     for part in tail.split(',') {
         let mut asking_with = false;
-        for w in part.split(|c: char| !c.is_alphanumeric()) {
-            if CONDITIONS.contains(&w) {
+        let words: Vec<&str> = part.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        for (at, &w) in words.iter().enumerate() {
+            let before = at.checked_sub(1).map(|b| words[b]);
+            if CONDITIONS.contains(&w) && !(w == "for" && before.is_some_and(|b| SEEKS.contains(&b))) {
                 asking_with = true;
-            } else if matches!(w, "and" | "or" | "then") {
+            } else if matches!(w, "and" | "or" | "then") && !words.get(at + 1).is_some_and(|next| THINGS.contains(next)) {
                 asking_with = false;
             }
             if w.chars().count() < 3 || JOINS.contains(&w) || out.iter().any(|f| f.word == w) {
@@ -103,6 +108,12 @@ pub fn fields(goal: &str) -> Vec<Field> {
     }
     out
 }
+
+/// The words that seek what follows their "for": `search for`, `look for`, `check for`.
+const SEEKS: [&str; 8] = ["search", "searching", "look", "looking", "check", "hunt", "shop", "ask"];
+
+/// The words that start another thing named, as `a date` does after `for a party size and`.
+const THINGS: [&str; 5] = ["a", "an", "the", "its", "their"];
 
 /// The words after which a goal says what to ask about, not what to give back: `times for a party size on a date`.
 const CONDITIONS: [&str; 13] = ["on", "for", "at", "in", "by", "near", "during", "between", "within", "before", "after", "until", "since"];
@@ -1083,6 +1094,14 @@ mod tests {
         // A condition ends where the goal says more: the price and the link here are asked for.
         let lamp = fields("search listings for lamp and list the title, price, availability and link of each result");
         assert!(lamp.iter().any(|f| f.word == "price" && f.shape == Shape::Money) && lamp.iter().any(|f| f.word == "link" && f.shape == Shape::Link), "{:?}", words(&lamp));
+        // A condition goes on past "and" to the next thing it names: the date here is asked with, not asked for.
+        let both = fields("list available booking times for a party size and a date");
+        assert!(both.iter().all(|f| f.shape == Shape::Plain), "{:?}", words(&both));
+        // What a seeking word looks "for" is what is asked for.
+        let prices = fields("search for flight prices from Singapore to Tokyo");
+        assert!(prices.iter().any(|f| f.word == "prices" && f.shape == Shape::Money), "{:?}", words(&prices));
+        let version = fields("check for the latest version of react");
+        assert!(version.iter().any(|f| f.word == "version" && f.shape == Shape::ReleaseVersion), "{:?}", words(&version));
     }
 
     #[test]
