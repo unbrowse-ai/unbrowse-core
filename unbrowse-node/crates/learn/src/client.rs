@@ -1369,10 +1369,15 @@ impl RouteClient {
                 return cleared;
             }
         }
-        // Held, nothing of the node's own mends the call: it fails as it failed (`holding_the_heal`).
-        if self.heal_held {
+        // Held, nothing of the node's own mends the call: it fails as it failed (`holding_the_heal`). One failure passes
+        // the hold: a value only the page can make now (recomputed nothing, recalled refused), for which the browser
+        // walking the page again is the call itself, not a mend of the node's own.
+        if self.heal_held && !the_held_heal_lets_through(first.as_ref().err()) {
             eprintln!("   [own-ask] held: heal at RouteClient::call_with_ledger");
             return (first, first_ledger);
+        }
+        if self.heal_held {
+            eprintln!("   [heal] a value only the page can make now: the browser walks the page again, the held heal excepted");
         }
         // The call failed. If the site has drifted — a step now answers 422, a
         // field the site renamed — the recorded chain is no longer the site's
@@ -2939,6 +2944,14 @@ fn said_source(source: crate::refusal::Source) -> &'static str {
 /// caller, not the session: signing in again answers nothing, and it spends the owner's login.
 fn session_gone(e: &ReplayError) -> bool {
     matches!(e, ReplayError::Failed { status: 401 | 403, .. } | ReplayError::MissingMinted(_) | ReplayError::NotAnAnswer { challenge: false, .. })
+}
+
+/// The one failure a held heal still sends to the browser: a step whose value only the page can make now
+/// (`NeedsBrowser`: the page's code made nothing this run, and the first learn's value was refused or there was none).
+/// Nothing but the page answers it, so the browser walking the page is the agent's own call; every other failure
+/// stays held and fails as it failed.
+fn the_held_heal_lets_through(e: Option<&ReplayError>) -> bool {
+    matches!(e, Some(ReplayError::NeedsBrowser { .. }))
 }
 
 /// Whether a fresh walk of the route's page could mend this failure. A value the caller didn't give, a file it named
@@ -5392,6 +5405,7 @@ mod tests {
             page_producers: vec![crate::graph::PageProducer {
                 loc: Loc::Header("x-canva-analytics".into()),
                 producer: crate::signing::Producer { script: "https://shop.example/app.js".into(), at: 12, frame: false },
+                recalled: None,
             }],
             exchange: 2,
             method: "POST".into(),
@@ -6012,6 +6026,18 @@ mod tests {
         assert!(feed["text"].as_str().unwrap().contains("Seed round"));
         let text = call("/llms.txt").expect("a text file is an answer");
         assert!(text["text"].as_str().unwrap().contains("for agents"));
+    }
+
+    /// A held heal lets one failure through to the browser: a value only the page can make now. Every other failure,
+    /// a refusal and a site that is down among them, stays held.
+    #[test]
+    fn a_held_heal_lets_through_only_a_value_the_page_must_make() {
+        let failed = |status: u16| ReplayError::Failed { step: 1, url: "https://app.example/api".into(), status, body: String::new() };
+        assert!(the_held_heal_lets_through(Some(&ReplayError::NeedsBrowser { step: 2, url: "https://app.example/api/search".into(), loc: crate::slots::Loc::Header("x-request-sig".into()) })));
+        for e in [failed(403), failed(404), failed(503), ReplayError::Transport("EOF".into()), ReplayError::MissingInput("q".into())] {
+            assert!(!the_held_heal_lets_through(Some(&e)), "{e:?} stays held");
+        }
+        assert!(!the_held_heal_lets_through(None));
     }
 
     /// Held (`holding_the_heal`), a failed call fails as it failed: the site is asked the call once, and nothing of
