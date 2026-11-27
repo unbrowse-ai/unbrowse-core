@@ -168,8 +168,38 @@ Source builds run in **test mode** on a local Anvil devnet by default and store 
 
 - **Human-in-the-loop when needed:** The node handles bot checks and challenges openly when it can (`unbrowse_challenge`). When a page truly requires a human (a new login, 2FA code, or checkout), an agent calls `unbrowse_browse ["ask_owner", "..."]` and the page appears live in the app's **Browser** screen. Agents never see what you type; the resulting session stays locally in the site's profile. A wall that cannot be cleared is reported honestly as `blocked`, never faked.
 - **Website passkeys (on by default):** When *you* sign in to a site by hand and the site offers to register a passkey, the node seals it in your local vault so agents aren't blocked by passkey prompts later. Agent-filled logins never arm passkey enrollment. Because a stored passkey lets any agent with a key on your node sign in to that site without a second factor, run the node only on a machine you control and opt out where needed: `unbrowse-node passkey off`, `UNBROWSE_PASSKEYS=0`, or `unbrowse-node passkey never google.com`. Full risk disclosure and management commands: [unbrowse-node/README.md](unbrowse-node/README.md#website-passkeys-on-by-default).
-- **Usage telemetry & bug reports:** Release builds on the network send anonymous, allow-listed usage counts (`node_start`, `tool_call`, `route_failed`, `fetch_failed`) — never URLs, sites, inputs, cookies, keys, or IP addresses. Source builds send nothing unless `UNBROWSE_TELEMETRY=1`. Turn off anytime with `unbrowse-node telemetry off` or `UNBROWSE_TELEMETRY=0`. Agent-filed bug reports (`unbrowse_report`) are scrubbed locally, wait for your explicit approval in the app, and open public issues on `unbrowse-ai/unbrowse`; disable with `unbrowse-node reports off` or `UNBROWSE_REPORTS=0`. Full details: [PRIVACY.md](PRIVACY.md) and [unbrowse-telemetry/README.md](unbrowse-telemetry/README.md).
 - **Vulnerability disclosure:** Never report security vulnerabilities in a public issue — follow [SECURITY.md](SECURITY.md).
+
+## Usage telemetry
+
+Release builds on the network send anonymous usage counts so we can measure adoption and fix what breaks (a node kept off the network sends nothing; source builds send nothing unless `UNBROWSE_TELEMETRY=1`). Turn it off anytime:
+
+```bash
+unbrowse-node telemetry off      # saved in ~/.unbrowse/telemetry.json (`unbrowse-node telemetry` shows status)
+UNBROWSE_TELEMETRY=0             # environment override: off regardless of the file
+```
+
+**What is sent**, in batches to `telemetry.unbrowse.ai` ([`unbrowse-telemetry/`](unbrowse-telemetry)), and nothing else:
+
+| Field | What it is |
+|---|---|
+| `event` | `node_start` (the node started), `tool_call` (an agent called a tool), `route_failed` (a route the node keeps ran and failed), or `fetch_failed` (a paid fetch of another node's route failed) |
+| `version`, `os` | the node's version, and `macos`, `linux`, or `windows` |
+| `install_id` | a random id drawn once per install. By itself it names no person, account, or machine; if you link a wallet, the node's signed events to the site carry it too. |
+| `tool` | which agent tool or API route: `unbrowse_do`, `unbrowse_call`, `/v1/routes/{id}/call`, … (never which route) |
+| `outcome`, `error_class` | `ok`, `failed`, or `error`, and a coarse failure class from a fixed list (`http`, `door`, `shape_mismatch`, `no_body`, …) |
+| `duration_ms` | how long the call took |
+| `from` | on `node_start` only: the source tag the node was first started with (`unbrowse start --from <tag>` or `UNBROWSE_FROM`), kept once in `~/.unbrowse/from.json` |
+
+**Never sent:** URLs, sites or host names, page content, requests or answers, route ids, goals or inputs, cookies, passwords, passkeys, vault entries, keys, wallet addresses, user or machine names, or your IP address.
+
+**Your linked wallet:** If you link an optional wallet, the node sends `unbrowse.ai` three signed events while telemetry is on: `node_started`, `owner_linked`, and `owner_unlinked`. Each carries the node's address, your wallet, `install_id`, and — for `unbrowse.ai` sign-ins — your browser's visitor id (`ub_vid`, kept in `~/.unbrowse/owner.json`). `ub_vid` requires consent in the EU, EEA, UK, and Switzerland, has one-click opt-out elsewhere, and skips Global Privacy Control browsers. Turning telemetry off stops these events, and opting out at `unbrowse.ai/privacy` deletes joined data.
+
+**Source tag:** Starting with `unbrowse start --from <tag>` or `UNBROWSE_FROM=<tag>` sends `from` on `node_start` while telemetry is on. Valid tags are 1 to 40 lowercase letters, digits and dashes starting with a letter or digit; invalid tags are ignored with a warning. The first tag is saved in `~/.unbrowse/from.json` and never replaced. Full details: [PRIVACY.md](PRIVACY.md) and [unbrowse-telemetry/README.md](unbrowse-telemetry/README.md).
+
+## Bug reports
+
+Agents can report broken or wrong responses with `unbrowse_report` (MCP), `POST /v1/report`, `unb report`, or `report()` in the SDKs. Reports are scrubbed locally (stripping inputs, cookies, headers, bodies, and internal hosts), wait for your approval in the app, and open public issues on `unbrowse-ai/unbrowse`. Disable anytime with `unbrowse-node reports off` or `UNBROWSE_REPORTS=0`.
 
 ---
 
