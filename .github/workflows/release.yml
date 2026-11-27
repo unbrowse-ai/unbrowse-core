@@ -1,6 +1,6 @@
 # Every job here runs on a fresh machine, never on the local runner pool (UNB-166): the pool runs pull-request code
 # and shares a cargo cache across jobs, so nothing built or signed for users runs there. Blacksmith gives each job a
-# fresh VM (UNB-224). Only the npm jobs run on GitHub's own machines, because npm's trusted publishing works from
+# fresh VM (UNB-224). The publishing jobs run on GitHub's own machines, because npm's trusted publishing works from
 # cloud-hosted runners only. There is no Intel Mac build (UNB-224, 22 Nov 2026): Apple silicon only.
 #
 # The programs for every machine (the Mac app on Apple silicon, Linux on x64 and arm64, Windows on x64), the installers
@@ -15,8 +15,8 @@
 #   production    a vX.Y.Z tag pushed on main: X.Y.Z on npm's `latest`, a GitHub release, and canary, which updates.yml
 #                 gives to stable once it has soaked
 #
-# `unbrowse` and each machine's `@unbrowse/<platform>` go to npm, then (but for staging) `@unbrowse/updates`, the signed
-# metadata nodes update from (.github/scripts/updates.mjs); updates.yml promotes, halts and refreshes it. Run it by hand
+# In the public release repository, npm gets `unbrowse`, each machine's `@unbrowse/<platform>` and, outside staging,
+# the signed `@unbrowse/updates` metadata. `updates.yml` promotes, halts and refreshes it. Run it by hand
 # on staging, a release branch or a tag to release that ref again under a new run. No pull request runs it: this
 # workflow holds the signing keys, so it runs only for those refs, in the `release` environment (ci.yml's `papers` job
 # tests a pull request's changes to the release scripts, with no secret in reach).
@@ -44,6 +44,10 @@ on:
         description: Only move npm's next tag up to this shipped version (e.g. 13.0.0)
         type: string
         default: ""
+      sha:
+        description: Commit approved by the triggering CI run, which must still be the dispatch branch tip
+        type: string
+        default: ""
 
 # One release at a time, each reading the tags the last one made.
 concurrency:
@@ -53,18 +57,41 @@ concurrency:
 permissions: {}
 
 jobs:
+  # In the public repo a workflow_run uses the default branch's deployment ref. Dispatch from the checked branch
+  # so GitHub evaluates the existing release environment policy for the actual source.
+  hand-over:
+    name: Hand the release to its branch
+    if: >-
+      github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false' &&
+      github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the exact checked source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REF: ${{ github.event.workflow_run.head_branch }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          case "$SOURCE_REF" in staging | release/*) ;; *) echo '::error::not a release branch'; exit 1 ;; esac
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::CI did not provide a commit SHA'; exit 1; }
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$SOURCE_REF" -f sha="$SOURCE_SHA"
+
   version:
     permissions:
       contents: read
       # The promotion gate reads the coverage and task-bank artifacts CI kept for the tree it ships.
       actions: read
     name: Version
-    # A CI run that passed for a push to staging or a release branch (not one for a pull request from a branch of that
-    # name, nor a push from a fork), a release tag pushed, or a run by hand; release-version.sh refuses any other ref.
+    # Core builds a successful CI push directly. Public branch releases arrive by dispatch on the source ref, and
+    # public tags arrive by push. release-version.sh refuses refs outside the release branches and tags.
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.next_to == '' || github.event_name == 'push' ||
       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.repository != 'unbrowse-ai/unbrowse' || toJSON(github.event.repository.private) != 'false')
     runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
       version: ${{ steps.free.outputs.version }}
@@ -72,6 +99,16 @@ jobs:
       channel: ${{ steps.next.outputs.channel }}
       npm_tag: ${{ steps.next.outputs.npm_tag }}
     steps:
+      # npm provenance attests GITHUB_SHA. The hand-over may only build when that is the commit CI checked.
+      - name: The checked commit is still the branch tip
+        if: inputs.sha != ''
+        env:
+          WANT: ${{ inputs.sha }}
+        run: |
+          if [ "$WANT" != "$GITHUB_SHA" ]; then
+            echo '::error::the branch moved after CI approved the commit'
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
@@ -110,15 +147,19 @@ jobs:
             echo "::warning::a dry run: ${SHA:0:12}'s checks are not all green (above)"
           fi
       # Before anything is built: one message naming every package npm doesn't have, where the publish would stop at the
-      # first, and a refusal when npm holds the version already. No key and no token, it only reads.
+      # first, and a refusal when npm holds the version already. A build in core keeps its own artifacts.
       - name: Npm has every package
         id: free
         if: steps.next.outputs.version != ''
         env:
           VERSION: ${{ steps.next.outputs.version }}
           DRY_RUN: ${{ inputs.dry_run == true }}
+          PUBLIC_PUBLISHER: ${{ github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false' }}
         run: |
-          if [ "$DRY_RUN" = true ]; then
+          if [ "$PUBLIC_PUBLISHER" != true ]; then
+            echo 'This repository builds and checks release artifacts. Approved source publishes from unbrowse-ai/unbrowse.' >> "$GITHUB_STEP_SUMMARY"
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          elif [ "$DRY_RUN" = true ]; then
             node .github/scripts/npm-preflight.mjs "$VERSION" || echo "::warning::a dry run: npm can't take $VERSION yet (above), so it is built and signed and not published"
             echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           else
@@ -815,7 +856,7 @@ jobs:
   release:
     name: Release
     needs: [version, programs, platforms, installers, installer-device-test, sdks, pack-updates, sign-artifacts, npm]
-    if: ${{ !cancelled() && !failure() && needs.version.outputs.channel == 'production' && inputs.dry_run != true }}
+    if: ${{ !cancelled() && !failure() && needs.npm.result == 'success' && needs.version.outputs.channel == 'production' && inputs.dry_run != true }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
@@ -940,32 +981,26 @@ jobs:
             --generate-notes \
             --latest
 
-  # npm: each machine's programs first, then `unbrowse`, which names them, then `@unbrowse/updates`, which sends nodes
-  # to them. Published by trusted publishing: npm takes this workflow's GitHub identity (OIDC) for each package, set on
-  # npmjs.com, so no npm token is kept anywhere. That works from GitHub's own runners only, and only for a package npm
-  # already has: a trusted publisher is set in a package's settings, so each package is published once by hand first
-  # (docs/OPERATIONS.md §10). A version npm already has with the same bytes is left as it is, so a rerun finishes what
-  # an earlier run started; one it has with other bytes fails the job. The job runs in the `release` environment, and
-  # npm's trusted publisher names it, so only a run GitHub lets into that environment can publish. A staging build has
-  # no update metadata to publish.
-  npm:
-    name: Publish to npm
-    needs: [version, sdks, platforms, installer-device-test, sign-updates, pack-updates, sign-artifacts]
-    if: ${{ !cancelled() && !failure() && needs.version.outputs.version != '' && inputs.dry_run != true }}
+  # Check the uploaded artifact set and its signed inventory on builds that stop before publication.
+  verify-packages:
+    name: Verify release packages
+    needs: &package_jobs [version, sdks, platforms, installer-device-test, sign-updates, pack-updates, sign-artifacts]
+    if: >-
+      ${{ !cancelled() && !failure() && needs.version.outputs.version != '' &&
+      (github.repository != 'unbrowse-ai/unbrowse' || toJSON(github.event.repository.private) != 'false' || inputs.dry_run == true) }}
     runs-on: ubuntu-24.04
-    environment: release
     permissions:
       contents: read
-      id-token: write
-    env:
+    env: &package_environment
       VERSION: ${{ needs.version.outputs.version }}
       CHANNEL: ${{ needs.version.outputs.channel }}
       NPM_TAG: ${{ needs.version.outputs.npm_tag }}
       # A staging build, or a release candidate before stable's first release, publishes no @unbrowse/updates.
       WITH_UPDATES: ${{ needs.version.outputs.channel != 'staging' && needs.sign-updates.outputs.published == 'true' }}
     steps:
-      # The publishing script only.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The shared package checks and the public signing key.
+      - &package_checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
@@ -973,26 +1008,32 @@ jobs:
             .github/scripts
             .github/tools/npm
             unbrowse-node/app/src/update.rs
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - &package_node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24.22.2
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - &package_python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13.18"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &package_sdks
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sdks
           path: dist
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &package_manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-artifacts
           path: release-artifacts
-      - if: env.WITH_UPDATES == 'true'
+      - &package_updates
+        if: env.WITH_UPDATES == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: updates
           path: updates
-      - name: Verify every published package against the build output
+      - &package_verification
+        name: Verify every package against the build output
         env:
           VERSION: ${{ needs.version.outputs.version }}
           CHANNEL: ${{ needs.version.outputs.channel }}
@@ -1007,6 +1048,29 @@ jobs:
           python3 -I .github/scripts/artifact-hashes.py verify-files dist --expected "$FILES"
           if [ "$CHANNEL" = production ] && [ "$WITH_UPDATES" != true ]; then echo "::error::a production release always publishes update metadata"; exit 1; fi
           [ "$WITH_UPDATES" != true ] || python3 -I .github/scripts/artifact-hashes.py verify-files updates --expected "$UPDATES"
+
+  # The public release repository builds the approved source and publishes its own verified bytes with provenance.
+  # npm trusts this workflow in the release environment. The publisher starts with the same artifact checks as a rehearsal.
+  npm:
+    name: Publish to npm
+    needs: *package_jobs
+    if: >-
+      ${{ !cancelled() && !failure() && needs.version.outputs.version != '' && inputs.dry_run != true &&
+      github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false' }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env: *package_environment
+    steps:
+      - *package_checkout
+      - *package_node
+      - *package_python
+      - *package_sdks
+      - *package_manifest
+      - *package_updates
+      - *package_verification
       # No registry-url: with one, setup-node writes an .npmrc whose token is a placeholder, and when npm's OIDC exchange
       # fails npm publishes with that placeholder and npm answers 404, which hides why. Without it npm says it couldn't
       # authenticate.
@@ -1030,7 +1094,8 @@ jobs:
     name: Move npm's next tag up to the release
     needs: [version, npm]
     if: >-
-      ${{ !cancelled() && (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.next_to != '' ||
+      ${{ !cancelled() && github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false' &&
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.next_to != '' ||
       needs.npm.result == 'success' && needs.version.outputs.channel == 'production' && inputs.dry_run != true) }}
     runs-on: ubuntu-24.04
     environment: release
