@@ -452,6 +452,7 @@ export class UnbrowseNode {
         ms: p.ms,
         ok: p.ok,
         routeId: p.route_id ?? null,
+        ...(typeof p.browser === "boolean" && { browser: p.browser }),
         data: (p.data ?? null) as T | null,
         error: p.error ?? null,
         why: p.why ?? null,

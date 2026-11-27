@@ -452,6 +452,7 @@ def judge_evidence(trace):
     action_summary = "\n".join(actions)[:2_000]
     summary = f"\nBrowser actions by call number:\n{action_summary}\n" if action_summary else ""
     remaining = JUDGE_TRACE_LIMIT - len(summary) - len(separator) * (len(replies) - 1)
+    shared_reserve = remaining * 2 // 3
     if route_read is not None:
         share = min(remaining // 2, TRACE_RESULT_LIMIT + 128)
         replies[route_read] = limit_evidence(replies[route_read], max(0, share))
@@ -459,8 +460,12 @@ def judge_evidence(trace):
     # Follow-up browser reads can use the same action as the read that found the record.
     reads = sorted((i for recent in browser_reads.values() for i in recent), key=lambda i: len(replies[i]))
     other = [i for i in range(len(replies)) if i != route_read and i not in reads]
-    ratio_num, ratio_den = (4, 5) if route_read is not None else (2, 3)
-    reserve = max(remaining * ratio_num // ratio_den, remaining - sum(len(replies[i]) for i in other))
+    reserve = shared_reserve
+    if route_read is not None:
+        # Keep the browser reads' share of the old joint reserve when the route can be preserved alongside it.
+        browser_share = shared_reserve * len(reads) // (len(reads) + 1)
+        reserve = min(remaining, max(remaining * 4 // 5, browser_share))
+    reserve = max(reserve, remaining - sum(len(replies[i]) for i in other))
     for position, i in enumerate(reads):
         share = reserve // (len(reads) - position)
         replies[i] = limit_evidence(replies[i], max(0, min(share, TRACE_RESULT_LIMIT + 128)))

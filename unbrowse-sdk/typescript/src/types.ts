@@ -199,6 +199,8 @@ export type PageAnswer<T = Json> = {
   ms: number;
   ok: boolean;
   routeId: string | null;
+  /** Whether Chrome ran for this page, when the node supplies browser metadata. */
+  browser?: boolean;
   data: T | null;
   error: string | null;
   /** For `browse`: why the page needs clicks or typing. Ask `do` for it alone to open it. */

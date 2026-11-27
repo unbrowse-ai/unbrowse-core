@@ -85,14 +85,14 @@ def answer(method, path, query, headers, body):
                    "result": {"ok": True, "ms": 9, "data": {"items": [{"name": "desk lamp"}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}}
         working = {"how": "working", "ask": "ask_1", "phase": "walk", "outcome": "still_working", "outcome_from": "ask.wait", "next": {"tool": "unbrowse_do", "args": {"ask": "ask_1"}}}
         # A batch: one ask, and each page its own; still working while a page is pending, the whole batch once collected.
-        def page(url, ask, done):
+        def page(url, ask, done, browser):
             if done:
-                return {"url": url, "how": "learned", "ms": 9, "ok": True, "route_id": "slow", "data": {"items": [{"name": "desk lamp"}]}, "ask": ask, "outcome": "answered", "outcome_from": "result.outcome"}
+                return {"url": url, "how": "learned", "ms": 9, "ok": True, "route_id": "slow", "browser": browser, "data": {"items": [{"name": "desk lamp"}]}, "ask": ask, "outcome": "answered", "outcome_from": "result.outcome"}
             return {"url": url, "how": "working", "ms": 200, "ok": False, "ask": ask, "outcome": "still_working", "outcome_from": "ask.wait", "next": {"tool": "unbrowse_do", "args": {"ask": ask}}}
 
         def batch(done):
             b = {"how": "pages", "ms": 200, "count": {"learned": 2} if done else {"learned": 1, "working": 1}, "fields": {}, "ask": "ask_batch",
-                 "pages": [page("https://shop.example/items/1", "ask_p1", True), page("https://shop.example/items/2", "ask_p2", done)]}
+                 "pages": [page("https://shop.example/items/1", "ask_p1", True, False), page("https://shop.example/items/2", "ask_p2", done, True)]}
             if done:
                 b.update(outcome="answered", outcome_from="pages")
             else:
@@ -344,11 +344,13 @@ class ClientTest(unittest.TestCase):
         self.assertTrue(r.still_working)
         self.assertEqual(r.ask, "ask_batch")
         self.assertEqual([(p.how, p.ask) for p in r.pages], [("learned", "ask_p1"), ("working", "ask_p2")])
+        self.assertEqual([p.browser for p in r.pages], [False, None])
         self.assertEqual(r.pending, ["https://shop.example/items/2"])
         whole = node.do_pages("", [], ask=r.ask)
         self.assertEqual(last()["body"], {"ask": "ask_batch", "session": node.session})
         self.assertFalse(whole.still_working)
         self.assertEqual([(p.how, p.ask) for p in whole.pages], [("learned", "ask_p1"), ("learned", "ask_p2")])
+        self.assertEqual([p.browser for p in whole.pages], [False, True])
         self.assertEqual(whole.pending, [])
 
     def test_do_says_still_working_with_its_ask_and_the_ask_collects_the_answer(self):

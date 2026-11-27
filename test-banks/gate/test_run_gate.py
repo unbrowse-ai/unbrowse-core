@@ -602,6 +602,22 @@ class JudgeEvidence(unittest.TestCase):
         self.assertIn("The flight is en route", evidence)
         self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
 
+    def test_four_browser_reads_keep_snapshot_evidence_alongside_a_route(self):
+        reads = []
+        for action in ("snapshot", "eval"):
+            for _ in range(2):
+                read = call("unbrowse_browse", "a" * 2000 + "Page completion proof" + "b" * 5970)
+                read["input"] = {"do": [action]}
+                reads.append(read)
+        route = call("unbrowse_do", json.dumps({"how": "called", "result": {
+            "ok": True, "data": "c" * 5000 + "Route answer" + "d" * 2900,
+        }}))
+        other = call("unbrowse_search", "e" * 7970)
+        evidence = run_gate.judge_evidence([*reads, route, other])
+        self.assertEqual(evidence.count("Page completion proof"), len(reads))
+        self.assertIn("Route answer", evidence)
+        self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_browser_read_keeps_the_record_before_later_inspection(self):
         trace = [call("unbrowse_browse", "earlier browser result " * 180) for _ in range(20)]
         read = call("unbrowse_browse", "leading page text " * 75 + "Actual departure 9:56 PM" + " later rows" * 180)
