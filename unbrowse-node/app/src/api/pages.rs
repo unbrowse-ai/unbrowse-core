@@ -564,8 +564,15 @@ pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value,
             out[k] = v.clone();
         }
     }
-    if let Some(id) = r["route"]["id"].as_str().or_else(|| r["entry"]["id"].as_str()) {
+    let res = &r["result"];
+    if let Some(id) = res["learned_again"].as_str()
+        .or_else(|| res["route_id"].as_str())
+        .or_else(|| r["route"]["id"].as_str())
+        .or_else(|| r["entry"]["id"].as_str()) {
         out["route_id"] = json!(id);
+    }
+    if let Some(browser) = res["browser"].as_bool() {
+        out["browser"] = json!(browser);
     }
     if !r["route_failed"].is_null() {
         out["route_failed"] = r["route_failed"].clone();
@@ -576,7 +583,6 @@ pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value,
             out["why"] = r["why"].clone();
         }
         _ => {
-            let res = &r["result"];
             out["ok"] = res["ok"].clone();
             out["data"] = compact(&res["data"]);
             if !res["error"].is_null() {
@@ -596,6 +602,24 @@ pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value,
 #[cfg(test)]
 mod fit_tests {
     use super::*;
+
+    #[test]
+    fn a_batched_replay_reports_the_executed_route_and_browser_use() {
+        let reply = json!({ "how": "called", "route": { "id": "selected" }, "result": {
+            "ok": true, "route_id": "executed", "browser": true, "data": [1]
+        } });
+        let url = "https://example.com/items";
+        let page = page_answer(url, std::time::Duration::ZERO, Ok(reply.clone()));
+        assert_eq!(page["route_id"], "executed");
+        assert_eq!(page["browser"], true);
+
+        let mut reply = reply;
+        reply["result"].as_object_mut().unwrap().remove("route_id");
+        reply["result"]["browser"] = json!(false);
+        let page = page_answer(url, std::time::Duration::ZERO, Ok(reply));
+        assert_eq!(page["route_id"], "selected");
+        assert_eq!(page["browser"], false);
+    }
 
     /// A page of `records` records of about `each` bytes, answered by a route.
     fn page(url: &str, records: usize, each: usize, cut_before: bool) -> Value {
