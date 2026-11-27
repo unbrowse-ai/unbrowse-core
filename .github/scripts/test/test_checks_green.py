@@ -158,6 +158,12 @@ class TheReleaseReadsTheCommitsOwnChecks(unittest.TestCase):
             self.assertIn("All green.", (d / "summary").read_text())
             argv = json.loads((d / "argv").read_text().splitlines()[0])
             self.assertIn("event=push", argv, "only the commit's own pushes: another workflow_run hangs here too")
+            # Each -f is followed by its own key=value, as gh reads it. The release refused staging 9e956a99 because
+            # `-f event=push` went in between `-f` and `head_sha=...`: gh got `-f -f event=push head_sha=...` and failed
+            # (Release 45442586420, "nothing is released from 9e956a9964cf").
+            fields = [argv[i + 1] for i, a in enumerate(argv) if a == "-f"]
+            self.assertTrue(all("=" in f and not f.startswith("-") for f in fields), argv)
+            self.assertEqual(sorted(f.split("=", 1)[0] for f in fields), ["event", "head_sha", "per_page"], argv)
             self.assertIn("head_sha=2f50a43c4abc", argv)
 
     def test_a_cancelled_run_refuses_the_commit(self):
@@ -285,6 +291,20 @@ class TheGatesAreWired(unittest.TestCase):
         first = next(i for i, r in enumerate(runs) if "checks_green.py sha" in r)
         gate = next(i for i, r in enumerate(runs) if "promotion-gate.sh" in r)
         self.assertLess(first, gate)
+
+
+class TheBackstopMayReadWhatItJudges(unittest.TestCase):
+    """The red-merge job reads the merged pull request's statusCheckRollup, which GitHub only gives a token with
+    `checks: read` and `statuses: read`. Without them every merge since 24 Nov failed before judging anything:
+    "GraphQL: Resource not accessible by integration (…statusCheckRollup)" (Closed pull request 45449059793, #922), so
+    no red merge was ever reverted."""
+
+    def test_the_red_merge_job_may_read_checks_and_statuses(self):
+        import yaml
+        doc = yaml.safe_load((pathlib.Path(__file__).resolve().parents[2] / "workflows" / "pr-closed.yml").read_text())
+        perms = doc["jobs"]["red-merge"]["permissions"]
+        self.assertIn("statusCheckRollup", (pathlib.Path(__file__).resolve().parents[2] / "workflows" / "pr-closed.yml").read_text())
+        self.assertEqual((perms.get("checks"), perms.get("statuses")), ("read", "read"), perms)
 
 
 if __name__ == "__main__":
