@@ -20,6 +20,8 @@ pub struct Built {
     pub body: Option<String>,
     /// The rung of the way that filled each hole (`learn.rung`), for the holes that sent something.
     pub made: Vec<(Place, u8)>,
+    /// Which of each hole's ways filled it, counted from zero: where a refused call goes on from (`start_below`).
+    pub ways: Vec<(Place, usize)>,
 }
 
 impl Built {
@@ -101,16 +103,23 @@ pub fn request(step: &Step, world: &mut dyn World) -> Result<Built, Stuck> {
 
 /// Builds `step`'s request up to the values made over the request itself.
 pub fn start<'s>(step: &'s Step, world: &mut dyn World) -> Result<Draft<'s>, Stuck> {
+    start_below(step, world, &|_| 0)
+}
+
+/// [`start`], with each hole's ways tried from the one `from` names on: a call the site refused is built again with a
+/// value made per call one way down (`learn.rung`, `route.value-dag`).
+pub fn start_below<'s>(step: &'s Step, world: &mut dyn World, from: &dyn Fn(&Place) -> usize) -> Result<Draft<'s>, Stuck> {
     let host = host_of(&step.url);
     // What each hole sends, in the holes' order; the holes an unset optional slot leaves out; the holes that wait.
     let mut values: Vec<(Place, String)> = Vec::new();
     let mut unset: Vec<&Place> = Vec::new();
     let mut made: Vec<(Place, u8)> = Vec::new();
+    let mut ways: Vec<(Place, usize)> = Vec::new();
     let mut waiting: Vec<(&Hole, usize)> = Vec::new();
     for hole in &step.holes {
         let mut first: Option<Why> = None;
         let mut filled = false;
-        for (n, way) in hole.ways.iter().enumerate() {
+        for (n, way) in hole.ways.iter().enumerate().skip(from(&hole.at)) {
             if way.expr.reads_the_request() {
                 waiting.push((hole, n));
                 filled = true;
@@ -120,6 +129,7 @@ pub fn start<'s>(step: &'s Step, world: &mut dyn World) -> Result<Draft<'s>, Stu
                 Ok(Outcome::Is(value)) => {
                     values.push((hole.at.clone(), value));
                     made.push((hole.at.clone(), way.rung.max(way.expr.least_rung())));
+                    ways.push((hole.at.clone(), n));
                 }
                 Ok(Outcome::Unset) => unset.push(&hole.at),
                 Ok(Outcome::Absent) => {}
@@ -158,7 +168,7 @@ pub fn start<'s>(step: &'s Step, world: &mut dyn World) -> Result<Draft<'s>, Stu
     };
     // The ways that read the request, cheapest first: an expression over it, then a program given it.
     waiting.sort_by_key(|(hole, n)| hole.ways[*n].rung);
-    Ok(Draft { built: Built { method: step.method.clone(), url, headers, body, made }, waiting, host })
+    Ok(Draft { built: Built { method: step.method.clone(), url, headers, body, made, ways }, waiting, host })
 }
 
 impl Draft<'_> {
@@ -174,7 +184,7 @@ impl Draft<'_> {
         for (hole, from) in waiting {
             let mut first: Option<Why> = None;
             let mut done = false;
-            for way in &hole.ways[from..] {
+            for (n, way) in hole.ways.iter().enumerate().skip(from) {
                 match way.expr.eval(&mut Cx { world: &mut *world, host: host.as_deref(), sent: Some(&built) }) {
                     Ok(Outcome::Is(value)) => {
                         match &hole.at {
@@ -191,6 +201,7 @@ impl Draft<'_> {
                             _ => return Err((Stuck { at: Some(hole.at.clone()), why: Why::Needs(5) }, built)),
                         }
                         built.made.push((hole.at.clone(), way.rung.max(way.expr.least_rung())));
+                        built.ways.push((hole.at.clone(), n));
                     }
                     Ok(_) => {}
                     Err(why) => {
