@@ -83,7 +83,7 @@ of returns and no claim the code doesn't make good.
 ## Review and QA by agents
 
 Every pull request gets three checks beside CI, the three Claude Ship agents rebuilt on GitHub Actions and
-[OpenCode](https://opencode.ai) — no Claude organization, no GitHub App, no plan. [docs/CI-AGENTS.md](docs/CI-AGENTS.md)
+[OpenCode](https://opencode.ai) — no Claude organization, no GitHub App, no plan. `docs/CI-AGENTS.md` (in unbrowse-core)
 has the knobs and the envelope; the short version:
 
 - **Code review** ([opencode-review.yml](.github/workflows/opencode-review.yml)) reads the change against staging
