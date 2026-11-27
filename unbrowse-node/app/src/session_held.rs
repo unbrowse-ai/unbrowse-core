@@ -506,21 +506,39 @@ pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
 /// carries alike (booking.com's `amountPerStay`, under each hotel's price). A page that asks for a field by its name
 /// sends no credential. A token a site keys one record by sits there once, and is no field name.
 fn field_names(answers: &[Value]) -> std::collections::HashSet<&str> {
-    fn count<'a>(v: &'a Value, seen: &mut std::collections::HashMap<&'a str, usize>) {
+    // Every key anywhere inside one record, once.
+    fn keys_in<'a>(v: &'a Value, out: &mut std::collections::HashSet<&'a str>) {
         match v {
-            Value::Object(m) => {
-                for (k, x) in m {
-                    *seen.entry(k.as_str()).or_default() += 1;
-                    count(x, seen);
-                }
-            }
-            Value::Array(items) => items.iter().for_each(|i| count(i, seen)),
+            Value::Object(m) => m.iter().for_each(|(k, x)| {
+                out.insert(k.as_str());
+                keys_in(x, out);
+            }),
+            Value::Array(items) => items.iter().for_each(|i| keys_in(i, out)),
             _ => {}
         }
     }
-    let mut seen = std::collections::HashMap::new();
-    answers.iter().for_each(|a| count(a, &mut seen));
-    seen.into_iter().filter(|(_, n)| *n >= 2).map(|(k, _)| k).collect()
+    // A record is a member of a list: a name two members of one list hold is a field of the site's records. Counting
+    // names across answers instead would let a token the site keys one visitor's state by pass as soon as the page
+    // asked for that state twice (the same answer, polled), so only a list's own members are compared.
+    fn records<'a>(v: &'a Value, out: &mut std::collections::HashSet<&'a str>) {
+        match v {
+            Value::Array(items) => {
+                let mut seen: std::collections::HashMap<&'a str, usize> = std::collections::HashMap::new();
+                for item in items {
+                    let mut ks = std::collections::HashSet::new();
+                    keys_in(item, &mut ks);
+                    ks.into_iter().for_each(|k| *seen.entry(k).or_default() += 1);
+                }
+                out.extend(seen.into_iter().filter(|(_, n)| *n >= 2).map(|(k, _)| k));
+                items.iter().for_each(|i| records(i, out));
+            }
+            Value::Object(m) => m.values().for_each(|x| records(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    answers.iter().for_each(|a| records(a, &mut out));
+    out
 }
 
 /// Whether `ex` is a script the site serves alike to everyone who loads it: one a cache shared between visitors may
@@ -765,6 +783,23 @@ mod tests {
         });
         assert!(noted(token), "a token in a header of its own is the session's");
         assert!(!noted(host) && !noted(path) && !noted("https://www.search.example/?q=rust&page=0"), "the request's own address is no session");
+    }
+
+    /// A token the site keys one visitor's state by is no field name however often the page asks for that state: the
+    /// same answer polled twice holds it twice, in no list of records, and it stays held.
+    #[test]
+    fn a_token_keyed_in_an_answer_polled_twice_is_still_held() {
+        let token = "Rk4mZq8vB2nX7pL1sT5w";
+        let me = format!(r#"{{"sessions":{{"{token}":{{"since":1}}}}}}"#);
+        note_trace(&unbrowse_learn::Trace {
+            exchanges: vec![
+                exchange("https://www.stays.example/api/me", &[], &me),
+                exchange("https://www.stays.example/api/me", &[], &me),
+                exchange(&format!("https://www.stays.example/api/search?sid={token}"), &[], "{}"),
+            ],
+            inputs: Vec::new(),
+        });
+        assert!(noted(token), "a token keyed once per answer, polled, is the session's");
     }
 
     /// UNB-300 spared a pick from a list every visitor is shown; a token the site handed alone and took back is still
