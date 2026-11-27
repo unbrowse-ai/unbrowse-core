@@ -17,7 +17,7 @@ code is what runs, and these docs describe the code.
 | Connect an agent | [Connect your agent](guides/connect-your-agent.md), [CLI.md §5](CLI.md#5-the-agent-api-and-mcp-tools), and [the agent skill](reference/the-skill.md) |
 | Understand how it is built | [ARCHITECTURE.md](ARCHITECTURE.md), then [AGENTS.md](../AGENTS.md), then [NETWORK.md](NETWORK.md), [SHARING.md](SHARING.md) and [MONEY.md](MONEY.md) |
 | Change the code | [CLAUDE.md](../CLAUDE.md) and [AGENTS.md](../AGENTS.md) (the rules), [ARCHITECTURE.md](ARCHITECTURE.md), [TESTING.md](TESTING.md), then the `README.md` of the directory you are changing |
-| Run a network or cut a release | [OPERATIONS.md](OPERATIONS.md), then [MONEY.md](MONEY.md) and the contracts' [README](../unbrowse-settlement/README.md) |
+| Run a network or cut a release | [OPERATIONS.md](OPERATIONS.md), then [MONEY.md](MONEY.md) |
 
 ## The docs, in reading order
 
@@ -28,7 +28,7 @@ code is what runs, and these docs describe the code.
 | | [Three parties, one node](concepts/the-node.md) | Agents, contributors and websites; what a node does; the fee split |
 | | [Routes and the registry](concepts/routes-and-registry.md) | What a route and its body are, signed listings and roots, and the map kept peer to peer |
 | | [Search and ranking](concepts/search-and-ranking.md) | How an entry is picked, what happens when it fails, and gaming |
-| | [Payments and UNB](concepts/payments-and-unb.md) | USDC for use, route coins and UNB, staking, failed uses, bounties, the burn, supply |
+| | [Payments, Staking & UNB](concepts/payments-and-unb.md) | USDC for use, staking your routes and UNB, failed uses, bounties, the burn, supply |
 | | [Identity and the vault](concepts/identity-and-vault.md) | The wallet, the root key, agent keys, and sign-ins held by reference |
 | | [Decentralised from launch](concepts/decentralised.md) | Admission by identity, changing a network nobody runs, and the chain |
 | | [The papers](concepts/papers.md) | The papers, and where the code differs from each concept |
@@ -70,8 +70,7 @@ code is what runs, and these docs describe the code.
 | [unbrowse-node/README.md](../unbrowse-node/README.md) | The node: building it, imports, the owner's hands on a page, what never leaves the node, website passkeys |
 | [unbrowse-node/crates/net/README.md](../unbrowse-node/crates/net/README.md) | The network crate, in short |
 | [unbrowse-node/crates/learn/README.md](../unbrowse-node/crates/learn/README.md), [crates/core/README.md](../unbrowse-node/crates/core/README.md) | The learner; keys |
-| [unbrowse-node/window/README.md](../unbrowse-node/window/README.md) | The window |
-| [unbrowse-settlement/README.md](../unbrowse-settlement/README.md), [MIGRATION.md](../unbrowse-settlement/MIGRATION.md) | The contracts, and how they came to be as they are |
+| [unbrowse-node/window/README.md](../unbrowse-node/window/README.md) | The native desktop window |
 | [unbrowse-browser/README.md](../unbrowse-browser/README.md), [FORK.md](../unbrowse-browser/FORK.md) | The browser engine the node links, and what the fork changes |
 | [unbrowse-sdk/README.md](../unbrowse-sdk/README.md) | The TypeScript and Python clients and the `unbrowse` command |
 | [unbrowse-telemetry/README.md](../unbrowse-telemetry/README.md) | The worker that takes nodes' anonymous usage events, and files their scrubbed bug reports as public GitHub issues |

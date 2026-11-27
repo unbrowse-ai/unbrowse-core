@@ -42,17 +42,17 @@ calls a minute, a batch costing one a call (the `PER_NODE` rate limit). It logs 
 | Address | `rpc-staging.unbrowse.ai` | `rpc.unbrowse.ai` |
 | Members | its own | its own |
 
-Both are deployed by the release train (`.deploy/manifest.json`), never by hand. Each needs three secrets: the Alchemy
-app's key (the "Unbrowse" team, Arc mainnet and testnet enabled, Pay As You Go), the gas wallet's key, and the solver
-account's key (without it the captcha paths answer `ERROR_NO_SOLVER`):
+Both are deployed by the release train (`.deploy/manifest.json`), never by hand. Each environment requires three Wrangler secrets:
+
+- `ALCHEMY_KEY`: Arc RPC provider API key
+- `GAS_KEY`: signing key for the member gas wallet
+- `SOLVER_KEY`: captcha solver API key (without it, captcha paths answer `ERROR_NO_SOLVER`)
 
 ```sh
-security find-generic-password -s unbrowse-alchemy -a arc -w | npx wrangler secret put ALCHEMY_KEY -c wrangler.staging.jsonc
-security find-generic-password -s unbrowse-alchemy -a arc -w | npx wrangler secret put ALCHEMY_KEY -c wrangler.jsonc
-security find-generic-password -s unbrowse-gas -a arc -w | npx wrangler secret put GAS_KEY -c wrangler.staging.jsonc
-security find-generic-password -s unbrowse-gas -a arc -w | npx wrangler secret put GAS_KEY -c wrangler.jsonc
-security find-generic-password -s unbrowse-2captcha -a api -w | npx wrangler secret put SOLVER_KEY -c wrangler.staging.jsonc
-security find-generic-password -s unbrowse-2captcha -a api -w | npx wrangler secret put SOLVER_KEY -c wrangler.jsonc
+npx wrangler secret put ALCHEMY_KEY -c wrangler.staging.jsonc
+npx wrangler secret put GAS_KEY -c wrangler.staging.jsonc
+npx wrangler secret put SOLVER_KEY -c wrangler.staging.jsonc
+# Repeat with -c wrangler.jsonc for production
 ```
 
 ```sh
