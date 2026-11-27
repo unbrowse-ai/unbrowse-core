@@ -42,6 +42,11 @@ pub struct Network {
     pub gateway_minter: Address,
     /// Where an address gets this network's gas for free, if anywhere: a testnet's faucet.
     pub faucet: Option<&'static str>,
+    /// A second RPC this build names for the network, run by an operator other than the one behind `rpc`: the witness
+    /// a node checks against when its owner names none and it reads through no gateway (`rpc::default_second`), so a
+    /// node that never signed in still makes the writes that must not go twice (its deposit, its registration). The
+    /// owner's own `check_rpc` always wins, and the witness is held to `rpc::independent` like one the owner names.
+    pub witness: Option<&'static str>,
     /// The network's file as this build ships it (`app/networks/<name>.json`): the contracts every node on it shares
     /// (`chain::NetworkFile`).
     pub file: &'static str,
@@ -59,6 +64,9 @@ pub const ARC_MAINNET: Network = Network {
     cctp_messenger: address!("28b5a0e9C621a5BadaA536219b3a228C8168cf5d"),
     gateway_minter: address!("2222222d7164433c4C09B0b0D809a9b52C04C205"),
     faucet: None,
+    // Allnodes' PublicNode, not Circle: checked 2026-11-27 to answer chain 5042 and to stand behind a node's first
+    // mainnet deposit (Settlement tx 0x8b3804b3…36ecd).
+    witness: Some("https://arc-rpc.publicnode.com"),
     file: include_str!("../networks/arc-mainnet.json"),
 };
 
@@ -74,6 +82,7 @@ pub const ARC_TESTNET: Network = Network {
     cctp_messenger: address!("8FE6B999Dc680CcFDD5Bf7EB0974218be2542DAA"),
     gateway_minter: address!("0022222ABE238Cc2C7Bb1f21003F0a260052475B"),
     faucet: Some("Circle's faucet, https://faucet.circle.com"),
+    witness: None,
     file: include_str!("../networks/arc-testnet.json"),
 };
 
