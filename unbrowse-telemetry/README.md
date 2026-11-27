@@ -162,6 +162,22 @@ curl -X POST https://telemetry.unbrowse.ai/v1/ours -H "authorization: Bearer $TO
 
 `ours` answers what was left out in the last 30 days: installs and calls, by reason.
 
+A **prerelease build** (a version with a `-`, such as `13.21.0-installers.6` or `13.21.0-staging.2`) is ours unless the
+site's Download buttons offered it to people: `offered_list` in [schema.sql](schema.sql) holds those
+(`13.21.0-installers.3` and `13.21.0-installers.4`). When the buttons move to a new prerelease, offer it (`DELETE` takes
+it back):
+
+```bash
+curl -X POST https://telemetry.unbrowse.ai/v1/ours -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"kind": "offered", "value": "13.22.0-installers.1", "why": "site Download buttons"}'
+```
+
+`days`, `weeks`, `cohorts`, `releases`, `release_errors`, `tool_weeks`, `error_weeks` and `arm_weeks` keep our own
+installs in, and label every row `who`: `real` or `ours`. The site's `/admin` reads them to show people by default
+and our testing beside them (UNB-315): installs active, new, calling and getting a first good call by day and week;
+weekly cohorts and who called again 1, 2 and 4 weeks on; each version's installs, calls, ok calls, call times and
+error classes; each tool and error class by week; and the hero test's arms by week.
+
 `install` is the one question that takes a value: `GET /v1/stats/install?id=<install id>` (32 hex, checked, then bound
 as a value, never written into the SQL) answers one install's first and last seen hour, first source tag, first tool
 call, first good call, and its call counts. The site's `/admin` Journey reads it for a node whose owner signed in.
