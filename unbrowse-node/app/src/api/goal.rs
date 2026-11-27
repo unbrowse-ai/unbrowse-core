@@ -1311,12 +1311,13 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
     use unbrowse_learn::goal::{self, Shape};
 
     // A goal that names no change reads, whether or not it opens with a read verb ("current share price of NVDA").
-    let read = !goal::asks_a_change(goal);
+    let read = !goal::asks_a_change(goal) && !goal::opens_with_a_change(goal);
     let release = goal::fields(goal).iter().any(|field| field.shape == Shape::ReleaseVersion);
     let reads = if release { release_read(goal) } else { read };
     if !reads {
         return Vec::new();
     }
+    let explicit_read = goal::only_reads(goal);
     let asked = asked_of(goal, url);
     let page = url::Url::parse(url).ok();
     let mut found: Vec<_> = routes
@@ -1329,7 +1330,7 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
             if release && step.is_some_and(|step| step.reads_page) && !document {
                 return None;
             }
-            let shared = if read { goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count() } else { 0 };
+            let shared = if !release || explicit_read { goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count() } else { 0 };
             (document || shared > 0).then_some(((document, shared), r))
         })
         .collect();
