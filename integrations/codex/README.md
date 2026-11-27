@@ -26,7 +26,7 @@ first agent key itself on its first run, and `unbrowse agent token` prints that 
 Then add the repository as a marketplace and install the plugin:
 
 ```sh
-codex plugin marketplace add unbrowse-ai/unbrowse-core   # or ./ from a checkout
+codex plugin marketplace add unbrowse-ai/unbrowse   # or ./ from a checkout
 codex plugin add unbrowse@unbrowse
 ```
 
