@@ -77,9 +77,23 @@ pub fn fields(goal: &str) -> Vec<Field> {
     let goal_words = || goal.split(|c: char| !c.is_alphanumeric());
     let release = goal_words().any(|w| matches!(w, "latest" | "current" | "published" | "release"));
     let release_tag = release && goal_words().any(|w| matches!(w, "image" | "release" | "version"));
-    for w in tail.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3 && !JOINS.contains(w)) {
-        if !out.iter().any(|f| f.word == w) {
+    // Past a word that says what to ask about (`on a date`, `for a party size`, `near a station`), the goal's words are
+    // its conditions: the values the page was asked with. They stay fields, but none of them is a shape the answer must
+    // show: an availability call answers a date's slots without saying the date back. A condition ends where the goal
+    // goes on to say more (`for lamp and list the title, price and link`: the price and the link are asked for).
+    for part in tail.split(',') {
+        let mut asking_with = false;
+        for w in part.split(|c: char| !c.is_alphanumeric()) {
+            if CONDITIONS.contains(&w) {
+                asking_with = true;
+            } else if matches!(w, "and" | "or" | "then") {
+                asking_with = false;
+            }
+            if w.chars().count() < 3 || JOINS.contains(&w) || out.iter().any(|f| f.word == w) {
+                continue;
+            }
             let shape = match stem(w) {
+                _ if asking_with => Shape::Plain,
                 "version" if release => Shape::ReleaseVersion,
                 "tag" if release_tag => Shape::ReleaseVersion,
                 _ => shape_of(w),
@@ -89,6 +103,9 @@ pub fn fields(goal: &str) -> Vec<Field> {
     }
     out
 }
+
+/// The words after which a goal says what to ask about, not what to give back: `times for a party size on a date`.
+const CONDITIONS: [&str; 13] = ["on", "for", "at", "in", "by", "near", "during", "between", "within", "before", "after", "until", "since"];
 
 /// Whether a goal asks for one thing (`get the price of a coin`, `get a crate's details`) rather than a list (`search
 /// stories`, `list open markets`): it never asks for a list or for all of something.
@@ -1050,6 +1067,22 @@ mod tests {
         );
         // A goal that never says what to give back asks for all of its words.
         assert_eq!(words(&fields("sign up for the newsletter")), [("sign", Shape::Plain), ("newsletter", Shape::Plain)]);
+    }
+
+    /// Regression, 2026-11-27 (OpenTable: "list available booking times for an OpenTable restaurant on a date for a
+    /// party size" turned down the availability call for holding no date). The words after "on", "for", "at", "by",
+    /// "near" or "during" say what to ask about; they stay words of the goal, but none of them is a shape the answer
+    /// must show. What the goal says to give back after "with" keeps its shape.
+    #[test]
+    fn a_goal_asks_with_its_conditions_and_never_requires_their_shape() {
+        let ask = fields("list available booking times for an OpenTable restaurant on a date for a party size");
+        assert!(ask.iter().all(|f| f.shape == Shape::Plain), "no condition word is a required shape: {:?}", words(&ask));
+        assert!(ask.iter().any(|f| f.word == "times"), "the thing asked for is still a field: {:?}", words(&ask));
+        assert_eq!(words(&fields("list current events with title and date")), [("title", Shape::Plain), ("date", Shape::Date)]);
+        assert!(fields("find flights and fares on a date").iter().any(|f| f.word == "fares" && f.shape == Shape::Money), "a field before the condition keeps its shape");
+        // A condition ends where the goal says more: the price and the link here are asked for.
+        let lamp = fields("search listings for lamp and list the title, price, availability and link of each result");
+        assert!(lamp.iter().any(|f| f.word == "price" && f.shape == Shape::Money) && lamp.iter().any(|f| f.word == "link" && f.shape == Shape::Link), "{:?}", words(&lamp));
     }
 
     #[test]

@@ -1,0 +1,13 @@
+{
+  "claim": "A goal's conditions (on a date, for a party size) never become shapes the answer must show; fields asked for after with, and after a condition ends at and, or or a comma, keep their shapes (UNB-314)",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-learn",
+    "--lib",
+    "a_goal_asks_with_its_conditions_and_never_requires_their_shape"
+  ]
+}

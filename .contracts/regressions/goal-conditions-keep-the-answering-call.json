@@ -1,0 +1,14 @@
+{
+  "claim": "The walk keeps the call that answers a goal's asked date and party size (an availability call) over a page that only shows some date (UNB-314)",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "the_words_a_goal_asks_with_are_not_fields_it_asks_for"
+  ]
+}
