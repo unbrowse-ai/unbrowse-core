@@ -260,6 +260,7 @@ owner's own account.
   the agent, in the forms the mask knows. An `HttpOnly` cookie is out of any script's reach, and a page that holds a
   secret the node filled from the vault runs no agent script at all (see the vault's rules above).
 - **A token a site says again on every answer, outside a session's own places, is read as the page's own.** A value a walk was handed and sent back in an address or a body, never in a cookie, a credential field, a token-shaped header or the jar's storage, is held only until the site says it again to the node's own call (`session_held::said_again`). A signed-in page that prints one unchanging token for its visitor and whose page sends it on only in an address says it again to that call, which carries the same cookies, and an agent then reads it in the page's answer. What changes from one load to the next, and whatever sits in a session's own place, is still held.
+- **What the walk shows is the site's own is not held, and a credential written that way is read as the site's (UNB-300).** A value an answer handed back that a script of the walk also carries, a script no header marks as one visitor's (no `Cache-Control: private` or `no-store`, no `Set-Cookie`), is the site's code, not a credential (`session_held::shared_script`): a site that writes one visitor's token into a script it serves as cacheable to all hands that token to an agent. So is a value an answer listed among others of its kind (one of a list of texts, or under one name in a list of records each holding another), unless the list's or the record's name says secret (`listed_among_others`). A request's own address (`Host`, the `:path` and other pseudo-headers, `Referer`, `Origin`) is never held as a token-shaped header (`recipe::session_shaped`); a token in the address's query is still read from there by `provenance::session_values`. In a JSON record a page keeps in its storage, only a text under a secret name (`unbrowse_detector::secret_name`) or of 32 characters and more is held: a token of fewer under a plain name (`{"v":"k9ZpQ2…"}`) is read as the page's own state. A value that, read as itself or with its address escapes undone, is under 4 characters, a site's setting, a dotted name or a cookie's domain (`.allrecipes.com`), or a page's path of plain words under 12 characters (`/pricing`), is not held wherever it sits, a cookie included (`session_held::carries_nothing`): a cookie whose value is a short word-only path is read as the page it names. A value's base64 shorter than 12 characters is masked only where it stands whole, never as a piece of a longer base64 run: a value of under 9 bytes written in base64 inside a longer encoding is not masked. Steve's QA on 24 November 2026 showed the opposite cost: page records, host names, operation names and other sites' photo ids said as `{session}`.
 - **A token a site shows in an answer that nothing in the walk ever sent back is, to the node, just page content.** And a token an answer delivered further in than its first 4 MiB (inside a larger script or page) is read there by nothing: any answer of the walk, an asset as much as an API's, is read for a value a later request sent back, but only that far (`provenance::ANSWER_SCAN_MOST`); such a token is held as the session only if a cookie, a credential field or a smaller answer carries it too.
 - **Masking every agent answer costs a read of what the node holds, and can refuse an answer.** Each answer to an agent
   reads every jar and route record and asks every running site browser for its cookies, all at once and within 10 s; a
@@ -274,7 +275,7 @@ owner's own account.
   a public issue (`decide.failures-reported-off-chain`). So stake behind a route that broke keeps counting until its
   holder sells or reports the failure itself ([docs/MONEY.md](docs/MONEY.md) §7). A failed line costs its payer nothing, so a payer
   that marks good answers failed keeps them unpaid, and nothing on chain stops it
-  ([unbrowse-settlement/README.md](unbrowse-settlement/README.md)).
+  (the settlement contracts' README, `unbrowse-settlement/README.md` in unbrowse-core).
 - **The chain.** Settlement is only as sound as the chain it runs on. Calls to routes a node already holds go
   straight to the site and need no chain.
 - **Domains.** The contract's admin binds a domain to the owner its escrow pays, by hand, until DNSSEC proofs replace
@@ -382,7 +383,7 @@ owner's own account.
   issued for.
 - **The browser.** Capture recording a secret field's value, or a browse command that escapes the site's profile.
 - **Settlement contracts.** Funds moved, frozen or minted outside the rules in
-  [`unbrowse-settlement/README.md`](unbrowse-settlement/README.md).
+  the settlement contracts' README (`unbrowse-settlement/README.md` in unbrowse-core).
 
 ## Out of scope
 

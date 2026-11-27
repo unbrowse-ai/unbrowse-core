@@ -9,14 +9,10 @@
 * [Three parties, one node](concepts/the-node.md)
 * [Routes and the registry](concepts/routes-and-registry.md)
 * [Search and ranking](concepts/search-and-ranking.md)
-* [Payments and UNB](concepts/payments-and-unb.md)
+* [Payments, Staking & UNB](concepts/payments-and-unb.md)
 * [Identity and the vault](concepts/identity-and-vault.md)
 * [Decentralised from launch](concepts/decentralised.md)
 * [The papers](concepts/papers.md)
-* [Spec status](SPEC-STATUS.md)
-  * [Part 1: chapters 0 to 5](spec-status/part-1.md)
-  * [Part 2: chapters 6 to 11 and Annex A](spec-status/part-2.md)
-* [Roadmap](ROADMAP.md)
 * [Browserless: the plan](BROWSERLESS.md)
 
 ## Start
@@ -55,4 +51,3 @@
 
 * [Operations](OPERATIONS.md)
 * [Testing](TESTING.md)
-* [The agents on a pull request](CI-AGENTS.md)

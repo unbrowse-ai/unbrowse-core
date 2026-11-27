@@ -141,6 +141,9 @@ export type CallResult = {
   records?: number | null;
   bounties?: BountyAsks;
   browser?: boolean;
+  route_id?: string;
+  replaced?: string;
+  learned_again?: string;
   outcome?: Outcome;
   outcome_from?: string;
   next?: Next;
@@ -226,6 +229,7 @@ export type DoResult =
       route: Route;
       result: CallResult;
       picked_by?: string;
+      learned_routes?: string[];
       outcome?: Outcome;
       outcome_from?: string;
       next?: Next;
@@ -695,6 +699,7 @@ export type Settings = {
   passkeys: boolean;
   passkeys_never: string[];
   chain: string;
+  chain_chosen: boolean;
   max_fetch_usdc: number;
   deposit_floor_usdc: number;
   coin_dev_buy_bps: number;
@@ -816,6 +821,7 @@ export type Whoami = {
   node: string;
   browser?: BrowserState;
   browser_fetch?: boolean;
+  call_browser?: boolean;
   owner?: OwnerReach;
 };
 export type WrongPage = { page: string; why: string };
@@ -896,7 +902,7 @@ export interface AgentPrimitives {
   };
   unbrowse_challenge: {
     args: {
-      action: "look" | "click" | "drag" | "hold" | "type" | "press" | "wait" | "done";
+      action: "look" | "click" | "drag" | "hold" | "type" | "press" | "wait" | "done" | "solve";
       /** Opened first; omit for the open page. */
       url?: string;
       site?: string;
@@ -939,7 +945,13 @@ export interface AgentPrimitives {
     result: LinkPreview;
   };
   unbrowse_call: {
-    args: { route_id: string; inputs?: Record<string, string>; fields?: string[] };
+    args: {
+      route_id: string;
+      inputs?: Record<string, string>;
+      /** Use never for replay only. Default auto allows browser fallback. */
+      browser?: "auto" | "never";
+      fields?: string[];
+    };
     result: CallResult;
   };
   unbrowse_inspect: {
@@ -1056,7 +1068,7 @@ export const PRIMITIVES = {
   unbrowse_observe: { tool: "unbrowse_observe", method: "POST", path: "/v1/observe", renamed: [], args: ["goal", "session", "site"], required: [], sdk: ["observe"], cli: "observe" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_open: { tool: "unbrowse_open", method: "GET", path: "/v1/open", renamed: [{ http: "q", tool: "link" }], args: ["link"], required: ["link"], sdk: ["open"], cli: "open" },
-  unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["fields", "inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
+  unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["browser", "fields", "inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
   unbrowse_inspect: { tool: "unbrowse_inspect", method: "GET", path: "/v1/routes/{id}/inspect", renamed: [{ http: "id", tool: "route_id" }], args: ["route_id"], required: ["route_id"], sdk: ["inspect"], cli: "inspect" },
   unbrowse_judge: { tool: "unbrowse_judge", method: "POST", path: "/v1/routes/{id}/judge", renamed: [{ http: "id", tool: "route_id" }], args: ["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], required: ["route_id", "verdict"], sdk: ["judge"], cli: "judge" },
   unbrowse_tools: { tool: "unbrowse_tools", method: "POST", path: "/v1/tools", renamed: [], args: ["code", "name", "query"], required: [], sdk: ["tools"], cli: "tools" },
@@ -1539,6 +1551,7 @@ export interface OwnerCommandTypes {
         passkeys?: boolean;
         passkeys_never?: string[];
         chain?: string;
+        chain_chosen?: boolean;
         max_fetch_usdc?: number;
         deposit_floor_usdc?: number;
         coin_dev_buy_bps?: number;
