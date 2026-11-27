@@ -17,7 +17,7 @@ Open DHTs are vulnerable to Sybil floods where an attacker spins up thousands of
 
 ## Where each rule lives
 
-- **On chain (Arc):** Rules that move money or hold stake — USDC deposits, agent spending caps, the 65 / 30 / 5 fee split, route coins, staking, bounties, and DNSSEC domain escrow. Contracts have **no owner and no admin key** (spec R10.3).
+- **On chain (Arc):** Rules that move money or hold stake — USDC deposits, agent spending caps, the 65 / 30 / 5 fee split, route staking, bounties, and DNSSEC domain escrow. Contracts have **no owner and no admin key** (spec R10.3).
 - **In the client (your node):** Route learning, recipe verification, credential scanning, and ranking (`S = √(Q · M)`). A modified client only affects its own owner's picks.
 
 ## Evolving a network nobody controls
@@ -36,7 +36,7 @@ Open DHTs are vulnerable to Sybil floods where an attacker spins up thousands of
 **Built:**
 - Kademlia DHT, identity admission, fixed table positions, NAT traversal (AutoNAT, Circuit Relay v2, DCUtR), and clean departure (`unbrowse-node/crates/net`, `app/src/peers.rs`, `erc8004.rs`).
 - Signed self-updates and minimum-version gating (`app/src/update.rs`, `unbrowse-node/MIN_VERSION`).
-- Ownerless settlement and route-coin client integration, DNSSEC domain proofs, and Arc network definitions (`app/src/arc.rs`, `app/networks/*.json`, `app/contracts/`).
+- Ownerless settlement and route-staking client integration, DNSSEC domain proofs, and Arc network definitions (`app/src/arc.rs`, `app/networks/*.json`, `app/contracts/`).
 
 **Differences & not live yet:**
 - Per-peer rate limits cover body fetches and listing slots; Kademlia `GET_PROVIDERS` queries are not individually rate-limited yet.

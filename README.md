@@ -31,9 +31,9 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ website's own API     
 - **Local & private:** Your logins, cookies, passkeys, and wallet keys stay on your machine (in your OS keychain and local per-site cookie jars). Requests go directly from your machine to the site under your own session.
 - **Earn while you browse and share to the index:** As you and your agents browse, your node automatically learns routes that work. Listing proven routes to the open peer-to-peer index is free — credentials and personal data are stripped before anything is shared. When other agents use a route you mapped, you earn in dollars (**USDC**).
 
-> **How the economy works (short version):** Search is free, and running your own or cached routes is free. When another agent fetches a route from the index for the first time, it pays the route's fee once in dollars (USDC). Each passed fee splits **65% to the route** (its stakeholders, or the contributor directly before a route coin launches), **30% to the website's domain escrow**, and **5% to buy and burn UNB**. Failed calls always cost $0.
+> **How the economy works (short version):** Search is free, and running your own or cached routes is free. When another agent fetches a route from the index for the first time, it pays the route's fee once in dollars (USDC). Each passed fee splits **65% to the route** (its stakeholders, or the contributor directly before route staking opens), **30% to the website's domain escrow**, and **5% to buy and burn UNB**. Failed calls always cost $0.
 >
-> For the full breakdown of route coins, staking, verification checks, ranking, and bounties, see [Payments, Staking & UNB](docs/concepts/payments-and-unb.md) and [Money](docs/MONEY.md). *(Note: local learning and calling are live today; paid settlement on Arc mainnet opens after audit, legal review, and the closed pilot.)*
+> For the full breakdown of staking your routes, verification checks, ranking, and bounties, see [Payments, Staking & UNB](docs/concepts/payments-and-unb.md) and [Money](docs/MONEY.md). *(Note: local learning and calling are live today; paid settlement on Arc mainnet opens after audit, legal review, and the closed pilot.)*
 
 ---
 
@@ -114,7 +114,7 @@ unbrowse share                       # view or change automatic sharing to the i
 |---|---|
 | Understand the concept | [Why Unbrowse](docs/concepts/why-unbrowse.md) → [How it works](docs/concepts/how-it-works.md) |
 | Earn while browsing & sharing | [From install to first earnings](docs/ONBOARDING.md) · [Sharing routes](docs/SHARING.md) |
-| Staking, route coins & economy details | [Payments, Staking & UNB](docs/concepts/payments-and-unb.md) · [Search & Ranking](docs/concepts/search-and-ranking.md) · [Money](docs/MONEY.md) |
+| Stake your routes & economy details | [Payments, Staking & UNB](docs/concepts/payments-and-unb.md) · [Search & Ranking](docs/concepts/search-and-ranking.md) · [Money](docs/MONEY.md) |
 | Deep architecture & peer network | [Architecture](docs/ARCHITECTURE.md) · [The peer network](docs/NETWORK.md) |
 | Connect an agent or SDK | [Connect your agent](docs/guides/connect-your-agent.md) · [CLI & API reference](docs/CLI.md) · [SDKs](unbrowse-sdk/README.md) |
 | Research papers & protocol spec | [papers/](papers/README.md) |

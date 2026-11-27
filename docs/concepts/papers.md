@@ -6,11 +6,11 @@ The research, economic modeling, and protocol specification behind Unbrowse live
 |---|---|
 | [*Internal APIs Are All You Need*](../../papers/internal-apis-are-all-you-need.pdf) ([arXiv:2604.00694](https://arxiv.org/abs/2604.00694)) | Empirical benchmark across 94 sites showing direct internal API replay is 3.6× faster (and cached calls 100× faster) and dramatically cheaper than browser automation |
 | [*Unbrowse in one page*](../../papers/abstract.md) ([PDF](../../papers/abstract.pdf)) | The complete architecture and economic design on a single page |
-| [*On Indexing the Entire Internet's APIs for Agents*](../../papers/whitepaper.md) ([PDF](../../papers/whitepaper.pdf)) | Whitepaper: why a shared map of website APIs is a commons problem, and how route coins turn callers into verifiers |
-| [*Paying for the Map: The UNB Economy*](../../papers/economy.md) ([PDF](../../papers/economy.pdf)) | Economic design: USDC fees, the 65 / 30 / 5 split, route coins and curves, staking, checks, bounties, UNB supply, and risks |
+| [*On Indexing the Entire Internet's APIs for Agents*](../../papers/whitepaper.md) ([PDF](../../papers/whitepaper.pdf)) | Whitepaper: why a shared map of website APIs is a commons problem, and how route staking turns callers into verifiers |
+| [*Paying for the Map: The UNB Economy*](../../papers/economy.md) ([PDF](../../papers/economy.pdf)) | Economic design: USDC fees, the 65 / 30 / 5 split, route staking and price curves, checks, bounties, UNB supply, and risks |
 | [*Keeping the Map True: Rank, Checks and Serving*](../../papers/selection.md) ([PDF](../../papers/selection.pdf)) | Verified-collateral ranking (`S = √(Q · M)`), failure handling, seeding, and dark-set backoff |
 | [*Unbrowse Protocol Specification*](../../papers/protocol.md) ([PDF](../../papers/protocol.pdf)) | Normative protocol rules (`R1.x`–`R11.x`) and parameter definitions (`papers/params.toml`) |
-| [*Mining the Machine Web*](../../papers/mining-the-machine-web.pdf) | Academic treatment of the route-coin incentive model and simulations |
+| [*Mining the Machine Web*](../../papers/mining-the-machine-web.pdf) | Academic treatment of the route-staking incentive model and simulations |
 | [*Internal APIs Drift*](../../papers/internal-apis-drift.pdf) | Draft study on keeping a shared map of first-party routes accurate as websites evolve |
 
 ## Reading the papers alongside the code

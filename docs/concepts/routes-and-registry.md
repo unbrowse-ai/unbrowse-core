@@ -19,7 +19,7 @@ Sharing a route to the open index is called **listing**:
 - Your node signs a listing record binding the route ID, recipe content ID, contributor identity, version, description, response shape, and USDC price (spec R2.14).
 - Listing is **free** — it requires no bond, locks no tokens, and writes nothing per listing on chain (spec R2.15).
 - Before spreading a listing, a Merkle root covering the listing hash is posted on chain (by the reserve poster or by the node) so the block timestamp proves when it existed (spec R2.17–R2.20).
-- Each unique recipe hash can have at most one **route coin**. Exact copies share the same content ID and cannot launch duplicate coins; an improved or fixed recipe has a new hash and competes on rank ([Payments, Staking & UNB](payments-and-unb.md)).
+- Each unique recipe hash can have at most one **route stake**. Exact copies share the same content ID and cannot open duplicate stakes; an improved or fixed recipe has a new hash and competes on rank ([Payments, Staking & UNB](payments-and-unb.md)).
 
 ## A peer-to-peer map with no central host
 
@@ -43,7 +43,7 @@ No company hosts the index. Routes live on users' machines, discovered via a **K
 - **DHT discovery & fetching:** `unbrowse-node/crates/net` (`Net::find`, `fetch_body`) and `app/src/peers.rs`, `share.rs`.
 - **Automatic sharing:** `app/src/autolist.rs` (`used` mode by default: lists routes that pass on 3 different days or 5 times, up to 5/day; configurable to `all` or `off`).
 - **Live delisting & site policies:** Gossipsub change notices (`share::announce`, `share::on_change`) and on-chain site policy checks (`app/src/sitepolicy.rs`).
-- **Route-coin integration:** `app/src/chain/coins.rs` and `rank/coin.rs`.
+- **Route-staking integration:** `app/src/chain/coins.rs` and `rank/coin.rs`.
 
 **Differences & not built yet:**
 - **Entry IDs:** In the current implementation, each entry ID is derived from the contributor's route ID (`keccak256("unbrowse/entry/" || route_id)`) rather than a canonical endpoint hash `H(d || m || u || σ)`.
