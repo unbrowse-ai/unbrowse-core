@@ -287,6 +287,10 @@ pub async fn advance(chain_id: u64) -> Result<Followed, String> {
     }
     let mut second_head = None;
     let witness = match crate::rpc::second_url()? {
+        // A second that is plainly the first under another name (one domain, or one address: `rpc::independent`) is
+        // no witness, whether the owner named it or the network gave it: one server agreeing with itself proves nothing.
+        // A chain on this machine is the owner's own and is held to no second (`rpc::write_gate` skips it there too).
+        Some(second) if !crate::rpc::chain_is_here() && crate::rpc::independent(&url, &second).await.is_err() => None,
         // The second stands behind the head only as its own: its finalized head within `HEAD_SKEW` of the first's,
         // and the first's block there by the same hash (R9-CHAIN-1). A first that names an old finalized block, which
         // an honest second still has, is no head a witness stands behind now.

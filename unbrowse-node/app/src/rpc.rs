@@ -392,6 +392,11 @@ pub fn take_sub_budget(most: alloy::primitives::U256) -> Result<(), String> {
         .unwrap_or(Ok(()))
 }
 
+/// Whether an RPC answers on this machine: `localhost` or a loopback address.
+pub fn is_here(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|h| h == "localhost" || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+}
+
 /// Whether the chain the node runs on answers on this machine (an Anvil on loopback, the node's devnet, or a node of
 /// the owner's own): its RPC is the owner's, not a stranger's on the network.
 pub fn chain_is_here() -> bool {
@@ -593,10 +598,15 @@ fn default_second() -> Option<reqwest::Url> {
 /// The rule for `default_second`, on plain values: a node reading through Unbrowse's gateway (`gateway`) checks against
 /// the network's public RPC, run by the network's operator, not the gateway's. Any other node checks against the
 /// witness its build names for the network (`arc::Network::witness`), unless that is under the same domain as the RPC
-/// the node reads (an owner who made it their first RPC), which leaves it none until its owner names one.
+/// the node reads (an owner who made it their first RPC), which leaves it none until its owner names one. A first RPC on
+/// this machine (an Anvil fork of the network, the owner's own node) gets none either: a chain on this machine is the
+/// owner's own (`may_write`), and a public witness it would have to keep up with would only hold its writes back.
 pub fn default_second_of(net: &crate::arc::Network, first: &reqwest::Url, gateway: bool) -> Option<reqwest::Url> {
     if gateway {
         return net.rpc.parse().ok();
+    }
+    if is_here(first) {
+        return None;
     }
     let witness: reqwest::Url = net.witness?.parse().ok()?;
     let apart = !same_registrable(first.host_str().unwrap_or_default(), witness.host_str().unwrap_or_default());
@@ -1448,6 +1458,8 @@ pub(crate) mod tests {
         assert_eq!(default_second_of(mainnet, &u("https://rpc.unbrowse.ai/arc-mainnet/0xabc"), true), Some(u(mainnet.rpc)), "the gateway's second is the network's RPC");
         assert_eq!(default_second_of(mainnet, &u("https://arc-rpc.publicnode.com/"), false), None, "the witness as the first RPC is no second");
         assert_eq!(default_second_of(&crate::arc::ARC_TESTNET, &u(crate::arc::ARC_TESTNET.rpc), false), None, "no witness named, none");
+        assert_eq!(default_second_of(mainnet, &u("http://127.0.0.1:8545"), false), None, "a mainnet fork on this machine is the owner's own: no witness");
+        assert_eq!(default_second_of(mainnet, &u("http://localhost:8545"), false), None, "localhost too");
     }
 
     /// On a chain reached over the network a write that must not go twice needs a second RPC named, and an ordinary one
