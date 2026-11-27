@@ -676,6 +676,23 @@ class JudgeEvidence(unittest.TestCase):
         self.assertIn("Verified result", evidence)
         self.assertIn("Current result", evidence)
 
+    def test_a_substantive_earlier_eval_leaves_room_for_both_recent_snapshots(self):
+        def browse(action, text):
+            reply = call("unbrowse_browse", text)
+            reply["input"] = {"do": [action]}
+            return reply
+
+        snapshots = [browse("snapshot", ("s" * 4000 + record).ljust(8000, "z"))
+                     for record in ("Verified first result", "Verified second result")]
+        early = browse("eval", ("e" * 1500 + "Earlier page evidence").ljust(8000, "z"))
+        trace = [*snapshots, early, browse("eval", "a" * 500), browse("eval", "b" * 500),
+                 call("unbrowse_search", "o" * 8000)]
+        evidence = run_gate.judge_evidence(trace)
+        self.assertIn("Verified first result", evidence)
+        self.assertIn("Verified second result", evidence)
+        self.assertIn("Earlier page evidence", evidence)
+        self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_a_route_reply_keeps_room_for_a_browser_observation(self):
         click = call("unbrowse_browse", "Done")
         click["input"] = {"do": ["click", "a"]}

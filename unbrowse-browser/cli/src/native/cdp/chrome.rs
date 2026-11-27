@@ -882,6 +882,15 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
         format!("Failed to launch Chrome at {:?}: {}", chrome_path, e)
     })?;
 
+    if let (Some(dir), Ok(session)) = (
+        std::env::var_os(agent_browser_core::capture::CAPTURE_DIR_ENV),
+        std::env::var("AGENT_BROWSER_SESSION"),
+    ) {
+        if let Err(err) = agent_browser_core::capture::record_browser_launch(Path::new(&dir), &session) {
+            eprintln!("[chrome] Could not record the browser launch: {err}");
+        }
+    }
+
     // Shared overall deadline so we don't double-wait (poll + stderr fallback).
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
 
@@ -1944,6 +1953,27 @@ exec sleep 60
         }
         drop(chrome);
         assert!(!profile.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_launch_is_recorded_even_if_devtools_never_starts() {
+        use agent_browser_core::capture::{browser_launches, CAPTURE_DIR_ENV};
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let executable = fixture.path().join("chrome");
+        std::fs::write(&executable, "#!/bin/sh\nexit 44\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let captures = fixture.path().join("captures");
+        let guard = EnvGuard::new(&[CAPTURE_DIR_ENV, "AGENT_BROWSER_SESSION"]);
+        guard.set(CAPTURE_DIR_ENV, captures.to_str().unwrap());
+        guard.set("AGENT_BROWSER_SESSION", "early_exit");
+
+        let options = LaunchOptions { headless: true, ..Default::default() };
+        let error = try_launch_chrome(&executable, &options).err().expect("Chrome exited before DevTools");
+        assert!(error.contains("exit code: 44"), "{error}");
+        assert!(browser_launches(&captures, "early_exit") > 0);
     }
 
     fn prepared_nss_home() -> PreparedNssHome {

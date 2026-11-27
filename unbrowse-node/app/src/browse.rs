@@ -1726,11 +1726,7 @@ pub(crate) fn act_noting_browser(args: &[String], site: Option<&str>, who: &str,
         if session != HEAL && !owners {
             sweep(&site, Some(&tab));
         }
-        let ran = run(&site, Some(&tab), &script_timeout_first(args))?;
-        if let Some(browser) = browser {
-            *browser |= ran.status.success() || cdp_of(&site).is_some();
-        }
-        let out = Said::of(ran);
+        let out = Said::of(run_noting_browser(&site, Some(&tab), &script_timeout_first(args), browser)?);
         if out.ok {
             let mut opened = OPENED.locked();
             if !opened.contains(&site) {
@@ -3109,6 +3105,10 @@ fn whose(site: &str, tab: Option<&str>) -> String {
 /// time. The command ends when the CLI does, at the latest at its bound (`mint::most_for`), never when the browser or
 /// the daemon it left running lets go of its output (`mint::ran`).
 fn run<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S]) -> Result<std::process::Output, String> {
+    run_noting_browser(site, tab, args, None)
+}
+
+fn run_noting_browser<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S], browser: Option<&mut bool>) -> Result<std::process::Output, String> {
     let gate = gate(&format!("site:{site}"));
     let verb = args.first().map(|a| a.as_ref().to_string_lossy().into_owned()).unwrap_or_default();
     let what = format!("`{verb}` for {}", whose(site, tab));
@@ -3123,7 +3123,18 @@ fn run<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S]) -> 
     turn.doing(what.clone());
     let mut cmd = cli(site, tab)?;
     cmd.args(args);
-    unbrowse_learn::mint::ran(cmd, unbrowse_learn::mint::most_for(args)).map_err(|e| format!("the node's browser didn't run {what}: {e}"))
+    let launches = browser.as_ref().map(|_| {
+        let (dir, session) = (capture_dir(), session_of(site));
+        let before = agent_browser_core::capture::browser_launches(&dir, &session);
+        (dir, session, before)
+    });
+    let ran = unbrowse_learn::mint::ran(cmd, unbrowse_learn::mint::most_for(args));
+    if let (Some(browser), Some((dir, session, before))) = (browser, launches) {
+        *browser |= ran.as_ref().is_ok_and(|output| output.status.success())
+            || agent_browser_core::capture::browser_launches(&dir, &session) > before
+            || cdp_of(site).is_some();
+    }
+    ran.map_err(|e| format!("the node's browser didn't run {what}: {e}"))
 }
 
 /// The profile `site`'s browser runs in, or starts in.

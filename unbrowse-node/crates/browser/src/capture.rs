@@ -23,6 +23,35 @@ use serde_json::Value;
 
 pub const CAPTURE_DIR_ENV: &str = "UNBROWSE_CAPTURE_DIR";
 
+fn browser_launch_file(dir: &Path, session: &str) -> Option<PathBuf> {
+    (!session.is_empty() && session.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
+        .then(|| dir.join(format!("{session}.browser-launches")))
+}
+
+/// The number of browser processes the CLI successfully spawned for this capture session.
+pub fn browser_launches(dir: &Path, session: &str) -> u64 {
+    browser_launch_file(dir, session)
+        .and_then(|path| std::fs::symlink_metadata(path).ok())
+        .filter(|meta| meta.file_type().is_file())
+        .map_or(0, |meta| meta.len())
+}
+
+/// Record a spawn before waiting for DevTools so a failed startup still leaves evidence.
+pub fn record_browser_launch(dir: &Path, session: &str) -> std::io::Result<()> {
+    let path = browser_launch_file(dir, session)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid capture session name"))?;
+    std::fs::create_dir_all(dir)?;
+    let mut open = OpenOptions::new();
+    open.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    open.open(path)?.write_all(b"1")
+}
+
+
 /// A finished request waits this long before it is written: Chrome can report
 /// the headers a request sent (its cookies) after the response has finished.
 pub const SETTLE: Duration = Duration::from_millis(750);
@@ -898,6 +927,19 @@ pub fn held_back_body(answer: &Value) -> Option<(String, bool)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_launch_records_belong_to_the_session_that_spawned_them() {
+        use super::{browser_launches, record_browser_launch};
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(browser_launches(dir.path(), "one"), 0);
+        record_browser_launch(dir.path(), "one").unwrap();
+        record_browser_launch(dir.path(), "one").unwrap();
+        record_browser_launch(dir.path(), "two").unwrap();
+        assert_eq!(browser_launches(dir.path(), "one"), 2);
+        assert_eq!(browser_launches(dir.path(), "two"), 1);
+        assert!(record_browser_launch(dir.path(), "../outside").is_err());
+    }
+
     /// A request's body is kept as the bytes the page sent: from the parts Chrome gives, as text where they are text and
     /// in base64 where they are not (a body the page compressed, bytes with a NUL in them); from `postData` where Chrome
     /// gives no parts; and none where the request said none. A body Chrome held back is kept the same way, from what

@@ -114,6 +114,34 @@ pub fn capture_path(dir: &Path, session: &str) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_observed_mint_records_a_spawn_even_when_the_walk_cannot_start() {
+        use super::{mint_noting_browser, MintOptions, STOPPED};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+
+        static LAUNCHES: AtomicUsize = AtomicUsize::new(0);
+        fn note() {
+            LAUNCHES.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let chrome = fixture.path().join("chrome");
+        std::fs::write(&chrome, "#!/bin/sh\nexit 44\n").unwrap();
+        std::fs::set_permissions(&chrome, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let opts = MintOptions { executable_path: Some(chrome.display().to_string()), ..Default::default() };
+        let stopped = MintOptions { stop: Some(Arc::new(AtomicBool::new(true))), ..opts.clone() };
+        for observer in [None, Some(note as fn())] {
+            assert_eq!(mint_noting_browser(stopped.clone(), observer).await.err().as_deref(), Some(STOPPED));
+        }
+        assert_eq!(LAUNCHES.load(Ordering::Relaxed), 0);
+
+        let error = mint_noting_browser(opts, Some(note)).await.err().expect("Chrome exits before DevTools");
+        assert!(error.contains("exit code: 44"), "{error}");
+        assert!(LAUNCHES.load(Ordering::Relaxed) > 0);
+    }
+
     // mint() is exercised through the CLI paths; the unit surface is the
     // session shape and the capture reader.
     use super::*;
