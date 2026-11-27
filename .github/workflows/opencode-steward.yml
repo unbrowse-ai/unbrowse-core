@@ -85,7 +85,6 @@ jobs:
     timeout-minutes: 45
     permissions:
       actions: write
-      checks: read
       contents: write
       pull-requests: write
     steps:
@@ -112,24 +111,7 @@ jobs:
             fi
           fi
           if [ -z "$PR" ]; then echo "::warning::No pull request names this run"; echo "act=false" >> "$GITHUB_OUTPUT"; exit 0; fi
-          pr_info=$(gh api "repos/$REPO/pulls/$PR" --jq '[.head.sha, .state, (.draft|tostring), .base.ref] | @tsv')
-          IFS=$'\t' read -r HEAD STATE IS_DRAFT BASE_REF <<< "$pr_info"
-          if [ "$EVENT" != "workflow_dispatch" ]; then
-            if [ "$STATE" != "open" ] || [ "$IS_DRAFT" = "true" ] || [ "$BASE_REF" != "staging" ]; then
-              echo "Skipping PR #$PR before checkout (state=$STATE, draft=$IS_DRAFT, base=$BASE_REF)"
-              echo "act=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            if [ "$NAME" = "Code review" ]; then
-              check_verdict=$(gh api "repos/$REPO/commits/$SHA/check-runs?check_name=Code%20review" \
-                --jq '([.check_runs[] | select(.status == "completed")] | last) as $c | if $c == null then "none" elif ($c.output.title // "") == "Code review complete — 0 important" and (($c.output.summary // "") | contains("\"nit\": 0")) then "clean" else "findings" end' 2>/dev/null || echo "unknown")
-              if [ "$check_verdict" = "none" ] || [ "$check_verdict" = "clean" ]; then
-                echo "Skipping PR #$PR before checkout: Code review verdict=$check_verdict on $SHA"
-                echo "act=false" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-            fi
-          fi
+          HEAD=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
           echo "PR: #$PR at $HEAD (failed run: ${FAILED:-none}, review run: ${REVIEW_RUN:-none})"
           {
             echo "pr=$PR"
