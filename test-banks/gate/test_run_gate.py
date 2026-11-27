@@ -566,6 +566,16 @@ def call(tool, result, is_error=False):
 
 
 class JudgeEvidence(unittest.TestCase):
+    def test_long_browser_reads_preserve_route_evidence_and_use_the_budget(self):
+        snapshot = call("unbrowse_browse", "browser results " * 495)
+        snapshot["input"] = {"do": ["snapshot"]}
+        route = call("unbrowse_do", json.dumps({"how": "called", "result": {
+            "ok": True, "data": "searched page " * 355 + "Requested record" + " subsequent rows" * 145,
+        }}))
+        evidence = run_gate.judge_evidence([snapshot, snapshot, route])
+        self.assertIn("Requested record", evidence)
+        self.assertEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_a_followup_using_the_same_read_action_keeps_the_earlier_record(self):
         trace = [call("unbrowse_browse", "earlier browser result " * 180) for _ in range(20)]
         read = call("unbrowse_browse", "leading page text " * 38 + "Actual departure 9:56 PM" + " later rows" * 205)
@@ -676,6 +686,12 @@ class Phases(unittest.TestCase):
         batch["pages"][1]["browser"] = True
         browsed = call("unbrowse_do", json.dumps(batch))
         self.assertIn("browser: true", run_gate.warm_browser([browsed]))
+
+    def test_a_batch_without_browser_metadata_cannot_prove_replay(self):
+        batch = {"how": "pages", "pages": [{"how": "called", "route_id": "r1", "ok": True}]}
+        replay = dict(call("unbrowse_do", json.dumps(batch)), tool="mcp__unbrowse__unbrowse_do")
+        self.assertIn("how=pages", run_gate.warm_browser([replay]))
+        self.assertEqual(run_gate.route_evidence([replay], cold=False), set())
 
     def test_a_collected_warm_ask_is_scored_by_its_answer(self):
         started = call("unbrowse_do", '{"how":"working","ask":"ask_1"}')
