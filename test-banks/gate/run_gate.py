@@ -184,9 +184,9 @@ def reply_says(text):
     result = reply.get("result")
     meta = [reply, result] if isinstance(result, dict) else [reply]
     pages = reply.get("pages")
-    parts = meta
-    if how == "pages" and isinstance(pages, list):
-        parts = meta + [page for page in pages if isinstance(page, dict)]
+    page_replies = [page for page in pages if isinstance(page, dict)] if how == "pages" and isinstance(pages, list) else []
+    parts = meta + page_replies
+    modes = [page.get("how") if isinstance(page.get("how"), str) else how for page in page_replies] or [how]
     notes = (part.get(key) for part in parts for key in ("why", "error", "note"))
     route = reply.get("route")
     route_id = meta[-1].get("learned_again") or meta[-1].get("route_id") or reply.get("route_id")
@@ -194,11 +194,14 @@ def reply_says(text):
         route_id = route.get("id")
     learned = reply.get("learned")
     companions = reply.get("learned_routes")
-    return {"how": [how] if isinstance(how, str) else [],
+    return {"how": [mode for mode in modes if isinstance(mode, str)],
             "browser": any(part.get("browser") is True for part in parts),
             "hands": any(part.get("how") == "browse" or part.get("outcome") == "needs_hands" for part in parts)
                      or any(HANDS.search(note) for note in notes if isinstance(note, str)),
             "route": route_id if isinstance(route_id, str) else None,
+            "page_routes": [page["route_id"] for page in page_replies
+                            if page.get("how") == "called" and isinstance(page.get("route_id"), str)
+                            and (page.get("ok") is True or page.get("outcome") == "answered_empty")],
             "learned": [row["route_id"] for row in learned if isinstance(row, dict) and isinstance(row.get("route_id"), str)]
                        if isinstance(learned, list) else [],
             "companions": [route for route in companions if isinstance(route, str)] if isinstance(companions, list) else [],
@@ -247,6 +250,8 @@ def route_evidence(trace, *, cold):
             seen.add(said["route"])
         how = "learned" if cold else "called"
         answered = said.get("ok") or (not cold and said.get("answered_empty"))
+        if not cold and tool.endswith("unbrowse_do"):
+            seen.update(said.get("page_routes") or ())
         if tool.endswith("unbrowse_do") and how in said["how"] and answered and said.get("route"):
             seen.add(said["route"])
             if cold:
@@ -417,7 +422,7 @@ def judge_evidence(trace):
         words = arguments.get("do") if isinstance(arguments, dict) else None
         if not call.get("is_error") and tool.endswith(("unbrowse_do", "unbrowse_call")):
             if (call.get("said") or reply_says(result)).get("ok"):
-                last_reads["route"] = len(replies)
+                last_reads["route"] = [len(replies)]
         if tool.endswith("unbrowse_browse") and isinstance(words, list) and words:
             action = words[0]
             if action in ("open", "click", "fill", "type", "press", "eval", "get", "snapshot", "scroll"):
@@ -425,7 +430,9 @@ def judge_evidence(trace):
             if action in ("click", "fill", "type", "press"):
                 actions.append(f"{number}. {tool}: {result[:180]}")
             if action in ("eval", "get", "snapshot") and result and not call.get("is_error"):
-                last_reads[action] = len(replies)
+                recent = last_reads.setdefault(action, [])
+                recent.append(len(replies))
+                del recent[:-2]
         replies.append(f"{number}. {tool}: {result}")
     separator = "\n---\n"
     seen = separator.join(replies)
@@ -434,9 +441,9 @@ def judge_evidence(trace):
     action_summary = "\n".join(actions)[:2_000]
     summary = f"\nBrowser actions by call number:\n{action_summary}\n" if action_summary else ""
     remaining = JUDGE_TRACE_LIMIT - len(summary) - len(separator) * (len(replies) - 1)
-    # Keep the final reply from each read action. A later title or snapshot can follow the read that found the record.
-    reads = sorted(last_reads.values(), key=lambda i: len(replies[i]))
-    reserve = remaining // 2
+    # Follow-up browser reads can use the same action as the read that found the record.
+    reads = sorted((i for recent in last_reads.values() for i in recent), key=lambda i: len(replies[i]))
+    reserve = remaining * 2 // 3
     for position, i in enumerate(reads):
         share = reserve // (len(reads) - position)
         replies[i] = limit_evidence(replies[i], max(0, min(share, TRACE_RESULT_LIMIT + 128)))
