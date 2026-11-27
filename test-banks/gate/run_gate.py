@@ -422,10 +422,10 @@ def last_json(text):
     return None
 
 
-def reply_allowances(replies, indices, budget, ceiling=JUDGE_TRACE_LIMIT):
+def reply_allowances(lengths, indices, budget, ceiling=JUDGE_TRACE_LIMIT):
     """Short replies give unused space to the later, longer ones."""
-    for position, i in enumerate(sorted(indices, key=lambda i: len(replies[i]))):
-        size = min(len(replies[i]), ceiling, max(0, budget // (len(indices) - position)))
+    for position, i in enumerate(sorted(indices, key=lengths.__getitem__)):
+        size = min(lengths[i], ceiling, max(0, budget // (len(indices) - position)))
         yield i, size
         budget -= size
 
@@ -459,33 +459,33 @@ def judge_evidence(trace):
         return seen
     action_summary = "\n".join(actions)[:2_000]
     summary = f"\nBrowser actions by call number:\n{action_summary}\n" if action_summary else ""
-    remaining = JUDGE_TRACE_LIMIT - len(summary) - len(separator) * (len(replies) - 1)
-    shared_reserve = remaining * 2 // 3
-    # A read that found a record can be followed by shorter checks using the same action.
-    reads = []
-    for recent in browser_reads.values():
-        if len(recent) > 1:
-            reads.append(max(recent[:-1], key=lambda i: len(replies[i])))
-        reads.append(recent[-1])
-    other = [i for i in range(len(replies)) if i != route_read and i not in reads]
+    available = JUDGE_TRACE_LIMIT - len(summary) - len(separator) * (len(replies) - 1)
+    lengths = [len(reply) for reply in replies]
     cap = TRACE_RESULT_LIMIT + 128
-    reserve = shared_reserve
-    if route_read is not None:
-        # Keep the browser reads' share of the joint reserve and a short excerpt of other replies.
-        browser_floor = sum(size for i, size in reply_allowances(replies, [*reads, route_read], shared_reserve, cap)
-                            if i != route_read)
-        other_room = min(remaining // 5, sum(min(len(replies[i]), 80) for i in other))
-        route_size = min(cap, remaining - browser_floor - other_room)
-        replies[route_read] = limit_evidence(replies[route_read], max(0, route_size))
-        remaining -= len(replies[route_read])
-        reserve = min(remaining - other_room, max(remaining * 4 // 5, browser_floor))
-    reserve = max(reserve, remaining - sum(len(replies[i]) for i in other))
-    for i, size in reply_allowances(replies, reads, reserve, cap):
-        replies[i] = limit_evidence(replies[i], size)
+    reads = [i for recent in browser_reads.values() for i in recent[-2:]]
+    priority = reads + ([route_read] if route_read is not None else [])
+    limits = dict(reply_allowances(lengths, priority, available * 2 // 3, cap))
+    remaining = available - sum(limits.values())
+    # Two brief follow-ups can come after the read that had the complete record.
+    earlier = [recent[0] for recent in browser_reads.values()
+               if len(recent) == 3 and lengths[recent[0]] > max(lengths[i] for i in recent[1:])]
+    other = [i for i in range(len(replies)) if i not in limits and i not in earlier]
+    # Retain short ordinary replies, such as a close that reports the route that was saved.
+    other_room = min(available // 5, sum(min(lengths[i], 80) for i in other))
+    for i, size in reply_allowances(lengths, earlier, remaining - other_room, cap):
+        limits[i] = size
         remaining -= size
-    for i, size in reply_allowances(replies, other, remaining):
-        replies[i] = limit_evidence(replies[i], size)
-    return separator.join(replies) + summary
+    if route_read is not None:
+        extra = min(min(lengths[route_read], cap) - limits[route_read], max(0, remaining - other_room))
+        limits[route_read] += extra
+        remaining -= extra
+    unused = max(0, remaining - sum(lengths[i] for i in other))
+    capacity = [max(0, min(length, cap) - limits.get(i, 0)) for i, length in enumerate(lengths)]
+    for i, size in reply_allowances(capacity, reads, unused):
+        limits[i] += size
+        remaining -= size
+    limits.update(reply_allowances(lengths, other, remaining))
+    return separator.join(limit_evidence(reply, limits[i]) for i, reply in enumerate(replies)) + summary
 
 
 def judge_prompt(task, res, cold=None):

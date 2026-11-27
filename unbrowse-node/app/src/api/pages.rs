@@ -557,8 +557,9 @@ pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value,
         Ok(r) => r,
         Err(f) => return crate::outcome::failure_body(json!({ "url": url, "how": "error", "ms": ms, "ok": false, "error": f.error.clone() }), &f),
     };
-    let how = r["how"].as_str().unwrap_or_default().to_string();
-    let mut out = json!({ "url": url, "how": how, "ms": ms });
+    let how = r["how"].as_str().unwrap_or_default();
+    let page_how = if matches!(how, "nothing" | "elsewhere") { "error" } else { how };
+    let mut out = json!({ "url": url, "how": page_how, "ms": ms });
     for k in ["outcome", "outcome_from", "next"] {
         if let Some(v) = r.get(k) {
             out[k] = v.clone();
@@ -571,14 +572,14 @@ pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value,
         .or_else(|| r["entry"]["id"].as_str()) {
         out["route_id"] = json!(id);
     }
-    if let Some(browser) = res["browser"].as_bool() {
+    if let Some(browser) = r["browser"].as_bool().or_else(|| res["browser"].as_bool()) {
         out["browser"] = json!(browser);
     }
     if !r["route_failed"].is_null() {
         out["route_failed"] = r["route_failed"].clone();
     }
-    match how.as_str() {
-        "browse" => {
+    match how {
+        "browse" | "nothing" | "elsewhere" => {
             out["ok"] = json!(false);
             out["why"] = r["why"].clone();
         }

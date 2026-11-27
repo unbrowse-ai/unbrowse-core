@@ -618,6 +618,17 @@ class JudgeEvidence(unittest.TestCase):
         self.assertIn("Latest status", evidence)
         self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
 
+    def test_the_two_latest_browser_reads_keep_their_allowance_when_lengths_tie(self):
+        reads = []
+        for marker in ("earlier", "Required completion", "latest"):
+            read = call("unbrowse_browse", ("x" * 3000 + marker).ljust(7970, "y"))
+            read["input"] = {"do": ["snapshot"]}
+            reads.append(read)
+        ordinary = [call("unbrowse_search", "z" * 7970) for _ in range(3)]
+        evidence = run_gate.judge_evidence([*reads, *ordinary])
+        self.assertIn("Required completion", evidence)
+        self.assertIn("latest", evidence)
+
     def test_four_browser_reads_keep_snapshot_evidence_alongside_a_route(self):
         reads = []
         for action in ("snapshot", "eval"):

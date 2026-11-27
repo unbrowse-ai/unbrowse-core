@@ -14,7 +14,7 @@ pub(super) fn note_page_browser_used() {
     let _ = PAGE_BROWSER_USED.try_with(|used| used.set(true));
 }
 
-pub(super) fn with_page_browser_evidence<F>(work: F) -> impl std::future::Future<Output = Result<Value, Failed>>
+pub(super) fn with_page_browser_evidence<F>(many: bool, work: F) -> impl std::future::Future<Output = Result<Value, Failed>>
 where
     F: std::future::Future<Output = Result<Value, Failed>>,
 {
@@ -24,8 +24,12 @@ where
         if !PAGE_BROWSER_USED.with(std::cell::Cell::get) {
             return reply;
         }
-        if let Some(result) = reply.as_mut().ok().and_then(|page| page.get_mut("result")).and_then(Value::as_object_mut) {
-            result.insert("browser".into(), json!(true));
+        if let Ok(page) = &mut reply {
+            if let Some(result) = page.get_mut("result").and_then(Value::as_object_mut) {
+                result.insert("browser".into(), json!(true));
+            } else if many {
+                page["browser"] = json!(true);
+            }
         }
         reply
     })
@@ -39,7 +43,7 @@ where
 pub(crate) async fn do_goal_said(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Failed> {
     // `browser: never` holds for everything the ask does, the routes it calls as much as the pages it would walk.
     let shut = matches!(crate::browsers::Use::parse(&body.browser), Ok(crate::browsers::Use::Never));
-    let mut r = with_page_browser_evidence(call::with_the_browser_shut(shut, do_goal_unsaid(node, a, body))).await;
+    let mut r = with_page_browser_evidence(body.many, call::with_the_browser_shut(shut, do_goal_unsaid(node, a, body))).await;
     crate::outcome::stamp("unbrowse_do", &mut r);
     r
 }
@@ -239,6 +243,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         if learn::own_asks::confirms_by_use() && !url.is_empty() && (browsed || learn::confirm::served_by_the_browser(&route, &inputs)) {
             ready(node, crate::browsers::Need::Confirm, browser).await
                 .map_err(|(status, why)| (status, tried_first(why, refused_first.as_deref())))?;
+            // Even a walk that finds no usable call rules out a browserless answer for this page.
+            note_page_browser_used();
             let began = std::time::Instant::now();
             let (n, who, page, wanted, first, given) = (node.clone(), a.name.clone(), url.clone(), goal.clone(), route.clone(), inputs.clone());
             // The browser's walk for the value ends on the ask's stop flag, as a learn's does.
@@ -247,14 +253,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let confirmed = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || learn::confirm::confirm_by_use(&n.walks, &page, &wanted, &who, &first, &given, Some(&n)))).await;
             node.events.emit("activity", ());
             let confirmation = match confirmed {
-                Ok(Ok(c)) => {
-                    note_page_browser_used();
-                    c
-                }
+                Ok(Ok(c)) => c,
                 // The site turned this value away to another page: it has nothing for it. The route stands as it was,
                 // and nothing that page loads is served.
                 Ok(Err(Unlearned::Elsewhere(why))) => {
-                    note_page_browser_used();
                     crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
                     let mut v = elsewhere(&why);
                     v["route"] = route_json(&route);
@@ -263,7 +265,6 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 // The browser's walk for this value found nothing: the site answered and has nothing for it. The route
                 // stands as it was.
                 Ok(Err(Unlearned::Nothing(why))) => {
-                    note_page_browser_used();
                     crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
                     let mut v = nothing(&why);
                     v["route"] = route_json(&route);
@@ -2064,6 +2065,7 @@ pub(super) async fn do_walk(node: &Arc<Node>, a: &Agent, url: String, goal: Stri
 
 pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> Result<(store::Route, &'static str, String), Unlearned> {
     super::asks::phase("walk");
+    note_page_browser_used();
     let (asked_by, page, wanted) = (who.to_string(), url.to_string(), goal.to_string());
     let (n, who, url, goal) = (node.clone(), who.to_string(), url.to_string(), goal.to_string());
     // The walk ends when the ask gives up on it (`mcp::ask_stop`): its request cancelled or dropped. The blocking task
@@ -2085,7 +2087,6 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
     unanswered.answered();
     node.events.emit("activity", ());
     let (route, by, walk) = out?;
-    note_page_browser_used();
     // The route answers now. Behind the answer it is held to a second walk of the page (`learn::verify_learned`):
     // an ask is not kept waiting for an experiment, and the next ask of this site waits for its verdict. A held second
     // look starts no thread and marks no site, so no later ask waits for a verdict.

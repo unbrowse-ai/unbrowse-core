@@ -49,7 +49,7 @@ fn a_route_an_agent_is_shown_carries_no_body() {
 async fn a_batched_learn_reports_browser_use_before_a_browserless_call() {
     let url = "https://shop.example/items";
     for walked in [true, false] {
-        let learned = goal::with_page_browser_evidence(async {
+        let learned = goal::with_page_browser_evidence(true, async {
             if walked {
                 goal::note_page_browser_used();
             }
@@ -68,16 +68,31 @@ async fn a_batched_replay_reports_browser_use_from_an_earlier_route() {
     let plain_reply = || Ok(json!({ "how": "called", "route": { "id": "selected" },
         "result": { "ok": true, "route_id": "executed", "browser": false, "data": [1] } }));
     let (browser, plain) = tokio::join!(
-        goal::with_page_browser_evidence(async {
+        goal::with_page_browser_evidence(true, async {
             goal::note_page_browser_used();
             tokio::task::yield_now().await;
             plain_reply()
         }),
-        goal::with_page_browser_evidence(async { plain_reply() }),
+        goal::with_page_browser_evidence(true, async { plain_reply() }),
     );
     let page = |reply| page_answer(url, std::time::Duration::ZERO, reply);
     assert_eq!(page(browser)["browser"], true);
     assert_eq!(page(plain)["browser"], false);
+}
+
+#[tokio::test]
+async fn a_batched_empty_walk_keeps_browser_evidence() {
+    for outcome in [goal::nothing("the site returned no records"), goal::elsewhere("the site sent this value elsewhere")] {
+        let empty = goal::with_page_browser_evidence(true, async {
+            goal::note_page_browser_used();
+            Ok(outcome)
+        }).await;
+        let page = page_answer("https://shop.example/items", std::time::Duration::ZERO, empty);
+        assert_eq!(page["outcome"], "answered_empty");
+        assert_eq!(page["browser"], true);
+        let types = crate::apischema::types();
+        crate::apischema::check(&types["PageAnswer"], &page, &types).unwrap();
+    }
 }
 
 /// The owner's window is told what a picture is by what it is: a PNG (what a window off a Mac draws) as a PNG.
