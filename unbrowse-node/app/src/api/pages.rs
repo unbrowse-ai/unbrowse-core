@@ -174,7 +174,13 @@ impl Batch {
             .map(|i| {
                 let ask = self.asks[i].id.clone();
                 let mut v = match &heard[i] {
-                    Some((took, r)) => page_answer(&self.urls[i], *took, r.clone()),
+                    Some((took, r)) => {
+                        let mut page = page_answer(&self.urls[i], *took, r.clone());
+                        if self.asks[i].browser_used.load(std::sync::atomic::Ordering::Relaxed) {
+                            page["browser"] = json!(true);
+                        }
+                        page
+                    }
                     None => {
                         pending.push(self.urls[i].clone());
                         let mut v = json!({ "url": self.urls[i], "how": "working", "ms": self.started.elapsed().as_millis() as u64, "ok": false });

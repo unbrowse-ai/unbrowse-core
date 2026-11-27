@@ -641,6 +641,18 @@ class JudgeEvidence(unittest.TestCase):
         evidence = run_gate.judge_evidence([click, snapshot, snapshot, route, observation])
         self.assertIn("Completion verified", evidence)
 
+    def test_route_topup_keeps_evidence_from_a_browser_find(self):
+        snapshot = call("unbrowse_browse", "s" * 7970)
+        snapshot["input"] = {"do": ["snapshot"]}
+        route = call("unbrowse_do", json.dumps({"how": "called", "result": {
+            "ok": True, "data": "r" * 7900,
+        }}))
+        found = call("unbrowse_browse", ("o" * 4000 + "Matched text verified").ljust(7970, "p"))
+        found["input"] = {"do": ["find", "role", "main", "text"]}
+        evidence = run_gate.judge_evidence([snapshot, snapshot, route, found])
+        self.assertIn("Matched text verified", evidence)
+        self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_route_topup_keeps_evidence_from_an_earlier_site_reply(self):
         earlier = call("unbrowse_do", json.dumps({"how": "called", "result": {
             "ok": True, "data": ("e" * 1000 + "Earlier result verified").ljust(7900, "r"),

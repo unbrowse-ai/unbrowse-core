@@ -24,6 +24,9 @@ where
         if !PAGE_BROWSER_USED.with(std::cell::Cell::get) {
             return reply;
         }
+        if let Some(ask) = asks::current() {
+            ask.browser_used.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         match &mut reply {
             Ok(page) => {
                 if let Some(result) = page.get_mut("result").and_then(Value::as_object_mut) {
@@ -2258,7 +2261,11 @@ pub(crate) mod slow {
 
     /// Makes a do of `url` a walk that finds nothing for its value, said `why`.
     pub(crate) fn finds_nothing(url: &str, why: &str) -> Arc<Slow> {
-        let slow = Arc::new(Slow { takes: Some(std::time::Duration::ZERO), nothing: Some(why.to_string()), ..Slow::default() });
+        finds_nothing_after(url, why, std::time::Duration::ZERO)
+    }
+
+    pub(crate) fn finds_nothing_after(url: &str, why: &str, takes: std::time::Duration) -> Arc<Slow> {
+        let slow = Arc::new(Slow { takes: Some(takes), nothing: Some(why.to_string()), ..Slow::default() });
         PAGES.locked().push((url.to_string(), slow.clone()));
         slow
     }
@@ -2278,6 +2285,7 @@ pub(crate) mod slow {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         if let Some(why) = &slow.nothing {
+            super::note_page_browser_used();
             return Some(Ok(super::nothing(why)));
         }
         Some(Ok(json!({ "how": "learned", "picked_by": "a test", "route": { "id": "slow" }, "result": { "ok": true, "data": { "items": [{ "name": "desk lamp" }] } } })))

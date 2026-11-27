@@ -99,6 +99,24 @@ async fn a_batched_empty_walk_keeps_browser_evidence() {
     }
 }
 
+#[test]
+fn a_batch_joining_a_standalone_empty_walk_keeps_browser_evidence() {
+    let (_home, rt, node, headers) = node_with_a_token("batch-joins-empty");
+    let url = "https://slow.example/items?case=batch-joins-empty";
+    let slow = goal::slow::finds_nothing_after(url, "the page contained no items", std::time::Duration::from_millis(400));
+    let (first, _) = do_over_mcp(&rt, &node, &headers, 1, json!({ "goal": "list the items", "url": url, "wait_ms": 20 }));
+    assert_eq!(first["outcome"], "still_working");
+    let (batch, _) = do_over_mcp(&rt, &node, &headers, 2, json!({ "goal": "list the items", "pages": [url], "wait_ms": 3000 }));
+    let page = &batch["pages"][0];
+    assert_eq!(page["ask"], first["ask"], "both replies share one walk");
+    assert_eq!(page["outcome"], "answered_empty");
+    assert_eq!(page["browser"], true);
+    assert_eq!(slow.started.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let (single, _) = do_over_mcp(&rt, &node, &headers, 3, json!({ "ask": first["ask"] }));
+    assert_eq!(single["outcome"], "answered_empty");
+    assert!(single.get("browser").is_none(), "{single}");
+}
+
 #[tokio::test]
 async fn a_batched_failed_walk_keeps_browser_evidence() {
     let failed = goal::with_page_browser_evidence(true, async {

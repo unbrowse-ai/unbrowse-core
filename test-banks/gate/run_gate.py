@@ -451,11 +451,12 @@ def judge_evidence(trace):
                 tool = f"{tool} ({action})"
             if action in ("click", "fill", "type", "press"):
                 actions.append(f"{number}. {tool}: {result[:180]}")
-            if action in ("eval", "get", "snapshot") and result and not call.get("is_error"):
+            elif action != "close" and result and not call.get("is_error"):
                 observed.add(len(replies))
-                recent = browser_reads.setdefault(action, [])
-                recent.append(len(replies))
-                del recent[:-3]
+                if action in ("eval", "get", "snapshot"):
+                    recent = browser_reads.setdefault(action, [])
+                    recent.append(len(replies))
+                    del recent[:-3]
         replies.append(f"{number}. {tool}: {result}")
     separator = "\n---\n"
     seen = separator.join(replies)

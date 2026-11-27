@@ -1003,7 +1003,7 @@ impl BrowserMint {
         // The linked engine first, as `mint` does: one library call walks the root with capture on. The CLI below is
         // the fallback for a machine where the engine can't launch Chrome.
         if let Ok(url) = url::Url::parse(root) {
-            if let Some(session) = self.mint_or_clear(&url)? {
+            if let Some(session) = self.mint_or_clear(&url, None)? {
                 if let Some(trace) = crate::walk::trace_from_walk(&self.capture_dir, &self.session) {
                     return Ok(Sighting { trace, session });
                 }
@@ -1334,9 +1334,9 @@ impl BrowserMint {
     /// The in-process walk, its cookies judged by the browser's own answer (`MintedSession::browser_answer`), read as every
     /// path reads it ([`take_browsers`]): one per name, each with its own reach and facts. A walk whose browser handed
     /// over no answer that reads as one keeps no session: it fails plainly.
-    fn mint_in_process(&self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
+    fn mint_in_process(&self, url: &url::Url, note: Option<fn()>) -> Result<Option<MintedSession>, MintError> {
         let host = url.host_str().unwrap_or_default();
-        let Some(mut session) = self.mint_in_process_raw(url)? else { return Ok(None) };
+        let Some(mut session) = self.mint_in_process_raw(url, note)? else { return Ok(None) };
         let answer = session.browser_answer.take().map(|a| a.to_string()).unwrap_or_default();
         // What the core read from the same answer is put aside: the reader here decides.
         session.cookies.clear();
@@ -1346,7 +1346,7 @@ impl BrowserMint {
         Ok(Some(session))
     }
 
-    fn mint_in_process_raw(&self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
+    fn mint_in_process_raw(&self, url: &url::Url, note: Option<fn()>) -> Result<Option<MintedSession>, MintError> {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| MintError::Browser(format!("mint runtime: {e}")))?;
         let opts = agent_browser_core::session::MintOptions {
@@ -1393,7 +1393,7 @@ impl BrowserMint {
         };
         // A retry needs the settings once they have been handed to the engine.
         let retry = opts.clone();
-        let session = match rt.block_on(agent_browser_core::session::mint(opts)) {
+        let session = match rt.block_on(agent_browser_core::session::mint_noting_browser(opts, note)) {
             Ok(s) => s,
             Err(e) => {
                 // A refusal is not a launch failure: keep the browser and
@@ -1417,7 +1417,7 @@ impl BrowserMint {
                     if let Some(endpoint) = live_endpoint(&retry) {
                         let mut again = retry.clone();
                         again.cdp_endpoint = Some(endpoint.clone());
-                        match rt.block_on(agent_browser_core::session::mint(again)) {
+                        match rt.block_on(agent_browser_core::session::mint_noting_browser(again, note)) {
                             Ok(s) => return Ok(Some(s)),
                             Err(e) => eprintln!("[mint] the browser at {endpoint} answered nothing: {e}"),
                         }
@@ -1718,8 +1718,8 @@ impl BrowserMint {
     /// The in-process mint, and the page's own door pass when the site challenges: a clearance the page earned is put
     /// into the browser and the jar, and the walk is asked again. The site's answer decides; a challenge it still
     /// refuses is the answer.
-    fn mint_or_clear(&mut self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
-        match self.mint_in_process(url) {
+    fn mint_or_clear(&mut self, url: &url::Url, note: Option<fn()>) -> Result<Option<MintedSession>, MintError> {
+        match self.mint_in_process(url, note) {
             Ok(landed) => Ok(landed),
             Err(first) if unresolved(&first) => {
                 let Some(clearance) = self.door_clearance(url) else { return Err(first) };
@@ -1734,7 +1734,7 @@ impl BrowserMint {
                         http_only: facts.map(|f| f.http_only),
                     });
                 }
-                let retried = self.mint_in_process(url);
+                let retried = self.mint_in_process(url, note);
                 self.seed = kept;
                 match retried {
                     Ok(Some(mut session)) => {
@@ -1752,21 +1752,28 @@ impl BrowserMint {
 
 impl Mint for BrowserMint {
     fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
+        self.mint_noting_browser(url, None)
+    }
+}
+
+impl BrowserMint {
+    /// Report browser use after a visit is admitted and the engine launches or attaches.
+    pub fn mint_noting_browser(&mut self, url: &url::Url, note: Option<fn()>) -> Result<MintedSession, MintError> {
         let _visit = crate::hold::visit(url).map_err(MintError::Browser)?;
         // In-process first: the engine is linked (agent-browser-core), so the
         // mint is a library call — launch, walk, harvest — with no daemon, no
         // socket, and no launch-frozen environment. The CLI path below stays as
         // the fallback for a machine where the engine cannot launch Chrome.
-        if let Some(session) = self.mint_or_clear(url)? {
+        if let Some(session) = self.mint_or_clear(url, note)? {
             return Ok(session);
         }
-        self.mint_by_program(url)
+        self.mint_by_program(url, note)
     }
 }
 
 impl BrowserMint {
     /// The mint through the browser program, for a machine where the engine can't launch Chrome.
-    fn mint_by_program(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
+    fn mint_by_program(&mut self, url: &url::Url, note: Option<fn()>) -> Result<MintedSession, MintError> {
         if asked_to_stop() {
             return Err(MintError::Browser(agent_browser_core::session::STOPPED.to_string()));
         }
@@ -1778,6 +1785,9 @@ impl BrowserMint {
             let mut cmd = cli(&self.browser, &self.session, profile.as_deref())?;
             cmd.args(args).env("UNBROWSE_CAPTURE_DIR", &self.capture_dir);
             let out = ran(cmd, most_for(args)).map_err(MintError::Browser)?;
+            if let Some(note) = note.filter(|_| args.first() == Some(&"open") && out.status.success()) {
+                note();
+            }
             Ok(String::from_utf8_lossy(&out.stdout).to_string())
         };
         ab(&["close"])?;
@@ -2308,7 +2318,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mint-windows-{}", std::process::id()));
         let (program, log) = a_program(&dir, A_DOOR);
         set_windows(false);
-        let walked = a_mint(program, &dir).mint_by_program(&url::Url::parse("https://site.example/").unwrap());
+        let walked = a_mint(program, &dir).mint_by_program(&url::Url::parse("https://site.example/").unwrap(), None);
         set_windows(true);
         assert!(walked.is_err(), "the door stayed shut");
         let said = std::fs::read_to_string(&log).unwrap();
@@ -2326,7 +2336,7 @@ mod tests {
         for page in ["A page of the site", A_DOOR] {
             let dir = std::env::temp_dir().join(format!("mint-close-{}-{}", std::process::id(), page.len()));
             let (program, log) = a_program(&dir, page);
-            let _ = a_mint(program, &dir).mint_by_program(&url::Url::parse("https://site.example/").unwrap());
+            let _ = a_mint(program, &dir).mint_by_program(&url::Url::parse("https://site.example/").unwrap(), None);
             let said = std::fs::read_to_string(&log).unwrap();
             assert!(said.lines().last().is_some_and(|l| l.ends_with(" close")), "{page}: {said}");
             assert!(!said.contains("--all"), "another walk's browser is left open: {said}");
