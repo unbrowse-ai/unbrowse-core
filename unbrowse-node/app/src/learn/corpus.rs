@@ -139,6 +139,60 @@ fn cases_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
+/// Where every value on every kept route comes from (`route.value-dag`), read off every kept walk with no site asked:
+/// each value a route's steps send, counted by its source (an input, a constant, an earlier answer, the session, a
+/// recipe, a program, the page's function, a fresh clock id, the walk's value recalled, or the page's code alone), and
+/// the opaque leaves (`graph::opaque_leaves`) by where they sit. Prints; it judges nothing. `UNBROWSE_CORPUS` as above.
+#[test]
+fn what_sources_every_value_on_every_kept_route() {
+    let _offline = unbrowse_learn::http::offline();
+    let Some(root) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
+    store::scratch_home("corpus-sources");
+    let (mut routes, mut by_source, mut leaves) = (0usize, std::collections::BTreeMap::<&'static str, usize>::new(), std::collections::BTreeMap::<String, usize>::new());
+    for dir in &cases_under(&root) {
+        let Ok(walk) = case_walk(dir) else { continue };
+        let Ok(p) = picked_route(&walk.url, &walk.goal, walk.trace, &walk.probes, walk.visited.as_deref()) else { continue };
+        routes += 1;
+        for step in &p.route.graph.steps {
+            for f in &step.fields {
+                use unbrowse_learn::graph::Class as C;
+                let source = match &f.class {
+                    C::Input { .. } | C::Piece { .. } | C::File { .. } => "the caller's input",
+                    C::Constant { .. } => "a constant",
+                    C::Derived { .. } | C::CookieIn { .. } => "an earlier answer",
+                    C::Minted { .. } => "the session",
+                    C::Recipe { .. } => "a recipe",
+                    C::Generated { .. } => "a program",
+                    C::Fresh { .. } => "a fresh clock id",
+                    C::Unconfirmed { .. } => "the walk's value, recalled",
+                    C::Computed | C::Script { .. } => "the page's code alone",
+                };
+                *by_source.entry(source).or_default() += 1;
+            }
+            for pp in &step.page_producers {
+                *by_source.entry(if pp.call.is_some() { "the page's function" } else { "the page's code alone" }).or_default() += 1;
+            }
+        }
+        for (_, place, why) in unbrowse_learn::graph::opaque_leaves(&p.route.graph, &p.trace) {
+            *leaves.entry(format!("{place} ({why})")).or_default() += 1;
+        }
+    }
+    let total: usize = by_source.values().sum();
+    println!("sources: {routes} routes, {total} values");
+    let mut rows: Vec<_> = by_source.into_iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1));
+    for (source, n) in rows {
+        println!("sources:   {n:>5}  {:>5.1}%  {source}", 100.0 * n as f64 / total.max(1) as f64);
+    }
+    let opaque: usize = leaves.values().sum();
+    println!("sources: {opaque} opaque leaves on the routes, by place:");
+    let mut places: Vec<_> = leaves.into_iter().collect();
+    places.sort_by(|a, b| b.1.cmp(&a.1));
+    for (place, n) in places.into_iter().take(25) {
+        println!("sources:   {n:>5}  {place}");
+    }
+}
+
 /// Contract, over every kept walk on this machine and so over every site walked: a value the walk shows the page
 /// writing anew on every call never reaches the route the learner keeps as one value recalled (a constant, the
 /// session's, the walk's own value sent again). It reaches it as something recomputed per call, or the browser makes

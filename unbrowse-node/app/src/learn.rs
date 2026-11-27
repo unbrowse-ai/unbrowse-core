@@ -3295,6 +3295,10 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     for (step, header, class) in unbrowse_learn::graph::kept_though_made_per_call(&route.graph, walked) {
         eprintln!("   [route] keeps a value its page made anew on every call: step {} sends {header} as {class}", step + 1);
     }
+    // What nothing on the route makes again from inputs (`route.value-dag`): said once, for the x-ray (`opaque-leaf`).
+    for (step, place, why) in unbrowse_learn::graph::opaque_leaves(&route.graph, walked) {
+        eprintln!("   [route] a value no node sources: step {} {place}: {why}", step + 1);
+    }
     Ok(route)
 }
 

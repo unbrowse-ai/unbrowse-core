@@ -1709,6 +1709,35 @@ pub fn made_per_call(trace: &Trace, name: &str) -> bool {
     sent >= 2 && calls_of.values().all(|&n| n == 1)
 }
 
+/// The values a route sends that nothing on it makes again from inputs (`route.value-dag`): a value only the page's
+/// own code makes, with no function of the page's to call for it (a page producer without `call`, a `Computed` or
+/// `Script` field), and a header made anew on every call that is only ever recalled (`Unconfirmed`, with nothing that
+/// recomputes it). Each is `(step, place, why)`, the place as the x-ray writes one (`header:x-sig`).
+pub fn opaque_leaves(graph: &Graph, trace: &Trace) -> Vec<(usize, String, &'static str)> {
+    let place = |loc: &Loc| match loc {
+        Loc::Header(h) => format!("header:{}", h.to_ascii_lowercase()),
+        Loc::Query(k) => format!("query:{k}"),
+        Loc::Json(p) => format!("body:{p}"),
+        other => format!("{other:?}").to_ascii_lowercase(),
+    };
+    let mut out = Vec::new();
+    for (i, step) in graph.steps.iter().enumerate() {
+        for p in &step.page_producers {
+            if p.call.is_none() {
+                out.push((i, place(&p.loc), "only the page's own code makes it"));
+            }
+        }
+        for f in &step.fields {
+            match &f.class {
+                Class::Computed | Class::Script { .. } => out.push((i, place(&f.loc), "only the page's own code makes it")),
+                Class::Unconfirmed { .. } if matches!(&f.loc, Loc::Header(h) if made_per_call(trace, h)) => out.push((i, place(&f.loc), "made anew on every call, only ever recalled")),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 /// The headers a route keeps as one value although the walk shows the page writing them anew on every call: a field of
 /// one that is a constant or the session's, on a step a plain call makes (one the browser makes, the page writes
 /// itself). Each is `(step, header, class)`. Empty is the contract: whatever the walk shows made per call reaches the
@@ -2196,6 +2225,40 @@ mod session_header_tests {
         assert_eq!(class(0, "x-request-sig"), Some(Class::Unconfirmed { value: "Sig-save-aaaaaaaaaaaa".into() }), "the save's own id, not the search's");
         assert_eq!(class(1, "x-request-sig"), Some(Class::Unconfirmed { value: "Sig-search-bbbbbbbbbb".into() }));
         assert_eq!(put_back, vec!["x-request-sig".to_string()]);
+    }
+
+    /// An opaque leaf is a value a route sends that nothing on it makes again from inputs: a value only the page's own
+    /// code makes, with no function of the page's to call for it, or a value made anew on every call that is only ever
+    /// recalled. A page producer with its function, an input, a constant and the session's are sourced. Each is named
+    /// by its step and place, for the x-ray's `opaque-leaf` and the corpus's count.
+    #[test]
+    fn an_opaque_leaf_is_a_value_nothing_on_the_route_makes_again() {
+        let call = |sig: &str| Exchange {
+            method: "GET".into(), url: "https://app.example/api/search".parse().unwrap(),
+            request_headers: vec![("x-request-sig".into(), sig.into()), ("x-kept".into(), "same".into())], request_body: None, status: 200,
+            response_headers: vec![], response_body: Some(r#"{"items":[1]}"#.into()), response_mime: "application/json".into(), resource_type: Some("XHR".into()), main_frame: None,
+        };
+        let trace = Trace { exchanges: vec![call("s-one-aaaaaaaa"), call("s-two-bbbbbbbb")], inputs: vec![] };
+        let mut g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/api/search").expect("a graph");
+        let producer = crate::signing::Producer { script: "https://app.example/app.js".into(), at: 1, frame: false };
+        {
+            let step = g.steps.last_mut().unwrap();
+            for f in &mut step.fields {
+                match &f.loc {
+                    Loc::Header(h) if h == "x-request-sig" => f.class = Class::Unconfirmed { value: "s-two-bbbbbbbb".into() },
+                    Loc::Header(h) if h == "x-kept" => f.class = Class::Minted { name: "x-kept".into() },
+                    _ => {}
+                }
+            }
+            step.page_producers.push(PageProducer { loc: Loc::Header("x-page-made".into()), producer: producer.clone(), recalled: None, call: None });
+            step.page_producers.push(PageProducer { loc: Loc::Header("x-page-fn".into()), producer, recalled: None, call: Some("function sign(ctx){return 1}".into()) });
+        }
+        let leaves = opaque_leaves(&g, &trace);
+        let places: Vec<&str> = leaves.iter().map(|(_, p, _)| p.as_str()).collect();
+        assert!(places.contains(&"header:x-request-sig"), "a per-call value only ever recalled: {leaves:?}");
+        assert!(places.contains(&"header:x-page-made"), "the page's code alone makes it: {leaves:?}");
+        assert!(!places.contains(&"header:x-page-fn"), "the page's function makes it again: {leaves:?}");
+        assert!(!places.contains(&"header:x-kept"), "the session's value is sourced: {leaves:?}");
     }
 
     /// Contract, over generated walks: for any number of calls, any of them relayed by a worker (sent twice the same),
