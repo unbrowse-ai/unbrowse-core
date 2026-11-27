@@ -3067,17 +3067,74 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
         let sends = |v: &str| unbrowse_learn::trace::carries_whole(target.url.as_str(), v) || target.request_body.as_deref().is_some_and(|b| unbrowse_learn::trace::carries_whole(b, v));
         let says_back = |v: &str| target.own_json().is_some_and(|json| longest_list(&json) >= 2 && said_lines(&json, &[]).iter().filter(|line| line.contains(&v.to_lowercase())).count() >= 2);
         let asks = on_load && asked.iter().any(|v| sends(v) && says_back(v));
-        // Nor is one the site's own reads set too: an answer to a GET of the same site in this walk setting every
-        // cookie this answer sets is the site keeping its session on each answer, as it does for a visit. A cookie only
-        // this call's answer set (a cart line, a session it opened) is still the call's own.
-        let set_here: Vec<String> = target.set_cookies().into_iter().map(|(name, _)| name).collect();
-        let by_reads: std::collections::HashSet<String> = trace
+        // Nor is one the site's own reads set to the same cookie state: an answer to a GET of the same site in this
+        // walk setting every cookie this answer sets (same name, value, scope, flags and lifetime) is the site keeping
+        // its session on each answer, as it does for a visit. A cookie only this call's answer set, or one whose value,
+        // scope or expiry this call changed, is still the call's own.
+        #[derive(PartialEq, Eq, Hash)]
+        enum CookieExpiry {
+            Session,
+            MaxAge(i64),
+            Expires(i64),
+        }
+        #[derive(PartialEq, Eq, Hash)]
+        struct CookieState {
+            name: String,
+            value: String,
+            host_only: bool,
+            domain: String,
+            path: String,
+            http_only: bool,
+            secure: bool,
+            same_site: Option<String>,
+            expiry: CookieExpiry,
+        }
+        let cookie_states = |e: &unbrowse_learn::trace::Exchange| -> Vec<CookieState> {
+            let host = e.url.host_str().unwrap_or_default().to_ascii_lowercase();
+            e.response_headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                .filter_map(|(_, line)| {
+                    let (name, value) = line.split(';').next()?.trim().split_once('=')?;
+                    let (host_only, domain) = match agent_browser_core::session::set_cookie_domain(line) {
+                        Some(d) => (false, d),
+                        None => (true, host.clone()),
+                    };
+                    let attr = |key: &str| {
+                        line.split(';').skip(1).find_map(|a| {
+                            let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
+                            k.eq_ignore_ascii_case(key).then(|| v.to_string())
+                        })
+                    };
+                    let expiry = match attr("max-age").and_then(|v| v.parse::<i64>().ok()) {
+                        Some(secs) => CookieExpiry::MaxAge(secs.max(0)),
+                        None => match attr("expires").and_then(|v| unbrowse_learn::http::cookie_date(&v)) {
+                            Some(secs) => CookieExpiry::Expires(secs.round() as i64),
+                            None => CookieExpiry::Session,
+                        },
+                    };
+                    Some(CookieState {
+                        name: name.to_string(),
+                        value: value.to_string(),
+                        host_only,
+                        domain,
+                        path: unbrowse_learn::http::cookie_path(line, &e.url),
+                        http_only: unbrowse_learn::http::cookie_http_only(line),
+                        secure: line.split(';').skip(1).any(|a| a.trim().eq_ignore_ascii_case("secure")),
+                        same_site: attr("samesite").filter(|v| !v.is_empty()).map(|v| v.to_ascii_lowercase()),
+                        expiry,
+                    })
+                })
+                .collect()
+        };
+        let set_here = cookie_states(&target);
+        let by_reads: std::collections::HashSet<CookieState> = trace
             .exchanges
             .iter()
             .filter(|e| matches!(e.method.as_str(), "GET" | "HEAD") && e.url.host_str().is_some_and(|h| target.url.host_str().is_some_and(|t| unbrowse_learn::identity::same_site(h, t))))
-            .flat_map(|e| e.set_cookies().into_iter().map(|(name, _)| name))
+            .flat_map(cookie_states)
             .collect();
-        let the_sites = on_load && !set_here.is_empty() && set_here.iter().all(|name| by_reads.contains(name));
+        let the_sites = on_load && !set_here.is_empty() && set_here.iter().all(|state| by_reads.contains(state));
         if asks || the_sites || (again.clone().count() >= 2 && again.clone().any(|e| e.set_cookies().is_empty())) {
             step.sets_cookie = false;
         }
@@ -13963,22 +14020,39 @@ $(document).ready(function() {
     #[test]
     fn a_cookie_the_sites_reads_set_too_is_not_the_calls_doing() {
         let root = "https://www.dine.example/s?covers=2";
-        let refresh = vec![("set-cookie".to_string(), "sess=s1; Path=/".to_string()), ("set-cookie".to_string(), "pass=p2; Max-Age=7200".to_string())];
+        let refresh = vec![("set-cookie".to_string(), "sess=s1; Path=/".to_string()), ("set-cookie".to_string(), "pass=p2; Path=/; Max-Age=7200".to_string())];
         let mut page = walked("GET", root, "<html><body>Restaurants</body></html>", true);
         page.response_headers = refresh.clone();
-        let call = |extra: Option<&str>| {
+        let call = |headers: Vec<(String, String)>| {
             let mut e = walked("POST", "https://www.dine.example/dapi/fe/gql?optype=query&opname=Availability", r#"{"data":{"availability":[{"id":1,"slots":[{"t":-15},{"t":0}]},{"id":2,"slots":[{"t":0}]}]}}"#, false);
             e.request_body = Some(r#"{"variables":{"covers":2},"extensions":{"persistedQuery":{"sha256Hash":"ab12"}}}"#.into());
-            e.response_headers = refresh.clone();
-            if let Some(own) = extra {
-                e.response_headers.push(("set-cookie".into(), own.into()));
-            }
+            e.response_headers = headers;
             e
         };
-        let refreshed = Trace { exchanges: vec![page.clone(), call(None)], inputs: walk_inputs(root, &[], &[]) };
-        assert!(!route_of(&refreshed, 1, "list restaurants with a table for 2", root, true, &[], &[], None).unwrap().write, "the site's reads set the same cookies");
-        let own = Trace { exchanges: vec![page, call(Some("cart=c9; Path=/"))], inputs: walk_inputs(root, &[], &[]) };
-        assert!(route_of(&own, 1, "list restaurants with a table for 2", root, true, &[], &[], None).unwrap().write, "a cookie only the call set is its own");
+        let is_write = |headers: Vec<(String, String)>| {
+            let trace = Trace { exchanges: vec![page.clone(), call(headers)], inputs: walk_inputs(root, &[], &[]) };
+            route_of(&trace, 1, "list restaurants with a table for 2", root, true, &[], &[], None).unwrap().write
+        };
+        assert!(!is_write(refresh.clone()), "the site's reads set the same cookie state");
+        let mut own = refresh.clone();
+        own.push(("set-cookie".into(), "cart=c9; Path=/".into()));
+        assert!(is_write(own), "a cookie only the call set is its own");
+        assert!(
+            is_write(vec![("set-cookie".into(), "sess=s2; Path=/".into()), ("set-cookie".into(), "pass=p2; Path=/; Max-Age=7200".into())]),
+            "a cookie whose value the call changed is still its own"
+        );
+        assert!(
+            is_write(vec![("set-cookie".into(), "sess=s1; Path=/checkout".into()), ("set-cookie".into(), "pass=p2; Path=/; Max-Age=7200".into())]),
+            "a cookie with a different path scope is still the call's own"
+        );
+        assert!(
+            is_write(vec![("set-cookie".into(), "sess=s1; Path=/; Domain=.dine.example".into()), ("set-cookie".into(), "pass=p2; Path=/; Max-Age=7200".into())]),
+            "a cookie with a different domain scope is still the call's own"
+        );
+        assert!(
+            is_write(vec![("set-cookie".into(), "sess=s1; Path=/".into()), ("set-cookie".into(), "pass=p2; Path=/; Max-Age=60".into())]),
+            "a cookie whose expiry the call changed is still its own"
+        );
     }
 
     /// A search the page sends as a POST by itself while it loads, nothing done on it, answering with data, is kept
