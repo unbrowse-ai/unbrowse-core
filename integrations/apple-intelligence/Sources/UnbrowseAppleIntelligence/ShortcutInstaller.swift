@@ -166,43 +166,59 @@ public enum ShortcutInstaller {
         return try PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0)
     }
 
+    /// Resolves the final file destination for a shortcut. If `requestedURL` is an existing directory,
+    /// writes `<mode.defaultShortcutName>.shortcut` inside it rather than touching the directory itself.
+    public static func resolveOutputURL(_ requestedURL: URL, mode: Mode = .onDevice) -> URL {
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: requestedURL.path, isDirectory: &isDir), isDir.boolValue {
+            return requestedURL.appendingPathComponent("\(mode.defaultShortcutName).shortcut")
+        }
+        return requestedURL
+    }
+
     /// Writes and Apple-signs the `.shortcut` file using macOS's built-in `/usr/bin/shortcuts sign --mode anyone`.
+    /// Signs into a temporary file first and only replaces `outputURL` after signing succeeds, so an
+    /// existing file or directory is never deleted on failure.
     public static func createSignedShortcut(
         at outputURL: URL,
         mode: Mode = .onDevice,
         cliPath: String = "$HOME/.local/bin/unbrowse-apple"
     ) throws -> URL {
+        let finalURL = resolveOutputURL(outputURL, mode: mode)
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("unbrowse-shortcut-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let rawURL = tempDir.appendingPathComponent("raw.shortcut")
+        let tempSignedURL = tempDir.appendingPathComponent("signed.shortcut")
         let data = try buildUnsignedWorkflowData(mode: mode, cliPath: cliPath)
         try data.write(to: rawURL, options: .atomic)
 
-        try FileManager.default.createDirectory(
-            at: outputURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        if FileManager.default.fileExists(atPath: outputURL.path) {
-            try FileManager.default.removeItem(at: outputURL)
-        }
-
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
-        proc.arguments = ["sign", "--mode", "anyone", "--input", rawURL.path, "--output", outputURL.path]
+        proc.arguments = ["sign", "--mode", "anyone", "--input", rawURL.path, "--output", tempSignedURL.path]
         let stderrPipe = Pipe()
         proc.standardOutput = Pipe()
         proc.standardError = stderrPipe
         try proc.run()
         proc.waitUntilExit()
 
-        guard proc.terminationStatus == 0, FileManager.default.fileExists(atPath: outputURL.path) else {
+        guard proc.terminationStatus == 0, FileManager.default.fileExists(atPath: tempSignedURL.path) else {
             let errText = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             throw UnbrowseError.invalidJSON("`/usr/bin/shortcuts sign` failed (status \(proc.terminationStatus)): \(errText)")
         }
-        return outputURL
+
+        try FileManager.default.createDirectory(
+            at: finalURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        if FileManager.default.fileExists(atPath: finalURL.path) {
+            _ = try FileManager.default.replaceItemAt(finalURL, withItemAt: tempSignedURL)
+        } else {
+            try FileManager.default.moveItem(at: tempSignedURL, to: finalURL)
+        }
+        return finalURL
     }
 
     /// Creates, signs, and opens the shortcut in Apple Shortcuts.app so one click adds it to Siri/Spotlight/Services/Menu Bar.

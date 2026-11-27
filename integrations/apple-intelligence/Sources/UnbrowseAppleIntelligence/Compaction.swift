@@ -9,10 +9,10 @@ public enum ResponseCompactor {
     public static let defaultMaxChars = 3_600
 
     /// Envelope fields the local node returns alongside `data` that waste tokens in a 4K on-device window.
-    /// Never strip `possible_commit` or `retry`: they warn the model not to repeat a write that may have landed.
+    /// Never strip `possible_commit`, `retry`, or `also_sends`: they warn the model about write side effects.
     private static let lowSignalEnvelopeKeys: Set<String> = [
         "fields", "outcome_from", "paid_unb", "paid_usdc",
-        "truncated", "browser", "ask", "ms", "also_sends", "inputs_schema",
+        "truncated", "browser", "ask", "ms", "inputs_schema",
     ]
 
     /// Compact a raw JSON payload into concise, readable JSON within `maxChars`.
@@ -50,7 +50,7 @@ public enum ResponseCompactor {
     /// status keys (`possible_commit`, `retry`, `ok`, `how`, `route_id`, `outcome`, `ask`) first,
     /// then fit `error` and `data` into whatever budget remains so write-safety warnings are never clipped.
     private static func fitDictionaryPreservingEnvelope(_ dict: [String: Any], maxChars: Int) -> String? {
-        let fixedKeys = ["possible_commit", "retry", "ok", "how", "route_id", "outcome", "ask"]
+        let fixedKeys = ["possible_commit", "retry", "also_sends", "ok", "how", "route_id", "outcome", "ask"]
         var shell: [String: Any] = [:]
         for key in fixedKeys {
             if let val = dict[key], !(val is NSNull) {
@@ -175,9 +175,13 @@ public enum ResponseCompactor {
             if let retry = result["retry"] ?? dict["retry"], !(retry is NSNull) {
                 slim["retry"] = retry
             }
+            let routeDict = dict["route"] as? [String: Any]
+            if let alsoSends = result["also_sends"] ?? dict["also_sends"] ?? routeDict?["also_sends"], !(alsoSends is NSNull) {
+                slim["also_sends"] = alsoSends
+            }
             if !slim.isEmpty { return slim }
         }
-        if dict["data"] != nil || dict["possible_commit"] != nil || dict["retry"] != nil {
+        if dict["data"] != nil || dict["possible_commit"] != nil || dict["retry"] != nil || dict["also_sends"] != nil {
             var slim: [String: Any] = [:]
             for (k, v) in dict where !lowSignalEnvelopeKeys.contains(k) {
                 if v is NSNull { continue }
