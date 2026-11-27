@@ -775,11 +775,9 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertIn('if [ "$DRAFT" != false ]; then', run)
         self.assertIn('if [ "$SAME_REPO" != true ]; then', run)
         self.assertIn(f'length == {len(others)} and (to_entries | all(.value.result == "success"))', run)
-        self.assertIn(f'length == {len(others)} and .scope.result == "success" and .security.result == "success"', run)
         env = verdict["steps"][0]["env"]
         self.assertEqual(env["DRAFT"], "${{ github.event.pull_request.draft }}")
         self.assertEqual(env["SAME_REPO"], "${{ github.event.pull_request.head.repo.full_name == github.repository }}")
-        self.assertEqual(env["QA_SCOPE"], "${{ needs.scope.outputs.qa }}")
         self.assertEqual(env["RESULTS"], "${{ toJSON(needs) }}")
 
     def test_pr_agent_checks_a_missing_credential_fails_rather_than_passes(self):
@@ -926,18 +924,15 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertTrue(doc["concurrency"]["cancel-in-progress"])
         self.assertIn("github.event.pull_request.number", doc["concurrency"]["group"])
         jobs = doc["jobs"]
-        self.assertEqual(set(jobs), {"scope", "check", "coverage", "verdict"})
+        self.assertEqual(set(jobs), {"check", "coverage", "verdict"})
         # A draft is the point: no job waits for ready, so nothing is held back for want of a credential.
-        for name in ("scope", "coverage"):
+        for name in ("check", "coverage"):
             self.assertNotIn("if", jobs[name], f"job {name} is skipped for some pull requests")
-        self.assertIn("needs.scope.result != 'success' || needs.scope.outputs.qa == 'true'", jobs["check"]["if"])
-        self.assertNotIn("draft", jobs["check"]["if"])
         self.assertEqual(jobs["verdict"]["if"], "always()")
-        self.assertEqual(jobs["verdict"]["needs"], ["scope", "check", "coverage"])
+        self.assertEqual(jobs["verdict"]["needs"], ["check", "coverage"])
         run = jobs["verdict"]["steps"][-1]["run"]
-        self.assertIn("length == 3", run)
+        self.assertIn("length == 2", run)
         self.assertIn('all(.value.result == "success")', run)
-        self.assertIn('.scope.result == "success" and .coverage.result == "success"', run)
         self.assertIn("PR_CHECK_OK", run.splitlines()[-1], "the marker prints last, after both results were read")
 
     def test_pr_check_holds_no_credential(self):

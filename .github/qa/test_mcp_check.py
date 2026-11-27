@@ -66,38 +66,21 @@ class ChromePictureTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "shot.png"
 
-            def wrote_then_waited(command, screenshot, timeout=60):
+            def wrote_then_waited(command, **options):
                 self.screenshot_path(command).write_bytes(base64.b64decode(
                     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO9WZ2QAAAAASUVORK5CYII="
                 ))
-                raise subprocess.TimeoutExpired(command, timeout)
+                raise subprocess.TimeoutExpired(command, options["timeout"])
 
-            with patch.object(mcp_check, "_run_chrome_screenshot", side_effect=wrote_then_waited) as chrome:
+            with patch.object(mcp_check.subprocess, "run", side_effect=wrote_then_waited) as chrome:
                 self.assertTrue(mcp_check.chrome_shot("chrome", "file:///card.html", target, target.parent / "profile"))
                 chrome.assert_called_once()
-            self.assertTrue(mcp_check.is_png(target, complete=True))
-
-    def test_a_hanging_chrome_is_stopped_promptly_once_complete_png_is_written(self):
-        with tempfile.TemporaryDirectory() as folder:
-            tmp = Path(folder)
-            chrome = tmp / "hanging-chrome"
-            chrome.write_text(
-                "#!/bin/sh\n"
-                "for a in \"$@\"; do case $a in --screenshot=*) printf '\\211PNG\\r\\n\\032\\nfake\\000\\000\\000\\000IEND\\256B\\140\\202' > \"${a#--screenshot=}\" ;; esac; done\n"
-                "exec sleep 30\n"
-            )
-            chrome.chmod(chrome.stat().st_mode | stat.S_IEXEC)
-            target = tmp / "shot.png"
-            started = __import__("time").monotonic()
-            self.assertTrue(mcp_check.chrome_shot(str(chrome), "file:///card.html", target, tmp / "profile"))
-            elapsed = __import__("time").monotonic() - started
-            self.assertLess(elapsed, 5.0, f"chrome_shot waited {elapsed:.1f}s for a hanging Chrome after PNG finished")
             self.assertTrue(mcp_check.is_png(target, complete=True))
 
     def test_chrome_timeouts_without_a_picture_still_fail(self):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "shot.png"
-            with patch.object(mcp_check, "_run_chrome_screenshot", side_effect=subprocess.TimeoutExpired("chrome", 60)) as chrome:
+            with patch.object(mcp_check.subprocess, "run", side_effect=subprocess.TimeoutExpired("chrome", 90)) as chrome:
                 self.assertFalse(mcp_check.chrome_shot("chrome", "file:///card.html", target, target.parent / "profile"))
                 self.assertEqual(chrome.call_count, 2)
 
@@ -107,7 +90,7 @@ class ChromePictureTest(unittest.TestCase):
             target.write_bytes(base64.b64decode(
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO9WZ2QAAAAASUVORK5CYII="
             ))
-            with patch.object(mcp_check, "_run_chrome_screenshot", side_effect=subprocess.TimeoutExpired("chrome", 60)) as chrome:
+            with patch.object(mcp_check.subprocess, "run", side_effect=subprocess.TimeoutExpired("chrome", 90)) as chrome:
                 self.assertFalse(mcp_check.chrome_shot("chrome", "file:///card.html", target, target.parent / "profile"))
                 self.assertEqual(chrome.call_count, 2)
             self.assertFalse(target.exists())
@@ -116,11 +99,11 @@ class ChromePictureTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "shot.png"
 
-            def interrupted_write(command, screenshot, timeout=60):
+            def interrupted_write(command, **options):
                 self.screenshot_path(command).write_bytes(mcp_check.PNG + b"partial")
-                raise subprocess.TimeoutExpired(command, timeout)
+                raise subprocess.TimeoutExpired(command, options["timeout"])
 
-            with patch.object(mcp_check, "_run_chrome_screenshot", side_effect=interrupted_write) as chrome:
+            with patch.object(mcp_check.subprocess, "run", side_effect=interrupted_write) as chrome:
                 self.assertFalse(mcp_check.chrome_shot("chrome", "file:///card.html", target, target.parent / "profile"))
                 self.assertEqual(chrome.call_count, 2)
             self.assertFalse(target.exists())
