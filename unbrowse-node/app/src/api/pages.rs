@@ -49,14 +49,13 @@ fn compact_with_named(v: &Value, named: &[String]) -> (Value, Vec<String>) {
             let mut out = serde_json::Map::new();
             let mut child_named: std::collections::BTreeSet<String> = named.iter().cloned().collect();
             for (k, x) in o {
-                let prefix = format!("{k}.");
-                let sub: Vec<String> = named.iter().filter_map(|n| n.strip_prefix(&prefix).map(String::from)).collect();
+                let sub: Vec<String> = named.iter().filter_map(|n| under(n, k).map(String::from)).collect();
                 let (cx, sub_out) = compact_with_named(x, &sub);
                 if cx.is_null() || cx.as_object().is_some_and(|m| m.is_empty()) || cx.as_array().is_some_and(|a| a.is_empty()) {
                     continue;
                 }
                 if !sub.is_empty() {
-                    child_named.retain(|n| !n.starts_with(&prefix));
+                    child_named.retain(|n| under(n, k).is_none());
                     for s in sub_out {
                         child_named.insert(format!("{k}.{s}"));
                     }
@@ -68,8 +67,7 @@ fn compact_with_named(v: &Value, named: &[String]) -> (Value, Vec<String>) {
                 let (k, x) = out.iter().next().map(|(k, x)| (k.clone(), x.clone())).expect("one key");
                 match x {
                     Value::Object(inner) if inner.len() == 1 && inner.values().all(Value::is_object) => {
-                        let prefix = format!("{k}.");
-                        cur_named = cur_named.into_iter().filter_map(|n| n.strip_prefix(&prefix).map(String::from)).collect();
+                        cur_named = cur_named.iter().filter_map(|n| under(n, &k).map(String::from)).collect();
                         out = inner;
                     }
                     _ => {
@@ -88,6 +86,14 @@ fn compact_with_named(v: &Value, named: &[String]) -> (Value, Vec<String>) {
         }
         _ => (v.clone(), named.to_vec()),
     }
+}
+
+/// What of the field path `n` lies under the member `key`: the rest after `key.`, whether `n` spells the key as the
+/// answer does or as fields name it (`fields::field_key`, a cache key's arguments dropped: `search()`).
+fn under<'a>(n: &'a str, key: &str) -> Option<&'a str> {
+    let as_field = unbrowse_learn::fields::field_key(key);
+    let rest = [key, as_field.as_str()].into_iter().find_map(|k| n.strip_prefix(k).and_then(|rest| rest.strip_prefix('.')));
+    rest
 }
 
 /// Whether an answer holds a list of named records near its top (`learn::holds_records`).
@@ -255,6 +261,10 @@ impl Batch {
         let mut reply = json!({ "how": "pages", "ms": self.started.elapsed().as_millis() as u64, "count": count, "pages": answers, "fields": fields });
         if !pending.is_empty() {
             reply["pending"] = json!(pending);
+        }
+        // The batch's ask holds each page's fields as its compacted answer spells them, for the final byte limit.
+        if let Some(batch) = &self.batch {
+            batch.keep_page_fields(page_named.clone());
         }
         (reply, page_named)
     }
@@ -692,6 +702,16 @@ mod fit_tests {
         let (compacted, mapped) = compact_with_named(&raw, &named);
         assert!(compacted.get("response").is_some(), "wrapper compacted away");
         assert_eq!(mapped, vec!["response.results[].name".to_string()], "rewrote wrapped path and dropped unrelated sibling page path");
+    }
+
+    /// A field named as fields name it (`search()`, a cache key's arguments dropped) is remapped across the cache-key
+    /// wrapper compaction strips, as one named with the key's own spelling is.
+    #[test]
+    fn batch_compaction_remaps_fields_named_under_a_cache_key_with_arguments() {
+        let raw = json!({ r#"search({"q":"lamp"})"#: { "response": { "results": [{"name": "Lamp 1"}], "navigation": [{"label": "Home"}] } } });
+        let (compacted, mapped) = compact_with_named(&raw, &["search().response.results[].name".into()]);
+        assert!(compacted["response"]["results"].is_array(), "the cache key is compacted away: {compacted}");
+        assert_eq!(mapped, ["response.results[].name"]);
     }
 
     /// A page of `records` records of about `each` bytes, answered by a route.

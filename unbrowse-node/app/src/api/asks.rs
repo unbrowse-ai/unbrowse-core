@@ -53,6 +53,9 @@ pub(crate) struct Ask {
     words: Mutex<Vec<String>>,
     /// Explicit field paths retained for the final byte limit, including when the reply is collected later.
     fields: OnceLock<Vec<String>>,
+    /// A batch's fields as each of its pages' answers spells them once compacted (`pages::compact_with_named`): what
+    /// the final byte limit gives priority to in page `i`, which may differ from `fields` where a wrapper was stripped.
+    page_fields: Mutex<Vec<Vec<String>>>,
 }
 
 /// How long `unbrowse_do` waits for its work before it answers still working, when the call says no `wait_ms`:
@@ -107,6 +110,7 @@ impl Ask {
             so_far: Mutex::default(),
             words: Mutex::default(),
             fields: OnceLock::new(),
+            page_fields: Mutex::default(),
         });
         ask.write(json!({ "event": "started", "tool": tool }));
         LIVE.locked().push(ask.clone());
@@ -194,6 +198,15 @@ impl Ask {
 
     pub(crate) fn fields(&self) -> &[String] {
         self.fields.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// Each page's fields as its compacted answer spells them, said again whenever the batch's reply is.
+    pub(crate) fn keep_page_fields(&self, pages: Vec<Vec<String>>) {
+        *self.page_fields.locked() = pages;
+    }
+
+    pub(crate) fn page_fields(&self) -> Vec<Vec<String>> {
+        self.page_fields.locked().clone()
     }
 
     /// `child` is the ask of a page this batch's work asked for: it replies when the batch does, if not before. It
@@ -502,6 +515,11 @@ pub(crate) fn words_of(agent: &str, id: &str) -> Vec<String> {
 /// The fields of the original request, used when the same agent collects its reply by ask ID.
 pub(crate) fn fields_of(agent: &str, id: &str) -> Vec<String> {
     DOING.locked().iter().find(|d| d.ask.id == id && d.agent == agent).map(|d| d.ask.fields().to_vec()).unwrap_or_default()
+}
+
+/// Each page's fields of a batch's ask, as its compacted answers spell them, when the same agent collects it by ask ID.
+pub(crate) fn page_fields_of(agent: &str, id: &str) -> Vec<Vec<String>> {
+    DOING.locked().iter().find(|d| d.ask.id == id && d.agent == agent).map(|d| d.ask.page_fields()).unwrap_or_default()
 }
 
 /// The answer kept for the ask `id` of `agent`, waited for within `wait` while its work goes on.

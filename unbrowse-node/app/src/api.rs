@@ -828,7 +828,10 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
 async fn run_as_ask(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Value, counted_as: &str, ask: Arc<asks::Ask>) -> Result<Value, Failed> {
     let collected = args.get("ask").and_then(Value::as_str).map(str::trim).filter(|id| !id.is_empty());
     let named = match collected {
-        Some(id) if p.tool == "unbrowse_do" => asks::fields_of(&a.name, id),
+        Some(id) if p.tool == "unbrowse_do" => {
+            ask.keep_page_fields(asks::page_fields_of(&a.name, id));
+            asks::fields_of(&a.name, id)
+        }
         _ => list_arg(&args, "fields"),
     };
     ask.keep_fields(named);
@@ -840,7 +843,7 @@ async fn run_as_ask(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Va
         asks::put(&ask.id, &mut r);
         // The reply an agent is handed is never over the ceiling, however much the reply around its answer says.
         if let Ok(v) = &mut r {
-            crate::run::held_to_ceiling(v, ask.fields());
+            crate::run::held_to_ceiling(v, ask.fields(), &ask.page_fields());
         }
     }
     ask.replied(asks::outcome_word(&r).as_deref());
