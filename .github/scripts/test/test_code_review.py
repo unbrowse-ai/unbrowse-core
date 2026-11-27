@@ -7,11 +7,14 @@ import io
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
+
+import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import code_review  # noqa: E402
@@ -53,6 +56,24 @@ class Reading(unittest.TestCase):
         self.assertEqual(code_review.object_in('Here:\n```json\n{"a": 1}\n```\nDone.'), {"a": 1})
         self.assertEqual(code_review.object_in('noise {"a": 2} noise'), {"a": 2})
 
+    def test_claude_codes_stream_is_read_for_its_answer_and_cost(self):
+        """The review asks through agent_cli.py, which writes Claude Code's stream-json on either CLI (Lewis, 25 Nov
+        2026: "lets switch back to claude code"): the answer is the result event's text, the cost its total."""
+        stream = [
+            json.dumps({"type": "system", "subtype": "init", "model": "claude-sonnet-5-5"}),
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Reading review.diff."}]}}),
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": '{"summary":"ok","findings":[]}'}]}}),
+            json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": '{"summary":"ok","findings":[]}',
+                        "total_cost_usd": 0.0731}),
+        ]
+        self.assertEqual(code_review.answer(stream), '{"summary":"ok","findings":[]}')
+        self.assertEqual(code_review.cost(stream), 0.0731)
+
+    def test_a_refused_run_says_what_the_model_said(self):
+        stream = [json.dumps({"type": "result", "subtype": "success", "is_error": True, "result": "Credit balance is too low"})]
+        self.assertEqual(code_review.answer(stream), "")
+        self.assertEqual(code_review.refusal(stream), "Credit balance is too low")
+
     def test_an_answer_with_no_object_is_an_error_not_an_empty_review(self):
         with self.assertRaises(ValueError):
             code_review.object_in("I could not review this.")
@@ -83,6 +104,24 @@ class Placing(unittest.TestCase):
 
 
 class TheReview(unittest.TestCase):
+    def test_workflow_render_step_passes_the_diff_and_writes_the_review(self):
+        root = pathlib.Path(code_review.__file__).resolve().parents[2]
+        workflow = yaml.safe_load((root / ".github/workflows/opencode-review.yml").read_text())
+        step = next(s for s in workflow["jobs"]["review"]["steps"] if s.get("id") == "render")
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            (work / ".github").symlink_to(root / ".github", target_is_directory=True)
+            (work / "review.diff").write_text(DIFF)
+            review = work / "review"
+            review.mkdir()
+            (review / "events.jsonl").write_text(events('{"summary":"Sound.","findings":[]}'))
+            output = work / "github-output"
+            run = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=work, text=True, capture_output=True,
+                                 env=dict(os.environ, RUNNER_TEMP=d, GITHUB_OUTPUT=str(output), PR="12", HEAD="abc123def456"))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("ok=true", output.read_text())
+            self.assertEqual(json.loads((review / "review.json").read_text())["event"], "COMMENT")
+
     def run_it(self, answer, diff=DIFF):
         with tempfile.TemporaryDirectory() as d:
             events_file = pathlib.Path(d, "events.jsonl")

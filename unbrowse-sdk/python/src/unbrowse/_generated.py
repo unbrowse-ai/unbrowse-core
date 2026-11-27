@@ -251,6 +251,8 @@ class _CallArgsRequired(TypedDict):
 
 class CallArgs(_CallArgsRequired, total=False):
     inputs: Dict[str, str]
+    browser: Literal["auto", "never"]
+    """Use never for replay only. Default auto allows browser fallback."""
     fields: List[str]
 
 
@@ -278,6 +280,9 @@ class CallResult(_CallResultRequired, total=False):
     """How many records the answer holds where a confirming browse saw this route's records, read on the answer whole before the reply chose its fields or cut it: 0 is the site finding nothing, null an answer without that place. Absent where no place was seen."""
     bounties: BountyAsks
     browser: bool
+    route_id: str
+    replaced: str
+    learned_again: str
     outcome: Outcome
     outcome_from: str
     next: Next
@@ -337,7 +342,7 @@ class ChainStatus(TypedDict):
 
 
 class _ChallengeArgsRequired(TypedDict):
-    action: Literal["look", "click", "drag", "hold", "type", "press", "wait", "done"]
+    action: Literal["look", "click", "drag", "hold", "type", "press", "wait", "done", "solve"]
 
 
 class ChallengeArgs(_ChallengeArgsRequired, total=False):
@@ -505,6 +510,7 @@ class _DoResultCalledRequired(TypedDict):
 
 class DoResultCalled(_DoResultCalledRequired, total=False):
     picked_by: str
+    learned_routes: List[str]
     outcome: Outcome
     outcome_from: str
     next: Next
@@ -1462,6 +1468,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     passkeys: bool
     passkeys_never: List[str]
     chain: str
+    chain_chosen: bool
     max_fetch_usdc: float
     deposit_floor_usdc: float
     coin_dev_buy_bps: int
@@ -1521,6 +1528,7 @@ class _SettingsRequired(TypedDict):
     passkeys: bool
     passkeys_never: List[str]
     chain: str
+    chain_chosen: bool
     max_fetch_usdc: float
     deposit_floor_usdc: float
     coin_dev_buy_bps: int
@@ -1841,6 +1849,7 @@ class _WhoamiRequired(TypedDict):
 class Whoami(_WhoamiRequired, total=False):
     browser: BrowserState
     browser_fetch: bool
+    call_browser: bool
     owner: OwnerReach
 
 
@@ -1894,7 +1903,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_observe": {"tool": "unbrowse_observe", "method": "POST", "path": "/v1/observe", "renamed": [], "args": ["goal", "session", "site"], "required": [], "sdk": ["observe"], "cli": "observe"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
-    "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
+    "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["browser", "fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
     "unbrowse_inspect": {"tool": "unbrowse_inspect", "method": "GET", "path": "/v1/routes/{id}/inspect", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["route_id"], "required": ["route_id"], "sdk": ["inspect"], "cli": "inspect"},
     "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_tools": {"tool": "unbrowse_tools", "method": "POST", "path": "/v1/tools", "renamed": [], "args": ["code", "name", "query"], "required": [], "sdk": ["tools"], "cli": "tools"},

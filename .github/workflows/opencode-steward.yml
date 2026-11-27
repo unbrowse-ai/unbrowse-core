@@ -15,11 +15,10 @@
 #   web, no GitHub token, no MCP server, and a home of its own, so the pull request's config and AGENTS.md load nothing.
 # - `autofix.py guard`, from staging, refuses a fix that changes what only a person changes, switches a check off, or
 #   takes assertions out of a test. A fix that passes is one commit, pushed without force (a newer push by the author
-#   wins), with an `Autofix-Run:` trailer; CI and Coverage start on it. It merges only through the self-merge gate.
+#   wins), with an `Autofix-Run:` trailer; CI and Coverage start on it. It merges only through the merge checks in AGENTS.md.
 # - A conflict with staging is reported in the comment, never merged here.
 #
-# Knobs: secret OPENCODE_API_KEY; var OPENCODE_MODEL (default opencode/claude-sonnet-5-5); var OPENCODE_STEWARD
-# (`on`, `manual` = only a dispatch, `off`). Label `no-steward` keeps it off one pull request.
+# `OPENCODE_STEWARD` accepts `on`, `manual` (dispatch only), or `off`. The `no-steward` label skips a pull request.
 name: PR Steward
 
 on:
@@ -37,6 +36,10 @@ concurrency:
   cancel-in-progress: false
 
 permissions: {}
+
+# Model calls use ChatGPT subscription OAuth through agent_cli.py.
+env:
+  AGENT_AUTH: chatgpt
 
 jobs:
   place:
@@ -82,22 +85,13 @@ jobs:
     timeout-minutes: 45
     permissions:
       actions: write
+      checks: read
       contents: write
       pull-requests: write
     steps:
-      - id: auth
-        env:
-          KEY: ${{ secrets.OPENCODE_API_KEY }}
-        run: |
-          if [ -n "$KEY" ]; then
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::PR Steward didn't run: add OPENCODE_API_KEY as a repository secret (an OpenCode Console key)"
-          fi
       # Which pull request, and which of the three asks this is.
       - name: The pull request
         id: who
-        if: steps.auth.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -118,7 +112,24 @@ jobs:
             fi
           fi
           if [ -z "$PR" ]; then echo "::warning::No pull request names this run"; echo "act=false" >> "$GITHUB_OUTPUT"; exit 0; fi
-          HEAD=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          pr_info=$(gh api "repos/$REPO/pulls/$PR" --jq '[.head.sha, .state, (.draft|tostring), .base.ref] | @tsv')
+          IFS=$'\t' read -r HEAD STATE IS_DRAFT BASE_REF <<< "$pr_info"
+          if [ "$EVENT" != "workflow_dispatch" ]; then
+            if [ "$STATE" != "open" ] || [ "$IS_DRAFT" = "true" ] || [ "$BASE_REF" != "staging" ]; then
+              echo "Skipping PR #$PR before checkout (state=$STATE, draft=$IS_DRAFT, base=$BASE_REF)"
+              echo "act=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$NAME" = "Code review" ]; then
+              check_verdict=$(gh api "repos/$REPO/commits/$SHA/check-runs?check_name=Code%20review" \
+                --jq '([.check_runs[] | select(.status == "completed")] | last) as $c | if $c == null then "none" elif ($c.output.title // "") == "Code review complete — 0 important" and (($c.output.summary // "") | contains("\"nit\": 0")) then "clean" else "findings" end' 2>/dev/null || echo "unknown")
+              if [ "$check_verdict" = "none" ] || [ "$check_verdict" = "clean" ]; then
+                echo "Skipping PR #$PR before checkout: Code review verdict=$check_verdict on $SHA"
+                echo "act=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
           echo "PR: #$PR at $HEAD (failed run: ${FAILED:-none}, review run: ${REVIEW_RUN:-none})"
           {
             echo "pr=$PR"
@@ -187,12 +198,14 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
+      # Both CLIs, lifecycle scripts off and proven before any key: Claude Code is tried first, a refusal runs opencode.
       - name: Install the pinned opencode CLI
         if: steps.plan.outputs.act == 'true'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/opencode
           node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs
           .github/tools/opencode/node_modules/.bin/opencode --version
+          echo "$GITHUB_WORKSPACE/.github/tools/opencode/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Place the agent's config
         if: steps.plan.outputs.act == 'true'
         run: |
@@ -203,12 +216,19 @@ jobs:
         if: steps.plan.outputs.act == 'true'
         env:
           HOME: ${{ runner.temp }}/opencode-home
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          MODEL: ${{ vars.OPENCODE_MODEL || 'opencode/claude-sonnet-5-5' }}
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
+          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
         run: |
-          timeout 35m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived \
-            --agent steward --format json --model "$MODEL" \
-            "Read pr/.autofix/run.md and do what it asks, as your instructions say." \
+          # The wrapper applies these permissions in OpenCode. The agent reads anywhere in the
+          # checkout, edits only under pr/, runs no shell, fetches nothing and reads no .env.
+          timeout 35m python3 -I .github/scripts/agent_cli.py \
+            -p "Read pr/.autofix/run.md and do what it asks, as your instructions say." \
+            --append-system-prompt "$(awk 'NR==1 && /^---$/ {f=1; next} f && /^---$/ {f=0; next} !f' .github/opencode/agents/steward.md)" \
+            --output-format stream-json --verbose --strict-mcp-config --setting-sources project --no-session-persistence \
+            --tools Read,Grep,Glob,Edit,Write --allowedTools "Read,Grep,Glob,Edit(pr/**),Write(pr/**)" \
+            --disallowedTools "Bash,NotebookEdit,WebFetch,WebSearch,Read(**/.env),Read(**/.env.*)" \
+            --max-turns 80 \
             > "$RUNNER_TEMP/steward-events.jsonl" < /dev/null
         continue-on-error: true
       # From here on no step holds a model credential, and only staging's scripts run.
@@ -274,7 +294,7 @@ jobs:
           } > "$RUNNER_TEMP/refused.md"
           gh pr comment "$PR" -R "$REPO" --body-file "$RUNNER_TEMP/refused.md"
       - name: Summary
-        if: always() && steps.auth.outputs.ok == 'true'
+        if: always()
         env:
           ACT: ${{ steps.plan.outputs.act || 'false' }}
           GUARD: ${{ steps.guard.outputs.ok || 'not run' }}
