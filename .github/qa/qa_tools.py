@@ -27,7 +27,6 @@ permission, never pictures their screen and never presses a key in their apps.
 Standard library only; run with python3 -I.
 """
 
-import http.client
 import json
 import os
 import re
@@ -35,16 +34,17 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 
 ENV = os.environ
 SHOTS = Path(ENV.get("QA_SHOTS", "qa-shots")) / "steps"
 WORK = Path(ENV.get("QA_WORK", "qa-work"))
 FIXTURES = Path(ENV.get("QA_FIXTURES", Path(__file__).resolve().parent / "fixtures"))
 PNG = b"\x89PNG\r\n\x1a\n"
+PNG_END = b"\0\0\0\0IEND\xaeB`\x82"
 LOCK = threading.Lock()
 STATE = {"seq": 0, "window": None, "script": []}
 
@@ -185,11 +185,47 @@ def log_step(entry):
         f.write(json.dumps(entry) + "\n")
 
 
-def is_png(path):
+def is_png(path, *, complete=False):
     try:
-        return path.is_file() and not path.is_symlink() and path.read_bytes()[:8] == PNG
+        if not path.is_file() or path.is_symlink():
+            return False
+        data = path.read_bytes()
+        return data.startswith(PNG) and (not complete or data.endswith(PNG_END))
     except OSError:
         return False
+
+
+CHROME_HEADLESS_FLAGS = (
+    "--headless=new",
+    "--disable-gpu",
+    "--hide-scrollbars",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-component-update",
+    "--disable-extensions",
+    "--metrics-recording-only",
+    "--use-mock-keychain",
+)
+
+
+def _stop_process_group(proc):
+    if proc.poll() is not None:
+        return
+    for sig, wait_s in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 2.0)):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            try:
+                proc.send_signal(sig)
+            except OSError:
+                return
+        try:
+            proc.wait(timeout=wait_s)
+            return
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def draw_terminal(target, title, text):
@@ -205,13 +241,35 @@ def draw_terminal(target, title, text):
         f"<pre style='white-space:pre-wrap;padding:12px;margin:0'>{esc(text[:12000])}</pre></body>"
     )
     unsandboxed = ["--no-sandbox"] if ENV.get("QA_CHROME_NO_SANDBOX") == "1" else []
+    target.unlink(missing_ok=True)
     try:
-        subprocess.run([chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--window-size=1100,800",
-                        *unsandboxed, f"--user-data-dir={SHOTS / '.profile'}", f"--screenshot={target}", page.as_uri()],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False)  # fmt: skip
-    except (subprocess.TimeoutExpired, OSError):
+        with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+            screenshot = Path(folder) / "shot.png"
+            command = [
+                chrome, *CHROME_HEADLESS_FLAGS, "--window-size=1100,800",
+                *unsandboxed, f"--user-data-dir={SHOTS / '.profile'}", f"--screenshot={screenshot}", page.as_uri(),
+            ]
+            proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            deadline = time.monotonic() + 30
+            try:
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    if is_png(screenshot, complete=True):
+                        try:
+                            proc.wait(timeout=0.5)
+                        except subprocess.TimeoutExpired:
+                            _stop_process_group(proc)
+                        break
+                    time.sleep(0.1)
+            finally:
+                _stop_process_group(proc)
+            if is_png(screenshot):
+                screenshot.replace(target)
+    except OSError:
         pass
-    page.unlink(missing_ok=True)
+    finally:
+        page.unlink(missing_ok=True)
     return is_png(target)
 
 
@@ -327,33 +385,17 @@ def window_alive():
 
 
 def wait_for_owner_ask():
-    """Observe the same pending asks the window reads, on the scratch node only."""
-    node = urlsplit(ENV.get("UNBROWSE_NODE", ""))
-    home = ENV.get("UNBROWSE_HOME")
-    if node.scheme != "http" or node.hostname != "127.0.0.1" or node.port is None or not home:
-        return "no loopback scratch node to watch"
-    token_file = Path(home) / "owner.token"
+    """Use the bundled signer in a child with only the scratch node's address and home."""
+    helper = Path(__file__).resolve().with_name("owner_watch.py")
+    settings = {key: ENV[key] for key in ("UNBROWSE_HOME", "UNBROWSE_NODE") if key in ENV}
     try:
-        token = token_file.read_text().strip()
+        done = subprocess.run([sys.executable, "-I", str(helper)], env=settings, text=True, check=False,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=126)
+    except subprocess.TimeoutExpired:
+        return "no owner ask became pending within 120 seconds"
     except OSError:
-        return "the scratch node's owner token is missing"
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
-        conn = http.client.HTTPConnection(node.hostname, node.port, timeout=2)
-        try:
-            conn.request("POST", "/owner/hands", body="{}",
-                         headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-            response = conn.getresponse()
-            if response.status != 200:
-                return f"the scratch node refused the owner ask watch (HTTP {response.status})"
-            if json.load(response).get("asks"):
-                return None
-        except (OSError, http.client.HTTPException, ValueError):
-            pass
-        finally:
-            conn.close()
-        time.sleep(0.5)
-    return "no owner ask became pending within 120 seconds"
+        return "the scratch owner watcher could not start"
+    return None if done.returncode == 0 else done.stdout.strip() or "the scratch owner watcher failed"
 
 
 def window(args):

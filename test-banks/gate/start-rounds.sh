@@ -87,8 +87,15 @@ while [ "$r" -lt "$rounds" ]; do
   echo "round $r on 127.0.0.1:$got"
   token=$(cat "$dir/token")
   echo "::add-mask::$token"
-  jq -n --arg unb "${UNB_MCP:-$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb}" --arg token "$token" --arg node "http://127.0.0.1:$got" \
-    '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: $node, UNBROWSE_AGENT_TOKEN: $token}}}}' > "$dir/mcp.json"
+  if [ "${HISTORICAL_BEARER_MCP:-0}" = 1 ]; then
+    mcp_command=$(command -v python3)
+    mcp_args=$(jq -cn --arg script "$GITHUB_WORKSPACE/test-banks/gate/historical_mcp.py" '["-I", $script]')
+  else
+    mcp_command="${UNB_MCP:-$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb}"
+    mcp_args='["mcp"]'
+  fi
+  jq -n --arg command "$mcp_command" --argjson args "$mcp_args" --arg token "$token" --arg node "http://127.0.0.1:$got" \
+    '{mcpServers: {unbrowse: {command: $command, args: $args, env: {UNBROWSE_NODE: $node, UNBROWSE_AGENT_TOKEN: $token}}}}' > "$dir/mcp.json"
   rm -f "$dir/token"
   mcps="$mcps --mcp $dir/mcp.json"
   port=$((got + 2))
