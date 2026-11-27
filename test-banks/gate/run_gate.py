@@ -186,7 +186,14 @@ def reply_says(text):
     pages = reply.get("pages")
     page_replies = [page for page in pages if isinstance(page, dict)] if how == "pages" and isinstance(pages, list) else []
     parts = meta + page_replies
-    modes = [page.get("how") if isinstance(page.get("how"), str) else how for page in page_replies] or [how]
+    modes = [how]
+    if page_replies:
+        modes = []
+        for page in page_replies:
+            mode = page.get("how")
+            if mode == "error" and page.get("outcome") == "browser_declined":
+                continue
+            modes.append(mode if isinstance(mode, str) else how)
     notes = (part.get(key) for part in parts for key in ("why", "error", "note"))
     route = reply.get("route")
     route_id = meta[-1].get("learned_again") or meta[-1].get("route_id") or reply.get("route_id")
