@@ -51,7 +51,7 @@ export function migrate(exec) {
 /** The questions that take values from the caller's query string, each value's name and the one shape it may have,
     in the order the question's `?`s bind them. A value is only ever bound, never written into the SQL; a missing one,
     or one off its shape, is refused before the store is asked. */
-export const PARAMS = { install: [["id", /^[0-9a-f]{32}$/]] };
+export const PARAMS = { install: [["id", /^[0-9a-f]{32}$/]], period: [["days", /^(7|30|90)$/]] };
 
 /** The values to bind for question `name` from `search` (a URLSearchParams), or { error } when one is missing or off
     its shape. A question that takes none binds none, whatever the query string says. */

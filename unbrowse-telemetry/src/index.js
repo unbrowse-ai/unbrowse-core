@@ -357,17 +357,21 @@ function admin(request, env) {
 
 // ---- our own installs (UNB-303) ----
 //
-//   POST   /v1/ours  {"kind": "install" | "version", "value": "…", "why": "…"}   Authorization: Bearer <ADMIN_TOKEN>
+//   POST   /v1/ours  {"kind": "install" | "version" | "offered", "value": "…", "why": "…"}   Authorization: Bearer <ADMIN_TOKEN>
 //   DELETE /v1/ours  {"kind": …, "value": …}
 //
 // An install of ours (a team member's node, a test box) or a version never offered to anyone (a device test build):
-// the counts leave it out from then on, and `ours` shows what was left out. 404 without the token, as the stats door.
+// the counts leave it out from then on, and `ours` shows what was left out. "offered" is the other way round: a
+// prerelease build the site's Download buttons serve, so its installs are people's (every other prerelease is ours,
+// UNB-315). 404 without the token, as the stats door.
 
-const OURS_SHAPE = { install: (v) => /^[0-9a-f]{32}$/.test(v), version: (v) => isVersion(v) };
+const OURS_SHAPE = { install: (v) => /^[0-9a-f]{32}$/.test(v), version: (v) => isVersion(v), offered: (v) => isVersion(v) && v.includes("-") };
 /** A reason in plain words: no address, path or markup can be one. */
 const WHY = /^[A-Za-z0-9][A-Za-z0-9 .,'()-]{0,79}$/;
 const OURS_ADD = "INSERT INTO ours_list (kind, value, why, added_hour) VALUES (?, ?, ?, ?) ON CONFLICT (kind, value) DO UPDATE SET why = excluded.why";
 const OURS_REMOVE = "DELETE FROM ours_list WHERE kind = ? AND value = ?";
+const OFFERED_ADD = "INSERT INTO offered_list (version, why, added_hour) VALUES (?, ?, ?) ON CONFLICT (version) DO UPDATE SET why = excluded.why";
+const OFFERED_REMOVE = "DELETE FROM offered_list WHERE version = ?";
 
 async function oursList(request, env, now) {
   if (!admin(request, env)) return answer(404, { error: "not found" });
@@ -382,12 +386,15 @@ async function oursList(request, env, now) {
     return answer(400, { error: "not JSON" });
   }
   const { kind, value, why } = body ?? {};
-  if (!Object.hasOwn(OURS_SHAPE, kind)) return answer(400, { error: "kind is install or version" });
+  if (!Object.hasOwn(OURS_SHAPE, kind)) return answer(400, { error: "kind is install, version or offered" });
   if (typeof value !== "string" || !OURS_SHAPE[kind](value)) return answer(400, { error: `value is not an ${kind}` });
   const add = request.method === "POST";
   if (add && (typeof why !== "string" || !WHY.test(why.trim()))) return answer(400, { error: "why: up to 80 letters, digits, spaces and . , ' ( ) -" });
   try {
-    const stmt = add ? env.TELEMETRY_DB.prepare(OURS_ADD).bind(kind, value, why.trim(), hourOf(now)) : env.TELEMETRY_DB.prepare(OURS_REMOVE).bind(kind, value);
+    const db = env.TELEMETRY_DB;
+    const stmt = kind === "offered"
+      ? (add ? db.prepare(OFFERED_ADD).bind(value, why.trim(), hourOf(now)) : db.prepare(OFFERED_REMOVE).bind(value))
+      : (add ? db.prepare(OURS_ADD).bind(kind, value, why.trim(), hourOf(now)) : db.prepare(OURS_REMOVE).bind(kind, value));
     await stmt.run();
   } catch {
     return answer(503, { error: "the store didn't answer" });

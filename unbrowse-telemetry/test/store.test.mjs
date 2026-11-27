@@ -58,11 +58,12 @@ test("a batch the store can't take is refused whole, and nothing is half kept", 
 
 test("queries.sql names its questions, and every one runs on the schema", async () => {
   const q = namedQueries(QUERIES);
-  assert.deepEqual(Object.keys(q), ["installs", "calls", "breaks", "times", "versions", "gate", "funnel", "funnel_by_from", "arms", "ours", "install"]);
+  assert.deepEqual(Object.keys(q), ["installs", "calls", "breaks", "times", "versions", "gate", "funnel", "funnel_by_from", "arms", "ours",
+    "days", "weeks", "cohorts", "releases", "release_errors", "tool_weeks", "error_weeks", "arm_weeks", "period", "install"]);
   const { env } = store();
   await handle(post([event(), event({ outcome: "failed", error_class: "site" })]), env);
   for (const name of Object.keys(q)) {
-    const r = await handle(name === "install" ? install(ID) : get(name), env);
+    const r = await handle(name === "install" ? install(ID) : name === "period" ? get("period?days=30") : get(name), env);
     assert.equal(r.status, 200, name);
     assert.ok(Array.isArray((await r.json()).rows), name);
   }
@@ -308,4 +309,115 @@ test("only the admin token adds or removes one of ours, and only a value of its 
   assert.equal((await (await handle(get("installs"), env)).json()).rows.length, 0);
   assert.equal((await handle(ours({ kind: "install", value: id }, "DELETE"), env)).status, 204);
   assert.equal((await (await handle(get("installs"), env)).json()).rows[0].installs, 1, "a removed install counts again");
+});
+
+// UNB-315: /admin counted our own device-test and staging builds (13.21.0-installers.6, 13.21.0-staging.2) as people.
+// Only the prereleases the site's Download buttons served (installers.3 and .4) reached anyone.
+test("a prerelease build the site never offered is ours, an offered one stays a person's, and an admin can offer one", async () => {
+  const { env } = store();
+  const [person, device, staging, later] = ["a", "b", "c", "d"].map((x) => x.repeat(32));
+  await handle(post([
+    event({ install_id: person, version: "13.21.0-installers.4" }),
+    event({ install_id: device, version: "13.21.0-installers.6" }),
+    event({ install_id: staging, version: "13.21.0-staging.2" }),
+    event({ install_id: later, version: "13.22.0-installers.1" }),
+    event({ install_id: "e".repeat(32), version: "13.1.0" }),
+  ]), env);
+  const count = async () => (await (await handle(get("installs"), env)).json()).rows.reduce((n, r) => n + r.installs, 0);
+  assert.equal(await count(), 2, "the installers.4 person and the 13.1.0 person");
+  const why = Object.fromEntries((await (await handle(get("ours"), env)).json()).rows.map((r) => [r.why, r.installs]));
+  assert.deepEqual(why, { "test build": 3 });
+  assert.equal((await handle(ours({ kind: "offered", value: "13.22.0-installers.1", why: "site Download buttons" }), env)).status, 204);
+  assert.equal(await count(), 3, "offered: its installs are people's from then on");
+  assert.equal((await handle(ours({ kind: "offered", value: "13.22.0" }), env)).status, 400, "only a prerelease can be offered");
+  assert.equal((await handle(ours({ kind: "offered", value: "13.22.0-installers.1" }, "DELETE"), env)).status, 204);
+  assert.equal(await count(), 2);
+});
+
+const WEEK = 7 * D;
+/** The Monday (UTC) that starts the week `weeksAgo` weeks before this one, in Unix seconds. */
+const monday = (weeksAgo) => { const d = Math.floor(Date.now() / 1000 / D); return (d - ((d + 3) % 7)) * D - weeksAgo * WEEK; };
+const rowsOf = async (env, name) => (await (await handle(get(name), env)).json()).rows;
+
+test("days and weeks split every count into real and ours, and add up to the events", async () => {
+  const { env } = store();
+  const w = monday(1), [a, b] = ["a", "b"].map((x) => x.repeat(32));
+  await postAt(env, [
+    ...at(a, w, [[0, START], [1, { tool: "unbrowse_search" }], [2, { tool: "unbrowse_do", outcome: "failed", error_class: "site" }], [26, { tool: "unbrowse_do" }]]),
+    ...at(b, w, [[0, { ...START, from: "internal" }], [1, { tool: "unbrowse_do" }]]),
+  ]);
+  const weeks = await rowsOf(env, "weeks");
+  const by = Object.fromEntries(weeks.map(({ week, who, ...n }) => [`${week}|${who}`, n]));
+  const key = new Date(w * 1000).toISOString().slice(0, 10);
+  assert.deepEqual(by[`${key}|real`], { active: 1, new_installs: 1, calling: 1, first_good: 1, calls: 3, ok_calls: 2 });
+  assert.deepEqual(by[`${key}|ours`], { active: 1, new_installs: 1, calling: 1, first_good: 1, calls: 1, ok_calls: 1 });
+  const days = (await rowsOf(env, "days")).filter((r) => r.who === "real");
+  assert.deepEqual(days.map((r) => [r.active, r.new_installs, r.first_good, r.calls]).sort(), [[1, 0, 1, 1], [1, 1, 0, 2]],
+    "day one: new, two calls and no good one; day two: its first good call");
+});
+
+test("cohorts count who called again in the 1st, 2nd and 4th week after the week they were first seen", async () => {
+  const { env } = store();
+  const w = monday(6), ids = ["a", "b", "c"].map((x) => x.repeat(32));
+  await postAt(env, [
+    ...at(ids[0], w, [[0, START], [1, { tool: "unbrowse_do" }], [24 * 8, { tool: "unbrowse_search" }], [24 * 29, { tool: "unbrowse_search" }]]),
+    ...at(ids[1], w, [[0, START], [24 * 15, { tool: "unbrowse_search" }], [24 * 15 + 1, { event: "node_start", tool: undefined, duration_ms: undefined }]]),
+    ...at(ids[2], w, [[0, START], [24 * 30, START]]),
+  ]);
+  const [row] = (await rowsOf(env, "cohorts")).filter((r) => r.who === "real");
+  assert.deepEqual(row, { week: new Date(w * 1000).toISOString().slice(0, 10), who: "real", installs: 3, called: 2, good_call_7d: 1, week_1: 1, week_2: 1, week_4: 1, weeks_old: 6 },
+    "a start with no call is not coming back");
+});
+
+test("releases give each version's installs, calls, ok calls and call times, and release_errors what broke, real and ours", async () => {
+  const { env } = store();
+  const [a, b] = ["a", "b"].map((x) => x.repeat(32));
+  await handle(post([
+    ...[100, 200, 300, 400].map((ms) => event({ install_id: a, version: "13.1.0", duration_ms: ms })),
+    event({ install_id: a, version: "13.1.0", outcome: "failed", error_class: "site", duration_ms: 5000 }),
+    event({ install_id: a, version: "13.0.0", outcome: "error", duration_ms: 50 }),
+    event({ install_id: b, version: "13.21.0-staging.2", duration_ms: 70 }),
+  ]), env).then((r) => assert.equal(r.status, 204));
+  const rel = Object.fromEntries((await rowsOf(env, "releases")).map(({ version, who, first_hour, ...n }) => [`${version}|${who}`, n]));
+  assert.deepEqual(rel["13.1.0|real"], { installs: 1, calls: 5, ok_calls: 4, p50_ms: 300, p95_ms: 5000 });
+  assert.deepEqual(rel["13.0.0|real"], { installs: 1, calls: 1, ok_calls: 0, p50_ms: 50, p95_ms: 50 });
+  assert.deepEqual(rel["13.21.0-staging.2|ours"], { installs: 1, calls: 1, ok_calls: 1, p50_ms: 70, p95_ms: 70 });
+  const errs = (await rowsOf(env, "release_errors")).map((r) => `${r.version} ${r.who} ${r.error_class} ${r.calls}`).sort();
+  assert.deepEqual(errs, ["13.0.0 real error 1", "13.1.0 real site 1"], "no class: the outcome stands in");
+});
+
+test("tool_weeks, error_weeks and arm_weeks count by week, real and ours", async () => {
+  const { env } = store();
+  const w = monday(2), [a, b, c] = ["a", "b", "c"].map((x) => x.repeat(32));
+  await postAt(env, [
+    ...at(a, w, [[0, { ...START, from: "hn-e" }], [1, { tool: "unbrowse_do" }], [2, { tool: "unbrowse_do", outcome: "error", error_class: "unavailable" }]]),
+    ...at(b, w, [[0, { ...START, from: "x-f" }], [1, { tool: "unbrowse_search" }]]),
+    ...at(c, w, [[0, { ...START, from: "internal" }], [1, { tool: "unbrowse_do", outcome: "error", error_class: "unavailable" }]]),
+  ]);
+  const week = new Date(w * 1000).toISOString().slice(0, 10);
+  const tools = (await rowsOf(env, "tool_weeks")).map((r) => `${r.week === week} ${r.who} ${r.tool} ${r.calls} ${r.ok_calls}`).sort();
+  assert.deepEqual(tools, ["true ours unbrowse_do 1 0", "true real unbrowse_do 2 1", "true real unbrowse_search 1 1"]);
+  const errors = (await rowsOf(env, "error_weeks")).map((r) => `${r.who} ${r.error_class} ${r.calls}`).sort();
+  assert.deepEqual(errors, ["ours unavailable 1", "real unavailable 1"]);
+  const arms = (await rowsOf(env, "arm_weeks")).map(({ week: k, ...r }) => ({ ...r, k: k === week }));
+  assert.deepEqual(arms, [
+    { who: "real", arm: "e", installs: 1, good_call_7d: 1, settled: 1, settled_good_call_7d: 1, k: true },
+    { who: "real", arm: "f", installs: 1, good_call_7d: 0, settled: 1, settled_good_call_7d: 0, k: true },
+  ], "an internal tag is no arm");
+});
+
+test("period counts the last 7, 30 or 90 days against the days before, real and ours, and takes no other range", async () => {
+  const { env } = store();
+  const now = Math.floor(Date.now() / 1000 / H) * H, [a, b, c] = ["a", "b", "c"].map((x) => x.repeat(32));
+  await postAt(env, [
+    ...at(a, now - 10 * D, [[0, START], [1, { tool: "unbrowse_do" }], [24 * 8, { tool: "unbrowse_search" }]]),
+    ...at(b, now - 2 * D, [[0, START], [1, { tool: "unbrowse_search", outcome: "error", error_class: "unavailable" }]]),
+    ...at(c, now - 2 * D, [[0, { ...START, from: "ci" }], [1, { tool: "unbrowse_do" }]]),
+  ]);
+  const rows = (await (await handle(get("period?days=7"), env)).json()).rows;
+  const by = Object.fromEntries(rows.map(({ period, who, ...n }) => [`${period}|${who}`, n]));
+  assert.deepEqual(by["current|real"], { active: 2, new_installs: 1, calling: 2, first_good: 0, calls: 2, ok_calls: 1 }, "a came back, b is new");
+  assert.deepEqual(by["previous|real"], { active: 1, new_installs: 1, calling: 1, first_good: 1, calls: 1, ok_calls: 1 });
+  assert.deepEqual(by["current|ours"], { active: 1, new_installs: 1, calling: 1, first_good: 1, calls: 1, ok_calls: 1 });
+  for (const bad of ["", "?days=14", "?days=7;DROP", "?days=400"]) assert.equal((await handle(get(`period${bad}`), env)).status, 400, bad);
 });
