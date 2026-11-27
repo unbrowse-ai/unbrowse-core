@@ -1957,12 +1957,19 @@ fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: 
             let members: Vec<(String, Value, usize)> = m.into_iter().map(|(k, v)| { let s = size(&v); (k, v, s) }).collect();
             let overhead = whole.saturating_sub(members.iter().map(|(_, _, s)| s).sum::<usize>());
             let mut room = budget.saturating_sub(overhead);
-            let paths: Vec<String> = members.iter().map(|(k, _, _)| {
+            let norm_paths: Vec<String> = members.iter().map(|(k, _, _)| {
                 let field = unbrowse_learn::fields::field_key(k);
                 if path.is_empty() { field } else { format!("{path}.{field}") }
             }).collect();
+            let raw_paths: Vec<String> = members.iter().map(|(k, _, _)| {
+                if path.is_empty() { k.clone() } else { format!("{path}.{k}") }
+            }).collect();
             // A member the caller named, or one a named field sits in, is kept first: the rest are left what it leaves.
+            // Match both the literal key path (e.g. `search({"q":"lamp"}).results`) and the normalized key path (`search().results`).
             let is_named = |p: &str| named.iter().any(|n| *n == p || n.starts_with(&format!("{p}.")) || n.starts_with(&format!("{p}[]")));
+            let paths: Vec<String> = (0..members.len()).map(|i| {
+                if is_named(&raw_paths[i]) { raw_paths[i].clone() } else { norm_paths[i].clone() }
+            }).collect();
             let firsts: Vec<usize> = (0..members.len()).filter(|&i| is_named(&paths[i])).collect();
             // Hundreds of records filed by id (a map, not a list) can't each be cut to a share smaller than one of
             // them: each came back whole and the reply went out at three times its budget. Such a map is a list: it
@@ -1997,12 +2004,38 @@ fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: 
                     remaining_named -= 1;
                     let pointer = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
                     let mut member_cuts = Vec::new();
-                    let v = fit_sized(v, s, share, &pointer, &path, named, &mut member_cuts);
-                    let kept = size(&v);
+                    let mut fitted = fit_sized(v.clone(), s, share, &pointer, &path, named, &mut member_cuts);
+                    let mut kept = size(&fitted);
+                    if used + entry(&k, kept) > budget && share > 0 {
+                        let (mut lo, mut hi) = (0usize, share.saturating_sub(1));
+                        let mut best: Option<(Value, usize, Vec<Cut>)> = None;
+                        for _ in 0..8 {
+                            if lo > hi {
+                                break;
+                            }
+                            let mid = lo + (hi - lo) / 2;
+                            let mut try_cuts = Vec::new();
+                            let cand = fit_sized(v.clone(), s, mid, &pointer, &path, named, &mut try_cuts);
+                            let cand_size = size(&cand);
+                            if used + entry(&k, cand_size) <= budget {
+                                best = Some((cand, cand_size, try_cuts));
+                                lo = mid + 1;
+                            } else if mid == 0 {
+                                break;
+                            } else {
+                                hi = mid - 1;
+                            }
+                        }
+                        if let Some((cand, cand_size, try_cuts)) = best {
+                            fitted = cand;
+                            kept = cand_size;
+                            member_cuts = try_cuts;
+                        }
+                    }
                     if used + entry(&k, kept) <= budget {
                         used += entry(&k, kept);
                         cuts.extend(member_cuts);
-                        out.insert(k, v);
+                        out.insert(k, fitted);
                     }
                 }
                 for (k, v, s) in later {
@@ -2853,6 +2886,25 @@ mod tests {
         let records = kept["state"]["search"]["results"].as_array().unwrap();
         assert!(records.len() >= 6 && size(&kept["state"]["search"]) > 6 * 1024, "small requested member should not starve larger requested member: only {} kept ({} bytes)", records.len(), size(&kept["state"]["search"]));
         assert_eq!(records[0]["name"], "Lamp 0");
+        // Exact literal cache-key paths keep priority too.
+        let mut cache_map: serde_json::Map<String, serde_json::Value> = (0..25)
+            .map(|i| (format!("aaa_menu{i}"), serde_json::json!({"text": "y".repeat(1000)})))
+            .collect();
+        let literal_key = r#"search({"q":"lamp"})"#;
+        cache_map.insert(literal_key.into(), serde_json::json!({"results": rows}));
+        let (kept_lit, _) = fit_reply(serde_json::json!({ "state": cache_map }), 8 * 1024, &[format!("state.{literal_key}.results[].name")]);
+        assert!(size(&kept_lit) <= 8 * 1024);
+        assert_eq!(kept_lit["state"][literal_key]["results"][0]["name"], "Lamp 0");
+        // A wide-map requested subtree with a short unshrinkable sibling refits rather than dropping.
+        let mut wide: serde_json::Map<String, serde_json::Value> = (0..25)
+            .map(|i| (format!("m{i}"), serde_json::json!({"text": "z".repeat(800)})))
+            .collect();
+        let report_rows: Vec<_> = (0..150).map(|i| serde_json::json!({"name": format!("Row {i:03} {}", "r".repeat(90))})).collect();
+        wide.insert("report".into(), serde_json::json!({"rows": report_rows, "note": "n".repeat(120)}));
+        let b_arr = serde_json::json!([{"blob": "b".repeat(10_000)}, {"blob": "c".repeat(25_000)}]);
+        let (kept_wide, _) = fit_reply(serde_json::json!({ "a": wide, "b": b_arr }), 32 * 1024, &["a.report.rows[].name".into(), "b".into()]);
+        assert!(size(&kept_wide) <= 32 * 1024, "{} bytes", size(&kept_wide));
+        assert!(kept_wide["a"]["report"]["rows"].as_array().is_some_and(|r| !r.is_empty()), "report subtree must be refitted, not dropped");
     }
 
     #[test]

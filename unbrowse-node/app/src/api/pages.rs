@@ -38,6 +38,58 @@ pub(super) fn compact(v: &Value) -> Value {
     }
 }
 
+/// Like [`compact`], while rewriting `named` field paths across any single-key object wrappers that compaction strips,
+/// dropping requested paths that did not start under the stripped wrapper so another page's paths never collide here.
+fn compact_with_named(v: &Value, named: &[String]) -> (Value, Vec<String>) {
+    if named.is_empty() {
+        return (compact(v), Vec::new());
+    }
+    match v {
+        Value::Object(o) => {
+            let mut out = serde_json::Map::new();
+            let mut child_named: std::collections::BTreeSet<String> = named.iter().cloned().collect();
+            for (k, x) in o {
+                let prefix = format!("{k}.");
+                let sub: Vec<String> = named.iter().filter_map(|n| n.strip_prefix(&prefix).map(String::from)).collect();
+                let (cx, sub_out) = compact_with_named(x, &sub);
+                if cx.is_null() || cx.as_object().is_some_and(|m| m.is_empty()) || cx.as_array().is_some_and(|a| a.is_empty()) {
+                    continue;
+                }
+                if !sub.is_empty() {
+                    child_named.retain(|n| !n.starts_with(&prefix));
+                    for s in sub_out {
+                        child_named.insert(format!("{k}.{s}"));
+                    }
+                }
+                out.insert(k.clone(), cx);
+            }
+            let mut cur_named: Vec<String> = child_named.into_iter().collect();
+            while out.len() == 1 {
+                let (k, x) = out.iter().next().map(|(k, x)| (k.clone(), x.clone())).expect("one key");
+                match x {
+                    Value::Object(inner) if inner.len() == 1 && inner.values().all(Value::is_object) => {
+                        let prefix = format!("{k}.");
+                        cur_named = cur_named.into_iter().filter_map(|n| n.strip_prefix(&prefix).map(String::from)).collect();
+                        out = inner;
+                    }
+                    _ => {
+                        let mut one = serde_json::Map::new();
+                        one.insert(k, x);
+                        out = one;
+                        break;
+                    }
+                }
+            }
+            if out.is_empty() { (Value::Null, Vec::new()) } else { (Value::Object(out), cur_named) }
+        }
+        Value::Array(a) => {
+            let a: Vec<Value> = a.iter().map(compact).filter(|x| !x.is_null()).collect();
+            if a.is_empty() { (Value::Null, Vec::new()) } else { (Value::Array(a), named.to_vec()) }
+        }
+        _ => (v.clone(), named.to_vec()),
+    }
+}
+
 /// Whether an answer holds a list of named records near its top (`learn::holds_records`).
 pub(super) fn records(v: &Value) -> bool {
     crate::learn::holds_records(v)
@@ -168,21 +220,30 @@ impl Batch {
 
     /// The batch's reply: each page in the order given, answered or pending, each naming its ask.
     fn reply(&self, heard: &[Option<Done>]) -> Value {
+        let (mut reply, page_named) = self.reply_with_named(heard);
+        // A reply of the pages so far (`still_working`) fits what one answer may carry as the last one does.
+        fit_pages_per(&mut reply, &page_named);
+        reply
+    }
+
+    fn reply_with_named(&self, heard: &[Option<Done>]) -> (Value, Vec<Vec<String>>) {
         let mut fields = serde_json::Map::new();
         let mut count: std::collections::BTreeMap<String, usize> = Default::default();
         let mut pending = Vec::new();
+        let mut page_named = Vec::with_capacity(self.urls.len());
         let answers: Vec<Value> = (0..self.urls.len())
             .map(|i| {
                 let ask = self.asks[i].id.clone();
-                let mut v = match &heard[i] {
-                    Some((took, r)) => page_answer(&self.urls[i], *took, r.clone()),
+                let (mut v, named_i) = match &heard[i] {
+                    Some((took, r)) => page_answer_with_named(&self.urls[i], *took, r.clone(), &self.named),
                     None => {
                         pending.push(self.urls[i].clone());
                         let mut v = json!({ "url": self.urls[i], "how": "working", "ms": self.started.elapsed().as_millis() as u64, "ok": false });
                         crate::outcome::Said::new(crate::outcome::Outcome::StillWorking, "ask.wait").then("unbrowse_do", json!({ "ask": ask })).put(&mut v);
-                        v
+                        (v, Vec::new())
                     }
                 };
+                page_named.push(named_i);
                 v["ask"] = json!(ask);
                 *count.entry(v["how"].as_str().unwrap_or_default().to_string()).or_default() += 1;
                 if let (Some(id), Some(f)) = (v["route_id"].as_str().map(String::from), v.as_object_mut().and_then(|o| o.remove("fields"))) {
@@ -195,9 +256,7 @@ impl Batch {
         if !pending.is_empty() {
             reply["pending"] = json!(pending);
         }
-        // A reply of the pages so far (`still_working`) fits what one answer may carry as the last one does.
-        fit_pages(&mut reply, &self.named);
-        reply
+        (reply, page_named)
     }
 }
 
@@ -295,10 +354,11 @@ pub(super) async fn do_pages(node: &Arc<Node>, a: &Agent, body: DoBody, pages: V
         let r = asks::heard(&batch.asks[i], batch.done[i].clone()).await;
         batch.heard(i, started.elapsed(), r);
     }
-    let mut reply = batch.reply(&batch.heard.locked());
+    let (mut reply, page_named) = batch.reply_with_named(&batch.heard.locked());
+    fit_pages_per(&mut reply, &page_named);
     crate::outcome::of_pages(&reply).put(&mut reply);
     // The outcome said, the whole reply is held to `PAGES_BUDGET` once more.
-    fit_pages(&mut reply, &batch.named);
+    fit_pages_per(&mut reply, &page_named);
     Ok(reply)
 }
 
@@ -316,6 +376,12 @@ const NOTE_ROOM: usize = 900;
 /// their start). A page cut here says so in its `truncated`, with what was kept of how much and how to get the rest:
 /// asked for alone, a page carries up to `run::REPLY_BUDGET`.
 pub(super) fn fit_pages(reply: &mut Value, named: &[String]) {
+    let n = reply["pages"].as_array().map(Vec::len).unwrap_or(0);
+    let per = vec![named.to_vec(); n];
+    fit_pages_per(reply, &per);
+}
+
+fn fit_pages_per(reply: &mut Value, page_named: &[Vec<String>]) {
     let pretty = |v: &Value| serde_json::to_string_pretty(v).map(|s| s.len()).unwrap_or(0);
     if pretty(reply) <= PAGES_BUDGET {
         return;
@@ -334,7 +400,7 @@ pub(super) fn fit_pages(reply: &mut Value, named: &[String]) {
     for _ in 0..12 {
         let mid = (lo + hi) / 2;
         let mut tried = original.clone();
-        cut_pages(&mut tried, &datas, &sizes, share_of(&sizes.iter().map(|s| s.0).collect::<Vec<_>>(), mid), named);
+        cut_pages(&mut tried, &datas, &sizes, share_of(&sizes.iter().map(|s| s.0).collect::<Vec<_>>(), mid), page_named);
         if pretty(&tried) <= PAGES_BUDGET {
             best = Some(tried);
             lo = mid + 1;
@@ -354,7 +420,7 @@ pub(super) fn fit_pages(reply: &mut Value, named: &[String]) {
 const CUTS_PER_PAGE: usize = 3;
 
 /// Cuts each page's data that is over `share` (as indented JSON) to it, and says so in the page's `truncated`.
-fn cut_pages(reply: &mut Value, datas: &[Value], sizes: &[(usize, usize)], share: usize, named: &[String]) {
+fn cut_pages(reply: &mut Value, datas: &[Value], sizes: &[(usize, usize)], share: usize, page_named: &[Vec<String>]) {
     let n = datas.len();
     let Some(pages) = reply["pages"].as_array_mut() else { return };
     for (i, page) in pages.iter_mut().enumerate() {
@@ -364,6 +430,7 @@ fn cut_pages(reply: &mut Value, datas: &[Value], sizes: &[(usize, usize)], share
         }
         // `fit_reply` counts plain JSON: the share in plain bytes, as this data's own indenting stretches it.
         let budget = share * plain / shown.max(1);
+        let named = page_named.get(i).map(Vec::as_slice).unwrap_or(&[]);
         let (kept, cut) = crate::run::fit_reply(datas[i].clone(), budget, named);
         let Some((kept_bytes, _, mut cuts, _)) = cut else { continue };
         cuts.truncate(CUTS_PER_PAGE);
@@ -556,12 +623,16 @@ where
 /// One page's answer among several: `how`, its time, and its data, or why it has none; and what it came to, as one
 /// unbrowse_do of it says (`outcome::stamp`).
 pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value, Failed>) -> Value {
+    page_answer_with_named(url, took, r, &[]).0
+}
+
+fn page_answer_with_named(url: &str, took: std::time::Duration, r: Result<Value, Failed>, named: &[String]) -> (Value, Vec<String>) {
     let ms = took.as_millis() as u64;
     let mut r = r;
     crate::outcome::stamp("unbrowse_do", &mut r);
     let r = match r {
         Ok(r) => r,
-        Err(f) => return crate::outcome::failure_body(json!({ "url": url, "how": "error", "ms": ms, "ok": false, "error": f.error.clone() }), &f),
+        Err(f) => return (crate::outcome::failure_body(json!({ "url": url, "how": "error", "ms": ms, "ok": false, "error": f.error.clone() }), &f), Vec::new()),
     };
     let how = r["how"].as_str().unwrap_or_default().to_string();
     let mut out = json!({ "url": url, "how": how, "ms": ms });
@@ -576,6 +647,7 @@ pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value,
     if !r["route_failed"].is_null() {
         out["route_failed"] = r["route_failed"].clone();
     }
+    let mut mapped_named = Vec::new();
     match how.as_str() {
         "browse" => {
             out["ok"] = json!(false);
@@ -584,7 +656,9 @@ pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value,
         _ => {
             let res = &r["result"];
             out["ok"] = res["ok"].clone();
-            out["data"] = compact(&res["data"]);
+            let (data, mapped) = compact_with_named(&res["data"], named);
+            out["data"] = data;
+            mapped_named = mapped;
             if !res["error"].is_null() {
                 out["error"] = res["error"].clone();
             }
@@ -596,12 +670,28 @@ pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value,
             }
         }
     }
-    out
+    (out, mapped_named)
 }
 
 #[cfg(test)]
 mod fit_tests {
     use super::*;
+
+    #[test]
+    fn batch_compaction_remaps_requested_fields_per_page() {
+        let raw = json!({
+            "wrapper": {
+                "response": {
+                    "results": [{"name": "Lamp 1"}],
+                    "navigation": [{"label": "Home"}]
+                }
+            }
+        });
+        let named = vec!["wrapper.response.results[].name".into(), "response.navigation".into()];
+        let (compacted, mapped) = compact_with_named(&raw, &named);
+        assert!(compacted.get("response").is_some(), "wrapper compacted away");
+        assert_eq!(mapped, vec!["response.results[].name".to_string()], "rewrote wrapped path and dropped unrelated sibling page path");
+    }
 
     /// A page of `records` records of about `each` bytes, answered by a route.
     fn page(url: &str, records: usize, each: usize, cut_before: bool) -> Value {
