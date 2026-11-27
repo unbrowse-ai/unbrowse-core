@@ -392,14 +392,17 @@ class PageAnswer:
     route_failed: Optional[RouteFailure] = None
     ask: Optional[str] = None
     """The page's own ask; None from an older node."""
+    browser: Optional[bool] = None
+    """Whether Chrome ran for this page. None when the node supplied no browser metadata."""
 
     @classmethod
     def of(cls, d: Dict[str, Any]) -> "PageAnswer":
         f = d.get("route_failed")
         failed = RouteFailure(route_id=str(f.get("route_id", f.get("entry_id", ""))), error=f.get("error") if isinstance(f.get("error"), str) else None) if f else None
+        browser = d.get("browser")
         return cls(url=d.get("url") or "", how=d.get("how") or "", ms=int(d.get("ms") or 0), ok=d.get("ok") is True, route_id=d.get("route_id"),
                    data=d.get("data"), error=d.get("error") if isinstance(d.get("error"), str) else None, why=d.get("why"), route_failed=failed,
-                   ask=d.get("ask") if isinstance(d.get("ask"), str) else None)
+                   ask=d.get("ask") if isinstance(d.get("ask"), str) else None, browser=browser if isinstance(browser, bool) else None)
 
 
 @dataclass
