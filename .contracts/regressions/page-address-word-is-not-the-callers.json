@@ -1,0 +1,14 @@
+{
+  "claim": "A word of the walked page's own address is never the caller's value because the page's embedded state says it back, so the call answering the goal is kept over a list beside it (UNB-314)",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "a_page_saying_a_word_of_its_own_address_back_never_makes_the_word_the_callers"
+  ]
+}

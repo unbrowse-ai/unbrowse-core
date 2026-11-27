@@ -1098,7 +1098,7 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
         }
     }
     let pieces: Vec<(usize, &String)> = segs.iter().enumerate().filter(|(_, s)| s.len() >= 2).collect();
-    let mut said = said_back(&segs, &answering);
+    let mut said = said_back(&segs, &answering, &u);
     said.extend(worded);
     let named = |at: &std::collections::BTreeSet<usize>| -> Vec<(String, String)> {
         at.iter()
@@ -1180,10 +1180,15 @@ pub fn data_names(data: &serde_json::Value, subject: &[String]) -> bool {
 /// same kind asks about in its place. A site's own route words (`repos`, `downloads`, `api`) are carried too, but an
 /// answer never says them back. A value said back whole may span pieces (`@scope/name`, `owner/repo`), and a piece may
 /// join values said back one by one (`2024-01-01:2024-06-30`).
-fn said_back(segs: &[String], answering: &[&Exchange]) -> std::collections::BTreeSet<usize> {
+/// The page itself carries every piece of its address by being asked for it, so what the state it embeds says is no
+/// sign of whose a piece is: OpenTable's `/restaurant/profile/1414` embeds photos whose source is "restaurant", and
+/// the route word became the caller's (UNB-314). Only an address that answers with data of its own says its own pieces
+/// back (`/api/packages/react`).
+fn said_back(segs: &[String], answering: &[&Exchange], page: &url::Url) -> std::collections::BTreeSet<usize> {
     let mut out = std::collections::BTreeSet::new();
     for e in answering {
-        let Some(answer) = e.json_body() else { continue };
+        let itself = e.url.host_str() == page.host_str() && e.url.path() == page.path();
+        let Some(answer) = (if itself { e.own_json() } else { e.json_body() }) else { continue };
         let leaves: Vec<String> = unbrowse_learn::slots::json_leaves(&answer).into_iter().map(|(_, v)| v.to_lowercase()).filter(|v| v.len() >= 2).collect();
         if leaves.is_empty() {
             continue;
@@ -3114,6 +3119,7 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     if let Some(again) = repeat_of(trace, &target) {
         settle_repeats(&mut graph, &again);
     }
+    named_by_the_goal(&mut graph, &trace.inputs, what);
     graph.page_origin = unbrowse_learn::graph::origin_of(root);
     let jar = unbrowse_learn::client::jar_name(&graph);
     // One address can answer many operations (a GraphQL endpoint): the body's values that name the operation are part
@@ -3856,6 +3862,62 @@ fn settle_repeats(graph: &mut unbrowse_learn::Graph, again: &unbrowse_learn::Exc
         if &s.value == value {
             f.class = unbrowse_learn::Class::Constant { value: value.clone(), origin: None };
         }
+    }
+}
+
+/// A value too short to say anything by itself (`slots::bound_by_key`) is the caller's only under the key they gave it,
+/// so `?covers=2` never bound the `partySize: 2` the call sends, and every party was asked for as two (UNB-314). The
+/// goal is the caller saying which field they mean: where it names every word of the call's key ("for a party size",
+/// `partySize`), and exactly one short value of the caller's is the value sent there, the field is that value. A key
+/// of one word names too little (`size`, `page`) to be told from the call's own setting, and is left as it was.
+fn named_by_the_goal(graph: &mut unbrowse_learn::Graph, inputs: &[Input], goal: &str) {
+    use unbrowse_learn::Class;
+    let said = words(goal);
+    let key_words = |key: &str| -> Vec<String> {
+        let mut spaced = String::new();
+        for (i, c) in key.char_indices() {
+            if c.is_uppercase() && i > 0 && key[..i].chars().last().is_some_and(char::is_lowercase) {
+                spaced.push(' ');
+            }
+            spaced.push(c);
+        }
+        words(&spaced)
+    };
+    let Some(step) = graph.steps.last_mut() else { return };
+    let mut taken = Vec::new();
+    for f in &mut step.fields {
+        let value = match &f.class {
+            Class::Constant { value, origin: None } | Class::Unconfirmed { value } => value.clone(),
+            _ => continue,
+        };
+        if !unbrowse_learn::slots::bound_by_key(&value) || unbrowse_learn::slots::is_flag(&value) {
+            continue;
+        }
+        let Some(key) = unbrowse_learn::graph::key_of(&f.loc).filter(|_| !matches!(f.loc, unbrowse_learn::Loc::Header(_) | unbrowse_learn::Loc::Cookie(_))) else { continue };
+        let named = key_words(&key);
+        if named.len() < 2 || !named.iter().all(|w| said.contains(w)) {
+            continue;
+        }
+        let mut theirs = inputs.iter().filter(|i| !i.secret && i.value == value);
+        let (Some(input), None) = (theirs.next(), theirs.next()) else { continue };
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [route] {key} is the caller's {}: the goal names it", input.name);
+        }
+        f.class = Class::Input { name: input.name.clone(), secret: false, default: Some(value.clone()), optional: false };
+        taken.push((f.loc.clone(), value));
+    }
+    // Out of the step's address and body too, where it stood as a constant: what is left there is the caller's to fill.
+    // A count stands in a JSON body as itself (`"partySize": 2`); the field was bound by that very value, so the leaf
+    // is blanked with its type kept, as the builder blanks a field it read as the caller's (`graph::blank_variables`).
+    for (loc, value) in taken {
+        if let (unbrowse_learn::Loc::Json(pointer), Some(unbrowse_learn::Body::Json { template, types })) = (&loc, step.body.as_mut()) {
+            if let Some(leaf) = template.pointer_mut(pointer).filter(|v| v.as_str() == Some(value.as_str()) || ((v.is_number() || v.is_boolean()) && v.to_string() == value)) {
+                types.insert(pointer.clone(), match leaf { serde_json::Value::Number(_) => "number", serde_json::Value::Bool(_) => "bool", _ => "string" }.to_string());
+                *leaf = serde_json::Value::Null;
+                continue;
+            }
+        }
+        crate::recipe::promote(&mut step.url, &mut step.body, &loc, &value);
     }
 }
 
@@ -10009,6 +10071,95 @@ mod tests {
         assert_eq!(trace.exchanges[i].url.query_pairs().find(|(k, _)| k == "opname").map(|(_, v)| v.to_string()).as_deref(), Some("RestaurantsAvailability"), "the availability call, not the profile page: {reasons:?}");
     }
 
+    /// UNB-314, Lewis 27 November 2026: "why did we pick routes wrongly? can you solve this bug forever?" Built from the
+    /// OpenTable walk: the profile page `/restaurant/profile/1414` embeds photos whose `source` is "restaurant", so the
+    /// page, carrying its own address, "said back" its route word, and `restaurant` became a value the caller asked.
+    /// Then the page's links ("Top 100 Restaurants") listed what was asked, the availability call was ranked a list
+    /// beside the results, and a city list that says "restaurants" in its links was kept. A page carries every piece
+    /// of its own address by being asked for it: only a call it hands a piece on to says whose the piece is.
+    #[test]
+    fn a_page_saying_a_word_of_its_own_address_back_never_makes_the_word_the_callers() {
+        let url = "https://book.example/restaurant/profile/1414?dateTime=2026-11-28T19%3A00%3A00&covers=2";
+        let state = serde_json::json!({ "restaurantProfile": {
+            "restaurant": { "restaurantId": 1414, "name": "Ozumo" },
+            "gallery": { "photos": ((0..8)).map(|i| serde_json::json!({ "id": format!("p{i}"), "source": "restaurant" })).collect::<Vec<_>>() }
+        } });
+        let links: String = ["Top 10 Sushi Restaurants", "100 Bay Area Restaurants", "Top 100 Restaurants", "Restaurants Near Me", "Restaurants Open Now", "San Francisco restaurants"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("<a href=\"/lists/l{i}\">{t}</a>"))
+            .collect();
+        let html = format!("<html><head><title>Ozumo</title><script id=\"primary-window-vars\" type=\"application/json\">{}</script></head><body>{links}{}</body></html>", serde_json::json!({ "windowVariables": { "__INITIAL_STATE__": state } }), "<p>Ozumo, a restaurant in San Francisco</p>".repeat(60));
+        let page = main_page(200, url, &html);
+        let gql = |op: &str, sent: serde_json::Value, answer: serde_json::Value| Exchange {
+            method: "POST".into(),
+            url: url::Url::parse(&format!("https://book.example/dapi/fe/gql?optype=query&opname={op}")).unwrap(),
+            request_headers: vec![("content-type".into(), "application/json".into())],
+            request_body: Some(serde_json::json!({ "operationName": op, "variables": sent }).to_string()),
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(answer.to_string()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let availability = gql(
+            "RestaurantsAvailability",
+            serde_json::json!({ "restaurantIds": [1414], "date": "2026-11-28", "time": "19:00", "partySize": 2 }),
+            serde_json::json!({ "data": { "availability": [{ "restaurantId": 1414, "availabilityDays": [{ "dayOffset": 0, "slots": ([-30, -15, 0, 15, 30]).iter().map(|m| serde_json::json!({ "isAvailable": true, "timeOffsetMinutes": m, "slotHash": format!("h{m}") })).collect::<Vec<_>>() }] }] } }),
+        );
+        // The site's city picker: it sends nothing the page was asked, and links every city's "…-restaurants" page.
+        let cities = gql(
+            "LocationPicker",
+            serde_json::json!({ "tld": "com", "metroId": 4, "domainId": 1 }),
+            serde_json::json!({ "data": { "featuredMetrosListForDomain": (["new-york-city", "manhattan", "queens", "brooklyn", "chicago", "boston", "austin"]).iter().enumerate().map(|(i, c)| serde_json::json!({
+                "name": c, "metroId": i, "statistics": { "restaurantCount": 100 + i }, "urls": { "startPageLink": { "link": format!("https://book.example/metro/{c}-restaurants") } }
+            })).collect::<Vec<_>>() } }),
+        );
+        let trace = Trace { exchanges: vec![page, cities, availability], inputs: vec![] };
+        let goal = "list available booking times for an OpenTable restaurant on a date for a party size";
+        let (path, _) = path_inputs(url, goal, &trace);
+        assert_eq!(path, vec![("profile".to_string(), "1414".to_string())], "the restaurant's id is the caller's; its route word is the site's");
+        let site = site_of("book.example");
+        let view = view_of("t", url, &site, &trace, 0);
+        let values = asked_values(url, &path);
+        let scores = rule_scores(&trace, &view, goal, &values, &[]);
+        let (i, reasons) = rule_pick(&trace, &view, goal, &values, scores).expect("a pick");
+        assert_eq!(trace.exchanges[i].url.query_pairs().find(|(k, _)| k == "opname").map(|(_, v)| v.to_string()).as_deref(), Some("RestaurantsAvailability"), "the availability call, not the city list: {reasons:?}");
+    }
+
+    /// UNB-314: asked for four people, the learned OpenTable route asked the site for two. The page was asked
+    /// `?covers=2` and its call sent `partySize: 2`; a value that short binds only under its own key, so the party size
+    /// was kept as the site's constant. The goal names the field ("for a party size"), and that is the caller saying
+    /// which: the field is theirs. A key the goal does not name (`pageSize`) stays the call's own setting.
+    #[test]
+    fn a_short_value_goes_where_the_goal_names_the_field() {
+        let url = "https://book.example/restaurant/profile/1414?dateTime=2026-11-28T19%3A00%3A00&covers=2";
+        let page = main_page(200, url, "<html><head><title>Ozumo</title></head><body><p>Ozumo</p></body></html>");
+        let call = Exchange {
+            method: "POST".into(),
+            url: url::Url::parse("https://book.example/dapi/fe/gql?optype=query&opname=RestaurantsAvailability").unwrap(),
+            request_headers: vec![("content-type".into(), "application/json".into())],
+            request_body: Some(serde_json::json!({ "variables": { "restaurantIds": [1414], "date": "2026-11-28", "time": "19:00", "partySize": 2, "pageSize": 2 } }).to_string()),
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(serde_json::json!({ "data": { "availability": [{ "restaurantId": 1414, "slots": [{ "timeOffsetMinutes": 0, "isAvailable": true }] }] } }).to_string()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let mut trace = Trace { exchanges: vec![page, call], inputs: vec![] };
+        trace.inputs = walk_inputs(url, &[("profile".into(), "1414".into())], &trace.exchanges);
+        let goal = "list available booking times for an OpenTable restaurant on a date for a party size";
+        let route = route_of(&trace, 1, goal, url, true, &[], &[], None).expect("a route");
+        let class_at = |pointer: &str| route.graph.steps.last().and_then(|s| s.fields.iter().find(|f| f.loc == unbrowse_learn::slots::Loc::Json(pointer.into()))).map(|f| f.class.clone());
+        assert!(matches!(class_at("/variables/partySize"), Some(unbrowse_learn::Class::Input { ref name, .. }) if name == "covers"), "the party size is the caller's covers: {:?}", class_at("/variables/partySize"));
+        assert!(!matches!(class_at("/variables/pageSize"), Some(unbrowse_learn::Class::Input { .. })), "a key the goal doesn't name stays the call's: {:?}", class_at("/variables/pageSize"));
+        // And the body the call sends holds nothing of the walk's party there, so the caller's is what goes.
+        let template = match &route.graph.steps.last().unwrap().body { Some(unbrowse_learn::Body::Json { template, .. }) => template.clone(), other => panic!("a JSON body: {other:?}") };
+        assert_eq!(template.pointer("/variables/partySize"), Some(&serde_json::Value::Null), "{template}");
+    }
+
     /// A page is handed over only where someone on it could get further: a sign-in or a wall is what hands are for, and
     /// a page the site says isn't there, or an address never walked, has nothing to click.
     #[test]
@@ -14273,3 +14424,4 @@ mod own_ask_tests {
 #[cfg(test)]
 #[path = "learn_a2_tests.rs"]
 mod a2_tests;
+

@@ -1,0 +1,14 @@
+{
+  "claim": "A one-character value the page was asked (covers=2) binds the call's field whose key the goal names (partySize), and the call's body no longer holds the walked value there (UNB-314)",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "a_short_value_goes_where_the_goal_names_the_field"
+  ]
+}
