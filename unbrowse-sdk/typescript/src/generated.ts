@@ -541,6 +541,7 @@ export type PageAnswer = {
   ms: number;
   ok: boolean;
   route_id?: string;
+  browser?: boolean;
   data?: unknown;
   error?: string | null;
   truncated?: Truncated | null;

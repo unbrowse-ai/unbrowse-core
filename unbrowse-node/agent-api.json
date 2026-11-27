@@ -3374,6 +3374,9 @@
         "route_id": {
           "type": "string"
         },
+        "browser": {
+          "type": "boolean"
+        },
         "data": {},
         "error": {
           "type": [

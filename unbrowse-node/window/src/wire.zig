@@ -733,6 +733,7 @@ pub const PageAnswer = struct {
     ms: f64 = 0,
     ok: bool = false,
     route_id: []const u8 = "",
+    browser: bool = false,
     data: std.json.Value = .null,
     @"error": ?[]const u8 = null,
     truncated: ?Truncated = null,

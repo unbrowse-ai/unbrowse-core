@@ -674,6 +674,11 @@ class Phases(unittest.TestCase):
         self.assertIn("how=learned", run_gate.warm_browser([learned]))
         self.assertIn("browser: true", run_gate.warm_browser([learned]))
 
+        batch["pages"] = [dict(page, ok=False, outcome="answered_empty")]
+        empty = dict(call("unbrowse_do", json.dumps(batch)), tool="mcp__unbrowse__unbrowse_do")
+        self.assertEqual(run_gate.warm_browser([empty]), "")
+        self.assertEqual(run_gate.route_evidence([empty], cold=False), {"r1"})
+
     def test_a_declined_batch_page_does_not_count_as_using_the_browser(self):
         batch = {"how": "pages", "pages": [
             {"how": "called", "route_id": "r1", "ok": True, "browser": False},
