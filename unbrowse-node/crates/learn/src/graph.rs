@@ -1750,28 +1750,8 @@ pub fn made_per_call(trace: &Trace, name: &str) -> bool {
 /// `Script` field), and a header made anew on every call that is only ever recalled (`Unconfirmed`, with nothing that
 /// recomputes it). Each is `(step, place, why)`, the place as the x-ray writes one (`header:x-sig`).
 pub fn opaque_leaves(graph: &Graph, trace: &Trace) -> Vec<(usize, String, &'static str)> {
-    let place = |loc: &Loc| match loc {
-        Loc::Header(h) => format!("header:{}", h.to_ascii_lowercase()),
-        Loc::Query(k) => format!("query:{k}"),
-        Loc::Json(p) => format!("body:{p}"),
-        other => format!("{other:?}").to_ascii_lowercase(),
-    };
-    let mut out = Vec::new();
-    for (i, step) in graph.steps.iter().enumerate() {
-        for p in &step.page_producers {
-            if p.function.is_none() {
-                out.push((i, place(&p.loc), "only the page's own code makes it"));
-            }
-        }
-        for f in &step.fields {
-            match &f.class {
-                Class::Computed | Class::Script { .. } => out.push((i, place(&f.loc), "only the page's own code makes it")),
-                Class::Unconfirmed { .. } if matches!(&f.loc, Loc::Header(h) if made_per_call(trace, h)) => out.push((i, place(&f.loc), "made anew on every call, only ever recalled")),
-                _ => {}
-            }
-        }
-    }
-    out
+    // One reader of where a value comes from: the way the route's body makes it (`body::sources`).
+    crate::body::opaque_leaves(graph, trace)
 }
 
 /// The headers a route keeps as one value although the walk shows the page writing them anew on every call: a field of
