@@ -78,6 +78,31 @@ class TerminalTest(unittest.TestCase):
         lines = [json.loads(line) for line in (TMP / "shots/steps/steps.jsonl").read_text().splitlines()]
         self.assertTrue(any(line["program"] == "unbrowse-node" and line["command"] == "network" and line["picture"] for line in lines))
 
+    def test_draw_terminal_does_not_wait_for_a_hanging_chrome_after_png_lands(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            chrome = tmp / "hanging-chrome"
+            chrome.write_text(
+                "#!/bin/sh\n"
+                "for a in \"$@\"; do case $a in --screenshot=*) printf '\\211PNG\\r\\n\\032\\nfake\\000\\000\\000\\000IEND\\256B\\140\\202' > \"${a#--screenshot=}\" ;; esac; done\n"
+                "exec sleep 30\n"
+            )
+            chrome.chmod(chrome.stat().st_mode | stat.S_IEXEC)
+            target = tmp / "term.png"
+            old = qa_tools.ENV.get("QA_CHROME")
+            qa_tools.ENV["QA_CHROME"] = str(chrome)
+            try:
+                started = time.monotonic()
+                self.assertTrue(qa_tools.draw_terminal(target, "step 1", "output"))
+                elapsed = time.monotonic() - started
+            finally:
+                if old is None:
+                    qa_tools.ENV.pop("QA_CHROME", None)
+                else:
+                    qa_tools.ENV["QA_CHROME"] = old
+            self.assertLess(elapsed, 5.0, f"draw_terminal waited {elapsed:.1f}s for a hanging Chrome")
+            self.assertTrue(qa_tools.is_png(target, complete=True))
+
     def test_commands_that_print_a_key_or_reach_outside_are_refused(self):
         refused = [
             ("unbrowse-node", ["agent", "token", "1"]),
