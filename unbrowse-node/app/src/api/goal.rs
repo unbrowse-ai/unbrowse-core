@@ -67,7 +67,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         false => found,
     };
     // If the route's goal differs, look for a read of the requested page. Its reply must hold this goal's fields.
-    let reads = !unbrowse_learn::goal::asks_a_change(&goal);
+    let reads = !unbrowse_learn::goal::asks_a_change(&goal) && !unbrowse_learn::goal::opens_with_a_change(&goal);
     let try_page = found.is_empty() && !url.is_empty();
     let found = if try_page { page_routes(&routes, &goal, &url) } else { found };
     let reworded = try_page && !found.is_empty();
