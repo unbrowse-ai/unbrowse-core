@@ -155,20 +155,17 @@ jobs:
       - name: Tests, measured
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
-          # The ordinary suite and the directly launched Anvil tests must write to the same profile directory.
-          coverage_env=$(cargo llvm-cov show-env --sh)
-          eval "$coverage_env"
-          cargo llvm-cov clean --profraw-only
-          cargo test --workspace --locked --tests --no-fail-fast > "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::some node tests failed under coverage: see the log artifact"
+          cargo llvm-cov --workspace --locked --no-fail-fast --no-report > "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::some node tests failed under coverage: see the log artifact"
           # The primitive matrix's rows walk their page in the real browser built above, so plain `cargo test` skips
           # them (`#[ignore]`). Only the person row runs here: the other rows serve their pages on 127.0.0.1, which the
           # browser proxy refuses (learn's proxy::browser_may_reach), and the app's test build has no fixture allowance,
           # so they fail on staging too (UNB-208; run 44301275301 named them).
-          cargo test -p unbrowse-node-app --bin unbrowse-node --locked --no-fail-fast -- --ignored --test-threads=1 \
+          cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-fail-fast --no-report -- --ignored --test-threads=1 \
             primitives::tests::every_person_row_asks_the_owner_and_never_runs_headless >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::a primitive-matrix row failed under coverage: see the log artifact"
-          cargo test --locked -p unbrowse-node-app --bin unbrowse-node --no-fail-fast -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::the live view test failed under coverage"
+          cargo llvm-cov --locked -p unbrowse-node-app --bin unbrowse-node --no-fail-fast --no-report -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::the live view test failed under coverage"
           # Every test marked `needs Anvil`, each in its own OS process in parallel (they set the process's chain and
           # bind ephemeral ports via testchain::free_port; LLVM_PROFILE_FILE uses %p so profiles never collide).
+          eval "$(cargo llvm-cov show-env --export-prefix)"
           anvil_bin=$(cargo test -p unbrowse-node-app --bin unbrowse-node --locked --no-run --message-format=json \
             | python3 -I -c 'import json,sys; bins=[m["executable"] for l in sys.stdin if l.startswith("{") for m in [json.loads(l)] if m.get("reason")=="compiler-artifact" and m.get("executable") and m.get("profile",{}).get("test")]; print(bins[-1])')
           "$anvil_bin" --ignored --list 2>/dev/null \
@@ -186,11 +183,9 @@ jobs:
       # suite's reports are written above, so its profiles are cleared and the same build runs the suite again alone.
       - name: Behaviour suite, measured alone
         run: |
-          coverage_env=$(cargo llvm-cov show-env --sh)
-          eval "$coverage_env"
-          cargo llvm-cov clean --profraw-only
+          cargo llvm-cov clean --workspace --profraw-only
           set -- $(python3 -I -c 'import json; print(" ".join(json.load(open("../.github/behaviour.json"))["tests"]))')
-          cargo test -p unbrowse-node-app --bin unbrowse-node --locked --no-fail-fast -- --exact "$@" \
+          cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-fail-fast --no-report -- --exact "$@" \
             > "$RUNNER_TEMP/cov/behaviour.log" 2>&1 || echo "::warning::a behaviour test failed under coverage: see behaviour.log"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/behaviour.lcov"
           grep -E '^test result:' "$RUNNER_TEMP/cov/behaviour.log" | tee "$RUNNER_TEMP/cov/behaviour.tests"
