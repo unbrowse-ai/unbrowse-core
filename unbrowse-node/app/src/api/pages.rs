@@ -375,6 +375,7 @@ const NOTE_ROOM: usize = 900;
 /// room it leaves goes to the bigger ones, each cut to the same size (its lists to their first records, its texts to
 /// their start). A page cut here says so in its `truncated`, with what was kept of how much and how to get the rest:
 /// asked for alone, a page carries up to `run::REPLY_BUDGET`.
+#[cfg(test)]
 pub(super) fn fit_pages(reply: &mut Value, named: &[String]) {
     let n = reply["pages"].as_array().map(Vec::len).unwrap_or(0);
     let per = vec![named.to_vec(); n];
