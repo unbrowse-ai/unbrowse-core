@@ -45,6 +45,19 @@ fn a_route_an_agent_is_shown_carries_no_body() {
     assert_eq!(shown, route_json(&route));
 }
 
+#[test]
+fn a_batched_learn_reports_browser_use_before_a_browserless_call() {
+    let route = route("items", "shop.example", "list the items", &[]);
+    let url = "https://shop.example/items";
+    let call = json!({ "ok": true, "route_id": "items", "browser": false, "data": [1] });
+    for walked in [true, false] {
+        let learned = goal::learned_goal_reply(&route, "the rule", call.clone(), walked);
+        let page = page_answer(url, std::time::Duration::ZERO, Ok(learned));
+        assert_eq!(page["browser"], walked);
+        assert_eq!(page["route_id"], "items");
+    }
+}
+
 /// The owner's window is told what a picture is by what it is: a PNG (what a window off a Mac draws) as a PNG.
 #[test]
 fn a_picture_is_served_as_what_it_is() {

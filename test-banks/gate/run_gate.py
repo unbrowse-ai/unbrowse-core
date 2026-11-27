@@ -464,7 +464,9 @@ def judge_evidence(trace):
     if route_read is not None:
         # Keep the browser reads' share of the old joint reserve when the route can be preserved alongside it.
         browser_share = shared_reserve * len(reads) // (len(reads) + 1)
-        reserve = min(remaining, max(remaining * 4 // 5, browser_share))
+        # Allow a short excerpt from other replies, including a close that reports the saved route.
+        other_room = min(remaining // 5, sum(min(len(replies[i]), 128) for i in other))
+        reserve = min(remaining - other_room, max(remaining * 4 // 5, browser_share))
     reserve = max(reserve, remaining - sum(len(replies[i]) for i in other))
     for position, i in enumerate(reads):
         share = reserve // (len(reads) - position)

@@ -618,6 +618,28 @@ class JudgeEvidence(unittest.TestCase):
         self.assertIn("Route answer", evidence)
         self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
 
+    def test_browser_reads_leave_room_for_the_reply_that_saved_the_route(self):
+        actions = []
+        for _ in range(12):
+            step = call("unbrowse_browse", "a" * 300)
+            step["input"] = {"do": ["click", "a"]}
+            actions.append(step)
+        reads = []
+        for action in ("snapshot", "eval", "get"):
+            for _ in range(2):
+                read = call("unbrowse_browse", "b" * 7970)
+                read["input"] = {"do": [action]}
+                reads.append(read)
+        route = call("unbrowse_do", json.dumps({"how": "called", "result": {
+            "ok": True, "data": "c" * 5000 + "Route answer" + "d" * 2900,
+        }}))
+        closed = call("unbrowse_browse", "Saved route: retained-on-close")
+        closed["input"] = {"do": ["close"]}
+        evidence = run_gate.judge_evidence([*actions, *reads, route, closed])
+        self.assertIn("Saved route: retained-on-close", evidence)
+        self.assertIn("Route answer", evidence)
+        self.assertLessEqual(len(evidence), run_gate.JUDGE_TRACE_LIMIT)
+
     def test_browser_read_keeps_the_record_before_later_inspection(self):
         trace = [call("unbrowse_browse", "earlier browser result " * 180) for _ in range(20)]
         read = call("unbrowse_browse", "leading page text " * 75 + "Actual departure 9:56 PM" + " later rows" * 180)

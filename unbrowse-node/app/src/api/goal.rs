@@ -264,7 +264,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             };
             match answered {
                 Ok(r) => {
-                    let mut reply = json!({ "how": "learned", "picked_by": "the browser, for this value", "route": route_json(&standing), "result": records_for_ask(r, &standing, &ask, &body.fields, whole) });
+                    let result = records_for_ask(r, &standing, &ask, &body.fields, whole);
+                    let mut reply = learned_goal_reply(&standing, BY_THE_WALK, result, true);
                     reply["route"]["verdict"] = json!(confirmation.verdict.word());
                     reply["route"]["why"] = json!(confirmation.verdict.why());
                     if standing.id != route.id {
@@ -565,7 +566,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             for old in superseded(&routes, &goal, &url, &route, &companions) {
                 let _ = store::retire_route_for(&old.id, &route.id);
             }
-            let mut reply = json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) });
+            let result = own_records(r, &subject, &body.fields);
+            let mut reply = learned_goal_reply(&route, by, result, walked.is_some());
             if !companions.is_empty() {
                 reply["learned_routes"] = json!(companions);
             }
@@ -633,6 +635,14 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         reply["payment_refused"] = u;
     }
     Ok(reply)
+}
+
+pub(super) fn learned_goal_reply(route: &store::Route, by: &str, mut result: Value, walked: bool) -> Value {
+    // A successful walk can teach the route that answers in a later, browserless call.
+    if walked {
+        result["browser"] = json!(true);
+    }
+    json!({ "how": "learned", "picked_by": by, "route": route_json(route), "result": result })
 }
 
 /// What a page that wasn't answered by loading it came to, and the call to make next: the page itself, open in the
