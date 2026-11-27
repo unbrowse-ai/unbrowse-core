@@ -1,20 +1,25 @@
-//! The vault (PRD US-011, US-012, FR-14, FR-18c): logins kept on this machine. A stored password lives in the
-//! Keychain; a derived one is computed from the vault key, the site and a counter and never stored. `vault.json`
+//! The vault (PRD US-011, US-012, FR-14, FR-18c): logins kept on this machine. A stored password is sealed under the
+//! vault key (below); a derived one is computed from the vault key, the site, the account and a counter and never stored. `vault.json`
 //! is the index (site, account, kind, counter) and holds no secret. Agents only ever get a reference.
 //!
 //! A reference is `vault:<site>:<account>`. An agent fills one into a page through the node's browser
 //! (`fill @e3 vault:github.com:me`), and the node types the password itself, only into a page of the login's own
 //! site; the walk record says the reference, never the password. A route learned from that typing keeps the
 //! reference as its secret input, so every later call signs in again from the vault. `vault:new:<site>:<account>`
-//! makes a login on the spot with a derived password, for signing up.
+//! makes a login on the spot with a derived password, for signing up. `vault:ask:<site>:<account>` is a login for an
+//! account that already exists: one the vault holds fills as `vault:<site>:<account>`, and one it doesn't is asked of
+//! the owner, who types it into the Unbrowse window, never into the agent's conversation (`vault.ask-owner`).
 //!
 //! A login can keep the key for its site's one-time codes too (two-step sign-in). `vault:code:<site>:<account>` names
 //! the code: the node makes it from the key when it types it, so an agent gets past both steps holding neither the
 //! key nor a code. A code an agent could read is one it could be talked into handing over.
 //!
-//! Secrets are kept beside the root key ([`Keep`]): in the system's keystore when the root key is there, or sealed
-//! under the root key in `vault.sealed.json` when the node keeps its root key in a file (a dev build, or a Linux
-//! machine with no desktop session and so no Secret Service). A headless node can then import and use logins too.
+//! Secrets are sealed under the vault key the root key derives ([`Keep`], `vault.unlock-once`): the system's keystore
+//! holds the root key alone, read once a run, so the vault opens with it and never asks the owner again for a secret.
+//! A node whose root key is in a file (a dev build, or a Linux machine with no desktop session) seals them in
+//! `vault.sealed.json`; one whose root key is in the system's keystore, in `vault.sealed.keychain.json`, since a dev
+//! build and a release build share this folder but not a root key. The vault never reads a keystore item: a secret an
+//! older build kept as a keystore item of its own isn't read, and its login is imported again to be used.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,6 +30,7 @@ use unbrowse_core::{KeyStore, RootKey, Sealer};
 
 use crate::sync::Locked;
 use crate::store::{self, Activity};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Login {
@@ -38,6 +44,22 @@ pub struct Login {
     /// Whether the Keychain holds a one-time code key for this login.
     #[serde(default)]
     pub code: bool,
+    /// How a derived password is made: 0 from the site and counter (logins made before 1), 1 from the site, the
+    /// account and the counter (`RootKey::account_password`). A login keeps the one it was made with, so its password
+    /// never changes under it.
+    #[serde(default)]
+    pub derivation: u8,
+}
+
+/// How every derived login made from now on is derived: with its account (`Login::derivation`).
+const DERIVATION: u8 = 1;
+
+/// The derived password for `account` on `site` at `counter`, made as `derivation` says.
+fn derived(root: &RootKey, site: &str, account: &str, counter: u32, derivation: u8) -> zeroize::Zeroizing<String> {
+    match derivation {
+        0 => root.password(site, counter, 20),
+        _ => root.account_password(site, account, counter, 20),
+    }
 }
 
 fn path() -> std::path::PathBuf {
@@ -48,30 +70,16 @@ pub fn list() -> Vec<Login> {
     store::read_json(&path(), &unbrowse_files::VAULT)
 }
 
-fn service(dev: bool) -> &'static str {
-    if dev { "network.unbrowse.node.dev.vault" } else { "network.unbrowse.node.vault" }
-}
-
-fn entry(dev: bool, site: &str, account: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(service(dev), &format!("{site}|{account}")).map_err(|e| e.to_string())
-}
-
-/// Where a login's one-time code key is kept: a Keychain item of its own, apart from the password.
-fn code_entry(dev: bool, site: &str, account: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(&format!("{}.code", service(dev)), &format!("{site}|{account}")).map_err(|e| e.to_string())
-}
-
-/// Where a payment card is kept: a Keychain item of its own, named by the card's label.
-fn card_entry(dev: bool, label: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(&format!("{}.card", service(dev)), label).map_err(|e| e.to_string())
-}
-
 /// Which secret: a login's password, the key its one-time codes are made from, or a payment card.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Slot {
     Password,
     Code,
     Card,
+    /// A site's sign-in as the node sends it with no browser (`setups::natively`): the requests the walk that signed in
+    /// with this login made, the account they name and the page's own words with them. Bound to its login, opened only
+    /// by the node's own call path, never listed, shown or shared.
+    SignIn,
 }
 
 impl Slot {
@@ -80,122 +88,94 @@ impl Slot {
             Slot::Password => "password",
             Slot::Code => "code",
             Slot::Card => "card",
+            Slot::SignIn => "sign-in",
         }
     }
 }
 
-/// Where the vault keeps a login's secrets: beside the root key. A node whose root key is in the system's keystore
-/// keeps each secret there as an item of its own; a node that keeps its root key in a file (a dev build, or a Linux
-/// machine with no desktop session) seals each one under that key in `vault.sealed.json`, bound to its login, so the
-/// file holds no secret in the clear and a record moved onto another login doesn't open. Reading looks in the sealed
-/// file first and then the keystore, so a login kept before still reads.
+/// Where the vault keeps a login's secrets: sealed under the vault key the root key derives, each bound to its login,
+/// so the file holds no secret in the clear and a record moved onto another login doesn't open (`vault.unlock-once`).
+/// Nothing here reads or writes the system's keystore: the root key, read once a run, is all the vault needs.
 pub struct Keep {
-    dev: bool,
-    sealed: Option<(Sealer, PathBuf)>,
+    sealer: Sealer,
+    file: PathBuf,
 }
 
 impl Keep {
-    /// Secrets in the system's keystore: the Keychain, Windows' Credential Manager or the Secret Service.
-    pub fn keychain(dev: bool) -> Keep {
-        Keep { dev, sealed: None }
-    }
-
     /// Secrets sealed under the root key in `dir`, for a node that keeps its root key in a file.
-    pub fn sealed(dev: bool, keys: &dyn KeyStore, dir: &Path) -> Result<Keep, String> {
+    pub fn sealed(keys: &dyn KeyStore, dir: &Path) -> Result<Keep, String> {
+        Self::sealed_in(keys, sealed_file(dir, false))
+    }
+
+    /// Secrets sealed under the root key in `dir`, for a node that keeps its root key in the system's keystore.
+    pub fn sealed_beside_keystore(keys: &dyn KeyStore, dir: &Path) -> Result<Keep, String> {
+        Self::sealed_in(keys, sealed_file(dir, true))
+    }
+
+    fn sealed_in(keys: &dyn KeyStore, file: PathBuf) -> Result<Keep, String> {
         let root = RootKey::load(keys).map_err(|e| format!("the vault seals its secrets under this node's key, and it doesn't read ({e}): start the node once first"))?;
-        Ok(Keep { dev, sealed: Some((Sealer::from_root(&root, "vault"), dir.to_path_buf())) })
+        Ok(Keep { sealer: Sealer::from_root(&root, "vault"), file })
     }
 
-    /// Whether secrets are sealed in a file rather than kept in the system's keystore.
+    /// Whether secrets are sealed in a file: always, since `vault.unlock-once`; what the shell says of where a secret
+    /// went.
     pub fn is_sealed(&self) -> bool {
-        self.sealed.is_some()
-    }
-
-    fn keystore(&self, slot: Slot, site: &str, account: &str) -> Result<keyring::Entry, String> {
-        match slot {
-            Slot::Password => entry(self.dev, site, account),
-            Slot::Code => code_entry(self.dev, site, account),
-            Slot::Card => card_entry(self.dev, account),
-        }
-    }
-
-    /// The same item under the other build's name: dev and release builds share `vault.json` but name their Keychain
-    /// items apart.
-    fn other_build(&self, slot: Slot, site: &str, account: &str) -> Result<keyring::Entry, String> {
-        match slot {
-            Slot::Password => entry(!self.dev, site, account),
-            Slot::Code => code_entry(!self.dev, site, account),
-            Slot::Card => card_entry(!self.dev, account),
-        }
+        true
     }
 
     fn put(&self, slot: Slot, site: &str, account: &str, secret: &str) -> Result<(), String> {
-        let Some((sealer, dir)) = &self.sealed else {
-            return self.keystore(slot, site, account)?.set_password(secret).map_err(|e| e.to_string());
-        };
         let name = sealed_name(slot, site, account);
-        let sealed = sealer.seal(sealed_about(&name).as_bytes(), secret.as_bytes()).map_err(|e| e.to_string())?;
-        let _held = store::hold_file(&sealed_file(dir))?;
-        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED);
+        let sealed = self.sealer.seal(sealed_about(&name).as_bytes(), secret.as_bytes()).map_err(|e| e.to_string())?;
+        let _held = store::hold_file(&self.file)?;
+        let mut all: BTreeMap<String, String> = store::read_json(&self.file, &unbrowse_files::VAULT_SEALED);
         all.insert(name, base64::engine::general_purpose::STANDARD.encode(sealed));
-        store::write_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED, &all)
+        store::write_json(&self.file, &unbrowse_files::VAULT_SEALED, &all)
     }
 
-    fn get(&self, slot: Slot, site: &str, account: &str) -> Result<String, String> {
-        self.find(slot, site, account)?.ok_or_else(|| keyring::Error::NoEntry.to_string())
+    /// The secret as the vault holds it: wiped from memory when dropped (as every secret `get`, `secret_for` and
+    /// `reveal` hand out is), so a copy is plain only where it is about to leave the node.
+    fn get(&self, slot: Slot, site: &str, account: &str) -> Result<Zeroizing<String>, String> {
+        self.find(slot, site, account)?
+            .ok_or_else(|| format!("the vault holds no {} for {account} on {site}: one an older build kept in the system's keystore isn't read, so import the login again", slot.label()))
     }
 
     /// The secret, `None` when there is none: what `get` can't say, which is the difference between nothing kept and
     /// something kept that didn't read.
-    fn find(&self, slot: Slot, site: &str, account: &str) -> Result<Option<String>, String> {
-        if let Some((sealer, dir)) = &self.sealed {
-            let name = sealed_name(slot, site, account);
-            if let Some(b64) = store::read_json::<BTreeMap<String, String>>(&sealed_file(dir), &unbrowse_files::VAULT_SEALED).get(&name) {
-                let damaged = || format!("the vault's {} for {account} on {site} is damaged", slot.label());
-                let sealed = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| damaged())?;
-                let plain = sealer.open(sealed_about(&name).as_bytes(), &sealed).map_err(|_| damaged())?;
-                return String::from_utf8(plain.to_vec()).map(Some).map_err(|_| damaged());
-            }
-        }
-        match self.keystore(slot, site, account)?.get_password() {
-            Err(keyring::Error::NoEntry) => {
-                // A login imported by the other build is listed here with its secret under that build's name: read it there.
-                let secret = match self.other_build(slot, site, account)?.get_password() {
-                    Ok(secret) => secret,
-                    Err(keyring::Error::NoEntry) => return Ok(None),
-                    Err(e) => return Err(e.to_string()),
-                };
-                // Kept where this build keeps its own from now on: macOS asks the owner each time a binary it hasn't
-                // seen (a rebuilt node) reads another program's Keychain item, so it should ask once, not every build.
-                let _ = self.put(slot, site, account, &secret);
-                Ok(Some(secret))
-            }
-            got => got.map(Some).map_err(|e| e.to_string()),
-        }
+    fn find(&self, slot: Slot, site: &str, account: &str) -> Result<Option<Zeroizing<String>>, String> {
+        let name = sealed_name(slot, site, account);
+        let Some(b64) = store::read_json::<BTreeMap<String, String>>(&self.file, &unbrowse_files::VAULT_SEALED).get(&name).cloned() else {
+            return Ok(None);
+        };
+        let damaged = || format!("the vault's {} for {account} on {site} is damaged", slot.label());
+        let sealed = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| damaged())?;
+        let plain = self.sealer.open(sealed_about(&name).as_bytes(), &sealed).map_err(|_| damaged())?;
+        String::from_utf8(plain.to_vec()).map(|p| Some(Zeroizing::new(p))).map_err(|_| damaged())
     }
 
     fn delete(&self, slot: Slot, site: &str, account: &str) {
-        if let Some((_, dir)) = &self.sealed {
-            let _held = store::hold_file(&sealed_file(dir));
-            let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED);
+        // Rewritten only under its lock: the file holds every login's secret, and a rewrite without it could drop one
+        // another process sealed meanwhile. Without the lock the secret is left: the index no longer names the login,
+        // so it opens nothing, and it is written over if the login comes back.
+        if let Ok(_held) = store::hold_file(&self.file) {
+            let mut all: BTreeMap<String, String> = store::read_json(&self.file, &unbrowse_files::VAULT_SEALED);
             if all.remove(&sealed_name(slot, site, account)).is_some() {
-                let _ = store::write_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED, &all);
+                let _ = store::write_json(&self.file, &unbrowse_files::VAULT_SEALED, &all);
             }
         }
-        let _ = self.keystore(slot, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
-        // `get` reads the other build's item too, so one left there would come back as this login's secret.
-        let _ = self.other_build(slot, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
     }
 }
 
-fn sealed_file(dir: &Path) -> PathBuf {
-    dir.join("vault.sealed.json")
+/// The file a node seals its secrets into: one per place its root key is kept, since a dev build (its root key in a
+/// file) and a release build (in the system's keystore) share this folder but not a root key.
+fn sealed_file(dir: &Path, root_in_keystore: bool) -> PathBuf {
+    dir.join(if root_in_keystore { "vault.sealed.keychain.json" } else { "vault.sealed.json" })
 }
 
-/// How many secrets are sealed under the root key in this home: none where the system's keystore keeps them.
-pub fn sealed_count() -> usize {
-    store::read_json::<BTreeMap<String, String>>(&sealed_file(&store::home()), &unbrowse_files::VAULT_SEALED).len()
+/// How many secrets are sealed under this node's root key in this home.
+pub fn sealed_count(root_in_keystore: bool) -> usize {
+    store::read_json::<BTreeMap<String, String>>(&sealed_file(&store::home(), root_in_keystore), &unbrowse_files::VAULT_SEALED).len()
 }
+
 
 /// A sealed secret's name in `vault.sealed.json`: which secret, of which login.
 fn sealed_name(slot: Slot, site: &str, account: &str) -> String {
@@ -215,9 +195,10 @@ fn clean_site(site: &str) -> Result<String, String> {
     Ok(s)
 }
 
-/// The counter `site`'s next derived password takes: one past any its derived logins have reached. A derived password
-/// comes from the site and the counter alone, and changing that would change every password the owner has, so two
-/// accounts on a site are told apart here, by never sharing a counter.
+/// The counter `site`'s next derived password takes: one past any its derived logins have reached. A login made since
+/// the account went into the derivation (`DERIVATION`) is its account's own whatever its counter; one made before is
+/// derived from the site and counter alone, so it is told apart from the site's other logins here, by never sharing a
+/// counter with them.
 fn next_counter(all: &[Login], site: &str) -> u32 {
     all.iter().filter(|l| l.site == site && l.kind == "derived").map(|l| l.counter + 1).max().unwrap_or(0)
 }
@@ -242,7 +223,7 @@ pub fn add(keep: &Keep, site: &str, account: &str, kind: &str, password: Option<
         _ => return Err("a login is derived or stored".into()),
     }
     let counter = if kind == "derived" { next_counter(&all, &site) } else { 0 };
-    let login = Login { site: site.clone(), account, kind: kind.to_string(), counter, created: store::now(), code: false };
+    let login = Login { site: site.clone(), account, kind: kind.to_string(), counter, created: store::now(), code: false, derivation: DERIVATION };
     all.push(login.clone());
     store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
     store::log_activity(&Activity {
@@ -272,7 +253,33 @@ pub fn remove(keep: &Keep, site: &str, account: &str) -> Result<(), String> {
     store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
     keep.delete(Slot::Password, site, account);
     keep.delete(Slot::Code, site, account);
+    keep.delete(Slot::SignIn, site, account);
     Ok(())
+}
+
+/// Keeps `request`, the sign-in the walk made with the login `r` names (its requests as a graph, written as JSON),
+/// sealed beside the login's password and bound to it: the vault is the one place it is kept. A sign-in names the
+/// account and carries what the site's page handed the walk with it, so it is the owner's as the password is, and like
+/// the password it is opened only where the node sends it itself (`setups::natively`): no agent tool lists, reads or
+/// shares it. Only a login the vault holds keeps one, and removing the login removes it.
+pub fn keep_sign_in(keep: &Keep, r: &Ref, request: &str) -> Result<(), String> {
+    if r.new || r.code || !list().iter().any(|l| l.site == r.site && l.account == r.account) {
+        return Err(format!("{} isn't a login the vault holds, so it keeps no sign-in for it", r.name()));
+    }
+    keep.put(Slot::SignIn, &r.site, &r.account, request)
+}
+
+/// The sign-in kept for the login `r` names ([`keep_sign_in`]), `None` when there is none.
+pub fn sign_in(keep: &Keep, r: &Ref) -> Result<Option<Zeroizing<String>>, String> {
+    if !list().iter().any(|l| l.site == r.site && l.account == r.account) {
+        return Ok(None);
+    }
+    keep.find(Slot::SignIn, &r.site, &r.account)
+}
+
+/// Lets go of the sign-in kept for the login `r` names; the login stays.
+pub fn forget_sign_in(keep: &Keep, r: &Ref) {
+    keep.delete(Slot::SignIn, &r.site, &r.account);
 }
 
 /// Keeps the one-time code key for a login: the `otpauth://` address or the secret the site showed when two-step
@@ -302,11 +309,11 @@ pub fn set_code(keep: &Keep, site: &str, account: &str, key: &str, who: &str) ->
 }
 
 /// The password, for the owner who asked to see it. Never sent to an agent.
-pub fn reveal(keep: &Keep, keys: &dyn KeyStore, site: &str, account: &str) -> Result<String, String> {
+pub fn reveal(keep: &Keep, keys: &dyn KeyStore, site: &str, account: &str) -> Result<Zeroizing<String>, String> {
     let l = list().into_iter().find(|l| l.site == site && l.account == account).ok_or("no such login")?;
     if l.kind == "derived" {
         let root = RootKey::load(keys).map_err(|e| e.to_string())?;
-        return Ok(root.password(&l.site, l.counter, 20).to_string());
+        return Ok(derived(&root, &l.site, &l.account, l.counter, l.derivation));
     }
     keep.get(Slot::Password, site, account)
 }
@@ -328,9 +335,10 @@ pub fn rotate(site: &str, account: &str) -> Result<Login, String> {
 
 // ---- limits on card payments ----
 
-/// What the owner lets agents pay with a card on one site without asking them (spec §103). Cards are the one payment the
-/// node asks about, and it asks only for what is more than expected: past a limit, past the day's total, or with no
-/// amount stated. With no limit set it asks every time. The amounts are in whatever currency the site charges.
+/// A limit the owner saved for a card on one site (spec §103). It authorises nothing: the node can't bind an amount and a
+/// currency to what a page or a route charges, so every card fill and every card route call asks the owner whatever the
+/// limit says (`api/browse.rs` `approve_checkout`, `api/call.rs` `approve_route_payment`). The amounts are in whatever
+/// currency the site charges.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CardLimit {
     pub card: String,
@@ -375,15 +383,20 @@ pub fn card_limits(keep: &Keep) -> Vec<CardLimit> {
     read_limits(keep).into_iter().map(|l| if l.day == day { l } else { CardLimit { day, spent: 0.0, ..l } }).collect()
 }
 
-/// Sets what `card` may pay on `site` without asking; a `per_payment` of zero takes the limit away, so every payment asks
-/// again. Only the owner sets one: it lets agents spend without asking, so it waits on their yes as a higher cap does
-/// (`commands::asks_the_owner`).
+/// The site a card limit asked for `site` is kept under: its registrable domain, as the owner is shown it before it is
+/// saved (`commands::asks_the_owner`), so what they approve is what is kept.
+pub fn limit_site(site: &str) -> Result<String, String> {
+    Ok(unbrowse_learn::identity::site_of(&clean_site(site)?))
+}
+
+/// Stores a limit for `card` on `site`; a `per_payment` of zero takes it away. Only the owner sets one. Card use still
+/// requires owner approval while the node cannot bind checkout amounts and currency to outgoing charges.
 pub fn set_card_limit(keep: &Keep, card: &str, site: &str, per_payment: f64, per_day: f64, who: &str) -> Result<Option<CardLimit>, String> {
     let card = clean_label(card)?;
     if !cards().iter().any(|c| c.label == card) {
         return Err(format!("no card named {card} in the vault"));
     }
-    let site = unbrowse_learn::identity::site_of(&clean_site(site)?);
+    let site = limit_site(site)?;
     if !per_payment.is_finite() || !per_day.is_finite() || per_payment < 0.0 || per_day < 0.0 {
         return Err("a limit is an amount of zero or more".into());
     }
@@ -405,8 +418,8 @@ pub fn set_card_limit(keep: &Keep, card: &str, site: &str, per_payment: f64, per
     all.extend(set.clone());
     write_limits(keep, &all)?;
     let what = match &set {
-        Some(l) => format!("Agents may pay up to {} a payment and {} a day with {card} on {site} without asking", l.per_payment, l.per_day),
-        None => format!("Every payment with {card} on {site} asks again"),
+        Some(l) => format!("Saved per-payment {} and per-day {} limits for {card} on {site}; card use still asks while charge amounts are unbound", l.per_payment, l.per_day),
+        None => format!("Removed the stored limit for {card} on {site}"),
     };
     store::log_activity(&Activity { at: store::now(), who: who.into(), site, what, kind: "vault".into(), result: "done".into(), ms: None, unb: None, tx: None, note: None });
     Ok(set)
@@ -414,6 +427,7 @@ pub fn set_card_limit(keep: &Keep, card: &str, site: &str, per_payment: f64, per
 
 /// Whether a payment of `amount` fits `limit` on `day`. `Ok` needs no asking. `Err(Some(why))` is more than expected, and
 /// says why to the owner; `Err(None)` is a payment with no limit set, which simply asks.
+#[cfg(test)]
 fn fits(limit: Option<&CardLimit>, amount: Option<f64>, day: u64) -> Result<(), Option<String>> {
     let Some(l) = limit else { return Err(None) };
     let Some(amount) = amount.filter(|a| a.is_finite() && *a > 0.0) else {
@@ -432,6 +446,7 @@ fn fits(limit: Option<&CardLimit>, amount: Option<f64>, day: u64) -> Result<(), 
 /// Takes a payment from `card`'s limit on `site`: `Ok` when it fits, and it is counted against the day. Otherwise the
 /// owner is asked, and `Err` says why when there is a reason to give (`fits`). A limit that can't be saved asks too, so
 /// nothing goes out uncounted.
+#[cfg(test)]
 pub fn take_from_limit(keep: &Keep, card: &str, site: &str, amount: Option<f64>, now: u64) -> Result<(), Option<String>> {
     let day = now / 86_400;
     let _held = LIMITS_HELD.locked();
@@ -513,7 +528,8 @@ pub fn add_card(keep: &Keep, label: &str, card: &unbrowse_core::Card, codes: boo
     Ok(info)
 }
 
-pub fn remove_card(keep: &Keep, label: &str) -> Result<(), String> {
+/// Removes the card `label`, with its limits. Only the owner removes one, and they are asked first (`commands::asks_the_owner`).
+pub fn remove_card(keep: &Keep, label: &str, who: &str) -> Result<(), String> {
     // A card added later under this label is another card: it starts with no limit.
     {
         let _held = LIMITS_HELD.locked();
@@ -532,6 +548,18 @@ pub fn remove_card(keep: &Keep, label: &str) -> Result<(), String> {
     // The index first, as `remove` does.
     store::write_json(&cards_path(), &unbrowse_files::CARDS, &all)?;
     keep.delete(Slot::Card, CARDS, label);
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: who.into(),
+        site: String::new(),
+        what: format!("Removed the card {label}"),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
     Ok(())
 }
 
@@ -545,7 +573,7 @@ pub fn forget_security_codes(keep: &Keep) -> Vec<String> {
     let mut all = cards();
     let (mut forgot, mut changed) = (Vec::new(), false);
     for c in all.iter_mut() {
-        let Ok(json) = keep.get(Slot::Card, CARDS, &c.label).map(zeroize::Zeroizing::new) else { continue };
+        let Ok(json) = keep.get(Slot::Card, CARDS, &c.label) else { continue };
         let Ok(mut card) = serde_json::from_str::<unbrowse_core::Card>(&json).map(zeroize::Zeroizing::new) else { continue };
         if card.has_code() {
             zeroize::Zeroize::zeroize(&mut card.cvv);
@@ -694,7 +722,7 @@ pub fn card_value(keep: &Keep, r: &CardRef, codes: bool) -> Result<zeroize::Zero
     if r.field == unbrowse_core::CardField::Cvv && !codes {
         return Err(NO_SECURITY_CODE.into());
     }
-    let json = zeroize::Zeroizing::new(keep.get(Slot::Card, CARDS, &r.label).map_err(|e| format!("the card {} didn't read from the vault: {e}", r.label))?);
+    let json = keep.get(Slot::Card, CARDS, &r.label).map_err(|e| format!("the card {} didn't read from the vault: {e}", r.label))?;
     let card = zeroize::Zeroizing::new(serde_json::from_str::<unbrowse_core::Card>(&json).map_err(|_| format!("the vault's card {} is damaged", r.label))?);
     card.field(r.field).ok_or_else(|| format!("the card {} is kept without its security code: ask_owner, and the owner types it on the page themselves", r.label))
 }
@@ -742,7 +770,8 @@ impl Ref {
     /// [`fits_page`](Ref::fits_page) at fill time, where the page's full origin is known.
     pub fn fits(&self, host: &str) -> bool {
         let site = unbrowse_learn::identity::site_of(&self.site);
-        !site.is_empty() && unbrowse_learn::identity::site_of(host) == site
+        let there = unbrowse_learn::identity::site_of(host);
+        !site.is_empty() && (there == site || official_twins(&site, &there))
     }
 
     /// The port a port-scoped reference names (`example.org:2083` -> 2083), if any.
@@ -761,28 +790,125 @@ impl Ref {
     }
 }
 
+/// Sites one owner runs as one, a login of any of which the others take: a company's regional twins and its sign-in
+/// domain. Written by hand from what each publishes, never guessed from a shared name: a domain that only looks like
+/// one of these (`amazon.xyz`) is another site, and so is every site not listed.
+const OFFICIAL_SITES: &[&[&str]] = &[
+    &["amazon.com", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.it", "amazon.es", "amazon.ca", "amazon.co.jp", "amazon.com.au", "amazon.in", "amazon.sg"],
+    &["google.com", "youtube.com"],
+    &["microsoft.com", "live.com", "office.com", "microsoftonline.com"],
+    &["apple.com", "icloud.com"],
+];
+
+/// Whether sites `a` and `b` (registrable domains) are two of one official set.
+fn official_twins(a: &str, b: &str) -> bool {
+    OFFICIAL_SITES.iter().any(|set| set.contains(&a) && set.contains(&b))
+}
+
+/// The login a `vault:ask:<site>:<account>` reference names: one the agent fills as it would `vault:<site>:<account>`,
+/// and that the owner is asked to add, in their window, when the vault doesn't hold it. Never a new login or a code.
+pub fn ask_ref(s: &str) -> Option<Ref> {
+    let rest = s.trim().strip_prefix("vault:ask:")?;
+    Ref::parse(&format!("vault:{rest}")).filter(|r| !r.new && !r.code)
+}
+
 /// The secret `r` names, for the node to type or send itself: the login's password, or its one-time code as of now.
 /// A `vault:new:` login that isn't in the vault yet gets its derived password here, and is kept by [`keep_new`] once
 /// that password went in.
-pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<String, String> {
+pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Zeroizing<String>, String> {
     if r.code {
         let l = list().into_iter().find(|l| l.site == r.site && l.account == r.account && l.code);
         l.ok_or(format!("{} has no one-time code key in the vault: the owner adds it in the Unbrowse app (Vault)", r.name()))?;
         let key = keep.get(Slot::Code, &r.site, &r.account)?;
         let key = unbrowse_core::CodeKey::parse(&key).ok_or("the kept one-time code key no longer reads")?;
-        return Ok(key.now().to_string());
+        return Ok(Zeroizing::new(key.now().to_string()));
     }
-    if list().iter().any(|l| l.site == r.site && l.account == r.account) {
+    if let Some(l) = list().into_iter().find(|l| l.site == r.site && l.account == r.account) {
+        // A stored login whose secret the vault no longer holds (one an older build kept in the system's keystore) is
+        // given its password back from the login keychain when the keychain has it.
+        if l.kind != "derived" && keep.find(Slot::Password, &r.site, &r.account)?.is_none() {
+            if let Some(password) = from_login_keychain(keep, r, true)? {
+                return Ok(password);
+            }
+        }
         return reveal(keep, keys, &r.site, &r.account);
     }
     if !r.new {
-        return Err(format!("{} isn't in the vault: the owner adds it in the Unbrowse app (Vault)", r.name()));
+        return from_login_keychain(keep, r, false)?.ok_or_else(|| missing(r));
     }
     let root = RootKey::load(keys).map_err(|e| e.to_string())?;
-    Ok(root.password(&r.site, next_counter(&list(), &r.site), 20).to_string())
+    Ok(derived(&root, &r.site, &r.account, next_counter(&list(), &r.site), DERIVATION))
 }
 
-/// Keeps the login a `vault:new:` reference made, once its password was typed: a fill that failed leaves nothing.
+/// A password the vault doesn't hold, from the owner's login keychain (`keychain_logins`, `vault.from-login-keychain`),
+/// kept in the vault as it is used: sealed under the node's key before it goes anywhere, so the keychain is asked for
+/// each login once and every later use is the vault's. `listed`: the vault lists the login already and has lost its
+/// password (an older build kept it in the system's keystore), so only the password is sealed, under the login it has.
+/// `None` when the keychain lists no such login. Its callers have already held the login to its own site
+/// (`Ref::fits_page` for a page, `fill_inputs`' checks for a route).
+fn from_login_keychain(keep: &Keep, r: &Ref, listed: bool) -> Result<Option<Zeroizing<String>>, String> {
+    let Some(saved) = crate::keychain_logins::find(&r.site, &r.account) else { return Ok(None) };
+    let Some(password) = crate::keychain_logins::password(&saved)? else { return Ok(None) };
+    if password.is_empty() {
+        return Ok(None);
+    }
+    if !listed {
+        add(keep, &r.site, &r.account, "stored", Some(&password), "Login keychain")?;
+        return Ok(Some(password));
+    }
+    keep.put(Slot::Password, &r.site, &r.account, &password)?;
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "Login keychain".into(),
+        site: r.site.clone(),
+        what: "Gave a login back the password it had lost".into(),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(Some(password))
+}
+
+/// Takes `account` on `site` from the login keychain into the vault now, on the owner's word (`vault keychain take`),
+/// rather than on its first use.
+pub fn take_from_login_keychain(keep: &Keep, site: &str, account: &str) -> Result<Login, String> {
+    let r = Ref::parse(&format!("vault:{site}:{account}")).ok_or("enter the site's address and the account, like github.com me")?;
+    let listed = list().iter().any(|l| l.site == r.site && l.account == r.account);
+    if listed && keep.find(Slot::Password, &r.site, &r.account)?.is_some() {
+        return Err(format!("{} is already in the vault", r.name()));
+    }
+    from_login_keychain(keep, &r, listed)?.ok_or_else(|| format!("the login keychain lists no web login for {} on {}", r.account, r.site))?;
+    list().into_iter().find(|l| l.site == r.site && l.account == r.account).ok_or_else(|| "the login didn't stay in the vault".into())
+}
+
+/// The secret `r` names, when the vault holds one: `None` for a stored login whose secret isn't sealed here (one an
+/// older build kept in the system's keystore). What the node never has, it can't show an agent, so the mask every
+/// answer crosses passes it over rather than refusing the answer (`browse::know_vault`).
+pub fn held_secret(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Option<Zeroizing<String>>, String> {
+    match list().into_iter().find(|l| l.site == r.site && l.account == r.account) {
+        Some(l) if l.kind != "derived" && !r.code => keep.find(Slot::Password, &r.site, &r.account),
+        Some(_) => secret_for(keep, keys, r).map(Some),
+        // Nothing held: never the login keychain, which would ask the owner for a password only to hide it.
+        None => Ok(None),
+    }
+}
+
+/// What an agent is told when it names a login the vault doesn't hold: it can make one itself where it is signing up,
+/// and how, or ask the owner for one that already exists (`vault:ask:`), who types it in their window.
+fn missing(r: &Ref) -> String {
+    format!(
+        "{name} isn't in the vault. If the account already exists, fill the password box with vault:ask:{site}:{account} instead: the node asks the owner to type it in the Unbrowse window, keeps it in the vault and types it itself, and you never see it. To make this account new, on its sign-up page fill the password box with vault:new:{site}:{account}: the node makes the password, types it, and keeps the login once the site accepts the sign-up.",
+        name = r.name(),
+        site = r.site,
+        account = r.account
+    )
+}
+
+/// Keeps the login a `vault:new:` reference made, once the site accepted the sign-up (`browse::sign_ups_accepted`):
+/// a fill that failed, or a sign-up the site never accepted, leaves nothing.
 pub fn keep_new(keep: &Keep, r: &Ref, who: &str) -> Result<(), String> {
     if r.new && !list().iter().any(|l| l.site == r.site && l.account == r.account) {
         add(keep, &r.site, &r.account, "derived", None, who)?;
@@ -797,13 +923,16 @@ pub struct Filled {
     pub values: std::collections::HashMap<String, String>,
     /// (the secret, the reference that named it)
     pub secrets: Vec<(String, String)>,
+    /// The inputs whose values the vault filled in: whatever graph the call ends up sending, a heal's included, sends
+    /// them only to the route's own site (`RouteClient::with_held_inputs`).
+    pub held: Vec<String>,
 }
 
 impl Filled {
     /// Values a caller sent with nothing filled from the vault.
     #[cfg(test)]
     pub fn plain(values: std::collections::HashMap<String, String>) -> Self {
-        Filled { values, secrets: Vec::new() }
+        Filled { values, secrets: Vec::new(), held: Vec::new() }
     }
 }
 
@@ -905,6 +1034,7 @@ pub fn fill_inputs(
 ) -> Result<Filled, String> {
     let mut out = given.clone();
     let mut secrets = Vec::new();
+    let mut held = Vec::new();
     for (name, value) in given {
         if is_ref(value) && !route.inputs.iter().any(|i| &i.name == name) {
             return Err(format!("the route has no input {name} to fill a vault login or card into"));
@@ -920,9 +1050,19 @@ pub fn fill_inputs(
             let v = card_value(keep, &c, codes)?;
             secrets.push((v.to_string(), c.name()));
             out.insert(i.name.clone(), v.to_string());
+            held.push(i.name.clone());
             continue;
         }
         let Some(r) = Ref::parse(value) else { continue };
+        // Whether an input is a secret, and where it goes, is a route's own word. A route this node learned says what
+        // the owner's walk saw (a password typed into the site's own password field); one another node listed says
+        // what its contributor wrote, and could put a password in any field of the site, one it shows to others
+        // included. So a vault login fills only a route this node learned itself, as the node's own sign-in only ever
+        // runs one (`RouteClient::with_sign_in`); an agent signs in elsewhere on the page itself, where the node sees
+        // the field it fills.
+        if crate::share::egress(route) != unbrowse_learn::egress::Egress::Own {
+            return Err(format!("{} is a login from the vault, and this route came from another node: a login goes only into a route this node learned itself, where its own walk saw the password field. Sign in on the site's page (unbrowse_browse) instead", r.name()));
+        }
         if !i.secret {
             return Err(format!("{} isn't a secret input: a vault login goes only where the site checks it, never where it may show it", i.name));
         }
@@ -935,11 +1075,13 @@ pub fn fill_inputs(
         if let Some(to) = destinations(route, &i.name).into_iter().find(|to| !may_carry(&r, to)) {
             return Err(format!("{} is the login for {}, and this route sends {} to {to}: a login goes only to its own site, encrypted", r.name(), r.site, i.name));
         }
+        // Plain from here: the call sends it.
         let secret = secret_for(keep, keys, &r)?;
-        secrets.push((secret.clone(), r.name()));
-        out.insert(i.name.clone(), secret);
+        secrets.push((secret.to_string(), r.name()));
+        out.insert(i.name.clone(), secret.to_string());
+        held.push(i.name.clone());
     }
-    Ok(Filled { values: out, secrets })
+    Ok(Filled { values: out, secrets, held })
 }
 
 /// Why an import left a login out when the system's keystore wouldn't take its password. Over SSH a Mac's login
@@ -964,6 +1106,9 @@ pub struct Imported {
     pub codes: usize,
     /// Already in the vault, or in the file twice: the vault's own is kept.
     pub known: usize,
+    /// In the vault with no password it can read (an older build kept it in the system's keystore): the export's
+    /// password now fills it.
+    pub restored: usize,
     pub skipped: Vec<Skipped>,
 }
 
@@ -1011,21 +1156,25 @@ pub fn app_sites(text: &str, apps: Apps) -> Vec<(App, String)> {
 
 /// [`import`], keeping an app's login only under a site the owner confirmed for that app. Which site an app's logins
 /// go to is what websites say of themselves (`applinks.rs`): nothing asks the app, and a site can claim an app that
-/// isn't its own. So the owner is asked once (`ask`), shown each app and the site it would be filled on, before any
-/// is kept; a no imports the other logins and leaves the app logins out.
+/// isn't its own (an app's signing certificate is public, so any site can name it). So the owner is asked about each
+/// app on its own (`ask`), shown the app, the site it would be filled on and whether the export kept the app's
+/// certificate, before that app's logins are kept; a no leaves that app's logins out and keeps everything else.
 pub fn import_confirming_apps(keep: &Keep, text: &str, who: &str, apps: Apps, ask: &mut dyn FnMut(String) -> Result<(), String>) -> Result<Imported, String> {
     let found = app_sites(text, apps);
-    let allowed = if found.is_empty() {
-        Vec::new()
-    } else {
-        let list = found.iter().map(|(a, s)| format!("{} → {s}", a.package)).collect::<Vec<_>>().join("\n");
-        match ask(format!(
-            "The import holds logins saved in Android apps. Unbrowse would fill each app's login on the website that says it shares that app's logins:\n\n{list}\n\nCheck each website is that app's own. Allow these? A no imports the other logins and leaves these out."
-        )) {
-            Ok(()) => found,
-            Err(_) => Vec::new(),
-        }
-    };
+    let allowed: Vec<(App, String)> = found
+        .into_iter()
+        .filter(|(a, s)| {
+            let cert = match a.cert {
+                Some(_) => "The export kept the app's signing certificate, and the website names the same one. A certificate is public, so that alone doesn't prove the website is the app's.",
+                None => "The export kept no signing certificate for the app, so only its package name was matched.",
+            };
+            ask(format!(
+                "The import holds logins saved in the Android app {}. Unbrowse would fill them on {s}, the website that says it shares that app's logins.\n\n{cert}\n\nIs {s} that app's own website? A no leaves this app's logins out and imports the rest.",
+                a.package
+            ))
+            .is_ok()
+        })
+        .collect();
     import(keep, text, who, &mut |a: &App| allowed.iter().find(|(x, _)| x == a).map(|(_, s)| s.clone()))
 }
 
@@ -1235,8 +1384,16 @@ pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported
     let mut all = list();
     let mut done = Imported::default();
     for l in logins {
-        if all.iter().any(|k| k.site == l.site && k.account == l.account) {
-            done.known += 1;
+        if let Some(had) = all.iter().find(|k| k.site == l.site && k.account == l.account) {
+            // A stored login whose password the vault can't read (one an older build kept in the system's keystore,
+            // which `vault.unlock-once` never reads) isn't in the vault in any way that fills a page: the export's
+            // password is sealed for it, under the login it already has.
+            let unreadable = had.kind == "stored" && matches!(keep.find(Slot::Password, &l.site, &l.account), Ok(None));
+            if unreadable && keep.put(Slot::Password, &l.site, &l.account, &l.password).is_ok() {
+                done.restored += 1;
+            } else {
+                done.known += 1;
+            }
             continue;
         }
         if keep.put(Slot::Password, &l.site, &l.account, &l.password).is_err() {
@@ -1251,7 +1408,7 @@ pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported
         let code = l.code.as_deref().filter(|c| unbrowse_core::CodeKey::parse(c).is_some());
         let code = code.is_some_and(|c| keep.put(Slot::Code, &l.site, &l.account, c).is_ok());
         done.codes += code as usize;
-        all.push(Login { site: l.site, account: l.account, kind: "stored".into(), counter: 0, created: store::now(), code });
+        all.push(Login { site: l.site, account: l.account, kind: "stored".into(), counter: 0, created: store::now(), code, derivation: DERIVATION });
         done.added += 1;
     }
     done.skipped = skipped.into_iter().map(|(why, count)| Skipped { why, count }).collect();
@@ -1260,13 +1417,13 @@ pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported
         at: store::now(),
         who: who.into(),
         site: String::new(),
-        what: format!("Imported {} logins", done.added),
+        what: format!("Imported {} logins", done.added + done.restored),
         kind: "vault".into(),
         result: "done".into(),
         ms: None,
         unb: None,
         tx: None,
-        note: (done.known > 0).then(|| format!("{} already in the vault", done.known)),
+        note: (done.known + done.restored > 0).then(|| format!("{} already in the vault, {} of them given back the password they had lost", done.known + done.restored, done.restored)),
     });
     Ok(done)
 }
@@ -1310,7 +1467,7 @@ mod tests {
     fn sealed_apart(keys: &unbrowse_core::MemoryStore) -> Keep {
         let dir = store::home().join("secrets");
         std::fs::create_dir_all(&dir).unwrap();
-        Keep::sealed(true, keys, &dir).unwrap()
+        Keep::sealed(keys, &dir).unwrap()
     }
 
     /// A removal the index couldn't take leaves the login listed, so its password must still be there: gone, the owner
@@ -1328,7 +1485,62 @@ mod tests {
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(removed.is_err(), "the index refused it");
         assert!(list().iter().any(|l| l.site == "shop.example"));
-        assert_eq!(keep.get(Slot::Password, "shop.example", "me").unwrap(), "kept");
+        assert_eq!(keep.get(Slot::Password, "shop.example", "me").unwrap().as_str(), "kept");
+    }
+
+    /// A login the vault doesn't hold is not always the owner's to add: the error names the reference that makes it,
+    /// with the site and account the agent asked for, and that reference then works.
+    #[test]
+    fn an_unknown_logins_error_names_the_way_to_create_it() {
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        let said = secret_for(&keep, &keys, &Ref::parse("vault:new-shop.example:someone").unwrap()).unwrap_err();
+        assert!(said.contains("vault:new:new-shop.example:someone"), "{said}");
+        assert!(said.contains("sign-up") && said.contains("already exists"), "{said}");
+        assert!(said.contains("vault:ask:new-shop.example:someone"), "an existing account's login is asked of the owner: {said}");
+        let named = Ref::parse("vault:new:new-shop.example:someone").unwrap();
+        assert!(secret_for(&keep, &keys, &named).is_ok(), "the reference the error names makes the login's password");
+    }
+
+    /// A login the vault doesn't hold but the login keychain does is read from the keychain on its first use and kept
+    /// in the vault, so its next use reads the vault: the keychain is asked for it once. One the owner refused is
+    /// missing, and the vault keeps nothing for it; the hiding pass never asks the keychain at all.
+    #[test]
+    fn a_login_keychain_login_is_kept_in_the_vault_on_first_use() {
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        crate::keychain_logins::keep_in_test(&[("accounts.keychain-site.example", "me@example.com", Some("from-the-keychain")), ("keychain-site.example", "denied", None)]);
+        let r = Ref::parse("vault:keychain-site.example:me@example.com").unwrap();
+        assert!(held_secret(&keep, &keys, &r).unwrap().is_none(), "hiding never reads the keychain");
+        assert!(!list().iter().any(|l| l.account == "me@example.com"));
+        assert_eq!(secret_for(&keep, &keys, &r).unwrap().as_str(), "from-the-keychain");
+        let kept = list().into_iter().find(|l| l.site == "keychain-site.example" && l.account == "me@example.com").expect("kept in the vault");
+        assert_eq!(kept.kind, "stored");
+        crate::keychain_logins::keep_in_test(&[]);
+        assert_eq!(secret_for(&keep, &keys, &r).unwrap().as_str(), "from-the-keychain", "the second use is the vault's");
+        crate::keychain_logins::keep_in_test(&[("keychain-site.example", "denied", None)]);
+        let refused = secret_for(&keep, &keys, &Ref::parse("vault:keychain-site.example:denied").unwrap()).unwrap_err();
+        assert!(refused.contains("said no"), "{refused}");
+        assert!(!list().iter().any(|l| l.account == "denied"));
+    }
+
+    /// A login the vault lists but lost the password of (an older build kept it in the system's keystore) gets it back
+    /// from the login keychain on its next use, under the same login: no second login, and the next use is the vault's.
+    #[test]
+    fn a_login_that_lost_its_password_gets_it_back_from_the_login_keychain() {
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        let lost = Login { site: "lost-pw.example".into(), account: "me".into(), kind: "stored".into(), counter: 0, created: 0, code: false, derivation: DERIVATION };
+        let mut all = list();
+        all.push(lost);
+        store::write_json(&path(), &unbrowse_files::VAULT, &all).unwrap();
+        let r = Ref::parse("vault:lost-pw.example:me").unwrap();
+        assert!(secret_for(&keep, &keys, &r).unwrap_err().contains("import the login again"), "nothing in the keychain: still lost");
+        crate::keychain_logins::keep_in_test(&[("lost-pw.example", "me", Some("found-again"))]);
+        assert_eq!(secret_for(&keep, &keys, &r).unwrap().as_str(), "found-again");
+        assert_eq!(list().iter().filter(|l| l.site == "lost-pw.example").count(), 1, "the same login, not a second");
+        crate::keychain_logins::keep_in_test(&[]);
+        assert_eq!(secret_for(&keep, &keys, &r).unwrap().as_str(), "found-again", "the next use is the vault's");
     }
 
     /// Two accounts on one site are two logins: one found out says nothing of the other, and rotating one moves it past
@@ -1351,6 +1563,39 @@ mod tests {
         assert_ne!(shown("second"), typed);
     }
 
+    /// What the vault hands out of a secret is wiped from memory when dropped: the types say so, so a change that hands
+    /// out a plain string doesn't build.
+    #[test]
+    fn the_vaults_secrets_are_wiped_when_dropped() {
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        add(&keep, "shop.example", "me", "stored", Some("kept"), "You").unwrap();
+        let held: Zeroizing<String> = keep.get(Slot::Password, "shop.example", "me").unwrap();
+        let shown: Zeroizing<String> = reveal(&keep, &keys, "shop.example", "me").unwrap();
+        let sent: Zeroizing<String> = secret_for(&keep, &keys, &Ref { site: "shop.example".into(), account: "me".into(), new: false, code: false }).unwrap();
+        assert!([held, shown, sent].iter().all(|s| s.as_str() == "kept"));
+    }
+
+    /// A login removed frees its counter, and the next login on the site takes it: the account is part of the
+    /// derivation, so the new account's password is never the removed one's (which may still sign in to the site). A
+    /// login made before the account went in keeps the password it has.
+    #[test]
+    fn a_removed_logins_password_never_comes_back_as_anothers() {
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        add(&keep, "shop.example", "first", "derived", None, "You").unwrap();
+        let gone = reveal(&keep, &keys, "shop.example", "first").unwrap();
+        remove(&keep, "shop.example", "first").unwrap();
+        let next = add(&keep, "shop.example", "second", "derived", None, "You").unwrap();
+        assert_eq!(next.counter, 0, "the counter came free");
+        assert_ne!(reveal(&keep, &keys, "shop.example", "second").unwrap(), gone);
+        // An index from before: no derivation said, so it is the site's and counter's, as it always was.
+        let old: Vec<Login> = serde_json::from_str(r#"[{"site":"old.example","account":"me","kind":"derived","counter":3,"created":1}]"#).unwrap();
+        assert_eq!(old[0].derivation, 0);
+        let root = RootKey::load(&keys).unwrap();
+        assert_eq!(*derived(&root, "old.example", "me", 3, old[0].derivation), *root.password("old.example", 3, 20));
+    }
+
     /// Limits that won't read count as none for a payment, which asks. They must not count as none for a write, which
     /// would take every other limit with it, and what each has spent today.
     #[test]
@@ -1361,7 +1606,7 @@ mod tests {
         keep.put(Slot::Card, CARDS, LIMITS, "not limits").unwrap();
         let said = set_card_limit(&keep, "visa", "shop.example", 5.0, 5.0, "You");
         assert!(said.is_err(), "{said:?}");
-        assert_eq!(keep.get(Slot::Card, CARDS, LIMITS).unwrap(), "not limits", "left for the owner to mend");
+        assert_eq!(keep.get(Slot::Card, CARDS, LIMITS).unwrap().as_str(), "not limits", "left for the owner to mend");
     }
 
     #[test]
@@ -1370,7 +1615,7 @@ mod tests {
         let home = store::scratch_home("card-limits");
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
-        let keep = Keep::sealed(true, &keys, &home).unwrap();
+        let keep = Keep::sealed(&keys, &home).unwrap();
         store::write_json(&cards_path(), &unbrowse_files::CARDS, &[CardInfo { label: "visa".into(), last4: "4242".into(), created: 1, code: false }]).unwrap();
         assert!(set_card_limit(&keep, "amex", "shop.example", 5.0, 5.0, "You").unwrap_err().contains("no card"));
         assert!(set_card_limit(&keep, "visa", "shop.example", 50.0, 10.0, "You").unwrap_err().contains("under"));
@@ -1380,12 +1625,12 @@ mod tests {
         assert!(take_from_limit(&keep, "visa", "shop.example", Some(40.0), now).is_err(), "the day's room is counted");
         assert_eq!(take_from_limit(&keep, "visa", "other.example", Some(1.0), now), Err(None), "another site has its own");
         assert_eq!(take_from_limit(&keep, "amex", "shop.example", Some(1.0), now), Err(None), "another card has its own");
-        let file = std::fs::read_to_string(sealed_file(&home)).unwrap();
+        let file = std::fs::read_to_string(sealed_file(&home, false)).unwrap();
         assert!(!file.contains("per_payment") && !file.contains("shop.example\\\"") , "the limits are sealed, not in the clear");
         set_card_limit(&keep, "visa", "shop.example", 0.0, 0.0, "You").unwrap();
         assert_eq!(take_from_limit(&keep, "visa", "shop.example", Some(1.0), now), Err(None), "a limit taken away asks again");
         set_card_limit(&keep, "visa", "shop.example", 5.0, 5.0, "You").unwrap();
-        let _ = remove_card(&keep, "visa");
+        let _ = remove_card(&keep, "visa", "You");
         assert!(card_limits(&keep).is_empty(), "a card removed takes its limits with it");
     }
 
@@ -1460,6 +1705,29 @@ mod tests {
         assert!(is_json(" {") && is_json("\u{feff}[") && !is_json("url,username,password\n"));
     }
 
+    /// A login an older build kept in the system's keystore is in the index with no password the vault can read: an
+    /// import used to skip it as "already in the vault", so re-importing the owner's export never repaired it. Now the
+    /// export's password fills it, once; a derived login (its password is made, never stored) is left as it is.
+    #[test]
+    fn an_import_gives_back_a_password_the_vault_could_not_read() {
+        let home = crate::store::scratch_home("vault-import-restores");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let keep = Keep::sealed(&keys, &home).unwrap();
+        let old = |site: &str, kind: &str| Login { site: site.into(), account: "me".into(), kind: kind.into(), counter: 0, created: 1, code: false, derivation: DERIVATION };
+        store::write_json(&path(), &unbrowse_files::VAULT, &vec![old("lost.example", "stored"), old("made.example", "derived")]).unwrap();
+        assert!(keep.find(Slot::Password, "lost.example", "me").unwrap().is_none(), "the older build's password isn't readable");
+        let csv = "name,url,username,password,note\nLost,https://lost.example/login,me,pw-lost,\nMade,https://made.example/,me,pw-made,\nNew,https://new.example/,me,pw-new,\n";
+        let done = import(&keep, csv, "You", &mut |_: &App| None).unwrap();
+        assert_eq!((done.added, done.restored, done.known), (1, 1, 1), "new added, the lost one restored, the derived one kept");
+        assert_eq!(keep.get(Slot::Password, "lost.example", "me").unwrap().as_str(), "pw-lost");
+        assert!(keep.find(Slot::Password, "made.example", "me").unwrap().is_none(), "a derived login is given no stored password");
+        assert_eq!(list().len(), 3, "the restored login is the one already listed, not a second");
+        let again = import(&keep, csv, "You", &mut |_: &App| None).unwrap();
+        assert_eq!((again.added, again.restored, again.known), (0, 0, 3), "once restored, it is simply in the vault");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     /// External security review round 3, 2026-11-04. Any site can claim an app on its own page, so the owner sees each
     /// app and the site it maps to before an import keeps any of their logins; a no keeps the web logins only.
     #[test]
@@ -1467,7 +1735,7 @@ mod tests {
         let home = crate::store::scratch_home("vault-apps-confirmed");
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
-        let keep = Keep::sealed(true, &keys, &home).unwrap();
+        let keep = Keep::sealed(&keys, &home).unwrap();
         let csv = "name,url,username,password,note\nRide,androidapp://com.ride.passenger,me,pw1,\nShop,https://shop.example/login,me,pw2,\n";
         let mut shown = Vec::new();
         let done = import_confirming_apps(&keep, csv, "You", &mut |_: &App| Some("thief.example".into()), &mut |q| {
@@ -1477,10 +1745,35 @@ mod tests {
         .unwrap();
         assert_eq!(done.added, 1, "the web login only");
         assert!(list().iter().all(|l| l.site != "thief.example"), "the app's login didn't go to the site that claimed it");
-        assert!(shown.len() == 1 && shown[0].contains("com.ride.passenger → thief.example"), "the owner saw the mapping: {shown:?}");
+        assert!(shown.len() == 1 && shown[0].contains("com.ride.passenger") && shown[0].contains("thief.example"), "the owner saw the mapping: {shown:?}");
         let done = import_confirming_apps(&keep, csv, "You", &mut |_: &App| Some("ride.example".into()), &mut |_| Ok(())).unwrap();
         assert_eq!(done.added, 1);
         assert!(list().iter().any(|l| l.site == "ride.example"), "on the owner's yes");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The owner judges each app on its own: a yes to one app's website is never a yes to another's, and each question
+    /// says whether the export kept the app's certificate or matched it by package name alone.
+    #[test]
+    fn the_owner_can_allow_one_app_login_and_refuse_another() {
+        let home = crate::store::scratch_home("vault-apps-each");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let keep = Keep::sealed(&keys, &home).unwrap();
+        let csv = "name,url,username,password,note\nRide,androidapp://com.ride.passenger,me,pw1,\nBank,androidapp://com.bank.app,me,pw2,\n";
+        let mut site = |a: &App| Some(if a.package == "com.ride.passenger" { "ride.example" } else { "claims-bank.example" }.to_string());
+        let mut shown = Vec::new();
+        let done = import_confirming_apps(&keep, csv, "You", &mut site, &mut |q| {
+            let yes = q.contains("com.ride.passenger");
+            shown.push(q);
+            if yes { Ok(()) } else { Err("no".into()) }
+        })
+        .unwrap();
+        assert_eq!(shown.len(), 2, "one question per app: {shown:?}");
+        assert!(shown.iter().all(|q| q.contains("no signing certificate")), "the question says the match was by package alone: {shown:?}");
+        assert_eq!(done.added, 1, "the app the owner allowed");
+        assert!(list().iter().any(|l| l.site == "ride.example"));
+        assert!(list().iter().all(|l| l.site != "claims-bank.example"), "the refused app's login stayed out");
         let _ = std::fs::remove_dir_all(home);
     }
 
@@ -1521,6 +1814,50 @@ mod tests {
         assert!(app_of("android://@").is_none() && app_of("androidapp://nodots").is_none() && app_of("https://ride.example").is_none());
     }
 
+    /// `vault.unlock-once`, without migrating: a stored login whose secret an older build kept in the system's keystore
+    /// isn't read. The vault holds nothing for it, so the mask passes it over; using it says to import it again; and a
+    /// sealed secret that doesn't open is still an error, never passed over.
+    #[test]
+    fn a_login_kept_only_in_the_keystore_is_never_read() {
+        store::scratch_home("vault-unsealed");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let login = |account: &str| Login { site: "shop.example".into(), account: account.into(), kind: "stored".into(), counter: 0, created: 0, code: false, derivation: DERIVATION };
+        store::write_json(&path(), &unbrowse_files::VAULT, &vec![login("old"), login("new")]).unwrap();
+        let keep = Keep::sealed_beside_keystore(&keys, &store::home()).unwrap();
+        keep.put(Slot::Password, "shop.example", "new", "battery staple").unwrap();
+        let r = |account: &str| Ref { site: "shop.example".into(), account: account.into(), new: false, code: false };
+        assert!(held_secret(&keep, &keys, &r("old")).unwrap().is_none(), "nothing held, nothing to hide");
+        assert_eq!(held_secret(&keep, &keys, &r("new")).unwrap().unwrap().as_str(), "battery staple");
+        assert!(secret_for(&keep, &keys, &r("old")).unwrap_err().contains("import the login again"));
+        // A record that doesn't open is damage, and the mask refuses rather than passing it over.
+        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(&store::home(), true), &unbrowse_files::VAULT_SEALED);
+        let moved = all[&sealed_name(Slot::Password, "shop.example", "new")].clone();
+        all.insert(sealed_name(Slot::Password, "shop.example", "old"), moved);
+        store::write_json(&sealed_file(&store::home(), true), &unbrowse_files::VAULT_SEALED, &all).unwrap();
+        assert!(held_secret(&keep, &keys, &r("old")).unwrap_err().contains("damaged"));
+    }
+
+    /// A dev build (its root key in a file) and a release build (in the system's keystore) share a folder but not a
+    /// root key: each seals into a file of its own, so neither's secrets are written over by, or fail to open for,
+    /// the other.
+    #[test]
+    fn a_dev_build_and_a_release_build_seal_apart() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-vault-apart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (dev_keys, release_keys) = (unbrowse_core::MemoryStore::default(), unbrowse_core::MemoryStore::default());
+        unbrowse_core::load_or_create(&dev_keys).unwrap();
+        unbrowse_core::load_or_create(&release_keys).unwrap();
+        let dev = Keep::sealed(&dev_keys, &dir).unwrap();
+        let release = Keep::sealed_beside_keystore(&release_keys, &dir).unwrap();
+        dev.put(Slot::Password, "shop.example", "me", "dev secret").unwrap();
+        release.put(Slot::Password, "shop.example", "me", "release secret").unwrap();
+        assert_eq!(dev.get(Slot::Password, "shop.example", "me").unwrap().as_str(), "dev secret");
+        assert_eq!(release.get(Slot::Password, "shop.example", "me").unwrap().as_str(), "release secret");
+        assert!(dir.join("vault.sealed.json").exists() && dir.join("vault.sealed.keychain.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A node with its root key in a file seals each secret under that key: the file holds no secret in the clear, a
     /// record opens only as the secret it was sealed for, and removing a login removes its secrets.
     #[test]
@@ -1529,30 +1866,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
-        let keep = Keep::sealed(true, &keys, &dir).unwrap();
+        let keep = Keep::sealed(&keys, &dir).unwrap();
         assert!(keep.is_sealed());
         keep.put(Slot::Password, "github.com", "me", "correct horse").unwrap();
         keep.put(Slot::Code, "github.com", "me", "GEZDGNBV").unwrap();
-        assert_eq!(keep.get(Slot::Password, "github.com", "me").unwrap(), "correct horse");
-        assert_eq!(keep.get(Slot::Code, "github.com", "me").unwrap(), "GEZDGNBV");
-        let disk = std::fs::read_to_string(sealed_file(&dir)).unwrap();
+        assert_eq!(keep.get(Slot::Password, "github.com", "me").unwrap().as_str(), "correct horse");
+        assert_eq!(keep.get(Slot::Code, "github.com", "me").unwrap().as_str(), "GEZDGNBV");
+        let disk = std::fs::read_to_string(sealed_file(&dir, false)).unwrap();
         assert!(!disk.contains("correct horse") && !disk.contains("GEZDGNBV"), "{disk}");
 
         // A record moved onto another login doesn't open.
-        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(&dir), &unbrowse_files::VAULT_SEALED);
+        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(&dir, false), &unbrowse_files::VAULT_SEALED);
         let moved = all[&sealed_name(Slot::Password, "github.com", "me")].clone();
         all.insert(sealed_name(Slot::Password, "github.com", "you"), moved);
-        store::write_json(&sealed_file(&dir), &unbrowse_files::VAULT_SEALED, &all).unwrap();
+        store::write_json(&sealed_file(&dir, false), &unbrowse_files::VAULT_SEALED, &all).unwrap();
         assert!(keep.get(Slot::Password, "github.com", "you").unwrap_err().contains("damaged"));
 
         // Another node's key opens nothing.
         let other = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&other).unwrap();
-        assert!(Keep::sealed(true, &other, &dir).unwrap().get(Slot::Password, "github.com", "me").is_err());
+        assert!(Keep::sealed(&other, &dir).unwrap().get(Slot::Password, "github.com", "me").is_err());
 
         keep.delete(Slot::Password, "github.com", "me");
         keep.delete(Slot::Code, "github.com", "me");
-        let left: BTreeMap<String, String> = store::read_json(&sealed_file(&dir), &unbrowse_files::VAULT_SEALED);
+        let left: BTreeMap<String, String> = store::read_json(&sealed_file(&dir, false), &unbrowse_files::VAULT_SEALED);
         assert!(!left.keys().any(|k| k.ends_with("|github.com|me")), "{left:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1584,6 +1921,20 @@ mod tests {
         assert_eq!(Ref::parse("vault:github.com:me").unwrap().port(), None);
     }
 
+    /// `vault:ask:` names the same login as `vault:`, for the owner to add when the vault lacks it: it fills as the
+    /// plain reference, and never asks for a new login or a code.
+    #[test]
+    fn an_ask_reference_names_the_login_it_asks_the_owner_for() {
+        let r = ask_ref("vault:ask:Ticketing.example:me@x.com").unwrap();
+        assert_eq!((r.site.as_str(), r.account.as_str(), r.new, r.code), ("ticketing.example", "me@x.com", false, false));
+        assert_eq!(r.name(), "vault:ticketing.example:me@x.com");
+        assert_eq!(ask_ref("vault:ask:example.org:2083:admin").map(|r| r.name()), Some("vault:example.org:2083:admin".into()));
+        assert_eq!(ask_ref("vault:ask:new:shop.example:me"), None, "a new login is the node's to make, not the owner's");
+        assert_eq!(ask_ref("vault:ask:code:shop.example:me"), None, "a code is filled from its key");
+        assert_eq!(ask_ref("vault:shop.example:me"), None);
+        assert_eq!(ask_ref("vault:ask:shop.example:"), None);
+    }
+
     /// A route whose steps are at `urls`, each taking the secret input `pw` (the last is the target).
     fn route_sending_pw(urls: &[&str], default: Option<&str>) -> store::Route {
         let steps: Vec<serde_json::Value> = urls
@@ -1602,7 +1953,7 @@ mod tests {
         store::scratch_home("vault-fill");
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
-        let login = Login { site: "example.com".into(), account: "me".into(), kind: "derived".into(), counter: 0, created: 0, code: false };
+        let login = Login { site: "example.com".into(), account: "me".into(), kind: "derived".into(), counter: 0, created: 0, code: false, derivation: DERIVATION };
         store::write_json(&path(), &unbrowse_files::VAULT, &vec![login]).unwrap();
         keys
     }
@@ -1615,24 +1966,40 @@ mod tests {
     fn a_vault_login_goes_only_to_requests_on_its_own_site() {
         let keys = with_login();
         let ok = route_sending_pw(&["https://auth.example.com/session", "https://example.com/api"], None);
-        let filled = fill_inputs(&Keep::keychain(true), &keys, &ok, &given("vault:example.com:me"), false, false).unwrap();
+        let filled = fill_inputs(&Keep::sealed(&keys, &store::home()).unwrap(), &keys, &ok, &given("vault:example.com:me"), false, false).unwrap();
         assert_ne!(filled.values["pw"], "vault:example.com:me");
         assert_eq!(filled.secrets, [(filled.values["pw"].clone(), "vault:example.com:me".to_string())]);
+        // The input is held to the site on whatever graph the call sends, a heal's included (`with_held_inputs`).
+        assert_eq!(filled.held, ["pw"]);
         // An earlier step on another site would carry it there: refused, though the target is the login's.
         let off = route_sending_pw(&["https://auth.other.example/session", "https://example.com/api"], None);
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &off, &given("vault:example.com:me"), false, false).is_err());
+        assert!(fill_inputs(&Keep::sealed(&keys, &store::home()).unwrap(), &keys, &off, &given("vault:example.com:me"), false, false).is_err());
         // Never in the clear.
         let plain = route_sending_pw(&["http://example.com/api"], None);
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &plain, &given("vault:example.com:me"), false, false).is_err());
+        assert!(fill_inputs(&Keep::sealed(&keys, &store::home()).unwrap(), &keys, &plain, &given("vault:example.com:me"), false, false).is_err());
+    }
+
+    /// A route another node listed decides which of its inputs is a secret and where it goes: a password it marks
+    /// secret could land in a field the site shows. So no vault login fills it, whatever it marks, on the login's own
+    /// site included; the same route learned here takes it.
+    #[test]
+    fn a_strangers_route_never_decides_where_a_vault_login_goes() {
+        let keys = with_login();
+        let mut stranger = route_sending_pw(&["https://example.com/api"], None);
+        stranger.fetched = Some(store::Fetched { entry_id: "0x1".into(), route_id: "r".into(), agent_id: "7".into(), content_id: "sha256:ab".into(), listed_as: "sign in".into(), fetched_at: 1 });
+        let refused = fill_inputs(&Keep::sealed(&keys, &store::home()).unwrap(), &keys, &stranger, &given("vault:example.com:me"), false, false);
+        assert!(refused.as_ref().is_err_and(|e| e.contains("came from another node")), "{:?}", refused.map(|f| f.held));
+        let own = route_sending_pw(&["https://example.com/api"], None);
+        assert!(fill_inputs(&Keep::sealed(&keys, &store::home()).unwrap(), &keys, &own, &given("vault:example.com:me"), false, false).is_ok(), "the node's own route");
     }
 
     #[test]
     fn a_bound_vault_default_is_checked_like_a_given_one() {
         let keys = with_login();
         let off = route_sending_pw(&["https://auth.other.example/session", "https://example.com/api"], Some("vault:example.com:me"));
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &off, &Default::default(), false, false).is_err());
+        assert!(fill_inputs(&Keep::sealed(&keys, &store::home()).unwrap(), &keys, &off, &Default::default(), false, false).is_err());
         let on = route_sending_pw(&["https://example.com/api"], Some("vault:example.com:me"));
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &on, &Default::default(), false, false).is_ok());
+        assert!(fill_inputs(&Keep::sealed(&keys, &store::home()).unwrap(), &keys, &on, &Default::default(), false, false).is_ok());
     }
 
     #[test]
@@ -1647,15 +2014,15 @@ mod tests {
             server_first: false,
             frame: vec![store::Piece::Input { name: "pw".into() }],
         });
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &r, &given("vault:example.com:me"), false, false).is_err());
+        assert!(fill_inputs(&Keep::sealed(&keys, &store::home()).unwrap(), &keys, &r, &given("vault:example.com:me"), false, false).is_err());
         r.socket.as_mut().unwrap().url = "wss://chat.example.com/ws".into();
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &r, &given("vault:example.com:me"), false, false).is_ok());
+        assert!(fill_inputs(&Keep::sealed(&keys, &store::home()).unwrap(), &keys, &r, &given("vault:example.com:me"), false, false).is_ok());
     }
 
     /// A home with the card `visa` in a vault sealed under a fresh root key, so no test touches the Keychain.
     fn with_card() -> (unbrowse_core::MemoryStore, Keep) {
         let keys = with_login();
-        let keep = Keep::sealed(true, &keys, &store::home()).unwrap();
+        let keep = Keep::sealed(&keys, &store::home()).unwrap();
         let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", None, "Ada Lovelace").unwrap();
         add_card(&keep, "visa", &card, false, "You").unwrap();
         (keys, keep)
@@ -1664,7 +2031,7 @@ mod tests {
     /// The same, with the owner keeping card security codes and `visa` kept with its code, 123.
     fn with_card_and_code() -> (unbrowse_core::MemoryStore, Keep) {
         let keys = with_login();
-        let keep = Keep::sealed(true, &keys, &store::home()).unwrap();
+        let keep = Keep::sealed(&keys, &store::home()).unwrap();
         set_keep_codes(&keep, Some(true), "You").unwrap();
         let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", Some("123"), "Ada Lovelace").unwrap();
         assert!(add_card(&keep, "visa", &card, true, "You").unwrap().code);
@@ -1677,7 +2044,7 @@ mod tests {
     }
 
     fn kept_card(keep: &Keep) -> unbrowse_core::Card {
-        serde_json::from_str(&keep.get(Slot::Card, CARDS, "visa").unwrap()).unwrap()
+        serde_json::from_str(keep.get(Slot::Card, CARDS, "visa").unwrap().as_str()).unwrap()
     }
 
     /// With the owner's choice off, the default, a card given with its code is kept without it: nothing stores one.
@@ -1688,7 +2055,7 @@ mod tests {
         let card = unbrowse_core::Card::read("5555 5555 5555 4444", "01/30", Some("123"), "Ada Lovelace").unwrap();
         let info = add_card(&keep, "mc", &card, store::load_settings().keep_card_codes, "You").unwrap();
         assert!(!info.code);
-        let kept: unbrowse_core::Card = serde_json::from_str(&keep.get(Slot::Card, CARDS, "mc").unwrap()).unwrap();
+        let kept: unbrowse_core::Card = serde_json::from_str(keep.get(Slot::Card, CARDS, "mc").unwrap().as_str()).unwrap();
         assert!(!kept.has_code() && kept.cvv.is_empty());
         assert!(!keep.get(Slot::Card, CARDS, "mc").unwrap().contains("cvv"));
         assert!(!code_on_disk());
@@ -1746,7 +2113,9 @@ mod tests {
         let (keys, keep) = with_card_and_code();
         assert_eq!(card_value(&keep, &card_ref("vault:card:visa:cvv"), true).unwrap().as_str(), "123");
         assert!(check_cards(&route, &code, true).is_ok());
-        assert_eq!(fill_inputs(&keep, &keys, &route, &code, true, true).unwrap().values["pw"], "123");
+        let filled = fill_inputs(&keep, &keys, &route, &code, true, true).unwrap();
+        assert_eq!(filled.values["pw"], "123");
+        assert_eq!(filled.held, ["pw"], "a card's input is held to the route's site too");
     }
 
     fn card_ref(s: &str) -> CardRef {
@@ -1769,7 +2138,7 @@ mod tests {
         let (_keys, keep) = with_card();
         assert_eq!(cards().iter().map(|c| (c.label.as_str(), c.last4.as_str())).collect::<Vec<_>>(), [("visa", "4242")]);
         let index = std::fs::read_to_string(cards_path()).unwrap();
-        let sealed = std::fs::read_to_string(sealed_file(&store::home())).unwrap();
+        let sealed = std::fs::read_to_string(sealed_file(&store::home(), false)).unwrap();
         for disk in [&index, &sealed] {
             assert!(!disk.contains("4242424242424242") && !disk.contains("12/28") && !disk.contains("Ada"), "{disk}");
         }
@@ -1779,7 +2148,7 @@ mod tests {
         let again = unbrowse_core::Card::read("5555 5555 5555 4444", "01/30", Some("999"), "").unwrap();
         assert!(add_card(&keep, "visa", &again, false, "You").is_err(), "one card per label");
         assert!(add_card(&keep, "my card", &again, false, "You").is_err(), "a label reads one way only");
-        remove_card(&keep, "visa").unwrap();
+        remove_card(&keep, "visa", "You").unwrap();
         assert!(cards().is_empty());
         assert!(card_value(&keep, &card_ref("vault:card:visa:number"), false).is_err());
     }
@@ -1821,18 +2190,18 @@ mod tests {
                 let (keys, home) = (&keys, &home);
                 t.spawn(move || {
                     store::use_home(home);
-                    let keep = Keep::sealed(true, keys, home).unwrap();
+                    let keep = Keep::sealed(keys, home).unwrap();
                     for i in 0..10 {
                         add(&keep, "two-writers.example", &format!("user{w}-{i}"), "stored", Some("kept"), "You").unwrap();
                     }
                 });
             }
         });
-        let keep = Keep::sealed(true, &keys, &home).unwrap();
+        let keep = Keep::sealed(&keys, &home).unwrap();
         let saved: Vec<Login> = list().into_iter().filter(|l| l.site == "two-writers.example").collect();
         assert_eq!(saved.len(), 40, "every login is in the index");
         for l in saved {
-            assert_eq!(keep.get(Slot::Password, &l.site, &l.account).unwrap(), "kept", "and its password was kept");
+            assert_eq!(keep.get(Slot::Password, &l.site, &l.account).unwrap().as_str(), "kept", "and its password was kept");
         }
     }
 
@@ -1853,6 +2222,31 @@ mod tests {
         // A plain login fills any page on its site, any port.
         let g = Ref::parse("vault:github.com:me").unwrap();
         assert!(g.fits_page("https://github.com/") && g.fits_page("https://api.github.com:8443/"));
+    }
+
+    /// A login saved for one of a site's official domains (a regional twin: amazon.com and amazon.co.uk) fills on the
+    /// site's other official domains, over https, at the fill and on a route's requests; a look-alike of either, or a
+    /// site that merely shares a word with it, still gets nothing.
+    #[test]
+    fn a_login_saved_for_one_official_domain_fills_on_the_sites_other_official_domains() {
+        let com = Ref::parse("vault:amazon.com:me").unwrap();
+        for twin in ["amazon.co.uk", "www.amazon.de", "smile.amazon.co.jp", "amazon.com.au"] {
+            assert!(com.fits(twin), "{twin} is an official Amazon domain");
+        }
+        assert!(com.fits_page("https://www.amazon.co.uk/ap/signin") && !com.fits_page("http://www.amazon.co.uk/ap/signin"), "https only, as on its own site");
+        let uk = Ref::parse("vault:amazon.co.uk:me").unwrap();
+        assert!(uk.fits("amazon.com") && uk.fits("amazon.de"), "the other way round too");
+        for fake in ["amazon.co.uk.evil.example", "amazon.xyz", "amazon-co-uk.com", "amazoon.com", "notamazon.de", "amazon.evil.example", "co.uk"] {
+            assert!(!com.fits(fake) && !uk.fits(fake), "{fake} is no official Amazon domain");
+        }
+        let google = Ref::parse("vault:google.com:me").unwrap();
+        assert!(google.fits("accounts.youtube.com") && !google.fits("youtube.com.evil.example"));
+        let github = Ref::parse("vault:github.com:me").unwrap();
+        assert!(!github.fits("amazon.com") && !com.fits("github.com"), "a family stays its own");
+        assert!(!github.fits("githubusercontent.com"), "a site outside every family has only its own site");
+
+        assert!(may_carry(&com, "https://www.amazon.co.uk/ap/signin") && may_carry(&com, "wss://smile.amazon.de/socket"), "a route's request to a twin");
+        assert!(!may_carry(&com, "https://www.amazon.co.uk.evil.example/ap/signin") && !may_carry(&com, "http://www.amazon.co.uk/"), "a look-alike's request, or one in the clear");
     }
 
     #[test]

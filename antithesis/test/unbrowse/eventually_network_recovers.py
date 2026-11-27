@@ -7,14 +7,14 @@
   within a deadline, with no restart.
   a-delisted-or-superseded-route-is-not-run-from-cache: an entry still delisted on chain runs from no kept copy once
   `LIVE_FOR` has passed since its delist and each node can read the chain again.
-  holding-on-chain-converges-to-held-json: each node's held.json names exactly the entries the chain shows it holding,
-  once its background pass (every 60 s) has run.
+
+Holding is no longer written to the chain (route stakes, which kept it, are gone; `held.json` is the whole record), so
+there is no on-chain hold for `held.json` to converge to.
 
 A caller the owner driver left off the peer network is put back first: being off is the owner's choice, not a fault.
 That setting takes effect at the node's next start, so it is put back on every try until the node answers.
 """
 
-import json
 import time
 
 from antithesis.assertions import always, always_or_unreachable
@@ -58,13 +58,6 @@ def finds(name):
     return False
 
 
-def holds_match(name):
-    held = {h["entry_id"].lower() for h in (N.read_json(f"/nodes/{name}/held.json", []) or [])}
-    c = C.contracts()
-    on_chain = {e for e in C.entries_known(c["settlement"]) if c["stakes"].call("holding", N.OWNER[name], e)[0]}
-    return held == on_chain, {"held": sorted(held), "on_chain": sorted(on_chain)}
-
-
 def still_delisted():
     """Entries delisted on chain and not listed again, with the wall-clock time the owner driver delisted them."""
     s = C.contracts()["settlement"]
@@ -103,17 +96,6 @@ def main():
                     continue
                 cached = isinstance(reply, dict) and reply.get("ok") and (reply.get("network") or {}).get("cached")
                 always_or_unreachable(not cached, "a delisted route stops running from kept copies once faults stop", {"node": name, "entry": entry, "status": status})
-
-    for name in N.NODES:
-        last = {}
-
-        def converged():
-            ok, seen = holds_match(name)
-            last.update(seen)
-            return ok
-
-        ok = N.wait(converged, 180, every=10)
-        always(bool(ok), "a node's held routes match the holds the chain shows once faults stop", {"node": name, **{k: json.dumps(v) for k, v in last.items()}})
 
 
 if __name__ == "__main__":

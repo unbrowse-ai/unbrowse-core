@@ -39,26 +39,10 @@ fn bounded(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
+/// An address that isn't on the public internet: the one classification the transport, the browser's proxy and the
+/// sandbox use ([`crate::egress::is_public_ip`]).
 fn is_private_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_unspecified()
-                || v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64 // 100.64.0.0/10
-                || v4.octets()[0] == 169 && v4.octets()[1] == 254 // 169.254.0.0/16
-                || v4.octets()[0] == 198 && (v4.octets()[1] & 0xFE) == 18 // 198.18.0.0/15
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xFE00) == 0xFC00 // ULA
-                || (v6.segments()[0] == 0xFE80) // link-local
-                || v6.to_ipv4_mapped().is_some_and(|v4| is_private_ip(IpAddr::V4(v4)))
-        }
-    }
+    !crate::egress::is_public_ip(ip)
 }
 
 fn public_url(raw: &str) -> Result<String, DecisionError> {

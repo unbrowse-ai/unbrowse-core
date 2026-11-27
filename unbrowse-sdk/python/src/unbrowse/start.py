@@ -150,18 +150,19 @@ def bring(
         if started.exited:
             started.stop()
             started = None
-    # A node this started, or one in a home named here, gives its own token: a token in the environment may be another node's.
-    own = started is not None or home is not None
-    tok: Optional[str] = token or (None if own else os.environ.get("UNBROWSE_AGENT_TOKEN"))
-    if not tok and found is not None:
+    # A token the caller named is the one used: ``token``, else UNBROWSE_AGENT_TOKEN. Only a node this process started
+    # gives its own (its first key), and only when none was named: nothing else in the environment, a home included,
+    # stands in for the caller's choice.
+    tok: Optional[str] = token or os.environ.get("UNBROWSE_AGENT_TOKEN")
+    if not tok and started is not None and found is not None:
         try:
             tok = _agent_token(found, node_env, deadline)
         except Exception:
-            if started is not None:
-                started.stop()
+            started.stop()
             raise
     if not tok:
-        raise error_for("no agent token: pass token= or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)", 401, "unauthorized")
+        ran = "" if started is not None else f" A node was running at {url} already, and only a node this process starts gives its own key: name one (`unbrowse agent token` prints the node's first key)."
+        raise error_for(f"no agent token: pass token= or set UNBROWSE_AGENT_TOKEN (`unbrowse agent token` prints one; `unbrowse agent new <name>` makes a key of the agent's own).{ran}", 401, "unauthorized")
     return url, tok, started
 
 

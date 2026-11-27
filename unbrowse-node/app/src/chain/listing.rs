@@ -1,4 +1,4 @@
-//! Entries on chain: listing, holding and delisting routes, the node's fee, roots and domains.
+//! Entries on chain: listing and delisting routes, the node's fee, roots and domains.
 
 use super::*;
 
@@ -15,7 +15,12 @@ pub fn content_entry_id(content_id: &str) -> FixedBytes<32> {
 
 /// The `Listings` contract Settlement made (`listings()`).
 pub async fn listings_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
-    LeanSettlement::new(d.settlement, p).listings().call().await.map_err(|e| e.to_string())
+    if let Some(a) = fixed(d.settlement, "listings") {
+        return Ok(a);
+    }
+    let a = LeanSettlement::new(d.settlement, p).listings().call().await.map_err(|e| e.to_string())?;
+    keep_fixed(d.settlement, "listings", a);
+    Ok(a)
 }
 
 /// A wallet's detail fee on the chain (`feeOf`): zero for one that never set it, as a wallet that lists with no gas
@@ -75,12 +80,6 @@ pub async fn list_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &
 #[cfg(test)]
 pub async fn entry(chain: &Chain, route_id: &str) -> Result<Option<EntryView>, String> {
     Ok(entry_by_hash(chain, test_entry(route_id)).await?.map(|(_, e)| e))
-}
-
-/// Holds a route listed with `list_entry` (tests only).
-#[cfg(test)]
-pub async fn hold(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, on: bool) -> Result<String, String> {
-    hold_entry(chain, keys, &format!("{:#x}", test_entry(route_id)), on).await
 }
 
 /// Puts an entry of this wallet's back in the live set after it delisted it or left (`relistEntry`, R2.16).
@@ -158,49 +157,10 @@ pub async fn delist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: Fi
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let tx = send!(LeanSettlement::new(d.settlement, &p).delistEntry(entry), "delisting the entry");
-    log(&format!("Delisted {what}"), "list", None, &tx, Some("One bond stands behind all your entries, so delisting unbonds nothing".into()));
+    log(&format!("Delisted {what}"), "list", None, &tx, Some("Its coin stays: it trades and its stake earns from any call still paid on it".into()));
     Ok(tx)
 }
 
-
-/// Whether `holder` is registered on-chain as a holder of the entry `entry_id_hex`, as of the chain's final block: a
-/// hold or release in a block that may still be dropped isn't yet what `held.json` follows.
-pub async fn is_holding(chain: &Chain, holder: Address, entry_id_hex: &str) -> Result<bool, String> {
-    let d = chain.deployed()?;
-    let p = ProviderBuilder::new().connect_http(url());
-    let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
-    RouteStakes::new(stakes_of(&p, &d).await?, &p).holding(holder, id).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())
-}
-
-/// The entries `holder` holds on the chain now: those its `HoldStarted` events name, each still held as of the
-/// chain's final block.
-pub async fn holds_of(chain: &Chain, holder: Address) -> Result<std::collections::HashSet<FixedBytes<32>>, String> {
-    use alloy::sol_types::SolEvent;
-    let d = chain.deployed()?;
-    let p = ProviderBuilder::new().connect_http(url());
-    let at = stakes_of(&p, &d).await?;
-    let filter = alloy::rpc::types::Filter::new().address(at).event_signature(RouteStakes::HoldStarted::SIGNATURE_HASH).topic1(holder.into_word());
-    let s = RouteStakes::new(at, &p);
-    let mut out = std::collections::HashSet::new();
-    for l in logs(&p, filter, d.block, None).await? {
-        let Ok(ev) = RouteStakes::HoldStarted::decode_log(&l.inner) else { continue };
-        if !out.contains(&ev.routeId) && s.holding(holder, ev.routeId).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
-            out.insert(ev.routeId);
-        }
-    }
-    Ok(out)
-}
-
-/// Holds or releases another contributor's entry by its id (the §6 serving role): registering as a holder of a route
-/// this node did not contribute, so a line it serves names it among the holders and it earns the serving share.
-pub async fn hold_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry_id_hex: &str, on: bool) -> Result<String, String> {
-    let d = chain.deployed()?;
-    let p = as_signer(owner_signer(keys)?).await?;
-    let s = RouteStakes::new(stakes_of(&p, &d).await?, &p);
-    let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
-    let tx = if on { send!(s.holdRoute(id), "holding a route") } else { send!(s.releaseHold(id), "releasing a route") };
-    Ok(tx)
-}
 
 #[derive(Serialize)]
 pub struct EntryView {
@@ -234,4 +194,30 @@ pub async fn root_block(chain: &Chain, root: FixedBytes<32>) -> Result<u64, Stri
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     LeanSettlement::new(d.settlement, &p).rootBlock(root).call().await.map_err(|e| e.to_string())
+}
+
+// ---- where an entry's credit sits, and moving it (R2.17, R2.18), on `Listings` ----
+
+/// Where the chain credits `entry`: the contributor, its listing's root's block and its leaf's place in that root. A zero
+/// contributor is no credit yet.
+pub async fn place_of(chain: &Chain, entry: FixedBytes<32>) -> Result<(Address, u64, u64), String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let ls = LeanSettlement::new(d.settlement, &p).listings().call().await.map_err(|e| e.to_string())?;
+    let at = ListingsDigest::new(ls, &p).placeOf(entry).call().await.map_err(|e| e.to_string())?;
+    Ok((at.contributor, at.rootBlock, at.leaf.to::<u64>()))
+}
+
+/// Moves a body's credit to `proven`, an earlier listing of it (`Listings.correctCredit`, R2.18; anyone may). `None`,
+/// with nothing sent, when the chain wouldn't take it: the credit is final, or nothing is left to move.
+pub async fn correct_credit(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &crate::listing::Proven) -> Result<Option<String>, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let ls = LeanSettlement::new(d.settlement, &p).listings().call().await.map_err(|e| e.to_string())?;
+    let at = ListingsDigest::new(ls, &p);
+    let call = at.correctCredit(proven.shown()?);
+    if call.call().await.is_err() {
+        return Ok(None);
+    }
+    Ok(Some(send!(call, "moving a credit to the earlier listing")))
 }

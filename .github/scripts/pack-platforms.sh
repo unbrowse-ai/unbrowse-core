@@ -27,7 +27,6 @@ trap 'rm -rf "$stage"' EXIT
 
 # platform  archive  npm os/cpu  the archive the browser program comes from (- for the same one)
 machines="darwin-arm64 Unbrowse-$version-macos-arm64.zip darwin arm64 unbrowse-$version-macos-arm64.tar.gz
-darwin-x64 Unbrowse-$version-macos-x64.zip darwin x64 unbrowse-$version-macos-x64.tar.gz
 linux-x64 unbrowse-$version-linux-x64.tar.gz linux x64 -
 linux-arm64 unbrowse-$version-linux-arm64.tar.gz linux arm64 -
 win32-x64 unbrowse-$version-windows-x64.zip win32 x64 -"
@@ -41,6 +40,7 @@ echo "$machines" | while read -r platform archive os cpu browser; do
     *) tar -xzf "$programs/$archive" -C "$dir/unpacked" ;;
   esac
   x=""; [ "$os" = win32 ] && x=.exe
+  pin=""
   if [ "$os" = darwin ]; then
     what=Unbrowse.app
     mv "$dir/unpacked/Unbrowse.app" "$dir/npm/Unbrowse.app"
@@ -51,6 +51,15 @@ echo "$machines" | while read -r platform archive os cpu browser; do
     tar -xzf "$programs/$browser" -C "$dir/alone"
     mv "$dir/alone"/unbrowse-*/agent-browser "$dir/browser/bin/"
     about="Unbrowse.app for $os-$cpu: the window, the node and unb."
+    # The Team ID the signing job read back from the app's signature (package-macos.sh), pinned in the package so the
+    # CLI holds an Unbrowse.app installed elsewhere to it (pack-sdks.sh carries it into `unbrowse`). Ad hoc, none.
+    teamfile=$programs/Unbrowse-$version-macos-$cpu.team
+    if [ -f "$teamfile" ]; then
+      team=$(tr -d ' \n' < "$teamfile")
+      printf %s "$team" | grep -Eqx '[A-Z0-9]{10}' || { echo "pack-platforms.sh: $teamfile is not a Team ID"; exit 1; }
+      pin="
+  \"unbrowseAppTeam\": \"$team\","
+    fi
   else
     what=bin
     mv "$dir/unpacked"/unbrowse-* "$dir/npm/bin"
@@ -60,6 +69,7 @@ echo "$machines" | while read -r platform archive os cpu browser; do
     about="The Unbrowse window, the node and unb for $os-$cpu."
   fi
   chmod 0755 "$dir/browser/bin/agent-browser$x"
+  browser_sha256=$(sha256sum "$dir/browser/bin/agent-browser$x" | awk '{print $1}')
   libc=""; [ "$os" = linux ] && libc='
   "libc": ["glibc"],'
   # npm's trusted publishing takes a package only when its repository is the one the workflow runs in.
@@ -73,7 +83,7 @@ echo "$machines" | while read -r platform archive os cpu browser; do
   "description": "$about Installed by the unbrowse package.",
   "license": "Apache-2.0",$repository
   "os": ["$os"],
-  "cpu": ["$cpu"],$libc
+  "cpu": ["$cpu"],$libc$pin
   "files": ["$what", "LICENSE"]
 }
 EOF
@@ -87,6 +97,7 @@ EOF
   "license": "Apache-2.0",$repository
   "os": ["$os"],
   "cpu": ["$cpu"],$libc
+  "unbrowseBrowserSha256": "$browser_sha256",
   "files": ["bin", "LICENSE"]
 }
 EOF

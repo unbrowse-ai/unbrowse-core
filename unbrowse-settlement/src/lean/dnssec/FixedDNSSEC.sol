@@ -24,8 +24,14 @@ contract FixedDNSSEC is DNSSECImpl {
     bytes private constant RECORD_LABEL = "\x09_unbrowse";
     bytes9 private constant WALLET_KEY = "wallet=0x";
     uint256 private constant TXT_IN = 0x00100001; // a record's type, TXT (16), and class, IN (1)
+    /// @dev A DNS label is 1 to 63 bytes, and a name in wire form (each label after its length byte, then the root's
+    ///      empty label) at most 255 (RFC 1035 2.3.4). The record proven is `_unbrowse.<name>.`, 12 bytes longer in wire
+    ///      form than `name` is as text, so a name past 243 bytes has no record that could prove it.
+    uint256 private constant MAX_LABEL = 63;
+    uint256 private constant MAX_WIRE = 255;
+    uint256 private constant MAX_NAME = MAX_WIRE - 12;
 
-    /// @dev Settlement's own reasons for a record it can't read (the same selectors as `LeanSettlement`'s).
+    /// @dev Why a record can't be read: a domain not in its one written form, or a record that isn't the domain's.
     error BadDomain();
     error NotTheDomainsRecord();
     error NoWalletInRecord();
@@ -42,7 +48,11 @@ contract FixedDNSSEC is DNSSECImpl {
     ///         wallet the proven record names for `name` (canonical, without the trailing dot), with the inception of
     ///         the record's signature: Settlement's domain proofs (R4.14), here only for room under EIP-170 there. The
     ///         verifier's own reason is passed on when it refuses.
-    function walletOf(bytes memory name, bytes calldata proof) external view returns (address wallet, uint32 inception) {
+    function walletOf(bytes memory name, bytes calldata proof)
+        external
+        view
+        returns (address wallet, uint32 inception)
+    {
         bytes memory rrs;
         (rrs, inception) = verifyRRSet(abi.decode(proof, (RRSetWithSignature[])), block.timestamp);
         bytes32 owner = keccak256(_recordName(name));
@@ -76,11 +86,12 @@ contract FixedDNSSEC is DNSSECImpl {
     /// @dev The DNS wire form of `_unbrowse.<name>.`: each label after its length, ending in the root's empty label.
     function _recordName(bytes memory name) private pure returns (bytes memory w) {
         uint256 n = name.length;
+        if (n > MAX_NAME) revert BadDomain();
         w = bytes.concat(RECORD_LABEL, new bytes(1), name, new bytes(1));
         uint256 at = 10; // where the current label's length goes
         for (uint256 i; i <= n; ++i) {
             if (i == n || name[i] == ".") {
-                if (11 + i - at > 64) revert BadDomain();
+                if (10 + i - at > MAX_LABEL) revert BadDomain();
                 w[at] = bytes1(uint8(10 + i - at));
                 at = 11 + i;
             }
@@ -119,26 +130,28 @@ contract FixedDNSSEC is DNSSECImpl {
 
     /// @notice A domain name in the one form escrow is keyed by: ASCII lowercase, without a
     ///         trailing dot. Names must already be ASCII (an internationalised name in its
-    ///         punycode form): letters, digits, '-' and '_' in non-empty labels between dots.
+    ///         punycode form): letters, digits, '-' and '_' in labels of 1 to 63 bytes between dots,
+    ///         and no longer than a name whose `_unbrowse` record DNS can hold (`MAX_NAME`), so every
+    ///         name taken here is one a proof could be made for (`_recordName` holds to the same).
     function canonicalDomain(string calldata domain) public pure returns (bytes memory name) {
         bytes calldata d = bytes(domain);
         uint256 n = d.length;
         if (n != 0 && d[n - 1] == ".") --n;
-        if (n == 0 || n > 253) revert BadDomain();
+        if (n == 0 || n > MAX_NAME) revert BadDomain();
         name = new bytes(n);
-        bool labelStart = true;
+        uint256 label; // the current label's length so far
         for (uint256 i; i < n; ++i) {
             bytes1 c = d[i];
             if (c == ".") {
-                if (labelStart) revert BadDomain();
-                labelStart = true;
+                if (label == 0) revert BadDomain();
+                label = 0;
             } else {
                 if (c >= "A" && c <= "Z") c = bytes1(uint8(c) + 32);
                 else if (!((c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c == "-" || c == "_")) revert BadDomain();
-                labelStart = false;
+                if (++label > MAX_LABEL) revert BadDomain();
             }
             name[i] = c;
         }
-        if (labelStart) revert BadDomain();
+        if (label == 0) revert BadDomain();
     }
 }

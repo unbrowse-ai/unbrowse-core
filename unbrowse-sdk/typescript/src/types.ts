@@ -116,14 +116,14 @@ export type CallResult<T = Json> = {
    */
   fields: AnswerFields | null;
   /**
-   * What the node asks you about bounties beside a passed call (spec §88): intents to judge for this route (`judge`),
-   * your owner's reports on the entry you called (`release`), and reports owed an answer soon (`owed`). Answer with
+   * What the node asks you about your owner's bounties beside a passed call (spec ch. 8): the entries you called that
+   * may do one (`confirm`, each with its bounty, site, amount and limit), and what to do `next`. Answer each with
    * `answerBounty`. Absent when it asks nothing.
    */
   bounties?: BountyAsks;
 };
 
-/** What a call's result asks about bounties (spec §88), as the node sends it. */
+/** What a call's result asks about bounties (spec ch. 8), as the node sends it. */
 export type BountyAsks = W.BountyAsks;
 
 /** A field of an answer, by its path (`items[].price`), with the kind of value it holds and one of its values. */
@@ -134,6 +134,8 @@ export type AnswerFields = { returned: string[]; more: AnswerField[]; moreTotal:
 
 export type CallOptions = {
   signal?: AbortSignal;
+  /** Use "never" to disable browser fallback for the route. */
+  browser?: "auto" | "never";
   /**
    * Fields of the answer to get besides the ones a call hands back by default, by the paths in `result.fields.more`
    * (`["items[].rating"]`), or `["*"]` for the whole answer. By default a call hands back the fields its goal names
@@ -147,7 +149,7 @@ export type CallOptions = {
   pays?: boolean;
 };
 
-export type DoOptions = CallOptions & {
+export type DoOptions = Omit<CallOptions, "browser"> & {
   /**
    * A page that does it, walked when no route does yet. Put what you'd search for in its query
    * (`https://hn.algolia.com/?q=rust`): the value becomes the route's input.
@@ -164,22 +166,36 @@ export type DoOptions = CallOptions & {
    * refuses to send it there rather than let that node open its browser.
    */
   browser?: BrowserUse;
+  /**
+   * How long the node waits for the answer, in milliseconds (its default 45 000, at most 300 000). When its work goes
+   * on past that (learning the page, waiting for the site's browser), the answer is still working (`how: "working"`)
+   * with its `ask`, and the work goes on: `do("", { ask })` collects it. Without `waitMs` the client collects it itself,
+   * within its own wait, so a caller sees the answer as before.
+   */
+  waitMs?: number;
+  /** The ask a still-working answer named: collects its answer, waiting again (up to `waitMs`). */
+  ask?: string;
 };
 
 /** One page of several asked at once (`doPages`): a url, or a url with its own goal and inputs. */
 export type PageAsk = string | { url: string; goal?: string; inputs?: Record<string, string | number | boolean> };
 
-export type DoPagesOptions = CallOptions & {
+export type DoPagesOptions = Omit<CallOptions, "browser"> & {
   /** Values by the routes' input names, for every page; a page's own win over them. */
   inputs?: Record<string, string | number | boolean>;
   /** As `DoOptions.browser`. */
   browser?: BrowserUse;
+  /** How long the node waits for the batch, in milliseconds (its 40 s unsaid, at most 300000). */
+  waitMs?: number;
+  /** A batch's `ask` (a reply that said `stillWorking`): collects the whole batch; goal and pages are the ask's already. */
+  ask?: string;
 };
 
 /** One page's answer among several: how it went, its time, and its data, or why it has none. */
 export type PageAnswer<T = Json> = {
   url: string;
-  how: "called" | "learned" | "network" | "browse" | "error";
+  /** `working`: still being learned when the reply came; `do("", { ask })` with its `ask` collects it alone. */
+  how: "called" | "learned" | "network" | "browse" | "error" | "working";
   ms: number;
   ok: boolean;
   routeId: string | null;
@@ -188,6 +204,8 @@ export type PageAnswer<T = Json> = {
   /** For `browse`: why the page needs clicks or typing. Ask `do` for it alone to open it. */
   why: string | null;
   routeFailed: RouteFailure | null;
+  /** The page's own ask: collects it alone, and a `do` of this page alone joins its walk. Null from an older node. */
+  ask: string | null;
 };
 
 /** What `doPages` did: each page's answer in the order asked, how many went each way, and the whole run's time. */
@@ -199,6 +217,10 @@ export type PagesResult<T = Json> = {
   fields: Record<string, { path: string; kind: string; example?: string }[]>;
   /** Pages still being learned when the reply came (within 40 seconds): they go on learning, so ask again for them. */
   pending: string[];
+  /** The batch's ask: `doPages("", [], { ask })` collects the whole batch. Null from an older node. */
+  ask: string | null;
+  /** Whether pages were still being learned when the reply came (`outcome: still_working`). */
+  stillWorking: boolean;
 };
 
 /** How a call may use the node's browser (`DoOptions.browser`). */
@@ -273,6 +295,15 @@ export type DoResult<T = Json> =
       networkSkipped: NetworkSkipped | null;
       networkOffers: NetworkOffers | null;
       paymentRefused: PaymentRefused | null;
+    }
+  /**
+   * Still working: the node answered before its work ended, and the work goes on. `do("", { ask })` collects the
+   * answer; `phase` says what the node is doing now.
+   */
+  | {
+      how: "working";
+      ask: string;
+      phase: string;
     };
 
 /** A route that browsing has learned, as a browse reply names it. */
@@ -332,7 +363,7 @@ export type ReportResult = {
   /** `sent` (to the relay, which files or counts the issue), `queued` (offline: the node sends it later),
    * `already_sent` (this problem was reported from this node today), `limited`, `off` (the owner turned reports off)
    * or `refused`. */
-  report: "sent" | "queued" | "already_sent" | "limited" | "off" | "refused";
+  report: "sent" | "queued" | "already_sent" | "limited" | "off" | "refused" | "waiting_for_owner";
   /** The GitHub issue, once known. */
   issue: string | null;
   /** Whether this report opened the issue. */
@@ -394,6 +425,12 @@ export type Whoami = {
   browser?: BrowserState;
   /** Whether the node fetches its browser itself the first time a goal needs it. Absent from an older node. */
   browserFetch?: boolean;
+  /**
+   * Whether the owner can be asked on a page (browse's `ask_owner`): `watching` (a window of theirs is open),
+   * `can_open` (none is, and the node opens one at the ask) or `off` (the owner keeps windows off this node, and an
+   * ask is refused at once). Absent from an older node.
+   */
+  owner?: "watching" | "can_open" | "off";
 };
 
 /** What the node can do now (`capabilities()`). */
@@ -416,6 +453,8 @@ export type Login = {
   site: string;
   /** `vault:code:<site>:<account>`, when the vault makes this login's two-step codes. */
   code?: string;
+  /** `"login keychain"` for a login saved in the owner's macOS login keychain that the vault keeps on its first use. */
+  from?: string;
 };
 
 /** A payment card in the node's vault: what tells it apart, and a reference for each field a checkout asks for. */

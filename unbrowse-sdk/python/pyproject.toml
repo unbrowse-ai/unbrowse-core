@@ -22,7 +22,7 @@ unbrowse = "unbrowse.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/unbrowse"]
 # The release puts the app and the skill here before building; they aren't committed.
-artifacts = ["src/unbrowse/Unbrowse.app/**", "src/unbrowse/bin/**", "src/unbrowse/skill/**"]
+artifacts = ["src/unbrowse/Unbrowse.app/**", "src/unbrowse/bin/**", "src/unbrowse/skill/**", "src/unbrowse/app-team"]
 
 # A wheel carrying the programs is for the machine they were built for (hatch_build.py).
 [tool.hatch.build.targets.wheel.hooks.custom]

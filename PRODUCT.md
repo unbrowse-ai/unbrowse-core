@@ -57,7 +57,7 @@ interface, never the website.
   agent spend more (`commands::asks_the_owner`); the window never answers for the owner.
 - What the owner types on a page they take is never shown to an agent.
 - Agents never wait on the owner over a fee: only card payments and pages that need a person wait.
-- Terms: route, node, site, agent key, vault, listing, the security hold (UNB), Balance in dollars.
+- Terms: route, node, site, agent key, vault, listing, route coins, Balance in dollars.
 
 ## Brand Commitments
 

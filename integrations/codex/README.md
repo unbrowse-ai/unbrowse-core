@@ -16,16 +16,17 @@ optional, only for cashing out ([ONBOARDING.md](../../docs/ONBOARDING.md#2-linki
 
 Codex sends the agent token to the node from `UNBROWSE_AGENT_TOKEN`. Set it where Codex starts. The node makes its
 first agent key itself on its first run, and `unbrowse agent token` prints that key's token; for a key of Codex's own,
-`unbrowse agent new codex` (or the window's Money, Add agent) makes one and prints its setup once:
+`unbrowse agent new codex` (or the window's Agents, Add agent) makes one and prints its setup once:
 
 ```sh
-export UNBROWSE_AGENT_TOKEN=<token>   # what `unbrowse agent token` prints, or the token `unbrowse agent new codex` shows
+# Nothing to set: the plugin starts `unbrowse mcp --agent first`, which reads the first key's token from the node's
+# keystore as it starts. For a key of Codex's own, `unbrowse agent new codex` shows its number: put it in place of first.
 ```
 
 Then add the repository as a marketplace and install the plugin:
 
 ```sh
-codex plugin marketplace add unbrowse-ai/unbrowse-core   # or ./ from a checkout
+codex plugin marketplace add unbrowse-ai/unbrowse   # or ./ from a checkout
 codex plugin add unbrowse@unbrowse
 ```
 
@@ -47,15 +48,20 @@ and Codex says so. The Codex app started from the Dock doesn't read your shell p
 ```
 
 - It adds the server to `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`) as `[mcp_servers.unbrowse]`, from
-  [`mcp-server.toml`](mcp-server.toml). The file is only appended to. If it already names an `unbrowse` server, it is
-  left alone. With Python 3.11 or later, the result is checked to parse before it's written.
+  [`mcp-server.toml`](mcp-server.toml). An older Unbrowse's `[mcp_servers.unbrowse]` (the 12.x `npx unbrowse mcp` or
+  `dist/cli.js mcp`, or an `unbrowse.ai` address) is replaced and the file as it was is kept beside it as
+  `config.toml.before-unbrowse-<time>`; every other setting stays as it was. This node's own server, and one no
+  Unbrowse install wrote, are left alone. With Python 3.11 or later, the result is checked before it's written: it must
+  parse, and only the `unbrowse` server may differ.
 - It copies the skills into `~/.agents/skills`, where Codex reads a user's skills.
+  A folder already there under a skill's name that isn't this copy is moved to `~/.agents/unbrowse-kept/`, outside
+  the skills folder so Codex doesn't load it, never deleted.
 - It can be run again.
 
 Use one route, not both: the plugin and `install.sh` each bring the skills, so Codex would list them twice.
 
-`codex mcp add unbrowse --url http://127.0.0.1:7788/mcp --bearer-token-env-var UNBROWSE_AGENT_TOKEN` adds the server
-alone, but leaves the tool timeout at Codex's 60 seconds. Add `tool_timeout_sec = 330` to the table it writes.
+`codex mcp add unbrowse -- unbrowse mcp` adds the server alone, but passes it no token and leaves the tool timeout at
+Codex's 60 seconds. Add `env_vars = ["UNBROWSE_AGENT_TOKEN"]` and `tool_timeout_sec = 330` to the table it writes.
 
 ## Configure
 
@@ -63,8 +69,9 @@ The server's settings:
 
 | Key | Value | Why |
 |---|---|---|
-| `url` | `http://127.0.0.1:7788/mcp` | Where the node listens |
-| `bearer_token_env_var` | `UNBROWSE_AGENT_TOKEN` | Sent as `Authorization: Bearer <token>` |
+| `command`, `args` | `unbrowse`, `["mcp"]` | `unbrowse mcp` (from `npm install -g unbrowse`) relays Codex's MCP messages to the node, each signed with the token: the token never goes over the wire, and Codex never sends it, so a process that took or relays the node's port keeps nothing it can use |
+| `env_vars` | `["UNBROWSE_AGENT_TOKEN"]` | The token, passed from Codex's environment to `unbrowse mcp` |
+| `env` | `{ UNBROWSE_NODE = "http://127.0.0.1:7788" }` | Where the node listens |
 | `startup_timeout_sec` | `20` | Codex's default is 10 |
 | `tool_timeout_sec` | `330` | `unbrowse_do` can walk a page in the node's browser, which takes minutes. The SDKs wait 330 s |
 

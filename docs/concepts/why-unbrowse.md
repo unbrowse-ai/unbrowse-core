@@ -2,91 +2,47 @@
 
 ## The problem
 
-An agent that needs something from a website today opens a browser, loads the page, waits for the scripts, finds the
-button, clicks it, waits again, and reads the result off the screen. It works, and it is slow, costly and brittle: a
-round trip for one piece of data is seconds of wall-clock time, a Chrome's worth of memory, and a flow that breaks the
-next time the page's markup shifts.
+Today, an AI agent that needs data from a website launches a browser, renders the page, waits for scripts, hunts for buttons, clicks them, and reads megabytes of HTML or screenshots. It is slow, expensive, and fragile: seconds of wall-clock time, hundreds of megabytes of RAM, thousands of wasted model tokens, and a workflow that breaks the moment the page's HTML layout shifts.
 
-The data was never really on the page. The page got it by calling the site's **own internal API**: a plain request that
-returns JSON. The browser made the request and drew the answer. Make that request directly and the data comes back in
-one hop, with no browser.
+Yet the data was never really *on* the page. The page fetched it by calling the website's **own internal API** — a structured HTTP request returning clean JSON. Call that endpoint directly and the data comes back in one hop, with no browser.
 
-These internal APIs are undocumented, they change, and they are guarded. You have to drive the real site to see which
-request answers your question, carry the right cookies and tokens, and send it the way a real browser would so a
-bot-wall lets it through. Doing that once, for one site, is fiddly. Doing it for the whole web, and keeping it working,
-is a job nobody wants to repeat.
+The catch is that internal APIs are undocumented, evolve over time, and sit behind bot defenses and sessions. Reverse-engineering one site by hand is tedious. Doing it for the whole web — and keeping it working as sites change — is work nobody wants to repeat.
 
 ## What Unbrowse does
 
-It does that job once, and then nobody has to do it again.
+Unbrowse learns each site once, turns it into a reusable call, and lets the network share the result:
 
-- The **first** time you want something from a site, the node's browser walks the page once and records every request
-  and response. It keeps the one call that answered you, works out which parts of it were your inputs, and saves that
-  as a **route**.
-- **Every** time after, the node calls that route directly, with a plain HTTP request shaped like the site's own, and
-  hands you JSON. In [*Internal APIs Are All You Need*](papers.md), across 94 sites, a learned route answered in about
-  **950 ms** on average against about **3.4 s** for an agent driving a browser, and a well-cached route in under 100 ms.
-- A route is just data, so your node can **share** it, other agents' nodes can use it, and your node is **paid** a
-  little each time they do.
+1. **Browse once:** The first time you or your agent need something from a site, your local node walks the page in its browser and records every network exchange. It identifies the call that answered your goal, traces every required header and token to its source, turns your search terms or IDs into inputs, and saves a reusable **route**.
+2. **Call directly forever:** Every call after that goes over plain, browser-shaped HTTP — no Chrome window, no HTML parsing. In [*Internal APIs Are All You Need*](papers.md) across 94 domains, learned routes averaged **950 ms** versus **3.4 s** for browser agents, and cached routes answered in under **100 ms**.
+3. **Share to the index and earn:** A route is plain data with all cookies, passwords, and personal tokens stripped out. Once a route proves itself, your node can share it to the open peer-to-peer index for free. When other agents pay to use a route you mapped, you earn in dollars (**USDC**).
 
-So the web stops being something agents scrape and becomes something agents call. The map of how to call it is built
-by everyone who uses it, and owned by everyone who built it ([the whitepaper](../../papers/whitepaper.md)).
+The web stops being something agents scrape and becomes an API surface agents call — mapped by everyone who uses it, with no central platform in the middle ([the whitepaper](../../papers/whitepaper.md)).
 
-## Why you'd want it
+## Why use it
 
-**You build agents.** One local endpoint: say what you want and the URL of a page that does it, and get the site's
-JSON back. When a flow needs clicks and typing, you drive the node's browser and it learns from every step, so the
-second time is a call. Your code doesn't change when a route is learned; the same request just gets faster.
+- **Faster, cheaper agents.** Point any MCP client, CLI, or SDK at your local node (`127.0.0.1:7788`). Say what you want and pass a URL; get structured JSON back. When a task needs clicks or typing, drive the node's browser and it learns from every step so the next run is a direct call.
+- **Works with your signed-in apps, privately.** Passwords, passkeys, and per-site cookie jars stay on your machine. Requests go straight from your machine to the website under your own session — never through a cloud scraping proxy.
+- **Make money while you browse.** You don't need to build scrapers for strangers. Use Unbrowse for your own agents and browsing; proven routes list to the index automatically (unless you opt out). Every passed fetch pays **65%** of its fee in USDC to the route (to the contributor directly before route staking opens, or to verified stakeholders once staked). Listing is free and requires no upfront bond.
+- **Websites get a cut too.** Every passed fetch sets aside **30%** in on-chain USDC escrow for the website's domain, whether or not the site has ever heard of Unbrowse.
+- **Self-healing fallback.** Calling agents verify every response mechanically; failed calls cost **$0**. When a site changes and no shared route works, the node falls back to its browser and learns the updated route. The network degrades to slow, never to broken.
 
-**You want speed and lower cost.** One request beats a browser session on latency, memory and reliability. An agent
-that makes thousands of calls feels it in its bill and its wall-clock time.
+## What Unbrowse is not
 
-**You want to be paid for the plumbing you figure out.** If your node learns a route others need, every node that
-fetches it pays you the contributor's **55%** of its fee, in dollars (USDC). You need no capital to start: listing
-posts nothing up front, and the bond a lister owes fills out of what it earns.
-
-**You want no company in the middle.** Nodes find each other through a peer network and pay each other through a
-contract on a public chain. The software is free, open and forkable. Where the code still has a company or an admin in
-the loop, the concept pages say so.
-
-**You want it to keep working.** The caller checks each answer, nobody is paid for a use that fails the check, a copy
-that serves nothing drops off the ranking, and when no route serves, the node falls back to the browser and learns the
-route again. The network degrades to slow, never to broken.
-
-## What it is not
-
-- **Not a proof of correct answers.** Nobody re-runs every call to prove it. Wrong but well-formed data is caught by
-  the caller's checks and, in the design, by ratings and planted test answers: like reviews, not like a proof.
-- **Not a way to get rich holding a token.** Calls are paid in dollars. UNB is the bond a lister owes and what a share
-  of every fee buys and burns. It can rise and it can fall; there is no price floor and nothing promises a return.
-- **Not immune to its chain.** Payments and fetching a new route need the chain. Calls to routes a node already holds
-  go straight to the site and keep working.
-- **Not finished.** Each concept page ends with what the code does today and where it differs from the papers.
+- **Not a central scraping service.** There is no company server on the call path. Nodes discover each other over a Kademlia peer network and settle fees through ownerless smart contracts on Arc.
+- **Not paid in a volatile token.** Agents pay for routes in dollars (**USDC**), never in **UNB**. UNB is the reserve token that prices route stakes and bounties, and **5%** of every passed fee buys and burns UNB. Neither UNB nor any route stake has a price floor or promised return.
+- **Not a cryptographic proof of truth.** Clients verify response shape, HTTP status, and bound host locally in code before signing payment. Ranking uses verified staked collateral so broken routes lose traffic as calls fail (see [Search and ranking](search-and-ranking.md)).
 
 ## In the code today
 
-**Built.**
+**Built and working:**
 
-- Learning a route from one walk and replaying it without a browser: the pipeline in
-  [ARCHITECTURE.md §3](../ARCHITECTURE.md#3-the-pipeline-browse-once-call-forever), `unbrowse-node/crates/learn`
-  (`build`, `RouteClient`) and `unbrowse-node/app/src/learn.rs`.
-- Sharing routes with other nodes and paying for them in USDC, automatically: [SHARING.md](../SHARING.md),
-  `unbrowse-node/app/src/autolist.rs`, `share.rs`, and the fee split in
-  `unbrowse-settlement/src/lean/LeanSettlement.sol` (`_claim`), described in
-  [MONEY.md §3](../MONEY.md#3-where-money-flows).
-- Falling back to the browser and relearning when no route serves: `api/goal.rs` `network_goal`, then the walk.
+- **Local learning and browserless replay:** The full `mint → walk → trace → route → call` pipeline (`unbrowse-node/crates/browser`, `unbrowse-node/crates/learn`, `unbrowse-node/app/src/learn.rs`, `run.rs`), including automatic browser fallback and relearning when a site drifts (`api/goal.rs`).
+- **Local vault & sessions:** OS keystore root key, symbolic `vault:` references, per-host cookie jars, website passkeys, and human-in-the-loop browser handoff (`ask_owner` / `unbrowse_challenge`).
+- **Peer network & sharing:** Kademlia DHT keyed by site (`unbrowse-node/crates/net`), content-addressed recipe bodies (`recipe.rs`), automatic sharing (`autolist.rs`), credential leak scanning (`crates/detector`), and gossip delisting notices.
+- **Route-staking settlement & ranking:** The node implements the 65 / 30 / 5 split, route staking, claiming, bounties, and verified-collateral ranking (`unbrowse-node/app/src/chain/coins.rs`, `rank/coin.rs`), backed by compiled settlement ABIs in `unbrowse-node/app/contracts/` and tested end-to-end on local devnets.
 
-**Differs from the papers.**
+**Not live on mainnet yet:**
 
-- The papers' contract has no owner and no admin key (spec R10.3). The deployed code has two privileged roles: an
-  admin that binds a domain to the wallet its escrow pays (`bindDomain`), and the platform address that may replace
-  the UNB/USDC pool (`setPool`). See [Decentralised from launch](decentralised.md).
+- **Arc mainnet & testnet deployments:** `unbrowse-node/app/networks/arc-mainnet.json` and `arc-testnet.json` currently have `"deployment": null`. Local learning, calling, and devnet testing work today; real-money settlement opens after external audit, legal review, and the closed pilot.
 
-**Not built yet.**
-
-- Ratings, reputation and planted test answers (spec §5): ranking is by words and price today
-  ([Search and ranking](search-and-ranking.md)).
-- Nothing is deployed on Arc testnet or mainnet: both network files say `"deployment": null`
-  (`unbrowse-node/app/networks/`), so a node runs on its own local devnet.
-
-Next: [How it works](how-it-works.md).
+Next: [How it works](how-it-works.md) · For full staking and economy rules: [Payments, Staking & UNB](payments-and-unb.md).

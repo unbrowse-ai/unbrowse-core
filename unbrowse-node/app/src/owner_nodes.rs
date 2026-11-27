@@ -12,14 +12,14 @@
 //!   grant and deposit. So a key the wallet granted pays from the wallet's deposit, which the owner funds and withdraws
 //!   from the wallet itself.
 //! - **The identity** (R1.12, R6.1, R7.22). Every node linked to the wallet lists, serves and earns under the wallet's
-//!   one identity, so its entries, reputation, bond and payouts are the wallet's (`listing::lister`). A listing is
-//!   still signed by the wallet's own key, never by a key the wallet granted (issue #184, `FraudCourt.signedFor`): a
-//!   key the wallet granted pays and signs nothing else, so a stolen node key costs at most its cap and never the
-//!   wallet's bond. A node that doesn't hold the wallet's key keeps each listing until the owner's wallet signs it
-//!   (`to_sign`, `sign_listing`), as the wallet sends its own grants.
-//! - **Checks** (spec §76.2 item 2). The wallet stakes, and a line paid from its deposit is its check, whichever of its
-//!   keys signed the voucher: the node sends the check (`chain::check_lines`) naming the wallet as staker, with no
-//!   signature of the wallet's, since nothing links the line to another staker.
+//!   one identity, so its entries, reputation, coins and payouts are the wallet's (`listing::lister`). A listing is
+//!   still signed by the wallet's own key, never by a key the wallet granted (issue #184): a key the wallet granted pays
+//!   and signs nothing else, so a stolen node key costs at most its cap and never the wallet's credit for an entry. A
+//!   node that doesn't hold the wallet's key keeps each listing until the owner's wallet signs it (`to_sign`,
+//!   `sign_listing`), as the wallet sends its own grants.
+//! - **Checks** (`coin.check`). The wallet stakes route coins, and a line paid from its deposit is its check, whichever
+//!   of its keys signed the voucher: Settlement's claim notes each line for its payer, the wallet
+//!   (`CoinStakes.noteLine`), so the node sends nothing for it.
 //!
 //! Peers that don't run this lose nothing: an old node keeps paying from its own deposit, and an old server checks the
 //! wallet's grant and deposit as it checks any payer's. *(contract for the grant and the deposit; client for which payer
@@ -149,7 +149,7 @@ pub async fn sign_listing(node: St<'_>, id: &str, signature: &str) -> Result<ser
         ms: None,
         unb: None,
         tx: None,
-        note: Some(if spread { "It is listed under your wallet's identity now.".into() } else { "It is listed under your wallet's identity once its root is posted.".into() }),
+        note: Some(if spread { "It is listed under your account now.".into() } else { "It is listed under your account once its root is posted.".into() }),
     });
     node.events.emit("activity", ());
     Ok(serde_json::json!({ "id": id, "spread": spread }))
@@ -339,6 +339,7 @@ mod tests {
             auto: false,
             cap_set: false,
             payers: vec![(1, payer.map(|p| p.to_checksum(None)))],
+            gateway: None,
         };
         let all = [key(0, Some(w), false), key(1, None, false), key(2, Some(w), true), key(3, Some(other), false)];
         let named = |wallet| named_elsewhere(&all, wallet).iter().map(|a| a.index).collect::<Vec<_>>();
@@ -419,7 +420,7 @@ mod tests {
 
         let owner = attacker.address().to_string();
         let signature = format!("0x{}", hex::encode(attacker.sign_message_sync(link::message(&me, &owner, "ab12").as_bytes()).unwrap().as_bytes()));
-        let forged = link::Link { owner, nonce: "ab12".into(), signature, linked: 1, seal: None };
+        let forged = link::Link { owner, nonce: "ab12".into(), signature, linked: 1, seal: None, vid: None };
         store::write_json(&store::home().join("owner.json"), &unbrowse_files::LINK, &forged).unwrap();
         assert!(link::signed_in(&n).is_some(), "the file checks as a link");
         let (now, own) = (chain::current_epoch(&n.chain).await.unwrap(), chain::owner_address(n.keys.as_ref()).unwrap());
@@ -479,7 +480,7 @@ mod tests {
         let route: store::Route = serde_json::from_value(serde_json::json!({
             "id": "route-items", "site": "shop.localtest.me", "what": "Search items", "method": "GET", "path": "/api/items",
             "root": "http://shop.localtest.me:1/?q=lamps", "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
-            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "http://shop.localtest.me:1/api/items?q={q}", "needs_browser": false,
                 "response_shape": { "items": [{ "id": "number" }] }, "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] },
         }))

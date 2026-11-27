@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {Test} from "forge-std/Test.sol";
+import {LeanStack} from "../utils/LeanStack.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
-import {IUnbPool} from "../../src/lean/IUnbPool.sol";
+import {UnbPool} from "../../src/lean/Pool.sol";
 import {IIdentityRegistry} from "../../src/lean/Listings.sol";
-import {booksFor} from "../utils/Stakes.sol";
-import {RouteStakes} from "../../src/lean/RouteStakes.sol";
-import {Domains} from "../../src/lean/Domains.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
 
 /// A deposit drawn by an EIP-3009 authorisation (spec §75.4): one call, no approval, and the account it credits is
 /// part of what the payer signed.
-contract DepositWithAuthorizationTest is Test {
+contract DepositWithAuthorizationTest is LeanStack {
     USDC usdc;
     LeanSettlement s;
 
@@ -27,19 +24,26 @@ contract DepositWithAuthorizationTest is Test {
         vm.warp(TestZone.T);
         usdc = new USDC(6);
         UNB unb = new UNB();
-        (RouteStakes st, Domains dm) = booksFor(address(this), 1 days, TestZone.anchors(), 14);
-        s = new LeanSettlement(
-            usdc, unb, 1 days, 30, makeAddr("platform"), IUnbPool(address(0)), IIdentityRegistry(address(0)), st, dm, address(0)
+        // A deposit swaps nothing, so the pool every Settlement names can stand empty here.
+        (s,) = _deployLean(
+            usdc, unb, new UnbPool(usdc, unb), 1 days, TestZone.anchors(), 14, IIdentityRegistry(address(0))
         );
         payer = vm.addr(PAYER_PK);
         usdc.faucet(payer, 100e6);
     }
 
-    function _sign(uint256 pk, address from, uint256 value, uint256 validBefore, bytes32 nonce) internal view returns (bytes memory) {
+    function _sign(uint256 pk, address from, uint256 value, uint256 validBefore, bytes32 nonce)
+        internal
+        view
+        returns (bytes memory)
+    {
         bytes32 structHash = keccak256(
-            abi.encode(usdc.RECEIVE_WITH_AUTHORIZATION_TYPEHASH(), from, address(s), value, uint256(0), validBefore, nonce)
+            abi.encode(
+                usdc.RECEIVE_WITH_AUTHORIZATION_TYPEHASH(), from, address(s), value, uint256(0), validBefore, nonce
+            )
         );
-        (uint8 v, bytes32 r, bytes32 sg) = vm.sign(pk, keccak256(abi.encodePacked(hex"1901", usdc.DOMAIN_SEPARATOR(), structHash)));
+        (uint8 v, bytes32 r, bytes32 sg) =
+            vm.sign(pk, keccak256(abi.encodePacked(hex"1901", usdc.DOMAIN_SEPARATOR(), structHash)));
         return abi.encodePacked(r, sg, v);
     }
 

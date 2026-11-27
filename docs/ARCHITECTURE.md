@@ -73,7 +73,7 @@ flowchart TB
 | [`unbrowse-node/`](../unbrowse-node) | The node: agent API (HTTP + MCP), route learner, vault, wallet, window | Rust, Zig, TS |
 | [`unbrowse-browser/`](../unbrowse-browser) | `agent-browser-core`, a fork that records every request and typed value | Rust |
 | [`unbrowse-sdk/`](../unbrowse-sdk) | `unbrowse` for npm + PyPI: the node, its browser, the skill, the client | TS, Python |
-| [`unbrowse-settlement/`](../unbrowse-settlement) | The contracts that pay contributors, sites, holders and the network | Solidity |
+| [`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts) | Compiled ABIs for the Arc settlement, route-staking, domain, and bounty contracts | JSON ABI |
 | [`unbrowse-node/crates/net`](../unbrowse-node/crates/net) | The peer network: Kademlia keyed by site, route bodies by content id | Rust |
 | [`unbrowse-node/crates/files`](../unbrowse-node/crates/files) | The format and version of every file the node writes | Rust |
 | [`unbrowse-telemetry/`](../unbrowse-telemetry) | The worker that takes nodes' anonymous usage events, and files their scrubbed bug reports as public GitHub issues | JavaScript |
@@ -171,7 +171,8 @@ runs the claim loop once a minute; and serves the agent and owner APIs, without 
 `agents.json` and `vault.json` (small indexes, no secret in them; `store.rs`), `jars/<host>.json` (each site's session)
 with `jars/<host>.json.scope` (how far each of its cookies reaches — the `Domain` the site set it for, so a call
 sends a clearance down the site as the browser that earned it would), `profiles/` (each site's browser profile),
-`devnet/` (the local chain), `versions/` (unpacked releases) and `owner.token` (readable only by the owner).
+`devnet/` (the local chain), `versions/` (unpacked releases), `owner.token` (readable only by the owner) and `nonces-taken` (the signed requests the node took in the last two minutes and the latest its clock has read, written
+to disk before each request runs, so neither a restart nor a clock set back takes one of them again).
 
 ```mermaid
 flowchart TB
@@ -202,10 +203,13 @@ flowchart TB
     core <--> ch["chain"]
 ```
 
-**When only a person can get past** (a login the vault has no entry for, a two-step code, a human check), an agent
-calls `unbrowse_browse ["ask_owner", "..."]`. The page shows live in the window's **Browser** screen; the owner clicks
-and types on it; the agent carries on, signed in, in the site's own profile. The agent never sees what the owner types,
-and the owner's manual sign-in is never turned into a route.
+**When only a person can get past** (a login the vault has no entry for, a two-step code, a human check), an agent that
+can see the page meets a check itself with `unbrowse_challenge`: the node shows the page as a picture, the agent's own
+model reads it, and the node takes one click, drag or key at a time until the page stops asking. What a picture cannot
+settle — a password, a one-time code — is the owner's, and the agent calls `unbrowse_browse ["ask_owner", "..."]`. The
+page shows live in the window's **Browser** screen; the owner clicks and types on it; the agent carries on, signed in,
+in the site's own profile. The agent never sees what the owner types, and the owner's manual sign-in is never turned
+into a route.
 
 ---
 
@@ -307,12 +311,12 @@ sequenceDiagram
     P->>Ch: verify the voucher pays this entry's fee
     P-->>C: the body bytes
     Note over C: check bytes == content id (R7.19),<br/>make it a local route, run it
-    Note over C: the use's receipt line names P as its server, which earns P the serving share.<br/>Kept only once that line passes, then reused with no new payment while it works
+    Note over C: the use's receipt line names P as its server; no server is paid a share of the fee.<br/>Kept only once that line passes, then reused with no new payment while it works
 ```
 
 Providers that fail or serve mismatched bytes are set aside for that body on a doubling schedule. libp2p carries it
-(Kademlia, relay, DCUtR hole-punching over TCP/QUIC). Holding a route on chain (`holdRoute`) isn't needed to be paid
-for serving it: since #60 a line pays the server it names (`share.rs`, `api/call.rs` `bill`).
+(Kademlia, relay, DCUtR hole-punching over TCP/QUIC). Serving a body earns its node no share of the fee, and holding
+another contributor's route writes nothing to the chain: `held.json` is the whole record (`peers::hold_tick`).
 
 The whole network, its protocols, their bounds and timeouts, NAT, light mode and what a node does when the chain or a
 peer stops answering: [NETWORK.md](NETWORK.md).
@@ -332,13 +336,13 @@ holds, how a listing is signed and checked, and how a caller pays for, keeps and
 
 Fees settle on **Arc** (an EVM network) or on a **local devnet** — Anvil, state in `~/.unbrowse/devnet`, that forks Arc
 testnet so the ERC-8004 registries sit at their real addresses. On the devnet the node deploys a test USDC, a test UNB,
-a stand-in UNB/USDC pool, the route stakes and the **LeanSettlement** contract; on a live
+a stand-in UNB/USDC pool, the domain proofs, the four route-coin contracts and the **LeanSettlement** contract; on a live
 network every node shares the contracts named in its network file (`unbrowse-node/app/networks/<name>.json`), which an
 operator deploys once with `unbrowse-node chain deploy` ([OPERATIONS.md](OPERATIONS.md)). On Arc, Settlement is built on
 Arc's own USDC. On Arc mainnet it is built on UNB's existing pool and token, which the repository's `arc-mainnet.json` doesn't
 name: the operator names them on their own machine (`UNBROWSE_ARC_MAINNET_UNB`, and UNB's v4 pool by its key, `UNBROWSE_ARC_MAINNET_V4_*`, which the deploy puts the adapter `V4UnbPool` over), and a
-mainnet deploy refuses to deploy its own (`chain::mainnet_guard`). Fees settle in **USDC**, the one entry bond per wallet
-in **UNB** (spec §41). On a live chain the node's key pays its own gas in Arc's native USDC; there is no sponsor (spec §76).
+mainnet deploy refuses to deploy its own (`chain::mainnet_guard`). Fees settle in **USDC**; route coins trade against
+**UNB**, and nothing is bonded. On a live chain the node's key pays its own gas in Arc's native USDC; there is no sponsor (spec §76).
 A devnet is only ever cheaper. What each write costs, where a fee goes and how a new owner
 starts: [MONEY.md](MONEY.md). Neither Arc network file names a deployment yet.
 
@@ -396,17 +400,21 @@ sequenceDiagram
     participant Owner as Payer (node's key)
     participant Agent as Agent key
     participant SC as LeanSettlement
+    participant Coins as Coin contracts
     participant Pool as UNB/USDC pool
 
     Owner->>SC: deposit(USDC)
     Owner->>SC: authorizeAgent(key, cap per epoch, expiry)
     Note over Agent: each paid fetch adds a receipt line,<br/>the agent key signs a running voucher
-    Owner->>SC: claim / claimBatch(voucher, signature, lines, proofs)
+    Owner->>SC: claimBatch(voucher, signature, lines, proofs)
     SC->>SC: draw each fee from the payer's deposit
-    SC->>SC: split each fee 55 / 30 / 5 / 5 / 5
-    SC->>Pool: buy UNB for short bonds (the burn share waits in the buffer)
+    SC->>SC: split each fee 65 / 30 / 5
+    SC->>Coins: the route's share, per entry and payer
+    Coins->>Coins: pay the coin's staked, checked coins in USDC
+    Coins->>Pool: swap the rest for UNB
+    Coins->>Coins: buy the entry's coin on its curve and stake it for the payer
     Anyone->>SC: burnBatch(), once an epoch: buy UNB with the buffer and burn it
-    Note over SC: earnings vest 14 epochs, then withdrawVested
+    Note over Coins: stakers claim their USDC at any time; nothing vests
 ```
 
 ### The split, per detail fee (spec §47.2)
@@ -414,27 +422,23 @@ sequenceDiagram
 ```mermaid
 pie showData
     title Detail fee split
-    "Contributor (learned the entry)" : 55
+    "The route (its coin's stakers, then a buy for the payer)" : 65
     "Website escrow (per domain)" : 30
-    "Platform" : 5
-    "Serving nodes (named on the line)" : 5
     "Bought-and-burned (remainder)" : 5
 ```
 
 | Share | Who | Notes |
 |---|---|---|
-| 55% | the contributor whose entry served the call | up to half bought as UNB into its bond while the bond is short of its target; the rest vests 14 epochs, then `withdrawVested` |
-| 30% | the website, per domain | escrow; released by `Domains.releaseEscrow` 14 epochs after the domain proves its wallet with DNSSEC (`claimEscrow`) or is bound to it by HTTP witnesses (`requestDomain`, R4.15; then only what accrued after the binding), then paid to it directly |
-| 5% | platform | sent at once |
-| 5% | the nodes the line names as servers | split equally; never the payer or its own agent keys; withheld and vested like the contributor's |
-| 5% | bought-and-burned | the remainder, so the five always sum to the fee; waits in the burn buffer until `burnBatch`, once an epoch, buys UNB through the pool and burns it |
+| 65% | the route | sent to `CoinFetch`: the entry's staked, checked coins are paid their part in USDC, and the rest is swapped for UNB, buys the entry's coin on its curve and is staked for the payer. An entry with no coin yet has its share owed to its contributor in USDC |
+| 30% | the website, per domain | escrow; released by `Domains.releaseEscrow` 14 epochs after the domain proves its wallet with DNSSEC (`claimEscrow`), then paid to it directly; a domain without DNSSEC can't be proven, and its share waits in escrow |
+| 5% | bought-and-burned | the remainder, so the three always sum to the fee; waits in the burn buffer until `burnBatch`, once an epoch, buys UNB through the pool and burns it |
+
+No server and no platform is paid a share.
 
 **What the contract enforces:** a deposit moves only against a voucher the payer's agent signed, capped by the key's cap
 per epoch and the payer's deposit; a voucher for epoch `e` is claimable in `e` and `e + 1`; a withdrawal waits two
-epochs, so a payer can't leave ahead of vouchers it signed; each line is spent once. The split, vesting and bond
-parameters are constants; the tokens are fixed per deployment; only the platform may replace the pool. Every action
-that costs gas or tokens, what it costs measured, and how a node pays its own way are in [MONEY.md](MONEY.md). Contract detail in
-[`unbrowse-settlement/`](../unbrowse-settlement).
+epochs, so a payer can't leave ahead of vouchers it signed; each line is spent once. The split and every route-coin
+number are fixed at deployment, with the tokens and the pool; nobody can change them. Every action that costs gas or tokens, what it costs measured, and how a node pays its own way are in [MONEY.md](MONEY.md). For the full route-staking and economy design, see [Payments, Staking & UNB](concepts/payments-and-unb.md).
 
 ---
 
@@ -454,7 +458,7 @@ flowchart TB
     door -->|no| callit
     door -->|yes| ask["ask_owner → window → owner signs in"]
     ask --> callit
-    callit --> receipt["paid fetch → receipt line →<br/>running voucher → claim →<br/>55/30/5/5/5 split"]
+    callit --> receipt["paid fetch → receipt line →<br/>running voucher → claim →<br/>65/30/5 split"]
 ```
 
 ### Under faults: the Antithesis harness

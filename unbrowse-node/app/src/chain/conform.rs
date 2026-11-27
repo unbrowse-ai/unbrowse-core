@@ -8,15 +8,19 @@
 //!   sources compile to (`contracts/runtime.json`, written by `unbrowse-settlement/script/runtime-manifest.py`). The
 //!   metadata changes with a comment, so a comment never costs a redeploy;
 //! - **its links**: blanking the immutables leaves them to be read. Each contract must name the others back, and the
-//!   values a deploy fixes must be the ones it always fixes: the leak verifier is Groth16's, on the pinned program, and
-//!   stake unbonds in `UNBOND` epochs. Otherwise a constructor of someone's own could point the right code at the
-//!   wrong books.
+//!   values a deploy fixes must be the ones it always fixes: every `route_coin.*` number (`coins::ROUTE_COIN`), the
+//!   fetch's gas and window. Otherwise a constructor of someone's own
+//!   could point the right code at the wrong books, or at other economics.
+//!
+//! The route-coin set is walked from Settlement (`fetch`, `coinStakes`, `coinBounties`) and from there to the factory,
+//! and the clone implementation every coin delegates to; a coin itself is checked before the
+//! node approves or trades it (`coins::verify_coin`), against the implementation verified here.
 //!
 //! A deployment that fails is refused like one that isn't there: the node runs, and only what needs Settlement says
 //! why it can't. Nothing here is a rule a peer has to agree to, so nodes on older builds don't change what it finds.
 //!
 //! What this doesn't reach: storage a constructor of someone's own wrote (only the creation transaction shows that),
-//! Settlement's platform address and the open values (a deploy chooses them, and nothing here says what they must be),
+//! the curves' fee recipient and the open values (a deploy chooses them, and nothing here says what they must be),
 //! and UNB, which on mainnet is the network's own token, not this code; it is held to the pool's pair.
 
 use std::collections::HashMap;
@@ -36,19 +40,6 @@ sol! {
     #[sol(rpc)]
     interface ListingsLinks {
         function identity() external view returns (address);
-    }
-    /// What the fraud court was made with.
-    #[sol(rpc)]
-    interface CourtLinks {
-        function stakes() external view returns (address);
-        function verifier() external view returns (address);
-        function leakProgram() external view returns (bytes32);
-    }
-    /// What the bounties settle in, and the books of their break reports.
-    #[sol(rpc)]
-    interface BountiesLinks {
-        function unb() external view returns (address);
-        function breaks() external view returns (address);
     }
     /// The pair a pool trades.
     #[sol(rpc)]
@@ -123,8 +114,20 @@ fn names<T: PartialEq + std::fmt::Debug>(net: &arc::Network, what: &str, found: 
     }
 }
 
+/// The addresses `check` verified, as it read them: what the node keeps of the deployment and the only ones it ever
+/// approves or pays through. They are never read from the RPC again, so an answer that differs later can't put another
+/// address behind a write.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Verified {
+    pub dnssec: Address,
+    pub domains: Address,
+    pub listings: Address,
+    pub coins: Coins,
+}
+
 /// Walks the deployment from Settlement: every contract it is made of is this node's code, and they name each other.
-pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment) -> Result<(), Missing> {
+/// What it verified, for the node to keep.
+pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment) -> Result<Verified, Missing> {
     same_code(p, net, "Settlement", "LeanSettlement", d.settlement).await?;
     let me = d.settlement;
     let s = LeanSettlement::new(me, p);
@@ -134,29 +137,12 @@ pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment)
     names(net, "Settlement's UNB", unb, d.unb)?;
     let pool = read!(net, "Settlement's pool", s.pool());
     names(net, "Settlement's pool", pool, d.pool)?;
-    names(net, "Settlement's unbonding, in epochs,", read!(net, "Settlement's unbonding", s.unbondEpochs()), UNBOND)?;
 
     let at = read!(net, "Settlement's listings", s.listings());
     same_code(p, net, "Settlement's listings", "Listings", at).await?;
     names(net, "The listings' Settlement", read!(net, "the listings' Settlement", NamesSettlement::new(at, p).settlement()), me)?;
     names(net, "The listings' registry", read!(net, "the listings' registry", ListingsLinks::new(at, p).identity()), net.identity)?;
-
-    let at = read!(net, "Settlement's failure cap", s.failures());
-    same_code(p, net, "Settlement's failure cap", "FailureCap", at).await?;
-    names(net, "The failure cap's Settlement", read!(net, "the failure cap's Settlement", NamesSettlement::new(at, p).settlement()), me)?;
-
-    let stakes = read!(net, "Settlement's route stakes", s.stakes());
-    same_code(p, net, "Settlement's route stakes", "RouteStakes", stakes).await?;
-    let books = RouteStakes::new(stakes, p);
-    names(net, "The route stakes' Settlement", read!(net, "the route stakes' Settlement", books.settlement()), me)?;
-    let court = read!(net, "the fraud court", books.court());
-    same_code(p, net, "The fraud court", "FraudCourt", court).await?;
-    let links = CourtLinks::new(court, p);
-    names(net, "The fraud court's stakes", read!(net, "the fraud court's stakes", links.stakes()), stakes)?;
-    let verifier = read!(net, "the leak verifier", links.verifier());
-    same_code(p, net, "The leak verifier", "SP1VerifierGroth16", verifier).await?;
-    let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().map_err(|_| Missing::Absent("the pinned leak program's key isn't 32 bytes of hex".into()))?;
-    names(net, "The leak program", read!(net, "the leak program", links.leakProgram()), program)?;
+    let listings = at;
 
     let domains = read!(net, "Settlement's domain proofs", s.domains());
     same_code(p, net, "Settlement's domain proofs", "Domains", domains).await?;
@@ -166,17 +152,8 @@ pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment)
     names(net, "The domain proofs' verifier", read!(net, "the domain proofs' verifier", proofs.dnssec()), dnssec)?;
     same_code(p, net, "The DNSSEC verifier", "FixedDNSSEC", dnssec).await?;
 
-    // Settlement may run with neither: what it doesn't name it never pays through.
-    let bounties = read!(net, "Settlement's bounties", s.bounties());
-    if bounties != Address::ZERO {
-        same_code(p, net, "Settlement's bounties", "Bounties", bounties).await?;
-        names(net, "The bounties' Settlement", read!(net, "the bounties' Settlement", NamesSettlement::new(bounties, p).settlement()), me)?;
-        let links = BountiesLinks::new(bounties, p);
-        names(net, "The bounties' UNB", read!(net, "the bounties' UNB", links.unb()), unb)?;
-        let breaks = read!(net, "the bounties' break reports", links.breaks());
-        same_code(p, net, "The bounties' break reports", "Breaks", breaks).await?;
-        names(net, "The break reports' Settlement", read!(net, "the break reports' Settlement", NamesSettlement::new(breaks, p).settlement()), me)?;
-    }
+    let coins = check_coins(p, net, d, unb, pool).await?;
+    let verified = Verified { dnssec, domains, listings, coins };
     if pool != Address::ZERO {
         let code = code_at(p, net, "Settlement's pool", pool).await?;
         if !built_from("UnbPool", &code) && !built_from("V4UnbPool", &code) {
@@ -186,7 +163,75 @@ pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment)
         names(net, "The pool's USDC", read!(net, "the pool's USDC", pair.usdc()), d.usdc)?;
         names(net, "The pool's UNB", read!(net, "the pool's UNB", pair.unb()), unb)?;
     }
-    Ok(())
+    Ok(verified)
+}
+
+/// The route-coin set Settlement pays through, walked from it: the fetch, the stakes and the bounties Settlement names,
+/// the factory they name, and the implementation every coin is a clone of. Each is this build's code, names the others and Settlement back, carries the numbers every deployment
+/// fixes, and is the address the network's file records under `coins`.
+async fn check_coins(p: &impl Provider, net: &arc::Network, d: &Deployment, unb: Address, pool: Address) -> Result<Coins, Missing> {
+    use super::coins::{CoinBounties, CoinFetch, CoinStakes, RouteCoins, FETCH_GAS, FETCH_MAX_DRIFT_BPS, FETCH_WINDOW, ROUTE_COIN};
+    let me = d.settlement;
+    let s = LeanSettlement::new(me, p);
+    let fetch = read!(net, "Settlement's fetch", s.fetch());
+    let stakes = read!(net, "Settlement's coin stakes", s.coinStakes());
+    let bounties = read!(net, "Settlement's coin bounties", s.coinBounties());
+    same_code(p, net, "Settlement's fetch", "CoinFetch", fetch).await?;
+    same_code(p, net, "Settlement's coin stakes", "CoinStakes", stakes).await?;
+    same_code(p, net, "Settlement's coin bounties", "CoinBounties", bounties).await?;
+    let f = CoinFetch::new(fetch, p);
+    let route_coins = read!(net, "the fetch's coins", f.COINS());
+    same_code(p, net, "The route coins", "RouteCoins", route_coins).await?;
+    names(net, "The fetch's Settlement", read!(net, "the fetch's Settlement", f.SETTLEMENT()), me)?;
+    names(net, "The fetch's stakes", read!(net, "the fetch's stakes", f.STAKES()), stakes)?;
+    names(net, "The fetch's pool", read!(net, "the fetch's pool", f.POOL()), pool)?;
+    names(net, "The fetch's USDC", read!(net, "the fetch's USDC", f.USDC()), d.usdc)?;
+    names(net, "The fetch's gas", read!(net, "the fetch's gas", f.FETCH_GAS()), U256::from(FETCH_GAS))?;
+    names(net, "The fetch's window", read!(net, "the fetch's window", f.WINDOW()), U256::from(FETCH_WINDOW))?;
+    names(net, "The fetch's drift bound", read!(net, "the fetch's drift bound", f.MAX_DRIFT_BPS()), U256::from(FETCH_MAX_DRIFT_BPS))?;
+
+    let rc = RouteCoins::new(route_coins, p);
+    names(net, "The route coins' Settlement", read!(net, "the route coins' Settlement", rc.SETTLEMENT()), me)?;
+    names(net, "The route coins' UNB", read!(net, "the route coins' UNB", rc.UNB()), unb)?;
+    names(net, "The route coins' bounties", read!(net, "the route coins' bounties", rc.BOUNTIES()), bounties)?;
+    let e18 = U256::from(10u64).pow(U256::from(18u64));
+    let supply = U256::from(ROUTE_COIN.supply) * e18;
+    names(net, "The coins' supply (route_coin.supply)", read!(net, "the coins' supply", rc.SUPPLY()), supply)?;
+    names(net, "The curves' virtual UNB (route_coin.virtual_unb)", read!(net, "the virtual UNB", rc.VIRTUAL_UNB()), U256::from(ROUTE_COIN.virtual_unb) * e18)?;
+    names(net, "The trade fee (route_coin.trade_fee)", read!(net, "the trade fee", rc.TRADE_FEE_BPS()), U256::from(ROUTE_COIN.trade_fee_bps))?;
+    names(net, "The snipe tax (route_coin.snipe_start)", read!(net, "the snipe tax", rc.SNIPE_START_BPS()), U256::from(ROUTE_COIN.snipe_start_bps))?;
+    names(net, "The snipe window (route_coin.snipe_window)", read!(net, "the snipe window", rc.SNIPE_WINDOW()), U256::from(ROUTE_COIN.snipe_window))?;
+    let implementation = read!(net, "the coins' implementation", rc.IMPLEMENTATION());
+    same_code(p, net, "The coins' implementation", "RouteCoin", implementation).await?;
+
+    let st = CoinStakes::new(stakes, p);
+    names(net, "The stakes' coins", read!(net, "the stakes' coins", st.COINS()), route_coins)?;
+    names(net, "The stakes' Settlement", read!(net, "the stakes' Settlement", st.SETTLEMENT()), me)?;
+    names(net, "The stakes' fetch", read!(net, "the stakes' fetch", st.FETCH()), fetch)?;
+    names(net, "The stakes' bounties", read!(net, "the stakes' bounties", st.BOUNTIES()), bounties)?;
+    names(net, "The stakes' USDC", read!(net, "the stakes' USDC", st.USDC()), d.usdc)?;
+    names(net, "The default exit delay (route_coin.unstake_delay)", read!(net, "the default exit delay", st.DEFAULT_DELAY()), ROUTE_COIN.unstake_delay)?;
+
+    let b = CoinBounties::new(bounties, p);
+    names(net, "The bounties' Settlement", read!(net, "the bounties' Settlement", b.SETTLEMENT()), me)?;
+    names(net, "The bounties' coins", read!(net, "the bounties' coins", b.COINS()), route_coins)?;
+    names(net, "The bounties' stakes", read!(net, "the bounties' stakes", b.STAKES()), stakes)?;
+    names(net, "The bounties' pool", read!(net, "the bounties' pool", b.POOL()), pool)?;
+    names(net, "The lister's share (route_coin.bounty_lister_share)", read!(net, "the lister's share", b.LISTER_SHARE_BPS()), U256::from(ROUTE_COIN.bounty_lister_share_bps))?;
+    names(net, "The use cap (route_coin.bounty_use_cap)", read!(net, "the use cap", b.USE_CAP_BPS()), U256::from(ROUTE_COIN.bounty_use_cap_bps))?;
+
+    let found = Coins {
+        route_coins,
+        route_coin_implementation: implementation,
+        coin_stakes: stakes,
+        coin_fetch: fetch,
+        coin_bounties: bounties,
+        chain_id: d.coins.chain_id,
+        block: d.coins.block,
+    };
+    // The file's word, checked against the chain's: a file naming other coin contracts names nothing this node uses.
+    names(net, "The network file's coin contracts", (d.coins.route_coins, d.coins.coin_stakes, d.coins.coin_fetch, d.coins.coin_bounties), (route_coins, stakes, fetch, bounties))?;
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -197,17 +242,26 @@ mod tests {
     /// (CI's `runtime-manifest.py --check` holds it, and those made by a constructor, to the sources.)
     #[test]
     fn the_manifest_is_what_the_node_carries() {
+        use super::super::coins::{CoinBounties, CoinFetch, CoinStakes, RouteCoins};
         for (name, code) in [
             ("LeanSettlement", &LeanSettlement::DEPLOYED_BYTECODE),
-            ("RouteStakes", &RouteStakes::DEPLOYED_BYTECODE),
             ("Domains", &Domains::DEPLOYED_BYTECODE),
-            ("SP1VerifierGroth16", &SP1VerifierGroth16::DEPLOYED_BYTECODE),
             ("UnbPool", &UnbPool::DEPLOYED_BYTECODE),
             ("V4UnbPool", &V4UnbPool::DEPLOYED_BYTECODE),
+            ("RouteCoins", &RouteCoins::DEPLOYED_BYTECODE),
+            ("CoinStakes", &CoinStakes::DEPLOYED_BYTECODE),
+            ("CoinFetch", &CoinFetch::DEPLOYED_BYTECODE),
+            ("CoinBounties", &CoinBounties::DEPLOYED_BYTECODE),
         ] {
             assert!(built_from(name, code), "{name}: run unbrowse-settlement/script/runtime-manifest.py");
         }
-        assert!(!built_from("SP1VerifierGroth16", &SP1MockVerifier::DEPLOYED_BYTECODE), "the mock is no verifier for a shared network");
+        // Every contract the walk reads must have a record, the one a constructor makes (RouteCoin) included.
+        for name in ["Listings", "FixedDNSSEC", "RouteCoin"] {
+            let _ = expected(name);
+        }
+        // A coin's own code, a 77-byte clone, is none of these: it is checked as a clone (`coins::verify_coin`).
+        let clone = super::super::coins::clone_runtime(Address::repeat_byte(1), FixedBytes::repeat_byte(2));
+        assert!(!built_from("RouteCoin", &clone), "a clone is not its implementation");
     }
 
     /// The deployments this build ships run its code, read from the chains themselves. A release whose network file

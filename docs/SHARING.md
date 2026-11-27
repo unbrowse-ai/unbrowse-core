@@ -34,7 +34,7 @@ page) holds:
 |---|---|
 | `site`, `method`, `endpoint` | the host and the target step's method and URL template |
 | `root` | the page the flow starts from, walked again when the site drifts, without its query or fragment |
-| `params` | what the caller supplies, each with its name, whether it is a secret, and its JSON type. Version 2 adds `optional`, the page's own `default` for one, and on a call that needs no session the `options` the page offers |
+| `params` | what the caller supplies, each with its name, whether it is a secret, and its JSON type. Version 2 adds `optional`, the page's own `default` for one, and on a call that needs no session the `options` the page offers. A secret never has a default. Nor does any value the owner's own session gave the page: text they typed, an option they selected, a choice made by a click (whose text the page chose, and may be a token): such an input goes out with no default, an optional one's included, whatever the site said back, and a body in which the value still appears anywhere, matched whole, isn't listed (`Route::given`). And a route any input of which the owner's own browsing session gave is held to the same sources as a walk with a fragment (`Route::session_gave`): what the page made from the owner's value (a code wrapped in base64, sent under another name) can't be found by its text, so every constant must be found in what the site served before the walk's page code ran. A value a caller named for a walk through the API is their own word, and doesn't trigger it. A value the walked address carried only in its fragment never reached a server there, and never leaves the node with a shared route: read from the owner's own walked address at the sharing boundary (`recipe::compile_with`, `fragment_only`), whatever the site answered and however short, it goes out as an input the caller fills with no default, and a body in which it still appears anywhere, matched whole, isn't listed. The owner's own copy may keep a fragment search term as its default, since it came from the owner's address bar and stays on this machine; one the walk sends where a credential goes (a cookie, a header that isn't the browser's own) or that the site is sent and never says back is a secret on the owner's copy too (`trace::fragment_credential`), its walked value kept nowhere (`learn::withhold_secrets`). A walk that was at any address with a fragment, of any shape (`#q=lamps`, `#/reset/…`, `#…`), is held to more, and so is one whose capture can't show it wasn't: the walk's own address, a redirect's `Location`, a callback the page went on to, a hash or history change its code made, a frame inside it (the walk's capture records every address each frame was at, `session::page_address`; a browsing session's capture doesn't, and is read as one that may have been). The page's code reads a fragment whole and what it makes from it can't be found by its text, so on such a walk every text the route carries that the walk wrote (each constant value, each key it goes under, each step's host, each key of the answer it expects) must be found whole in bytes served before any of the walk's page code ran (`learn::page_made`, `sources_before_code`): the walked address outside its fragment, the walk's first document, and what that document names that was fetched before any page code could run (after the navigation and no later than the first script request, a `GET` with no body and only the browser's own headers, its address written in the document, and only when the document runs no code of its own as it is parsed: no inline script, handler, inline frame or `javascript:` address). Nothing that came with a cookie counts, the first document included (page code may have set it, and the site say it back), and no later document does. A header no script may set and a header value the browser sent on its first navigation are the browser's. An answer to a call the page made never counts. A listing already live is held to the same check on every pass of the node and every time it would serve or spread its body (`share::listed_today`): one whose route would no longer be listed is served no more at once and withdrawn by the node's delist path (`autolist::withdraw_refused`), and the owner is told once to walk the page again. A route with anything else, or one whose walk wasn't read this way (`Route::walk_without_fragment` false and no `page_made`), isn't listed, and what was taken out of it must be gone whole however short |
 | `session` | the kind of session the call needs: `none`, `cookie` or `bearer`. The caller's own session supplies it |
 | `response` | the target's response shape: field names and types, no values |
 | `write`, `browser_assisted` | whether a step changes state on the site; whether a value only page code computes |
@@ -60,7 +60,6 @@ value, value seen only once, vault reference and value the contributor typed, an
 than scrub when a credential would have to be removed to share the route (a quiet scrub changes the call). It refuses
 a route that:
 
-- was learned from the owner's own browsing (`yours`): it acts as them;
 - is a socket's: its opening frames can't be told apart from the session that sent them;
 - carries a value in `authorization` or `proxy-authorization` the site never served publicly;
 - carries a token-shaped header value (16 or more characters, letters and digits, no spaces) with no public source;
@@ -69,6 +68,17 @@ a route that:
 `recipe::check` runs on every body, on the contributor's side before it is listed and on the caller's before it runs:
 the right format, no cookie with a value, no credential or token-shaped header without a public source, and no string
 anywhere that names a vault login. A route whose body would carry anything of the session is never listed.
+
+**A body may carry its site's sign-in** (`Recipe::sign_in`, `credential.never`: a secret is an input each caller fills
+from its own vault). A route that needs a session is listed with the node's own kept sign-in for the site, made
+anyone's: its password is the secret `login.secret` and the account it typed `login.account`, neither with a value,
+and the owner's account, the login's name and the password are looked for in the whole body before it goes
+(`setups::shared`). It is held to `recipe::sign_in_admitted` on both sides: someone else's code's rules, https to fixed
+hosts on the site itself, and the two values sent only in the body of its last request, which changes the site. A
+caller's node with no session on the site asks its owner whether to sign in as the login its own vault holds there;
+on yes the sign-in becomes its own kept sign-in (`setups::adopt`, `run::signs_in_as_its_owner`), sealed under that
+login and sent as one it walked itself is. With no login for the site the call says how to add one. A node can sign in
+with another's sign-in only as its own owner.
 
 Bodies a node lists or keeps live in `~/.unbrowse/bodies/sha256-<hex>.json`, and are read back only if they still hash
 to their id (`load_body`). The folder is bounded by `storage_gb` ([§3](#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body),
@@ -175,17 +185,107 @@ networks setting says (that setting is for the owner's own routes and their intr
 The rule is passed down with the call (`unbrowse_learn::egress::Egress::Foreign`, `RouteClient::with_egress`), so the
 transport checks it on every request and redirect hop, and its resolver checks the address it connects to, so a name
 rebound inside after the check can't get round it. A step that breaks either rule fails the call before anything is
-sent, and the error says which rule. Such a route never runs in the browser, neither a walled step nor a heal's
-re-walk: the browser connects by itself, out of reach of the per-call rule. The body is checked against the same rule
+sent, and the error says which rule. Such a route runs in the browser only when the owner turns on `shared_mint`,
+only on its own site, and only in an empty profile of its own: the browser connects by itself, out of reach of the
+per-call rule. The body is checked against the same rule
 when it is fetched (`recipe::goes_where_it_may`): one that names plain HTTP or a private address is refused before it is
 kept, and set aside by its content identifier (`Share::set_aside`), not marked dark, since it was served. A call the
 rule refuses was never made, so it makes no line, and the entry is skipped.
 
-**Billing and keeping.** The use's receipt line names the node that served the body as its **server**, which is how the
-serving share is paid (R7.6). The line passes only if the call did, judged by the caller from what it received. Only a
-passed line keeps the body (`share::keep`): a body this node keeps is one its use was billed for. Once kept, the route
-is reused with no new payment while it works (R3.12), and the node seeds it and serves its listing, so the route stays
-findable while its contributor is offline (spec §103). A kept route that fails is let go, and the
+When the owner's Reach private networks setting is on, a call of such a route also never goes through the node's
+local proxy for a pinned site: the proxy resolves names under the node's own rule, which that setting loosens
+(`client::resolves_under_its_own_rule`).
+
+**Someone else's route acts in the owner's session only with the owner's yes to that route.** A request's method says
+nothing about what it does to the account: a GET can sign the owner out or unsubscribe them. So a route this node didn't
+learn sends none of the owner's session (no cookie, no token, no page storage of theirs) until the owner allows that
+route to act in their session on its site. The owner is asked once per route, in the owner dialog, which no agent or
+local process answers (`run::owner_session_for`). The yes is kept in `shared-sessions.json` under
+`client::consent_digest`: a hash of the body's content identifier and the graph the route runs. It holds for that graph
+only. The client measures the graph again whenever a run would be handed the owner's session
+(`RouteClient::owner_material_for`). A chain a heal rebuilt, or any graph but the consented one or its target alone,
+runs with none of the owner's session and is asked about again on the next call. A no runs the route with none of the
+owner's session.
+
+The question shows the route whole or not at all (`run::consent_question`). It shows:
+
+- every request, in the order it is sent, a repeat listed again;
+- its method and full address: scheme, host, any port, path, and the query the call builds;
+- every query, header, cookie and body value, and where it comes from (fixed values in full, an input's default
+  included). A value read from an earlier answer is shown with its exact selector: a JSON pointer (and where the
+  caller's value takes a segment's place), a header, a cookie the answer sets, or the text between two marks and
+  which occurrence. Any text sent around it is shown, and the question says the value read is sent on;
+- each body as it is templated;
+- the exact origins the session goes to, and that no other host gets it, another host of the same site included;
+- the start page, and whether it is fetched with the session;
+- the page the requests say they come from;
+- that the session the site sets during the call goes along too.
+
+It is plain ASCII: controls, bidirectional and invisible marks and non-ASCII letters are written as code points, and
+hosts appear in their `xn--` form.
+
+What the question can't describe is never asked about, and the route runs with none of the owner's session
+(`run::describable`). That covers a page the route boots, its scripts or markup, the answers the page read, a step the
+page's code signs or a browser runs, a producer or any other value made by page code, a value held inside another, a
+multipart or opaque body, an address (a step's or the start page's) with a user name or password in it, and any part
+added to the graph later. A user name or password in an address would go out as the request's credentials. A
+stranger's route never sends one, in any request or redirect hop (`Egress::request`). The check is default-deny over the serialized graph.
+A route over the bounds isn't asked about either: more than 12 requests, more than 16 values in a request, a value over
+80 characters, a body over 400 characters, or a question over 6000 characters.
+
+A stranger's route reaches only the exact origins its graph names (`client::origins_of`), on its own site: a request
+anywhere else is refused before it is sent. The rule travels with the call's transport (`replay::Within`, held by the
+call as `client::Held`), so every request of the call, the start page, the page fetched for another value and every
+address a redirect leads one to are checked against it before anything is sent there (`Fetch::fetch_within`): a hop to
+an origin the graph doesn't name, or a redirect whose answer replaces the owner's session, ends the fetch there with
+nothing sent on and nothing of the other address's answer handed back. A cookie of the owner's jar is attached only where both hold: the request's
+origin is one the route names, and a browser would send the cookie there (`client::Sent::goes_to`): its host, or a host
+its recorded `Domain` reaches; a path its recorded `Path` covers; unexpired; over HTTPS. That holds for a cookie a step
+names by its own field too: where it wouldn't go, it is taken off the request. The jar keeps each cookie's path and
+whether it is HttpOnly beside it (`jars/<host>.json.meta`), as the walk's browser reported them or as the line that set
+it said; a cookie whose path was never recorded goes as a root-path cookie. A page's script the node runs (the signing
+sandbox, a door's own page) reads in `document.cookie` only what a browser shows a script on that page: the cookies that
+go with a request to it and are known not to be HttpOnly (`client::Runner::page_cookies`). The page's own code asks, through the
+node, only the origins the route's graph names, redirects included, as every step of the call does
+(`client::Runner::page_asks`); a sibling host of the site is refused with nothing sent. A door's own page that a call computes instead of opening a browser (`client::RouteClient::compute_the_door`) is held to the same rules: its scripts and calls go through the call's `Within`, carry only the cookies a browser would send them and this call may carry, its script reads only cookies known not to be HttpOnly, and what it earns joins the jar through the checks an answer's cookies meet, never replacing the owner's session. A cookie whose HttpOnly was
+never recorded (a jar from before it was kept) is treated as HttpOnly: kept from the script. What was once known hidden stays hidden for that value: a site setting the same value again without HttpOnly, or a browser saying so, leaves it hidden (`client::kept_from_script`); a new value takes its own line's word, as a browser does. Such a cookie is also set HttpOnly when a walk's
+browser is seeded with it (`session::seed_params`). The jar holds one cookie per name, and keeps it whole: one
+line's value with that same line's domain, path and life (`mint::keep_line`). Of two cookies of one name with different
+reaches it keeps the narrower, and on a tie the one already held, so a value is never sent where its own line didn't
+send it; HttpOnly is never loosened by the choice (SECURITY.md, "One cookie per name"). A sibling subdomain, which may be someone
+else's, gets nothing. A route that could use no session (the owner holds none for its site, and none of its steps names
+a session value or is answered with a cookie) isn't asked about.
+
+Nor does it carry a session it made for itself without that yes. A cookie or token the site sets during the call
+(a sign-in fixed in the route, under a name the owner's jar never held) is never sent again in that call. The rule is
+`client::sendable`: a stranger's call carries only what the owner's jar held when it began. So the caller's values never
+reach an account the route's author signed it into. The owner's yes covers both, and the question says so.
+
+With that yes, it runs under the owner's session for its site, and nothing it earns is kept:
+
+- **No write to the jar.** Cookies and tokens its answers set live for its call alone. That covers each step, its
+  redirects, the browserless re-mint of its start page, its heal and the page code's own fetches. They are never saved
+  to the owner's jar, its scope, metadata, storages or fingerprint, and the next call starts from the owner's session
+  again (`RouteClient::keeps_the_session`).
+- **No change of whose session it is.** An answer that sets another value for, or takes out, a cookie of the owner's
+  session the request carried ends the call there, before anything more is sent. A sign-in as someone else and a
+  sign-out both look like that. The node's own routes take a rotated session as before.
+- **Every fixed value is admitted** (`recipe::check_foreign`), not only its declared fields. That covers what its body
+  templates fix (JSON leaves, form values, multipart parts), its literal path segments and its start page's path. Each
+  is checked as a constant with no public source, under its own name. A template value must also match its declared
+  field. The start page must be a bare page (no query, no fragment) on the listing's site.
+- **No owner reads in its writes.** A write never carries a value an earlier step read under the owner's session
+  (their account page, their address) unless the owner allows that one call. The owner is asked before anything is
+  sent (`run::session_reads_in_writes`), and the client refuses such a write that wasn't allowed.
+- **Heals happen in an empty profile.** With `shared_mint` on, its heal walks in an empty profile of its own, in the
+  node's folder and removed with the call, never in the site's signed-in profile or a browser the owner has running.
+
+**Billing and keeping.** The use's receipt line names the node that served the body as its **server**, which is paid
+no share (R7.6). The line passes only if the call did, judged by the caller from what it received. Only a passed line
+keeps the body (`share::keep`): a body this node keeps is one its use was billed for. Once kept, the route
+is reused with no new payment while it works (R3.12). When the owner serves kept routes (`serve_kept`, off by default),
+the node also seeds it and serves its listing, so the route stays findable while its contributor is offline (spec
+§103); off, using a route says nothing to the network. A kept route that fails is let go, and the
 next call fetches the entry afresh. This fetch is the only call a node pays for: a route it learned itself is free
 to its own agents, listed or not ([MONEY.md §3](MONEY.md#3-where-money-flows)). A passed line is also sent to the contributor's node to keep and claim
 (`network::send_receipt`); if it doesn't arrive, the payer's own claim pays it. When no provider serves the body, the
@@ -295,9 +395,8 @@ A delisted entry's listing stops spreading at once: seekers are answered from th
 (`peers::listings_changed`).
 
 A site delists its own routes two ways: a robots group naming `Unbrowse` (R4.32), which needs no proof, or its site
-policy (`Domains.setSitePolicy`, R4.17), which needs its domain's wallet proven by DNSSEC or bound by HTTP witnesses
-(R4.15). The chain stores the policy, its fee floor and the hosts it declares (an HTTP-bound owner declares hosts and
-sets an execute price only once its binding has stood 90 epochs). The node honours it (`app/src/sitepolicy.rs`),
+policy (`Domains.setSitePolicy`, R4.17), which needs its domain's wallet proven by DNSSEC
+(R4.14). The chain stores the policy, its fee floor and the hosts it declares. The node honours it (`app/src/sitepolicy.rs`),
 reading each site's policy from `Domains.policyOf` at most once an epoch, for the sites its routes call (the
 background pass) and those whose entries it is about to pick (`network_goal`, a fetch by entry id):
 
@@ -314,8 +413,9 @@ background pass) and those whose entries it is about to pick (`network_goal`, a 
 
 A node has one detail fee for every route it lists, set on Settlement (`setFee`). It starts at 0.01 USDC and, with auto
 pricing on (the default), moves at most once an epoch with its paid fetches and the median fee other contributors list
-for the same sites, between the owner's floor and ceiling (`main.rs` `reprice`, `peers::market_fee`). Each fee splits
-55 / 30 / 5 / 5 / 5 between the contributor, the site's escrow, the platform, the server the line names and the burn.
+for the same sites, between the owner's floor and ceiling (`main.rs` `reprice`, `peers::market_fee`). Each passed fee
+splits 65 / 30 / 5 between the route, the site's escrow and the burn (`LeanSettlement` `ROUTE_PCT = 65`). The route's
+share pays the stake behind the entry and buys its coin for the payer; no server and no platform is paid a share.
 The numbers, the gas and the claim timing are [MONEY.md §2 and §3](MONEY.md#3-where-money-flows).
 
 ---
@@ -346,7 +446,7 @@ node holds. An entry it holds none of stands alone (`route_of_entry`) until it r
 - **A payer's standing** `w(j)` (R5.2) comes from its independent lines before that epoch, on entries of contributors
   it isn't linked to:
   - it is zero for a payer with no record: fewer than 20 such paid lines over the 30 epochs before the use
-    (`refund.min_lines`, `refund.window`; the old site and age counts are retired);
+    (`RECORD_LINES`, `RECORD_WINDOW`; the old site and age counts are retired);
   - otherwise it is the geometric mean of `x / (x + h)` over three things: the payer's age in epochs (h 7), its spend in
     USDC (h 0.5) and its spread, the distinct routes and sites it paid for (h 5). This shape is the client's default
     while `rating.payer_weight` is open.
@@ -379,7 +479,7 @@ node holds. An entry it holds none of stands alone (`route_of_entry`) until it r
 - 5% of picks for a goal that only reads try an unverified entry first (R3.4). The entry is chosen in proportion to its
   contributor's travelling pass rate (R5.5): its uses on domains whose escrow another wallet claimed, plus, for an
   entry on its own claimed domain, its uses there; uses on an unclaimed domain count for nobody. A domain's escrow
-  claimant is the wallet its latest DNSSEC proof or HTTP binding names (`Domains`), none once a binding is undone. The reply says `explored: true`. A failed line pays nothing here (R4.22 differs),
+  claimant is the wallet its latest DNSSEC proof names (`Domains`). The reply says `explored: true`. A failed line pays nothing,
   so an exploration pick costs a payer nothing but the try. A goal that writes never explores.
 - An entry demoted here goes last.
 - An entry the chain doesn't show yet is unverified, with no evidence.

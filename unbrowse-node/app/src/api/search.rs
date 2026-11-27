@@ -97,14 +97,15 @@ pub(crate) async fn entries(node: &Arc<Node>, site: Option<&str>) -> Result<Valu
 
 /// An entry's standing as an agent is told it (R3.36): whether it is its route's default, whether it is unverified
 /// (fewer counted uses than the floor), its counted uses and pass rate, whether this node holds it off the ranking, and
-/// the version of the ranking function that said so (R5.20). An entry the chain doesn't show yet is unverified.
+/// the versions of the functions that said so (R5.20): the pass rate's (`version`) and `rank.score`'s, the one a pick
+/// follows (`rank_version`). An entry the chain doesn't show yet is unverified.
 pub(super) fn reputation_json(r: &Ranking, entry: &str) -> Value {
     use rank::reputation::{rate, VERSION};
     let id: Option<alloy::primitives::B256> = entry.parse().ok();
     let st = id.and_then(|e| r.standings.of(e));
     json!({ "default": st.is_some_and(|s| s.default), "unverified": st.is_none_or(|s| s.unverified),
             "counted_uses": st.map_or(0, |s| s.counted_uses), "pass_rate": st.map_or(rate(0.0, 0.0), |s| s.pass_rate),
-            "unavailable": id.is_some_and(|e| r.off.contains(&e)), "version": VERSION })
+            "unavailable": id.is_some_and(|e| r.off.contains(&e)), "version": VERSION, "rank_version": rank::coin::VERSION })
 }
 
 /// This node's routes and whatever the network answers within `wait`, ranked together. A network slower than that is
@@ -187,9 +188,12 @@ pub(super) fn network_route_json(r: &network::NetworkRoute, ranking: &Ranking) -
     route
 }
 
-/// A lister's words, as an agent is shown them: on one line, without control characters, at most `max` characters.
+/// A lister's words, as an agent is shown them: on one line, without control characters or characters that read
+/// unseen, at most `max` characters.
 pub(super) fn listed_text(s: &str, max: usize) -> String {
-    let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    // A control character is a break between words; a character that reads unseen (a bidirectional override, a
+    // zero-width mark, a tag character) is taken out, so what the agent reads is the text in the order it is stored.
+    let flat: String = s.chars().filter(|c| !crate::recipe::reads_unseen(*c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
     let words = flat.split_whitespace().collect::<Vec<_>>().join(" ");
     match words.char_indices().nth(max) {
         Some((at, _)) => format!("{}…", &words[..at]),

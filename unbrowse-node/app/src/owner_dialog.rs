@@ -15,6 +15,17 @@
 //!   guesses decline the question after [`TRIES_PER_QUESTION`] and lock every question for [`LOCK_SECS`] after
 //!   [`TRIES_BEFORE_LOCK`] in a row. With no passphrase set, the node refuses and says how to set one.
 //!
+//! **One exception, card payments, and only when the owner chose it.** A card payment an agent waits on
+//! (`hands::payment_waiting`) is normally approved here too. The owner may let the owner SDK approve it instead
+//! (`payment_approver` set to `sdk`, by `unbrowse-node vault card approver sdk` or the owner command of that name): then
+//! `hands_give_back` with done, naming the payment's ask, approves that one payment with no dialog, for an owner who
+//! answers on another device through a program of their own (the daemon hub's Telegram bot). Turning that on waits on
+//! the owner's yes here, every time; the choice is kept sealed with the node's key (`owner.payment-approver`), not in the
+//! settings file, so editing that file or saving a stale copy of it never turns it on. Its limit is this module's own:
+//! with it on, any program running as this user that reads the owner token can approve a payment an agent waits on,
+//! one at a time and each logged in the owner's activity. Nothing else here changes: the recovery phrase, vault
+//! passwords, spending caps and wallets still wait on the dialog.
+//!
 //! Why a passphrase and not a second device: the node has no channel to an owner device it trusts. The sign-in relay
 //! is the site's (whoever serves it answers for it), and a linked wallet is optional and confirmed through this same
 //! yes. A passphrase in the owner's head needs nothing paired and works on any node with a terminal.
@@ -228,6 +239,175 @@ fn unshown(why: &str, then: &str) -> String {
     format!("this needs the owner's yes in a dialog on this machine's screen, and the node couldn't show one ({why}), {then}: nothing was done")
 }
 
+// ---- who approves a card payment ----
+
+/// The label the payment approver's seal is made under, so a seal for any other record never passes for it.
+const APPROVER_SEAL: &str = "payment-approver";
+
+/// Who approves a card payment an agent waits on (`hands::payment_waiting`). `dialog`, the default: the owner's yes in
+/// this module's dialog, or by passphrase. `sdk`: the owner command that gives the page back with done, naming the ask
+/// (`hands_give_back` with `ask`), approves it with no dialog: what an owner who is away from the machine answers
+/// through, in a program of their own that holds the owner token and asks them on another device (the daemon hub's
+/// Telegram bot, behind its own flag). It covers card payments only; everything else here still waits on the dialog.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct PaymentApprover {
+    /// `dialog` or `sdk`.
+    pub approver: &'static str,
+    /// When the owner turned `sdk` on, for `sdk`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
+#[derive(serde::Deserialize, Serialize)]
+struct ApproverRecord {
+    approver: String,
+    since: u64,
+    mac: String,
+}
+
+/// Where the payment approver is kept: beside the owner passphrase, sealed with the node's key, not in `settings.json`,
+/// so a save of the settings from a window's stale read, or a hand edit of that file, never turns it on.
+pub fn approver_file() -> std::path::PathBuf {
+    store::home().join("owner.payment-approver")
+}
+
+fn approver_text(since: u64) -> String {
+    format!("sdk {since}")
+}
+
+/// Who approves a card payment now. Anything but a record this node's key sealed for `sdk` (none, unreadable, edited,
+/// sealed by another key, or no key to check it with) is the dialog.
+pub fn payment_approver(keys: Option<&dyn KeyStore>) -> PaymentApprover {
+    let dialog = PaymentApprover { approver: "dialog", since: None };
+    let Some(keys) = keys else { return dialog };
+    let Ok(text) = std::fs::read_to_string(approver_file()) else { return dialog };
+    let Ok(r) = serde_json::from_str::<ApproverRecord>(&text) else { return dialog };
+    let Ok(root) = RootKey::load(keys) else { return dialog };
+    if r.approver == "sdk" && unbrowse_core::owner_pass::sealed_text(&root, APPROVER_SEAL, &approver_text(r.since), &r.mac) {
+        PaymentApprover { approver: "sdk", since: Some(r.since) }
+    } else {
+        dialog
+    }
+}
+
+/// Whether the owner command naming the ask approves a waiting card payment without the dialog.
+pub fn sdk_approves_payments(keys: Option<&dyn KeyStore>) -> bool {
+    payment_approver(keys).approver == "sdk"
+}
+
+/// Sets who approves a card payment: `sdk` or `dialog`. Only the owner reaches this, on their yes for `sdk`
+/// (`commands::asks_the_owner`, and the shell's `vault card approver sdk`, which asks the same); going back to the dialog
+/// asks nothing, since it only makes the node ask more.
+pub fn set_payment_approver(keys: &dyn KeyStore, approver: &str, who: &str) -> Result<PaymentApprover, String> {
+    match approver {
+        "sdk" => {
+            let since = store::now();
+            let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+            let mac = unbrowse_core::owner_pass::seal_text(&root, APPROVER_SEAL, &approver_text(since));
+            let text = serde_json::to_string(&ApproverRecord { approver: "sdk".into(), since, mac }).map_err(|e| e.to_string())?;
+            let path = approver_file();
+            unbrowse_files::private::write(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        "dialog" => match std::fs::remove_file(approver_file()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", approver_file().display())),
+        },
+        other => return Err(format!("{}: who approves a card payment is sdk or dialog", plain(other).chars().take(40).collect::<String>())),
+    }
+    let now = payment_approver(Some(keys));
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: who.into(),
+        site: String::new(),
+        what: if now.approver == "sdk" {
+            "Let the owner SDK approve card payments without the dialog (an answer from Telegram, say)".into()
+        } else {
+            "Card payments are approved in the dialog again".into()
+        },
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(now)
+}
+
+// ---- asks answered from another device (UNB-147) ----
+
+/// The label the remote-answers seal is made under.
+const REMOTE_SEAL: &str = "remote-answers";
+
+/// Whether an agent's ask for the owner (`ask_owner`: a sign-in, a two-step code) may be answered from another device
+/// through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner
+/// when a device of theirs is watching (`hands::away_there`) though no window is open here, and `hands_answer` types
+/// the code the owner sends into the page's code field, as their own typing, never shown to an agent.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct RemoteAnswers {
+    pub on: bool,
+    /// When the owner turned it on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
+/// Where it is kept: beside the payment approver, sealed with the node's key, so a hand edit never turns it on.
+pub fn remote_answers_file() -> std::path::PathBuf {
+    store::home().join("owner.remote-answers")
+}
+
+/// Whether asks may be answered from another device now. Anything but a record this node's key sealed is off.
+pub fn remote_answers(keys: Option<&dyn KeyStore>) -> RemoteAnswers {
+    let off = RemoteAnswers { on: false, since: None };
+    let Some(keys) = keys else { return off };
+    let Ok(text) = std::fs::read_to_string(remote_answers_file()) else { return off };
+    let Ok(r) = serde_json::from_str::<ApproverRecord>(&text) else { return off };
+    let Ok(root) = RootKey::load(keys) else { return off };
+    if r.approver == "on" && unbrowse_core::owner_pass::sealed_text(&root, REMOTE_SEAL, &format!("on {}", r.since), &r.mac) {
+        RemoteAnswers { on: true, since: Some(r.since) }
+    } else {
+        off
+    }
+}
+
+/// Turns answering from another device on (on the owner's yes in the dialog: `commands::asks_the_owner`) or off (asks
+/// nothing: it only makes the node ask at the screen again).
+pub fn set_remote_answers(keys: &dyn KeyStore, on: bool, who: &str) -> Result<RemoteAnswers, String> {
+    let path = remote_answers_file();
+    if on {
+        let since = store::now();
+        let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+        let mac = unbrowse_core::owner_pass::seal_text(&root, REMOTE_SEAL, &format!("on {since}"));
+        let text = serde_json::to_string(&ApproverRecord { approver: "on".into(), since, mac }).map_err(|e| e.to_string())?;
+        unbrowse_files::private::write(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    } else {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    let now = remote_answers(Some(keys));
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: who.into(),
+        site: String::new(),
+        what: if now.on {
+            "Let a device of yours answer agents' sign-in and code asks away from this screen (Telegram, say)".into()
+        } else {
+            "Agents' sign-in and code asks wait on this screen again".into()
+        },
+        kind: "hands".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(now)
+}
+
 // ---- the owner passphrase ----
 
 /// Where the owner passphrase's sealed hash is kept: beside the owner's token, readable by the owner's user only.
@@ -295,8 +475,17 @@ static CHECKING: Mutex<()> = Mutex::new(());
 /// Whether `typed` is the owner passphrase `record` keeps, counting a wrong one. Refused, without checking, while
 /// wrong ones have locked it. Slow on purpose.
 pub fn check(record: &Record, typed: &str) -> Result<bool, String> {
+    check_waiting(record, typed, store::MONEY_LOCK_WAIT)
+}
+
+/// `check`, waiting at most `wait` for the count's lock. The node and a shell's command each check passphrases and
+/// write the count back, so the count is read, the guess checked and the count written under a lock every process
+/// takes: guesses made side by side in several processes each count, and take turns at the slow hash. A lock not
+/// taken in time checks nothing.
+fn check_waiting(record: &Record, typed: &str, wait: std::time::Duration) -> Result<bool, String> {
     let _one = CHECKING.lock().unwrap_or_else(|p| p.into_inner());
     let path = tries_file();
+    let _file = store::hold_money_file(&path, wait).map_err(|e| format!("the count of wrong owner passphrases is held by another process ({e}): nothing was checked"))?;
     let now = store::now();
     // A passphrase is set with its count beside it (`keep_passphrase`), so a count gone or spoiled was taken away: it
     // counts as locked, and that lock is written, so it runs out instead of starting over at every check. Neither
@@ -589,6 +778,26 @@ fn system_folder() -> std::path::PathBuf {
     }
 }
 
+/// Why this process can't show the owner a dialog now, or `None` when it can: whether the node's yes will be asked on
+/// a screen or with the owner passphrase on a terminal (`ask`), said before asking (`onboard`). A test has no screen.
+pub fn why_no_dialog() -> Option<String> {
+    #[cfg(test)]
+    {
+        Some("a test has no screen".into())
+    }
+    #[cfg(not(test))]
+    {
+        if let Err(why) = screen() {
+            return Some(why);
+        }
+        let system = system_folder();
+        match places(std::env::consts::OS, &system).into_iter().any(|(_, path)| trusted(&path)) {
+            true => None,
+            false => Some("no dialog program is installed in the system's own folders".into()),
+        }
+    }
+}
+
 /// Whether this process's session can show a dialog, or why not.
 #[cfg(not(test))]
 fn screen() -> Result<(), String> {
@@ -661,6 +870,25 @@ mod tests {
         assert!(check(&record, "the owner's own words").unwrap_err().contains("too many wrong"));
         std::fs::remove_file(tries_file()).unwrap();
         assert!(check(&record, "the owner's own words").unwrap_err().contains("too many wrong"), "the file went, and the lock stays");
+    }
+
+    /// Every process counts its guesses into one count: a check takes the count's lock across processes from the read
+    /// to the write, and one that can't take it checks nothing and counts nothing, so guesses made side by side in
+    /// several processes can't each read the same count and write back one wrong each.
+    #[test]
+    fn guesses_from_several_processes_each_count() {
+        let _home = store::scratch_home("tries-locked");
+        let record = owners_record();
+        keep_passphrase(&record).unwrap();
+        assert_eq!(check(&record, "a guess at them"), Ok(false));
+        let other = store::hold_money_file(&tries_file(), store::MONEY_LOCK_WAIT).unwrap();
+        let before = std::fs::read(tries_file()).unwrap();
+        assert!(check_waiting(&record, "the owner's own words", std::time::Duration::from_millis(50)).is_err_and(|e| e.contains("another process")));
+        assert_eq!(std::fs::read(tries_file()).unwrap(), before, "nothing counted, nothing reset");
+        drop(other);
+        let kept: Tries = serde_json::from_slice(&before).unwrap();
+        assert_eq!(kept.wrong, 1);
+        assert_eq!(check(&record, "the owner's own words"), Ok(true));
     }
 
     /// Setting a passphrase again keeps the count as it is, so a lock running stays running.

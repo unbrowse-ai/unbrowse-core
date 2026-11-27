@@ -34,6 +34,16 @@ __pycache__/
 unbrowse-sdk/python/src/unbrowse/Unbrowse.app/
 unbrowse-sdk/python/src/unbrowse/bin/
 unbrowse-sdk/python/src/unbrowse/skill/
+unbrowse-sdk/python/src/unbrowse/app-team
 unbrowse-sdk/typescript/skill/
 unbrowse-sdk/typescript/manifest.json
 unbrowse-sdk/typescript/manifest.sig
+
+# Machine notes kept beside a working copy; never published (UNB-158)
+LOCAL-USE.md
+
+# release train (telemetry worker)
+.deploy/.*
+.wrangler.preview.*
+unbrowse-telemetry/.wrangler/
+unbrowse-ci-shots/.wrangler/

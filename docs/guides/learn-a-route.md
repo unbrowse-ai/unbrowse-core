@@ -35,8 +35,10 @@ what to do: `as_is` (run it again), `check_first` (ask the site what it holds) o
 
 ## Sharing it
 
-The node lists the routes it learns by itself (`autolist.rs`), so other nodes can find and use them and pay this node
-the contributor's 55% of each fetch fee ([MONEY.md §3](../MONEY.md#3-where-money-flows)). Listing holds nothing up
+The node lists the routes it learns by itself (`autolist.rs`), so other nodes can find and use them. 65% of each
+fetch fee is the route's share: it is owed to you as contributor until the entry has a coin, and then pays the coin's
+stakers and buys the coin for the payer ([MONEY.md §3](../MONEY.md#3-where-money-flows),
+[Payments and UNB](../concepts/payments-and-unb.md)). Listing holds nothing up
 front; its network fee comes out of the node's balance ([MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)).
 
 | `share_routes` | What is listed |
@@ -71,4 +73,5 @@ change what an account holds. Nothing there is signed in, so a route that needs 
 site that refuses an empty profile shows nothing either.
 
 These are the route's optional inputs, with the values the page offers in `options`. An optional input left unset sends
-the first call's value, or nothing. When an answer is one page of a list, `result.more` holds the inputs that read on.
+the first call's value, or nothing. An input whose value the owner's own browsing gave the page is shown to an agent
+with no default and `supply: true`: the agent sends its own value, and one it leaves out is refused by name. When an answer is one page of a list, `result.more` holds the inputs that read on.

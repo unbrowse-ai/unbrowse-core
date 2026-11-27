@@ -1,0 +1,22 @@
+Clank's launch-curve arithmetic: the virtual-reserve constant-product quotes and the fee conversions, rounding so
+the curve stays solvent (outputs round down; required inputs and fees round up). src/coins/CoinMath.sol calls its six
+functions (feeFromGross, netFromGross, grossFromNet, buyOutput, requiredBuyInput, sellOutput), each byte for byte as
+upstream. Trimmed 11 Nov 2026: the upstream file's error, its constants for a fixed 1e27/22% supply held back for a
+pool (all but BPS) and the three functions that read them were removed, since route coins hold nothing back and take
+their numbers as deployment immutables (src/coins/README.md). Nothing else was changed.
+
+Repository: https://github.com/lalalune/daosfun-source
+Commit:     a39151699bcf1479c1a7a9e09daf522e91794831 (2026-10-25)
+Path:       clank/verified/target-factory/sources/contracts/libraries/
+Fetched:    2026-11-11, from
+            https://raw.githubusercontent.com/lalalune/daosfun-source/a39151699bcf1479c1a7a9e09daf522e91794831/clank/verified/target-factory/sources/contracts/libraries/ClankCurveMath.sol
+            The sha256 matches the one recorded for the same file by the 5 Nov silo (core/feat/route-coins-2026-11-05,
+            lib/clank/UPSTREAM).
+Origin:     the historical Clank factory's sources, recovered from its Sourcify record and rebuilt byte for byte against
+            the AGI token's on-chain code (Robinhood Chain 4663), per the repository's README.
+Licence:    MIT, the file's own SPDX header (line 1: "// SPDX-License-Identifier: MIT"). The repository has no
+            licence file of its own; only files whose SPDX header says MIT are borrowed (spec open.licences).
+
+Files (sha256):
+  23b7667d4c0d8e36cbda8a8826d460f00227ecc3d106abc2c861cbafba4cd6c6  upstream ClankCurveMath.sol, as fetched
+  709806a540ae2639692415970786653f77730e2edd6823a985dcd26f618ca221  contracts/libraries/ClankCurveMath.sol, trimmed

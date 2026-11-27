@@ -16,7 +16,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 PLUGIN = Path(__file__).resolve().parent.parent
 REPO = PLUGIN.parent.parent
@@ -26,6 +26,12 @@ SERVED = [p["tool"] for p in API["primitives"]]
 
 # The SDK from this checkout, never another package that took the name.
 sys.path.insert(0, str(SDK))
+
+from unbrowse._proof import node_proof, token_key  # noqa: E402
+
+# The node's signed door, as the SDK's own fake nodes have it.
+sys.path.insert(0, str(REPO / "unbrowse-sdk" / "python" / "tests"))
+from signed_fixture import Signing  # noqa: E402
 
 
 def load_plugin():
@@ -49,6 +55,16 @@ SEEN = []
 HN = {"id": "hn-search", "site": "hn.algolia.com", "what": "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "inputs": [{"name": "q", "default": "rust", "secret": False}]}
 
 
+def proof_answer(path, port):
+    """The node's answer to ``/v1/node/proof``: the proof for TOKEN when the asker names its key."""
+    u = urlparse(path)
+    if u.path != "/v1/node/proof":
+        return None
+    q = parse_qs(u.query)
+    held = (q.get("key") or [""])[0] == token_key(TOKEN)
+    return {"agents": [node_proof(TOKEN, port, bytes.fromhex((q.get("challenge") or [""])[0]))] if held else []}
+
+
 def answer(method, path, headers, body):
     if headers.get("authorization") != f"Bearer {TOKEN}":
         return 401, {"error": "unknown, revoked or expired agent key"}
@@ -56,6 +72,8 @@ def answer(method, path, headers, body):
     if route == "GET /v1/routes":
         return 200, {"routes": [HN]}
     if route == "POST /v1/do":
+        if body.get("ask") == "ask_0f9b3e4a5e46facc" and "goal" not in body:
+            return 200, {"how": "called", "route": HN, "result": {"ok": True, "ms": 5, "data": {"hits": [{"title": "collected", "url": None}]}, "retry": "as_is"}, "outcome": "answered", "ask": body["ask"]}
         if body.get("goal") == "search HN stories":
             return 200, {"how": "called", "route": HN, "result": {"ok": True, "ms": 212, "data": {"hits": [{"title": body.get("inputs", {}).get("q", "rust"), "url": None}]}, "retry": "as_is"}}
         return 404, {"error": "no route does that yet: give url, a page that does it, and the node learns it"}
@@ -68,14 +86,21 @@ def answer(method, path, headers, body):
     return 404, {"error": "no such route"}
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(Signing, BaseHTTPRequestHandler):
+    TOKENS = staticmethod(lambda: [TOKEN])
+
     def _handle(self):
         u = urlparse(self.path)
         n = int(self.headers.get("content-length") or 0)
         body = json.loads(self.rfile.read(n)) if n else None
         headers = {k.lower(): v for k, v in self.headers.items()}
-        SEEN.append({"method": self.command, "url": self.path, "headers": headers, "body": body})
-        status, out = answer(self.command, u.path, headers, body)
+        proof = proof_answer(self.path, self.server.server_address[1])
+        if proof is not None:
+            # The SDK asks the node to prove it holds the token before the token goes; not a request the plugin made.
+            status, out = 200, proof
+        else:
+            SEEN.append({"method": self.command, "url": self.path, "headers": headers, "body": body})
+            status, out = answer(self.command, u.path, headers, body)
         data = json.dumps(out).encode()
         self.send_response(status)
         self.send_header("content-type", "application/json")
@@ -214,6 +239,13 @@ class ToolsTest(unittest.TestCase):
         r = self.call("unbrowse_do", {})
         self.assertEqual(r, {"error": "unbrowse_do needs goal", "code": "bad_request"})
         self.assertEqual(len(SEEN), before)
+
+    def test_an_ask_alone_is_sent_to_the_node_to_collect_its_answer(self):
+        r = self.call("unbrowse_do", {"ask": "ask_0f9b3e4a5e46facc"})
+        self.assertEqual(last()["url"], "/v1/do")
+        self.assertEqual(last()["body"]["ask"], "ask_0f9b3e4a5e46facc")
+        self.assertNotIn("goal", last()["body"])
+        self.assertEqual((r["outcome"], r["ask"]), ("answered", "ask_0f9b3e4a5e46facc"))
 
     def test_a_refusal_is_the_nodes_reason_with_a_code_never_a_raise(self):
         r = self.call("unbrowse_do", {"goal": "send a message"})

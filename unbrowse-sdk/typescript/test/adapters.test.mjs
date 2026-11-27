@@ -7,6 +7,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { readFileSync } from "node:fs";
 import { Unbrowse } from "../dist/index.js";
+import { proofAnswer } from "./proof-fixture.mjs";
+import { signing } from "./signed-fixture.mjs";
 import * as aiSdk from "../dist/adapters/ai-sdk.js";
 import * as langchain from "../dist/adapters/langchain.js";
 import * as mastra from "../dist/adapters/mastra.js";
@@ -49,17 +51,19 @@ function answer(req, body) {
 }
 
 before(async () => {
-  server = http.createServer((req, res) => {
+  server = http.createServer(signing((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
+      const proof = proofAnswer(req.url, server.address().port, { agents: [TOKEN] });
+      if (proof) return res.end(JSON.stringify(proof));
       const body = raw ? JSON.parse(raw) : undefined;
       seen.push({ method: req.method, url: req.url, body });
       const [status, out] = answer(req, body);
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(out));
     });
-  });
+  }, () => [TOKEN]));
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -158,7 +162,8 @@ for (const [fw, a] of Object.entries(ADAPTERS)) {
     assert.match(noBrowser.hint, /still calls the routes the node has/);
     const named = await a.run(t, "unbrowse_do", { goal: "learn a page", url: "https://example.com/page" });
     assert.equal(named.code, "browser_missing");
-    assert.match(named.hint, /`unbrowse browser install` on the node's machine/, "the node's own way to get it");
+    assert.match(named.hint, /download Chrome for Testing in the Unbrowse app's Settings/, "the app's way to get it");
+    assert.doesNotMatch(named.hint, /unbrowse browser install/, "never a command for the person to type");
     const fetching = await a.run(t, "unbrowse_do", { goal: "learn a page soon", url: "https://example.com/page" });
     assert.match(fetching.hint, /fetching its browser now: try again in a minute/);
     const unreachable = MODULES[fw].unbrowseTools({ token: TOKEN, baseUrl: "http://127.0.0.1:9", timeoutMs: 2000 });

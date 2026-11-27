@@ -269,15 +269,14 @@ const fn items(name: &'static str, file: &'static str) -> Format {
     Format { name, file, shape: Shape::Items, steps: V1 }
 }
 
-/// Settings version 2 turns off the two settings that put the owner's stake behind the node's own acts, witness duty
-/// and the bounty steps: nodes before the off default wrote both as on in every settings file, so a node that only
-/// upgraded kept them on (external security review round 4, 2026-11-05). Each is the owner's to turn on again.
+/// Settings version 2 turns off the bounty steps, which put the owner's stake behind the node's own acts: nodes before
+/// the off default wrote it as on in every settings file, so a node that only upgraded kept it on (external security
+/// review round 4, 2026-11-05). It is the owner's to turn on again. (The other setting this step turned off is gone:
+/// version 5 drops it.)
 fn risky_defaults_off(mut contents: Value) -> Result<Value, String> {
     let Some(fields) = contents.as_object_mut() else { return Err("settings is an object".into()) };
-    for k in ["witness", "bounty_auto"] {
-        if fields.contains_key(k) {
-            fields.insert(k.into(), Value::Bool(false));
-        }
+    if fields.contains_key("bounty_auto") {
+        fields.insert("bounty_auto".into(), Value::Bool(false));
     }
     Ok(contents)
 }
@@ -291,33 +290,80 @@ fn unasked_namings_dropped(mut contents: Value) -> Result<Value, String> {
     Ok(contents)
 }
 
+/// Bounty memory version 3 is route coins' (spec ch. 8): bounties are limit orders confirmed by their poster or released
+/// by use, on another contract. What an older node kept (its agent's word on intents and reports, the namings its calls
+/// carried) names bounties and reports of the removed `Bounties` contract, so none of it carries over: the memory starts
+/// afresh, and the old contract's stakes are its own to wind up.
+fn coin_bounties_start_afresh(_contents: Value) -> Result<Value, String> {
+    Ok(Value::Object(Default::default()))
+}
+
+/// Settings version 3 is the file as it was: signed requests came with it, and an upgraded node takes them only, as a
+/// new one does. Bearer tokens are the owner's to allow (`accept_bearer`, asked first).
+fn signed_requests_only(contents: Value) -> Result<Value, String> {
+    Ok(contents)
+}
+
+/// Settings version 4 turns bearer tokens off in a file a version-3 build wrote: that build turned them on for every
+/// upgraded node without asking its owner (round-3 audit, 2026-11-10). The owner turns them on again, asked.
+fn bearer_off_unless_asked(mut contents: Value) -> Result<Value, String> {
+    let Some(fields) = contents.as_object_mut() else { return Err("settings is an object".into()) };
+    if fields.contains_key("accept_bearer") {
+        fields.insert("accept_bearer".into(), Value::Bool(false));
+    }
+    Ok(contents)
+}
+
+/// Settings version 5 drops the setting for domain witness duty: the owner removed proving a domain by HTTP witnesses
+/// on 11 November 2026, so a domain is proven by DNSSEC only and the node has no such duty to turn on. Every other
+/// setting stays as the file had it.
+fn domain_witness_setting_dropped(mut contents: Value) -> Result<Value, String> {
+    let Some(fields) = contents.as_object_mut() else { return Err("settings is an object".into()) };
+    fields.remove("witness");
+    Ok(contents)
+}
+
 // The node's own records (`app/src/store.rs`).
-pub const SETTINGS: Format = Format { name: "settings", file: "settings.json", shape: Shape::Fields, steps: &[as_it_was, risky_defaults_off] };
+pub const SETTINGS: Format = Format {
+    name: "settings",
+    file: "settings.json",
+    shape: Shape::Fields,
+    steps: &[as_it_was, risky_defaults_off, signed_requests_only, bearer_off_unless_asked, domain_witness_setting_dropped],
+};
 pub const ROUTE: Format = fields("route", "routes/<id>.json");
 /// One line of the activity log: the log is appended to, never written over, so each line carries its version.
 pub const ACTIVITY: Format = fields("activity", "activity.jsonl (each line)");
+/// One line of what each call cost (`app/src/run.rs`): the rung it reached, and whether a browser ran.
+pub const MADE: Format = fields("made", "made.jsonl (each line)");
 pub const PRICING: Format = fields("pricing", "pricing.json");
 pub const HELD: Format = items("held", "held.json");
 // Agents and the vault.
 pub const AGENTS: Format = items("agents", "agents.json");
 pub const VAULT: Format = items("vault", "vault.json");
+/// The same format in each file a root key seals into: `vault.sealed.json` (a root key in a file) and
+/// `vault.sealed.keychain.json` (a root key in the system's keystore).
 pub const VAULT_SEALED: Format = items("vault-sealed", "vault.sealed.json");
 pub const CARDS: Format = items("cards", "cards.json");
 pub const PASSKEYS: Format = items("passkeys", "passkeys.json");
 // The owner's choices and the node's own bookkeeping.
 pub const TELEMETRY: Format = fields("telemetry", "telemetry.json");
+/// The source tag the node was first started with (`unbrowse start --from <tag>`), kept once (`app/src/telemetry.rs`).
+pub const FROM: Format = fields("from", "from.json");
 pub const LINK: Format = fields("link", "owner.json");
 pub const JOINED: Format = fields("joined", "joined.json");
 pub const BROWSER: Format = fields("browser", "browser.json");
 pub const REPORTS: Format = fields("reports", "reports.json");
 pub const REPORTS_STATE: Format = fields("reports-state", "reports-state.json");
 pub const REPORTS_QUEUE: Format = items("reports-queue", "reports-queue.json");
+/// Agents' reports waiting for the owner to read and send them (`report::from_agent`).
+pub const REPORTS_WAITING: Format = items("reports-waiting", "reports-waiting.json");
 pub const AUTOLIST: Format = fields("autolist", "autolist.json");
+/// The routes another node listed that the owner allowed to act in their session, by what they are (a hash of the body
+/// and its graph), with the site each was allowed on (`app/src/run.rs`).
+pub const SHARED_SESSIONS: Format = fields("shared-sessions", "shared-sessions.json");
 pub const LISTINGS: Format = fields("listings", "listings-<chain>-<settlement>.json");
 pub const KNOWN_LISTINGS: Format = items("known-listings", "known-listings-<chain>-<settlement>.json");
 pub const RESERVE_ROOTS: Format = fields("reserve-roots", "reserve-roots-<chain>-<settlement>.json");
-pub const AUTO_STAKE: Format = fields("auto-stake", "auto-stake.json");
-pub const STAKES: Format = items("stakes", "stakes.json");
 pub const RENEW_TOLD: Format = items("renew-told", "renew-told.json");
 // Updates (`app/src/update.rs`).
 pub const TRUST: Format = fields("trust", "trust.json");
@@ -333,7 +379,6 @@ pub const OWED: Format = items("owed", "<chain>/owed.json");
 /// What was paid out to the node's own address with no linked wallet, kept from the top-up until it is sent on
 /// (`app/src/chain/wallet.rs`).
 pub const PAID_OUT: Format = fields("paid-out", "<chain>/paid-out.json");
-pub const COURT: Format = fields("court", "<chain>/court.json");
 /// The bodies a server released and has no line for yet (`app/src/network.rs`).
 pub const SERVED: Format = items("served", "<chain>/served.json");
 /// The payers a server stopped serving, and why: signed failure counts that contradict its lines, or an overdue
@@ -344,14 +389,34 @@ pub const WATCHING: Format = items("watching", "<chain>/watching.json");
 /// The writes that must not go twice, from before each is sent until the chain says what became of it
 /// (`app/src/inflight.rs`).
 pub const SENDING: Format = items("sending", "<chain>/sending.json");
-/// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
-pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
-/// What the owner's agent said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec §88).
-pub const BOUNTY_AUTO: Format = Format { name: "bounty-auto", file: "<chain>/bounty-auto-<wallet>.json", shape: Shape::Fields, steps: &[as_it_was, unasked_namings_dropped] };
+/// What the node's own key spent on network fees today, against the owner's daily budget (`app/src/rpc.rs`).
+pub const GAS_SPENT: Format = fields("gas-spent", "<chain>/gas-spent.json");
+/// Allowances the node set and couldn't confirm taken back, retried before any other approval (`app/src/chain/wallet.rs`).
+/// What the watchtower spent of its own gas claiming each payer's lines this epoch (`app/src/watchtower.rs`).
+/// The finalized heads the node has linked itself, header by header (`app/src/anchor.rs`).
+pub const HEADER_CHAIN: Format = fields("header-chain", "<chain>/headers.json");
+pub const TOWER_GAS: Format = fields("tower-gas", "<chain>/tower-gas.json");
+/// Lines this node served whose window only its one RPC says closed (or that only it reads as paid), set aside from
+/// `owed.json` and claimed or let go once a second RPC can read them (`app/src/chain/served.rs`, R5-CHAIN-1).
+pub const UNWITNESSED: Format = items("unwitnessed", "<chain>/unwitnessed.json");
+/// The highest voucher epoch a witness stood behind on this deployment, which only rises: no voucher older is served
+/// (`app/src/chain/claims.rs`, R8-CHAIN-2).
+pub const EPOCH_FLOOR: Format = fields("epoch-floor", "<chain>/epoch-floor.json");
+pub const ALLOWANCE_RESETS: Format = items("allowance-resets", "<chain>/allowance-resets.json");
+/// The launches the listing's first buy made and the stakes of what they bought (`app/src/chain/coins.rs`).
+pub const COIN_FIRST_BUYS: Format = items("coin-first-buys", "<chain>/coin-first-buys.json");
+/// What the owner's agent and the owner said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec
+/// ch. 8).
+pub const BOUNTY_AUTO: Format =
+    Format { name: "bounty-auto", file: "<chain>/bounty-auto-<wallet>.json", shape: Shape::Fields, steps: &[as_it_was, unasked_namings_dropped, coin_bounties_start_afresh] };
 pub const HANDED: Format = items("handed", "<chain>/handed.json");
 pub const ERC8004: Format = fields("erc8004", "erc8004-<owner>.json");
 // The peer network (`app/src/peers.rs`, `crates/net`).
 pub const PEER_KEY: Format = fields("peer-key", "peer-key.json");
+/// This node's remote MCP address: on or off, the gateway and the node's key there (`app/src/remote.rs`).
+pub const REMOTE: Format = fields("remote", "remote.json");
+/// The agent apps that have reached this node, by the name each gives at MCP `initialize` (`app/src/heard.rs`).
+pub const HEARD: Format = fields("heard", "heard.json");
 pub const PEER_PORT: Format = fields("peer-port", "peer-port.json");
 pub const PEER_PUBLISHED: Format = fields("peer-published", "peer-published.json");
 pub const PEER_TABLE: Format = items("peer-table", "peer-table.json");
@@ -365,14 +430,21 @@ pub const NODE_AD: Format = fields("node-ad", "~/.unbrowse-network/<address>.jso
 pub const LEAKS: Format = fields("leaks", "leaks/leaks.json");
 // The learner's session store (`crates/learn`), beside the node's records.
 pub const JAR: Format = items("jar", "jars/<host>.json");
+/// The door each site put in front of this node's walks (`unbrowse_learn::graph::Door`): the class it met, the
+/// credential it issues and what earns a fresh one. This node's own record, and never shared.
+pub const DOORS: Format = items("doors", "doors.json");
 /// What a site needs done by hand before it answers (`unbrowse_learn::setup`): the owner's, never shared.
 pub const SETUPS: Format = items("setups", "setups/<site>.json");
+/// How a site's check is redeemed for its pass with a solver's token (`app/src/redeem.rs`): learned from the node's own
+/// solve, the owner's, never shared.
+pub const REDEMPTIONS: Format = items("redemptions", "redemptions/<site>.json");
 
 /// Every format, one entry per file.
 pub const ALL: &[&Format] = &[
     &SETTINGS,
     &ROUTE,
     &ACTIVITY,
+    &MADE,
     &PRICING,
     &HELD,
     &AGENTS,
@@ -381,18 +453,20 @@ pub const ALL: &[&Format] = &[
     &CARDS,
     &PASSKEYS,
     &TELEMETRY,
+    &FROM,
     &LINK,
     &JOINED,
     &BROWSER,
     &REPORTS,
     &REPORTS_STATE,
     &REPORTS_QUEUE,
+    &REPORTS_WAITING,
     &AUTOLIST,
+    &SHARED_SESSIONS,
+    &DOORS,
     &LISTINGS,
     &KNOWN_LISTINGS,
     &RESERVE_ROOTS,
-    &AUTO_STAKE,
-    &STAKES,
     &RENEW_TOLD,
     &TRUST,
     &KEPT_MANIFEST,
@@ -403,17 +477,24 @@ pub const ALL: &[&Format] = &[
     &RECEIPTS,
     &OWED,
     &PAID_OUT,
-    &COURT,
     &SERVED,
     &REFUSED_PAYERS,
     &SPENT_VOUCHERS,
     &WATCHING,
     &SENDING,
-    &WITNESS,
+    &GAS_SPENT,
+    &ALLOWANCE_RESETS,
+    &COIN_FIRST_BUYS,
+    &TOWER_GAS,
+    &HEADER_CHAIN,
+    &UNWITNESSED,
+    &EPOCH_FLOOR,
     &BOUNTY_AUTO,
     &HANDED,
     &ERC8004,
     &PEER_KEY,
+    &REMOTE,
+    &HEARD,
     &PEER_PORT,
     &PEER_PUBLISHED,
     &PEER_TABLE,
@@ -425,6 +506,7 @@ pub const ALL: &[&Format] = &[
     &NODE_AD,
     &JAR,
     &SETUPS,
+    &REDEMPTIONS,
 ];
 
 /// The fixture of the oldest form a node ever wrote a format's file in, which its reader is tested on:
@@ -573,16 +655,49 @@ mod tests {
         assert_eq!(JAR.decode(jar.to_string().as_bytes()).unwrap(), jar, "an old jar with a cookie named v reads as a jar");
     }
 
-    /// A settings file a node wrote before the off defaults reads with witness duty and the bounty steps off, whatever
-    /// it said; one this build wrote keeps the owner's choice. Nothing else in it changes.
+    /// A settings file a node wrote before the off defaults reads with the bounty steps off, whatever it said; one this
+    /// build wrote keeps the owner's choice. Nothing else in it changes.
     #[test]
-    fn an_upgraded_node_starts_with_witness_duty_and_bounty_steps_off() {
-        let old = json!({ "v": 1, "paused": false, "witness": true, "bounty_auto": true, "max_fetch_usdc": 0.5 });
+    fn an_upgraded_node_starts_with_bounty_steps_off() {
+        let old = json!({ "v": 1, "paused": false, "bounty_auto": true, "max_fetch_usdc": 0.5 });
         let read = SETTINGS.decode(old.to_string().as_bytes()).unwrap();
-        assert_eq!(read, json!({ "paused": false, "witness": false, "bounty_auto": false, "max_fetch_usdc": 0.5 }));
+        assert_eq!(read, json!({ "paused": false, "bounty_auto": false, "max_fetch_usdc": 0.5 }));
         assert_eq!(SETTINGS.decode(br#"{"paused": true}"#).unwrap(), json!({ "paused": true }), "a setting a file never had stays unset");
-        let chosen = SETTINGS.to_vec(&json!({ "witness": true, "bounty_auto": true })).unwrap();
-        assert_eq!(SETTINGS.decode(&chosen).unwrap(), json!({ "witness": true, "bounty_auto": true }), "turned on again after the upgrade");
+        let chosen = SETTINGS.to_vec(&json!({ "bounty_auto": true })).unwrap();
+        assert_eq!(SETTINGS.decode(&chosen).unwrap(), json!({ "bounty_auto": true }), "turned on again after the upgrade");
+    }
+
+    /// The domain witness setting is gone with the duty: a file of any earlier version that has it, on or off, reads
+    /// without it, and every other setting in it reads as it would have.
+    #[test]
+    fn an_old_settings_file_reads_without_the_removed_domain_witness_setting() {
+        for v in 1..=4 {
+            let old = json!({ "v": v, "paused": true, "witness": true, "bounty_auto": false, "max_fetch_usdc": 0.5 });
+            assert_eq!(
+                SETTINGS.decode(old.to_string().as_bytes()).unwrap(),
+                json!({ "paused": true, "bounty_auto": false, "max_fetch_usdc": 0.5 }),
+                "version {v}"
+            );
+        }
+        let unversioned = json!({ "witness": false, "paused": false });
+        assert_eq!(SETTINGS.decode(unversioned.to_string().as_bytes()).unwrap(), json!({ "paused": false }));
+    }
+
+    /// An upgraded node takes signed requests only, as a new one does, unless its owner turns bearer tokens on: a file
+    /// from before signed requests reads with them off, and so does one a build that turned them on without asking
+    /// wrote; a file this build wrote keeps the owner's choice.
+    #[test]
+    fn an_upgraded_node_takes_signed_requests_only_unless_its_owner_says() {
+        let old = json!({ "v": 2, "paused": false });
+        assert_eq!(SETTINGS.decode(old.to_string().as_bytes()).unwrap(), json!({ "paused": false }), "nothing turned on");
+        let unasked = json!({ "v": 3, "accept_bearer": true });
+        assert_eq!(SETTINGS.decode(unasked.to_string().as_bytes()).unwrap(), json!({ "accept_bearer": false }), "turned on unasked: off");
+        let asked = SETTINGS.to_vec(&json!({ "accept_bearer": true })).unwrap();
+        assert_eq!(SETTINGS.decode(&asked).unwrap(), json!({ "accept_bearer": true }), "the owner's on, asked, stays on");
+        let off = SETTINGS.to_vec(&json!({ "accept_bearer": false })).unwrap();
+        assert_eq!(SETTINGS.decode(&off).unwrap(), json!({ "accept_bearer": false }), "the owner's off stays off");
+        let fresh = SETTINGS.to_vec(&json!({ "paused": false })).unwrap();
+        assert_eq!(SETTINGS.decode(&fresh).unwrap(), json!({ "paused": false }), "a new install's file says nothing, and reads as off");
     }
 
     /// A release named on an agent's word before releases needed the owner's yes is dropped on upgrade; one a line
@@ -593,9 +708,17 @@ mod tests {
             "4:2": { "bounty": 4, "report": 2, "entry": "0x00", "line": null, "by": "agent-1", "at": 1 },
             "5:1": { "bounty": 5, "report": 1, "entry": "0x00", "by": "agent-1", "at": 2 },
             "6:3": { "bounty": 6, "report": 3, "entry": "0x00", "line": [1, 9, 0], "by": "agent-1", "at": 3 } } });
-        let read = BOUNTY_AUTO.decode(old.to_string().as_bytes()).unwrap();
+        // The step itself: version 3 starts the memory afresh after it (`coin_bounties_start_afresh`).
+        let read = unasked_namings_dropped(json!({ "told": old["told"].clone(), "named": old["named"].clone() })).unwrap();
         assert_eq!(read["told"], json!(["4:2"]));
         assert_eq!(read["named"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["6:3"]);
+    }
+
+    /// A bounty memory from before route coins starts afresh: it names bounties of a contract that is gone.
+    #[test]
+    fn an_old_bounty_memory_starts_afresh_under_route_coins() {
+        let old = json!({ "v": 2, "routes": { "r 0x00": { "does": true, "by": "a", "at": 1 } }, "told": ["4:2"], "named": {} });
+        assert_eq!(BOUNTY_AUTO.decode(old.to_string().as_bytes()).unwrap(), json!({}));
     }
 
     /// Every format the node writes has one entry, a version, and a fixture of its oldest form that reads.

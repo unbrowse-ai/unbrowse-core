@@ -1,59 +1,115 @@
+//! The Unbrowse local node (`unbrowse-node`), listening on `127.0.0.1:7788`.
+//!
+//! One process turns websites into reusable HTTP routes, protects secrets locally,
+//! connects to the peer-to-peer route index, and settles USDC fees on Arc:
+//!
+//! - **Agent API (`api/`, `apischema.rs`, `connect.rs`):** HTTP (`/v1/*`) and MCP (`/mcp`)
+//!   endpoints authenticated by capped, HMAC-signed agent keys (`agents.rs`).
+//! - **Owner API (`commands.rs`, `owner_dialog.rs`, `hands.rs`):** `/owner/*` control plane
+//!   used by the native Zig window, including live browser handoff and checkout approvals.
+//! - **Learning & execution (`learn.rs`, `run.rs`, `browse.rs`, `browsers.rs`, `solver.rs`):**
+//!   Links `unbrowse-browser` and `unbrowse-learn` in-process (`mint -> walk -> trace -> route -> call`)
+//!   with automatic browser fallback and relearning when sites drift.
+//! - **Vault & local state (`vault.rs`, `import.rs`, `passkey.rs`, `checkout.rs`, `store.rs`):**
+//!   OS-keystore root key, symbolic `vault:` login/card references, per-host cookie jars,
+//!   and website passkeys that never leave the machine.
+//! - **Sharing & peer index (`recipe.rs`, `listing.rs`, `autolist.rs`, `share.rs`, `peers.rs`, `rank/`):**
+//!   Compiles credential-free recipes, publishes signed listings to the site-keyed Kademlia DHT,
+//!   and ranks competing entries by verified staked collateral (`S = sqrt(Q * M)`).
+//! - **Settlement & route staking (`chain/`, `arc.rs`, `erc8004.rs`, `autobounty.rs`, `earnings.rs`, `watchtower.rs`):**
+//!   Manages ERC-8004 identity, USDC deposits, off-chain EIP-712 vouchers, batched claims (65/30/5 split),
+//!   route staking, and limit-order bounties.
+
 #[macro_use]
 mod antithesis;
 mod agents;
 mod agent_user;
 mod api;
 mod apischema;
+mod connect;
+// The classifier of an older Unbrowse's entries, which `connect` shares with `unb`.
+#[path = "bin/unb/legacy.rs"]
+#[allow(dead_code)]
+mod legacy;
+mod signed_client;
+mod redeem;
+mod solver;
 mod applinks;
 mod arc;
 mod autobounty;
 mod autolist;
-mod autostake;
 mod browse;
 mod browsers;
 mod build_config;
 mod chain;
+mod checkout;
+mod payhold;
+mod quiet;
 mod commands;
 mod bounty;
+mod domains;
 mod erc8004;
 #[cfg(test)]
 mod formats;
 mod frames;
+mod gateway;
 mod hands;
 mod health;
+mod heard;
 mod import;
+// What an install leaves on the machine besides the programs: the agent skill and the commands on the PATH.
+mod install;
+mod keychain_logins;
 mod inflight;
 mod leak;
 mod learn;
 mod listing;
 mod link;
+mod login;
+mod onboard;
 mod money;
 mod network;
+mod owner_authn;
 mod owner_dialog;
 mod tty;
 mod owner_nodes;
+mod optout;
 mod earnings;
 mod passkey;
 mod peers;
+#[cfg(test)]
+mod primitives;
+mod prune;
 mod rank;
 mod recipe;
+mod remote;
 mod report;
 mod reserve;
 mod routelink;
+mod anchor;
+mod proof;
 mod rpc;
 mod run;
 mod setups;
+mod setup;
 mod share;
+mod session_held;
 mod socket;
+mod challenge;
+mod clearance;
+mod outcome;
 mod store;
 mod telemetry;
 mod terms;
 #[cfg(test)]
+mod said_to_agents;
+#[cfg(test)]
 mod testchain;
+#[cfg(test)]
+mod test_alloc;
 mod update;
 mod vault;
 mod watchtower;
-mod witness;
 mod sitepolicy;
 mod sync;
 
@@ -137,14 +193,60 @@ fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
 /// rebuild of a dev binary, and the first read moves the old Keychain item into the file so the identity stays the
 /// same. A Linux machine with no desktop session has no Secret Service to keep the key, so it is kept the same way;
 /// once that file exists it is the key, so the identity never moves between the two.
+///
+/// A file is chosen before a keychain item is made: a home of the node's own (a scratch `UNBROWSE_HOME`, a test's)
+/// has no default keychain to make one in, and making one to find that out would refuse a node that never needed it.
 fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
-    let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
     if root_in_file() {
         let file = if DEV { store::home().join("devnet").join("root.key") } else { store::home().join("root.key") };
-        let migrate = takes_keychain_key(&store::home(), &account_home()).then_some(keychain);
+        // The old item is taken over only from the owner's own folder: reading it is a convenience, so a keychain
+        // that can't be opened here is passed over rather than refusing the file the key is already in.
+        let migrate = if takes_keychain_key(&store::home(), &account_home()) {
+            match KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+                Ok(keychain) => Some(keychain),
+                Err(e) => {
+                    eprintln!("unbrowse-node: reading the system's keystore: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         return Ok(Box::new(FileStore::new(file, migrate)));
     }
-    Ok(Box::new(keychain))
+    // A node can't always reach the keystore: say what else it can do.
+    let hint = keystore_hint(takes_keychain_key(&store::home(), &account_home()));
+    // Read once a run and held (`vault.unlock-once`): the system's keystore asks the owner at most once, not on every
+    // signature, seal or open. One store a process, so the read that opened the node is the one every later reader
+    // has, whichever of them asked for the store.
+    static HELD: std::sync::Mutex<std::collections::BTreeMap<String, Arc<unbrowse_core::Remembered<KeychainStore>>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let account = root_account();
+    let mut held = HELD.locked();
+    if let Some(store) = held.get(&account) {
+        return Ok(Box::new(store.clone()));
+    }
+    let store = Arc::new(unbrowse_core::Remembered::new(KeychainStore::new(KEYCHAIN_SERVICE, &account).map_err(|e| format!("{e}{hint}"))?));
+    held.insert(account, store.clone());
+    Ok(Box::new(store))
+}
+
+/// What a node that can't reach the system's keystore can do instead. A folder of its own may keep its key in a file
+/// when asked. The owner's own folder never does off Linux (a file there could be anyone's), so on a machine with no
+/// desktop session (a Windows service, SSH, a hub: Windows 11, 22 Nov 2026) the way is a folder of its own.
+fn keystore_hint(the_owners: bool) -> &'static str {
+    if the_owners {
+        " (on a machine with no desktop session the system's keystore may be out of reach: run the node in a folder of its own with its key in a file, UNBROWSE_HOME=<folder> UNBROWSE_ROOT_KEY_FILE=1)"
+    } else {
+        " (a node in a folder of its own can keep its key in a file instead: UNBROWSE_ROOT_KEY_FILE=1)"
+    }
+}
+
+/// This node's keystore account (`keychain_account`), its folder made first: a folder is named as the system resolves
+/// it, and one not there yet would be named one way on its first run and another on every run after.
+fn root_account() -> String {
+    let home = store::home();
+    let _ = unbrowse_files::private::dir_at(&home);
+    keychain_account(&home, &account_home())
 }
 
 const HEADLESS_ON: &str = "on: nothing opens a window; a walk that would need one answers how: browse or says why it can't";
@@ -179,32 +281,86 @@ fn takes_keychain_key(home: &std::path::Path, user_home: &std::path::Path) -> bo
     home == user_home.join(".unbrowse")
 }
 
-/// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, or a Linux machine
-/// with no Secret Service to keep it (and, once that file exists, always there).
+/// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, a node in a folder of
+/// its own (a scratch `UNBROWSE_HOME`) that already holds the key's file or whose owner asked for one
+/// (`UNBROWSE_ROOT_KEY_FILE=1`), or a Linux machine with the key's file already there or no Secret Service to keep it.
 fn root_in_file() -> bool {
     // Decided once a run: on Linux the answer reads the keystore, and the vault asks on every sign-in. A file is used
     // when one is already there, or when the keystore can't round-trip a secret (it corrupts the key, or is absent) --
     // otherwise the node would write a root key it can never read back, with no way to notice or recover.
     static IN_FILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IN_FILE.get_or_init(|| DEV || (cfg!(target_os = "linux") && (store::home().join("root.key").exists() || !KeychainStore::reliable(KEYCHAIN_SERVICE))))
+    *IN_FILE.get_or_init(|| {
+        // A folder that isn't the owner's own (`~/.unbrowse`) has a keystore account of its own (`keychain_account`),
+        // and may keep its key in itself instead: a machine with no default keychain in that folder refuses the
+        // keystore outright. A plain file is a weaker place for a real key, so a release build does that only when
+        // asked, or when the file is already there.
+        let the_owners = takes_keychain_key(&store::home(), &account_home());
+        let asked = std::env::var("UNBROWSE_ROOT_KEY_FILE").is_ok_and(|v| v.trim() == "1");
+        let file = store::home().join("root.key");
+        let has_file = file.exists();
+        let in_file = root_goes_in_a_file(DEV, the_owners, asked, has_file, cfg!(target_os = "linux"), || cfg!(target_os = "linux") && !KeychainStore::reliable(KEYCHAIN_SERVICE));
+        if let Some(warning) = ignored_key_file(DEV, the_owners, has_file, in_file, &file) {
+            eprintln!("unbrowse-node: {warning}");
+        }
+        in_file
+    })
 }
 
-/// Where the vault keeps logins' secrets: beside the root key (`vault::Keep`). Sealing needs the root key; the
-/// system's keystore doesn't, so a node still waiting on the Keychain can keep a login there.
-pub fn vault_keep(keys: Result<&dyn KeyStore, String>) -> Result<vault::Keep, String> {
-    if root_in_file() {
-        return vault::Keep::sealed(DEV, keys?, &store::home());
+/// The rule `root_in_file` decides by. A dev build's key is always a file. A release build's is in the system's
+/// keystore, where another process of this user can't simply read or replace it, except: in a folder of the node's
+/// own, where a key's file already there (`has_file`) is the key, as is one its owner asked for (`asked`); on Linux,
+/// where a file already there is the key in the owner's folder too (it is where a machine with no keystore keeps
+/// it); and on a machine with no keystore to keep it (`no_keystore`). In the owner's own folder off Linux the
+/// keystore wins over a file: a file there could be anyone's (`ignored_key_file`).
+fn root_goes_in_a_file(dev: bool, the_owners: bool, asked: bool, has_file: bool, linux: bool, no_keystore: impl FnOnce() -> bool) -> bool {
+    dev || (!the_owners && (asked || has_file)) || (linux && has_file) || no_keystore()
+}
+
+/// What the node says of a root key's file it passes over: in the owner's own folder, where the keystore keeps the
+/// key (`root_goes_in_a_file`), a `root.key` is not the key. Said once a run and by the file's path, so a key an
+/// earlier build left there is found rather than lost.
+fn ignored_key_file(dev: bool, the_owners: bool, has_file: bool, in_file: bool, file: &std::path::Path) -> Option<String> {
+    (!dev && the_owners && has_file && !in_file).then(|| {
+        format!(
+            "{} is not this node's key and is not read: the key is the one in the system's keystore. Any program of yours can write that file, so it is never taken as the key here. If it holds a key you want (an earlier build kept one there), back it up before you remove it",
+            file.display()
+        )
+    })
+}
+
+/// The keystore account a node in `home` keeps its root key under. The owner's own folder (`~/.unbrowse`) keeps the
+/// account it always had. The keystore's item is one per account, not per folder, so any other folder gets an account
+/// of its own, named for the folder as the system resolves it: a node there is never the owner's node under a second
+/// name, and nothing it writes or replaces is an item of the owner's.
+fn keychain_account(home: &std::path::Path, user_home: &std::path::Path) -> String {
+    if takes_keychain_key(home, user_home) {
+        return KEYCHAIN_ACCOUNT.to_string();
     }
-    Ok(vault::Keep::keychain(DEV))
+    use sha2::Digest;
+    let at = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    format!("{KEYCHAIN_ACCOUNT}@{}", hex::encode(&sha2::Sha256::digest(at.to_string_lossy().as_bytes())[..8]))
+}
+
+/// The keystore account a restore keeps the key it replaced under: beside the root key's own.
+fn replaced_account(account: &str, previous: &str) -> String {
+    format!("{account}.replaced.{previous}")
+}
+
+/// Where the vault keeps logins' secrets: sealed under the root key (`vault::Keep`, `vault.unlock-once`). Until the
+/// node has its key the vault is locked: what needs it is told so, and nothing asks the owner from here.
+pub fn vault_keep(keys: Result<&dyn KeyStore, String>) -> Result<vault::Keep, String> {
+    let keys = keys.map_err(|why| format!("the vault opens once the node has its key: {why}"))?;
+    if root_in_file() {
+        return vault::Keep::sealed(keys, &store::home());
+    }
+    vault::Keep::sealed_beside_keystore(keys, &store::home())
 }
 
 /// The vault's store for a command run from a shell: the root key read as the node reads it, made if this is the
 /// node's first run, so a headless machine can import before the node has ever started.
 fn cli_vault_keep() -> Result<vault::Keep, String> {
     let keys = root_store()?;
-    if root_in_file() {
-        open_identity(keys.as_ref())?;
-    }
+    open_identity(keys.as_ref())?;
     vault_keep(Ok(keys.as_ref()))
 }
 
@@ -383,15 +539,24 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
     // Keeping card security codes changes only through `keep_card_codes`, which asks the owner before it goes on and
     // forgets every code as it goes off: a save from a stale read turns it neither way.
     settings.keep_card_codes = kept.keep_card_codes;
+    // A chain the window moves is the owner's pick; a save from a window that doesn't know the field keeps the choice.
+    settings.chain_chosen = kept.chain_chosen || settings.chain != kept.chain;
     store::check_max_fetch(settings.max_fetch_usdc)?;
-    store::check_auto_stake(settings.auto_stake_unb)?;
-    store::check_max_fetch(settings.check_budget_usdc).map_err(|_| "the check budget is a sum of USDC, zero or more".to_string())?;
+    if settings.coin_dev_buy_bps > 10_000 {
+        return Err("the listing's first buy is a share of the wallet's UNB, in basis points: 0 (none) to 10,000 (all of it)".into());
+    }
     for (what, v) in [("the deposit to keep", settings.deposit_floor_usdc), ("the gas to keep", settings.gas_reserve_usdc)] {
         if !(v.is_finite() && v >= 0.0) {
             return Err(format!("{what} is a sum of USDC, zero or more"));
         }
     }
     store::check_claim_gas_share(settings.claim_gas_share)?;
+    if !(settings.max_gas_price_gwei.is_finite() && settings.max_gas_price_gwei > 0.0) {
+        return Err("the most the node pays a unit of gas is a number of gwei above zero".into());
+    }
+    if !(settings.gas_budget_usdc_per_day.is_finite() && settings.gas_budget_usdc_per_day >= 0.0) {
+        return Err("the network fees the node spends a day is a sum of USDC, zero or more".into());
+    }
     store::save_settings(&settings)?;
     unbrowse_learn::egress::allow_private(settings.private_network);
     Ok(settings)
@@ -469,17 +634,27 @@ fn agents_list() -> Vec<agents::Agent> {
 #[derive(Serialize)]
 struct NewAgent {
     agent: agents::Agent,
-    /// Shown once: the agent's address on this node and its token.
+    /// Shown once: how an agent connects. It names the agent, never its token (`agents::setup_for`).
     setup: String,
+    /// The key's token, for a program of the owner's that hands it on itself (the SDK's `newAgent`, a test harness):
+    /// only on this signed answer to the owner's token, never in `setup` and never shown by the window.
+    token: String,
+}
+
+/// The token of agent `index`, read from the root key, for the one answer that hands it to the owner.
+fn token_of_new(node: St<'_>, agent: &agents::Agent) -> Result<String, String> {
+    let root = unbrowse_core::RootKey::load(node.key()?).map_err(|e| e.to_string())?;
+    Ok(agents::token_of(&root, agent))
 }
 
 /// Creates the key and, once the node is on the network, sets its cap and expiry on the chain (authorizeAgent), so the
 /// contract enforces them too. A local node writes nothing to the chain: joining grants it (`agents::keep_granted`).
 async fn agent_create(node: St<'_>, name: String, cap_usdc: f64, days: u64) -> Result<NewAgent, String> {
     let (mut agent, setup) = agents::create(node.key()?, &name, cap_usdc, days, node.info.api_port)?;
+    let token = token_of_new(node, &agent)?;
     if link::on_network(node).is_none() {
         node.events.emit("activity", ());
-        return Ok(NewAgent { agent, setup });
+        return Ok(NewAgent { agent, setup, token });
     }
     match chain::authorize(&node.chain, node.key()?, agent.index, cap_usdc, agent.expires).await {
         Ok(tx) => {
@@ -489,7 +664,7 @@ async fn agent_create(node: St<'_>, name: String, cap_usdc: f64, days: u64) -> R
         Err(e) => eprintln!("authorising {}: {e}", agent.name),
     }
     node.events.emit("activity", ());
-    Ok(NewAgent { agent, setup })
+    Ok(NewAgent { agent, setup, token })
 }
 
 /// Sets an agent key's cap (under Advanced), then grants it on the chain at once if the owner has signed in.
@@ -561,7 +736,19 @@ async fn vault_import(node: St<'_>, text: String) -> Result<vault::Imported, Str
 }
 
 fn vault_add(node: St, site: String, account: String, kind: String, password: Option<String>) -> Result<vault::Login, String> {
-    vault::add(&node_vault(node)?, &site, &account, &kind, password.as_deref(), "You")
+    let login = vault::add(&node_vault(node)?, &site, &account, &kind, password.as_deref(), "You")?;
+    // An agent waiting on the owner for this login (`vault:ask:`) goes on now: the vault holds it.
+    hands::login_added(&login.site, &login.account);
+    Ok(login)
+}
+
+/// The window's card, read as `vault card add` reads one: its security code is kept only while the vault keeps them
+/// (`Settings::keep_card_codes`), whatever was sent. Nothing of the card is said back but its label and last four digits.
+fn vault_card_add(node: St, label: &str, number: &str, expiry: &str, cvv: Option<&str>, name: &str) -> Result<vault::CardInfo, String> {
+    let codes = store::load_settings().keep_card_codes;
+    let cvv = cvv.map(str::trim).filter(|c| codes && !c.is_empty());
+    let card = zeroize::Zeroizing::new(unbrowse_core::Card::read(number, expiry, cvv, name)?);
+    vault::add_card(&node_vault(node)?, label, &card, codes, "You")
 }
 
 fn vault_remove(node: St, site: String, account: String) -> Result<(), String> {
@@ -569,7 +756,7 @@ fn vault_remove(node: St, site: String, account: String) -> Result<(), String> {
 }
 
 fn vault_reveal(node: St, site: String, account: String) -> Result<String, String> {
-    vault::reveal(&node_vault(node)?, node.key()?, &site, &account)
+    vault::reveal(&node_vault(node)?, node.key()?, &site, &account).map(|p| p.to_string())
 }
 
 fn vault_rotate(site: String, account: String) -> Result<vault::Login, String> {
@@ -613,7 +800,7 @@ fn aside(previous: &unbrowse_core::Address) -> Result<Box<dyn KeyStore>, unbrows
         let dir = if DEV { store::home().join("devnet") } else { store::home() };
         return Ok(Box::new(FileStore::new(dir.join(format!("root.key.replaced.{previous}")), None)));
     }
-    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &format!("{KEYCHAIN_ACCOUNT}.replaced.{previous}"))?))
+    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &replaced_account(&root_account(), &previous.to_string()))?))
 }
 
 fn restored(done: unbrowse_core::Restored) -> RestoreView {
@@ -655,7 +842,7 @@ fn no_data_left_behind(keys: &dyn KeyStore, key: &[u8; 32]) -> Result<(), String
         return Ok(());
     }
     let listed = store::load_routes().iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).count();
-    let tied = made_under_this_key(vault::list().iter().filter(|l| l.kind == "derived").count(), vault::sealed_count(), passkey::list().len(), listed);
+    let tied = made_under_this_key(vault::list().iter().filter(|l| l.kind == "derived").count(), vault::sealed_count(!root_in_file()), passkey::list().len(), listed);
     if tied.is_empty() {
         return Ok(());
     }
@@ -702,7 +889,7 @@ struct BackupView {
 }
 
 /// An encrypted backup of the node's key (spec §76.1 item 1.4): the root key, which is the node's wallet with its
-/// identity, deposit, bond and earnings, under the owner's passphrase, as an Ethereum keystore file that also opens in
+/// identity, deposit, route coins and earnings, under the owner's passphrase, as an Ethereum keystore file that also opens in
 /// any wallet that imports one. Shown to the owner only: no agent can ask for it.
 fn wallet_export(node: St, passphrase: String) -> Result<BackupView, String> {
     let root = unbrowse_core::RootKey::load(node.key()?).map_err(|e| e.to_string())?;
@@ -786,7 +973,7 @@ fn wallet_cli(args: &[String]) -> i32 {
         eprintln!("couldn't read the words from stdin: {e}");
         return 1;
     }
-    match root_store().and_then(|keys| restore_from_shell(keys.as_ref(), root_in_file(), &words)) {
+    match no_node_holds_the_key().and_then(|()| root_store()).and_then(|keys| restore_from_shell(keys.as_ref(), root_in_file(), &words)) {
         Ok(RestoreView { address, previous: Some(p) }) => {
             println!("restored {address}; the key for {p} is kept in the Keychain");
             0
@@ -819,6 +1006,60 @@ fn shell_owner_yes(keys: &dyn KeyStore, key_in_file: bool, question: &str) -> Re
         return Ok(());
     }
     owner_dialog::ask_blocking(keys, question)
+}
+
+/// The owner command a shell's write is, with its arguments, for every shell write other than a setting that changes
+/// what the owner's window would ask about (`commands::asks_the_owner`). `None` for anything else. A setting is asked
+/// about where it is written, whatever command writes it (`store::ask_before_shell_writes`), so it needs no row here.
+fn shell_write(argv: &[&str]) -> Option<(&'static str, serde_json::Value)> {
+    use serde_json::json;
+    let bps = |bps: &str| bps.trim().parse::<u32>().ok();
+    match argv {
+        ["coin", "dev-buy", share] => Some(("coin_dev_buy", json!({ "bps": bps(share) }))),
+        ["passkey", "remove", id] => Some(("passkey_remove", json!({ "id": id }))),
+        ["session", "import", host] => Some(("import_session", json!({ "host": host }))),
+        ["session", "import", host, "--from", file] => Some(("import_session", json!({ "host": host, "from": if *file == "-" { "what was typed in" } else { file } }))),
+        ["vault", "remove", site, account] => Some(("vault_remove", json!({ "site": site, "account": account }))),
+        ["vault", "rotate", site, account] => Some(("vault_rotate", json!({ "site": site, "account": account }))),
+        ["vault", "card", "remove", card] => Some(("vault_card_remove", json!({ "card": card }))),
+        ["checkout", "done", site] => Some(("checkout_release", json!({ "site": site, "how": "finished" }))),
+        ["checkout", "dismiss", "all"] => Some(("checkout_release", json!({ "site": "*", "how": "dismissed" }))),
+        ["checkout", "dismiss", site] => Some(("checkout_release", json!({ "site": site, "how": "dismissed" }))),
+        _ => None,
+    }
+}
+
+/// What the owner is asked before a shell's command writes `to` as the settings: the window's `save_settings` question
+/// for the same change (`commands::asks_the_owner`), `None` when it loosens nothing.
+fn shell_settings_question(to: &store::Settings) -> Option<String> {
+    commands::asks_the_owner("save_settings", &serde_json::json!({ "settings": serde_json::to_value(to).ok()? }))
+}
+
+/// The owner's yes for a settings write from a shell (`store::ask_before_shell_writes`), asked as the window's
+/// `save_settings` asks it (`shell_owner_yes`): nothing loosened, nothing asked.
+fn shell_settings_yes(to: &store::Settings) -> Result<(), String> {
+    let Some(question) = shell_settings_question(to) else { return Ok(()) };
+    let keys = root_store()?;
+    shell_owner_yes(keys.as_ref(), root_in_file(), &question)
+}
+
+/// The owner's yes for a shell's write (`shell_write`), asked as the window's command asks it (`shell_owner_yes`):
+/// nothing to ask, nothing asked.
+fn shell_write_allowed(argv: &[&str]) -> Result<(), String> {
+    let Some((cmd, a)) = shell_write(argv) else { return Ok(()) };
+    let Some(question) = commands::asks_the_owner(cmd, &a) else { return Ok(()) };
+    let keys = root_store()?;
+    shell_owner_yes(keys.as_ref(), root_in_file(), &question)
+}
+
+/// A shell replaces the node's key only while no node runs here: a running node holds the key it read from the system's
+/// keystore from the first read of the run (`vault.unlock-once`), and would go on signing and sealing with the one
+/// replaced. A key in a file is read from the file each time, so nothing holds it.
+fn no_node_holds_the_key() -> Result<(), String> {
+    if !root_in_file() && listening_here(store::api_port()) {
+        return Err("the node is running here, and holds its key until it stops: stop it first (quit the app, or stop its service), then run this again".into());
+    }
+    Ok(())
 }
 
 /// `wallet restore`, from a shell: the key the words make, in the node's key's place, on the owner's yes.
@@ -862,6 +1103,7 @@ fn backup_cli(export: bool, file: &str) -> i32 {
             log_key_event("Exported an encrypted backup of the node's key");
             Ok(format!("wrote an encrypted backup of {} to {file}: keep it, and its passphrase, off this machine", v.address))
         } else {
+            no_node_holds_the_key()?;
             let backup = std::fs::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
             Ok(match import_from_shell(keys.as_ref(), root_in_file(), &backup, pass)? {
                 RestoreView { address, previous: Some(p) } => format!("restored {address}; the key for {p} is kept beside it. Sign in again: a sign-in names the key it was made for"),
@@ -1016,6 +1258,11 @@ struct ChainStatus {
     settlement_missing: bool,
     /// Whether payments work (`money::payments`): the windows show this, and work out nothing of their own.
     payments: &'static str,
+    /// The second RPC (`check_rpc`): "not needed" on the devnet or a chain on this machine, else "named", "missing" or
+    /// "misnamed" (`rpc::second_rpc_state`).
+    second_rpc: &'static str,
+    /// What is held back until a second RPC is named, or why the one named can't be used; none when nothing is.
+    held_back: Option<String>,
 }
 
 fn chain_status(node: St) -> ChainStatus {
@@ -1028,12 +1275,13 @@ fn chain_status(node: St) -> ChainStatus {
             // On a live network the chain can be up with no Settlement to use yet: that is why the money is down.
             settlement_missing = error.is_none() && d.is_none();
             error = error.or_else(|| node.chain.deployed().err());
-            (net.name.to_string(), chain::url().to_string())
+            (net.name.to_string(), crate::gateway::shown(chain::url().as_str()))
         }
         None => (chain::DEVNET.to_string(), "Local devnet (Anvil)".into()),
     };
     let payments = money::payments(live, d.is_some(), settlement_missing, error.is_some());
-    ChainStatus { up: d.is_some(), error, rpc, network, deployment: d, settlement_missing, payments }
+    let (second_rpc, held_back) = if live { rpc::second_rpc_state() } else { ("not needed", None) };
+    ChainStatus { up: d.is_some(), error, rpc, network, deployment: d, settlement_missing, payments, second_rpc, held_back }
 }
 
 async fn wallet(node: St<'_>) -> Result<chain::WalletView, String> {
@@ -1070,264 +1318,47 @@ async fn wallet_send(node: St<'_>, to: String, amount: f64) -> Result<String, St
     done(node, chain::send_usdc(&node.chain, node.key()?, to, amount).await).await
 }
 
-async fn withdraw_vested(node: St<'_>) -> Result<String, String> {
-    let to = link::payout(node).await?;
-    let tx = chain::withdraw_vested_to(&node.chain, node.key()?, to).await?;
+// ---- route coins (spec ch. 6; `chain::coins`) ----
+
+/// An entry id as the owner names it, under `k`.
+fn entry_arg(a: &serde_json::Value, k: &str) -> Result<alloy::primitives::FixedBytes<32>, OwnerError> {
+    let s: String = arg(a, k)?;
+    s.trim().parse().map_err(|_| OwnerError::Failed(format!("{k}: {} isn't an entry id (0x and 64 hex digits)", s.trim())))
+}
+
+async fn coin_done(node: &Node, r: Result<chain::coins::CoinDone, String>) -> Result<chain::coins::CoinDone, String> {
     node.events.emit("activity", ());
-    Ok(tx.unwrap_or_default())
+    r
 }
 
-async fn stake_route(node: St<'_>, id: String, amount: f64) -> Result<String, String> {
-    done(node, chain::stake_route(&node.chain, node.key()?, &id, amount).await).await
-}
-
-async fn unstake_route(node: St<'_>, id: String, amount: f64) -> Result<String, String> {
-    done(node, chain::unstake_route(&node.chain, node.key()?, &id, amount).await).await
-}
-
-async fn collect_pool(node: St<'_>, id: String) -> Result<String, String> {
-    done(node, chain::collect_pool(&node.chain, node.key()?, &id).await).await
-}
-
-async fn release_route(node: St<'_>, id: String) -> Result<String, String> {
-    done(node, chain::release_route(&node.chain, node.key()?, &id).await).await
-}
-
-/// What a check did: the paid fetch's line, and the claim that put it on chain (R6.27, R6.29).
+/// The listing's first buy `coin_dev_buy_bps` (`decide.dev-buy-default-on`): a share of the wallet's UNB, in basis
+/// points, 100 (1%) by default and 0 for none.
 #[derive(Serialize)]
-pub(crate) struct Checked {
-    route: String,
-    entry: String,
-    claim: Option<String>,
-    stake: chain::RouteStake,
+struct DevBuy {
+    bps: u32,
 }
 
-/// Checks route `id` now (R6.27): a paid fetch of another identity's entry on it, at least at the price its signed
-/// listing lists, made by this node's first agent key and submitted by this node itself at once through the court's
-/// `check`, carrying that listing and its terms, so no payee can hold the check back (R6.29).
-async fn check_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<Checked, String> {
-    run_check_with(node, &id, inputs).await
-}
-
-async fn run_check(node: &Arc<Node>, id: &str) -> Result<Checked, String> {
-    run_check_with(node, id, HashMap::new()).await
-}
-
-async fn run_check_with(node: &Arc<Node>, id: &str, inputs: HashMap<String, String>) -> Result<Checked, String> {
-    let key = chain::route_key(id)?;
-    run_check_through_with(node, id, check_through(node, &autostake::load()?, key), inputs).await
-}
-
-/// The entry route `key` is checked through: the one the agent picked, else a body listed for the route whose signed
-/// listing this node read, this run or kept from before (every entry is a body's, `Listings.entryIdOf`), else the
-/// route key itself, which names an entry only when nothing else is known and is refused as none.
-fn check_through(node: &Node, book: &autostake::Book, key: alloy::primitives::FixedBytes<32>) -> alloy::primitives::FixedBytes<32> {
-    book.picks
-        .get(&format!("{key:#x}"))
-        .and_then(|p| p.entry.parse().ok())
-        .or_else(|| node.share.entry_on(key))
-        .or_else(|| node.chain.deployed().ok().and_then(|d| listing::known_entry_on(&d, key)))
-        .unwrap_or(key)
-}
-
-/// A check of route `id` through entry `through` (R6.27).
-pub(crate) async fn run_check_through(node: &Arc<Node>, id: &str, through: alloy::primitives::FixedBytes<32>) -> Result<Checked, String> {
-    run_check_through_with(node, id, through, HashMap::new()).await
-}
-
-async fn run_check_through_with(node: &Arc<Node>, id: &str, through: alloy::primitives::FixedBytes<32>, inputs: HashMap<String, String>) -> Result<Checked, String> {
-    let entry = format!("{through:#x}");
-    let me = chain::owner_address(node.key()?)?;
-    // An entry no claim has credited yet (every new listing, R2.18) is credited from its signed, rooted listing first:
-    // anyone may (`Listings.show`), and the check needs an entry on the chain to pay and to record.
-    let (contributor, ev) = match chain::entry_by_hash(&node.chain, through).await? {
-        Some(found) => found,
-        None => {
-            let listed = share::listing_of(node, through)
-                .await
-                .map_err(|e| format!("no live entry on that route to check through: search the route's site first, so this node reads its listing ({e})"))?;
-            // Refused before the show's gas is spent, as it is again below for a credited entry.
-            if listed.contributor == me || listed.contributor == listing::lister_wallet(&node.chain, node.key()?).await? {
-                return Err("the route's entry is this node's own: a check pays another identity's entry (§73.5 item 2)".into());
-            }
-            chain::show_listing(&node.chain, node.key()?, &listed.proven).await?;
-            chain::entry_by_hash(&node.chain, through).await?.ok_or("the entry's listing was shown, and the chain still holds no entry for it")?
-        }
-    };
-    if contributor == me || contributor == listing::lister_wallet(&node.chain, node.key()?).await? {
-        return Err("the route's entry is this node's own: a check pays another identity's entry (§73.5 item 2)".into());
+fn set_coin_dev_buy(bps: u32) -> Result<DevBuy, String> {
+    if bps > 10_000 {
+        return Err("the listing's first buy is a share of the wallet's UNB in basis points, 0 (none) to 10,000 (all of it)".into());
     }
-    if !ev.live {
-        return Err("the route's entry is delisted".into());
-    }
-    // The key that lasts longest (zero never expires): one that has expired pays nobody, and a provider refuses it.
-    let a = agents::list()
-        .into_iter()
-        .filter(|a| !a.revoked)
-        .max_by_key(|a| if a.expires == 0 { u64::MAX } else { a.expires })
-        .ok_or("no agent key to pay with: make one first")?;
-    // The entry's signed listing: the check carries it, and the fetch pays at least the price it lists.
-    let listed = share::listing_of(node, through).await?;
-    let ran = api::call_entry(node, &a, &entry, inputs, "", true, Vec::new()).await.map_err(|(_, m)| m)?;
-    // A use that failed is a failed line, never a check: say so rather than answer a check with nothing claimed.
-    if ran["ok"] == serde_json::Value::Bool(false) {
-        return Err(format!("the check's call failed, so it checked nothing: {}", ran["error"].as_str().unwrap_or("the route failed")));
-    }
-    let epoch = chain::current_epoch(&node.chain).await?;
-    let claim = chain::check_lines(&node.chain, node.key()?, a.index, epoch, through, &listed.proven.listing).await?;
-    let stake = chain::route_stake(&node.chain, node.key()?, id).await?;
-    Ok(Checked { route: id.to_string(), entry, claim, stake })
-}
-
-/// The verifier (R6.27): a route this node stakes on is checked while its stake there isn't counting
-/// (`chain::check_due`). One check is all it needs, so this spends nothing on a route already counted (spec §91). Runs
-/// with each claim pass.
-async fn verify_pass(node: &Arc<Node>) {
-    let Ok(epoch) = chain::current_epoch(&node.chain).await else { return };
-    for id in store::load_stakes() {
-        let Ok(st) = chain::route_stake(&node.chain, match node.key() { Ok(k) => k, Err(_) => return }, &id).await else { continue };
-        if !chain::check_due(&st) {
-            continue;
-        }
-        // The route's entry, by its key: the owner may have named the route by its id or by the key itself.
-        let Ok(key) = chain::route_key(&id) else { continue };
-        let Ok(book) = autostake::load() else { return };
-        // Checked through the entry the agent picked, if it picked the route, else one of the route's this node read.
-        let through = check_through(node, &book, key);
-        // A check pays the fee, never under the listed price (R6.29).
-        let price = match share::listing_of(node, through).await {
-            Ok(v) => v.fee,
-            _ => continue,
-        };
-        // A route the agent picked spends the check budget (§74.1 item 5).
-        let rk = format!("{key:#x}");
-        if book.picks.contains_key(&rk) {
-            let budget = store::load_settings().check_budget();
-            let fits = autostake::edit(|b| {
-                let fits = b.check_fits(epoch, price, budget);
-                if fits {
-                    *b.check_spent.entry(epoch).or_default() += price;
-                }
-                fits
-            });
-            if !fits.await.unwrap_or(false) {
-                continue;
-            }
-        }
-        match run_check(node, &id).await {
-            Ok(c) => store::log_activity(&store::Activity {
-                at: store::now(),
-                who: "verifier".into(),
-                site: String::new(),
-                what: format!("Checked route {id}"),
-                kind: "bond".into(),
-                result: "done".into(),
-                ms: None,
-                unb: None,
-                tx: c.claim,
-                note: Some("its stake counts from the next epoch's close, until it is taken off".into()),
-            }),
-            Err(e) => store::log_activity(&store::Activity {
-                at: store::now(),
-                who: "verifier".into(),
-                site: String::new(),
-                what: format!("Couldn't check route {id}"),
-                kind: "bond".into(),
-                result: "failed".into(),
-                ms: None,
-                unb: None,
-                tx: None,
-                note: Some(e),
-            }),
-        }
-    }
-}
-
-/// The routes and entries this wallet backs, and the risk of backing them (spec §74.1 item 5).
-async fn backing(node: St<'_>) -> Result<autostake::Backing, String> {
-    autostake::backing(node).await
-}
-
-async fn fraud_commit(node: St<'_>, proof: chain::ProofListings) -> Result<FraudCommitted, String> {
-    let (tx, pair) = chain::fraud_commit(&node.chain, node.key()?, &proof).await?;
-    Ok(FraudCommitted { tx: done(node, Ok(tx)).await?, pair })
-}
-
-#[derive(Serialize)]
-struct FraudCommitted {
-    tx: String,
-    pair: String,
-}
-
-async fn fraud_reveal(node: St<'_>, proof: chain::ProofListings) -> Result<String, String> {
-    done(node, chain::fraud_reveal(&node.chain, node.key()?, &proof).await).await
-}
-
-async fn register_backers(node: St<'_>, id: String) -> Result<u32, String> {
-    chain::register_backers(&node.chain, node.key()?, &id).await
-}
-
-async fn fraud_close(node: St<'_>, pair: String, id: String) -> Result<String, String> {
-    done(node, chain::fraud_close(&node.chain, node.key()?, &pair, &id).await).await
-}
-
-async fn mark_broken(node: St<'_>, id: String, version: u64) -> Result<String, String> {
-    done(node, chain::mark_broken(&node.chain, node.key()?, &id, version).await).await
-}
-
-#[derive(Serialize)]
-struct VoteCommitted {
-    tx: String,
-    salt: String,
-}
-
-async fn vote_commit(node: St<'_>, pair: String, accidental: bool) -> Result<VoteCommitted, String> {
-    let (tx, salt) = chain::vote_commit(&node.chain, node.key()?, &pair, accidental).await?;
-    Ok(VoteCommitted { tx, salt })
-}
-
-async fn vote_reveal(node: St<'_>, pair: String, accidental: bool, salt: String) -> Result<String, String> {
-    chain::vote_reveal(&node.chain, node.key()?, &pair, accidental, &salt).await
-}
-
-async fn unbond(node: St<'_>) -> Result<String, String> {
-    done(node, chain::unbond(&node.chain, node.key()?).await).await
-}
-
-#[derive(Serialize)]
-struct LeftNetwork {
-    tx: String,
-    /// The epoch the stake has cooled off its routes by, and the node pays the UNB back.
-    back_at: u64,
-}
-
-/// The owner stops listing for good: every route stops being shared and spread, every route stake is taken off, and the
-/// wallet leaves (R6.14): the stake cools `claims.unbond` epochs off its routes, and the node pays it back then.
-async fn leave_network(node: St<'_>) -> Result<LeftNetwork, String> {
-    let (tx, back_at) = chain::leave(&node.chain, node.key()?).await?;
-    let listed: Vec<store::Route> = store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).collect();
-    for r in &listed {
-        // The wallet has left whatever one record does: the rest still stop, and the answer still names the transaction.
-        let marked = store::update_route(&r.id, |r| {
-            r.share = Some(false);
-            if let Some(l) = r.listing.as_mut() {
-                l.live = false;
-            }
-        });
-        if let Err(e) = marked {
-            eprintln!("leaving: {}: {e}", r.id);
-        }
-    }
-    peers::listings_changed().await;
-    // The nodes that keep a copy hear of it in seconds, as they do of a delist.
-    for r in &listed {
-        share::stop_serving_own(node, &r.id).await;
-        if let Some(e) = r.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()) {
-            share::announce_delist(node, &r.site, e).await;
-        }
-    }
-    node.events.emit("activity", ());
-    Ok(LeftNetwork { tx, back_at })
+    let _held = store::settings_held();
+    let mut s = store::load_settings();
+    s.coin_dev_buy_bps = bps;
+    store::save_settings(&s)?;
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "You".into(),
+        site: String::new(),
+        what: if bps > 0 { format!("Listing launches each entry's coin with a first buy of {}% of your UNB", f64::from(bps) / 100.0) } else { "Listing launches no coin by itself".into() },
+        kind: "coin".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some("Once a claim credits an entry to this wallet, the node launches its coin with that share of the UNB the wallet holds then, and stakes the coins for you".into()),
+    });
+    Ok(DevBuy { bps })
 }
 
 async fn advance_day(node: St<'_>) -> Result<(), String> {
@@ -1353,6 +1384,10 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     }
     if route.fetched.is_some() {
         return Err("this route's body is another contributor's listing: it runs here, and only they list it".into());
+    }
+    // A site that opted out for Unbrowse in its robots rules (R4.32) has none of its routes listed.
+    if let Some(why) = optout::refuses_async(&route).await {
+        return Err(why);
     }
     // The body others will fetch, with nothing of the owner's in it; a route that can't be shared is refused here,
     // before anything is written to the chain.
@@ -1598,60 +1633,53 @@ async fn mend_listings(node: St<'_>) {
     }
 }
 
-async fn hold_route(node: St<'_>, id: String, on: bool) -> Result<(), String> {
-    let route = store::load_route(&id).ok_or("no such route")?;
-    let entry = route.listing.as_ref().map(|l| l.entry_id.clone()).or_else(|| route.fetched.as_ref().map(|f| f.entry_id.clone())).ok_or("the route has no entry: list it first")?;
-    chain::hold_entry(&node.chain, node.key()?, &entry, on).await?;
-    node.events.emit("activity", ());
-    Ok(())
-}
-
 #[derive(Serialize)]
 struct RouteChain {
     id: String,
     listed: bool,
     live: bool,
     fee: f64,
+    /// Whether this node holds the route to serve for others (`held.json`; nothing on chain).
     held: bool,
-    /// This node's stake on the route (R6.24 to R6.27): UNB staked, whether it counts, USDC earned to collect, the epoch
-    /// of its last check, `lapse` (the chain's name for the epoch it began counting; stake doesn't lapse), and stake
-    /// taken off and still cooling.
+    /// The entry's route coin, once launched (`coin.per-entry`), the coins of it the owner's wallet holds staked and
+    /// unstaked, and the entry's rank (`rank.score`, in UNB; 0 is no rank).
+    coin: Option<String>,
     staked: f64,
-    stake_counts: bool,
-    pool_earned: f64,
-    last_check: u64,
-    lapse: u64,
-    cooling: f64,
+    held_coins: f64,
+    rank: f64,
 }
 
-/// What the chain says about each route: listed, its fee, held by this node, and this node's stake on it.
+/// What the chain says about each route: listed, its fee, held by this node, and its coin, the owner's stake in it and
+/// its rank.
 async fn routes_on_chain(node: St<'_>) -> Result<Vec<RouteChain>, String> {
     let mut out = Vec::new();
-    let me = chain::owner_address(node.key()?)?;
-    for r in store::load_routes() {
+    let held: std::collections::HashSet<String> = store::load_held().into_iter().map(|h| h.entry_id.to_ascii_lowercase()).collect();
+    let mine = chain::coins::holdings(&node.chain, node.key()?).await.unwrap_or_default();
+    let routes = store::load_routes();
+    let ids: Vec<alloy::primitives::FixedBytes<32>> = routes
+        .iter()
+        .filter_map(|r| r.listing.as_ref().map(|l| l.entry_id.clone()).or_else(|| r.fetched.as_ref().map(|f| f.entry_id.clone())))
+        .filter_map(|e| e.parse().ok())
+        .collect();
+    let ranks = chain::coins::ranks(&node.chain, &ids, chain::coins::RANK_WAIT).await;
+    for r in routes {
         let entry = r.listing.as_ref().map(|l| l.entry_id.clone()).or_else(|| r.fetched.as_ref().map(|f| f.entry_id.clone()));
         let id = entry.as_deref().and_then(|e| e.parse::<alloy::primitives::FixedBytes<32>>().ok());
         let e = match id {
             Some(id) => chain::entry_by_hash(&node.chain, id).await?.map(|(_, e)| e),
             None => None,
         };
-        let held = match &entry {
-            Some(x) => chain::is_holding(&node.chain, me, x).await.unwrap_or(false),
-            None => false,
-        };
-        let st = chain::route_stake(&node.chain, node.key()?, &r.id).await.unwrap_or_default();
+        let h = id.and_then(|id| mine.coins.iter().find(|h| h.entry.parse::<alloy::primitives::FixedBytes<32>>().ok() == Some(id)));
         out.push(RouteChain {
             id: r.id,
             listed: e.is_some(),
             live: e.as_ref().is_some_and(|e| e.live),
             fee: e.map(|e| e.fee).unwrap_or(0.0),
-            held,
-            staked: st.staked,
-            stake_counts: st.counts,
-            pool_earned: st.earned,
-            last_check: st.last_check,
-            lapse: st.lapse,
-            cooling: st.cooling,
+            held: entry.as_ref().is_some_and(|x| held.contains(&x.to_ascii_lowercase())),
+            coin: h.map(|h| h.coin.clone()),
+            staked: h.map_or(0.0, |h| h.lots.iter().map(|l| l.earning + l.pending).sum()),
+            held_coins: h.map_or(0.0, |h| h.held),
+            rank: id.and_then(|id| ranks.get(&id)).map_or(0.0, |r| r.score),
         });
     }
     Ok(out)
@@ -1678,8 +1706,10 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
 /// nodes' agents sent for calls this node served, and those it holds as a watchtower: now, when the owner asks, or once
 /// they are worth their gas, as the claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due
-/// (`chain::burn_batch`) and any withheld USDC still waiting to be staked (`chain::stake_held`). One claim that fails
-/// doesn't hold up the others: each is tried, and the first failure is reported after.
+/// (`chain::burn_batch`); and for the owner's own payers, the coin buys a fetch parked (`coins::complete_own_buys`),
+/// route shares Settlement held (`coins::send_own_held`) and a sample of a held coin's price when one is due
+/// (`coins::poke_due`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
+/// reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
     // The pass below visits only the windows still open. What closed unclaimed is said, or a node that was away never would.
@@ -1707,8 +1737,16 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     if let Err(e) = chain::burn_batch(&node.chain, node.key()?, when).await {
         failed.get_or_insert(e);
     }
-    // Withheld USDC a claim couldn't swap waits until this wallet swaps it into stake (R6.9).
-    if let Err(e) = chain::stake_held(&node.chain, node.key()?).await {
+    // A fetch's buy that couldn't run in its claim is parked for (coin, payer): the owner's own are completed here, as
+    // the route shares Settlement held when the fetch's call failed are sent on, and the coins they buy are sampled for
+    // the fetch's drift bound (`chain::coins`). None of these is a claim, so none is counted; a failure is said.
+    if let Err(e) = chain::coins::send_own_held(&node.chain, node.key()?).await {
+        failed.get_or_insert(e);
+    }
+    if let Err(e) = chain::coins::complete_own_buys(&node.chain, node.key()?).await {
+        failed.get_or_insert(e);
+    }
+    if let Err(e) = chain::coins::poke_due(&node.chain, node.key()?).await {
         failed.get_or_insert(e);
     }
     if n > 0 {
@@ -1793,6 +1831,8 @@ fn new_agent_key_in(keys: &(dyn KeyStore + Send + Sync), key_in_file: bool, name
             agents::set_tx(agent.index, &tx);
             agent.tx = Some(tx);
         }
+        // The running node holds the chain's folder and signs for it: it grants the new key itself (`agents::keep_granted`).
+        Err(e) if e.contains("another Unbrowse process is running") => eprintln!("the running node grants this key to pay within the hour: this command signs nothing beside it"),
         Err(e) => eprintln!("the key works for free routes; authorising it to pay failed: {e}"),
     }
     Ok((agent, setup))
@@ -1812,27 +1852,156 @@ fn agent_token_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let now = store::now();
-    let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now).collect();
-    let Some(agent) = (match index {
-        Some(i) => live.iter().find(|a| a.index == i),
-        None => live.iter().find(|a| a.auto).or_else(|| live.first()),
-    }) else {
-        match index {
-            Some(i) => eprintln!("no live agent key {i}: add an agent in the Unbrowse app (Money, Agents) or with `unbrowse agent new <name>`"),
-            None => eprintln!("no live agent key yet: the node makes its first one once it has started"),
-        }
-        return 3;
-    };
-    let root = match root_store().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).map_err(|e| e.to_string())) {
-        Ok(r) => r,
+    let keys = match root_store() {
+        Ok(k) => k,
         Err(e) => {
             eprintln!("couldn't read the node's root key: {e}");
             return 1;
         }
     };
-    println!("{}", agents::token_of(&root, agent));
-    0
+    match hand_out_token(keys.as_ref(), root_in_file(), index) {
+        Ok(token) => {
+            println!("{token}");
+            0
+        }
+        Err(Handout::NoKey(why)) => {
+            eprintln!("{why}");
+            3
+        }
+        Err(Handout::Refused(why)) => {
+            eprintln!("{why}");
+            1
+        }
+    }
+}
+
+// ---- MCP clients: the window's Connect (`connect.rs`) ----
+
+/// The node's address and the entry its Connect writes: `unb` beside this node, this node's own port.
+fn client_entry(node: St<'_>) -> (String, serde_json::Value) {
+    let base = format!("http://127.0.0.1:{}", node.info.api_port);
+    let entry = connect::entry(std::path::Path::new(&agents::unb_program()), &base);
+    (base, entry)
+}
+
+/// Where each connect run keeps what it changed, for `agent_connect_undo`.
+fn connect_records() -> std::path::PathBuf {
+    store::home().join("connect")
+}
+
+fn agent_clients(node: St<'_>) -> serde_json::Value {
+    let (base, entry) = client_entry(node);
+    let mut clients = connect::clients(&legacy::Machine::here(&base), &entry);
+    heard::stamp(&mut clients);
+    serde_json::json!({ "clients": clients })
+}
+
+/// The agent `unb mcp --agent first` speaks for, as `hand_out_token` picks it: the key the node made itself, else the
+/// first live one.
+fn first_live_agent() -> Option<agents::Agent> {
+    let now = store::now();
+    let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now && a.gateway.is_none()).collect();
+    live.iter().find(|a| a.auto).or_else(|| live.first()).cloned()
+}
+
+/// The first agent's name when connecting a client would hand out its token for the first time, which the owner is asked
+/// about (`commands::asks_the_owner`); `None` when its grant is already there or the root key is in a plain file.
+fn connect_needs_yes() -> Option<String> {
+    if root_in_file() {
+        return None;
+    }
+    match first_live_agent() {
+        Some(a) if agents::read_grant(a.index).is_some() && std::fs::read_to_string(agents::first_path()).ok().and_then(|f| f.trim().parse::<u32>().ok()) == Some(a.index) => None,
+        Some(a) => Some(a.name),
+        None => Some(agents::FIRST.to_string()),
+    }
+}
+
+/// Connects the named clients: the first agent's grant is written (the owner's yes was asked for before this ran), then
+/// `connect::connect` checks the entry answers and writes each client's config.
+async fn agent_connect(node: St<'_>, ids: Vec<String>) -> Result<serde_json::Value, String> {
+    let chosen = ids.iter().map(|i| connect::Client::from_id(i).ok_or_else(|| format!("{}: not a client Unbrowse connects", i.chars().take(40).collect::<String>()))).collect::<Result<Vec<_>, _>>()?;
+    if chosen.is_empty() {
+        return Err("name the clients to connect".into());
+    }
+    let keys = node.key()?;
+    let agent = match first_live_agent() {
+        Some(a) => a,
+        None => agents::ensure_first(keys, node.info.api_port)?.ok_or("this node has no live agent key: add one in Money, Agents, then connect")?,
+    };
+    let root = unbrowse_core::RootKey::load(keys).map_err(|e| format!("couldn't read the node's root key: {e}"))?;
+    agents::write_grant(agent.index, &agents::token_of(&root, &agent), true)?;
+    let (base, entry) = client_entry(node);
+    let outcomes = tokio::task::spawn_blocking(move || {
+        let m = legacy::Machine::here(&base);
+        connect::connect(&m, &chosen, &entry, &connect_records(), &connect::stamp(store::now()), connect::find_claude(&m).as_deref(), &mut connect::verify)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let done: Vec<&str> = outcomes.iter().filter(|o| o.ok).map(|o| o.name).collect();
+    if !done.is_empty() {
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: "You".into(),
+            site: "This node".into(),
+            what: format!("Connected {} as {}", done.join(", "), agent.name),
+            kind: "key".into(),
+            result: "done".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: None,
+        });
+    }
+    Ok(serde_json::json!({ "results": outcomes }))
+}
+
+async fn agent_connect_undo() -> Result<serde_json::Value, String> {
+    let restored = tokio::task::spawn_blocking(|| connect::undo(&connect_records())).await.map_err(|e| e.to_string())??;
+    Ok(serde_json::json!({ "restored": restored.into_iter().map(|(c, p)| serde_json::json!({ "id": c.id(), "name": c.name(), "path": p.display().to_string() })).collect::<Vec<_>>() }))
+}
+
+/// Why an agent's token wasn't handed out.
+#[derive(Debug)]
+enum Handout {
+    /// No live key by that number (or none yet): exit 3, which `unb connect` waits on while a node makes its first.
+    NoKey(String),
+    /// The owner said no, or the root key couldn't be read.
+    Refused(String),
+}
+
+/// Agent `index`'s token (else the node's first key's), for a client of the owner's: the one way it leaves the node's
+/// keystore outside the node. While the root key is in the OS keystore, which other programs of this user can't read,
+/// the owner is asked the first time, in the node's dialog, naming the agent; the yes is kept as that agent's grant
+/// (`agents::write_grant`, owner-only), which `unb mcp --agent <n>` reads and this returns from then on without asking,
+/// until the key is revoked. Any other agent, the node's first key included, is asked about apart, so a process that
+/// holds one agent's grant gets no other agent's token without the owner. A root key kept in a plain file is this
+/// user's to read already: nothing is asked then, as for every command that uses it (`shell_owner_yes`).
+fn hand_out_token(keys: &dyn unbrowse_core::KeyStore, key_in_file: bool, index: Option<u32>) -> Result<String, Handout> {
+    let now = store::now();
+    // A remote key is handed out by `remote`, never here: it opens the node only through its gateway.
+    let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now && a.gateway.is_none()).collect();
+    let Some(agent) = (match index {
+        Some(i) => live.iter().find(|a| a.index == i),
+        None => live.iter().find(|a| a.auto).or_else(|| live.first()),
+    }) else {
+        return Err(Handout::NoKey(match index {
+            Some(i) => format!("no live agent key {i}: add an agent in the Unbrowse app (Agents, Add agent)"),
+            None => "no live agent key yet: the node makes its first one once it has started".into(),
+        }));
+    };
+    if let Some(token) = agents::read_grant(agent.index) {
+        return Ok(token);
+    }
+    let question = format!(
+        "Something on this computer is asking for the key of the agent \"{}\" (number {}), to act as that agent on this node and spend within its limit. Allow it only if you are setting that agent up just now (`unbrowse connect`, `unbrowse grant`, or its setup line).",
+        agent.name, agent.index
+    );
+    shell_owner_yes(keys, key_in_file, &question).map_err(Handout::Refused)?;
+    let root = unbrowse_core::RootKey::load(keys).map_err(|e| Handout::Refused(format!("couldn't read the node's root key: {e}")))?;
+    let token = agents::token_of(&root, agent);
+    agents::write_grant(agent.index, &token, index.is_none() || agent.auto).map_err(|e| Handout::Refused(format!("couldn't keep the grant: {e}")))?;
+    Ok(token)
 }
 
 /// `unbrowse-node browser …`: the browser add-on, from a shell. The node needs it only to learn a page or to browse
@@ -1923,8 +2092,6 @@ fn browser_cli(args: &[String]) -> i32 {
     }
 }
 
-/// `unbrowse-node earnings`: what the wallet earned, by where it came from (`earnings::of`), each with what is vesting,
-/// withdrawable, withdrawn, withheld into the bond, still to collect and held.
 /// `unbrowse-node money`: the balance in dollars, what agents can spend, what starts the node, each agent's daily
 /// limit, earnings, and where to add funds (`money`).
 fn money_cli() -> i32 {
@@ -1948,7 +2115,7 @@ fn money_cli() -> i32 {
                 println!("  {}: ${} of a ${} daily limit spent today", a["name"].as_str().unwrap_or_default(), s(&a["spent_today"]), s(&a["daily_limit"]));
             }
             let e = &v["earnings"];
-            println!("Earnings: ${} available, ${} on hold; security hold {} UNB", s(&e["available"]), s(&e["on_hold"]), s(&e["security_hold"]));
+            println!("Earnings: ${} ready to take (`unbrowse-node coin` lists your route coins and what their stake earned)", s(&e["available"]));
             if let Some(url) = v["add_funds_url"].as_str() {
                 println!("Add funds: {url}");
             }
@@ -1961,20 +2128,20 @@ fn money_cli() -> i32 {
     }
 }
 
+/// `unbrowse-node earnings`: what the wallet earned, by where it came from (`earnings::of`): its coin stakes, the fetch's
+/// fallback as a contributor, and the route share its entries sent to their coins; each claimed and still to take.
 fn earnings_cli() -> i32 {
     match owner_call("earnings", serde_json::json!({})) {
         Ok(v) => {
             let row = |name: &str, l: &serde_json::Value| {
                 let n = |k: &str| l[k].as_f64().unwrap_or(0.0);
-                println!(
-                    "{name:<16} earned {:>10.6}  vesting {:>10.6}  withdrawable {:>10.6}  withdrawn {:>10.6}  to bond {:>10.6}  to collect {:>10.6}  held {:>10.6}",
-                    n("earned"), n("vesting"), n("withdrawable"), n("withdrawn"), n("to_bond"), n("uncollected"), n("held")
-                );
+                println!("{name:<18} earned {:>10.6}  taken {:>10.6}  to take {:>10.6}", n("earned"), n("claimed"), n("to_claim"));
             };
-            row("from your routes", &v["routes"]);
-            row("from serving", &v["serving"]);
-            row("from verifying", &v["verifying"]);
-            println!("in all: ${} on hold, ${} available to cash out to your account (the Money screen's Cash out)", money::usdc(v["vesting"].as_f64().unwrap_or(0.0)), money::usdc(v["withdrawable"].as_f64().unwrap_or(0.0)));
+            row("from staking", &v["staking"]);
+            row("as contributor", &v["contributor"]);
+            let n = |k: &str| v[k].as_f64().unwrap_or(0.0);
+            println!("your entries' lines sent {} USDC to their coins, which pays whoever stakes them", money::usdc(n("routes_paid")));
+            println!("in all: ${} to take to your account (collect_earnings, or the Money screen's Cash out)", money::usdc(n("to_claim")));
             0
         }
         Err(e) => {
@@ -2049,6 +2216,35 @@ fn nodes_cli(args: &[String]) -> i32 {
 
 /// `unbrowse-node agent cap <index> <usdc>`: under Advanced, what an agent key may spend an epoch (the node's own key
 /// starts at 5 USDC, `agent.key_cap`). The running node keeps it at every renewal and grants it on the chain.
+/// `agent bearer [on | off]`: whether the node takes an agent's or the owner's token sent as a plain bearer token, from
+/// a client that doesn't sign its requests (`api/signed.rs`). On is asked about first (`shell_write`): a bearer token goes
+/// to whatever answers at the node's address, and one that took or relays it keeps the token.
+fn agent_bearer_cli(args: &[String]) -> i32 {
+    let _held = store::settings_held();
+    let mut s = store::load_settings();
+    match args.first().map(String::as_str) {
+        None => {}
+        Some("on") => s.accept_bearer = true,
+        Some("off") => s.accept_bearer = false,
+        Some(_) => {
+            eprintln!("usage: unbrowse-node agent bearer [on | off]");
+            return 2;
+        }
+    }
+    if !args.is_empty() {
+        if let Err(e) = store::save_settings(&s) {
+            eprintln!("{e}");
+            return 1;
+        }
+    }
+    if s.accept_bearer {
+        println!("on: the node takes a token sent as a plain bearer token, from a client of a release before signed requests (an MCP client set up with an Authorization header). Whatever answers at the node's address while it is away gets such a token. `agent bearer off` once every client signs (`unbrowse connect` sets Claude Code up again).");
+    } else {
+        println!("off: the node takes signed requests only; a token is never sent. Clients of this release sign (the SDKs, `unb`, `unb mcp`, the window).");
+    }
+    0
+}
+
 fn agent_cap_cli(args: &[String]) -> i32 {
     let parsed = match args {
         [i, cap] => i.parse::<u32>().ok().zip(cap.parse::<f64>().ok()),
@@ -2072,7 +2268,7 @@ fn agent_cap_cli(args: &[String]) -> i32 {
 
 /// Whether the node joins the peer network: the current terms acknowledged, and the owner not keeping it off. What
 /// joins, announces, lists, grants or reports goes by it; the chain pass (`claim_loop`) never does, by the owner's
-/// rule (`chain_pass_runs`): off the network the node still claims, stakes, witnesses and tops up.
+/// rule (`chain_pass_runs`): off the network the node still claims, stakes and tops up.
 pub fn network_on() -> bool {
     terms::standing(&store::load_settings()) == terms::Standing::Joins
 }
@@ -2319,6 +2515,42 @@ const AGENT_USER_USAGE: &str = "usage: unbrowse-node agent-user install [--agent
        unbrowse-node agent-user status                                             check, as that user, that none of the owner's secrets can be read
        unbrowse-node agent-user remove [--yes]                                     remove the user and its home";
 
+const LEARN_WALK_USAGE: &str = "usage: UNBROWSE_LAB=1 unbrowse-node learn-walk <capture.jsonl> <url> <goal>";
+
+/// The lab's own words, for measuring the engine, not for owners: run only with `UNBROWSE_LAB=1`, and left out of
+/// `NODE_COMMAND_WORDS`, `--help` and the SDKs' command tables. Without it the word is a command the node doesn't have.
+/// `None` when the words aren't a lab command (or the lab is off); `Some(code)` when one ran.
+fn lab_cli(args: &[String]) -> Option<i32> {
+    if !std::env::var("UNBROWSE_LAB").is_ok_and(|v| v.trim() == "1") {
+        return None;
+    }
+    match args.get(1).map(String::as_str) {
+        Some("learn-walk") => Some(learn_walk_cli(&args[2..])),
+        _ => None,
+    }
+}
+
+/// `UNBROWSE_LAB=1 unbrowse-node learn-walk <capture.jsonl> <url> <goal>`: learn the goal's route from a walk kept on
+/// disk, with no browser and no site asked (`learn::learn_kept_walk`), and keep it in this home's routes. Prints the
+/// route's id. A fresh home learns it with an empty jar, so whatever answers the route afterwards answers from the
+/// route alone. The bank loop's measure (UNB-246, UNB-256); not an owner's command.
+fn learn_walk_cli(args: &[String]) -> i32 {
+    let [capture, url, goal] = args else {
+        eprintln!("{LEARN_WALK_USAGE}");
+        return 2;
+    };
+    match learn::learn_kept_walk(std::path::Path::new(capture), url, goal) {
+        Ok(route) => {
+            println!("{}", route.id);
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 /// `unbrowse-node agent-user …`: agents as an OS user of their own (`agent_user`).
 fn agent_user_cli(args: &[String]) -> i32 {
     let flag = |f: &str| args.iter().any(|a| a == f);
@@ -2517,8 +2749,9 @@ fn agent_user_run(program: &[String]) -> i32 {
                 return 1;
             }
         };
+        let payload = agent_user::run_windows_payload(program);
         let child = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &agent_user::run_windows_script(program)])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &agent_user::run_windows_script()])
             .stdin(std::process::Stdio::piped())
             .spawn();
         child.and_then(|mut c| {
@@ -2526,6 +2759,7 @@ fn agent_user_run(program: &[String]) -> i32 {
             if let Some(mut pipe) = c.stdin.take() {
                 pipe.write_all(&password)?;
                 pipe.write_all(b"\n")?;
+                writeln!(pipe, "{payload}")?;
             }
             c.wait()
         })
@@ -2587,6 +2821,53 @@ fn agent_user_remove(yes: bool) -> Result<String, String> {
 /// `unbrowse-node network [on|off|light|full]`: whether the node joins the peer network, or turning that on or off, or
 /// light mode on (`light`) or off (`full`). Turning it off, and either mode, take effect when the node next starts;
 /// turning it on, as soon as the running node sees it.
+/// `checkout list | done <site> | dismiss <site|all>`: the card checkouts held for the owner, and the owner's say that
+/// one is finished or dismissed. A release was asked in the node's own dialog before this runs (`shell_write`).
+fn checkout_cli(args: &[String]) -> i32 {
+    // The record is the node's sealed one: read and written with the seal its key makes.
+    payhold::seal_from(|| root_store().ok().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).ok()));
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] | ["list"] => match payhold::list() {
+            Ok(holds) if holds.is_empty() => {
+                println!("no checkout is held");
+                0
+            }
+            Ok(holds) => {
+                for h in holds {
+                    let hosts = if h.hosts.is_empty() { String::new() } else { format!(" (and {})", h.hosts.join(", ")) };
+                    println!("{}{hosts}: held since {} until you say it is finished or dismissed", h.site, h.since);
+                    for w in &h.warnings {
+                        println!("  warning: {w}");
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("the record of checkouts doesn't read ({e}): every site is held until `unbrowse-node checkout dismiss all`");
+                1
+            }
+        },
+        ["done", site] | ["dismiss", site] => match payhold::release(if *site == "all" { "*" } else { site }) {
+            Ok(0) => {
+                println!("{site} wasn't held");
+                0
+            }
+            Ok(_) => {
+                println!("{site}: the checkout is over, and agents may act on the site again");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        _ => {
+            eprintln!("usage: unbrowse-node checkout [list] | done <site> | dismiss <site|all>");
+            2
+        }
+    }
+}
+
 fn network_cli(args: &[String]) -> i32 {
     let _held = store::settings_held();
     let mut s = store::load_settings();
@@ -2596,7 +2877,8 @@ fn network_cli(args: &[String]) -> i32 {
                 terms::Standing::KeptOff => "off: the node stays off the peer network".into(),
                 terms::Standing::TermsDue => format!("waiting: {}", terms::due()),
                 terms::Standing::Joins if s.light => "on, light: the node asks the peer network, answers no lookups and seeds no body it fetched".into(),
-                terms::Standing::Joins => "on: the node joins the peer network and seeds the route bodies it fetched".to_string(),
+                terms::Standing::Joins if s.serve_kept => "on: the node joins the peer network and seeds the route bodies it fetched".to_string(),
+                terms::Standing::Joins => "on: the node joins the peer network and announces only the routes you list".to_string(),
             };
             println!("{how}");
             return 0;
@@ -2618,12 +2900,37 @@ fn network_cli(args: &[String]) -> i32 {
             s.light = true;
             "light: once no call is under way the node restarts, then only asks the peer network and seeds no body it fetched"
         }
+        // Serving kept routes: whether the node tells the network which sites' routes it used, by announcing and serving
+        // the copies it keeps for others. Off by default.
+        Some("kept") if args.len() == 2 && matches!(args[1].as_str(), "on" | "off") => {
+            s.serve_kept = args[1] == "on";
+            if s.serve_kept {
+                "kept on: the node announces and serves the routes it keeps for others, so they are found while their contributors are offline; peers can then see which sites' routes it used"
+            } else {
+                "kept off: the node announces only the routes you list; using a route says nothing to the network"
+            }
+        }
+        // Where another machine reaches this node: for `unb mcp --peer` (graph `gateway.direct`).
+        Some("addrs") => {
+            let (peer, addrs) = peers::dial_addresses();
+            let Some(peer) = peer else {
+                println!("the node hasn't published where it is yet: it does once it has joined the peer network");
+                return 0;
+            };
+            println!("peer {peer}");
+            for a in &addrs {
+                println!("{a}");
+            }
+            println!("From another machine: unb mcp --peer {peer}{}", addrs.iter().map(|a| format!(" --addr {a}")).collect::<String>());
+            println!("with a key made for the peer network (`unbrowse-node remote peer key`): until there is one, the node takes no MCP over it");
+            return 0;
+        }
         Some("full") => {
             s.light = false;
-            "full: once no call is under way the node restarts, then answers lookups and seeds the route bodies it fetched"
+            "full: once no call is under way the node restarts, then answers lookups (and seeds the route bodies it fetched, if you serve kept routes)"
         }
         _ => {
-            eprintln!("usage: unbrowse-node network [on|off|light|full]");
+            eprintln!("usage: unbrowse-node network [on|off|light|full|kept on|kept off|addrs]");
             return 2;
         }
     };
@@ -2639,95 +2946,47 @@ fn network_cli(args: &[String]) -> i32 {
     }
 }
 
-/// What "Earn from routes I use" asks for when it is turned on with no budget (spec §76.1 item 3): the budget is stake at
-/// risk (R6.35), so it starts at 0 and the node never picks one.
-pub const NEEDS_BUDGET: &str = "Earn from routes I use needs a budget: the most UNB of your bond the node may stake on the routes your agents use (budget_unb, above 0). It starts at 0, and the node never picks one, because that stake is at risk.";
-
-#[derive(Serialize)]
-struct Earning {
-    /// The most UNB of the bond the node stakes by its agents' use or pick; 0 is off.
-    budget_unb: f64,
-    /// What the stake risks, said whenever it is turned on.
-    risk: &'static str,
-}
-
-/// "Earn from routes I use" (spec §74, §75.3, §76.1 item 3): on with the budget the owner gives, or off. On with no
-/// budget, or with 0, is refused with `NEEDS_BUDGET`: the node never picks a budget for the owner. Off sets it to 0, and
-/// stake by use comes off at the next epoch close, and cools.
-fn earn_from_use(on: bool, budget_unb: Option<f64>) -> Result<Earning, String> {
-    let budget = match (on, budget_unb) {
-        (false, _) => 0.0,
-        (true, Some(b)) if b.is_finite() && b > 0.0 => b,
-        (true, _) => return Err(NEEDS_BUDGET.into()),
-    };
-    let _held = store::settings_held();
-    let mut s = store::load_settings();
-    let was = s.auto_stake();
-    s.auto_stake_unb = budget;
-    store::save_settings(&s)?;
-    if was != budget {
-        store::log_activity(&store::Activity {
-            at: store::now(),
-            who: "You".into(),
-            site: String::new(),
-            what: if budget > 0.0 { "Turned on Earn from routes I use".into() } else { "Turned off Earn from routes I use".into() },
-            kind: "wallet".into(),
-            result: "done".into(),
-            ms: None,
-            unb: None,
-            tx: None,
-            note: Some(if budget > 0.0 { format!("A budget of {budget} UNB, from the next epoch close. {}", autostake::RISK) } else { "Stake by use comes off at the next epoch close, and cools".into() }),
-        });
-    }
-    Ok(Earning { budget_unb: budget, risk: autostake::RISK })
-}
-
-/// `unbrowse-node auto-stake [on <unb> | off | <unb>]`: Earn from routes I use (spec §74): the most UNB of the bond the
-/// node stakes on the routes its agents pay for, or pick, or setting it. `on` alone is refused: it needs a budget. Turning
-/// it on says the risk first.
-fn auto_stake_cli(args: &[String]) -> i32 {
-    let s = store::load_settings();
+/// `unbrowse-node coin ...`: the owner's route coins (spec ch. 6), each through its owner command (`coin_*`):
+/// - `coin` / `coin list`: what the wallet holds per coin, staked lots, earnings to claim and parked buys;
+/// - `coin launch <entry> <unb>`: launches an entry of this wallet's with that first buy;
+/// - `coin buy <entry> <unb>` / `coin sell <entry> <coins>`: a trade at the quote less 1%;
+/// - `coin stake <entry> <coins> [<delay seconds>]`, `coin unstake <entry> <delay seconds> <coins>`,
+///   `coin withdraw <entry> <delay seconds>`, `coin claim <entry>`;
+/// - `coin delay [<seconds>]`: the exit delay a fetch's stake for this wallet uses;
+/// - `coin dev-buy [<basis points>]`: the share of the wallet's UNB listing launches a newly credited entry's coin with
+///   and stakes, 100 (1%) by default; 0 is none.
+fn coin_cli(args: &[String]) -> i32 {
+    use serde_json::json;
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
-    let turn = |b: Option<&str>| -> Result<f64, String> {
-        let b = match b {
-            None => None,
-            Some(t) => Some(t.trim().parse::<f64>().map_err(|_| NEEDS_BUDGET.to_string())?),
-        };
-        earn_from_use(true, b).map(|e| e.budget_unb)
-    };
-    let said = match a.as_slice() {
-        [] => {
-            let b = s.auto_stake();
-            if b == 0.0 {
-                println!("off: the node stakes on no route by its agents' use (unbrowse-node auto-stake on <unb> turns it on with that budget)");
-            } else {
-                println!("{b} UNB: the most the node stakes on routes its agents use or pick; checks for picked routes spend at most {} USDC an epoch", s.check_budget());
-            }
-            return 0;
-        }
-        ["off"] | ["0"] => earn_from_use(false, None).map(|_| 0.0),
-        ["on"] => turn(None),
-        ["on", unb] | [unb] => turn(Some(unb)),
+    let n = |x: &str| x.trim().parse::<f64>().ok();
+    let secs = |x: &str| x.trim().parse::<u64>().ok();
+    let call = match a.as_slice() {
+        [] | ["list"] => ("coin_holdings", json!({})),
+        ["launch", e, unb] => ("coin_launch", json!({ "entry": e, "unb": n(unb) })),
+        ["buy", e, unb] => ("coin_buy", json!({ "entry": e, "unb": n(unb) })),
+        ["sell", e, coins] => ("coin_sell", json!({ "entry": e, "coins": n(coins) })),
+        ["stake", e, coins] => ("coin_stake", json!({ "entry": e, "coins": n(coins), "delay": null })),
+        ["stake", e, coins, delay] => ("coin_stake", json!({ "entry": e, "coins": n(coins), "delay": secs(delay) })),
+        ["unstake", e, delay, coins] => ("coin_unstake", json!({ "entry": e, "delay": secs(delay), "coins": n(coins) })),
+        ["withdraw", e, delay] => ("coin_withdraw", json!({ "entry": e, "delay": secs(delay) })),
+        ["claim", e] => ("coin_claim", json!({ "entry": e })),
+        ["delay"] => ("coin_fetch_delay", json!({ "delay": null })),
+        ["delay", d] => ("coin_fetch_delay", json!({ "delay": secs(d) })),
+        ["dev-buy"] => ("coin_dev_buy", json!({ "bps": null })),
+        ["dev-buy", bps] => ("coin_dev_buy", json!({ "bps": bps.trim().parse::<u32>().ok() })),
         _ => {
-            eprintln!("usage: unbrowse-node auto-stake [on <unb> | off]");
+            eprintln!("usage: unbrowse-node coin [list | launch <entry> <unb> | buy <entry> <unb> | sell <entry> <coins> | stake <entry> <coins> [<delay s>] | unstake <entry> <delay s> <coins> | withdraw <entry> <delay s> | claim <entry> | delay [<s>] | dev-buy [<basis points>]]");
             return 2;
         }
     };
-    match said {
-        Ok(0.0) => {
-            println!("off: stake by use comes off at the next epoch close, and cools");
-            0
-        }
-        Ok(b) => {
-            if s.auto_stake() == 0.0 {
-                println!("{}", autostake::RISK);
-            }
-            println!("{b} UNB: from the next epoch close the node stakes it on the routes its agents use");
+    match owner_call(call.0, call.1) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             0
         }
         Err(e) => {
             eprintln!("{e}");
-            2
+            1
         }
     }
 }
@@ -2889,53 +3148,42 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `sign-in`: links another wallet to this node, on the website with Privy, or with a wallet of their own. Never needed
-/// to join: the node is on the network with its own wallet (spec §86). A linked wallet receives withdrawals, and its
-/// deposit can pay for several nodes.
-/// - `sign-in` opens the website's sign-in and waits for it;
+/// `sign-in`: links another wallet to this node, on the website with Privy, or with a wallet of their own, through the
+/// headless sign-in (`login`), which needs no window. Never needed to join: the node is on the network with its own
+/// wallet (spec §86). A linked wallet receives withdrawals, and its deposit can pay for several nodes.
+/// - `sign-in` opens the website's sign-in (or, with no browser here, says its address) and waits for it;
 /// - `sign-in --wallet <address>` prints the message that wallet signs, and its nonce;
-/// - `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` links it with what it signed.
+/// - `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` links it with what it signed;
+/// - `sign-in --key-file <path>` signs with the wallet key in that file (the owner's alone), here: nothing else needed.
 ///
 /// Then it says what linking does and shows which routes the node will share, which the first listing waits for.
 fn sign_in_cli(args: &[String]) -> i32 {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = (|| -> Result<(), String> {
-        match a.as_slice() {
-            [] => {
-                let started = owner_call("link_start", serde_json::json!({}))?;
-                println!("sign in with email or Google at {}", started["url"].as_str().unwrap_or_default());
-                if started["opened"] == true {
+        let way = match a.as_slice() {
+            [] => login::Way::Website,
+            ["--wallet", owner] => login::Way::Message { owner: owner.to_string() },
+            ["--wallet", owner, "--nonce", nonce, "--signature", sig] => login::Way::Signed { owner: owner.to_string(), nonce: nonce.to_string(), signature: sig.to_string() },
+            ["--key-file", path] => login::Way::Key(login::key_from_file(std::path::Path::new(path))?),
+            _ => return Err("usage: unbrowse-node sign-in [--wallet <address> [--nonce <nonce> --signature <0x…>] | --key-file <path>]".into()),
+        };
+        let said = &mut |step: login::Step| match step {
+            login::Step::Page { url, opened } => {
+                println!("sign in with email or Google at {url}");
+                if opened {
                     println!("(opened in your browser)");
                 }
-                println!("waiting for you to sign in…");
-                let mut linked = false;
-                for _ in 0..(15 * 60 / 2) {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                    let st = owner_call("link_status", serde_json::json!({}))?;
-                    if let Some(e) = st["error"].as_str() {
-                        return Err(e.to_string());
-                    }
-                    if let Some(owner) = finished_link(&st) {
-                        println!("linked {owner} to this node");
-                        linked = true;
-                        break;
-                    }
-                }
-                if !linked {
-                    return Err("the sign-in wasn't finished in 15 minutes; run `unbrowse-node sign-in` again".into());
-                }
             }
-            ["--wallet", owner] => {
-                let m = owner_call("link_message", serde_json::json!({ "owner": owner }))?;
-                println!("sign this message with {} (as a plain message, personal_sign):\n\n{}\n", m["owner"].as_str().unwrap_or(owner), m["message"].as_str().unwrap_or_default());
-                println!("then: unbrowse-node sign-in --wallet {} --nonce {} --signature <0x…>", m["owner"].as_str().unwrap_or(owner), m["nonce"].as_str().unwrap_or_default());
+            login::Step::Waiting => println!("waiting for you to sign in…"),
+            login::Step::Asking { owner } => println!("linking {owner}: allow it in the dialog the node opens, or, on a machine with no screen, with `unbrowse-node confirm` on its terminal"),
+        };
+        match login::sign_in(&owner_call_within, way, &login::Waits::default(), said)? {
+            login::Done::ToSign { owner, message, nonce } => {
+                println!("sign this message with {owner} (as a plain message, personal_sign):\n\n{message}\n");
+                println!("then: unbrowse-node sign-in --wallet {owner} --nonce {nonce} --signature <0x…>");
                 return Ok(());
             }
-            ["--wallet", owner, "--nonce", nonce, "--signature", sig] => {
-                let st = owner_call("link_wallet", serde_json::json!({ "owner": owner, "nonce": nonce, "signature": sig }))?;
-                println!("linked {} to this node", st["owner"].as_str().unwrap_or(owner));
-            }
-            _ => return Err("usage: unbrowse-node sign-in [--wallet <address> [--nonce <nonce> --signature <0x…>]]".into()),
+            login::Done::Linked { owner } => println!("linked {owner} to this node"),
         }
         println!("{}", link::signed_in_note(store::load_settings().share_routes));
         println!();
@@ -2954,12 +3202,15 @@ fn sign_in_cli(args: &[String]) -> i32 {
 ///
 ///   unbrowse-node chain                 the chain, its RPC, and whether its Settlement is deployed
 ///   unbrowse-node chain <name>          devnet (the node's own Anvil), arc-testnet or arc-mainnet, from the next start
-///   unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share>
-///                                       deploys UNB, Settlement and the account delegate to the live chain, signed by
-///                                       the owner's key, and writes ~/.unbrowse/networks/<name>.json. The four values
-///                                       are the ones the papers leave OPEN (owner), fixed for the deployment's life:
-///                                       `fraud.juror_stake`, `domain.deposit`, `domain.witness_fee`,
-///                                       `domain.minority_loss`. Each is required; none has a default.
+///   unbrowse-node chain kept           the writes that must not go twice whose fate the node can't prove yet
+///   unbrowse-node chain kept release <key>
+///                                       forgets one after you checked the chain (asked in your own dialog)
+///   unbrowse-node chain deploy [--pool <usdc> <unb>]
+///                                       deploys the domain proofs, the four route-coin contracts and Settlement (and
+///                                       UNB and a pool where the network names none) to the live chain, signed by the
+///                                       owner's key, and writes ~/.unbrowse/networks/<name>.json. The curves' fee
+///                                       recipient comes from the operator's machine
+///                                       (`UNBROWSE_<NET>_FEE_RECIPIENT`).
 ///   unbrowse-node chain deploy … --pool <usdc> <unb>
 ///                                       the same, seeding the stand-in pool with that much of each from the owner's
 ///                                       own (minted where the owner deployed the token): needed beside a network's
@@ -2968,11 +3219,14 @@ fn chain_cli(args: &[String]) -> i32 {
     let done = match args.first().map(String::as_str) {
         None => chain_show(),
         Some("deploy") => deploy_args(&args[1..]).and_then(|(seed, open)| chain_deploy(seed, &open)),
+        // Through the running node, which keeps them: letting one go asks in the owner's dialog.
+        Some("kept") => match &args[1..] {
+            [] => owner_call("chain_kept", serde_json::json!({})).map(|v| println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default())),
+            [r, key] if r == "release" => owner_call("chain_kept_release", serde_json::json!({ "key": key })).map(|_| println!("let go: the node sends {key} again if it is still wanted")),
+            _ => Err("unbrowse-node chain kept [release <key>]".into()),
+        },
         Some(name) if args.len() == 1 && chain::names().contains(&name) => {
-            let _held = store::settings_held();
-            let mut s = store::load_settings();
-            s.chain = name.into();
-            store::save_settings(&s).map(|_| {
+            chain::pick(name).map(|_| {
                 println!("{name}: the node runs on it from its next start (`unbrowse restart` now)");
                 if let Some(env) = std::env::var("UNBROWSE_CHAIN").ok().filter(|e| !e.trim().is_empty() && e != name) {
                     println!("UNBROWSE_CHAIN={env} is set in this shell, and a node started from it runs on {env} instead");
@@ -2981,7 +3235,7 @@ fn chain_cli(args: &[String]) -> i32 {
         }
         _ => {
             eprintln!(
-                "usage: unbrowse-node chain [{} | deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> [--pool <usdc> <unb>]]",
+                "usage: unbrowse-node chain [{} | deploy [--pool <usdc> <unb>]]",
                 chain::names().join(" | ")
             );
             return 2;
@@ -3013,19 +3267,19 @@ fn chain_show() -> Result<(), String> {
                     "Settlement {:#x}, USDC {:#x}, UNB {:#x}, pool {:#x}, from block {} ({from})",
                     d.settlement, d.usdc, d.unb, d.pool, d.block
                 ),
-                None => println!("Settlement isn't deployed on {} yet ({from}); the owner deploys it with `unbrowse-node chain deploy`", l.net.name),
+                None => println!("{} ({from})", chain::not_deployed(l.net.name)),
             }
         }
     }
     Ok(())
 }
 
-/// `chain deploy`'s flags: the pool's seed, if any, and the four open values, each required (`chain::OpenValues`).
+/// `chain deploy`'s flags: the pool's seed, if any, and the open value, required (`chain::OpenValues`).
 fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenValues), String> {
     let num = |flag: &str, v: Option<&String>| -> Result<f64, String> {
         v.and_then(|v| v.parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| format!("{flag} takes a number above zero"))
     };
-    let (mut seed, mut juror, mut deposit, mut fee, mut loss) = (None, None, None, None, None);
+    let mut seed = None;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -3036,22 +3290,11 @@ fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenV
                 i += 3;
                 continue;
             }
-            "--juror-stake" => juror = Some(num(flag, args.get(i + 1))?),
-            "--domain-deposit" => deposit = Some(num(flag, args.get(i + 1))?),
-            "--witness-fee" => fee = Some(num(flag, args.get(i + 1))?),
-            "--minority-loss" => loss = Some(num(flag, args.get(i + 1))?),
             other => return Err(format!("`chain deploy` doesn't take {other}")),
         }
-        i += 2;
     }
-    let need = |v: Option<f64>, flag: &str, what: &str| v.ok_or_else(|| format!("`chain deploy` needs {flag}: {what}, which the papers leave OPEN (owner) and has no default"));
-    let open = chain::OpenValues {
-        juror_stake: need(juror, "--juror-stake", "fraud.juror_stake, the least own counted stake a juror holds, in UNB")?,
-        domain_deposit: need(deposit, "--domain-deposit", "domain.deposit, an HTTP domain request's deposit, in USDC")?,
-        witness_fee: need(fee, "--witness-fee", "domain.witness_fee, each revealing witness's fee, in USDC")?,
-        minority_loss: need(loss, "--minority-loss", "domain.minority_loss, the share of an answer deposit a witness off the settled answer loses")?,
-    };
-    open.units(6)?;
+    let open = chain::OpenValues {};
+    open.units()?;
     Ok((seed, open))
 }
 
@@ -3063,25 +3306,25 @@ fn chain_deploy(seed: Option<chain::PoolSeed>, open: &chain::OpenValues) -> Resu
         return Err("`chain deploy` is for a live chain (`unbrowse-node chain arc-testnet` first); the devnet deploys its own contracts when it starts".into());
     };
     // The node writes with the key this deploy signs with (claims, stakes, its heartbeat). One of its writes landing
-    // between the contracts that name Settlement and Settlement itself takes the nonce Settlement was to go at.
+    // between the contracts that name each other takes a nonce the set counts on.
     if listening_here(store::api_port()) {
         return Err("the node is running here, and it writes with the key a deploy signs with: stop it first (quit the app, or stop its service), deploy, then start it again".into());
     }
     let keys = root_store()?;
     let owner = open_identity(keys.as_ref())?.address;
-    println!("deploying Settlement, and the tokens and pool the network's file doesn't name, on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
+    println!("deploying the domain proofs, the route-coin contracts and Settlement, and the tokens and pool the network's file doesn't name, on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref(), seed, open))?;
     let d = file.deployment.as_ref().ok_or("the deployment wasn't recorded")?;
     println!(
-        "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, bounties {}, in block {}",
+        "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, route coins {:#x}, in block {}",
         l.net.name,
         d.settlement,
         d.usdc,
         d.usdc_decimals,
         d.unb,
         d.pool,
-        d.bounties.map(|b| format!("{b:#x}")).unwrap_or_else(|| "none".into()),
+        d.coins.route_coins,
         d.block
     );
     println!("wrote {}: this node uses it from its next start", path.display());
@@ -3123,13 +3366,14 @@ fn vault_cli(args: &[String]) -> i32 {
         }
         ("card", 3) if a(1) == "add" => card_add_cli(a(2)),
         ("card", 2 | 3) if a(1) == "codes" => card_codes_cli(args.get(2).map(String::as_str)),
+        ("card", 2 | 3) if a(1) == "approver" => card_approver_cli(args.get(2).map(String::as_str)),
         ("card", 2) if a(1) == "limits" => cli_vault_keep().map(|k| {
             for l in vault::card_limits(&k) {
                 println!("{} on {}: {} a payment, {} a day, {} today", l.card, l.site, l.per_payment, l.per_day, l.spent);
             }
         }),
         ("card", 5 | 6) if a(1) == "limit" => card_limit_cli(a(2), a(3), a(4), args.get(5).map(String::as_str)),
-        ("card", 3) if a(1) == "remove" => cli_vault_keep().and_then(|k| vault::remove_card(&k, a(2))).map(|_| println!("removed the card {}", a(2))),
+        ("card", 3) if a(1) == "remove" => cli_vault_keep().and_then(|k| vault::remove_card(&k, a(2), "You")).map(|_| println!("removed the card {}", a(2))),
         ("add", 3) => cli_vault_keep().and_then(|k| vault::add(&k, a(1), a(2), "derived", None, "You")).map(|l| println!("added vault:{}:{} (derived)", l.site, l.account)),
         ("add", 4) if a(3) == "--stored" => {
             let mut password = zeroize::Zeroizing::new(String::new());
@@ -3150,8 +3394,19 @@ fn vault_cli(args: &[String]) -> i32 {
             }
         }
         ("import", 2) => read_input(a(1)).and_then(|text| vault_import_cli(&text, a(1))),
+        ("keychain", 1) => {
+            let kept = vault::list();
+            for s in keychain_logins::listed() {
+                let held = if kept.iter().any(|l| l.site == s.server && l.account == s.account) { "in the vault" } else { "not in the vault yet" };
+                println!("vault:{}:{}\t{held}", s.server, s.account);
+            }
+            Ok(())
+        }
+        ("keychain", 4) if a(1) == "take" => cli_vault_keep()
+            .and_then(|k| vault::take_from_login_keychain(&k, a(2), a(3)))
+            .map(|l| println!("kept vault:{}:{} from the login keychain (sealed in the vault)", l.site, l.account)),
         _ => {
-            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> | card codes [on | off] (keep cards' security codes, which card rules (PCI DSS) forbid keeping after a payment is authorised; off by default) (a site's cookies: `unbrowse-node session import`)");
+            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | keychain [take <site> <account>] (web logins saved in the macOS login keychain: listed, or kept in the vault now; any is kept on its first use anyway) | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> | card codes [on | off] (keep cards' security codes, which card rules (PCI DSS) forbid keeping after a payment is authorised; off by default) | card approver [sdk | dialog] (who approves a card payment: the dialog, or also the owner SDK, such as the daemon hub's Telegram bot; dialog by default) (a site's cookies: `unbrowse-node session import`)");
             return 2;
         }
     };
@@ -3166,8 +3421,7 @@ fn vault_cli(args: &[String]) -> i32 {
 
 /// `vault card add <label>`: a card from stdin, one line each: the number, the expiry (MM/YY), the security code (only
 /// while the vault keeps them, `vault card codes on`) and the name on the card. Never from a command line, where it would sit in the shell's history and the process list.
-/// `vault card limit <card> <site> <per payment> [per day]`. An agent can reach a shell, so this asks as the window does:
-/// a limit lets agents spend without asking.
+/// `vault card limit <card> <site> <per payment> [per day]`. An agent can reach a shell, so this asks as the window does.
 fn card_limit_cli(card: &str, site: &str, per_payment: &str, per_day: Option<&str>) -> Result<(), String> {
     let n = |v: &str| v.trim().parse::<f64>().map_err(|_| format!("{v} isn't an amount"));
     let (one, day) = (n(per_payment)?, per_day.map(n).transpose()?);
@@ -3178,8 +3432,8 @@ fn card_limit_cli(card: &str, site: &str, per_payment: &str, per_day: Option<&st
         shell_owner_yes(keys.as_ref(), root_in_file(), &question)?;
     }
     match vault::set_card_limit(&cli_vault_keep()?, card, site, one, day, "You")? {
-        Some(l) => println!("agents may pay up to {} a payment and {} a day with {} on {} without asking; past that they ask", l.per_payment, l.per_day, l.card, l.site),
-        None => println!("every payment with {card} on {site} asks again"),
+        Some(l) => println!("saved per-payment {} and per-day {} limits for {} on {}; card use still asks while charge amounts are unbound", l.per_payment, l.per_day, l.card, l.site),
+        None => println!("removed the stored limit for {card} on {site}"),
     }
     Ok(())
 }
@@ -3235,6 +3489,28 @@ fn card_codes_cli(on: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// `vault card approver [sdk | dialog]`: who approves a card payment an agent waits on (`owner_dialog::PaymentApprover`).
+/// `sdk` is asked about in the node's dialog (or by passphrase) every time, even with the key in a file, where the
+/// shell's other owner steps ask nothing: it is a standing yes for payments to come, and the owner's own presence is
+/// what turns it on, not a token or a shell an agent can reach. `dialog` asks nothing.
+fn card_approver_cli(to: Option<&str>) -> Result<(), String> {
+    let keys = root_store()?;
+    if let Some(to) = to {
+        if !matches!(to, "sdk" | "dialog") {
+            return Err(format!("{to}: say sdk or dialog"));
+        }
+        if let Some(question) = commands::asks_the_owner("payment_approver", &serde_json::json!({ "approver": to })) {
+            owner_dialog::ask_blocking(keys.as_ref(), &question)?;
+        }
+        owner_dialog::set_payment_approver(keys.as_ref(), to, "You")?;
+    }
+    match owner_dialog::payment_approver(Some(keys.as_ref())).approver {
+        "sdk" => println!("Card payments an agent waits on can be approved through the owner SDK without the dialog (the daemon hub's Telegram bot asks you on your phone). Every other owner question still opens the dialog. `vault card approver dialog` turns it off."),
+        _ => println!("Card payments an agent waits on are approved in the node's dialog on this screen, or by passphrase. `vault card approver sdk` lets the owner SDK approve them too (the daemon hub's Telegram bot), after your yes in the dialog."),
+    }
+    Ok(())
+}
+
 /// Where a stored password went, as the owner is told.
 fn kept_where(sealed: bool) -> &'static str {
     if sealed { "sealed in the vault under this node's key" } else { "stored in the system's keystore" }
@@ -3266,7 +3542,7 @@ fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
         Err(_) if passkeys > 0 => vault::Imported::default(),
         Err(e) => return Err(e),
     };
-    let no_logins = logins.added + logins.known == 0 && logins.skipped.is_empty();
+    let no_logins = logins.added + logins.known + logins.restored == 0 && logins.skipped.is_empty();
     if json && no_logins && passkeys == 0 {
         return Err(format!("nothing to import: no logins in this file, and {}", passkey::NONE_IN_FILE));
     }
@@ -3278,6 +3554,9 @@ fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
             logins.codes,
             logins.known
         );
+        if logins.restored > 0 {
+            println!("restored {} logins the vault couldn't read (an older build kept their passwords in the system's keystore)", logins.restored);
+        }
         for s in &logins.skipped {
             println!("left out {}: {}", s.count, s.why);
         }
@@ -3448,11 +3727,6 @@ fn passkey_cli(args: &[String]) -> i32 {
     }
 }
 
-/// The wallet a sign-in under way has linked, once it has: until it ends, `owner` is the link from before.
-fn finished_link(status: &serde_json::Value) -> Option<&str> {
-    (status["waiting"] != true).then(|| status["owner"].as_str()).flatten()
-}
-
 /// How long `passkey enrol` arms the site, in whole minutes as the node takes it (1 to 30, `passkey::arm`), and how long
 /// the command waits, in seconds: the same span. A shorter wait would say nothing was kept while a passkey could still be.
 fn enrol_span(asked: u64) -> (u64, u64) {
@@ -3498,18 +3772,22 @@ fn owner_ask(cmd: &str, body: serde_json::Value, wait: std::time::Duration) -> R
 /// `body` posted to `url` with the owner's `token`. A connection refused is no node; one that times out reached a node
 /// that is still busy (a timed-out connect included: something listens there), and any other failure happened after
 /// the node took the command.
+///
+/// The request is signed with the token, which never leaves this process, and the answer is used only when the node
+/// signed it (`signed_client`).
 fn ask_at(url: &str, token: &str, body: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, Unanswered> {
-    let r = reqwest::blocking::Client::new().post(url).bearer_auth(token).json(&body).timeout(wait).send().map_err(|e| {
-        if e.is_timeout() {
+    let bytes = serde_json::to_vec(&body).map_err(|e| Unanswered::Node(e.to_string()))?;
+    let r = signed_client::send(reqwest::Method::POST, url, token, Some(&bytes), &[], Some(wait)).map_err(|e| match e {
+        signed_client::Failed::Send(e) if e.is_timeout() => {
             Unanswered::Node(format!("the node hasn't answered in {}s: it is running, and may still be doing it", wait.as_secs()))
-        } else if e.is_connect() {
-            Unanswered::NoNode("the node isn't answering: start it first (`unbrowse-node` or the app)".into())
-        } else {
-            Unanswered::Node(format!("the node took the command but its answer never came: {e}"))
         }
+        signed_client::Failed::Send(e) if e.is_connect() => Unanswered::NoNode("the node isn't answering: start it first (`unbrowse-node` or the app)".into()),
+        signed_client::Failed::Send(e) => Unanswered::Node(format!("the node took the command but its answer never came: {e}")),
+        signed_client::Failed::NotTheNodes(why) => Unanswered::Node(why),
+        signed_client::Failed::Refused(status) => Unanswered::Node(signed_client::unsigned_refusal(status)),
     })?;
-    let ok = r.status().is_success();
-    let v: serde_json::Value = r.json().map_err(|e| Unanswered::Node(e.to_string()))?;
+    let ok = (200..300).contains(&r.status);
+    let v: serde_json::Value = serde_json::from_slice(&r.body).map_err(|e| Unanswered::Node(e.to_string()))?;
     if ok {
         Ok(v)
     } else {
@@ -3540,6 +3818,21 @@ fn arg<T: serde::de::DeserializeOwned>(a: &serde_json::Value, k: &str) -> Result
     serde_json::from_value(a.get(k).cloned().unwrap_or(serde_json::Value::Null)).map_err(|e| OwnerError::Failed(format!("{k}: {e}")))
 }
 
+/// A secret argument (a card's number, its code): what was sent is never said back, as serde's own error would say it.
+/// None when it wasn't sent.
+fn secret_arg(a: &serde_json::Value, k: &str) -> Result<Option<zeroize::Zeroizing<String>>, OwnerError> {
+    match a.get(k) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(zeroize::Zeroizing::new(s.clone()))),
+        Some(_) => Err(OwnerError::Failed(format!("{k}: give it as text"))),
+    }
+}
+
+/// A secret argument the command needs.
+fn needed_secret(a: &serde_json::Value, k: &str) -> Result<zeroize::Zeroizing<String>, OwnerError> {
+    secret_arg(a, k)?.ok_or_else(|| OwnerError::Failed(format!("{k}: it is needed")))
+}
+
 fn out<T: Serialize>(v: T) -> Result<serde_json::Value, OwnerError> {
     serde_json::to_value(v).map_err(|e| OwnerError::Failed(e.to_string()))
 }
@@ -3556,6 +3849,10 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
             if let Some(question) = commands::asks_the_owner(cmd, &a) {
                 if !c.has_its_arguments(&a) {
                     return Err(OwnerError::Failed(format!("{cmd} is missing an argument it needs: nothing was done")));
+                }
+                // A malformed entry id is refused by name before the dialog, not after the owner said yes.
+                if a.get("entry").is_some() {
+                    entry_arg(&a, "entry")?;
                 }
                 owner_dialog::ask(node.key().ok(), question).await.map_err(OwnerError::Failed)?;
             }
@@ -3575,9 +3872,72 @@ fn backoff(wait: &mut std::time::Duration) -> std::time::Duration {
     now
 }
 
+/// How long the chain's start waits for the node's key to open before it reads the network's public RPC instead.
+const GATEWAY_KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Signs and holds the running node's pass for Unbrowse's RPC gateway on the network it runs on (`gateway`), before its
+/// chain starts, and again every `gateway::RENEW`: the chain reads through the gateway while it takes the node, and the
+/// network's public RPC otherwise. Nothing on the devnet, and nothing while `UNBROWSE_RPC` names an RPC by hand.
+async fn hold_gateway_pass(n: &Arc<Node>) {
+    let Ok(chain::Mode::Live(l)) = chain::chosen() else { return };
+    if std::env::var("UNBROWSE_RPC").is_ok_and(|v| !v.trim().is_empty()) || crate::gateway::base().is_none() {
+        return;
+    }
+    // The key opens beside the chain's start (the identity is read in parallel): wait for it a little, so a node whose
+    // key opens a moment later still reads through the gateway, and say so when it never opens.
+    let waited = std::time::Instant::now();
+    let keys = loop {
+        match n.key() {
+            Ok(k) => break k,
+            Err(e) if waited.elapsed() >= GATEWAY_KEY_WAIT => {
+                eprintln!("rpc: no pass for Unbrowse's RPC, the node's key isn't open ({e}): the node reads the network's public RPC until it starts again");
+                return;
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+        }
+    };
+    if let Err(e) = crate::gateway::hold(keys, l.net.name) {
+        eprintln!("rpc: no pass for Unbrowse's RPC ({e}): the node reads the network's public RPC");
+        return;
+    }
+    let node = n.clone();
+    let network = l.net.name;
+    tokio::spawn(async move {
+        // Every RETAKE: a node off the gateway (refused before its owner signed in, or the gateway didn't answer) asks
+        // it again and moves back when it answers; every RENEW the pass is renewed, and a node on the gateway reads
+        // with the new one.
+        let mut renewed_at = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(crate::gateway::RETAKE).await;
+            if renewed_at.elapsed() >= crate::gateway::RENEW {
+                renewed_at = std::time::Instant::now();
+                match node.key().and_then(|k| crate::gateway::hold(k, network)) {
+                    Ok(()) if chain::on_gateway() => {
+                        if let Some(url) = crate::gateway::url_for(network) {
+                            chain::use_rpc(&url);
+                        }
+                    }
+                    Ok(()) => {}
+                    Err(e) => eprintln!("rpc: couldn't renew the pass for Unbrowse's RPC: {e}"),
+                }
+            }
+            if chain::on_gateway() {
+                continue;
+            }
+            if let Some(url) = crate::gateway::url_held(network) {
+                if chain::retake(&url).await {
+                    crate::gateway::unrefuse();
+                    eprintln!("chain: {network} is read through Unbrowse's RPC again: it takes this node now");
+                }
+            }
+        }
+    });
+}
+
 /// Starts the chain, trying again until it starts: an RPC that doesn't answer yet, or a devnet that can't start yet,
 /// is said in the chain's status meanwhile.
 async fn start_chain(n: &Arc<Node>) {
+    hold_gateway_pass(n).await;
     let mut wait = BOOT_RETRY;
     loop {
         match n.chain.start().await {
@@ -3585,12 +3945,14 @@ async fn start_chain(n: &Arc<Node>) {
                 *n.chain_error.locked() = None;
                 if let Some(net) = n.chain.network() {
                     let settlement = d.map(|d| format!("Settlement {:#x}", d.settlement)).or_else(|| n.chain.deployed().err()).unwrap_or_default();
-                    eprintln!("chain: {} at {}; {settlement}", net.name, chain::url());
+                    eprintln!("chain: {} at {}; {settlement}", net.name, crate::gateway::shown(chain::url().as_str()));
                 }
                 n.events.emit("chain", ());
                 return;
             }
             Err(e) => {
+                // The chain's status is read by anyone on this machine (`health`), and the log is kept: no pass in either.
+                let e = crate::gateway::scrub(&e);
                 eprintln!("chain: {e}; trying again in {}s", wait.as_secs());
                 *n.chain_error.locked() = Some(e);
                 n.events.emit("chain", ());
@@ -3709,9 +4071,8 @@ async fn watch_what_it_took(n: &Arc<Node>) {
 /// Whether the chain pass (`claim_loop`) runs: whenever the identity is unlocked, on the peer network or off it. The
 /// owner decided this (audit TRUST-03.6): switching the node off the network keeps what it shares on this machine, and
 /// leaves its chain work running, since stopping it would lose what is already earned or staked. Claims of what agents
-/// paid run before their window closes, `autostake` keeps the security hold's stake, `witness` finishes the domain
-/// rounds that drew this wallet (a commit never revealed loses its fee and can burn the requester's deposit) and
-/// `top_up` keeps the deposit funded.
+/// paid run before their window closes (and with them the coin buys a fetch parked for the owner's own payers),
+/// and `top_up` keeps the deposit funded.
 /// Every standing is named, so a new one has to say whether it stops the pass.
 fn chain_pass_runs(unlocked: bool, standing: terms::Standing) -> bool {
     match standing {
@@ -3753,16 +4114,17 @@ async fn claim_loop(n: &Arc<Node>) {
         }
         #[allow(unused_variables)]
         let started = std::time::Instant::now();
-        autostake::pass(n).await;
-        // What became of the writes that must not go twice, after the stake pass has taken the ones it counts, and of a
-        // write holding back every one after it.
+        // What became of the writes that must not go twice, and of a write holding back every one after it.
+        // The finalized chain is followed each pass, so the checkpoints a proof walks from stay close together.
+        if let Ok(id) = n.chain.chain_id() {
+            let _ = crate::anchor::advance(id).await;
+        }
         inflight::pass(&rpc::ProviderBuilder::new().connect_http(chain::url())).await;
         if let Ok(keys) = n.key() {
             if let Err(e) = chain::unstick(keys).await {
                 eprintln!("writes: {e}");
             }
         }
-        verify_pass(n).await;
         let claimed = claim_all(n, chain::ClaimWhen::Worth(store::load_settings().claim_gas_share())).await;
         // The claim pass completes once the chain answers again, whatever held up the one before.
         sut_sometimes!(claimed.is_ok() && failed_before, "a claim pass completed after the one before it failed");
@@ -3779,9 +4141,6 @@ async fn claim_loop(n: &Arc<Node>) {
             eprintln!("pricing: {e}");
         }
         peers::hold_tick(n).await;
-        leak::pass(n).await;
-        // Domain requests that drew this wallet as a witness, and the node's own (R4.15).
-        witness::pass(n).await;
         // The policies of the sites the node's routes call, at most once an epoch (R4.17).
         sitepolicy::refresh_all(&n.chain, store::load_routes().into_iter().map(|r| r.site)).await;
         share::check_kept(n).await;
@@ -3789,28 +4148,16 @@ async fn claim_loop(n: &Arc<Node>) {
         share::trim(n).await;
         autolist::tick(n).await;
         mend_listings(n).await;
-        // Bounty reports, releases and answers the owner's agent judged, and declines before a window ends (spec §88).
+        // Bounties: the owner's agent's judgement asked, confirmations on the owner's yes, settling, releasing by use and
+        // taking back after a deadline (spec ch. 8).
         autobounty::pass(n).await;
         // Roots for listings that wait on the reserve's poster, and, on the poster, its root when one is due (R2.20).
         reserve::tick(n).await;
-        // Void weight of convicted wallets on the routes this wallet stakes on stops taking from its pools.
+        // The coin the listing's first buy launches for each newly credited entry and stakes for the owner
+        // (`coin_dev_buy_bps`, 1% of the wallet's UNB by default, `decide.dev-buy-default-on`).
         if let Ok(keys) = n.key() {
-            if let Err(e) = chain::clear_void_due(&n.chain, keys).await {
-                eprintln!("bond: {e}");
-            }
-        }
-        // What a fraud case needs after its commit: reveals, backers, the close, and this wallet's own frozen stake.
-        if let Ok(keys) = n.key() {
-            if let Err(e) = chain::cases_pass(&n.chain, keys).await {
-                eprintln!("court: {e}");
-            }
-        }
-        // Stake that finished cooling off its routes (R6.24) leaves the bond and comes back with no word from the owner.
-        if let Ok(keys) = n.key() {
-            match chain::unbond_due(&n.chain, keys).await {
-                Ok(Some(tx)) => eprintln!("bond: the unbonding was due and came back ({tx})"),
-                Ok(None) => {}
-                Err(e) => eprintln!("bond: {e}"),
+            if let Err(e) = chain::coins::launch_listed(&n.chain, keys).await {
+                eprintln!("coins: {e}");
             }
         }
         // Which deposit each key pays from, read again each pass: a wallet's deposit that ran dry moves its keys to the
@@ -3863,16 +4210,97 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 26] = [
-    "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "network", "auto-stake", "max-fetch", "chain", "bounty",
-    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
+const NODE_COMMAND_WORDS: [&str; 31] = [
+    "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty", "domain",
+    "passkey", "session", "wallet", "share", "sign-in", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
+
+/// Whether the words after the program's name start the node, and the source tag they give: `Some(None)` for no
+/// words, `Some(Some(tag))` for `--from <tag>` or `--from=<tag>` alone, `None` for anything else (a command, help, a
+/// word it doesn't know). A `--from` with nothing after it still starts the node, with an empty tag for the start's
+/// warning to name (`telemetry::offered_from`): a wrong tag is never fatal.
+fn start_words(words: &[String]) -> Option<Option<String>> {
+    match words {
+        [] => Some(None),
+        [flag] if flag == "--from" => Some(Some(String::new())),
+        [flag, tag] if flag == "--from" => Some(Some(tag.clone())),
+        [one] => one.strip_prefix("--from=").map(|t| Some(t.to_string())),
+        _ => None,
+    }
+}
+
+/// Holds glibc to two heaps for the whole node. By default each thread that allocates gets a heap of its own (up to eight
+/// per core), and a heap keeps what was freed in it: the node's many worker threads each held the peak of the work they
+/// last did, so its memory only ever rose (UNB-139, measured on a copy of a node's routes: three searches in a row took
+/// it to 1,013, 1,425 and 1,710 MB with the default, and stayed near 1,110 MB with two heaps). An owner's own
+/// `MALLOC_ARENA_MAX` wins.
+fn few_heaps() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: mallopt only sets an allocator parameter; it is called before the node starts a thread.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+    }
+}
+
+/// Whether the agent skill and the commands still have to be put in place: the terms are accepted (the owner's yes to
+/// Unbrowse running on this computer), and the skill this build carries isn't the one last installed here.
+fn install_due() -> bool {
+    let s = store::load_settings();
+    s.terms_accepted.as_deref() == Some(terms::TERMS_VERSION) && s.tools_skill.as_deref() != Some(install::skill_hash().as_str())
+}
+
+/// Puts the skill and the commands in place, says what it did in the node's output, and keeps the skill it installed in
+/// the settings so the next start doesn't do it again. A run that left something undone keeps no record: the next start
+/// tries again once the reason is gone (an app opened from the disk image, a folder only the owner can make).
+fn install_now() {
+    // The programs as they really are: started through a link (`~/.local/bin/unbrowse-node`), the folder beside this
+    // process is the folder the links go in, and the links would point at themselves.
+    let programs = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(&p).ok())
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default();
+    install_on(&legacy::Machine::here(""), &programs);
+}
+
+/// `install_now` on machine `m`, with the programs in `programs`.
+fn install_on(m: &legacy::Machine, programs: &std::path::Path) {
+    let done = install::run(m, programs, install::Parts::ALL, false);
+    eprintln!("unbrowse-node: {}", done.said());
+    if done.skipped.is_some() {
+        return;
+    }
+    if let Ok(_held) = store::settings_held() {
+        let mut s = store::load_settings();
+        s.tools_skill = Some(install::skill_hash());
+        s.tools_at = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+        if let Err(e) = store::save_settings(&s) {
+            eprintln!("unbrowse-node: the skill and the commands are in place, and the record of it didn't save: {e}");
+        }
+    }
+}
 
 fn main() {
     // Registers the harness's assertion catalog before anything can reach an assertion.
     #[cfg(feature = "antithesis")]
     antithesis_sdk::antithesis_init();
+    few_heaps();
     let args: Vec<String> = std::env::args().collect();
+    // `--from <tag>` alone runs the node, as no words do (`unbrowse start --from <tag>`): it is a start, not a command.
+    let start = start_words(&args[1..]);
+    // A shell's write the window's command would ask about is asked the same way, before it runs: an agent can reach a
+    // shell, and the owner's yes is what the window's path asks for.
+    if let Err(e) = shell_write_allowed(&args.iter().skip(1).map(String::as_str).collect::<Vec<_>>()) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+    // Any word but a start's `--from` makes this a shell's command, never the node: each settings write it makes that
+    // the window's `save_settings` would ask about is asked about the same way, whichever command makes it.
+    if start.is_none() {
+        store::ask_before_shell_writes(shell_settings_yes);
+    }
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("new") {
         std::process::exit(agent_new(&args[3..]));
     }
@@ -3891,6 +4319,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("browser") {
         std::process::exit(browser_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("bearer") {
+        std::process::exit(agent_bearer_cli(&args[3..]));
+    }
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("cap") {
         std::process::exit(agent_cap_cli(&args[3..]));
     }
@@ -3900,11 +4331,17 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("terms") {
         std::process::exit(terms::cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("checkout") {
+        std::process::exit(checkout_cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("network") {
         std::process::exit(network_cli(&args[2..]));
     }
-    if args.get(1).map(String::as_str) == Some("auto-stake") {
-        std::process::exit(auto_stake_cli(&args[2..]));
+    if args.get(1).map(String::as_str) == Some("remote") {
+        std::process::exit(remote::cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("coin") {
+        std::process::exit(coin_cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("max-fetch") {
         std::process::exit(max_fetch_cli(&args[2..]));
@@ -3916,7 +4353,7 @@ fn main() {
         std::process::exit(bounty::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("domain") {
-        std::process::exit(witness::cli(&args[2..]));
+        std::process::exit(domains::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("passkey") {
         std::process::exit(passkey_cli(&args[2..]));
@@ -3932,6 +4369,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("sign-in") {
         std::process::exit(sign_in_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("onboard") {
+        std::process::exit(onboard::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("telemetry") {
         std::process::exit(telemetry::cli(&args[2..]));
@@ -3951,15 +4391,18 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("confirm") {
         std::process::exit(confirm_cli(&args[2..]));
     }
+    if let Some(code) = lab_cli(&args) {
+        std::process::exit(code);
+    }
     if args.get(1).map(String::as_str) == Some("agent-user") {
         std::process::exit(agent_user_cli(&args[2..]));
     }
-    // Started with no words, it runs the node. Anything else is a command it doesn't have, or a request for help:
-    // neither starts a node (a second one, behind the one already serving, fights it for the port).
-    if let Some(word) = args.get(1) {
+    // Started with no words, or `--from <tag>` alone, it runs the node. Anything else is a command it doesn't have, or a
+    // request for help: neither starts a node (a second one, behind the one already serving, fights it for the port).
+    if let (None, Some(word)) = (&start, args.get(1)) {
         let help = matches!(word.as_str(), "--help" | "-h" | "help");
         let out = format!(
-            "usage: unbrowse-node            run the node (the app starts it)\n       unbrowse-node <command> …  one of: {}\n",
+            "usage: unbrowse-node [--from <tag>]  run the node (the app starts it); the tag says where the install came from\n       unbrowse-node <command> …       one of: {}\n",
             NODE_COMMAND_WORDS.join(", ")
         );
         if help {
@@ -3969,8 +4412,28 @@ fn main() {
         eprint!("unbrowse-node: no command {word:?}\n{out}");
         std::process::exit(2);
     }
+    // One node to a home, held from before it reads its key: a second one started while the first is still coming up
+    // (the window starting one each time nothing answers, while the first waits on the owner at the keystore's dialog)
+    // stops here, rather than ask the owner everything again and fight the first for the port. One an update or a
+    // restart starts waits for the node it replaces to let go.
+    let wait = if update::handed_over() { std::time::Duration::from_secs(60) } else { std::time::Duration::ZERO };
+    let _running = match store::hold_node(wait) {
+        Ok(Ok(held)) => Some(held),
+        Ok(Err(pid)) => {
+            let who = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+            eprintln!("unbrowse-node: a node is already running or starting here{who}: that one serves, and this one stops");
+            update::reached(&format!("it stopped: a node was already running or starting here{who}"));
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("unbrowse-node: couldn't take the node's lock on its home ({e}): starting without it");
+            None
+        }
+    };
     // A newer release unpacked here runs instead of this one.
     update::run_newest();
+    // A release on trial notes each step of its start, so a start that doesn't last can be said to have stopped there.
+    update::reached("it started");
     // Settings a newer node wrote stop this one from starting: run on the defaults instead, it could turn back on
     // what the owner turned off there.
     if let Err(e) = store::settings_readable() {
@@ -3980,8 +4443,31 @@ fn main() {
     passkey::announce();
     autolist::announce();
     terms::announce();
+    // The rest of an install: dragging the app into Applications runs no code of its own, so the agent skill and the
+    // commands on the PATH are put in place here, as the owner, once the terms are accepted and again when a newer
+    // version carries a different skill. Nothing the node serves waits on it.
+    if install_due() {
+        std::thread::spawn(install_now);
+    }
+    // The browsers a node of this home launched itself (walks, tries, a bridge's visit) close with it. A node that died
+    // never closed those it had open, and nothing else will: they go before this one launches any.
+    let reaped = agent_browser_core::cdp::launched::keep_records_in(&store::home().join("browsers-launched"));
+    if reaped > 0 {
+        eprintln!("unbrowse-node: closed {reaped} browsers a node of this home left running when it stopped");
+    }
+    let reaped = unbrowse_learn::mint::close_program_sessions(&store::home());
+    if reaped > 0 {
+        eprintln!("unbrowse-node: closed {reaped} browser program sessions a node of this home left running when it stopped");
+    }
     // The browsers outlive a restart, and so do the pages that hold a secret and the tabs scripts ran in.
     browse::restore_holds();
+    // While a card sits in a checkout of a site, nothing the node sends reaches that site (`unbrowse_learn::hold`).
+    // A checkout hold outlives a restart: read back before anything is sent.
+    payhold::seal_from(|| root_store().ok().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).ok()));
+    payhold::restore();
+    // The challenge tool's pictures left beyond their bound by the last run.
+    challenge::tidy_shots();
+    browse::hold_requests_where_a_card_sits();
     browse::find_browsers();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
@@ -4016,14 +4502,19 @@ fn main() {
         // fetched the first time something needs it (`browsers::ensure`) or by `unbrowse browser install`, and the
         // node serves everything else without it.
         browsers::apply();
+        // The owner's per-site egress pins: the browser and the browserless calls leave through one address each.
+        store::apply_proxies();
         update::run(node.clone());
         // The first Keychain read can wait on a macOS dialog for as long as the owner takes, so it runs on its own
         // thread and nothing else holds for it.
         let n = node.clone();
         std::thread::spawn(move || {
             keep_opening(
-                || root_store().and_then(|k| open_identity(k.as_ref())),
+                || open_identity(n.keys.as_ref()),
                 |read| {
+                    if read.is_ok() {
+                        update::reached("it opened its key");
+                    }
                     *n.identity.writing() = Some(read);
                     n.events.emit("identity", ());
                 },
@@ -4041,6 +4532,14 @@ fn main() {
                     link::note_joined(&me.address);
                 }
                 link::tell(&n, "node_started");
+                // A node on a network nobody picked is offered this build's, on the owner's yes alone (UNB-99). Its
+                // own task: the dialog waits on the owner.
+                let offer = n.clone();
+                tokio::spawn(async move {
+                    if chain::offer_on_start(build_config::default_chain(), std::env::var("UNBROWSE_CHAIN").ok(), offer.key().ok()).await {
+                        let _ = update::restart(&offer);
+                    }
+                });
                 // The first agent key, made by the node itself so agents connect with no key for the owner to make
                 // (`unb connect`); local, no chain write. Then its grants kept current, hourly.
                 if let Ok(keys) = n.key() {
@@ -4083,6 +4582,24 @@ fn main() {
                 let _ = tokio::task::spawn_blocking(browse::sweep_idle).await;
             }
         });
+        // What walks and browsing leave on disk is kept under its caps (`prune`): the walks' captures, the profiles'
+        // caches. As the node starts, once the browsers a dead node left are closed, and hourly after.
+        let n = node.clone();
+        tokio::spawn(async move {
+            loop {
+                let needed = prune::needed_walks(&n.walks);
+                let _ = tokio::task::spawn_blocking(move || prune::run(&needed)).await;
+                tokio::time::sleep(prune::EVERY).await;
+            }
+        });
+        // This node's own remote MCP address, while the owner has it on (`unbrowse-node remote on`). It needs no chain
+        // and no peer network: it starts with the node, not after the chain.
+        let remote = node.clone();
+        tokio::spawn(sync::keep_running("remote", move || remote::keep_attached(remote.clone())));
+        // A sign-in with a kept passkey that waits on the owner's yes asks them as any ask does (`passkey`).
+        passkey::set_node(node.clone());
+        // A sign-in's own request, read from the owner's browsing, is sealed in the vault under the node's key (`setups`).
+        setups::set_node(node.clone());
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
         // batched, always inside the payer's window). Each step that can fail at boot is tried again until it
         // works, so a node that booted while its chain didn't answer comes all the way up once it does.
@@ -4103,7 +4620,7 @@ fn main() {
             .await;
         });
         eprintln!("unbrowse-node: agents and the window reach this node at 127.0.0.1:{port}");
-        telemetry::start(&node.info.version, DEV);
+        telemetry::start(&node.info.version, DEV, start.as_ref().and_then(|f| f.as_deref()));
         report::start(&node.info.version, DEV, &node.info.name);
         // A stop the owner or the system asks for (SIGTERM from a service stop or a logout, SIGINT from the terminal,
         // SIGHUP when it closes) is a clean one: the node tells its peers it is leaving before it goes, so it drops
@@ -4113,17 +4630,34 @@ fn main() {
             served = api::serve(node.clone(), port, owner_token) => {
                 if let Err(e) = served {
                     eprintln!("agent API: {e}");
+                    update::reached(&format!("it stopped: agent API: {e}"));
                     peers::leave(&node).await;
+                    close_own_browsers();
                     std::process::exit(1);
                 }
             }
             why = stop_asked() => {
                 eprintln!("unbrowse-node: {why}: leaving the peer network and stopping");
                 peers::leave(&node).await;
+                close_own_browsers();
                 std::process::exit(0);
             }
         }
     });
+}
+
+/// Closes every browser this node launched itself and still has open, before it exits: an exit runs no other thread's
+/// close, so a walk or a try in flight would leave its browser running after the node.
+fn close_own_browsers() {
+    let closed = agent_browser_core::cdp::launched::close_all();
+    if closed > 0 {
+        eprintln!("unbrowse-node: closed the {closed} browsers its walks still had open");
+    }
+    // And the browser program's daemons its commands started, which outlive a command by design.
+    let closed = unbrowse_learn::mint::close_program_sessions(&store::home());
+    if closed > 0 {
+        eprintln!("unbrowse-node: closed the {closed} browser program sessions it had started");
+    }
 }
 
 /// Resolves when the owner or the system asks the node to stop, naming how.
@@ -4156,6 +4690,62 @@ async fn stop_asked() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// `unbrowse start --from <tag>` reaches the node as `--from <tag>`: that alone starts it, with the tag, as no words
+    /// do. A wrong or missing tag still starts it (the warning is telemetry's); anything more is a command, not a start.
+    #[test]
+    fn from_alone_starts_the_node() {
+        let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(start_words(&w(&[])), Some(None));
+        assert_eq!(start_words(&w(&["--from", "hn-e"])), Some(Some("hn-e".into())));
+        assert_eq!(start_words(&w(&["--from=hn-e"])), Some(Some("hn-e".into())));
+        assert_eq!(start_words(&w(&["--from", "Not A Tag"])), Some(Some("Not A Tag".into())), "a wrong tag still starts it");
+        assert_eq!(start_words(&w(&["--from"])), Some(Some(String::new())), "no tag still starts it");
+        for not_a_start in [&["telemetry"][..], &["--help"], &["--from", "hn", "wallet"], &["wallet", "--from", "hn"], &["--frm", "hn"], &["start"]] {
+            assert_eq!(start_words(&w(not_a_start)), None, "{not_a_start:?}");
+        }
+    }
+
+    /// While the root key is in the OS keystore, an agent's token leaves it only on the owner's yes, asked apart for each
+    /// agent, the node's first key included: a no leaves nothing behind, a yes is kept as that agent's grant and isn't
+    /// asked again, and holding one agent's grant gets no other agent's token. A revoked key's grant goes. A root key in
+    /// a plain file is this user's already, and nothing is asked.
+    #[test]
+    fn agent_token_requires_owner_for_other_key() {
+        let _home = store::scratch_home("handout");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let first = agents::ensure_first(&keys, 7788).unwrap().expect("the node's first key");
+        let (other, _) = agents::create(&keys, "other", 1.0, 30, 7788).unwrap();
+
+        owner_dialog::answer_in_test(Some(false));
+        assert!(matches!(hand_out_token(&keys, false, Some(other.index)), Err(Handout::Refused(_))));
+        assert!(agents::read_grant(other.index).is_none(), "a no keeps nothing");
+        assert!(owner_dialog::asked_in_test().last().unwrap().contains("\"other\""), "the question names the agent");
+
+        owner_dialog::answer_in_test(Some(true));
+        let token = hand_out_token(&keys, false, Some(other.index)).unwrap();
+        assert_eq!(agents::read_grant(other.index).as_deref(), Some(token.as_str()), "a yes is kept as the agent's grant");
+        let asked = owner_dialog::asked_in_test().len();
+        assert_eq!(hand_out_token(&keys, false, Some(other.index)).unwrap(), token);
+        assert_eq!(owner_dialog::asked_in_test().len(), asked, "a granted agent isn't asked about again");
+
+        // Holding one agent's grant gets no other: the node's first key, by number or as the first, is asked about apart.
+        owner_dialog::answer_in_test(Some(false));
+        assert!(hand_out_token(&keys, false, Some(first.index)).is_err());
+        assert!(hand_out_token(&keys, false, None).is_err());
+        assert!(agents::read_grant(first.index).is_none() && !agents::first_path().exists());
+
+        agents::revoke(other.index).unwrap();
+        assert!(agents::read_grant(other.index).is_none(), "a revoked key's grant goes");
+
+        // A root key in a plain file: this user's programs read it already, and the answer doesn't change that.
+        owner_dialog::answer_in_test(Some(false));
+        assert!(hand_out_token(&keys, true, None).is_ok());
+        assert!(agents::first_path().exists(), "the first key's grant says which key it is");
+    }
+
     /// Two first runs at once make one key, with its own seed words: whoever waited takes the key the other made.
     #[test]
     fn two_first_runs_make_one_key_with_its_words() {
@@ -4181,6 +4771,78 @@ mod tests {
         }
     }
 
+    /// Every shell write other than a setting that changes what the owner's window asks about maps to that command,
+    /// and the owner is asked the same question: a coin listing default raised, a session from a file, deleting or moving a login, a card or a
+    /// passkey, ending a checkout hold. A read asks nothing. (Settings are asked about where they are written:
+    /// `a_shell_command_that_loosens_a_setting_asks_first_whichever_command_it_is`.)
+    #[test]
+    fn every_cli_write_asks_what_its_owner_command_asks() {
+        let _home = store::scratch_home("cli-asks");
+        let asks = |argv: &[&str]| shell_write(argv).and_then(|(cmd, a)| commands::asks_the_owner(cmd, &a));
+        for argv in [
+            &["coin", "dev-buy", "500"][..],
+            &["passkey", "remove", "pk1"],
+            &["session", "import", "shop.example"],
+            &["session", "import", "shop.example", "--from", "cookies.txt"],
+            &["vault", "remove", "shop.example", "me@x.example"],
+            &["vault", "rotate", "shop.example", "me@x.example"],
+            &["vault", "card", "remove", "visa"],
+            &["checkout", "done", "shop.example"],
+            &["checkout", "dismiss", "shop.example"],
+            &["checkout", "dismiss", "all"],
+        ] {
+            assert!(asks(argv).is_some(), "{argv:?} asks the owner");
+        }
+        assert!(asks(&["session", "import", "shop.example", "--from", "cookies.txt"]).is_some_and(|q| q.contains("may not be you")));
+        for argv in [&["coin", "dev-buy", "0"][..], &["vault", "list"], &["share"], &["update"], &["checkout", "list"]] {
+            assert!(asks(argv).is_none(), "{argv:?} takes away or reads, and asks nothing");
+        }
+    }
+
+    /// A shell's command that loosens a setting the window's `save_settings` asks about waits on the owner's yes,
+    /// whichever command it is: the rule is at the write (`store::ask_before_shell_writes`), so the network and stake
+    /// switches, the per-day listing count ask as surely as the money settings. On the owner's
+    /// no nothing is written; one that only takes away asks nothing; on a yes it is written.
+    #[test]
+    fn a_shell_command_that_loosens_a_setting_asks_first_whichever_command_it_is() {
+        let _home = store::scratch_home("cli-settings-ask");
+        let mut s = store::load_settings();
+        s.share_routes = store::ShareMode::Off;
+        s.passkeys = false;
+        s.chain = chain::names()[0].into();
+        store::save_settings(&s).unwrap();
+        // As `main` sets it for a shell's command, here asking in the dialog whatever keeps the key.
+        store::ask_before_shell_writes_in_test(Some(|to| shell_settings_question(to).map_or(Ok(()), |q| owner_dialog::ask_present(&q))));
+        owner_dialog::answer_in_test(Some(false));
+        let args = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let before = serde_json::to_value(store::load_settings()).unwrap();
+        let other_chain = chain::names().into_iter().find(|n| *n != chain::names()[0]).unwrap();
+        let refused = [
+            ("share per-day 50", share_cli(&args(&["per-day", "50"]))),
+            ("share all", share_cli(&args(&["all"]))),
+            ("max-fetch 1000", max_fetch_cli(&args(&["1000"]))),
+            ("agent bearer on", agent_bearer_cli(&args(&["on"]))),
+            ("network kept on", network_cli(&args(&["kept", "on"]))),
+            ("passkey on", passkey_cli(&args(&["on"]))),
+            ("update channel canary", update_cli(&args(&["channel", "canary"]))),
+            ("chain <another>", chain_cli(&args(&[other_chain]))),
+        ];
+        for (cmd, code) in refused {
+            assert_ne!(code, 0, "{cmd} went ahead on the owner's no");
+        }
+        assert_eq!(serde_json::to_value(store::load_settings()).unwrap(), before, "nothing was written");
+        assert_eq!(owner_dialog::asked_in_test().len(), refused.len(), "each asked once");
+        // Taking away asks nothing.
+        assert_eq!(share_cli(&args(&["off"])), 0);
+        assert_eq!(max_fetch_cli(&args(&["0"])), 0);
+        assert_eq!(owner_dialog::asked_in_test().len(), refused.len());
+        owner_dialog::answer_in_test(Some(true));
+        assert_eq!(share_cli(&args(&["per-day", "50"])), 0);
+        assert_eq!(store::load_settings().list_per_day, Some(50), "written on the owner's yes");
+        store::ask_before_shell_writes_in_test(None);
+        owner_dialog::answer_in_test(None);
+    }
+
     /// A live route's record is what its entry names, so deleting it would strand the entry on the chain. It delists first.
     #[test]
     fn a_route_live_on_the_network_is_never_deleted_from_under_its_entry() {
@@ -4188,7 +4850,7 @@ mod tests {
         let route = |id: &str, live: Option<bool>| -> store::Route {
             let mut r: store::Route = serde_json::from_value(serde_json::json!({
                 "id": id, "site": "shop.example", "what": "list items", "method": "GET", "path": "/items", "root": "https://shop.example/", "inputs": [],
-                "steps": 0, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
+                "steps": 0, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
             }))
             .unwrap();
             r.listing = live.map(|live| store::Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live });
@@ -4227,8 +4889,19 @@ mod tests {
             // The whole command, read until the client has nothing more to send.
             s.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
             let mut buf = [0u8; 4096];
-            while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
-            let _ = write!(s, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            let mut got = Vec::new();
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            // Signed as the node signs, with the token the tests send ("t"), over the nonce the request carried.
+            let head = String::from_utf8_lossy(&got).to_ascii_lowercase();
+            let nonce = head.lines().find_map(|l| l.strip_prefix("x-unbrowse-nonce:")).unwrap_or_default().trim().to_string();
+            let code: u16 = status.split(' ').next().unwrap().parse().unwrap();
+            let mac = hex::encode(unbrowse_core::signed::reply_mac("t", code, &unbrowse_core::signed::body_hash(body.as_bytes()), &nonce));
+            let _ = write!(s, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-unbrowse-reply: {mac}\r\nconnection: close\r\n\r\n{body}", body.len());
         });
         url
     }
@@ -4265,17 +4938,6 @@ mod tests {
         let url = format!("http://{}/owner/restart", gone.local_addr().unwrap());
         drop(gone);
         assert!(matches!(ask_at(&url, "t", serde_json::json!({}), wait), Err(Unanswered::NoNode(_))), "nothing listening is no node");
-    }
-
-    /// A sign-in started on a node already linked: the old wallet is in `owner` the whole time the new page is open, and
-    /// reading it as success said "linked" for a wallet the owner was replacing.
-    #[test]
-    fn a_link_from_before_is_not_the_sign_in_under_way() {
-        let status = |owner: Option<&str>, waiting: bool| serde_json::json!({ "owner": owner, "waiting": waiting, "error": null });
-        assert_eq!(finished_link(&status(Some("0xold"), true)), None);
-        assert_eq!(finished_link(&status(Some("0xnew"), false)), Some("0xnew"));
-        assert_eq!(finished_link(&status(None, true)), None);
-        assert_eq!(finished_link(&status(None, false)), None);
     }
 
     /// The command and the node's window on the site are one span, whatever is asked: the command never says nothing was
@@ -4333,8 +4995,6 @@ mod tests {
         assert_eq!(restart_for(&took(None), "0xabc", false, true), None, "it joins light by itself");
     }
 
-    use super::*;
-
     #[test]
     fn a_settings_save_from_a_window_never_changes_the_acknowledgement() {
         store::scratch_home("terms-kept");
@@ -4389,7 +5049,7 @@ mod tests {
         store::scratch_home("delete-listed");
         let mut r: store::Route = serde_json::from_value(serde_json::json!({
             "id": "listed-1", "site": "shop.example", "what": "list items", "method": "GET", "path": "/api/items",
-            "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
+            "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false,
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .unwrap();
@@ -4403,7 +5063,7 @@ mod tests {
     }
 
     /// The owner's rule (TRUST-03.6): the switch that keeps a node off the network keeps its chain work running, so
-    /// claims, staking, witness duties and top-ups go on; only a locked identity holds the pass back.
+    /// claims, staking and top-ups go on; only a locked identity holds the pass back.
     #[test]
     fn the_chain_pass_runs_while_the_node_is_off_the_network() {
         store::scratch_home("chain-pass-off");
@@ -4437,6 +5097,97 @@ mod tests {
         let scratch = std::path::Path::new("/tmp/not-the-owner");
         assert!(!takes_keychain_key(&scratch.join(".unbrowse"), &account_home()), "a home under a scratch $HOME");
         assert!(takes_keychain_key(&real.join(".unbrowse"), &account_home()));
+    }
+
+    /// A release node keeps its root key in the system's keystore wherever its folder is. A plain file is for a dev
+    /// build, for a machine with no keystore to keep it, and for a folder of the node's own whose owner asked for one
+    /// (`UNBROWSE_ROOT_KEY_FILE=1`); asking never moves the owner's own folder's key out of the keystore.
+    #[test]
+    fn a_release_node_keeps_its_root_key_in_the_keystore_unless_asked() {
+        let kept = || false;
+        assert!(!root_goes_in_a_file(false, false, false, false, false, kept), "a folder of its own, not asked");
+        assert!(root_goes_in_a_file(false, false, true, false, false, kept), "a folder of its own, asked");
+        assert!(!root_goes_in_a_file(false, true, false, false, false, kept), "the owner's folder");
+        assert!(!root_goes_in_a_file(false, true, true, false, false, kept), "the owner's folder, asked");
+        assert!(root_goes_in_a_file(false, true, false, false, true, || true), "no keystore to keep it");
+        // A dev build is as it was: a file, wherever it runs and whatever was asked.
+        for (the_owners, asked) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(root_goes_in_a_file(true, the_owners, asked, false, false, kept));
+        }
+    }
+
+    /// A node that can't reach the keystore is told what works instead. In the owner's own folder, where asking for a
+    /// file is not enough, that is a folder of its own with its key in a file: before, it was told nothing, and a
+    /// Windows machine with no desktop session had no way to an agent token (22 Nov 2026).
+    #[test]
+    fn a_node_that_cant_reach_the_keystore_is_told_what_works_instead() {
+        let owners = keystore_hint(true);
+        assert!(owners.contains("UNBROWSE_HOME=") && owners.contains("UNBROWSE_ROOT_KEY_FILE=1"), "{owners}");
+        assert!(root_goes_in_a_file(false, false, true, false, false, || false), "what the hint names keeps the key in a file");
+        assert!(keystore_hint(false).contains("UNBROWSE_ROOT_KEY_FILE=1"));
+    }
+
+    /// In the owner's own folder the keystore keeps the key, and a `root.key` lying there does not take its place: any
+    /// program of this user can write that file, with no prompt, and a node that read it would run as whoever wrote
+    /// it. The file is passed over out loud, by its path, so a key an earlier build left there is not lost quietly.
+    /// On Linux the file is the key there too, as it always was: that is where a machine with no keystore keeps it.
+    #[test]
+    fn in_the_owners_folder_the_keystore_wins_over_a_key_file_and_says_so() {
+        let kept = || false;
+        let file = std::path::Path::new("/Users/someone/.unbrowse/root.key");
+        let in_file = root_goes_in_a_file(false, true, false, true, false, kept);
+        assert!(!in_file, "a file in the owner's folder took the keystore's place");
+        let said = ignored_key_file(false, true, true, in_file, file).expect("the file is passed over out loud");
+        assert!(said.contains("/Users/someone/.unbrowse/root.key"), "{said}");
+        // Nothing to say where no file is passed over: none there, or the file is the key.
+        assert_eq!(ignored_key_file(false, true, false, false, file), None);
+        assert!(root_goes_in_a_file(false, true, false, true, true, kept), "the owner's folder on Linux");
+        assert_eq!(ignored_key_file(false, true, true, true, file), None);
+        assert_eq!(ignored_key_file(true, true, true, true, file), None, "a dev build's key is another file");
+    }
+
+    /// In a folder of the node's own a root key's file already there is the key, asked for or not, on every system: a
+    /// node that turned from it to the keystore would come up as someone else with its key still on disk.
+    #[test]
+    fn in_a_folder_of_its_own_a_key_file_already_there_is_the_key() {
+        let kept = || false;
+        for linux in [false, true] {
+            let in_file = root_goes_in_a_file(false, false, false, true, linux, kept);
+            assert!(in_file, "a folder of its own with its key's file (linux: {linux})");
+            assert_eq!(ignored_key_file(false, false, true, in_file, std::path::Path::new("/tmp/scratch-a/root.key")), None);
+        }
+    }
+
+    /// The system's keystore holds one item per account, not per folder. The owner's own folder keeps the account it
+    /// always had; a node in any other folder gets an account of that folder's, so it is never the owner's node under
+    /// a second name, and two scratch folders are never each other's.
+    #[test]
+    fn a_folder_of_its_own_has_a_keystore_account_of_its_own() {
+        let user = std::path::Path::new("/Users/someone");
+        assert_eq!(keychain_account(&user.join(".unbrowse"), user), KEYCHAIN_ACCOUNT, "the owner's folder is as it was");
+        let (a, b) = (keychain_account(std::path::Path::new("/tmp/scratch-a"), user), keychain_account(std::path::Path::new("/tmp/scratch-b"), user));
+        assert_ne!(a, KEYCHAIN_ACCOUNT);
+        assert_ne!(a, b);
+        assert_eq!(a, keychain_account(std::path::Path::new("/tmp/scratch-a"), user), "the same folder, the same account, every run");
+    }
+
+    /// A restore in a folder of its own writes three keystore items: the key, its seed words (`<account>.seed`) and
+    /// the key it replaced. None is one the owner's node reads or writes, so nothing done there touches the owner's.
+    #[test]
+    fn a_restore_in_a_folder_of_its_own_never_names_the_owners_items() {
+        let user = std::path::Path::new("/Users/someone");
+        let previous = "0x00000000000000000000000000000000000000aa";
+        let items = |home: &std::path::Path| {
+            let account = keychain_account(home, user);
+            vec![account.clone(), format!("{account}.seed"), replaced_account(&account, previous)]
+        };
+        let owners = items(&user.join(".unbrowse"));
+        assert_eq!(owners, vec!["root-key".to_string(), "root-key.seed".to_string(), format!("root-key.replaced.{previous}")], "the owner's items are named as they were");
+        for item in items(std::path::Path::new("/tmp/scratch-a")) {
+            assert!(!owners.contains(&item), "{item}");
+            // Nor any other the owner's node could make: its seed words, or a key some other restore of its replaced.
+            assert!(!item.starts_with("root-key."), "{item}");
+        }
     }
 
     #[test]
@@ -4661,21 +5412,21 @@ mod tests {
         assert!(e.contains("12 words") && e.contains("24 words") && e.contains("this is 11"), "{e}");
     }
 
-    /// "Earn from routes I use" starts at 0 and turning it on without a budget is refused by name (spec §76.1 item 3);
-    /// on takes exactly the budget given, and off sets it back to 0.
+    /// The listing's first buy is on by default, at 1% of the wallet's UNB (`decide.dev-buy-default-on`), and is a share
+    /// in basis points from 0 (none) to all of it.
     #[test]
-    fn earning_from_routes_i_use_needs_a_budget_the_node_never_picks() {
-        let _home = store::scratch_home("earn-budget");
-        assert_eq!(store::load_settings().auto_stake(), 0.0, "off by default");
-        for no in [None, Some(0.0), Some(-5.0), Some(f64::NAN)] {
-            let e = earn_from_use(true, no).err().unwrap();
-            assert!(e.contains("needs a budget") && e.contains("budget_unb"), "{e}");
-        }
-        assert_eq!(store::load_settings().auto_stake(), 0.0, "a refused switch stakes nothing");
-        assert_eq!(earn_from_use(true, Some(2500.0)).unwrap().budget_unb, 2500.0);
-        assert_eq!(store::load_settings().auto_stake(), 2500.0);
-        assert_eq!(earn_from_use(false, Some(9.0)).unwrap().budget_unb, 0.0);
-        assert_eq!(store::load_settings().auto_stake(), 0.0);
+    fn the_listings_first_buy_is_on_at_one_percent_and_a_share_or_none() {
+        let _home = store::scratch_home("coin-dev-buy");
+        assert_eq!(store::load_settings().coin_dev_buy_bps, 100, "on by default, at 1%");
+        assert!(set_coin_dev_buy(10_001).is_err(), "past all of it");
+        assert_eq!(store::load_settings().coin_dev_buy_bps, 100, "a refused value changes nothing");
+        assert_eq!(set_coin_dev_buy(250).unwrap().bps, 250);
+        assert_eq!(store::load_settings().coin_dev_buy_bps, 250);
+        let mut bad = store::load_settings();
+        bad.coin_dev_buy_bps = 20_000;
+        assert!(save_settings(bad).is_err(), "a whole-settings save is held to the same");
+        assert_eq!(set_coin_dev_buy(0).unwrap().bps, 0, "off");
+        assert_eq!(store::load_settings().coin_dev_buy_bps, 0);
     }
 
     /// Reads this machine's real profiles and jars; prints what the window would get.
@@ -4735,3 +5486,10 @@ mod tests {
         store::delete_route(&route.id).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "main_cov_a_tests.rs"]
+mod main_cov_a_tests;
+#[cfg(test)]
+#[path = "main_cov_b_tests.rs"]
+mod main_cov_b_tests;

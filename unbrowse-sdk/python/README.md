@@ -58,12 +58,12 @@ unbrowse browser fetch off # never fetch it by itself: a goal that needs it rais
 
 ## Connect
 
-The node's owner makes a key for each agent in the Unbrowse app (Wallet, New agent key). Its setup carries the
+The node's owner makes a key for each agent with `unbrowse agent new <name>`, or in the Unbrowse app (Agents, Add agent, shown once Settings has Show advanced screens on). Its setup carries the
 node's address and the agent's token:
 
 ```bash
 export UNBROWSE_NODE=http://127.0.0.1:7788
-export UNBROWSE_AGENT_TOKEN=<token>
+export UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
 ```
 
 ```python
@@ -76,6 +76,16 @@ print(node.whoami())   # Whoami(agent=..., address=..., node=...)
 `UnbrowseNode(token=None, base_url=None, timeout=330)`: `token` defaults to `UNBROWSE_AGENT_TOKEN`; `base_url` to
 `UNBROWSE_NODE`, then `http://127.0.0.1:7788`; `timeout` is in seconds (`do` may walk a page, which can take a
 minute). The client is synchronous; in async code, wrap calls in `asyncio.to_thread`.
+
+The token never goes over the wire. Each request is signed with it: the request names the token by its key and carries
+an HMAC-SHA256 keyed by the token over the method, the host and port it is sent to, the path with its query, the body's SHA-256, the time and a fresh
+nonce, which the node takes once. The node signs its answer over the status, the body's SHA-256 and the nonce (and each
+event of the owner's stream with its place in it), and the client uses only an answer the node signed. A process that
+took the node's address, or relays it, gets the one request it relayed and nothing it can use again, and can't hand the
+client an answer of its own: an unsigned or wrongly signed answer is a `NodeConnectionError`. Before each request the
+client also asks what listens at `base_url` to prove it is the node the token is for (`GET /v1/node/proof`, with a fresh
+challenge and the token's key): a listener that took the port and can't reach the node gets nothing of what a request
+says. The proof alone doesn't keep the token safe (a relay passes it); the signing does.
 
 ## Say what you want
 
@@ -263,14 +273,15 @@ that calls no model API.
 
 ## MCP
 
-The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
-`unbrowse_call`. `mcp_server()` returns the config agent frameworks take:
+The node is also an MCP server with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and `unbrowse_call`.
+`mcp_server()` returns the config agent frameworks take: `unbrowse mcp` over stdio (`unb mcp`), which signs each message
+with the token, so the framework never sends the token over a transport of its own:
 
 ```python
-node.mcp_server()  # {"type": "http", "url": "http://127.0.0.1:7788/mcp", "headers": {"Authorization": "Bearer …"}}
+node.mcp_server()  # {"type": "stdio", "command": "unbrowse", "args": ["mcp"], "env": {"UNBROWSE_NODE": "http://127.0.0.1:7788", "UNBROWSE_AGENT_TOKEN": "…"}}
 ```
 
-It carries the token: keep it out of logs. (`repr(node)` never shows it.)
+It carries the token in the bridge's environment: keep it out of logs. (`repr(node)` never shows it.)
 
 ## The owner
 
@@ -285,7 +296,7 @@ from unbrowse.local import owner_token
 owner = UnbrowseOwner(token=owner_token)  # the function: each request reads the token; or UNBROWSE_OWNER_TOKEN
 
 new = owner.agent_create("claude", cap_usdc=5, days=30)  # spends up to 5 USDC a day
-# new["setup"] carries the agent's token and is shown once: hand it to the agent.
+# new["setup"] names the agent, never its token; new["token"] is the token, on this answer alone: hand it to the agent, then let it go.
 owner.set_max_fetch(0.1)  # the most the node pays to fetch one route, in USDC
 m = owner.money()  # one balance in dollars: m["balance"], m["needed_to_start"], each agent's daily limit
 
@@ -304,20 +315,31 @@ the node's own snake-case dicts, typed as TypedDicts in `unbrowse.wire`, so a re
 `owner.save_settings(dict(owner.settings(), paused=True))`. On top: `command(name, args)` (any command by name),
 `address()`, `set_max_fetch(usdc)`, `frame(walk)` (a walk's latest picture, as JPEG bytes) and `events()`.
 
-Bounties (spec §80, §84): `bounty_post(intent, amount)` stakes UNB from the wallet on a route that doesn't exist yet, a
-whole number of 1,000 (`BOUNTY_UNIT`; anything else raises `BadRequestError` before it is sent, `check_bounty_amount`);
-`bounty_report(id, route)` reports a route this node lists against that stake; `bounty_verify(id, report)` is your word to
-release the stake on that report, so your next passed paid call to its route names it and the stake is released when
-that call is claimed; `bounty_decline(id, report=None)` declines the report named, or every live report in one batch;
-`bounty_withdraw(id)` asks,
-then takes it back 30 epochs on; `bounty_list(mine=None)` and `bounty_show(id)` read amount, reports, `silence_deadline` and
-`withdraw`. The node signs each write with its own key. `bounty_auto(on=None)` reads or sets whether the node reports,
-releases and declines for you as its agent judges (spec §88), on by default.
+Route coins: `coin_holdings()` reads what the wallet holds, per coin (its entry, unstaked coins, each staked lot by exit
+delay, what its stake earned to claim, its price). `coin_launch(entry, unb)` launches the coin of an entry the wallet is
+credited with; `coin_buy(entry, unb)` and `coin_sell(entry, coins)` trade it; `coin_stake(entry, coins, delay=None)`
+stakes coins in the lot of that exit delay (24 hours when left out), `coin_unstake(entry, delay, coins)` asks them back
+and `coin_withdraw(entry, delay)` takes them once ready; `coin_claim(entry)` claims what a stake earned.
+`coin_fetch_delay(delay=None)` and `coin_dev_buy(bps=None)` read or set the exit delay fetches stake with and the share
+of the wallet's UNB, in basis points, each newly credited entry's coin is launched with and staked (100, 1%, by default;
+0 turns it off); `coin_rank(entries)` reads entries' ranks. `earnings()` says what
+the wallet earned from staking and as a contributor, and `collect_earnings()` takes it all; nothing vests.
+
+Bounties (spec ch. 8): `bounty_post(site, amount, limit=None, days=None)` posts UNB from the wallet for a site, with the
+most it pays a coin (`limit`, UNB; none buys at market), open for `days` (30 when left out). `bounty_confirm(id, entry)`
+confirms it for an entry of the site once your own paid call on that entry passed and was claimed, which launches or
+buys the entry's coin; after the deadline `bounty_settle(id)` fixes what others' use releases, `bounty_release(id,
+entry)` releases an entry's share of it, and `bounty_refund(id)` takes back what is yours. `bounty_list(mine=None)` and
+`bounty_show(id)` read the site, amount, limit, deadline, state and what is `refundable`. The node signs each write with
+its own key. `bounty_auto(on=None)` reads or sets whether the node takes these steps for you, off by default.
 
 ```python
-done = owner.bounty_post("index facebook", 2000)  # done["id"]; 1500 raises before anything is sent
-owner.bounty_show(done["id"])["silence_deadline"]
+done = owner.bounty_post("shop.example", 2000, limit=0.5, days=7)  # {"tx": ..., "id": ...}
+owner.bounty_show(done["id"])["state"]  # "open"
 ```
+
+An agent asked about a bounty (`result.bounties`, beside a passed call) answers with
+`node.answer_bounty(route_id, "right", bounty=..., entry=...)`; the node confirms only on your yes.
 
 `unbrowse.local` reads what the node keeps on this machine: `node_home()` (`UNBROWSE_HOME`, else `~/.unbrowse`),
 `owner_token()`, `node_port()`, `node_address()`.
@@ -333,7 +355,7 @@ from unbrowse import Unbrowse, AuthenticationError, NodeConnectionError
 try:
     Unbrowse().do("search Hacker News stories", url="https://hn.algolia.com/?q=rust")
 except AuthenticationError:
-    print("make an agent key: Unbrowse app, Wallet, New agent key")
+    print("make an agent key: unbrowse agent new <name>")
 except NodeConnectionError:
     print("start the node: open the Unbrowse app")
 ```
@@ -357,7 +379,7 @@ except NodeConnectionError:
 
 ## HTTP
 
-Each method is one request to the node's agent API, authenticated with `Authorization: Bearer <token>`.
+Each method is one request to the node's agent API, signed with the token (above).
 
 | Method | Route |
 |---|---|
@@ -370,7 +392,7 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `judge(route_id, verdict, url=None, why=None, what=None, fields=None)` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
 | `report(kind, summary, expected, got, route_id=None, goal=None, url=None, tool=None, error=None)` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
-| `mcp_server()` | `POST /mcp` |
+| `mcp_server()` | `GET /v1/node/proof`; the bridge it names then sends each message to `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
 ## Develop

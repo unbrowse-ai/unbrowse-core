@@ -45,7 +45,7 @@ mod typed {
 
 /// How a listing is priced: by the contributor's detail fee on Settlement, one fee for every entry it lists, read at
 /// call time, and never under `amount`, the listed price, in USDC's smallest unit as a decimal string: the least a use
-/// pays, and what a check is held to (R6.29). The contract reads it from the terms in full (`FraudCourt.priceOf`),
+/// pays, and what a check is held to (R6.29). The contract reads it from the terms in full (`Listings.priceOf`),
 /// which canonical JSON puts first in the price object. A listing with no amount, from before, lists no price a check
 /// can be held to, and its terms hash as they always did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -332,7 +332,7 @@ pub async fn own_identity(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), na
 /// Who a node lists as, and the key it signs with (R2.14, R1.12, R7.22): the identity of the wallet the owner confirmed
 /// for it (`link::confirmed`), so every node under one wallet lists, serves and earns under the wallet's one identity,
 /// its reputation, bond and payouts the wallet's (R6.1); else, with no wallet linked, its own. A listing is signed by
-/// the identity's wallet's own key, never a key the wallet granted (issue #184, `FraudCourt.signedFor`): a node that
+/// the identity's wallet's own key, never a key the wallet granted (issue #184, `Listings.signedFor`): a node that
 /// holds that key signs as it lists, and one that doesn't keeps the listing until the owner's wallet signs it
 /// (`to_sign`, `sign_waiting`), as the wallet sends its own grants (`owner_nodes`).
 pub struct Lister {
@@ -445,34 +445,64 @@ pub async fn lister_wallet(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -
 /// holds the body's entry, it must be credited to this listing's contributor, live and for the site it names: a reader
 /// holds to the chain's credit, the earliest listing shown, and a listing that is really earlier moves it by [`contest`].
 pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String> {
-    let d = chain.deployed()?;
+    judge(chain, p).await.map_err(Refused::said)
+}
+
+/// Why a listing wasn't kept: a rule turned it away, from the listing itself or from what the chain answered, which
+/// the same listing would meet again; or a read went unanswered (the RPC failed, timed out or reverted), which says
+/// nothing about the listing and may go otherwise when read again.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Refused {
+    Rule(String),
+    Unread(String),
+}
+
+impl Refused {
+    pub fn said(self) -> String {
+        match self {
+            Refused::Rule(s) | Refused::Unread(s) => s,
+        }
+    }
+}
+
+impl From<String> for Refused {
+    /// What the listing's own checks say is a rule.
+    fn from(s: String) -> Refused {
+        Refused::Rule(s)
+    }
+}
+
+/// [`verify`], with each refusal told apart by whether a rule made it or a read failed to answer.
+async fn judge(chain: &chain::Chain, p: &Proven) -> Result<Verified, Refused> {
+    let d = chain.deployed().map_err(Refused::Unread)?;
     let domain = chain::domain(&d);
-    let key = identity_key(chain, &p.listing.agent_id).await?;
     let signer = p.listing.signer(&domain)?;
-    let contributor = key;
-    let entry = chain::entry_by_hash(chain, p.listing.entry()).await?;
-    // The identity's wallet signed it itself, as the chain requires when a claim shows it (R2.14,
-    // `FraudCourt.signedFor`): a key the wallet granted signs no listing (issue #184).
-    if signer != key {
-        return Err("the listing isn't signed by its contributor's own key: a key its wallet granted signs no listing".into());
-    }
+    // What needs no chain first, then the reads that turn a forged listing away soonest, so one costs a single read.
     p.check(&domain, signer)?;
-    let root_block = chain::root_block(chain, p.root).await?;
-    if root_block == 0 {
-        return Err("the listing is in no posted root".into());
+    let key = identity_key(chain, &p.listing.agent_id).await.map_err(Refused::Unread)?;
+    let contributor = key;
+    // The identity's wallet signed it itself, as the chain requires when a claim shows it (R2.14,
+    // `Listings.signedFor`): a key the wallet granted signs no listing (issue #184).
+    if signer != key {
+        return Err(Refused::Rule("the listing isn't signed by its contributor's own key: a key its wallet granted signs no listing".into()));
     }
+    let root_block = chain::root_block(chain, p.root).await.map_err(Refused::Unread)?;
+    if root_block == 0 {
+        return Err(Refused::Rule("the listing is in no posted root".into()));
+    }
+    let entry = chain::entry_by_hash(chain, p.listing.entry()).await.map_err(Refused::Unread)?;
     let credited = match entry {
         None => false,
         Some((by, entry)) => {
             if by != contributor {
-                return Err("the body's entry is credited to another contributor's listing".into());
+                return Err(Refused::Rule("the body's entry is credited to another contributor's listing".into()));
             }
             if !entry.live {
-                return Err("the entry is delisted".into());
+                return Err(Refused::Rule("the entry is delisted".into()));
             }
             let site = if p.listing.is_skill() { FixedBytes::ZERO } else { chain::domain_hash(&p.listing.site) };
             if entry.domain_hash != site {
-                return Err("the entry is for another site".into());
+                return Err(Refused::Rule("the entry is for another site".into()));
             }
             true
         }
@@ -480,8 +510,172 @@ pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String
     if !credited {
         sut_reachable!("a listing no claim has shown yet was read and kept", &serde_json::json!({ "content": p.listing.content_id }));
     }
-    let (fee, fee_units) = price(chain, contributor, &p.listing).await?;
+    let (fee, fee_units) = price(chain, contributor, &p.listing).await.map_err(Refused::Unread)?;
     Ok(Verified { proven: p.clone(), contributor, fee, fee_units, root_block, credited })
+}
+
+/// How long a lookup's chain check of one listing stands when it found an answer (kept, or refused by a rule): long
+/// enough that searching again and again reads the chain once for the same listings, short enough that a listing a
+/// claim has since credited, delisted or repriced reads as it is now soon after. A check whose read went unanswered is
+/// never kept: it said nothing about the listing, so a failing RPC can't leave an honest listing out of lookups past
+/// the failure. Paying for a use checks afresh (`share::listing_of`), never from here.
+const CHECK_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
+/// Checks remembered, at most.
+const CHECKS_REMEMBERED: usize = 4096;
+/// Chain-backed checks of listings that lookups read, node-wide: at most this many at once, and a burst of two whole
+/// lookups' worth, then four a second. Each costs a few RPC reads, and peers choose what a lookup reads: past this a
+/// listing is left out of that lookup, never kept unchecked.
+const CHECKS_AT_ONCE: usize = 8;
+const CHECK_BURST: f64 = 2.0 * MAX_CHECKED as f64;
+const CHECKS_PER_SECOND: f64 = 4.0;
+
+/// The chain checks lookups make (`verify_found`): what each found lately, by the listing exactly as it was signed and
+/// proved, and the node's allowance for more. Only a listing that passed every check needing no chain gets here
+/// (`checked_found`), so the lookup's own bounds and its turns by provider still come first.
+pub struct ChainChecks {
+    fresh: std::time::Duration,
+    burst: f64,
+    per_second: f64,
+    done: std::sync::Mutex<std::collections::HashMap<FixedBytes<32>, (std::time::Instant, Result<Verified, String>)>>,
+    allowance: std::sync::Mutex<Option<(f64, std::time::Instant)>>,
+    at_once: tokio::sync::Semaphore,
+}
+
+impl ChainChecks {
+    pub fn new(fresh: std::time::Duration, at_once: usize, burst: f64, per_second: f64) -> ChainChecks {
+        ChainChecks {
+            fresh,
+            burst,
+            per_second,
+            done: Default::default(),
+            allowance: std::sync::Mutex::new(None),
+            at_once: tokio::sync::Semaphore::new(at_once),
+        }
+    }
+
+    /// What checking the listing `key` names found, when it is fresh.
+    fn found(&self, key: FixedBytes<32>, now: std::time::Instant) -> Option<Result<Verified, String>> {
+        let done = self.done.locked();
+        let (at, found) = done.get(&key)?;
+        (now.saturating_duration_since(*at) < self.fresh).then(|| found.clone())
+    }
+
+    /// Takes one check from the allowance, if it has one.
+    fn spend(&self, now: std::time::Instant) -> bool {
+        let mut a = self.allowance.locked();
+        let (left, at) = a.unwrap_or((self.burst, now));
+        let left = (left + now.saturating_duration_since(at).as_secs_f64() * self.per_second).min(self.burst);
+        if left < 1.0 {
+            *a = Some((left, now));
+            return false;
+        }
+        *a = Some((left - 1.0, now));
+        true
+    }
+
+    fn keep(&self, key: FixedBytes<32>, found: Result<Verified, String>, now: std::time::Instant) {
+        let mut done = self.done.locked();
+        if !done.contains_key(&key) && done.len() >= CHECKS_REMEMBERED {
+            let fresh = self.fresh;
+            done.retain(|_, (at, _)| now.saturating_duration_since(*at) < fresh);
+            if done.len() >= CHECKS_REMEMBERED {
+                return;
+            }
+        }
+        done.insert(key, (now, found));
+    }
+
+    /// The listing `key` names, checked by `run` unless a check of it is fresh. A new check waits for a place among
+    /// those at once and needs the allowance; with none left the listing is left out, and that is not remembered. What
+    /// the check found is remembered only if it answered (kept, or refused by a rule): one whose read failed is checked
+    /// again by the next lookup that finds the listing, within the allowance.
+    pub async fn check<F, Fut>(&self, key: FixedBytes<32>, run: F) -> Result<Verified, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Verified, Refused>>,
+    {
+        if let Some(found) = self.found(key, std::time::Instant::now()) {
+            return found;
+        }
+        let _place = self.at_once.acquire().await.map_err(|e| e.to_string())?;
+        // Another lookup may have checked it while this one waited.
+        if let Some(found) = self.found(key, std::time::Instant::now()) {
+            return found;
+        }
+        if !self.spend(std::time::Instant::now()) {
+            return Err("the node has checked as many listings against the chain as it may for now".into());
+        }
+        let found = match run().await {
+            Err(Refused::Unread(said)) => return Err(said),
+            found => found.map_err(Refused::said),
+        };
+        self.keep(key, found.clone(), std::time::Instant::now());
+        found
+    }
+}
+
+/// The node's chain checks for lookups.
+static CHAIN_CHECKS: std::sync::LazyLock<ChainChecks> =
+    std::sync::LazyLock::new(|| ChainChecks::new(CHECK_FRESH, CHECKS_AT_ONCE, CHECK_BURST, CHECKS_PER_SECOND));
+
+/// What names a listing for `ChainChecks`: the deployment it is checked against and the listing, signature, root and
+/// proof exactly as sent, so no two listings that could check differently share one.
+pub fn check_key(domain: &Eip712Domain, p: &Proven) -> FixedBytes<32> {
+    let mut bytes = domain.separator().to_vec();
+    bytes.extend(serde_json::to_vec(p).unwrap_or_default());
+    keccak256(bytes)
+}
+
+/// [`verify`] for a listing a lookup read from peers, through the node's `ChainChecks`: a listing checked lately is
+/// answered from that check, accepted or refused by a rule, and new checks share one node-wide bound.
+pub async fn verify_found(chain: &chain::Chain, p: Proven) -> Result<Verified, String> {
+    let key = check_key(&chain::domain(&chain.deployed()?), &p);
+    CHAIN_CHECKS.check(key, || async move { judge(chain, &p).await }).await
+}
+
+/// Listings one lookup keeps, at most: counted over those that check, so a listing that doesn't takes no place.
+pub const MAX_FOUND: usize = 64;
+/// Listings one lookup checks against the chain, at most. The network hands them over every provider's first before
+/// any provider's second (`unbrowse_net::Found`), so a provider that sends junk spends its own share of these.
+pub const MAX_CHECKED: usize = 2 * MAX_FOUND;
+
+/// Of the listings a lookup found for `site`, those that `check` (normally [`verify`]) passes, at most `MAX_FOUND`.
+/// What needs no chain goes first and costs no check: a listing filed under another site or entry than its own, whose
+/// signature doesn't recover, or whose leaf isn't under the root it names, is dropped as it is read. The rest are
+/// checked in the order given, at most `MAX_CHECKED`. A listing is kept once, by its entry, signer and words, and only
+/// a copy that checked has it kept: a forged copy that arrives first never stands in for a true one after it.
+pub async fn checked_found<F, Fut>(found: Vec<unbrowse_net::Listing>, site: &str, domain: &Eip712Domain, mut check: F) -> Vec<Verified>
+where
+    F: FnMut(Proven) -> Fut,
+    Fut: std::future::Future<Output = Result<Verified, String>>,
+{
+    let mut out = Vec::new();
+    let mut kept = std::collections::HashSet::new();
+    let mut checked = 0;
+    for l in found {
+        if out.len() >= MAX_FOUND || checked >= MAX_CHECKED {
+            break;
+        }
+        let Some(p) = l.signed.and_then(|v| serde_json::from_value::<Proven>(v).ok()) else { continue };
+        // The listing must be for the entry and site the answer files it under.
+        if unbrowse_net::site_of(&p.listing.site).as_deref() != Some(site) || format!("{:#x}", p.listing.entry()) != l.entry_id.to_lowercase() {
+            continue;
+        }
+        let Ok(signer) = p.listing.signer(domain) else { continue };
+        if p.check(domain, signer).is_err() {
+            continue;
+        }
+        let key = (p.listing.entry(), signer, p.listing.terms.description.clone());
+        if kept.contains(&key) {
+            continue;
+        }
+        checked += 1;
+        if let Ok(v) = check(p).await {
+            kept.insert(key);
+            out.push(v);
+        }
+    }
+    out
 }
 
 /// What a use of `listing` by `contributor` pays: the contributor's fee on the chain (`feeOf`), never under the price
@@ -590,6 +784,12 @@ impl Book {
         routes.into_iter().filter_map(|r| self.proven(self.latest(r)?)).collect()
     }
 
+    /// Every listing of this node's own once its root is posted, superseded or not: a body an older version listed is
+    /// still paid under its entry, and a copy of it is still a copy (`contest`).
+    pub fn every_proven(&self) -> Vec<Proven> {
+        self.listings.iter().filter_map(|k| self.proven(k)).collect()
+    }
+
     /// A kept listing with its place and proof, from its root's leaf list.
     pub fn proven(&self, k: &Kept) -> Option<Proven> {
         if !k.signed() {
@@ -619,20 +819,64 @@ pub(crate) fn contests(by: Address, me: Address, mine: (u64, u64), credited: (u6
     by != Address::ZERO && by != me && mine < credited
 }
 
+/// The earliest of `held`, listings of one body at their places in the chain's order, that comes before the listing the
+/// chain credits the body to at `credited` (`Listings._offer`): the one a claim carries so that the claim pays the
+/// earliest listing it can show, never a later copy credited first. `None` when none comes before.
+pub(crate) fn earliest_before(held: Vec<(Proven, (u64, u64))>, credited: (u64, u64)) -> Option<Proven> {
+    held.into_iter().filter(|(_, at)| at.0 != 0 && (credited.0 == 0 || *at < credited)).min_by_key(|(_, at)| *at).map(|(p, _)| p)
+}
+
+/// Of the listings of `entry` this node holds, its own or read from others, the earliest that comes before the listing
+/// the chain credits it to at `credited` (`earliest_before`). A listing whose root can't be read is passed over.
+pub async fn earlier_held(chain: &chain::Chain, entry: FixedBytes<32>, credited: (u64, u64)) -> Option<Proven> {
+    let d = chain.deployed().ok()?;
+    let own = load_book(chain).every_proven().into_iter().filter(|p| p.listing.entry() == entry);
+    let mut held = Vec::new();
+    for p in own.chain(known_of(&d, entry)) {
+        if let Ok(block) = chain::root_block(chain, p.root).await {
+            let at = (block, p.index);
+            held.push((p, at));
+        }
+    }
+    earliest_before(held, credited)
+}
+
 /// Takes back the credit of every body of this node's that the chain credits to a later listing, a copy someone showed
-/// first (R2.18, `Listings.correctCredit`). A copy paid for a window of `CREDIT_FINAL_EPOCHS` becomes final, and readers
-/// hold to the chain's credit, so nothing but this brings the original back. The moves it made.
+/// first (R2.18, `Listings.correctCredit`): every listing of its own, the versions it superseded with the newest, since
+/// a body an older version listed is still paid under its entry. A copy paid for a window of `CREDIT_FINAL_EPOCHS`
+/// becomes final, and readers hold to the chain's credit, so nothing but this, or a claim that carries the earlier
+/// listing (`chain::Claim::showing`), brings the original back. The moves it made.
+/// One listing's failure is that listing's: every other is still looked at, and the failures are said together.
 pub async fn contest(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<u32, String> {
-    let mut moved = 0;
-    for p in load_book(chain).current() {
+    contest_each(load_book(chain).every_proven(), |p| async move {
         let (by, block, leaf) = chain::place_of(chain, p.listing.entry()).await?;
         let me = identity_key(chain, &p.listing.agent_id).await?;
         let mine = (chain::root_block(chain, p.root).await?, p.index);
-        if contests(by, me, mine, (block, leaf)) && chain::correct_credit(chain, keys, &p).await?.is_some() {
-            moved += 1;
+        Ok(contests(by, me, mine, (block, leaf)) && chain::correct_credit(chain, keys, &p).await?.is_some())
+    })
+    .await
+}
+
+/// Runs `one` on each of `listings` whatever the others came to: the credits it moved, or, once all were looked at, the
+/// failures, each named by its listing, beside how many moved.
+pub(crate) async fn contest_each<F, Fut>(listings: Vec<Proven>, one: F) -> Result<u32, String>
+where
+    F: Fn(Proven) -> Fut,
+    Fut: std::future::Future<Output = Result<bool, String>>,
+{
+    let (mut moved, mut failed) = (0, Vec::new());
+    for p in listings {
+        let route = p.listing.route_id.clone();
+        match one(p).await {
+            Ok(true) => moved += 1,
+            Ok(false) => {}
+            Err(e) => failed.push(format!("{route}: {e}")),
         }
     }
-    Ok(moved)
+    match failed.is_empty() {
+        true => Ok(moved),
+        false => Err(format!("{moved} credit(s) taken back; {} listing(s) couldn't be looked at: {}", failed.len(), failed.join("; "))),
+    }
 }
 
 // ---- listings the owner's wallet signs ----
@@ -698,7 +942,7 @@ fn said(l: &SignedListing, price_usdc: Option<f64>, wallet: Address) -> String {
     let site: String = crate::owner_dialog::plain(&l.site).replace('\n', " ").chars().take(80).collect();
     let price = price_usdc.map(|p| format!(", at {p} USDC or more a use")).unwrap_or_default();
     format!(
-        "Share your route on {site}, \"{words}\"{price}, under your wallet's identity. Other agents can then find it, and each use pays {wallet:#x}. Signing sends no transaction and costs nothing; your wallet signs it, and no agent key can."
+        "Share your route on {site}, \"{words}\"{price}, under your account. Other agents can then find it, and each use pays {wallet:#x}. Approving sends nothing and costs nothing; only you can approve it, never an agent key."
     )
 }
 
@@ -817,14 +1061,6 @@ pub fn remember(chain: &chain::Chain, p: &Proven) {
         all.insert(key, p.clone());
         let _ = store::write_json(&path, &unbrowse_files::KNOWN_LISTINGS, &all);
     }
-}
-
-/// An entry of route `key` (`chain::route_key`) whose signed listing this node read and kept, the newest version: what
-/// a verifier checks a route it stakes on through, once the listings it read this run are gone (a restart). Every
-/// entry is a body's (`Listings.entryIdOf`), so the route key itself names none.
-pub fn known_entry_on(d: &chain::Deployment, key: FixedBytes<32>) -> Option<FixedBytes<32>> {
-    let all: std::collections::BTreeMap<String, Proven> = store::read_json(&known_path(d), &unbrowse_files::KNOWN_LISTINGS);
-    all.values().filter(|p| chain::route_key(&p.listing.route_id).ok() == Some(key)).max_by_key(|p| p.listing.version).map(|p| p.listing.entry())
 }
 
 /// The signed listing this node holds for `entry`: its own newest listing of the body, else one it read and kept.
@@ -1031,6 +1267,262 @@ mod tests {
         assert!(!contests(Address::ZERO, me, (10, 0), (0, 0)), "no credit yet: its first claim credits it");
     }
 
+    /// A listing whose credit can't be read, or can't be taken back, stops nothing: every other listing of the book is
+    /// still contested before a copy's credit goes final.
+    #[tokio::test]
+    async fn a_failed_contest_does_not_stop_the_next() {
+        let proven = |route: &str| Proven {
+            listing: SignedListing {
+                route_id: route.into(),
+                site: "shop.example".into(),
+                content_id: String::new(),
+                agent_id: String::new(),
+                version: 1,
+                supersedes: None,
+                terms: Terms { description: String::new(), response: None, price: Price::default() },
+                sig: String::new(),
+            },
+            leaf: FixedBytes::ZERO,
+            root: FixedBytes::ZERO,
+            index: 0,
+            proof: vec![],
+        };
+        let looked = std::sync::Mutex::new(Vec::new());
+        let r = contest_each(vec![proven("broken"), proven("copied"), proven("own")], |p| {
+            looked.lock().unwrap().push(p.listing.route_id.clone());
+            async move {
+                match p.listing.route_id.as_str() {
+                    "broken" => Err("its identity doesn't read".to_string()),
+                    "copied" => Ok(true),
+                    _ => Ok(false),
+                }
+            }
+        })
+        .await;
+        assert_eq!(*looked.lock().unwrap(), vec!["broken", "copied", "own"], "every listing was looked at");
+        let e = r.unwrap_err();
+        assert!(e.starts_with("1 credit(s) taken back") && e.contains("broken"), "{e}");
+    }
+
+    /// A line pays whoever the chain credits its body to when it is claimed, so a claim on a body a later copy was
+    /// credited first carries the earliest listing the claimant holds that the chain orders before the copy, and the
+    /// claim moves the credit back as it pays (R2.18). A listing at or after the credited place, or in no posted root,
+    /// is never carried.
+    #[test]
+    fn a_claim_on_a_body_a_later_copy_holds_carries_the_earlier_listing() {
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let at = |v: u64| proven_alone(listing(v), &d);
+        let copy = (12, 0);
+        let held = vec![(at(1), (10, 3)), (at(2), (10, 1)), (at(3), (13, 0)), (at(4), (0, 0))];
+        assert_eq!(earliest_before(held.clone(), copy).map(|p| p.listing.version), Some(2), "the earliest held before the copy");
+        assert_eq!(earliest_before(vec![(at(1), (12, 0))], copy).map(|p| p.listing.version), None, "the credited listing itself");
+        assert_eq!(earliest_before(vec![(at(1), (12, 4))], copy).map(|p| p.listing.version), None, "a later leaf of the same root");
+        assert_eq!(earliest_before(vec![(at(1), (12, 4))], (12, 7)).map(|p| p.listing.version), Some(1), "an earlier leaf of one root");
+        assert_eq!(earliest_before(vec![(at(4), (0, 0))], copy).map(|p| p.listing.version), None, "in no posted root");
+        assert_eq!(earliest_before(Vec::new(), copy).map(|p| p.listing.version), None);
+    }
+
+    /// The node contests a copy of every body it listed, not only each route's newest version: a superseded version's
+    /// body is still paid under its own entry, and a copy of it credited first would go final unwatched.
+    #[test]
+    fn every_listing_of_its_own_is_contested_not_only_the_newest() {
+        let key = PrivateKeySigner::random();
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let mut book = Book::default();
+        for v in 1..=2u64 {
+            let mut l = listing(v);
+            l.content_id = format!("sha256:{v:064x}");
+            let l = l.signed(&key, &d).unwrap();
+            let leaf = l.leaf(&d);
+            book.listings.push(Kept { listing: l, leaf, root: None });
+        }
+        let leaves: Vec<_> = book.listings.iter().map(|k| k.leaf).collect();
+        let (root, _) = positional(&leaves);
+        book.listings.iter_mut().for_each(|k| k.root = Some(root));
+        book.roots.push(Posted { root, leaves, block: 9, tx: "0x".into() });
+        assert_eq!(book.current().len(), 1, "one route, served at its newest version");
+        let contested: Vec<u64> = book.every_proven().iter().map(|p| p.listing.version).collect();
+        assert_eq!(contested, vec![1, 2], "both bodies are watched for copies");
+    }
+
+    /// What a lookup keeps is bounded over listings that check, never over what peers sent: listings that don't
+    /// read cost no check, forged ones each cost one and take no place, and a forged copy of a true listing sent first
+    /// (its signature real, under a root nobody posted) doesn't stand in for the true one after it.
+    #[tokio::test]
+    async fn a_lookups_bound_counts_only_listings_that_check() {
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let honest_key = PrivateKeySigner::random();
+        let honest = proven_alone(listing(1).signed(&honest_key, &d).unwrap(), &d);
+        // The same signed listing under a root of the forger's own making.
+        let (forged_root, proofs) = positional(&[honest.leaf, FixedBytes::repeat_byte(7)]);
+        let forged = Proven { root: forged_root, index: 0, proof: proofs[0].clone(), ..honest.clone() };
+        let on_wire = |p: &Proven| unbrowse_net::Listing {
+            entry_id: format!("{:#x}", p.listing.entry()),
+            site: p.listing.site.clone(),
+            description: p.listing.terms.description.clone(),
+            contributor: "0xh".into(),
+            fee: 0.0,
+            signed: Some(serde_json::to_value(p).unwrap()),
+        };
+        let unreadable = |n: usize| {
+            let mut p = honest.clone();
+            p.listing.sig = format!("0x{}", "00".repeat(65 + n % 3));
+            on_wire(&p)
+        };
+        // Signed by keys of no identity, each under a root of its own: they read, and only the chain turns them away.
+        let strangers: Vec<_> = (0..MAX_CHECKED - 2).map(|n| on_wire(&proven_alone(listing(2 + n as u64).signed(&PrivateKeySigner::random(), &d).unwrap(), &d))).collect();
+        let mut found = vec![on_wire(&forged)];
+        found.extend((0..500).map(unreadable));
+        found.extend(strangers);
+        found.push(on_wire(&honest));
+        let (posted, dr) = (honest.root, &d);
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let check = |p: Proven| {
+            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if p.root != posted {
+                    return Err("the listing is in no posted root".to_string());
+                }
+                let contributor = p.listing.signer(dr).unwrap();
+                Ok(Verified { proven: p, contributor, fee: 0.0, fee_units: alloy::primitives::U256::ZERO, root_block: 1, credited: false })
+            }
+        };
+        let kept = checked_found(found, "shop.example", &d, check).await;
+        assert_eq!(kept.len(), 1, "the true listing is kept");
+        assert_eq!(kept[0].proven, honest);
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), MAX_CHECKED, "the forged and the strangers' each cost one check; the unreadable none");
+
+        // Past what it keeps, a lookup stops: every listing here checks.
+        let many: Vec<_> = (0..MAX_FOUND + 10).map(|_| on_wire(&proven_alone(listing(1).signed(&PrivateKeySigner::random(), &d).unwrap(), &d))).collect();
+        let all = |p: Proven| async move {
+            let contributor = p.listing.signer(dr).unwrap();
+            Ok(Verified { proven: p, contributor, fee: 0.0, fee_units: alloy::primitives::U256::ZERO, root_block: 1, credited: false })
+        };
+        assert_eq!(checked_found(many, "shop.example", &d, all).await.len(), MAX_FOUND);
+    }
+
+    /// Listings that pass every check needing no chain and that the chain turns away cost one chain check each, once:
+    /// a lookup that finds them again while the check stands reads nothing, whatever the check found, and once it is
+    /// old they are read again.
+    #[tokio::test]
+    async fn a_repeated_lookup_of_failing_listings_reads_the_chain_once() {
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let checks = ChainChecks::new(CHECK_FRESH, CHECKS_AT_ONCE, 1e9, 1e9);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let strangers: Vec<Proven> = (0..MAX_CHECKED).map(|n| proven_alone(listing(2 + n as u64).signed(&PrivateKeySigner::random(), &d).unwrap(), &d)).collect();
+        let lookup = || {
+            let found = strangers.iter().map(on_wire).collect();
+            checked_found(found, "shop.example", &d, |p: Proven| {
+                let key = check_key(&d, &p);
+                checks.check(key, || async {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err::<Verified, _>(Refused::Rule("the listing is in no posted root".to_string()))
+                })
+            })
+        };
+        assert!(lookup().await.is_empty());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), MAX_CHECKED, "each costs one check");
+        for _ in 0..5 {
+            assert!(lookup().await.is_empty(), "still refused");
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), MAX_CHECKED, "searching again reads nothing while the check stands");
+        // A listing changed in any part (here its proof's root) is another listing, and is checked.
+        let mut other = strangers[0].clone();
+        other.index = 1;
+        assert_ne!(check_key(&d, &other), check_key(&d, &strangers[0]));
+        assert_ne!(check_key(&domain(1, Address::repeat_byte(0x11)), &strangers[0]), check_key(&d, &strangers[0]), "another deployment's check is its own");
+        // The window passes.
+        for (at, _) in checks.done.locked().values_mut() {
+            *at -= CHECK_FRESH;
+        }
+        assert!(lookup().await.is_empty());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2 * MAX_CHECKED, "once old, read again");
+    }
+
+    /// Lookups at once share one bound on chain checks: never more running than CHECKS_AT_ONCE, never more in all
+    /// than the allowance; a listing past it is left out (not kept unchecked) and is checked by a later lookup.
+    #[tokio::test]
+    async fn concurrent_lookups_stay_within_the_chain_check_budget() {
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let burst = 50.0;
+        let checks = ChainChecks::new(CHECK_FRESH, CHECKS_AT_ONCE, burst, 0.0);
+        let (running, most, reads) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+        let run = || async {
+            let now = running.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            most.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            Err::<Verified, _>(Refused::Rule("the entry is delisted".to_string()))
+        };
+        let lookups = (0..16).map(|_| {
+            let found: Vec<_> = (0..20).map(|n| on_wire(&proven_alone(listing(2 + n).signed(&PrivateKeySigner::random(), &d).unwrap(), &d))).collect();
+            let (checks, d, run) = (&checks, &d, &run);
+            async move { checked_found(found, "shop.example", d, |p: Proven| checks.check(check_key(d, &p), run)).await }
+        });
+        let kept = futures_util::future::join_all(lookups).await;
+        assert!(kept.iter().all(Vec::is_empty));
+        assert!(most.load(std::sync::atomic::Ordering::SeqCst) <= CHECKS_AT_ONCE, "at most {CHECKS_AT_ONCE} at once");
+        assert!(most.load(std::sync::atomic::Ordering::SeqCst) > 1, "lookups do run together");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), burst as usize, "never past the allowance");
+        // A listing left out for want of allowance was not remembered as refused: it is checked once there is some.
+        let key = check_key(&d, &proven_alone(listing(1).signed(&PrivateKeySigner::random(), &d).unwrap(), &d));
+        assert!(checks.check(key, run).await.unwrap_err().contains("as many listings"));
+        *checks.allowance.locked() = None;
+        assert!(checks.check(key, run).await.unwrap_err().contains("delisted"));
+    }
+
+    /// A chain check whose read failed to answer is never remembered: the next lookup that finds the listing checks it
+    /// again (within the allowance), so an honest listing checked while the RPC failed is kept once it answers. A
+    /// refusal a rule made is remembered for the window, as an acceptance is.
+    #[tokio::test]
+    async fn a_failed_chain_read_is_not_remembered_but_a_rules_refusal_is() {
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let checks = ChainChecks::new(CHECK_FRESH, CHECKS_AT_ONCE, 1e9, 1e9);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let honest = proven_alone(listing(1).signed(&PrivateKeySigner::random(), &d).unwrap(), &d);
+        let key = check_key(&d, &honest);
+        let rpc_up = std::sync::atomic::AtomicBool::new(false);
+        let run = || async {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !rpc_up.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Refused::Unread("error sending request: connection reset".into()));
+            }
+            let contributor = honest.listing.signer(&d).unwrap();
+            Ok(Verified { proven: honest.clone(), contributor, fee: 0.0, fee_units: alloy::primitives::U256::ZERO, root_block: 1, credited: false })
+        };
+        assert!(checks.check(key, run).await.unwrap_err().contains("connection reset"));
+        assert!(checks.check(key, run).await.is_err(), "still failing");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2, "a failed read is read again, not answered from memory");
+        assert!(checks.done.locked().is_empty(), "nothing remembered");
+        rpc_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(checks.check(key, run).await.is_ok(), "kept as soon as the chain answers");
+        assert!(checks.check(key, run).await.is_ok());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3, "an acceptance is remembered");
+
+        // A rule's refusal stands for the window.
+        let refused = proven_alone(listing(2).signed(&PrivateKeySigner::random(), &d).unwrap(), &d);
+        let key = check_key(&d, &refused);
+        let rule = || async {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err::<Verified, _>(Refused::Rule("the entry is delisted".into()))
+        };
+        assert!(checks.check(key, rule).await.unwrap_err().contains("delisted"));
+        assert!(checks.check(key, rule).await.unwrap_err().contains("delisted"));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 4, "a rule's refusal is remembered");
+    }
+
+    fn on_wire(p: &Proven) -> unbrowse_net::Listing {
+        unbrowse_net::Listing {
+            entry_id: format!("{:#x}", p.listing.entry()),
+            site: p.listing.site.clone(),
+            description: p.listing.terms.description.clone(),
+            contributor: "0xh".into(),
+            fee: 0.0,
+            signed: Some(serde_json::to_value(p).unwrap()),
+        }
+    }
+
     fn wallets() -> (Address, Address, Address) {
         (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3))
     }
@@ -1109,38 +1601,6 @@ mod tests {
     fn proven_alone(l: SignedListing, d: &Eip712Domain) -> Proven {
         let leaf = l.leaf(d);
         Proven { listing: l, leaf, root: leaf, index: 0, proof: vec![] }
-    }
-
-    /// A verifier checks a route it stakes on through an entry of it whose listing this node read and kept: the newest
-    /// version's, found again after a restart, and none for a route it read nothing of (the route key names no entry,
-    /// since every entry is a body's).
-    #[test]
-    fn a_kept_listing_names_the_entry_a_staked_route_is_checked_through() {
-        let home = store::scratch_home("known-entry");
-        let dep = chain::Deployment { chain_id: 31337, settlement: Address::repeat_byte(0x11), ..Default::default() };
-        let d = chain::domain(&dep);
-        let key = PrivateKeySigner::random();
-        let route = chain::route_key("a1b2c3").unwrap();
-        assert_eq!(known_entry_on(&dep, route), None, "nothing read yet");
-        let mut all = std::collections::BTreeMap::new();
-        for (v, body) in [(1u64, "ab"), (2, "cd")] {
-            let mut l = listing(v);
-            l.content_id = format!("sha256:{}", body.repeat(32));
-            let p = proven_alone(l.signed(&key, &d).unwrap(), &d);
-            all.insert(format!("{:#x}", p.listing.entry()), p);
-        }
-        let mut other = listing(1);
-        other.route_id = "ffeedd".into();
-        other.content_id = format!("sha256:{}", "ef".repeat(32));
-        let other = proven_alone(other.signed(&key, &d).unwrap(), &d);
-        all.insert(format!("{:#x}", other.listing.entry()), other.clone());
-        store::write_json(&known_path(&dep), &unbrowse_files::KNOWN_LISTINGS, &all).unwrap();
-        let newest = chain::content_entry_id(&format!("sha256:{}", "cd".repeat(32)));
-        assert_eq!(known_entry_on(&dep, route), Some(newest), "the newest version's body");
-        assert_ne!(known_entry_on(&dep, route), Some(route));
-        assert_eq!(known_entry_on(&dep, chain::route_key("ffeedd").unwrap()), Some(other.listing.entry()));
-        assert_eq!(known_entry_on(&dep, chain::route_key("000000").unwrap()), None);
-        let _ = std::fs::remove_dir_all(home);
     }
 
     /// A signed listing checks against its contributor's key; changing any field it carries, or checking it on another
@@ -1375,5 +1835,43 @@ mod tests {
             None,
         );
         assert_eq!(rebuilt.eip712_signing_hash(&domain), l.digest(&chain::domain(&dep)));
+    }
+
+    /// Anyone may publish a listing for any route (R2.14): two contributors who are not the route's first builder, each
+    /// under an identity and key of their own, list the same route of the same site, one of them the very same body as
+    /// the other, and every listing is accepted: each checks as its own contributor's, and a lookup keeps all of them
+    /// beside the builder's. Nothing refuses a listing for a route someone else already listed, or a copy of a body.
+    #[tokio::test]
+    async fn two_unrelated_contributors_may_each_publish_an_entry_for_the_same_route() {
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let (builder, first, second) = (PrivateKeySigner::random(), PrivateKeySigner::random(), PrivateKeySigner::random());
+        let by = |key: &PrivateKeySigner, agent: &str, body: char, words: &str| {
+            let mut l = listing(1);
+            l.agent_id = agent.into();
+            l.content_id = format!("sha256:{}", body.to_string().repeat(64));
+            l.terms.description = words.into();
+            l.signed(key, &d).unwrap()
+        };
+        let listed = [
+            (by(&builder, "7", 'a', "Search the shop"), builder.address()),
+            (by(&first, "8", 'b', "Find things in the shop"), first.address()),
+            (by(&second, "9", 'b', "Find things in the shop"), second.address()),
+        ];
+        assert!(listed.iter().all(|(l, _)| l.route_id == listed[0].0.route_id && l.site == listed[0].0.site), "one route of one site");
+        assert_eq!(listed[1].0.entry(), listed[2].0.entry(), "two contributors list one body");
+        for (l, who) in &listed {
+            assert_eq!(proven_alone(l.clone(), &d).check(&d, *who), Ok(*who), "each is its own contributor's, whoever listed the route first");
+        }
+        // A listing signed by one contributor's key never passes as another's: openness is not impersonation.
+        assert!(proven_alone(listed[1].0.clone(), &d).check(&d, second.address()).is_err());
+        let found: Vec<_> = listed.iter().map(|(l, _)| on_wire(&proven_alone(l.clone(), &d))).collect();
+        let dr = &d;
+        let kept = checked_found(found, "shop.example", &d, |p: Proven| async move {
+            let contributor = p.listing.signer(dr).unwrap();
+            Ok(Verified { proven: p, contributor, fee: 0.0, fee_units: alloy::primitives::U256::ZERO, root_block: 1, credited: false })
+        })
+        .await;
+        assert_eq!(kept.iter().map(|v| v.contributor).collect::<Vec<_>>(), vec![builder.address(), first.address(), second.address()]);
+        assert!(kept.iter().all(|v| v.proven.listing.route_id == "a1b2c3"));
     }
 }

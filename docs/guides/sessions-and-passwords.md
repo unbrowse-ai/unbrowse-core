@@ -24,8 +24,9 @@ Delete an export once it's in: it holds every secret in plain text.
 An import reads the file you chose. The one thing it fetches is for a login saved in an Android app: the app's Play
 Store listing and the `/.well-known/assetlinks.json` of the sites it links to, public pages with no login in the
 request, so the login comes in under the website that names the app as sharing its logins (`app/src/applinks.rs`).
-An app no site claims is left out and counted. A stored password goes beside the root key: the system's
-keystore, or sealed in `~/.unbrowse/vault.sealed.json` on a node whose root key is a file (`app/src/vault.rs`). A
+An app no site claims is left out and counted. A stored password is sealed under the root key, in
+`~/.unbrowse/vault.sealed.keychain.json` (or `vault.sealed.json` on a node whose root key is a file), so the vault
+opens once with the root key and never asks again (`app/src/vault.rs`). A
 derived password is made from the root key when it is typed and never stored, so the backup key brings it back on
 a new machine. Agents fill `vault:<site>:<account>` and the node types the value, only into a field whose page and
 own frame are on that login's site.
@@ -95,14 +96,18 @@ key. Read the risk before you rely on it, and turn it off for a site with
 ([README](../../README.md#website-passkeys-on-by-default)). On a site the vault has a login for and no passkey, a passkey
 prompt is refused at once, so the site offers its other ways in (Google's "Try another way") instead of waiting for good;
 the password and any second step are then the site's as usual. Cards are filled by reference
-(`vault:card:<label>:<field>`). Cards are the one payment the node asks about. With no limit set, every checkout asks. Set a
-limit in the app (Vault, Card limits) or with `unbrowse-node vault card limit <card> <site> <per payment> [per day]`, and only
-what costs more than that asks.
-The node can't see what a checkout really charges: it goes by the amount the agent states, which on a page must also be on
-the page, so give a limit only to agents and sites you trust. Every payment that goes without asking is in Activity.
+(`vault:card:<label>:<field>`). Cards are the one payment the node asks about, and it asks every time: each checkout page, each fill sequence on it, and
+each route call that pays by card. The node can't see what a checkout really charges, so you read the amount on the live
+page yourself. A limit saved in the app (Vault, Card limits) or with
+`unbrowse-node vault card limit <card> <site> <per payment> [per day]` is kept, but lets nothing through without asking.
 The vault keeps no card security code unless you choose to: a checkout that asks for one waits for you to type it on the
 page, and a route call that needs one is refused. Card rules (PCI DSS) forbid keeping a code after a payment is
 authorised, even encrypted. To keep them anyway, so agents pay without you, turn on Keep card security codes in Settings
 or run `unbrowse-node vault card codes on`; a card added from then on keeps its code. Turning it off forgets every code.
+A payment that asks waits on your yes in the node's dialog on this machine's screen (or the owner passphrase on its
+terminal). To answer away from the machine, run `unbrowse-node vault card approver sdk` there once and say yes in the
+dialog: from then on a program holding the owner token, such as the daemon hub's Telegram bot, may approve one waiting
+payment it names (`hands_give_back` with the ask's id), with no dialog. Each approval is in Activity, saying where it came
+from. It covers card payments only; `unbrowse-node vault card approver dialog` turns it off.
 
 Related: [Unbrowse a site](unbrowse-a-site.md) · [CLI.md §2](../CLI.md#vault).

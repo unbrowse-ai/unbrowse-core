@@ -13,6 +13,7 @@ use unbrowse_learn::provenance::At;
 use unbrowse_learn::{build, Class, Graph, Loc, Step};
 
 fn step<'a>(g: &'a Graph, method: &str, path_start: &str) -> &'a Step {
+
     g.steps
         .iter()
         .find(|s| s.method == method && s.url.split_once("//").unwrap().1.split_once('/').unwrap().1.starts_with(path_start))
@@ -27,6 +28,15 @@ fn from_step(g: &Graph, c: &Class) -> (String, At, Option<(String, String)>) {
     let Class::Derived { origin } = c else { panic!("expected derived, got {c:?}") };
     let src = g.steps.iter().find(|s| s.exchange == origin.exchange).expect("source step is in the graph");
     (format!("{} {}", src.method, src.url), origin.at.clone(), origin.wrap.clone())
+}
+
+/// The browser these tests drive is found by its built name on every system: `agent-browser.exe` on Windows.
+#[test]
+fn the_built_browser_is_found_by_its_name_on_every_system() {
+    let dir = std::path::Path::new("cli/target/debug");
+    assert_eq!(common::agent::built_browser(dir, ".exe"), dir.join("agent-browser.exe"));
+    assert_eq!(common::agent::built_browser(dir, ""), dir.join("agent-browser"));
+    assert!(common::agent::built_browser(dir, std::env::consts::EXE_SUFFIX).to_string_lossy().ends_with(&format!("agent-browser{}", std::env::consts::EXE_SUFFIX)));
 }
 
 #[test]
@@ -58,7 +68,18 @@ fn learns_the_checkout_route_from_two_browsing_sessions() {
     let search = step(&g, "GET", "api/search");
     let cart = step(&g, "POST", "api/cart");
     let checkout = g.steps.last().unwrap();
-    assert!(home.fields.is_empty(), "the first page needs nothing");
+    // The first page needs nothing of the session or the caller: what it carries is the browser's own shape.
+    let browser_shape = |name: &str| {
+        matches!(name, "accept" | "accept-language" | "priority" | "dnt" | "upgrade-insecure-requests" | "cache-control" | "pragma")
+            || name.starts_with("sec-ch-")
+            || name.starts_with("sec-fetch-")
+    };
+    assert!(
+        home.fields.iter().all(|f| matches!(&f.loc, Loc::Header(name) if browser_shape(&name.to_ascii_lowercase()))
+            && matches!(f.class, Class::Constant { .. })),
+        "the first page carries only the browser's own shape: {:?}",
+        home.fields
+    );
 
     // Content type is a plain constant, not a link to an earlier response.
     for s in [login, search, cart, checkout] {

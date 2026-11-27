@@ -1,15 +1,15 @@
 import { Service, logger, type IAgentRuntime } from "@elizaos/core";
 import { UnbrowseNode } from "unbrowse";
 
-/** A setting from the character (secrets, settings) or the runtime; absent when empty, so the client reads the environment. */
+/** A setting from the character's secrets/settings or runtime; absent when empty. */
 function setting(runtime: IAgentRuntime, key: string): string | undefined {
   const v = runtime.getSetting(key);
   return typeof v === "string" && v.trim() ? v.trim() : undefined;
 }
 
 /**
- * The Unbrowse node, held for the agent. Settings come from the character or the runtime, then the environment:
- * `UNBROWSE_NODE` (default http://127.0.0.1:7788) and `UNBROWSE_AGENT_TOKEN`. They are read each time they're needed, so
+ * The Unbrowse node, held for the agent. Its key comes only from the character or runtime's own settings; the shared
+ * process environment is never used as a key fallback. `UNBROWSE_NODE` defaults to http://127.0.0.1:7788. Settings are read each time they're needed, so
  * a token set after the agent started turns the actions on, as the warning at the start says. The client keeps one
  * browsing session, through a changed token too, so each UNBROWSE_BROWSE step acts on the page the last one opened.
  */
@@ -31,7 +31,7 @@ export class UnbrowseService extends Service {
   private settings(): { token?: string; baseUrl?: string } {
     const runtime = this.runtime as IAgentRuntime | undefined;
     return {
-      token: (runtime && setting(runtime, "UNBROWSE_AGENT_TOKEN")) ?? process.env.UNBROWSE_AGENT_TOKEN,
+      token: runtime ? setting(runtime, "UNBROWSE_AGENT_TOKEN") : undefined,
       baseUrl: runtime && setting(runtime, "UNBROWSE_NODE"),
     };
   }

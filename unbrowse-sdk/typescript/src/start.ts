@@ -145,19 +145,21 @@ export async function bring(opts: StartOptions = {}): Promise<{ baseUrl: string;
       started = null;
     }
   }
-  // A node this started, or one in a home named here, gives its own token: a token in the environment may be another node's.
-  const own = started !== null || opts.home !== undefined;
-  let token = opts.token ?? (own ? undefined : env("UNBROWSE_AGENT_TOKEN"));
-  if (!token && program) {
+  // A token the caller named is the one used: `token`, else UNBROWSE_AGENT_TOKEN. Only a node this process started gives
+  // its own (its first key), and only when none was named: nothing else in the environment, a home included, stands in
+  // for the caller's choice.
+  let token = opts.token ?? env("UNBROWSE_AGENT_TOKEN");
+  if (!token && started && program) {
     try {
       token = await agentToken(program, nodeEnv, deadline);
     } catch (e) {
-      await started?.stop();
+      await started.stop();
       throw e;
     }
   }
   if (!token) {
-    throw errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)", 401, "unauthorized");
+    const found = started ? "" : ` A node was running at ${baseUrl} already, and only a node this process starts gives its own key: name one (\`unbrowse agent token\` prints the node's first key).`;
+    throw errorFor(`no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN (\`unbrowse agent token\` prints one; \`unbrowse agent new <name>\` makes a key of the agent's own).${found}`, 401, "unauthorized");
   }
   return { baseUrl, token, started };
 }

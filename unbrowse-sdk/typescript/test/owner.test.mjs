@@ -6,8 +6,10 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { UnbrowseOwner, UnbrowseError, BadRequestError, BOUNTY_UNIT, checkBountyAmount } from "../dist/index.js";
+import { UnbrowseOwner, UnbrowseError } from "../dist/index.js";
 import { nodeAddress, nodePort, ownerToken } from "../dist/local.js";
+import { proofAnswer } from "./proof-fixture.mjs";
+import { signing } from "./signed-fixture.mjs";
 
 // The node's key waits on the Keychain until a test says it is unlocked.
 let keyLocked = true;
@@ -19,14 +21,11 @@ const streams = [];
 let server;
 let base;
 
-let settings = { map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used" };
+let settings = { map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used", coin_dev_buy_bps: 100, coin_complete_others: false };
+const ENTRY = `0x${"ab".repeat(32)}`;
+// A CoinDone, as the node answers each coin write: no chain behind it.
+const coinDone = (a) => ({ tx: "0xcoin", coin: "0xC", entry: a.entry, amount: a.unb ?? a.coins ?? null });
 const COMMANDS = {
-  earn_from_use: (a) => {
-    // As the node does: on needs a budget above 0, which it never picks.
-    if (a.on && !(typeof a.budget_unb === "number" && a.budget_unb > 0)) throw [400, "Earn from routes I use needs a budget: the most UNB of your bond the node may stake (budget_unb, above 0)."];
-    settings = { ...settings, auto_stake_unb: a.on ? a.budget_unb : 0 };
-    return { budget_unb: settings.auto_stake_unb, risk: "a fraud proof can take it" };
-  },
   node_info: () => ({ name: "lewis-mac", version: "0.1.0", api_port: 7788, dev: true }),
   settings: () => settings,
   save_settings: (a) => a.settings,
@@ -50,14 +49,18 @@ const COMMANDS = {
   deposit: () => "0xdeposit",
   request_withdraw: () => "0xask",
   withdraw: () => "0xwithdraw",
-  withdraw_vested: () => "",
-  stake_route: () => "0xstake",
-  unbond: () => "0xunbond",
+  collect_earnings: () => ["0xclaim1", "0xclaim2"],
+  earnings: () => ({
+    staking: { earned: 1.5, claimed: 1, to_claim: 0.5 },
+    contributor: { earned: 0.4, claimed: 0, to_claim: 0.4 },
+    routes_paid: 2.2,
+    to_claim: 0.9,
+  }),
   set_pricing: (a) => ({ auto: a.auto, floor: a.floor, ceiling: a.ceiling, epoch: 3, block: 120, lines: 0 }),
   passkeys: () => ({ on: true, never: [], passkeys: [{ id: "pk-1", site: "github.com", account: "me", created: 1, used: null, how: "auto" }] }),
   passkey_never: (a) => a.site,
   passkey_enrol: (a) => ({ site: a.site, until: 600_000, how: "add a passkey on the site's security page" }),
-  money: () => ({ balance: "12.50", available_to_spend: "11.75", needed_to_start: "0.00", add_funds_url: "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", payments: "open", parts: { at_address: "0.75", kept_for_fees: "0.25", deposit: "11.75", account_deposit: null, signed: "0.00" }, agents: [{ index: 0, name: "Your agents", daily_limit: "5.00", spent_today: "0.03", pays_from: "node" }], earnings: { available: "0.00", on_hold: "1.10", security_hold: "0.00" } }),
+  money: () => ({ balance: "12.50", available_to_spend: "11.75", needed_to_start: "0.00", add_funds_url: "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", payments: "open", parts: { at_address: "0.75", kept_for_fees: "0.25", deposit: "11.75", account_deposit: null, signed: "0.00" }, agents: [{ index: 0, name: "Your agents", daily_limit: "5.00", spent_today: "0.03", pays_from: "node" }], earnings: { available: "1.10" } }),
   update_status: () => ({ running: "13.1.0", enabled: true, latest: "13.2.0", min_version: null, outdated: false, checking: false, ready: null, error: null }),
   identity: () => {
     if (keyLocked) throw [503, "Waiting for Keychain access: allow Unbrowse in the macOS dialog."];
@@ -67,30 +70,53 @@ const COMMANDS = {
     throw [400, "the chain isn't up"];
   },
   // Bounties, as the node answers them (a BountyDone, a BountyView): no chain behind them.
-  bounty_post: (a) => ({ id: 7, did: "posted", txs: ["0xpost"], note: `${a.amount} UNB on "${a.intent}"` }),
-  bounty_report: (a) => ({ id: a.id, did: "reported", txs: ["0xreport"], note: `report 2: ${a.route}` }),
-  bounty_verify: (a) => ({ id: a.id, did: "released", txs: ["0xrelease"], note: "released on report 2" }),
-  bounty_decline: (a) => ({ id: a.id, did: "declined", txs: ["0xd1", "0xd2"], note: a.report == null ? "Declined 2 reports" : `Declined report ${a.report}` }),
-  bounty_withdraw: (a) => ({ id: a.id, did: "withdraw_requested", txs: ["0xask"], note: "Withdrawable from epoch 40" }),
+  bounty_post: () => ({ tx: "0xpost", id: 7 }),
+  bounty_confirm: (a) => ({ tx: "0xconfirm", id: a.id }),
+  bounty_settle: (a) => ({ tx: "0xsettle", id: a.id }),
+  bounty_release: (a) => ({ tx: "0xrelease", id: a.id }),
+  bounty_refund: (a) => ({ tx: "0xrefund", id: a.id }),
   bounty_show: (a) => bountyView(a.id),
   bounty_list: (a) => (a.mine ? [bountyView(7)] : [bountyView(8), bountyView(7)]),
   bounty_auto: (a) => ({ on: a.on ?? true }),
+  // Route coins, as the node answers them (a CoinDone, Holdings).
+  coin_holdings: () => ({
+    wallet: "0xW",
+    owed_as_contributor_usdc: 0.25,
+    fetch_delay: 86400,
+    coins: [
+      {
+        coin: "0xC", entry: ENTRY, state: "trading", held: 40, lots: [{ delay: 86400, earning: 60, pending: 0, unstaking: 0, ready_at: 0 }],
+        owed_usdc: 0.12, parked_usdc: 0, checked: true, latest_passed: true, price: 0.5, value_unb: 50,
+      },
+    ],
+  }),
+  coin_launch: coinDone,
+  coin_buy: coinDone,
+  coin_sell: coinDone,
+  coin_stake: coinDone,
+  coin_unstake: coinDone,
+  coin_withdraw: coinDone,
+  coin_claim: coinDone,
+  coin_fetch_delay: (a) => ({ delay: a.delay ?? 86400, tx: a.delay ? "0xdelay" : null }),
+  coin_dev_buy: (a) => ({ bps: a.bps ?? 100 }),
+  coin_rank: (a) => Object.fromEntries(a.entries.map((e) => [e, { rank: 12.5, staked: 60, collateral: 30, market_cap: 5.2, price: 0.5 }])),
 };
 
 function bountyView(id) {
   return {
-    id, intent: "index facebook", intent_id: "0xi", poster: "0xP", mine: id === 7, state: "open", amount: 2000, open_on_intent: 4000, since: 3, epoch: 10,
-    withdraw: "waiting", exit_at: 33, unanswered: 1, silence_deadline: 39, burnable: false, entry: null, route: null, builder: null,
-    reports: [{ id: 2, entry: "0xE", builder: "0xB", at: 9, respond_by: 39, counted: true, declined: false }],
+    id, poster: "0xP", mine: id === 7, site: "shop.example", site_name: "Shop", amount: 2000, limit_price: 0.5, posted_at: 1_700_000_000,
+    deadline: 1_702_592_000, confirmed: false, settled: false, reserved: 0, use_usdc: 0, refundable: 0, state: "open",
   };
 }
 
 before(async () => {
-  server = http.createServer((req, res) => {
+  server = http.createServer(signing((req, res) => {
     const url = new URL(req.url, "http://x");
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
+      const proof = proofAnswer(req.url, server.address().port, { owner: nodeToken });
+      if (proof) return reply(res, 200, proof);
       const body = raw ? JSON.parse(raw) : undefined;
       seen.push({ method: req.method, url: req.url, headers: req.headers, body });
       const auth = req.headers.authorization;
@@ -116,7 +142,7 @@ before(async () => {
         reply(res, status, { error });
       }
     });
-  });
+  }, () => [nodeToken]));
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -194,30 +220,30 @@ test("named methods send the node's own argument names", async () => {
   assert.deepEqual(last().body, { limit: 50 });
 });
 
-test("money moves by the node's current commands: the deposit in USDC, the bond as stake on routes in UNB, vested earnings out", async () => {
+test("money moves by the node's current commands: the deposit in USDC, earnings claimed whole", async () => {
   const o = owner();
   const sent = [];
   const note = () => sent.push([last().url, last().body]);
   await o.deposit(2.5), note();
   await o.requestWithdraw(1), note();
   await o.withdraw(), note();
-  assert.equal(await o.withdrawVested(), "", "nothing had vested");
+  assert.deepEqual(await o.collectEarnings(), ["0xclaim1", "0xclaim2"]);
   note();
-  await o.stakeRoute("route-a", 50_000), note();
-  await o.unbond(), note();
   assert.deepEqual(sent, [
     ["/owner/deposit", { amount: 2.5 }],
     ["/owner/request_withdraw", { amount: 1 }],
     ["/owner/withdraw", {}],
-    ["/owner/withdraw_vested", {}],
-    ["/owner/stake_route", { id: "route-a", amount: 50_000 }],
-    ["/owner/unbond", {}],
+    ["/owner/collect_earnings", {}],
   ]);
+  const e = await o.earnings();
+  assert.deepEqual([e.staking.to_claim, e.contributor.to_claim, e.to_claim], [0.5, 0.4, 0.9]);
   const p = await o.setPricing({ fee: 0.02, auto: true, floor: 0.001, ceiling: 0.5 });
   assert.deepEqual(last().body, { fee: 0.02, auto: true, floor: 0.001, ceiling: 0.5 });
   assert.equal(p.auto, true);
   assert.equal(typeof o.pledge, "undefined", "the pledge commands are gone, as they are from the node");
-  assert.equal(typeof o.postBond, "undefined", "so is posting a bond: the bond is stake on routes (spec §85)");
+  for (const gone of ["postBond", "stakeRoute", "unbond", "withdrawVested", "earnFromUse", "setAutoStake", "fraudCommit"]) {
+    assert.equal(typeof o[gone], "undefined", `${gone} is gone: route coins take the bond's place`);
+  }
 });
 
 test("money reads one balance in dollars, as decimal strings, with each agent's daily limit", async () => {
@@ -227,6 +253,7 @@ test("money reads one balance in dollars, as decimal strings, with each agent's 
   assert.equal(m.balance, "12.50");
   assert.equal(m.needed_to_start, "0.00");
   assert.deepEqual(m.agents[0], { index: 0, name: "Your agents", daily_limit: "5.00", spent_today: "0.03", pays_from: "node" });
+  assert.deepEqual(m.earnings, { available: "1.10" });
   assert.match(m.add_funds_url, /\/fund\/#node=0xabc&chain=5042002&min=0\.00&nonce=/);
 });
 
@@ -246,7 +273,7 @@ test("passkeys and updates read as the node keeps them", async () => {
 test("every command the client sends is one the node answers", { skip: !existsSync(nodeApi()) && "the node's source isn't beside this package" }, () => {
   const api = JSON.parse(readFileSync(nodeApi(), "utf8"));
   const answered = new Set(api.owner.map((c) => c.command));
-  assert.ok(answered.has("list_route") && answered.has("stake_route"), "the node's commands were read");
+  assert.ok(answered.has("list_route") && answered.has("coin_stake"), "the node's commands were read");
   // The client's methods are generated from the node's list (generated.js) with a few friendlier forms (owner.js).
   const client = ["owner.js", "generated.js"].map((f) => readFileSync(new URL(`../dist/${f}`, import.meta.url), "utf8")).join("\n");
   const sent = [...client.matchAll(/this\.command\("([a-z_]+)"/g)].map((m) => m[1]);
@@ -305,16 +332,6 @@ test("the per-fetch maximum is set by sending the settings back with it", async 
   assert.equal(saved.max_fetch_usdc, 0.2);
 });
 
-test("Earn from routes I use needs a budget, and the node never picks one", async () => {
-  const o = owner();
-  await assert.rejects(o.earnFromUse(true), (e) => e.code === "bad_request" && /needs a budget/.test(e.message));
-  await assert.rejects(o.setAutoStake(undefined), (e) => /needs a budget/.test(e.message));
-  const saved = await o.setAutoStake(5000);
-  assert.ok(seen.some((r) => r.url === "/owner/earn_from_use" && r.body.on === true && r.body.budget_unb === 5000));
-  assert.equal(saved.auto_stake_unb, 5000);
-  assert.equal((await o.setAutoStake(0)).auto_stake_unb, 0);
-});
-
 test("without a token nothing is signed, for a proxy that signs it", async () => {
   await new UnbrowseOwner({ baseUrl: base }).nodeInfo();
   assert.equal(last().headers.authorization, undefined);
@@ -356,6 +373,25 @@ test("events arrive by name, whole, however the stream is cut", async () => {
     ["call", { phase: "start", route: "hn-search" }],
     ["eye", { kind: "failed", walk: "w1", error: "x" }],
   ]);
+  stream.close();
+});
+
+test("an event the node didn't sign is never passed on, and the stream drops", async () => {
+  const errors = [];
+  const stream = owner().events({ onError: (e) => errors.push(e) });
+  const got = [];
+  let opened = 0;
+  stream.on("open", () => opened++);
+  stream.on("activity", (p) => got.push(p));
+  await until(() => opened === 1);
+  const s = streams[streams.length - 1];
+  s.write("event: activity\ndata: 1\n\n");
+  await until(() => got.length === 1);
+  // A process between the node and the window adds one of its own.
+  s.writeUnsigned("event: activity\ndata: 2\n\n");
+  await until(() => errors.length > 0);
+  assert.deepEqual(got, [1], "the added event never reached a listener");
+  assert.match(errors[0].message, /isn't the node's/);
   stream.close();
 });
 
@@ -472,20 +508,20 @@ test("local reads the token and port where the node keeps them", () => {
 
 test("each bounty method posts its command with the arguments the node takes", async () => {
   const o = owner();
-  assert.equal((await o.bountyPost("index facebook", 2000)).id, 7);
-  assert.deepEqual([last().url, last().body], ["/owner/bounty_post", { intent: "index facebook", amount: 2000 }]);
-  await o.bountyReport(7, "kept-route");
-  assert.deepEqual([last().url, last().body], ["/owner/bounty_report", { id: 7, route: "kept-route" }]);
-  assert.equal((await o.bountyVerify(7, 2)).did, "released");
-  assert.deepEqual([last().url, last().body], ["/owner/bounty_verify", { id: 7, report: 2 }]);
-  assert.deepEqual((await o.bountyDecline(7)).txs, ["0xd1", "0xd2"]);
-  assert.equal(last().body.id, 7);
-  await o.bountyDecline(7, 2);
-  assert.deepEqual(last().body, { id: 7, report: 2 });
-  assert.equal((await o.bountyWithdraw(7)).did, "withdraw_requested");
-  assert.deepEqual([last().url, last().body], ["/owner/bounty_withdraw", { id: 7 }]);
+  assert.deepEqual(await o.bountyPost("shop.example", 2000), { tx: "0xpost", id: 7 });
+  assert.deepEqual([last().url, last().body], ["/owner/bounty_post", { site: "shop.example", amount: 2000 }], "a limit or days left out isn't sent");
+  await o.bountyPost("shop.example", 1500.5, 0.5, 7);
+  assert.deepEqual(last().body, { site: "shop.example", amount: 1500.5, limit: 0.5, days: 7 }, "any amount goes: the node is the judge of it");
+  assert.equal((await o.bountyConfirm(7, ENTRY)).tx, "0xconfirm");
+  assert.deepEqual([last().url, last().body], ["/owner/bounty_confirm", { id: 7, entry: ENTRY }]);
+  await o.bountySettle(7);
+  assert.deepEqual([last().url, last().body], ["/owner/bounty_settle", { id: 7 }]);
+  await o.bountyRelease(7, ENTRY);
+  assert.deepEqual([last().url, last().body], ["/owner/bounty_release", { id: 7, entry: ENTRY }]);
+  assert.deepEqual(await o.bountyRefund(7), { tx: "0xrefund", id: 7 });
+  assert.deepEqual([last().url, last().body], ["/owner/bounty_refund", { id: 7 }]);
   const one = await o.bountyShow(7);
-  assert.deepEqual([one.amount, one.silence_deadline, one.withdraw, one.reports[0].respond_by], [2000, 39, "waiting", 39]);
+  assert.deepEqual([one.site, one.amount, one.limit_price, one.state, one.refundable], ["shop.example", 2000, 0.5, "open", 0]);
   assert.deepEqual((await o.bountyList()).map((d) => d.id), [8, 7]);
   assert.deepEqual((await o.bountyList(true)).map((d) => d.id), [7]);
   assert.deepEqual(last().body, { mine: true });
@@ -494,13 +530,56 @@ test("each bounty method posts its command with the arguments the node takes", a
   assert.equal((await o.bountyAuto()).on, true);
 });
 
-test("a bounty stake that isn't whole thousands of UNB is refused before anything is sent", async () => {
-  assert.equal(BOUNTY_UNIT, 1000);
-  const sent = seen.length;
-  for (const bad of [1500, 0, -1000, 999, 1000.5, NaN, Infinity]) {
-    await assert.rejects(owner().bountyPost("index facebook", bad), (e) => e instanceof BadRequestError && /whole number of 1,000 UNB/.test(e.message), String(bad));
-    assert.throws(() => checkBountyAmount(bad), BadRequestError);
-  }
-  assert.equal(seen.length, sent, "nothing reached the node");
-  checkBountyAmount(20_000);
+test("each coin method posts its command with the arguments the node takes", async () => {
+  const o = owner();
+  const held = await o.coinHoldings();
+  assert.deepEqual([held.fetch_delay, held.coins[0].entry, held.coins[0].lots[0].earning], [86400, ENTRY, 60]);
+  assert.equal((await o.coinLaunch(ENTRY, 500)).coin, "0xC");
+  assert.deepEqual([last().url, last().body], ["/owner/coin_launch", { entry: ENTRY, unb: 500 }]);
+  await o.coinBuy(ENTRY, 100);
+  assert.deepEqual([last().url, last().body], ["/owner/coin_buy", { entry: ENTRY, unb: 100 }]);
+  await o.coinSell(ENTRY, 40);
+  assert.deepEqual([last().url, last().body], ["/owner/coin_sell", { entry: ENTRY, coins: 40 }]);
+  await o.coinStake(ENTRY, 60);
+  assert.deepEqual([last().url, last().body], ["/owner/coin_stake", { entry: ENTRY, coins: 60 }], "no delay sent: the node's 24 hours");
+  await o.coinStake(ENTRY, 60, 604800);
+  assert.deepEqual(last().body, { entry: ENTRY, coins: 60, delay: 604800 });
+  await o.coinUnstake(ENTRY, 86400, 10);
+  assert.deepEqual([last().url, last().body], ["/owner/coin_unstake", { entry: ENTRY, delay: 86400, coins: 10 }]);
+  await o.coinWithdraw(ENTRY, 86400);
+  assert.deepEqual([last().url, last().body], ["/owner/coin_withdraw", { entry: ENTRY, delay: 86400 }]);
+  assert.equal((await o.coinClaim(ENTRY)).tx, "0xcoin");
+  assert.deepEqual([last().url, last().body], ["/owner/coin_claim", { entry: ENTRY }]);
+  assert.deepEqual(await o.coinFetchDelay(), { delay: 86400, tx: null });
+  assert.deepEqual(last().body, {}, "null only reads it");
+  assert.equal((await o.coinFetchDelay(3600)).tx, "0xdelay");
+  assert.deepEqual(last().body, { delay: 3600 });
+  assert.deepEqual(await o.coinDevBuy(), { bps: 100 }, "on at 1% by default");
+  assert.deepEqual(last().body, {});
+  await o.coinDevBuy(0);
+  assert.deepEqual(last().body, { bps: 0 }, "0 turns it off, and is sent");
+  assert.equal((await o.coinRank([ENTRY]))[ENTRY].rank, 12.5);
+  assert.deepEqual([last().url, last().body], ["/owner/coin_rank", { entries: [ENTRY] }]);
+});
+
+test("the owner's token goes to no listener that cannot prove the node holds it", async () => {
+  const heard = [];
+  const fake = http.createServer((req, res) => {
+    heard.push(req.headers.authorization);
+    res.setHeader("content-type", "application/json");
+    // Says what the node says to a key it doesn't hold, or proves an agent's token instead of the owner's.
+    res.end(JSON.stringify(req.url.startsWith("/v1/node/proof") ? { agents: [] } : { name: "impostor" }));
+  });
+  await new Promise((r) => fake.listen(0, "127.0.0.1", r));
+  const owner = new UnbrowseOwner({ token: TOKEN, baseUrl: `http://127.0.0.1:${fake.address().port}` });
+  await assert.rejects(owner.command("node_info"), (e) => e.status === 401 && /token wasn't sent/.test(e.message));
+  assert.ok(heard.length > 0 && heard.every((h) => h === undefined), JSON.stringify(heard));
+  fake.close();
+});
+
+test("an owner client printed or serialized shows no token", async () => {
+  const { inspect } = await import("node:util");
+  const o = new UnbrowseOwner({ token: TOKEN, baseUrl: base });
+  assert.ok(!inspect(o, { depth: 5 }).includes(TOKEN));
+  assert.ok(!JSON.stringify(o).includes(TOKEN));
 });

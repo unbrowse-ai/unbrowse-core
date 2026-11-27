@@ -1,11 +1,11 @@
 ---
-sut_path: /private/tmp/claude-501/-Users-lewistham-unbrowse/5b85a6cb-e9d4-4f8a-9232-a6da19ecd1b4/scratchpad/antithesis
+sut_path: <checkout>/antithesis
 commit: 9111520494c5399d61a6b044050a293219f19ff1
 updated: 2026-10-30
 external_references:
-  - path: /Users/lewistham/unbrowse/papers/protocol.md
+  - path: <checkout>/papers/protocol.md
     why: The protocol spec's numbered requirements (routes, listings, fetching, serving, seeding, NAT, admission, no bootstrap list). Leads to validate.
-  - path: /Users/lewistham/unbrowse/papers/economy.md
+  - path: <checkout>/papers/economy.md
     why: The fee rail, bond, vesting and split. Leads to validate.
   - path: AGENTS.md (repo root)
     why: The network section's stated rules.

@@ -117,7 +117,9 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
         Some(found) => found,
         None => {
             let uri = registration_file(name, None);
-            let receipt = once!(reg.register(uri), REGISTERING, 0.0, None, "registering the identity");
+            // What a registration changes: how many identities the registry holds for the owner.
+            let watch = (net.identity, reg.balanceOf(owner).calldata().clone());
+            let receipt = once!(reg.register(uri), REGISTERING, 0.0, None, watch, "registering the identity");
             if !receipt.status() {
                 return Err("registering the identity was reverted".into());
             }
@@ -415,7 +417,10 @@ mod tests {
             (200, format!(r#"{{"jsonrpc":"2.0","id":0,"result":[{log}]}}"#))
         };
         let refused = (200, r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"query failed"}}"#.to_string());
+        let _one = testchain::one_at_a_time().await;
         let (url, taken) = crate::rpc::tests::scripted_rpc(vec![head(100), found(7), head(102), refused, head(102), found(9), head(102)]).await;
+        // Logs are read from the node's own RPC, each answer bounded (`chain::logs`): the scripted one, here.
+        let _env = testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", url.port().unwrap().to_string())]);
         let p = crate::rpc::ProviderBuilder::new().connect_http(url);
         let reg = Erc8004Registry::new(Address::repeat_byte(0x80), 95);
 

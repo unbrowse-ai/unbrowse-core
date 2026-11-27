@@ -1,10 +1,12 @@
 //! Settings: two columns per section, what it is on the left
-//! and its controls on the right. Every control saves itself.
+//! and its controls on the right; in a narrow window, what it is above
+//! its controls. Every control saves itself.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const kit = nanoui.kit;
 const look = @import("../look.zig");
+const fmt = @import("../fmt.zig");
 const App = @import("../app.zig").App;
 const wallet = @import("wallet.zig");
 
@@ -23,10 +25,12 @@ pub fn view(a: *App, c: *ui.Context) void {
         const sec = section(c, "Agents and the network", "What your agents may do through this node, and what it does for other nodes and earns from them.");
         defer sec.end();
         toggle(a, c, "Paused", "Agents get a clear refusal while paused", s.paused, "paused");
-        toggle(a, c, "Join the peer network", "On: the node joins as soon as it sees this. Off: your routes stay on this computer, from the node's next start; claims, staking and witness duties on the chain go on.", s.peer_network, "peer_network");
-        toggle(a, c, "Serve routes for others", c.print("Keeps up to {d} GB of other nodes' routes and serves them; you earn the 5% serving share on each fetch your node serves. Your security hold backs it, and holding locks none of it.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
-        toggle(a, c, "Answer bounties for me", "The node takes the bounty steps, with your agent as the judge: it reports your routes that do an open bounty, releases a bounty of yours once your agent says a reported route works and you allow it, and declines unanswered reports before a stake can burn.", s.bounty_auto, "bounty_auto");
+        toggle(a, c, "Join the peer network", "On: the node joins as soon as it sees this. Off: your routes stay on this computer, from the node's next start; claims and staking on the chain go on.", s.peer_network, "peer_network");
+        toggle(a, c, "Serve routes for others", c.print("Keeps up to {d} GB of other nodes' routes and serves them to the agents that ask for them. Serving pays no share of the fee.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
+        toggle(a, c, "Answer bounties for me", "The node takes the bounty steps, with your agent as the judge: it confirms your open bounty once your agent says an entry answers it and you agree, settles your bounties past their deadline, takes back what is yours, and releases by use the shares of entries you list.", s.bounty_auto, "bounty_auto");
     }
+    look.rule(c);
+    remote(a, c);
     look.rule(c);
     {
         const sec = section(c, "This computer", c.print("{s}, version {s}: how the node runs here and what its browser keeps.", .{ a.nodeName(), version }));
@@ -58,30 +62,91 @@ pub fn view(a: *App, c: *ui.Context) void {
     browser(a, c);
     look.rule(c);
     mapping(a, c, s);
-    // Advanced: verifying routes, which puts part of the security hold at risk.
+    look.rule(c);
+    {
+        const sec = section(c, "This window", "What the window shows. The basic screens are Agents, Money, Vault and Settings, and the Browser when a site needs you.");
+        defer sec.end();
+        toggle(a, c, "Show advanced screens", "Adds the node's map, live walks, your routes, the full activity log and the leaderboard to the sidebar.", a.advanced(), "advanced");
+    }
+    // Advanced: launching the owner's entries' coins, which spends their UNB by itself.
     look.rule(c);
     {
         const r = ui.div(c).row().wFull().gap(8).itemsCenter();
         defer r.end();
         if (look.ghost(c, if (a.settings_advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.settings_advanced = !a.settings_advanced;
-        look.small(c, "Verifying routes, which puts part of your security hold at risk");
+        look.small(c, "Launching your entries' coins, which spends your UNB by itself");
     }
-    if (a.settings_advanced) earning(a, c, s.auto_stake_unb, s.check_budget_usdc);
+    if (a.settings_advanced) devBuy(a, c, s.coin_dev_buy_bps);
+}
+
+/// This node's own remote MCP address (graph `gateway.relay-to-own`): on or off, the URL to copy, and the remote keys
+/// that open it. The node dials out to the gateway, so nothing here opens a port, and only a remote key opens it.
+fn remote(a: *App, c: *ui.Context) void {
+    const sec = section(c, "Use this node from anywhere", "An MCP address for this node at unbrowse.ai, for agents that can only take a URL: a hosted chat, a phone, another computer. They use this node through it, browser and logins included. The node dials out, so no port opens here, and only a remote key you make opens it.");
+    defer sec.end();
+    const r = a.store.get(.remote_status) orelse return look.body(c, a.store.err(.remote_status) orelse "Reading…");
+    if (r.public) return look.body(c, "This node is a public peer: it answers anyone at the gateway's /mcp, calls only. Set it up from its shell (`unbrowse-node remote public`).");
+    {
+        ui.key(c, "remote_on");
+        const row = ui.div(c).row().wFull().gap(16).itemsStart();
+        defer row.end();
+        const w = ui.div(c).column().grow().gap(2);
+        look.label(c, "Remote MCP address");
+        look.small(c, if (r.on) "On: the running node stays attached to the gateway." else "Off: nothing reaches this node from outside this computer.");
+        w.end();
+        var v = r.on;
+        if (look.toggle(c, &v)) a.store.actWith(.generic, "remote_set", "remote_set", .{ .on = v });
+    }
+    if (!r.on) return;
+    if (r.url) |url| {
+        // The address is long (a peer ID): it wraps in a box of its own, with its button under it, never pushed out.
+        look.well(c, url);
+        const row = ui.div(c).row().wFull().gap(8).itemsCenter();
+        defer row.end();
+        if (look.secondary(c, "Copy address", .{})) {
+            c.clipboard.write(c.clipboard.ctx, url);
+            a.toaster.push(.{ .status = .success, .title = "Copied", .duration = 2 });
+        }
+    }
+    if (a.remote_token) |token| {
+        look.label(c, "Your new remote key, shown once");
+        look.well(c, token);
+        if (a.remote_claude) |line| look.small(c, line);
+        const row = ui.div(c).row().wFull().gap(8).itemsCenter();
+        defer row.end();
+        if (look.secondary(c, "Copy key", .{})) {
+            c.clipboard.write(c.clipboard.ctx, token);
+            a.toaster.push(.{ .status = .success, .title = "Copied", .duration = 2 });
+        }
+        if (a.remote_claude) |line| if (look.secondary(c, "Copy Claude Code line", .{})) {
+            c.clipboard.write(c.clipboard.ctx, line);
+            a.toaster.push(.{ .status = .success, .title = "Copied", .duration = 2 });
+        };
+        if (look.ghost(c, "Done, hide it", .{})) a.wipeRemoteKey();
+    }
+    look.small(c, c.print("{d} remote key{s}. Each opens this node only through the gateway, spends up to 5 USDC a day and lasts 30 days.", .{ r.keys.len, if (r.keys.len == 1) "" else "s" }));
+    const row = ui.div(c).row().wFull().gap(8).itemsCenter();
+    defer row.end();
+    if (look.primary(c, "Make a remote key", .{ .loading = a.store.isBusy("remote_key_create") })) a.store.actWith(.remote_key, "remote_key_create", "remote_key_create", .{ .name = "Remote agents" });
+    if (r.keys.len > 0 and look.danger(c, "Revoke all remote keys", .{ .loading = a.store.isBusy("remote_revoke") })) a.store.act(.generic, "remote_revoke", "remote_revoke", "{}");
 }
 
 /// A linked wallet, which is optional: signed in with email or Google in the browser, linked to this node by one
 /// signature. The node needs none: it is on the network with its own wallet (spec §86).
 fn account(a: *App, c: *ui.Context) void {
-    const sec = section(c, "Linked wallet", "Your node has its own Arc wallet and needs no account. Link a wallet with email or Google in your browser and earnings cash out to it. This node keeps only the signature that links them.");
+    const sec = section(c, "Your account", "Your node needs no account to run. Sign in with email or Google in your browser and it earns under your account, and withdrawals go there. This node keeps only the signature that links them.");
     defer sec.end();
     const l = a.store.get(.link_status) orelse return look.body(c, "Reading…");
     if (l.owner) |owner| {
-        const r = ui.div(c).row().wFull().gap(8).itemsCenter();
-        defer r.end();
-        look.label(c, "Linked");
-        look.mono(c, c.print("Wallet {s}", .{@import("../fmt.zig").short(c.alloc(), owner)}), null);
-        ui.spacer(c);
-        if (look.secondary(c, "Unlink", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+        {
+            const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+            defer r.end();
+            look.label(c, "Signed in");
+            look.mono(c, c.print("Account {s}", .{@import("../fmt.zig").short(c.alloc(), owner)}), null);
+            ui.spacer(c);
+            if (look.secondary(c, "Sign out", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+        }
+        look.small(c, "Your node lists and earns under this account. Every listing waits for you to approve it, under Money: nothing is shared until you do.");
     } else wallet.signIn(a, c);
 }
 
@@ -152,9 +217,12 @@ fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64) void {
     }
     const day: f64 = per_day orelse if (std.mem.eql(u8, mode, "all")) 20 else if (std.mem.eql(u8, mode, "off")) 0 else 5;
     look.small(c, if (std.mem.eql(u8, mode, "off")) shareHint(mode) else c.print("{s} At most {d} a day.", .{ shareHint(mode), @as(u64, @intFromFloat(day)) }));
-    const r = ui.div(c).row().gap(8).itemsCenter();
+    const r = ui.div(c).row().wFull().gap(8).itemsCenter();
     defer r.end();
     if (look.secondary(c, "Delist every route", .{ .loading = a.store.isBusy("delist_all") })) a.store.act(.generic, "delist_all", "delist_all", "{}");
+    // The note takes what is left beside the button and wraps in it.
+    const note = ui.div(c).grow().minW(0);
+    defer note.end();
     look.small(c, "Turning sharing off delists nothing; this does, and keeps each off until you share it again.");
 }
 
@@ -190,43 +258,37 @@ fn cardCodes(a: *App, c: *ui.Context, on: bool) void {
 /// What keeping card security codes costs (the node's `vault::KEEPING_CODES_COSTS`).
 pub const codesCost = "Card rules (PCI DSS) forbid keeping a card's security code after a payment is authorised, even encrypted. On, the vault keeps it beside the card so agents can pay where a checkout asks for it without you; off, you type it at each checkout.";
 
-/// Earn from routes I use (spec §74, §76.1 item 3): the most UNB of the bond the node stakes on the routes its agents pay
-/// for, rebalanced by use at each epoch close. The budget starts at 0 (off) and the node never picks one: it goes on
-/// only with a budget above 0 the owner types (`earn_from_use`), and 0 turns it off. The risk is said before it is on.
-fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
-    const sec = section(c, "Earn from routes I use", "Verify routes, earn their fees. Your own shared routes earn without this switch; this is the one that puts part of your security hold on the line.");
+/// The listing's first buy (`coin_dev_buy`): the share of the owner's UNB the node launches the route coin of each entry
+/// newly credited to the wallet with, and stakes for the owner. On at 1% by default (the owner's decision,
+/// `decide.dev-buy-default-on`); typed and shown as a percent, kept by the node in basis points. Raising it past the
+/// default is asked in the node's own dialog, so it goes through its own command, never a settings save.
+fn devBuy(a: *App, c: *ui.Context, bps: u32) void {
+    const sec = section(c, "Launch my entries' coins", "Each entry you list can have its own route coin. Once it is launched, the entry's share of each paid fetch pays whoever stakes the coin; until then that share is yours. A first buy launches the coin and makes you its first holder.");
     defer sec.end();
-    App.seed(&a.auto_stake_field, &a.auto_stake_seen, c.print("{d}", .{budget}));
-    {
-        const col = ui.div(c).column().wFull().gap(4);
-        defer col.end();
-        for (verifying_said) |l| look.small(c, c.print("•  {s}", .{l}));
-        look.small(c, c.print("•  Your agent may also check routes it doesn't use, spending at most ${d:.2} a day on checks.", .{check_budget}));
-    }
-    look.status(c, .warn, autoStakeRisk);
-    const f = kit.field(c, "Your budget: most of the security hold to stake, in UNB", .{ .hint = if (budget > 0) "On. 0 turns it off." else "Off until you give a budget above 0. It starts at 0, and the node never picks one." });
+    const pct = @as(f64, @floatFromInt(bps)) / 100;
+    App.seed(&a.dev_buy_field, &a.dev_buy_seen, c.print("{d}", .{pct}));
+    look.status(c, if (bps > 0) .ok else .idle, if (bps > 0) c.print("On: for each entry newly credited to you, the node launches its coin with a first buy of {d}% of the UNB your wallet holds then, and stakes the coins for you, by itself.", .{pct}) else "Off: the node launches no coin by itself.");
+    look.small(c, devBuySaid);
+    const f = kit.field(c, "First buy when launching my entries' coins, % of your UNB", .{ .hint = "1, the default; 0 launches none." });
     defer f.end();
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
-    const res = ui.textField(c, &a.auto_stake_field, .{ .width = .{ .px = 120 } });
-    const n = maxFetch(a.auto_stake_field.text());
-    const ok = if (n) |v| v != budget else false;
-    const label = if (budget > 0 and n != null and n.? == 0) "Turn off" else if (budget > 0) "Save budget" else "Turn on";
-    if ((look.secondary(c, label, .{ .disabled = !ok }) or (res.submitted and ok))) {
-        const v = n.?;
-        a.store.actWith(.generic, "earn", "earn_from_use", .{ .on = v > 0, .budget_unb = if (v > 0) @as(?f64, v) else null });
-    }
+    const res = ui.textField(c, &a.dev_buy_field, .{ .width = .{ .px = 120 } });
+    const n = sharePct(a.dev_buy_field.text());
+    const ok = if (n) |v| v != bps else false;
+    if ((look.secondary(c, "Save first buy", .{ .disabled = !ok, .loading = a.store.isBusy("coin_dev_buy") }) or (res.submitted and ok)))
+        a.store.actWith(.generic, "coin_dev_buy", "coin_dev_buy", .{ .bps = n.? });
 }
 
-/// What verifying does, said plainly (spec §74.3: stake is bond put on a route; verify is the product's word).
-pub const verifying_said = [_][]const u8{
-    "Your node stakes part of your security hold on the routes your agents pay for, more on the ones they use most. Stake is hold put on a route.",
-    "Every paid use is a check of that exact recipe. A route's verifiers share 30% of what its learner earns, by stake, checked as a side effect of use as frequent and recent users stake on routes that work.",
-    "A route your agents stop using drops out; its stake cools for 30 days before it is free again.",
-};
+/// What the first buy does, said beside it.
+pub const devBuySaid = "The node spends that share of your UNB by itself, once for each entry newly credited to you, and stakes the coins it buys for you. With no UNB in the wallet it launches nothing, and the route still lists. Raising it past 1% asks you first.";
 
-/// What verifying risks, said before it is turned on (the node's `autostake::RISK`).
-pub const autoStakeRisk = "You answer for recipes you checked. If one is proven fraud, your stake on that route can be taken, and all its backers together lose at most 10 times the fraudster's own bond. Your account is marked for 90 days, and its pool earnings meanwhile are burned. A broken or slow route never costs stake; only fraud does.";
+/// A share the owner typed as a percent, 0 to 100, in basis points; anything else is none.
+pub fn sharePct(text: []const u8) ?u32 {
+    const v = std.fmt.parseFloat(f64, std.mem.trim(u8, text, " \t%")) catch return null;
+    if (!std.math.isFinite(v) or v < 0 or v > 100) return null;
+    return @intFromFloat(@round(v * 100));
+}
 
 /// A per-fetch maximum the owner typed: a sum of USDC, zero or more; anything else is none.
 pub fn maxFetch(text: []const u8) ?f64 {
@@ -296,7 +358,7 @@ fn same(a: ?[]const u8, b: []const u8) bool {
 }
 
 /// "https://www.ocbc.com/x" → "www.ocbc.com".
-fn hostOf(c: *ui.Context, v: []const u8) []const u8 {
+pub fn hostOf(c: *ui.Context, v: []const u8) []const u8 {
     var s = std.mem.trim(u8, v, " \t");
     for ([_][]const u8{ "https://", "http://" }) |p| if (std.ascii.startsWithIgnoreCase(s, p)) {
         s = s[p.len..];
@@ -315,14 +377,17 @@ fn setExcluded(a: *App, now: []const []const u8, add: ?[]const u8, remove: ?[]co
 }
 
 fn section(c: *ui.Context, t: []const u8, description: []const u8) Section {
-    const r = ui.div(c).row().wFull().gap(32).py(12).itemsStart();
+    // Side by side when the window has room; narrower, what it is above its controls, so neither is squeezed.
+    const side = look.tableWidth(c) >= 760;
+    const r = if (side) ui.div(c).row().wFull().gap(32).py(12).itemsStart() else ui.div(c).column().wFull().gap(12).py(12);
     {
-        const l = ui.div(c).column().w(300).gap(4);
+        const l = if (side) ui.div(c).column().w(300).gap(4) else ui.div(c).column().wFull().gap(4);
         defer l.end();
         ui.text(c, t, .{ .size = 15, .weight = .semibold });
         look.body(c, description);
     }
-    _ = ui.div(c).column().grow().minW(0).gap(16).p(16).rounded(12).bg(look.x(c).well);
+    const controls = ui.div(c).column().grow().minW(0).gap(16).p(16).rounded(12).bg(look.x(c).well);
+    if (!side) _ = controls.wFull();
     return .{ .c = c, .row = r };
 }
 

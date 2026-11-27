@@ -6,7 +6,8 @@
 //! own first, paying with a body voucher (R3.10); checks the bytes against that identifier (R7.19); keeps the body and
 //! makes it a route of its own (`recipe::into_route`), which runs on its own node under its own session and is reused
 //! with no new payment while it works (R3.12). The use's receipt line names the node that served the body as its
-//! server, which is how serving is paid (R7.6). The body is kept (`keep`) only once that line is written and passed:
+//! server; serving is paid no share of the fee (`coin.split`), and the name checks the lister when it served the line
+//! (`coin.check`). The body is kept (`keep`) only once that line is written and passed:
 //! a body this node keeps is one its use was billed for.
 //!
 //! A node serves a body only against a voucher that pays the entry's fee for that body (`network::verify_body_voucher`),
@@ -43,6 +44,9 @@ pub struct Share {
     dark: Mutex<Dark>,
     /// The bodies refused for what this network did, not for what they say (`rest`).
     resting: Mutex<HashMap<String, (String, Instant)>>,
+    /// The routes of bodies fetched for a goal they couldn't answer and never run, by entry (`note_unrun`): a body that
+    /// wasn't run isn't kept, so this is how the next goal it can't answer is told so before it is fetched again.
+    unrun: Mutex<HashMap<FixedBytes<32>, (store::Route, Instant)>>,
     /// The signed listings this node read and checked, by entry: what a call that names an entry fetches its body by.
     /// Listings of one body are one entry (R2.4) and only accumulate (R2.16), so an entry keeps each contributor's
     /// listing of each route, the newest version of it, and the last one read last.
@@ -71,6 +75,9 @@ pub const DEMOTED_FILE: &str = "demoted.json";
 
 /// How long a body refused for what this network did rests (`Share::rest`).
 const RESTS_FOR: Duration = Duration::from_secs(600);
+
+/// The most fetched routes that weren't run the node remembers (`Share::note_unrun`): the oldest goes first past it.
+const UNRUN_KEPT: usize = 256;
 
 /// The file signed withdrawals are kept in, under the node's home.
 pub const WITHDRAWN_FILE: &str = "withdrawn.json";
@@ -139,12 +146,6 @@ impl Share {
             .filter(|p| unbrowse_net::site_of(&p.listing.site).as_deref() == Some(site.as_str()) && !withdrawn.covers(&p.listing))
             .cloned()
             .collect()
-    }
-
-    /// An entry of route `key` (`chain::route_key`) whose signed listing this node read.
-    pub(crate) fn entry_on(&self, key: FixedBytes<32>) -> Option<FixedBytes<32>> {
-        let all = self.listings.locked();
-        all.iter().find(|(_, ps)| ps.iter().any(|p| chain::route_key(&p.listing.route_id).ok() == Some(key))).map(|(e, _)| *e)
     }
 
     /// The listing of `entry` this node read last, of those not withdrawn while any stands: any listing of an entry
@@ -222,6 +223,25 @@ impl Share {
     /// Why the body `content_id` names rests, while it does.
     pub fn resting(&self, content_id: &str) -> Option<String> {
         self.resting.locked().get(content_id).filter(|(_, at)| at.elapsed() < RESTS_FOR).map(|(why, _)| why.clone())
+    }
+
+    /// Remembers what the body of `entry` does, fetched for a goal it couldn't answer and never run: it writes and the
+    /// goal only reads, or it does another page. The body itself isn't kept (one kept is never paid for again, R3.12),
+    /// only the route made from it, in memory, so a later goal it can't answer doesn't fetch it again; a goal it can
+    /// answer fetches it afresh, and pays for it then. At most `UNRUN_KEPT`, the oldest dropped first.
+    pub fn note_unrun(&self, entry: FixedBytes<32>, route: &store::Route) {
+        let mut all = self.unrun.locked();
+        if !all.contains_key(&entry) && all.len() >= UNRUN_KEPT {
+            if let Some(oldest) = all.iter().min_by_key(|(_, (_, at))| *at).map(|(e, _)| *e) {
+                all.remove(&oldest);
+            }
+        }
+        all.insert(entry, (route.clone(), Instant::now()));
+    }
+
+    /// The route of `entry`'s body, when it was fetched and not run (`note_unrun`).
+    pub fn unrun(&self, entry: FixedBytes<32>) -> Option<store::Route> {
+        self.unrun.locked().get(&entry).map(|(r, _)| r.clone())
     }
 
     fn forget_live(&self, entry: FixedBytes<32>) {
@@ -482,10 +502,22 @@ impl Bodies for Served {
     }
 }
 
-/// Whether this node serves its own listing of `route_id`: only while the route is listed. A delisted route is withdrawn
-/// between nodes by no longer being served or spread (R2.16), whatever its listing's book entry or the chain still say.
+/// Whether the node's own route stands as listed today: its listing is live, and the route would be listed now, through
+/// the same check every new listing crosses (`recipe::of_route`, the evidence guard and the whole-value checks with it).
+/// A listing made under an older reader, or by a build from before a guard existed, stands only while that holds: one
+/// that fails it is served, spread and announced no more from this moment, before its withdrawal lands
+/// (`autolist::withdraw_refused`). The one reader of whether the node's own listing stands.
+/// One whose site opted out for Unbrowse in its robots rules, as the node last read them (`optout::known_refusal`,
+/// R4.32), stands no more either: nothing is sent to the chain for it, and the owner is told (`autolist::opted_out`).
+pub fn listed_today(r: &store::Route) -> bool {
+    r.listing.as_ref().is_some_and(|l| l.live) && r.fetched.is_none() && recipe::of_route(r).is_ok() && crate::optout::known_refusal(r).is_none()
+}
+
+/// Whether this node serves its own listing of `route_id`: only while the route stands as listed ([`listed_today`]). A
+/// delisted route is withdrawn between nodes by no longer being served or spread (R2.16), whatever its listing's book
+/// entry or the chain still say, and so is one whose route would no longer be listed.
 fn serves_own(route_id: &str, routes: &[store::Route]) -> bool {
-    routes.iter().any(|r| r.id == route_id && r.listing.as_ref().is_some_and(|l| l.live))
+    routes.iter().any(|r| r.id == route_id && listed_today(r))
 }
 
 /// Stops announcing the bodies of `route_id`'s listings, once the route is delisted, unless the node still serves one
@@ -502,7 +534,8 @@ pub async fn stop_serving_own(node: &Node, route_id: &str) {
 
 /// The entries this node serves the body `content_id` under, each with its site and whose it is: every version of a
 /// route it lists that names the body (a version never changes, R2.6, so an older one is still that entry's body), and,
-/// unless the owner keeps the node in light mode, every entry whose body it fetched and paid for and keeps (R7.18).
+/// when the owner chose to serve kept routes (`seeds_kept_body`), every entry whose body it fetched and paid for and
+/// keeps (R7.18).
 /// Entries that list byte-identical bodies share one content id, so a body may serve several; the body is held once,
 /// by its content id, and each entry is paid for as itself.
 fn held(chain: &chain::Chain, content_id: &str) -> Vec<(FixedBytes<32>, String, Whose)> {
@@ -514,8 +547,12 @@ fn held(chain: &chain::Chain, content_id: &str) -> Vec<(FixedBytes<32>, String, 
             out.push((entry, k.listing.site, Whose::Own));
         }
     }
-    if !store::load_settings().light {
+    if seeds_kept_body(&store::load_settings()) {
         for r in store::load_routes() {
+            // A kept route whose site opted out for Unbrowse (R4.32) is served no more from here.
+            if crate::optout::known_refusal(&r).is_some() {
+                continue;
+            }
             let Some(f) = r.fetched.filter(|f| f.content_id == content_id) else { continue };
             let Ok(entry) = f.entry_id.parse::<FixedBytes<32>>() else { continue };
             if !out.iter().any(|(e, _, _)| *e == entry) {
@@ -536,9 +573,9 @@ enum Whose {
 }
 
 /// `entry`, when this node seeds the body `content_id` and the signed listing it read for `entry` names that body and
-/// still checks against the chain (its signer's, live, under a posted root). Never in light mode.
+/// still checks against the chain (its signer's, live, under a posted root). Only when the owner serves kept routes.
 async fn seen_under(node: &Node, content_id: &str, entry: FixedBytes<32>) -> Option<(FixedBytes<32>, String, Whose)> {
-    if store::load_settings().light {
+    if !seeds_kept_body(&store::load_settings()) {
         return None;
     }
     let p = node.share.known(entry).filter(|p| p.listing.content_id == content_id)?;
@@ -551,15 +588,43 @@ async fn seen_under(node: &Node, content_id: &str, entry: FixedBytes<32>) -> Opt
 /// payer's deposit covering it, its epoch current and its nonce unspent. Every check is made against the voucher's own
 /// entry: it must be live, and one of this node's own is still this node's on the chain. The release is noted, so a
 /// passed line for the use is kept when it comes.
+/// How long a release may take in all, its chain reads included (R11-CHAIN-1): one stalled reply can't stretch it
+/// past this, and nothing is served once it has passed.
+pub(crate) const RELEASE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What runs just before a release reserves its line's place, for a test that moves the chain then.
+#[cfg(test)]
+pub(crate) static BEFORE_RESERVE: std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>> = std::sync::Mutex::new(None);
+
+/// `release_within`, held to `RELEASE_DEADLINE`.
 async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) -> Result<Vec<u8>, String> {
+    match tokio::time::timeout(RELEASE_DEADLINE, release_within(node, from, content_id, payment)).await {
+        Ok(out) => out,
+        Err(_) => Err(format!("the release took longer than {}s, so nothing was served", RELEASE_DEADLINE.as_secs())),
+    }
+}
+
+async fn release_within(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) -> Result<Vec<u8>, String> {
     // The owner's pause stops what the node does for others as much as for its own agents.
     if store::load_settings().paused {
-        return Err("the node is paused by its owner".into());
+        return Err(crate::outcome::PAUSED.into());
     }
     let under = held(&node.chain, content_id);
     if under.is_empty() {
         return Err("this node doesn't serve that body".into());
     }
+    // One reading of the epoch a witness stands behind, for this release (R9-CHAIN-1): what lifts the books' bounds and
+    // what the voucher is held to, never whether a second RPC is merely named. A contradiction refuses the release.
+    // One head followed for the whole release (`rpc::Head`): one `anchor::advance`, every reading made at it.
+    let head = chain::follow_head(&node.chain).await?;
+    let seen = chain::witness_epoch_at(&node.chain, &head).await?;
+    // With a second RPC named and no head it stands behind now, nothing paid is served: fail closed before any work.
+    if seen.is_none() && crate::rpc::second_url()?.is_some() {
+        return Err("no finalized head the second RPC stands behind can be followed now, so no paid body is served; try again".into());
+    }
+    // A line this node couldn't keep would be dropped: with its books full, it takes on none (R6-CHAIN-3). Checked here
+    // first, so a full node spends no voucher; the place itself is reserved below, as the body goes out.
+    chain::may_take_paid_lines(seen.is_some())?;
     if crate::leak::taken_down(content_id) {
         return Err("that body was proven to leak a credential and is taken down".into());
     }
@@ -589,13 +654,25 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     if whose == Whose::Own && !ours.contains(&e.contributor) {
         return Err("the entry is another contributor's".into());
     }
-    network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units).await?;
+    network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units, seen, &head).await?;
     // A body callers pay for is one the store keeps longest.
     recipe::used_body(content_id, std::time::SystemTime::now());
-    network::served(me, &v, chain::current_epoch(&node.chain).await.unwrap_or(v.epoch));
-    // Whether the payer's next failure would be free (R4.21, R7.5): what the server takes on if the use fails. It serves
-    // either way: the cap is never a ban (R4.24), and past it a failed line pays in full.
-    let free = chain::fail_free(&node.chain, v.payer, v.epoch).await.unwrap_or(true);
+    #[cfg(test)]
+    {
+        let hook = BEFORE_RESERVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(hook) = hook {
+            hook.await;
+        }
+    }
+    // The voucher's window judged again at the finalized height now, right before anything is reserved or served
+    // (R11-CHAIN-1): the head above is a snapshot. It is the LAST thing a release awaits (R12-CHAIN-1): from here to
+    // the bytes going out only local work runs (the reservation, the activity line), so no reply the chain is slow to
+    // give can carry the release past the voucher's closing epoch after it was judged open.
+    // -- last chain read --
+    network::still_open_now(&node.chain, v.epoch, &head).await?;
+    // The line's place in the books, reserved before the body goes out (R7-CHAIN-1): refused, nothing is released.
+    // Old notes go only by a witnessed epoch (R7-CHAIN-2), read with the voucher just now (`verify_body_voucher`).
+    network::reserve_served(me, &v, seen.is_some())?;
     store::log_activity(&store::Activity {
         at: store::now(),
         who: format!("peer:{from}"),
@@ -606,10 +683,7 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
         ms: None,
         unb: Some(e.fee),
         tx: None,
-        note: Some(format!(
-            "Paid when the caller's use of it passes: the line names this node as its server, which earns it the serving share. {}",
-            if free { "A failed use is free: the caller is within its free-failure cap" } else { "The caller is past its free-failure cap, so a failed use pays in full" }
-        )),
+        note: Some("Paid when the caller's use of it passes: the line names this node as its server, which earns it the serving share. A failed use costs the caller nothing.".into()),
     });
     node.events.emit("activity", ());
     Ok(bytes)
@@ -623,7 +697,7 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
 /// epoch until the node stops, or lets the body go (`trim`).
 pub async fn provide(node: &Node, content_id: &str, own: bool) {
     let Some(net) = node.net.get() else { return };
-    if !own && store::load_settings().light {
+    if !own && !seeds_kept_body(&store::load_settings()) {
         return;
     }
     if node.share.refused(content_id).is_some() || crate::leak::taken_down(content_id) {
@@ -634,15 +708,24 @@ pub async fn provide(node: &Node, content_id: &str, own: bool) {
     }
 }
 
+/// Whether a body this node fetched and keeps is seeded (announced by its content id): only when the owner chose to
+/// serve kept routes (`peers::announces_kept`). A body of a route the node lists itself is its contributor's to serve,
+/// and always is.
+pub fn seeds_kept_body(settings: &store::Settings) -> bool {
+    crate::peers::announces_kept(settings)
+}
+
 /// Every body this node serves, announced as it joins: the current version of each route it lists live, and each body
 /// it fetched and keeps, once the store is within its bound (`trim`). Only a body whose bytes are on disk is announced:
 /// a caller sent to a node that has let a body go pays for nothing and sets the node aside. A body is announced once by
 /// its content id, which every entry it serves is fetched by.
 pub async fn provide_all(node: &Node) {
     trim(node).await;
+    // What the node read of sites' opt-outs went with its last run: read again first, so a listing or a kept body whose
+    // site opted out for Unbrowse isn't announced again (`autolist::opted_out`, `listed_today`).
+    crate::autolist::opted_out(node).await;
     let on_disk: std::collections::HashSet<String> = recipe::kept_bodies().into_iter().map(|(c, _, _)| c).collect();
-    let live: std::collections::HashSet<String> =
-        store::load_routes().iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).map(|r| r.id.clone()).collect();
+    let live: std::collections::HashSet<String> = store::load_routes().iter().filter(|r| listed_today(r)).map(|r| r.id.clone()).collect();
     let mut said = std::collections::HashSet::new();
     for p in listing::load_book(&node.chain).current().into_iter().filter(|p| live.contains(&p.listing.route_id)) {
         if on_disk.contains(&p.listing.content_id) && said.insert(p.listing.content_id.clone()) {
@@ -650,6 +733,10 @@ pub async fn provide_all(node: &Node) {
         }
     }
     for r in store::load_routes() {
+        // Nor is a kept body announced whose site opted out for Unbrowse (R4.32).
+        if crate::optout::known_refusal(&r).is_some() {
+            continue;
+        }
         if let Some(f) = r.fetched {
             if on_disk.contains(&f.content_id) && said.insert(f.content_id.clone()) {
                 provide(node, &f.content_id, false).await;
@@ -996,12 +1083,13 @@ pub async fn keep(node: &Node, route: &store::Route, body: &[u8]) -> Result<(), 
     store::save_route(route)?;
     provide(node, &f.content_id, false).await;
     trim(node).await;
-    // A route kept is found here too while its contributor is offline (spec §103). `provide` also watches the site, and
-    // a copy kept is a route whose delist this node must hear of.
-    if store::load_settings().light {
-        watch(node).await;
-    } else {
+    // A route kept is found here too while its contributor is offline (spec §103), when the owner chose to serve kept
+    // routes; otherwise using it says nothing to the network. `provide` also watches the site, and a copy kept is a
+    // route whose delist this node must hear of, so it is watched either way.
+    if peers::announces_kept(&store::load_settings()) {
         peers::provide(node, &route.site).await;
+    } else {
+        watch(node).await;
     }
     Ok(())
 }
@@ -1197,13 +1285,9 @@ async fn recheck_held(node: &Node, entry: FixedBytes<32>) {
             }
         }
         // No claim has credited it, so nothing on the chain can have delisted it (R2.18): it is withdrawn, if at all,
-        // between nodes. Released here, the next tick would pay to hold it again.
+        // between nodes. Dropped here, the next tick would only hold it again.
         None if !node.share.withdrawn(entry) => return,
-        _ => {
-            let Ok(me) = chain::owner_address(node.keys.as_ref()) else { return };
-            held.retain(|x| x.entry_id != h.entry_id);
-            held.extend(peers::release_all(node, me, vec![h]).await);
-        }
+        _ => held.retain(|x| x.entry_id != h.entry_id),
     }
     let _ = store::save_held(&held);
 }
@@ -1311,7 +1395,7 @@ pub fn bound(route: &store::Route) -> Result<(), String> {
 /// agent's own non-secret words are not the caller's to lose.
 fn carries_the_callers(class: &Class) -> bool {
     match class {
-        Class::Minted { .. } | Class::Input { secret: true, .. } | Class::Derived { .. } | Class::Computed | Class::Script { .. } | Class::File { .. } => true,
+        Class::Minted { .. } | Class::Input { secret: true, .. } | Class::Derived { .. } | Class::Computed | Class::Script { .. } | Class::Recipe { .. } | Class::Generated { .. } | Class::File { .. } | Class::Piece { .. } | Class::CookieIn { .. } => true,
         Class::Input { secret: false, .. } | Class::Constant { .. } | Class::Unconfirmed { .. } | Class::Fresh { .. } => false,
     }
 }
@@ -1325,20 +1409,23 @@ mod tests {
         let route = |id: &str, live: Option<bool>| {
             let mut r: store::Route = serde_json::from_value(serde_json::json!({
                 "id": id, "site": "shop.example", "what": "list items", "method": "GET", "path": "/api/items",
-                "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
-                "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
+                "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false,
+                "provisional": false, "learned_at": 1, "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200,
+                    "url": "https://shop.example/api/items", "needs_browser": false, "fields": [], "response_shape": { "items": [{ "id": "number" }] } }] }
             }))
             .unwrap();
             r.listing = live.map(|live| store::Listing { entry_id: "0x1".into(), tx: String::new(), listed_at: 1, live });
             r
         };
         let routes = [route("listed", Some(true)), route("delisted", Some(false)), route("never", None)];
+        // A route that would no longer be listed (judged by no reader this build knows) is served no more either.
+        let stale = store::Route { read_by: None, ..route("stale", Some(true)) };
+        assert!(!serves_own("stale", &[stale]), "a listing stands only while its route would be listed today");
         assert!(serves_own("listed", &routes));
         assert!(!serves_own("delisted", &routes), "withdrawn by no longer being served (R2.16)");
         assert!(!serves_own("never", &routes));
         assert!(!serves_own("deleted", &routes), "no record says it is listed");
     }
-    use crate::sync::Shared;
 
     /// Two listings of one body are one entry (R2.4) and both stand (R2.16): a node keeps each, so a goal finds the one
     /// whose words it says (R2.22) whichever was read last. A newer version of a contributor's listing of a route
@@ -1373,7 +1460,6 @@ mod tests {
         let entry = said("route-cart", "", 1).listing.entry();
         assert_eq!(share.known(entry).unwrap().listing.route_id, "route-lookup", "the one read last");
         assert_eq!(share.known_as(entry, "Add an item to the cart").unwrap().listing.route_id, "route-cart");
-        assert_eq!(share.entry_on(chain::route_key("route-cart").unwrap()), Some(entry));
         share.saw(&said("route-cart", "Add one item to the cart", 2));
         share.saw(&said("route-cart", "Add an item to the cart", 1));
         assert_eq!(words(&share), [("Add one item to the cart".to_string(), 2), ("Look up items".to_string(), 1)]);
@@ -1505,6 +1591,8 @@ mod tests {
     fn fetched_route(steps: serde_json::Value) -> store::Route {
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "steps": steps, "provisional": false })).unwrap();
         let mut r = store::Route::from_graph("r1-abc".into(), "GET".into(), "https://shop.example/".into(), graph).unwrap();
+        r.walk_without_fragment = true;
+        r.read_by = Some(crate::store::ReadBy::current());
         r.fetched = Some(store::Fetched {
             entry_id: format!("{:#x}", chain::test_entry("r1")),
             route_id: "r1".into(),
@@ -1793,6 +1881,8 @@ mod tests {
     #[tokio::test]
     async fn a_full_store_lets_go_of_the_least_recently_used_unpinned_body_and_stops_providing_it() {
         let _home = store::scratch_home("body-store");
+        // This owner serves the routes it keeps for others (`serve_kept`, off by default).
+        store::save_settings(&store::Settings { serve_kept: true, ..store::load_settings() }).unwrap();
         let n = store_node();
         let (now, day) = (store::now(), 86_400);
         let own = body_kept("own", 60 * day, false, now);
@@ -1878,6 +1968,8 @@ mod tests {
     #[tokio::test]
     async fn a_node_announces_only_bodies_it_would_serve() {
         let _home = store::scratch_home("body-store-announce");
+        // This owner serves the routes it keeps for others (`serve_kept`, off by default).
+        store::save_settings(&store::Settings { serve_kept: true, ..store::load_settings() }).unwrap();
         let n = store_node();
         let now = store::now();
         let held = body_kept("held", 60, true, now);
@@ -1908,7 +2000,7 @@ mod tests {
         let mut r: store::Route = serde_json::from_value(serde_json::json!({
             "id": format!("{route_id}-kept"), "site": "127.0.0.1", "what": "Search items", "method": method, "path": path,
             "root": format!("http://127.0.0.1:{port}/?q=lamps"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
-            "steps": 1, "browser_assisted": false, "write": write, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": write, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": method, "status": 200, "url": format!("http://127.0.0.1:{port}{path}?q={{q}}"),
                 "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
                 "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
@@ -2051,7 +2143,7 @@ mod tests {
     }
 
     /// The chain shows no entry until a claim credits it (R2.18), and that isn't a delist: a notice about an entry nobody
-    /// has claimed yet leaves its hold where it is, or the next tick pays to hold it again.
+    /// has claimed yet leaves its hold where it is.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs Anvil"]
     async fn a_hold_on_an_entry_no_claim_credited_outlasts_a_notice() {
@@ -2060,16 +2152,13 @@ mod tests {
         let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
         let n = crate::testchain::node("held-uncredited");
         n.chain.start().await.expect("the devnet");
-        let me = chain::owner_address(n.keys.as_ref()).unwrap();
         let entry = FixedBytes::<32>::repeat_byte(5);
         let id = format!("{entry:#x}");
-        chain::hold_entry(&n.chain, n.keys.as_ref(), &id, true).await.unwrap();
         store::save_held(&[store::HeldRoute { entry_id: id.clone(), site: "shop.example".into(), contributor: String::new(), description: String::new(), fee: 0.01, held_at: 1 }]).unwrap();
 
         recheck_held(&n, entry).await;
 
         assert_eq!(store::load_held().len(), 1, "still held");
-        assert!(chain::is_holding(&n.chain, me, &id).await.unwrap());
         drop(n);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -2219,6 +2308,144 @@ mod tests {
 
         assert!(store::load_route(&r.id).is_none(), "both withdrew");
         assert!(n.share.withdrawn(entry));
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// R11-CHAIN-1: a release's head is a snapshot. Both RPCs agree on a head in epoch 1, where a voucher of epoch 0
+    /// is good; then, between the head and the reservation, the honest second's own finalized head crosses into epoch
+    /// 2 while the first keeps answering the old height. The voucher is judged again at the second's height just
+    /// before anything is reserved: no bytes, and no place taken. `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_voucher_that_expires_during_a_release_is_never_served() {
+        use alloy::providers::Provider;
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("expires-mid-release");
+        let port = crate::testchain::free_port();
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port.to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let n = crate::testchain::node("midway");
+        n.chain.start().await.expect("the devnet");
+        let keys = n.keys.as_ref();
+        chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
+        chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
+        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
+        chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 300 * 86_400).await.unwrap();
+        let body = recipe::of_route(&search_route(1)).unwrap();
+        let a = listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &body, 0.01).await.unwrap().unwrap();
+        let (cid, entry) = (a.listing.content_id.clone(), a.listing.entry());
+        let mut r = search_route(1);
+        r.id = "route-items".into();
+        r.listing = Some(store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: 1, live: true });
+        store::save_route(&r).unwrap();
+        let d = n.chain.deployed().unwrap();
+        let me = chain::owner_address(keys).unwrap();
+        let old = network::sign_body_voucher(keys, agent.index, &chain::domain(&d), me, entry, &cid, d.fee_units(0.01), 0).unwrap().to_bytes();
+
+        // The finalized head 5 blocks before epoch 2: a voucher of epoch 0 is still in its window.
+        let real: reqwest::Url = format!("http://127.0.0.1:{port}").parse().unwrap();
+        let p = crate::rpc::ProviderBuilder::new().connect_http(real.clone());
+        let length = d.blocks_per_epoch();
+        let latest = p.get_block_number().await.unwrap();
+        let finalized = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await.unwrap().unwrap().header.number;
+        let _: serde_json::Value = p.raw_request("anvil_mine".into(), (alloy::primitives::U256::from(2 * length - 5 + (latest - finalized) - latest),)).await.unwrap();
+        let behind = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let first = crate::testchain::lying_rpc(real.clone(), behind.clone(), Default::default()).await;
+        let _proxy = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+        store::save_settings(&store::Settings { check_rpc: Some(real.to_string()), ..store::load_settings() }).unwrap();
+
+        // Between the head and the reservation: the chain moves 20 blocks on, into epoch 2, and the first stays behind.
+        let (moved, url) = (behind.clone(), real.clone());
+        *BEFORE_RESERVE.lock().unwrap() = Some(Box::pin(async move {
+            moved.store(20, std::sync::atomic::Ordering::SeqCst);
+            let p = crate::rpc::ProviderBuilder::new().connect_http(url);
+            let _: serde_json::Value = p.raw_request("anvil_mine".into(), (alloy::primitives::U256::from(20u64),)).await.unwrap();
+        }));
+        let notes = network::served_notes().unwrap();
+        let why = release(&n, PeerId::random(), &cid, &old).await.expect_err("no bytes for a voucher the chain stopped paying");
+        assert!(why.contains("epoch is over"), "{why}");
+        assert_eq!(network::served_notes().unwrap(), notes, "and no place taken");
+        assert!(BEFORE_RESERVE.lock().unwrap().is_none(), "the chain moved mid-release");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// R12-CHAIN-1: the fresh expiry check is the last thing a release awaits. From it to the bytes going out only local
+    /// work runs: no `.await` between `still_open_now` and the body returned.
+    #[test]
+    fn nothing_is_awaited_between_the_expiry_check_and_the_body() {
+        let src = include_str!("share.rs");
+        let body = &src[src.find("async fn release_within(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let after = &body[body.find("// -- last chain read --").expect("the marked check")..];
+        let after = &after[after.find("still_open_now").unwrap()..];
+        let after = &after[after.find('\n').unwrap()..];
+        assert!(!after.contains(".await"), "an await after the expiry check: {after}");
+        assert!(after.contains("reserve_served") && after.contains("Ok(bytes)"));
+    }
+
+    /// R9-CHAIN-1 and R10-CHAIN-1, through a whole release: the honest second RPC is the devnet itself, and the first
+    /// a proxy of it that says the chain is further back than it is. 150 blocks back, the second stands behind no head
+    /// the first names and nothing paid is served. 20 blocks back, across an epoch boundary, the two agree on a head in
+    /// epoch 1 while the second's own head is in epoch 2: a voucher of epoch 0, which the first's epoch would let in,
+    /// is refused, and one of epoch 1 is served. `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_release_holds_a_stale_first_rpc_to_the_second_rpcs_head() {
+        use alloy::providers::Provider;
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("stale-release");
+        let port = crate::testchain::free_port();
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port.to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let n = crate::testchain::node("stale");
+        n.chain.start().await.expect("the devnet");
+        let keys = n.keys.as_ref();
+        chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
+        chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
+        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
+        chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 300 * 86_400).await.unwrap();
+        let body = recipe::of_route(&search_route(1)).unwrap();
+        let a = listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &body, 0.01).await.unwrap().unwrap();
+        let (cid, entry) = (a.listing.content_id.clone(), a.listing.entry());
+        let mut r = search_route(1);
+        r.id = "route-items".into();
+        r.listing = Some(store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: 1, live: true });
+        store::save_route(&r).unwrap();
+        let d = n.chain.deployed().unwrap();
+        let me = chain::owner_address(keys).unwrap();
+        let pay = |epoch: u64| network::sign_body_voucher(keys, agent.index, &chain::domain(&d), me, entry, &cid, d.fee_units(0.01), epoch).unwrap().to_bytes();
+        let (old, current) = (pay(0), pay(1));
+
+        // The chain moves on until its finalized head is 10 blocks into epoch 2, however far behind its latest the
+        // devnet keeps finality.
+        let real: reqwest::Url = format!("http://127.0.0.1:{port}").parse().unwrap();
+        let p = crate::rpc::ProviderBuilder::new().connect_http(real.clone());
+        let length = d.blocks_per_epoch();
+        let latest = p.get_block_number().await.unwrap();
+        let finalized = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await.unwrap().unwrap().header.number;
+        let _: serde_json::Value = p.raw_request("anvil_mine".into(), (alloy::primitives::U256::from(2 * length + 10 + (latest - finalized) - latest),)).await.unwrap();
+        let finalized = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await.unwrap().unwrap().header.number;
+        assert_eq!(finalized, 2 * length + 10, "the second's own head is 10 blocks into epoch 2");
+
+        // The second RPC is the devnet; the node's own RPC is the lying proxy.
+        let behind = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(150));
+        let first = crate::testchain::lying_rpc(real.clone(), behind.clone(), Default::default()).await;
+        let _proxy = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+        store::save_settings(&store::Settings { check_rpc: Some(real.to_string()), ..store::load_settings() }).unwrap();
+        let peer = PeerId::random();
+
+        let why = release(&n, peer, &cid, &current).await.expect_err("150 blocks back: no head the second stands behind");
+        assert!(why.contains("second RPC stands behind"), "{why}");
+        assert!(crate::rpc::halted().is_none(), "a stale first is no contradiction");
+
+        behind.store(20, std::sync::atomic::Ordering::SeqCst);
+        let why = release(&n, peer, &cid, &old).await.expect_err("a voucher two epochs old at the second's head");
+        assert!(why.contains("epoch is over"), "{why}");
+        assert_eq!(chain::epoch_floor().unwrap(), 2, "the floor is the later head's epoch");
+        let served = release(&n, peer, &cid, &current).await.expect("a voucher of the last epoch is still served");
+        assert_eq!(recipe::content_id(&served), cid);
         drop(n);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -2506,7 +2733,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "id": "route-items", "site": "shop.localtest.me", "what": "Search items", "method": "GET", "path": "/api/items",
             "root": format!("http://shop.localtest.me:{port}/?q=lamps"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
-            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://shop.localtest.me:{port}/api/items?q={{q}}"),
                 "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
                 "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" },
@@ -2526,134 +2753,6 @@ mod tests {
 
     fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-    }
-
-    /// Earnings show where they came from, exactly (the owner, 1 Nov 2026). Node x lists a route and verifies y's
-    /// route, and v verifies y's route too, with twice x's stake; p's agent pays both routes. Then x's earnings read:
-    /// from its routes, 55% of every line on its entry (nobody stakes there, so no pool takes part of it); from
-    /// verifying, what it collected from y's route pool, its stake's share of it. Each role's vesting, withdrawable, withdrawn and withheld add up to what it earned, and the roles to
-    /// the wallet's own totals. With UNBROWSE_HOLD_FOR_WINDOW set to a folder, x's owner API stays up for a few
-    /// minutes (UNBROWSE_HOLD_SECS) afterwards with that folder as its home's stand-in (`owner.token`, `settings.json`), so a window can look.
-    /// `cargo test -p unbrowse-node-app earnings_show -- --ignored --nocapture`
-    #[test]
-    #[ignore = "needs Anvil"]
-    fn earnings_show_routes_and_verifying_apart() {
-        let _one = crate::testchain::one_at_a_time_blocking();
-        let scratch = std::env::temp_dir().join(format!("unbrowse-earnings-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&scratch);
-        std::fs::create_dir_all(&scratch).unwrap();
-        std::env::set_var("UNBROWSE_NETWORK_DIR", scratch.join("network"));
-        std::env::set_var("UNBROWSE_DEVNET_PORT", free_port().to_string());
-        std::env::set_var("UNBROWSE_DEVNET_FORK", "none");
-        let door = free_port();
-        let x = Peer::new(&scratch, "x", door);
-        x.on(|n| async move { n.chain.start().await.expect("chain") });
-        let (y, v, p) = (Peer::new(&scratch, "y", 1), Peer::new(&scratch, "v", 2), Peer::new(&scratch, "p", 3));
-        for peer in [&y, &v, &p] {
-            share_devnet(&x.home, &peer.home);
-            peer.on(|n| async move { n.chain.start().await.expect("the same chain") });
-        }
-        for (peer, route) in [(&x, "route-x"), (&y, "route-y")] {
-            peer.on(move |n| async move {
-                let keys = n.keys.as_ref();
-                chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
-                chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
-                chain::list_entry(&n.chain, keys, route, "shop.example", "Search items").await.unwrap();
-            });
-        }
-        let (ex, ey) = (chain::test_entry("route-x"), chain::test_entry("route-y"));
-        let ry = x.on(move |n| async move { chain::entry_route(&n.chain, ey).await.unwrap() });
-        let listing_y = y.on(|n| async move { crate::listing::load_book(&n.chain).listings[0].listing.clone() });
-        // x and v stake on y's route, a top-up that is their bond, and check it with a paid line of their own.
-        let (agent_x, agent_v, agent_p) = (x.caller(), v.caller(), p.caller());
-        for (peer, agent) in [(&x, agent_x.clone()), (&v, agent_v.clone())] {
-            let l = listing_y.clone();
-            peer.on(move |n| async move {
-                let keys = n.keys.as_ref();
-                chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
-                chain::stake_route(&n.chain, keys, &format!("{ry:#x}"), 50_000.0).await.unwrap();
-                let epoch = chain::current_epoch(&n.chain).await.unwrap();
-                chain::add_network_receipt(agent.index, epoch, ey, None, 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
-                chain::check_lines(&n.chain, keys, agent.index, epoch, ey, &l).await.unwrap().expect("a check");
-            });
-        }
-        // v stakes 50,000 more of its own on y's route, a second top-up. It counts from the next epoch close, which the day
-        // below passes.
-        v.on(move |n| async move { chain::stake_route(&n.chain, n.keys.as_ref(), &format!("{ry:#x}"), 50_000.0).await.unwrap() });
-        x.on(|n| async move { chain::advance_day(&n.chain).await.unwrap() });
-
-        // p's agent pays x's route three times and y's route four times, and claims.
-        let pay = 0.01;
-        let lines_x = 3u64;
-        p.on(move |n| async move {
-            let keys = n.keys.as_ref();
-            let epoch = chain::current_epoch(&n.chain).await.unwrap();
-            for (entry, k) in [(ex, lines_x), (ey, 4)] {
-                for _ in 0..k {
-                    chain::add_network_receipt(agent_p.index, epoch, entry, None, pay, true, 0.0, 100.0, 1_000.0).unwrap();
-                }
-            }
-            chain::claim(&n.chain, keys, agent_p.index, epoch, chain::ClaimWhen::Now).await.unwrap().expect("claimed");
-        });
-        let rk = format!("{ry:#x}");
-        v.on(move |n| async move { chain::collect_pool(&n.chain, n.keys.as_ref(), &rk).await.unwrap() });
-        let (before, txs, earned) = x.on(move |n| async move {
-            let keys = n.keys.as_ref();
-            let me = chain::owner_address(keys).unwrap();
-            let before = crate::earnings::of(&n.chain, me).await.unwrap();
-            let txs = crate::earnings::collect_all(&n.chain, keys).await.unwrap();
-            (before, txs, crate::earnings::of(&n.chain, me).await.unwrap())
-        });
-        assert!(before.verifying.uncollected > 0.0, "to collect: {before:?}");
-        assert_eq!(before.verifying.earned, 0.0, "nothing collected yet");
-        assert_eq!(txs.len(), 1, "one tap collects the route's pool");
-        assert!((earned.verifying.earned - before.verifying.uncollected).abs() < 1e-12, "what was to collect is what was collected");
-        // y's route: four lines of 0.01 put 30% of their 55% in the pool, shared by x's 50,000 and v's 100,000 of stake,
-        // all of it each wallet's own (spec §89). y lists, so half of each claim of its is withheld and staked on
-        // its route (R6.9): those few thousandths of a UNB count beside the 150,000 too, which is why the split is within
-        // a millionth, not exact.
-        let pool = 4.0 * 0.0055 * 0.3;
-        let near = |got: f64, want: f64| (got - want).abs() <= want * 1e-6 && got <= want;
-        assert!(near(earned.verifying.earned, pool / 3.0), "verifying {}", earned.verifying.earned);
-        println!("x's earnings: {}", serde_json::to_string_pretty(&earned).unwrap());
-
-        // From its routes: 55% of each line, in whole units, with no pool on its route.
-        let units = x.on(|n| async move { n.chain.deployed().unwrap().fee_units(0.01) });
-        let each = units * alloy::primitives::U256::from(55u8) / alloy::primitives::U256::from(100u8);
-        let want = x.on(move |n| async move { n.chain.deployed().unwrap().usdc_f(each * alloy::primitives::U256::from(lines_x)) });
-        assert!((earned.routes.earned - want).abs() < 1e-12, "routes {} want {want}", earned.routes.earned);
-        assert!(earned.verifying.earned > 0.0, "x collected y's pool");
-        assert_eq!(earned.serving.earned, 0.0, "x served nothing");
-        for (name, l) in [("routes", &earned.routes), ("verifying", &earned.verifying)] {
-            let parts = l.vesting + l.withdrawable + l.withdrawn + l.to_bond;
-            assert!((parts - l.earned).abs() < 1e-12, "{name}: {parts} of {}", l.earned);
-            assert_eq!(l.uncollected, 0.0, "{name}: all collected");
-        }
-        let roles = [&earned.routes, &earned.serving, &earned.verifying];
-        let vesting: f64 = roles.iter().map(|l| l.vesting).sum();
-        assert!((vesting - earned.vesting).abs() < 1e-12, "the roles' vesting {vesting} is the wallet's {}", earned.vesting);
-        let withdrawable: f64 = roles.iter().map(|l| l.withdrawable).sum();
-        assert!((withdrawable - earned.withdrawable).abs() < 1e-12);
-
-        if let Ok(dir) = std::env::var("UNBROWSE_HOLD_FOR_WINDOW") {
-            let dir = PathBuf::from(dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("owner.token"), "owner").unwrap();
-            let mut s = x.on(|_| async move { store::load_settings() });
-            s.api_port = door;
-            std::fs::write(dir.join("settings.json"), serde_json::to_string(&s).unwrap()).unwrap();
-            x.on(|n| async move {
-                crate::testchain::sign_in(&n);
-                // A node the window opens on is one that has run before: its key wasn't made this run.
-                let me = crate::identity(&n).unwrap().address;
-                *n.identity.writing() = Some(Ok(crate::IdentityView { address: me, created: false }));
-                tokio::spawn(async move { crate::api::serve(n, door, "owner".into()).await });
-            });
-            let secs = std::env::var("UNBROWSE_HOLD_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
-            println!("x's owner API is on 127.0.0.1:{door} for {secs} seconds");
-            std::thread::sleep(std::time::Duration::from_secs(secs));
-        }
-        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// A route this node learned itself is free to its own agents, listed or not (R3.12, R3.34): the node lists it,
@@ -2730,6 +2829,8 @@ mod tests {
             p.on(|n| async move { n.chain.start().await.expect("the same chain") });
         }
         d.settings(|s| s.light = true);
+        // b's owner serves the routes it keeps, so b seeds the body it pays for (`peers::announces_kept`).
+        b.settings(|s| s.serve_kept = true);
         // The callers' owners let the node pay up to a's fee for one fetch; b's owner starts below it.
         for p in [&c, &d] {
             p.settings(|s| s.max_fetch_usdc = 0.5);
@@ -2749,11 +2850,13 @@ mod tests {
         run_as_own_in_tests(&cid);
         a.on(move |n| async move {
             let keys = n.keys.as_ref();
-            // The faucet's USDC and UNB; nothing is bonded up front (spec §85: the bond starts at zero).
+            // The faucet's USDC and UNB; there is no bond to post.
             chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
             chain::set_fee(&n.chain, keys, 0.5, None).await.unwrap();
             // Learned after its owner signed in, and the owner shown what it shares.
-            crate::testchain::sign_in(&n);
+            // The owner's wallet is the node's own key here, so the node lists and is paid under its own identity and
+            // signs its listing itself (a wallet apart from the node signs each listing: `owner_nodes` tests that).
+            crate::testchain::sign_in_as(&n, &chain::owner_signer(keys).unwrap());
             crate::autolist::previewed();
             store::save_route(&store::Route { local: Some(false), ..route }).unwrap();
             assert_eq!(crate::autolist::tick(&n).await, ["route-items"], "a lists its route by itself");
@@ -2925,8 +3028,7 @@ mod tests {
         assert_eq!(set_aside, (1, true));
         let lines = c.receipts(epoch);
         assert_eq!(lines.len(), 1);
-        // A failed line carries its fee and names no server: the free-failure cap decides at the claim whether it is
-        // charged (R4.21), and it pays no one either way.
+        // A failed line carries its fee in the voucher and names no server: it is never charged and pays no one.
         assert!(!lines[0].passed && (lines[0].amount - 0.5).abs() < 1e-9 && lines[0].holders == Some(vec![]), "{:?}", lines[0]);
         assert!(!c.home.join("bodies").exists() || std::fs::read_dir(c.home.join("bodies")).unwrap().next().is_none(), "the changed body is never kept");
         assert_eq!(shop.seen.locked().len(), 4, "nothing reached the shop");

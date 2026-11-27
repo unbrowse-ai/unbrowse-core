@@ -154,7 +154,7 @@ pub async fn backstop_overdue(chain: &Chain, payer: Address) -> Result<Option<(S
     let (at, length) = (chain_block(chain).await?, d.blocks_per_epoch());
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
-    // Passed lines only: a failed one within the cap is never claimable, and one past it is the payee's to charge.
+    // Passed lines only: a failed one is never charged, so no backstop owes it.
     for o in owed.iter().filter(|o| o.passed && backstop_due(o.epoch, at.saturating_sub(backstop_grace(length)), length)) {
         let key = spent_key(&o.voucher(), line_leaf(&o.line()));
         if !s.spentLine(key).call().await.map_err(|e| e.to_string())? {
@@ -164,16 +164,18 @@ pub async fn backstop_overdue(chain: &Chain, payer: Address) -> Result<Option<(S
     Ok(None)
 }
 
-/// Whether the line with spent key `key` has been paid.
-pub async fn line_spent(chain: &Chain, key: FixedBytes<32>) -> Result<bool, String> {
+/// Whether line `key` is spent, read with a witness at the final block (`spent_at`): `None` when none stood
+/// behind the reading. What lifts a payer's refusal early (R8-CHAIN-3).
+pub async fn line_spent_witnessed(chain: &Chain, key: FixedBytes<32>, head: &crate::rpc::Head) -> Result<Option<bool>, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    LeanSettlement::new(d.settlement, &p).spentLine(key).call().await.map_err(|e| e.to_string())
+    spent_at(head, &p, d.settlement, key).await
 }
 
 /// One stream of a payer's (its agent and voucher epoch) that this server holds lines of, as far as the payer's
-/// deposit must cover it: the highest total any voucher of it this server holds signed, what the chain has paid of the
-/// stream, and what this server is owed in it.
+/// deposit must cover it: the highest total any voucher of it this server holds signed (its passed lines', as
+/// `voucher_over` makes it: a failed line draws nothing), what the chain has paid of the stream, and what this server
+/// is owed in it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Exposure {
     pub cumulative: U256,
@@ -217,7 +219,7 @@ pub fn claim_early(spendable: U256, streams: &[Exposure]) -> bool {
 
 /// `payer`'s streams still claimable in epoch `now` among the lines this server holds (`held`), and `also` though it
 /// holds none of it: the highest total each one's vouchers signed, and what it is owed in each. A failed line isn't
-/// counted as owed: within its payer's free-failure cap it pays nobody.
+/// counted as owed: it pays nobody. Its voucher's total still counts, as the passed lines signed before it.
 pub fn streams_of(payer: Address, held: &[PaidLine], also: Option<(Address, u64)>, now: u64) -> Vec<((Address, u64), Exposure)> {
     let mut by: std::collections::BTreeMap<(Address, u64), Exposure> = std::collections::BTreeMap::new();
     if let Some(k) = also {
@@ -234,16 +236,23 @@ pub fn streams_of(payer: Address, held: &[PaidLine], also: Option<(Address, u64)
 }
 
 /// `payer`'s spendable deposit, and its streams among `held` (`streams_of`) with what the chain has paid of each.
-pub async fn exposure(chain: &Chain, payer: Address, held: &[PaidLine], also: Option<(Address, u64)>) -> Result<(U256, Vec<((Address, u64), Exposure)>), String> {
+///
+/// `head` is the operation's followed head (`rpc::Head`), where the agreed values are read.
+pub async fn exposure(chain: &Chain, payer: Address, held: &[PaidLine], also: Option<(Address, u64)>, head: &crate::rpc::Head) -> Result<(U256, Vec<((Address, u64), Exposure)>), String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
     let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
     let mut streams = streams_of(payer, held, also, now);
+    // At the finalized head the node just followed, agreed by the second RPC when one is named (`rpc::call_agreed`),
+    // never at a block the first names alone (R9-CHAIN-1): what is claimed and what is left, and the deposit the less
+    // of that and the head's.
     for ((agent, epoch), x) in streams.iter_mut() {
-        x.claimed = s.claimedOf(payer, *agent, *epoch).call().await.map_err(|e| e.to_string())?;
+        x.claimed = head.call_agreed(&p, d.settlement, &LeanSettlement::claimedOfCall { payer, agent: *agent, epoch_: *epoch }).await?;
     }
-    Ok((s.spendable(payer).call().await.map_err(|e| e.to_string())?, streams))
+    let settled = head.call_agreed(&p, d.settlement, &LeanSettlement::spendableCall { payer }).await?;
+    let head = s.spendable(payer).call().await.map_err(|e| e.to_string())?;
+    Ok((settled.min(head), streams))
 }
 
 pub(super) fn owed_path() -> PathBuf {
@@ -255,9 +264,12 @@ pub fn owed_key(o: &PaidLine) -> (Address, Address, u64, U256) {
     (o.payer, o.agent, o.epoch, o.index)
 }
 
-/// Keeps a line to claim, once. A line not kept yet is kept only if `admit` says so.
+/// Keeps a line to claim, once. A line not kept yet is kept only if `admit` says so: for a served line, that it takes
+/// the note its body's release reserved (`network::reserve_served`). That note was counted against the books' bound,
+/// so a line kept here never adds to it, and one already served is never refused for want of room (R7-CHAIN-1). Under
+/// the ledger's lock, as the reservation was.
 pub fn owe(line: PaidLine, admit: impl FnOnce() -> bool) -> Result<(), String> {
-    let _one = ledger();
+    let _one = ledger()?;
     let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     if all.iter().any(|o| owed_key(o) == owed_key(&line)) {
         return Ok(());
@@ -269,10 +281,152 @@ pub fn owe(line: PaidLine, admit: impl FnOnce() -> bool) -> Result<(), String> {
     store::write_json(&owed_path(), &unbrowse_files::OWED, &all)
 }
 
+fn unwitnessed_path() -> PathBuf {
+    dir().join("unwitnessed.json")
+}
+
+/// The lines this node served that only its one RPC says can't be claimed any more (their window closed, or they were
+/// paid), set aside from `owed.json` so that it stays as small as the open windows: kept, never forgotten, and claimed
+/// or let go once more than one RPC's word can read them (`claim_owed`, R5-CHAIN-1).
+pub fn unwitnessed_owed() -> Result<Vec<PaidLine>, String> {
+    store::read_json_strict(&unwitnessed_path(), &unbrowse_files::UNWITNESSED)
+}
+
+/// The most served lines a node on a chain over the network with one RPC holds, owed and set aside together, before it
+/// takes on no more (`may_take_paid_lines`): lines it can't settle there are never dropped, so the books are bounded by
+/// taking no new ones, not by forgetting old ones (R6-CHAIN-3). Each is a line of about a kilobyte on disk.
+pub const MAX_HELD_LINES: usize = 10_000;
+
+/// What a server says when it takes on no more paid lines (`may_take_paid_lines`).
+pub const LEDGER_FULL: &str = "this node holds as many served lines as it keeps while only its one RPC can read them: it serves no more paid calls until the owner names a second RPC (check_rpc in Settings), which settles the lines it holds";
+
+/// Whether a server may take on another paid line, holding `held` (owed and set aside): always where a witness can
+/// read them (they are then claimed or let go, and the books drain), and below `MAX_HELD_LINES` where none can.
+pub fn ledger_has_room(held: usize, witnessed: bool) -> bool {
+    witnessed || held < MAX_HELD_LINES
+}
+
+/// Asked before a body is released against a payment (`share::release`), so that no line is owed that the books would
+/// then have to drop: an error, and the owner told once, when they are full (`ledger_has_room`).
+///
+/// `witnessed`: whether a witness stood behind a fresh head in this very operation (`witness_epoch` gave an epoch),
+/// never whether one is configured (R9-CHAIN-1).
+pub fn may_take_paid_lines(witnessed: bool) -> Result<(), String> {
+    if witnessed {
+        return Ok(());
+    }
+    if ledger_has_room(held_lines_now()?, false) {
+        return Ok(());
+    }
+    store::tell_once(&unwitnessed_path(), &format!("The node {LEDGER_FULL}."));
+    Err(LEDGER_FULL.into())
+}
+
+/// The ledger's lock, for a change elsewhere that is counted with it (`network::reserve_served_with`).
+pub(crate) fn hold_ledger() -> Result<(std::sync::MutexGuard<'static, ()>, crate::store::FileHeld), String> {
+    ledger()
+}
+
+/// Everything the bound counts now: the served lines owed and set aside, and the notes of bodies released whose lines
+/// haven't come yet (each a reserved place, `network::reserve_served`).
+pub(crate) fn held_lines_now() -> Result<usize, String> {
+    let _one = ledger()?;
+    Ok(held_lines_locked()? + crate::network::served_notes()?)
+}
+
+/// The served lines held, owed and set aside, read with the ledger's lock held by the caller.
+pub(crate) fn held_lines_locked() -> Result<usize, String> {
+    let owed: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
+    Ok(owed.len() + unwitnessed_owed()?.len())
+}
+
+/// Adds `lines` to `into`, each once by its key, in time linear in both (R6-CHAIN-3).
+pub(crate) fn add_once(into: &mut Vec<PaidLine>, lines: impl IntoIterator<Item = PaidLine>) {
+    let mut have: std::collections::HashSet<_> = into.iter().map(owed_key).collect();
+    for l in lines {
+        if have.insert(owed_key(&l)) {
+            into.push(l);
+        }
+    }
+}
+
+/// Moves `lines` from `owed.json` to the lines set aside unwitnessed (`unwitnessed_owed`), once each.
+fn set_aside_owed(lines: &[PaidLine]) -> Result<(), String> {
+    let _one = ledger()?;
+    let mut aside = unwitnessed_owed()?;
+    add_once(&mut aside, lines.iter().cloned());
+    store::write_json(&unwitnessed_path(), &unbrowse_files::UNWITNESSED, &aside)?;
+    let keys: std::collections::HashSet<_> = lines.iter().map(owed_key).collect();
+    let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
+    all.retain(|o| !keys.contains(&owed_key(o)));
+    store::write_json(&owed_path(), &unbrowse_files::OWED, &all)
+}
+
+/// Puts every line set aside unwitnessed back among the owed, for a pass that can witness them to claim or let go.
+/// Written to `owed.json` before the set-aside file is emptied, so a stop between the two leaves a line in both (read
+/// once, by its key), never in neither.
+fn bring_back_owed() -> Result<(), String> {
+    let _one = ledger()?;
+    let aside = unwitnessed_owed()?;
+    if aside.is_empty() {
+        return Ok(());
+    }
+    let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
+    add_once(&mut all, aside);
+    store::write_json(&owed_path(), &unbrowse_files::OWED, &all)?;
+    store::write_json(&unwitnessed_path(), &unbrowse_files::UNWITNESSED, &Vec::<PaidLine>::new())
+}
+
+/// Where a line of voucher epoch `epoch` stands for a claim pass: `now` the epoch by the node's one RPC, `seen` the
+/// epoch by more than its word (`epoch_witnessed`, `None` when that can't be read now), `witnessed` whether a witness
+/// can stand behind a reading at all (`rpc::witnessed`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Window {
+    /// In its window by the one RPC: claimed as any line.
+    Open,
+    /// Outside its window by more than one RPC's word (at that epoch): let go.
+    Gone(u64),
+    /// Outside it by the one RPC's word alone, with no witness to ask: set aside, never let go (R5-CHAIN-1).
+    SetAside,
+    /// Outside it by the one RPC, and a witness hasn't read that far yet: looked at again on a later pass.
+    Wait,
+}
+
+pub(crate) fn window_of(epoch: u64, now: u64, seen: Option<u64>, witnessed: bool) -> Window {
+    let outside = |at: u64| at > epoch.saturating_add(1) || epoch > at;
+    if !outside(now) {
+        return Window::Open;
+    }
+    match seen {
+        Some(w) if outside(w) => Window::Gone(w),
+        None if !witnessed => Window::SetAside,
+        _ => Window::Wait,
+    }
+}
+
+/// The failed lines among `all` whose claim window has closed by epoch `now`, by their keys (`owed_key`). A server keeps a
+/// failed line only while its stream can still be claimed: for the counts a later voucher of the stream signs
+/// (`network::contradicts`) and the total its own voucher signed (`streams_of`). No claim sends it, so once its window
+/// closes it holds nothing for anyone.
+pub(crate) fn stale_failures(all: &[PaidLine], now: u64) -> Vec<(Address, Address, u64, U256)> {
+    all.iter().filter(|o| !o.passed && !claimable(o.epoch, now) && o.epoch < now).map(owed_key).collect()
+}
+
+/// Whether the passed lines among `all` are worth a claim now, at a gas price of `price` and a gas share of `share`
+/// (`claim_due`): `usdc` turns a line's units into USDC. A stream is over once its epoch is, judged by its passed lines
+/// only: a failed line is never sent, so an old one doesn't hurry a claim.
+pub(crate) fn owed_due(all: &[PaidLine], now: u64, price: u128, share: f64, usdc: impl Fn(U256) -> f64) -> bool {
+    let passed: Vec<&PaidLine> = all.iter().filter(|o| o.passed).collect();
+    let lines: Vec<_> = passed.iter().map(|o| o.line()).collect();
+    let pays: f64 = passed.iter().map(|o| usdc(o.amount)).sum();
+    claim_due(passed.len(), earners(&lines), pays, price, share, passed.iter().any(|o| o.epoch < now))
+}
+
 /// Lets go of owed lines that were claimed or can't be any more, leaving every other line, kept since or not.
 pub(super) fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), String> {
-    let _one = ledger();
+    let _one = ledger()?;
     let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
+    let gone: std::collections::HashSet<_> = gone.iter().copied().collect();
     all.retain(|o| !gone.contains(&owed_key(o)));
     store::write_json(&owed_path(), &unbrowse_files::OWED, &all)
 }
@@ -290,26 +444,43 @@ pub(super) fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), 
 /// has less to spare than it owes this server is claimed at once, whatever the gas (`claim_early`, issue #181).
 pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: ClaimWhen) -> Result<Option<String>, String> {
     let _claiming = CLAIMING.lock().await;
+    // Lines set aside on one RPC's word come back once a second RPC (or a chain on this machine) can read them.
+    {
+        let d = chain.deployed()?;
+        let p = ProviderBuilder::new().connect_http(url());
+        if epoch_witnessed(&p, &d).await?.is_some() {
+            bring_back_owed()?;
+        }
+    }
     let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     if all.is_empty() {
         return Ok(None);
     }
     let d = chain.deployed()?;
+    let read = ProviderBuilder::new().connect_http(url());
+    let now: u64 = LeanSettlement::new(d.settlement, &read).epoch().call().await.map_err(|e| e.to_string())?;
+    // Failed lines whose window has closed go first, whatever is claimed: no claim ever sends one, so nothing has to be
+    // read spent before it goes.
+    let stale = stale_failures(&all, now);
+    if !stale.is_empty() {
+        forget_owed(&stale)?;
+        all.retain(|o| !stale.contains(&owed_key(o)));
+    }
+    if !all.iter().any(|o| o.passed) {
+        return Ok(None);
+    }
     if let ClaimWhen::Worth(share) = when {
         // The lines this node served are its own to claim (R3.22), as soon as they are worth their gas, or whatever they
         // pay once their window is closing.
-        let read = ProviderBuilder::new().connect_http(url());
-        let now: u64 = LeanSettlement::new(d.settlement, &read).epoch().call().await.map_err(|e| e.to_string())?;
         let price = crate::chain::gas_price(&read).await?;
-        let lines: Vec<_> = all.iter().map(PaidLine::line).collect();
-        let pays: f64 = all.iter().map(|o| d.usdc_f(o.amount)).sum();
-        if !claim_due(all.len(), earners(&lines), pays, price, share, all.iter().any(|o| o.epoch < now)) {
+        if !owed_due(&all, now, price, share, |a| d.usdc_f(a)) {
             // Not worth its gas yet, except the lines of a payer whose deposit has little to spare past what it owes
             // this server: those go now, before lines of its own can be claimed first (issue #181).
             let payers: std::collections::BTreeSet<Address> = all.iter().map(|o| o.payer).collect();
             let mut early = std::collections::BTreeSet::new();
+            let head = follow_head(chain).await?;
             for payer in payers {
-                let (spendable, streams) = exposure(chain, payer, &all, None).await?;
+                let (spendable, streams) = exposure(chain, payer, &all, None, &head).await?;
                 if claim_early(spendable, &streams.iter().map(|(_, s)| *s).collect::<Vec<_>>()) {
                     early.insert(payer);
                 }
@@ -320,8 +491,17 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
             }
         }
     }
+    // Only passed lines are sent: a failed one in its window is kept for its stream's counts and pays nobody.
+    all.retain(|o| o.passed);
     let paid = claim_paid(chain, keys, all, "claiming served calls", true).await?;
-    forget_owed(&paid.gone.iter().copied().chain(paid.claimed.iter().map(owed_key)).collect::<Vec<_>>())?;
+    forget_owed(&paid.gone.iter().chain(&paid.settled).copied().collect::<Vec<_>>())?;
+    if !paid.set_aside.is_empty() {
+        set_aside_owed(&paid.set_aside)?;
+    }
+    let told = paid.unwitnessed + paid.set_aside.len();
+    if told > 0 {
+        tell_unwitnessed(&format!("{told} served call{}", if told == 1 { "" } else { "s" }));
+    }
     if let (None, Some(e)) = (&paid.tx, paid.failed) {
         return Err(e);
     }
@@ -360,11 +540,17 @@ pub async fn claim_for_others(chain: &Chain, keys: &(dyn KeyStore + Sync), lines
 pub struct Paid {
     /// The last transaction sent, if any was.
     pub tx: Option<String>,
-    /// The lines it paid.
+    /// The lines it paid, by the receipts of its claims.
     pub claimed: Vec<PaidLine>,
-    /// The lines no claim can pay any more: already spent (their payer, or someone else, claimed them), or outside
-    /// their window.
+    /// Of those, the ones more than one RPC's word reads spent (`spent_at`): settled, and let go. The others
+    /// (`unwitnessed` of them) are kept owed (R5-CHAIN-1).
+    pub settled: Vec<(Address, Address, u64, U256)>,
+    pub unwitnessed: usize,
+    /// The lines no claim can pay any more, by more than one RPC's word: already spent (their payer, or someone else,
+    /// claimed them), or outside their window.
     pub gone: Vec<(Address, Address, u64, U256)>,
+    /// The lines only the node's one RPC says are outside their window: set aside, not let go (`set_aside_owed`).
+    pub set_aside: Vec<PaidLine>,
     /// The first failure, if one stopped a batch.
     pub failed: Option<String>,
 }
@@ -381,46 +567,44 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     let me = p.default_signer_address();
     let s = LeanSettlement::new(d.settlement, &p);
     let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
-    let (mut todo, mut gone) = (Vec::new(), Vec::new());
-    // Failed lines each voucher may still charge, read the first time one of its failed lines comes up: a failed line
-    // within the payer's free-failure cap pays nobody (R4.20), so it is sent only to show a failure the payer's counts
-    // left out (`network::shows`). The chain answers for a voucher's own stream and counts
-    // (`chargeableFailures`), so the answer is kept by those, not by payer: another key's stream, or a later voucher of
-    // this one, can owe a charge where the first read owed none. Vouchers that between them read more than the payer's
-    // cap leaves are sorted out by the claim, which is tried before it is sent.
-    let mut charge: std::collections::BTreeMap<(Address, Address, u64, u64, u64), U256> = std::collections::BTreeMap::new();
-    let held = all.clone();
+    // The epoch by more than one RPC's word, when it can be read so: a line is let go as past its window only on it.
+    // Whether a witness stands behind the chain now is this reading's result, never configuration (R9-CHAIN-1).
+    // One head for the screening below (`rpc::Head`): one `anchor::advance`, every witnessed reading of it there.
+    let mut head = crate::rpc::Head::follow(&p).await?;
+    let seen_now = epoch_at(&head, &p, &d).await?;
+    let witnessed = seen_now.is_some();
+    let (mut todo, mut gone, mut set_aside) = (Vec::new(), Vec::new(), Vec::new());
     for o in all {
+        // A long pass follows a new head once this one is past its life (`rpc::HEAD_LIFE`).
+        head.renew(&p).await?;
         let (v, l) = (o.voucher(), o.line());
         let key = spent_key(&v, line_leaf(&l));
-        if now > o.epoch.saturating_add(1) || o.epoch > now {
-            // A served line whose window closed unclaimed: its payer skipped its backstop (R3.22), and this server stops
-            // serving it (spec §76.2 item 9).
-            if served && now > o.epoch.saturating_add(1) && l.passed && !s.spentLine(key).call().await.map_err(|e| e.to_string())? {
-                crate::network::refuse(o.payer, "its backstop claim never came: a line it signed went unclaimed past its window", now);
+        match window_of(o.epoch, now, seen_now, witnessed) {
+            Window::Open => {}
+            Window::Gone(w) => {
+                // A served line whose window closed unclaimed: its payer skipped its backstop (R3.22), and this server
+                // stops serving it (spec §76.2 item 9). Both on more than one RPC's word.
+                if served && w > o.epoch.saturating_add(1) && l.passed && spent_at(&head, &p, d.settlement, key).await? == Some(false) {
+                    crate::network::refuse(o.payer, "its backstop claim never came: a line it signed went unclaimed past its window", w);
+                }
+                gone.push(owed_key(&o));
+                continue;
             }
-            gone.push(owed_key(&o));
-            continue;
+            Window::SetAside => {
+                set_aside.push(o);
+                continue;
+            }
+            Window::Wait => continue,
         }
         if !l.passed {
-            let stream = (o.payer, o.agent, o.epoch, o.lines, o.passed_lines);
-            let left = match charge.get(&stream) {
-                Some(n) => *n,
-                None => chargeable_failures(&p, d.settlement, &v).await?,
-            };
-            if left.is_zero() {
-                charge.insert(stream, left);
-                // Within the cap it pays nobody; it goes only to show a failure the payer's counts left out.
-                if !crate::network::shows(&o, &held) {
-                    continue;
-                }
-            } else {
-                charge.insert(stream, left - U256::from(1u64));
-            }
+            // A failed line pays nobody and is never charged (`decide.failed-fetch-always-free`): it is held only for
+            // the counts its stream signs (`network::contradicts`), never sent, and let go once its window closes.
+            continue;
         }
         if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
-            // Let go of once the claim that spent it is final; until then it is kept, and not sent again.
-            if s.spentLine(key).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
+            // Let go of once the claim that spent it is final, by more than one RPC's word; until then it is kept, and
+            // not sent again. On the one RPC's word alone it stays owed, and is claimed on any pass that reads it unspent.
+            if spent_at(&head, &p, d.settlement, key).await? == Some(true) {
                 gone.push(owed_key(&o));
             }
             continue;
@@ -475,46 +659,17 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
             }
         }
     }
-    Ok(Paid { tx, claimed, gone, failed })
-}
-
-/// Withdraws every earning that has vested (§33: earnings vest before they can be drawn), paying it out in USDC.
-/// Earnings still vesting stay in the contract, where a fraud proof can still claw them back.
-/// Withdraws vested earnings, and with `to` (the owner's linked wallet) sends them on there in the same write: earnings
-/// never wait at the node's address (`rpc::batch`: one transaction where the chain can make one).
-pub async fn withdraw_vested_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Option<Address>) -> Result<Option<String>, String> {
-    let d = chain.deployed()?;
-    let me = owner_signer(keys)?.address();
-    let p = as_signer(owner_signer(keys)?).await?;
-    let s = LeanSettlement::new(d.settlement, &p);
-    let vested = s.vestedOf(me).call().await.map_err(|e| e.to_string())?;
-    if vested.is_zero() {
-        return Ok(None);
-    }
-    let tx = paid_out(&p, &d, Bytes::from(alloy::sol_types::SolCall::abi_encode(&LeanSettlement::withdrawVestedCall {})), vested, to, "withdrawing vested earnings").await?;
-    // Kept from `top_up` until it is sent on (`send_usdc`). The payout went either way, so a book that can't be written
-    // is said and fails nothing.
-    if to.is_none() {
-        if let Err(e) = note_paid_out(vested, U256::ZERO) {
-            eprintln!("withdraw: couldn't note what stays at the node's address: {e}");
+    // A claim's receipt is the one RPC's word: a line it paid is settled once more than that reads it spent.
+    let mut settled = Vec::new();
+    // A head followed after the claims went (their blocks are past the one above), once for all of them.
+    let after = if claimed.is_empty() { crate::rpc::Head::default() } else { crate::rpc::Head::follow(&p).await? };
+    for o in &claimed {
+        if spent_at(&after, &p, d.settlement, spent_key(&o.voucher(), line_leaf(&o.line()))).await? == Some(true) {
+            settled.push(owed_key(o));
         }
     }
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: "Node".into(),
-        site: "Settlement".into(),
-        what: if to.is_some() { "Withdrew vested earnings to your wallet".into() } else { "Withdrew vested earnings".into() },
-        kind: "claim".into(),
-        result: "done".into(),
-        ms: None,
-        unb: Some(d.usdc_f(vested)),
-        tx: Some(tx.clone()),
-        note: Some(match to {
-            Some(w) => format!("Paid in USDC from earnings that cleared the §33 vesting window, to {w:#x}"),
-            None => "Paid in USDC from earnings that cleared the §33 vesting window".into(),
-        }),
-    });
-    Ok(Some(tx))
+    let unwitnessed = claimed.len() - settled.len();
+    Ok(Paid { tx, claimed, settled, unwitnessed, gone, set_aside, failed })
 }
 
 /// Settlement's payout `call` to the node's address, and with `to`, `amount` of it sent on to `to` in the same batch.
@@ -539,10 +694,18 @@ pub(super) async fn paid_out(
 }
 
 /// What a payer's lines can still be drawn on for: its deposit less any withdrawal it has asked for.
+/// What `payer` can still spend from its deposit: the less of what the head and the final block say, so a line is
+/// signed, or a body released, only against a deposit a reorg or a lagging RPC can't take back.
 pub async fn spendable(chain: &Chain, payer: Address) -> Result<U256, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    LeanSettlement::new(d.settlement, &p).spendable(payer).call().await.map_err(|e| e.to_string())
+    let s = LeanSettlement::new(d.settlement, &p);
+    let head = s.spendable(payer).call().await.map_err(|e| e.to_string())?;
+    // At the final block, and the same block of the owner's second RPC when there is one.
+    let call = s.spendable(payer);
+    let settled = crate::rpc::read_agreed(&p, d.settlement, call.calldata().clone()).await?;
+    let settled = <LeanSettlement::spendableCall as alloy::sol_types::SolCall>::abi_decode_returns(&settled).map_err(|e| e.to_string())?;
+    Ok(head.min(settled))
 }
 
 /// The same, in whole USDC.

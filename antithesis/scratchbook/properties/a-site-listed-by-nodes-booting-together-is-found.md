@@ -1,5 +1,5 @@
 ---
-sut_path: /private/tmp/claude-501/-Users-lewistham-unbrowse/5b85a6cb-e9d4-4f8a-9232-a6da19ecd1b4/scratchpad/harness
+sut_path: <checkout>/harness
 commit: e96f00c1e97085c40dd1455335a4d75bd7fb5c09
 updated: 2026-10-30
 ---

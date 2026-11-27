@@ -1,5 +1,7 @@
 # settlement-usdc-equals-its-liabilities
 
+**Now (route coins, 11 November 2026):** `usdc.balanceOf(S) == Σ account.balance + Σ escrow[domainHash] + burnBuffer + heldRoute`, as `invariant_settlementUsdcEqualsItsLiabilities` has it; nothing vests. Beside it the workload checks `the-fetch-holds-exactly-what-it-owes` (`CoinFetch`'s USDC equals its `accounted`). What follows is the record of the vesting-era property.
+
 **Focus:** 1 Data Integrity. **Confidence:** high. **Status:** confirmed defect (probe). Same root cause as `settlement-unb-covers-every-bond`, the other token's side.
 
 ## Property

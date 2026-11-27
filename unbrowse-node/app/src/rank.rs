@@ -3,6 +3,7 @@
 //! for more, a word in a long description for less, and a word only an answer's field holds counts half: it finds the
 //! route without putting it ahead of one that says the word.
 
+pub mod coin;
 pub mod reputation;
 
 use std::collections::{BTreeSet, HashMap};

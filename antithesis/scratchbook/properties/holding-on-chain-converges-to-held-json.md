@@ -1,5 +1,7 @@
 # holding-on-chain-converges-to-held-json
 
+**Retired (route coins, 11 November 2026):** holding is no longer written to the chain (`RouteStakes.holdRoute` went with route stakes); `held.json` is the whole record, so there is nothing on chain for it to converge to. `eventually_network_recovers.py` no longer checks it. What follows is the record of the earlier property.
+
 **Focus:** 3 Failure Recovery, 2 Concurrency. **Confidence:** high. **Status:** confirmed defect. The release-failure path was shown by a scratch probe. The crash path is confirmed by code reading of node and contract.
 
 ## Property

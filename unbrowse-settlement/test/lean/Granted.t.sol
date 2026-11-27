@@ -2,27 +2,20 @@
 pragma solidity 0.8.28;
 
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
-import {RouteStakes} from "../../src/lean/RouteStakes.sol";
-import {FraudCourt} from "../../src/lean/FraudCourt.sol";
 import {Listings} from "../../src/lean/Listings.sol";
-import {ListingsBase} from "./Listings.t.sol";
+import {ListingsBase, RotatingAccount} from "./Listings.t.sol";
 
 /// Issue #184, as the owner decided it (R1.20): a key a wallet granted spends within its cap and signs nothing else, no
-/// listing and no evidence. Spec §76.2 items 2 and 7: a line paid from a wallet's deposit is the wallet's check whichever
-/// key signed it, and a skill whose body calls a website is fraud.
+/// listing. Spec §76.2 item 2: a line paid from a wallet's deposit is the wallet's check whichever key signed it
+/// (`coin.check`, recorded by `CoinStakes.noteLine`). Every listing names its site (`skills.none`).
 contract GrantedKeysTest is ListingsBase {
     /// A key Alice's wallet granted, as a node of hers holds one.
     uint256 constant NODE_PK = 0x90DE;
     address node;
-    RouteStakes st;
-    FraudCourt court;
-    address reporter = makeAddr("reporter");
 
     function setUp() public override {
         super.setUp();
         node = vm.addr(NODE_PK);
-        st = s.stakes();
-        court = st.court();
         vm.prank(alice);
         s.authorizeAgent(node, 1 ether, uint64(vm.getBlockNumber() + 30 * EPOCH));
     }
@@ -43,156 +36,90 @@ contract GrantedKeysTest is ListingsBase {
         ls.showAndClaim(_one(x), new bytes[](1), b.vs, b.sigs, b.lines, b.proofs);
     }
 
-    // ── issue #184: a payment key signs no listing and no evidence
+    // ── issue #184: a payment key signs no listing
 
     /// A listing signed by a key the wallet granted, live, is refused, as is one by a key it never granted: only the
-    /// wallet's own key speaks for its identity.
+    /// wallet's own key speaks for its identity. A granted key that has signed a voucher of the wallet's that was claimed
+    /// is the wallet's party (`linked`, one controller), and still signs no listing.
     function test_aPaymentKeySignsNoListing() public {
         _refused(_postBy(NODE_PK, "sha256:by-a-node", SITE));
         _refused(_postBy(0xBAD, "sha256:stranger", SITE));
         (address c,,,) = s.entry(_id("sha256:by-a-node"));
         assertEq(c, address(0), "nothing is credited");
+
+        // The node key pays a line from Alice's deposit, on an entry of the copier's: it is now linked to her.
+        bytes32 other = _listAs(COPIER_PK, "other-route", SITE, "sha256:copiers-body");
+        usdc.faucet(alice, 10 ether);
+        vm.startPrank(alice);
+        usdc.approve(address(s), type(uint256).max);
+        s.deposit(10 ether);
+        vm.stopPrank();
+        LeanSettlement.Line[] memory l = new LeanSettlement.Line[](1);
+        l[0] = LeanSettlement.Line(0, other, 0.5 ether, true, new address[](0), 0);
+        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
+        vs[0] = LeanSettlement.Voucher(alice, node, s.epoch(), 0.5 ether, 1, 1, s.lineLeaf(l[0]));
+        bytes[] memory sigs = new bytes[](1);
+        sigs[0] = _sig(NODE_PK, s.voucherDigest(vs[0]));
+        s.claimBatch(vs, sigs, l, new bytes32[][](1));
+        assertTrue(s.linked(alice, node), "the node key is Alice's party");
+        assertEq(s.controllerOf(node), s.controllerOf(alice), "one controller");
+        _refused(_postBy(NODE_PK, "sha256:by-a-linked-node", SITE));
     }
 
-    /// Whoever steals the node's key can spend its cap and no more. Two bodies it signs under one version are no proof
-    /// against the wallet: the bond stands, and nobody collects the reporter's quarter of it.
-    function test_aStolenPaymentKeyCantForfeitTheBond() public {
-        _claimWith(_one(_postBy(ALICE_PK, CONTENT, SITE)), _id(CONTENT), 10 ether);
-        (uint256 before,,,,) = s.bondOf(alice);
-        assertGt(before, 0);
-        Listings.Listing memory a = _listing(alice, CONTENT);
-        Listings.Listing memory b = _listing(alice, "sha256:another-body");
-        bytes memory sa = _sig(NODE_PK, ls.digest(a));
-        bytes memory sb = _sig(NODE_PK, ls.digest(b));
-        vm.prank(reporter);
-        vm.expectRevert(FraudCourt.BadSignature.selector);
-        court.reveal(a, sa, b, sb);
-        (uint256 after_,,,,) = s.bondOf(alice);
-        assertEq(after_, before, "the bond stands");
-        assertEq(st.frauds(alice), 0, "not convicted");
+    /// A smart account's grant is no different: a key the account granted signs no listing for it, and the account's
+    /// owner key, answering by ERC-1271, does.
+    function test_aKeyASmartAccountGrantedSignsNoListing() public {
+        RotatingAccount w = new RotatingAccount(alice);
+        vm.prank(address(w));
+        s.authorizeAgent(node, 1 ether, 0);
+        Listings.Listing[] memory one = new Listings.Listing[](1);
+        one[0] = _listing(address(w), "sha256:the-accounts-body");
+        uint256[] memory pks = new uint256[](1);
+        pks[0] = NODE_PK;
+        _refused(_post(one, pks)[0]);
+        pks[0] = ALICE_PK;
+        ls.show(_post(one, pks));
+        (address c,,,) = s.entry(_id("sha256:the-accounts-body"));
+        assertEq(c, address(w));
     }
 
-    /// The same two listings signed by the wallet itself are fraud, as ever (R6.15).
-    function test_anEquivocationTheWalletSignedConvictsIt() public {
-        _claimWith(_one(_postBy(ALICE_PK, CONTENT, SITE)), _id(CONTENT), 10 ether);
-        Listings.Listing memory a = _listing(alice, CONTENT);
-        Listings.Listing memory b = _listing(alice, "sha256:another-body");
-        court.reveal(a, _sig(ALICE_PK, ls.digest(a)), b, _sig(ALICE_PK, ls.digest(b)));
-        assertEq(st.frauds(alice), 1, "convicted");
+    // ── skills.none: every listing names its site
+
+    /// A listing that names no site lists no route, and the chain lists nothing else (`skills.none`): refused
+    /// (`NoSite`), whoever signed it, and nothing is credited.
+    function test_aListingNamingNoSiteIsRefused() public {
+        Listings.Shown memory x = _postBy(ALICE_PK, "sha256:a-skill", "");
+        Batch memory b = _batch(_id("sha256:a-skill"), 1 ether);
+        vm.expectRevert(Listings.NoSite.selector);
+        ls.showAndClaim(_one(x), new bytes[](1), b.vs, b.sigs, b.lines, b.proofs);
+        vm.expectRevert(Listings.NoSite.selector);
+        ls.show(_one(x));
+        (address c,,,) = s.entry(_id("sha256:a-skill"));
+        assertEq(c, address(0), "nothing is credited");
+        // Naming its site, the same body lists.
+        ls.show(_one(_postBy(ALICE_PK, "sha256:a-skill", SITE)));
+        (c,,,) = s.entry(_id("sha256:a-skill"));
+        assertEq(c, alice);
     }
 
     // ── item 2: a line paid from the wallet's deposit is the wallet's check
 
-    /// The payer's wallet stakes; a line its granted key signed, paid from its deposit, is its check, sent by anyone
-    /// (a node with no key of the wallet's own). No staker signature is needed: nothing links it to another staker.
+    /// A line the payer's granted key signed, paid from the payer's deposit and served by the entry's contributor, is
+    /// the payer's check (`CoinStakes.noteLine`, `coin.check`), sent by anyone (a node with no key of the wallet's own).
+    /// No staker signature is needed: it checks the wallet that paid, never the key that signed.
     function test_aLinePaidFromTheWalletsDepositIsItsCheck() public {
         _claimWith(_one(_postOne(ALICE_PK, CONTENT)), _id(CONTENT), 1 ether);
-        bytes32 route = ls.routeKeyOf("a1b2c3");
-        unb.faucet(payer, 10 ether);
-        vm.startPrank(payer);
-        unb.approve(address(s), type(uint256).max);
-        st.stakeOn(route, 5 ether);
-        vm.stopPrank();
-        Batch memory bt = _batch(_id(CONTENT), 1 ether);
-        Listings.Listing memory l = _listing(alice, CONTENT);
-        bytes memory lsig = _sig(ALICE_PK, ls.digest(l));
+        bytes32 id = _id(CONTENT);
+        assertFalse(coinStakes.checked(id, payer), "a line nobody else served checks nothing");
+        Batch memory bt = _batchServed(id, 1 ether, alice);
         address someNode = makeAddr("a node of the payer's wallet");
         vm.prank(someNode);
-        court.check(bt.vs[0], bt.sigs[0], bt.lines[0], bt.proofs[0], payer, "", l, lsig, TERMS);
-        (uint64 lapse,,,) = st.checkOf(route, payer);
-        assertEq(lapse, s.epoch(), "the wallet's check: stake began counting at this epoch");
-        // Naming another staker still takes the payer itself, with that staker's signature.
-        Batch memory b2 = _batch(_id(CONTENT), 1 ether);
-        vm.prank(someNode);
-        vm.expectRevert(FraudCourt.NotThePayer.selector);
-        court.check(b2.vs[0], b2.sigs[0], b2.lines[0], b2.proofs[0], someNode, "", l, lsig, TERMS);
-    }
-
-    // ── item 7: a skill that calls a website
-
-    string constant SKILL_BODY =
-        '{"endpoint":"https://shop.example/api/items?q={q}","format":"unbrowse.recipe/1","method":"GET","site":"shop.example"}';
-
-    function _skillId() internal pure returns (string memory) {
-        return string.concat("sha256:", vm.toLowercase(_hexOf(sha256(bytes(SKILL_BODY)))));
-    }
-
-    function _hexOf(bytes32 h) internal pure returns (string memory) {
-        string memory s0 = vm.toString(h);
-        return vm.replace(s0, "0x", "");
-    }
-
-    /// Alice lists a body that calls shop.example as a skill (naming no site), and it is paid: the site's share goes to
-    /// her. A proof that the body calls the site forfeits her bond and takes her entries on the route down, so no later
-    /// line of the skill is paid; the reporter that committed first is paid a quarter at the case's close; her backers
-    /// aren't touched. The commitment, the reveal and the penalty are a leak proof's.
-    function test_aSkillThatCallsASiteForfeitsItsAuthorsBond() public {
-        string memory cid = _skillId();
-        bytes32 id = _id(cid);
-        Listings.Shown memory x = _postBy(ALICE_PK, cid, "");
-        _claimWith(_one(x), id, 10 ether);
-        (, bytes32 dh,,) = s.entry(id);
-        assertEq(dh, bytes32(0), "listed as a skill");
-        assertEq(earned(alice), 9 ether, "90% to the author, nothing to the site");
-        // A backer staked on the route of the skill's listing keeps its stake.
-        bytes32 route = ls.routeKeyOf("a1b2c3");
-        unb.faucet(payer, 10 ether);
-        vm.startPrank(payer);
-        unb.approve(address(s), type(uint256).max);
-        st.stakeOn(route, 5 ether);
-        vm.stopPrank();
-        (uint256 bond,,,,) = s.bondOf(alice);
-        bytes memory body = bytes(SKILL_BODY);
-        bytes32 key = court.skillOf(sha256(body));
-        vm.prank(reporter);
-        court.commit(court.commitment(key, reporter, court.skillEvidenceOf(1)));
-        vm.prank(reporter);
-        vm.expectRevert(FraudCourt.TooEarly.selector);
-        court.revealSkill(x.listing, x.sig, body, 1);
-        vm.roll(vm.getBlockNumber() + EPOCH);
-        // The locator must point at a request's address; the body must be the one the listing's content id names; the
-        // listing must be the author's.
-        vm.prank(reporter);
-        vm.expectRevert(FraudCourt.NotConflicting.selector);
-        court.revealSkill(x.listing, x.sig, body, 0);
-        vm.prank(reporter);
-        vm.expectRevert(FraudCourt.NotThisEntry.selector);
-        court.revealSkill(x.listing, x.sig, bytes.concat(body, " "), 1);
-        bytes memory stranger = _sig(0xBAD, ls.digest(x.listing));
-        vm.prank(reporter);
-        vm.expectRevert(FraudCourt.BadSignature.selector);
-        court.revealSkill(x.listing, stranger, body, 1);
-        vm.prank(reporter);
-        court.revealSkill(x.listing, x.sig, body, 1);
-        (, uint256 filled,,,) = s.bondOf(alice);
-        assertEq(filled, 0, "the author's bond is forfeited");
-        assertTrue(st.takenDown(keccak256(abi.encode(alice, route))), "her entries on the route are taken down");
-        (uint256 staked,,) = st.stakeOf(route, payer);
-        assertEq(staked, 5 ether, "backers are spared");
-        assertFalse(st.marked(payer));
-        // No later line of the skill is paid, and its payer is charged nothing.
-        (uint256 balance,,) = s.account(payer);
-        Batch memory b = _batch(id, 1 ether);
-        vm.expectRevert(RouteStakes.TakenDown.selector);
-        s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
-        (uint256 after_,,) = s.account(payer);
-        assertEq(after_, balance, "the payer is charged nothing");
-        // The reporter's quarter is paid at the close.
-        assertEq(unb.balanceOf(reporter), 0);
-        vm.roll(vm.getBlockNumber() + (court.VEST_EPOCHS() + 1) * EPOCH);
-        court.close(key);
-        assertEq(unb.balanceOf(reporter), bond * 2500 / 10_000, "the reporter's quarter");
-        vm.prank(reporter);
-        vm.expectRevert(FraudCourt.Closed_.selector);
-        court.revealSkill(x.listing, x.sig, body, 1);
-    }
-
-    /// A route, which names its site, is no skill: the proof doesn't reach it.
-    function test_aRouteIsNoSkill() public {
-        string memory cid = _skillId();
-        Listings.Shown memory x = _postBy(ALICE_PK, cid, SITE);
-        _claimWith(_one(x), _id(cid), 10 ether);
-        vm.expectRevert(FraudCourt.NotThisEntry.selector);
-        court.revealSkill(x.listing, x.sig, bytes(SKILL_BODY), 1);
+        s.claimBatch(bt.vs, bt.sigs, bt.lines, bt.proofs);
+        assertTrue(coinStakes.checked(id, payer), "the wallet's check");
+        assertFalse(coinStakes.checked(id, agent), "not the key's");
+        assertFalse(coinStakes.checked(id, someNode), "nor the sender's");
+        (bool passed, uint64 at) = coinStakes.latestPassed(id, payer);
+        assertTrue(passed);
+        assertEq(at, s.epoch());
     }
 }

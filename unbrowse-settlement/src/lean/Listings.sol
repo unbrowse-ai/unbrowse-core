@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
-import {FraudCourt} from "./FraudCourt.sol";
+import {ListingTerms} from "./ListingTerms.sol";
 import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 
 /// @dev The one call this contract makes of an ERC-8004 IdentityRegistry: who holds an identity now.
@@ -30,10 +31,11 @@ interface IIdentityRegistry {
 ///
 ///         A listing names its contributor by ERC-8004 `agentId`, in decimal; its signer must be that identity's owner
 ///         in the registry now. On a chain with no registry (a plain devnet) the `agentId` is the wallet itself, as
-///         `0x` and forty hex digits. The signature is checked as an EOA's or, for an owner with code, as ERC-1271.
+///         `0x` and forty hex digits. The signature is checked as an EOA's or, for an owner with code, as ERC-1271
+///         (`ListingTerms.signedFor`), and a smart account's is pinned as it is credited (`pinned`).
 ///
-///         A skill is listed the same way (R2.14), naming no site: its entry has no domain hash, and Settlement splits
-///         its lines 90 / 5 / 5 to its author, the platform and the burn (R4.9), with nothing to a site's escrow.
+///         Every listing names the site its route calls (`skills.none`): one that names none is refused (`NoSite`).
+///         Checks are recorded by `CoinStakes.noteLine` on every counting line a claim pays, not here.
 contract Listings {
     /// @notice A listing as the node signs it (`unbrowse-node/app/src/listing.rs`, `SignedListing`): EIP-712 typed data
     ///         under Settlement's own domain, so a listing's signature holds for one deployment on one chain, and is
@@ -72,7 +74,7 @@ contract Listings {
     IIdentityRegistry public immutable identity;
 
     /// @notice Where the listing an entry is credited to sits: the block its root was first posted in, and its leaf's
-    ///         index in that root. A `rootBlock` of zero is none: the entry is unknown, or only `listEntry` made it.
+    ///         index in that root. A `rootBlock` of zero is none: the entry is unknown.
     struct Place {
         uint64 rootBlock;
         uint24 leaf;
@@ -93,6 +95,20 @@ contract Listings {
 
     mapping(bytes32 => Place) private _place;
 
+    /// @notice Whole USDC of paid use, by payers other than the contributor's own party, that opens a content's window
+    ///         (R2.18). The contributor sets its own fee, so a fee is no bar to it: a copier that set a fee of one unit
+    ///         and paid it from a second wallet would start its own clock for nothing (Argus M21). This sum is the
+    ///         protocol's, and a copier paying it to itself through a wallet the chain can't link loses at least the
+    ///         burn's 5% of it, and the site's 30% unless it owns the site. A wallet the chain can't link still opens
+    ///         the window at that price: the original's node contests within `CREDIT_FINAL_EPOCHS` of it.
+    uint256 public constant CREDIT_OPEN_USDC = 5;
+
+    /// @notice Paid use counted towards opening a content's window, in USDC's units, until it opens.
+    mapping(bytes32 => uint256) public paidUse;
+    /// @notice Signatures found valid for their wallet when pinned (`pin`), by `pinKey(wallet, digest, sig)`: a smart
+    ///         account's listing stays its own when it later rotates its key or changes its ERC-1271 logic.
+    mapping(bytes32 => bool) public pinned;
+
     /// @notice A content's credit was recorded, or moved to an earlier listing from `previous`.
     event Credited(
         bytes32 indexed entryId,
@@ -102,6 +118,8 @@ contract Listings {
         uint24 leaf,
         address previous
     );
+    /// @notice `sig` over `digest` was found valid for `wallet` and pinned.
+    event Pinned(address indexed wallet, bytes32 indexed digest);
 
     error BadSignature();
     error BadProof();
@@ -110,6 +128,9 @@ contract Listings {
     error NotEarlier();
     error NotCredited();
     error LengthMismatch();
+    error NoSite();
+    error NotThisEntry();
+    error BadTerms();
 
     constructor(LeanSettlement settlement_, IIdentityRegistry identity_) {
         settlement = settlement_;
@@ -135,23 +156,29 @@ contract Listings {
         _offer(shown, true);
     }
 
-    /// @notice Only Settlement, at the first claim of a line that uses entry `id`: passed, paying at least its
-    ///         contributor's fee and more than nothing, and paid by another payer than the contributor, the rule a line
-    ///         checks a route by (R6.27). A line of nothing, or one a copier pays itself, costs it nothing and starts no
-    ///         clock (external security review round 3, 2026-11-04). Opens the content's window, if nothing has. The fee
-    ///         is the one at the claim, so a line signed before a raise credits nothing (docs/MONEY.md §7, a known gap).
-    function creditPaid(bytes32 id) external {
+    /// @notice Only Settlement, at a claim of a counting line that uses entry `id` (R4.33): passed, paying at least its
+    ///         contributor's fee and more than nothing, and paid by a payer not of the contributor's party
+    ///         (`LeanSettlement.controllerOf`). A line of nothing, or one a contributor pays itself, starts no clock
+    ///         (external security review round 3, 2026-11-04). Such lines add up their `amount`, and the content's window
+    ///         opens, if nothing has opened it, once they reach `CREDIT_OPEN_USDC` whole USDC: a sum the copier doesn't
+    ///         set. Returns whether it is open now, so Settlement stops asking. The fee is the one at the claim, so a
+    ///         line signed before a raise counts nothing (docs/MONEY.md §7, a known gap).
+    function creditPaid(bytes32 id, uint256 amount) external returns (bool) {
         if (msg.sender != address(settlement)) revert NotCredited();
         Place storage p = _place[id];
-        if (p.since == 0) p.since = settlement.epoch() + 1;
+        if (p.since == 0) {
+            uint256 paid = paidUse[id] + amount;
+            paidUse[id] = paid;
+            if (paid < CREDIT_OPEN_USDC * 10 ** IERC20Metadata(address(settlement.usdc())).decimals()) return false;
+            p.since = settlement.epoch() + 1;
+        }
+        return true;
     }
 
     /// @notice A first claim: credits the listings shown, then claims the lines (`LeanSettlement.claimBatch`), in one
-    ///         transaction. Lines on contents already credited need no listing. Each listing shown carries its terms in
-    ///         full (`terms[i]`, the bytes its `terms` hash commits to), so the claim carries the listed price (R6.29): a
-    ///         line on the entry a listing shown is for, paid by another identity at least that price, checks the
-    ///         line's route for its payer (R6.27). Empty terms, or terms that aren't the entry's signed listing's or list
-    ///         no price (`FraudCourt.listedPrice`), check nothing, and the lines are claimed all the same.
+    ///         transaction. Lines on contents already credited need no listing. `terms` has one entry per listing shown,
+    ///         as the node sends it; it is no longer read here: the claim's counting lines are noted for checks by
+    ///         `CoinStakes.noteLine`, and a listing's price is read with `listedPrice`.
     function showAndClaim(
         Shown[] calldata shown,
         bytes[] calldata terms,
@@ -165,15 +192,6 @@ contract Listings {
             _offer(shown[i], false);
         }
         settlement.claimBatch(vs, agentSigs, lines, proofs);
-        // The court reads the listed prices and records the checks (`FraudCourt.showChecks`), from this call's own
-        // arguments: forwarded as they came, for room under the initcode limit of Settlement, which deploys this.
-        (bool ok, bytes memory why) =
-            address(settlement.stakes().court()).call(bytes.concat(FraudCourt.showChecks.selector, msg.data[4:]));
-        if (!ok) {
-            assembly ("memory-safe") {
-                revert(add(why, 32), mload(why))
-            }
-        }
     }
 
     /// @dev Credits `x`'s content to it if it is the earliest shown and the credit isn't final.
@@ -184,8 +202,7 @@ contract Listings {
         if (at == 0) revert NotPosted();
         if (x.proof.length > MAX_DEPTH || x.index >> x.proof.length != 0) revert BadProof();
         uint24 leaf = uint24(x.index);
-        // Where the credited listing sits; a block of zero is none, or an entry listEntry made, which any listing
-        // shown outranks.
+        // Where the credited listing sits; a block of zero is none, which any listing shown outranks.
         Place memory now_ = _place[id];
         uint64 e = settlement.epoch();
         bool earlier = now_.rootBlock == 0
@@ -197,23 +214,21 @@ contract Listings {
         }
         (address previous,,,) = settlement.entry(id);
         if (correcting && previous == address(0)) revert NotCredited();
+        // Every listing names the site its route calls (`skills.none`), whose escrow takes the site share.
+        if (bytes(l.site).length == 0) revert NoSite();
         bytes32 d = digest(l);
         if (rootOf(leafOf(d), x.index, x.proof) != x.root) revert BadProof();
         address wallet = walletOf(l.agentId);
-        // The wallet's own signature, never a key it granted (R2.14, issue #184, `FraudCourt.signedFor`).
-        FraudCourt court = settlement.stakes().court();
-        if (!court.signedFor(wallet, d, x.sig)) revert BadSignature();
-        // A smart account's signature is pinned as it is credited, so a later key rotation can't void it as evidence.
-        if (wallet.code.length != 0) court.pin(wallet, d, x.sig);
+        // The wallet's own signature, never a key it granted (R2.14, issue #184, `ListingTerms.signedFor`).
+        if (!ListingTerms.signedFor(wallet, d, x.sig)) revert BadSignature();
+        // A smart account's signature is pinned as it is credited, so a later key rotation can't void it.
+        if (wallet.code.length != 0) _pin(wallet, d, x.sig);
         // The window opens once, at a paying claim or the first move; a chain of corrections never renews it.
         uint64 since = now_.since;
         if (since == 0 && now_.rootBlock != 0) since = e + 1;
         _place[id] = Place(at, leaf, since);
-        // A listing that names no site is a skill's (R2.14, R4.9): its entry has no domain, no escrow and no route
-        // pool, and its lines split to its author, the platform and the burn.
-        bytes32 domainHash =
-            bytes(l.site).length == 0 ? bytes32(0) : keccak256(FixedDNSSEC(settlement.dnssec()).canonicalDomain(l.site));
-        settlement.creditEntry(id, wallet, domainHash, routeKeyOf(l.routeId));
+        bytes32 domainHash = keccak256(FixedDNSSEC(settlement.dnssec()).canonicalDomain(l.site));
+        settlement.creditEntry(id, wallet, domainHash);
         emit Credited(id, wallet, x.root, at, leaf, previous);
     }
 
@@ -230,13 +245,6 @@ contract Listings {
     /// @notice The entry id a content id is paid under: receipt lines name it.
     function entryIdOf(string calldata contentId) public pure returns (bytes32) {
         return keccak256(abi.encodePacked("unbrowse/content/", contentId));
-    }
-
-    /// @notice The key a route is staked on and pooled under in Settlement (R6.24, R6.25): the id the node lists and holds
-    ///         a route under (`chain::entry_id`), so an entry `listEntry` made for a route and one credited from a
-    ///         listing of it feed one pool.
-    function routeKeyOf(string calldata routeId) public pure returns (bytes32) {
-        return keccak256(abi.encodePacked("unbrowse/entry/", routeId));
     }
 
     /// @notice The EIP-712 digest a listing's contributor signs, under Settlement's domain.
@@ -310,5 +318,56 @@ contract Listings {
             }
         }
         if (wallet == address(0)) revert BadIdentity();
+    }
+
+    // ─────────────────────────────────────────────────────────────── signatures and terms (`ListingTerms`)
+
+    /// @notice Whether `sig` over `digest_` is `wallet`'s own (R2.14): an EOA's, or ERC-1271 for one with code. Never a
+    ///         key the wallet granted (issue #184).
+    function signedFor(address wallet, bytes32 digest_, bytes calldata sig) public view returns (bool) {
+        return ListingTerms.signedFor(wallet, digest_, sig);
+    }
+
+    /// @notice The key `pinned` keeps `sig` over `digest_` for `wallet` under.
+    function pinKey(address wallet, bytes32 digest_, bytes calldata sig) public pure returns (bytes32) {
+        return ListingTerms.pinKey(wallet, digest_, sig);
+    }
+
+    /// @notice Records that `sig` over `digest_` speaks for `wallet` now (`signedFor`), so it stays the wallet's whatever
+    ///         its key or code does later. Anyone may; every listing credited to a wallet with code is pinned.
+    function pin(address wallet, bytes32 digest_, bytes calldata sig) external {
+        if (!ListingTerms.signedFor(wallet, digest_, sig)) revert BadSignature();
+        _pin(wallet, digest_, sig);
+    }
+
+    function _pin(address wallet, bytes32 digest_, bytes calldata sig) private {
+        pinned[ListingTerms.pinKey(wallet, digest_, sig)] = true;
+        emit Pinned(wallet, digest_);
+    }
+
+    /// @notice The price `entryId`'s signed listing `l` lists, read from its terms in full, `terms`: the canonical bytes
+    ///         the listing's `terms` hash commits to (`unbrowse-node/app/src/listing.rs`, `SignedListing::terms_hash`).
+    ///         The listing must be of the entry's content and signed by the entry's contributor; a copy signed by anyone
+    ///         else, or terms that aren't the ones signed, are refused.
+    function listedPrice(bytes32 entryId, Listing calldata l, bytes calldata sig, bytes calldata terms)
+        external
+        view
+        returns (uint256)
+    {
+        if (entryIdOf(l.contentId) != entryId) revert NotThisEntry();
+        if (keccak256(terms) != l.terms) revert BadTerms();
+        (address c,,,) = settlement.entry(entryId);
+        if (c == address(0) || walletOf(l.agentId) != c || !ListingTerms.signedFor(c, digest(l), sig)) {
+            revert BadSignature();
+        }
+        return priceOf(terms);
+    }
+
+    /// @notice The price a listing's terms list, in USDC's smallest unit (`ListingTerms.price`); terms that name no
+    ///         amount are refused.
+    function priceOf(bytes calldata t) public pure returns (uint256 p) {
+        bool ok;
+        (ok, p) = ListingTerms.price(t);
+        if (!ok) revert BadTerms();
     }
 }

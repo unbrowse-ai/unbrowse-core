@@ -1,5 +1,7 @@
 # vesting-stays-withdrawable
 
+**Retired (route coins, 11 November 2026):** nothing vests; a contributor's route share is owed by `CoinFetch` and taken whole. The workload now checks `the-route-share-stays-withdrawable` (`CoinFetch.withdraw` fits a block for every contributor it owes). What follows is the record of the vesting-era property.
+
 **Focus:** 1 Data Integrity (funds reachable), with 5 Resource Boundaries. **Confidence:** high (measured). **Status:** confirmed defect (gas probe); live gas limit unknown.
 
 ## Property

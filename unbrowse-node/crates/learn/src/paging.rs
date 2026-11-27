@@ -34,6 +34,15 @@ impl Paging {
         }
     }
 
+    /// Whether the input this reads on with is a secret one of `graph`'s fields takes (`Class::Input { secret }`): a
+    /// password, a code, a PIN, a card number the vault fills. The next page is worked out from what was sent, so a
+    /// count over it would hand back the secret plus one, and a token in its place is the secret's own text. A call
+    /// reads on over a secret never: the call is refused (the app's `api::call`), and no next page is said
+    /// (`run::next_page`).
+    pub fn over_secret(&self, graph: &crate::graph::Graph) -> bool {
+        graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(&f.class, Class::Input { name, secret: true, .. } if name == self.input()))
+    }
+
     /// The value that reads on from `answer`, which `sent` asked for (None: the first page, asked for by leaving the
     /// input out). None when the answer says the list has ended: it hands over no token, or holds no records.
     pub fn next(&self, sent: Option<&str>, answer: &Value) -> Option<String> {
@@ -150,7 +159,7 @@ fn name_of(loc: &Loc) -> Option<String> {
 /// records or facets the answer offers, which the reader picked; a token is the answer's own word about itself.
 fn token(first: &Exchange, next: &str, name: &Option<String>) -> Option<Paging> {
     let input = name.clone()?;
-    let answer = first.response_body.as_deref().and_then(|b| serde_json::from_str::<Value>(b).ok())?;
+    let answer = first.own_json()?;
     let (from, _) = json_leaves(&answer).into_iter().find(|(pointer, v)| v == next && !pointer.split('/').any(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))?;
     Some(Paging::Token { input, from })
 }
@@ -185,6 +194,12 @@ fn offered(v: &str) -> bool {
 pub fn apply(step: &mut Step, reading: &Reading) {
     match reading {
         Reading::Paging { loc, paging, first, sample } => {
+            // A token an earlier answer already gives is not the site's next-page token: it is a value the route
+            // re-derives (a search's session, a clearance), and leaving it out is leaving out what the call needs. A
+            // cursor the answer hands over for the next page is a value with no source before the call, and binds.
+            if step.fields.iter().any(|f| f.loc == *loc && matches!(&f.class, Class::Derived { origin } if origin.exchange < step.exchange)) {
+                return;
+            }
             let start = from_the_start(paging, first.as_deref());
             // A token an answer handed over reads on from that answer: the first call the walk saw send one was already
             // reading on, and its token holds the walk's own search. A new call starts by leaving it out.
@@ -219,6 +234,18 @@ fn bind(step: &mut Step, loc: &Loc, name: &str, first: Option<&str>, sample: Opt
     }
     if let (Loc::Json(pointer), Some(Body::Json { template, types })) = (loc, step.body.as_mut()) {
         if let Some(slot) = template.pointer_mut(pointer) {
+            types.insert(pointer.clone(), json_type(slot).to_string());
+            *slot = Value::Null;
+        }
+    }
+}
+
+/// Opens `loc` for the field that now gives its value: a JSON body's template keeps its own copy of a value the walk
+/// sent, typed, and writes that copy unless its place is blanked. A value a trial moves, or a caller is now offered,
+/// would otherwise never reach the site. The value's type is kept, so a number is sent as a number.
+pub fn open_slot(step: &mut Step, loc: &Loc) {
+    if let (Loc::Json(pointer), Some(Body::Json { template, types })) = (loc, step.body.as_mut()) {
+        if let Some(slot) = template.pointer_mut(pointer).filter(|slot| !slot.is_null()) {
             types.insert(pointer.clone(), json_type(slot).to_string());
             *slot = Value::Null;
         }
@@ -347,6 +374,41 @@ mod tests {
     fn only(readings: Vec<Reading>) -> Reading {
         assert_eq!(readings.len(), 1, "{readings:?}");
         readings.into_iter().next().unwrap()
+    }
+
+
+    /// A token an earlier answer already gives is not the site's next-page token: the route re-derives it, and leaving
+    /// it out would send a call without the session it needs. A token with no source before the call still binds.
+    #[test]
+    fn a_token_an_earlier_answer_gave_is_not_paging() {
+        let ex = |method: &str, url: &str, body: Option<&str>, answer: Value| Exchange {
+            method: method.into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: vec![],
+            request_body: body.map(String::from),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(answer.to_string()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let config = ex("GET", "https://shop.example/api/config", None, json!({"session": "abc123"}));
+        let search = ex("POST", "https://shop.example/api/search", Some(r#"{"session":"abc123"}"#), json!({"items": []}));
+        let g = crate::build(&[crate::Trace { exchanges: vec![config, search], inputs: vec![] }], |e| e.method == "POST").unwrap();
+        let mut st = g.steps.last().unwrap().clone();
+        let loc = Loc::Json("/session".into());
+        assert!(st.fields.iter().any(|f| f.loc == loc && matches!(f.class, Class::Derived { .. })), "{:?}", st.fields);
+        let token = Reading::Paging { loc: loc.clone(), paging: Paging::Token { input: "session".into(), from: "/session".into() }, first: Some("abc123".into()), sample: "def456".into() };
+        apply(&mut st, &token);
+        assert!(matches!(st.fields.iter().find(|f| f.loc == loc).unwrap().class, Class::Derived { .. }), "the session is the page's, not a cursor");
+        for f in &mut st.fields {
+            if f.loc == loc {
+                f.class = Class::Unconfirmed { value: "abc123".into() };
+            }
+        }
+        apply(&mut st, &token);
+        assert!(matches!(st.fields.iter().find(|f| f.loc == loc).unwrap().class, Class::Input { optional: true, .. }), "a token with no source before it is paging");
     }
 
     /// A number that climbs from the list's start is a place in it, by page or by offset.

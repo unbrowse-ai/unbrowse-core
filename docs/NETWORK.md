@@ -126,6 +126,45 @@ or fails leaves the peer unjudged, never refused: anyone waiting hears it can't 
 after 5 s, doubling to 300 s (`UNREAD_RETRY`, `UNREAD_RETRY_MAX`, `unread`). An RPC that answers with an error has said
 something about the identity; one that never answers has said nothing (`erc8004::unreachable`).
 
+Hellos take turns at the registry. At most 8 reads run at once (`REGISTRY_LOOKUPS`), one per peer, and a freed place
+goes to the hello that has waited longest, so peers whose reads hang until the timeout take their turn and give it up,
+and a peer that came while they held every place is next (`Lookups`). Up to 256 hellos wait (`LOOKUPS_WAITING`); past
+that a hello is left unjudged and asked again, as above, and the peer is remembered as next in line: the first 64 so
+refused (`NEXT_IN_LINE`), while they stay connected. When a remembered peer's hello comes back it waits at the front,
+ahead of every hello not remembered, even past the 256, so peers that keep arriving can't refuse it again on every
+retry. At most its kind's share of the 64 wait at the front at once: one that comes back while they do stays
+remembered and comes in as they are judged, so the queue never holds more than 256 and 64. A turn remembered for a
+direct connection is not one for a relayed connection, nor the reverse. A remembered peer that leaves, or doesn't
+answer when asked again, gives its place up.
+
+Reads are also bounded in time, so peers can't make the node hammer its RPC. The registry's answer about an identity
+(found, or nobody there) is kept 10 s (`REGISTRY_FRESH`), so peers naming one identity again and again, by retries,
+several nodes or fresh keys, cost one read. Reads for identities with no fresh answer come in a burst of 32, then one a
+second (`REGISTRY_READ_BURST`, `REGISTRY_READS_PER_SECOND`), however many peers say hello. A failed read is never kept
+as an answer. Within that ceiling each source has its own share: a burst of 4, then one every 4 s
+(`SOURCE_READ_BURST`, `SOURCE_READS_PER_SECOND`). A source is something a peer can't mint for free: the address a
+direct connection came from (an IPv6 one by its /64), or, for a relayed connection, the relay it came through, one
+source for every peer behind that relay (the relay is one this node dialed or reserved on, not one the peer picks).
+Keys are free and addresses are not, so a machine minting peers counts once, and so does a relay client minting peers
+behind one relay. One source holds at most 16 places in the queue (`SOURCE_WAITING`). Relayed hellos hold at most a
+quarter of the 256 places and of the 64 next-in-line places (`RELAYED_WAITING`, `RELAYED_NEXT_IN_LINE`) and direct
+ones the rest, so neither kind can take the other's places. The places and the reads go round the
+sources with a hello waiting: the next hello judged is the one whose source was served longest ago, so a hello that has
+to wait for a read keeps its place rather than being refused. One peer, or one machine, naming a fresh identity on
+every hello spends a quarter of the steady rate at most, and a hello from anywhere else is judged within about a second.
+Many machines churning at once share the reads with it in turn, so its wait grows with the number of machines, not with
+how fast they churn. None of this cuts the node off from the RPC it pays and claims through.
+
+What remains, accepted: peer keys cost nothing and the node sets no limit on connections, so an attacker can keep every
+read, every waiting place and every next-in-line place filled with its own peers, if it has the addresses (one source
+per address, and per relay: honest peers behind a relay a churning client uses share that relay's 16 places and its
+quarter-rate reads with it). A new honest peer refused while all of its kind's next-in-line places are taken isn't remembered, and its retries (5 s, doubling to 300 s) can keep finding them taken.
+Holding them costs the attacker a stream of fresh keys and live connections: each place frees as its peer is asked
+again (it comes back and moves to the front, or fails and leaves), and the attacker must have another refused peer ready
+at that moment, and peers answering their hellos, for as long as it keeps it up. The effect is delay in admitting new
+peers only: a peer already admitted is not read again until its admission runs out, and nothing here reaches the node's
+local API, which peers never touch.
+
 > **Changing with `harness-defects`:** a peer the registry doesn't list *yet* is still refused for the full 600 s
 > today. The fix being built retries it on a short backoff instead.
 
@@ -277,6 +316,7 @@ listings and 256 KiB (`fit`), so an answer is never refused whole by its asker.
 | Time to make an answer | 10 s (`SERVE_TIMEOUT`). Past it the slot is given back and the asker hears nothing, rather than an empty answer that would count this node as a source with nothing |
 | Asker's wait | 15 s (`Net::fetch`, `Net::listings_from`) |
 | Own listings, as read from the chain | kept 60 s (`OWN_LISTINGS_FOR`). A stale copy answers at once while one background read refreshes it; only the first read ever waits. Listing or delisting clears it (`peers::listings_changed`) |
+| Others' listings a lookup checks against the chain | at most 128 a lookup and 64 kept, counted only over listings that pass every check needing no chain, taken in turn by provider (`listing::checked_found`). Each check that answered, kept or refused by a rule, stands 30 s by the listing exactly as signed and proved (`CHECK_FRESH`), so searching again reads the chain once; a check whose read failed (RPC error, timeout) is never kept, and the next lookup checks again. New checks share one node-wide bound: 8 at once, a burst of 256, then 4 a second (`CHECKS_AT_ONCE`, `CHECK_BURST`, `CHECKS_PER_SECOND`); past it a listing is left out of that lookup, never kept unchecked. Paying for a use checks afresh |
 
 Any connected peer may ask, admitted or not, which is why the chain is read at most once a minute however many ask.
 
@@ -341,7 +381,7 @@ Settlement's domain, that its payer pays at least the entry's fee for this body 
 fresh nonce. The server's node releases the body (`share::release`) only when:
 
 - the owner hasn't paused the node;
-- it serves that content id (a version of a route it lists, or, unless in light mode, a body it fetched and keeps);
+- it serves that content id (a version of a route it lists, or, when the owner serves kept routes, a body it fetched and keeps);
 - the entry is live on the chain;
 - the voucher is the agent's, for this entry and this body, and pays at least the fee (`check_body_voucher`);
 - the payer authorised the agent and the key is live, and the payer's deposit, less withdrawals asked for, covers it
@@ -402,14 +442,18 @@ is `api/goal.rs` `network_goal`, `api/call.rs` `call_entry`, `run_route`; the fe
 
 **Seeding.** A node provides the body of each route it lists, as its contributor, and each body it fetched, paid for
 and kept (`share::provide`, `share::provide_all` on joining, `share::keep` after a use). It announces only bodies it
-would serve: their bytes are on disk, the body isn't one it set aside (`Share::set_aside`), and, for a fetched one, it
-isn't in light mode. A kept body that fails is let go: its route is deleted and the node stops providing it
+would serve: their bytes are on disk, the body isn't one it set aside (`Share::set_aside`), and, for a fetched one, the
+owner chose to serve kept routes (`serve_kept`, off by default and after an upgrade) and the node isn't in light mode.
+Using a route says nothing to the network unless the owner turns that on: a node announces only the routes its owner
+lists. A kept body that fails is let go: its route is deleted and the node stops providing it
 (`share::drop_cached`).
 
 **Keeping serves the listing too (spec §103).** A node that fetched a body also serves that route's signed listing, the one
-it paid under, kept on disk with its proof (`listing::held_listing`), and announces itself under the site's key. So a
-route stays findable while its contributor is offline, with nothing to turn on. A seeker checks every listing itself, so a
-keeper can't change one or make one up, and the serving share pays it for the bodies it serves. It serves a listing only
+it paid under, kept on disk with its proof (`listing::held_listing`), and announces itself under the site's key, when its
+owner serves kept routes (`serve_kept`). So a route stays findable while its contributor is offline. It is off by
+default: a provider record for a site says to anyone who asks that this node, and the identity behind it, uses that
+site. A seeker checks every listing itself, so a
+keeper can't change one or make one up. Serving earns it no share of the fee (`coin.split`). It serves a listing only
 while the body is on disk and the chain shows the listing standing, read at most once a minute (`KEPT_LISTINGS_FOR`), and
 stops when the route is delisted or let go. A light node serves none.
 
@@ -420,11 +464,9 @@ within the hour; a caller sent here meanwhile is refused, not served. The rules 
 [SHARING.md §3](SHARING.md#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body).
 
 **Holding** (`hold_routes`, off by default) is the serving role of spec §6: each minute the node finds other
-contributors' routes for the sites it already touches (its own routes, the hosts it walked, what it holds), records a
-hold on chain (`holdRoute`), and serves their signed listings beside its own, up to `storage_gb ÷ 64 KB` routes
-(`peers::hold_tick`, `max_held`). `held.json` follows the chain: a hold is kept on record until its release shows on
-chain, and the first tick after a start reconciles the two. Holding on chain isn't needed to be paid the serving share:
-a line pays the server it names.
+contributors' routes for the sites it already touches (its own routes, the hosts it walked, what it holds) and serves
+their signed listings beside its own, up to `storage_gb ÷ 64 KB` routes (`peers::hold_tick`, `max_held`). Holding writes
+nothing to the chain: `held.json` is the whole record. A serving node is paid no share of a fee (`coin.split`).
 
 **Light mode** (`network light`, Settings `light`, R7.18, R7.23) only asks. The node:
 
@@ -514,8 +556,7 @@ Off the network the node, whether or not it joined before (`link::on_network`):
 The switch keeps what the node shares on the machine; it doesn't stop the node's chain work. That is the owner's rule
 (audit TRUST-03.6, `chain_pass_runs`): off the network the chain pass runs as it does on it, whenever the identity is
 unlocked. It claims what agents paid before their window closes, keeps the stake `autostake` put on the routes it
-uses, finishes the domain rounds that drew its wallet as a witness (`witness`; a commit never revealed loses its fee
-and can burn the requester's deposit) and tops up its deposit (`top_up`). Each of those is a write from the node's own wallet to the chain, so
+uses and tops up its deposit (`top_up`). Each of those is a write from the node's own wallet to the chain, so
 off the network the node still sends to the chain, and to nothing else of the network. Settings says so beside the
 switch.
 
@@ -721,35 +762,10 @@ Tests: `crates/net/tests/changes.rs`, and on Anvil the five-node test
 (`share::tests::a_route_body_travels_between_nodes_and_runs_on_the_caller`), where a notice alone leaves a kept copy
 running and the contributor's delist makes the keeper drop its copy within a second.
 
-## 16. Domain witnesses
+## 16. Domain proofs
 
-A node is also a witness for domains that prove themselves by HTTP (R4.15; `app/src/witness.rs`, `Domains.sol`). This
-runs over the chain and plain HTTPS, never the swarm: a witness learns of requests from `Domains.rounds` and
-`roundOf`, not from peers.
-
-- **Who.** A node whose wallet's own stake counts (R6.27) enlists itself (`Domains.enlist(pledge, routes)`), pledging
-  all of that stake on the routes it counts on, and stays on the list while the `witness` setting is on (off by default since the external security review round 3, 2026-11-04: the owner turns it on with `unbrowse-node domain witness on`).
-  The draw weighs a witness by its pledge and its answer deposit is 10% of it (spec §85 item 6). The pass enlists
-  again when it must or gains much: its pledge is more than counts, the stake it enlisted with is about to lapse and
-  its checks renewed it, or what counts has doubled; each enlisting passes it over for requests already made, so it
-  doesn't re-pledge on every change. Turned off (`unbrowse-node domain witness off`), it takes itself off
-  (`unenlist`). Answers it already gave keep their deposits until they settle or season. Its answer deposits come
-  from the wallet's own UNB, not its bond, so the pass keeps `Domains` allowed to take them (an `approve`, sent only when
-  the allowance is short); a draw passes over a wallet that couldn't post one. Witnessing never touches the bond.
-- **Each pass** (`witness::pass`, in the background loop): it reads the rounds made since its last pass, at most 32, and
-  each open round it is part of. For a round that drew its wallet it fetches the domain's file once, commits to the
-  wallet the file names (or to none) within the first epoch, posting its answer deposit and showing the routes its stake
-  counts on, and reveals in the second; once a binding has seasoned (90 epochs) it takes its answer deposit back (`release`). The requester's node draws its round once the seed block is mined and settles
-  it once every answer is in or the reveal epoch is over; any other enlisted node does only once the round has stalled,
-  64 blocks past its seed block or an hour past its reveal epoch, so the witnesses don't race to send one write. Each write is
-  tried as a call first, so a round another node already moved on costs no gas. What it committed to is kept in
-  `<chain>/witness-<wallet>.json` until the round ends; the salt is its own signature over the round, so it needs no
-  keeping.
-- **The fetch.** `https://<domain>/.well-known/unbrowse-escrow`, under the rule a body another contributor listed runs
-  under (`Egress::Foreign`): HTTPS only, a name the public DNS answers for, every address it resolves to public, no
-  redirect followed, a 10 s timeout, at most 4 KiB read. At most 8 files a pass, and one per domain. The file names a
-  wallet by a line `wallet=0x` and 40 hex digits; a file naming two wallets names none, and so does any answer but a
-  2xx. A site that can't be reached, or a fetch refused, is no answer at all: the witness commits nothing, loses
-  nothing and isn't paid.
-- **The owner's side.** `unbrowse-node domain prove-http <domain>` prints the file and checks it is served;
-  `--send` sends the request and puts it among the node's own rounds, which its pass draws and settles like any other.
+A domain's wallet is proven by DNSSEC only (R4.14, `Domains.claimEscrow`): a TXT record `wallet=0x…` at
+`_unbrowse.<domain>` in a signed zone, submitted by anyone with its chain. This runs over the chain alone, never the
+swarm. A domain without DNSSEC can't be proven: its site share waits in escrow until it has DNSSEC and a proof is
+submitted. `unbrowse-node domain status <domain>` shows the proven wallet, when the escrow is released, and the escrow,
+and for an unproven domain a `note` that says this.

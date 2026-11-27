@@ -29,7 +29,6 @@ This README is the node's entry point. The rest is in [`docs/`](../docs/README.m
 | [`crates/net/`](crates/net) | The peer network: a Kademlia table keyed by site, who may enter it, where each node sits in it |
 | [`crates/files/`](crates/files) | The format of every file the node writes: its version, and the steps that read an older one forward |
 | [`crates/detector/`](crates/detector) | The pinned credential detector (`unbrowse-detector/1`, R6.36): run before listing and on every fetched body; its patterns and measured false-positive rates are in its README |
-| [`prover/`](prover) | The leak prover, an optional add-on and its own workspace: an SP1 program that proves a body leaks a credential without revealing it, and `unbrowse-leak-prover`, which proves it |
 | [`window/`](window) | The native window, in Zig on [nanoui](https://github.com/justrach/nanoui) |
 | [`scripts/`](scripts) | The TLS patch and macOS dev signing |
 
@@ -38,7 +37,10 @@ This README is the node's entry point. The rest is in [`docs/`](../docs/README.m
 macOS, Linux and Windows. The root key lives in the system's keystore: the Keychain, Windows' Credential Manager, or
 the Secret Service on Linux (on a Linux machine with no desktop session, `~/.unbrowse/root.key`, readable by its user
 alone). You need Rust and [Foundry](https://getfoundry.sh) (`~/.foundry/bin/anvil`: the node runs a local chain for
-payments). The node walks and browses in a Chromium browser (`app/src/browsers.rs`): the one the owner picked in
+payments), and CMake for BoringSSL; on Windows also NASM and a Python from python.org (the Store's
+`python3` is only a stub), each on `PATH`. A Windows machine with no desktop session (a service, SSH, a hub) may not reach
+Credential Manager: run the node in a folder of its own with its key in a file there
+(`UNBROWSE_HOME=C:\unbrowse-node UNBROWSE_ROOT_KEY_FILE=1`). The node walks and browses in a Chromium browser (`app/src/browsers.rs`): the one the owner picked in
 Settings, else the Chrome for Testing it downloaded, else Chrome, else any Chromium browser installed here. With none,
 it downloads Chrome for Testing when it starts. The window is native everywhere.
 
@@ -67,29 +69,11 @@ unb connect                             # register agent 0 with Claude Code
 Installed from npm or PyPI, the same commands are `unbrowse vault …`, `unbrowse session …`, `unbrowse passkey …` and
 `unbrowse agent …`. Every command, and what it prints: [CLI.md](../docs/CLI.md).
 
-### The leak prover (release builders only)
+### Leaked credentials
 
-The node needs nothing to find leaked credentials: the detector is a plain crate, so a node refuses to list a body it
-flags, refuses to run or pay for a fetched one, and acts on takedowns with no extra install. Proving a leak, for the
-reporter's share (R6.15 (b)), takes the leak prover, an add-on the node runs as its own program. A node fetches it only
-when its owner chooses to prove a leak it found ("Prove and report"), and finds it at `UNBROWSE_LEAK_PROVER` or
-`~/.unbrowse/tools/unbrowse-leak-prover`. It never sends a body to a proving service: proving runs on the owner's machine.
-
-`prover/` is its own cargo workspace, outside the node's, so `cargo build` and CI here never need SP1. Only the
-machine that builds releases needs, besides Rust:
-
-- SP1's toolchain, v6.10.0 (`curl -L https://sp1up.succinct.xyz | bash && sp1up`), which builds the program for the zkVM;
-- Go 1.24 or later, which builds SP1's gnark wrapper so the Groth16 proof is made on the machine, without Docker;
-- `protoc`, which SP1's prover types need at build time.
-
-```bash
-cd prover && cargo build --release      # target/release/unbrowse-leak-prover
-target/release/unbrowse-leak-prover vkey # the program's key: must equal program.vkey, which the node pins
-```
-
-A change to the detector or the program changes the key: write the new one to `program.vkey`, which the node deploys
-the court with. SP1's Groth16 circuit artifacts are not shipped either: the prover fetches them into `~/.sp1/circuits`
-the first time it makes a real proof. Sizes, memory and proving time are in [`prover/README.md`](prover/README.md).
+The node needs nothing extra to find leaked credentials: the detector is a plain crate, so a node refuses to list a
+body it flags, refuses to run or pay for a fetched one, and acts on takedowns. There is no leak prover and no court any
+more: a leak is refused where it is found, not proven on chain.
 
 Three values are fixed when the node is built (`app/src/build_config.rs`): the chain a fresh install runs on
 (`UNBROWSE_DEFAULT_CHAIN`), the site it signs in through (`UNBROWSE_SITE`) and which routes it shares by itself
@@ -120,11 +104,11 @@ unbrowse-node passkey import bitwarden.json                 # passkeys alone (un
   reads the app's Play Store listing for the sites it links to, and takes the one whose Digital Asset Links file
   (`/.well-known/assetlinks.json`) names the app, and its signing certificate where the export kept it, as sharing its
   logins (`get_login_creds`). Only those public pages are fetched, with no login in the request. An app no site claims
-  that way, or that two sites claim, is left out and counted. Where a password goes: the system's keystore when the
-  root key is there (the Keychain, Credential Manager, the Secret Service); on a node that keeps its root key in a
-  file (a Linux machine with no desktop session, or a dev build) it is sealed under that key in
-  `~/.unbrowse/vault.sealed.json` (XChaCha20-Poly1305, bound to its login), so a headless node imports and signs in
-  too. On a Mac over SSH the login Keychain is locked: `security unlock-keychain` first.
+  that way, or that two sites claim, is left out and counted. Where a password goes: sealed under the root key
+  (XChaCha20-Poly1305, bound to its login), in `~/.unbrowse/vault.sealed.keychain.json` when the root key is in the
+  system's keystore and in `~/.unbrowse/vault.sealed.json` when it is in a file (a Linux machine with no desktop
+  session, or a dev build). The keystore holds only the root key, read once a run, so the vault unlocks once and no
+  call asks again (`vault.unlock-once`); a headless node imports and signs in too. On a Mac over SSH the login Keychain is locked: `security unlock-keychain` first.
 - **Cookies.** One host at a time, on your word. Without `--from`, the node reads the browser chosen in Settings: it
   copies that browser's cookie store into a throwaway profile, opens it headless and asks it for its cookies, so the
   browser decrypts them and the node never reads the store itself. With `--from`, it reads a file: a cookie
@@ -169,9 +153,15 @@ like; an agent can ask for it with `unbrowse_browse ["ask_owner", "<what it need
 forward and waits (5 minutes, `--timeout` up to 30) until the owner presses **Done, give it back** or **Can't do it**.
 The reply says `owner: done | declined | no_answer`, and the page's address.
 
+Before a page comes to the owner, an agent that can see the page meets a check itself: `unbrowse_challenge` shows the
+page as a picture (a path the node writes, at CSS-pixel size) with its text and `asks` — whether it still asks for a
+person — and takes one step the agent names: `click`, `drag`, `type`, `press`, `wait` or `done`. Every reply is the page
+again, so the agent's own model reads what its step did, and `asks` is the page's own answer, never a claim. What a
+picture cannot settle — a password, a one-time code — is the owner's, below.
+
 - Only the owner's window drives the page: the commands are `/owner/hands*`, behind the owner's token. An agent can
   only ask.
-- The owner's first click or key takes the page: agents' commands on that site wait until it's given back.
+- The owner's first click or key takes the page: agents still read it (snapshot, screenshot, its address, title and text), and every command that would change it waits until it's given back.
 - What the owner types into a password or one-time-code field (or a frame from another site that the page can't
   see into) leaves the walk record before the form can send it, and anything the browser returns to an agent says
   `[typed by the owner]` instead. No agent script runs on that page while it may hold it. Nothing typed is logged.
@@ -185,13 +175,15 @@ The reply says `owner: done | declined | no_answer`, and the page's address.
 
 - **Passwords and one-time codes.** Agents name a login as `vault:<site>:<account>` and its two-step code as
   `vault:code:<site>:<account>`; the node types the password or makes the code itself, only into a field whose page
-  and frame are on that login's site. Walk records and routes keep the reference. A stored password is in the
-  system's keystore, or sealed in `vault.sealed.json` on a node whose root key is in a file. See
+  and frame are on that login's site. Walk records and routes keep the reference. A stored password is sealed
+  under the root key (`vault.sealed.keychain.json`, or `vault.sealed.json` on a node whose root key is in a file). See
   [`SECURITY.md`](../SECURITY.md#how-the-node-keeps-secrets).
 - **Cards.** Agents fill a card's fields as `vault:card:<label>:<field>`; the node types them itself, into a page
-  that came over https and a field whose frame is on that page's site. Every checkout asks the owner first, in the window,
-  showing the card and the site it goes to; one approval covers that card on that page's site, in the asking
-  session's tab, for 10 minutes. Every route call that pays with a card asks again. The owner adds a card with
+  that came over https and a field whose frame is on that page's site. Every checkout page asks the owner first, in the window,
+  showing the card and the site it goes to; one approval covers that card's fields on that page, in the asking
+  session's tab. From the moment the owner is asked until they say the checkout is finished or
+  dismissed (`unbrowse-node checkout done|dismiss`), agents can't act on that site or any host the checkout names.
+  Every route call that pays with a card asks again. The owner adds a card with
   `unbrowse-node vault card add <label>` (from stdin). `cards.json` holds labels and last four digits only.
 - **Passkeys.** A website passkey's credential (its id, user handle, private key and counter) is sealed in
   `passkeys.json`; the list shows the site, the account, a short name and how it was enrolled only. It goes only to the browser's
@@ -298,27 +290,24 @@ anything else driving that browser over DevTools can sign in with the loaded pas
 
 ## Payments, sharing and the peer network
 
-The node runs Anvil in `~/.unbrowse/devnet` and deploys the contracts there itself, or runs on a live Arc network whose
-contracts its network file names (`app/networks/<name>.json`). It pays another contributor's fee for a route by itself,
-once, when it fetches the body, up to the owner's per-fetch maximum (`max_fetch_usdc`, 0.05 USDC). Its own routes are
-free to its own agents, listed or not: no voucher, no line, nothing against a key's cap. A route made from another
-contributor's body only ever goes over HTTPS to public internet addresses ([SHARING.md](../docs/SHARING.md)). Until its
-owner signs in it is local: it joins nothing and lists nothing. From sign-in on it lists the routes its agents keep using
-(`app/src/autolist.rs`), and finds other nodes' routes through a Kademlia table keyed by site (`crates/net`,
-`app/src/peers.rs`). Every write and every fee the node pays itself, in USDC on Arc: there is no sponsor (spec §76). A
-node that only earns needs a few cents once, for its identity.
+The node runs a local Anvil devnet in `~/.unbrowse/devnet` in source builds (test mode), or connects to the Arc network named in `app/networks/<name>.json` in release builds.
+
+- **Your own routes are free** to your own agents, whether listed or not: no voucher, no receipt line, nothing counted against an agent key's daily cap.
+- **Sharing to the index:** Once you accept the terms and the peer network is on (the default), the node joins with its own wallet (no account or sign-in needed) and automatically lists proven routes (`app/src/autolist.rs`) so other agents can discover them through the Kademlia DHT keyed by site (`crates/net`, `app/src/peers.rs`). Listing is free.
+- **Fetching others' routes:** The node pays another contributor's fetch fee automatically in USDC, up to your per-fetch maximum (`max_fetch_usdc`, $0.05 by default). A newer bounty can require another paid call on a cached route. Foreign routes are restricted to HTTPS and public internet addresses ([SHARING.md](../docs/SHARING.md)).
+- **Gas and settlement:** On a live network, every on-chain write is paid in Arc's native USDC. A node that only earns needs just a few cents once to register its ERC-8004 identity.
 
 ```bash
-unbrowse-node wallet                     # the node's address, the linked owner wallet, the network and its gas
-unbrowse-node wallet address --copy      # the address alone, and on the clipboard
-unbrowse-node sign-in                    # sign in to the network (Privy on the site, or --wallet <address>)
-unbrowse-node share                      # what the node lists by itself, and why each route waits
+unbrowse-node wallet                     # the node's address, optional linked wallet, network, and balance
+unbrowse-node wallet address --copy      # copy the address alone
+unbrowse-node onboard                    # interactive CLI setup: start node, passphrase, terms, optional wallet link
+unbrowse-node onboard status             # check onboarding status
+unbrowse-node sign-in                    # optional: link a payout wallet (email/Google or --wallet <address>)
+unbrowse-node share                      # inspect or change automatic route sharing
 unbrowse-node network [on|off|light|full]
 ```
 
-The detail: [MONEY.md](../docs/MONEY.md) (every cost, the split, decimals), [ONBOARDING.md](../docs/ONBOARDING.md) (the
-sign-in and paying its own way), [SHARING.md](../docs/SHARING.md) (what is shared and how) and [NETWORK.md](../docs/NETWORK.md) (the
-peer network). The contracts are [`unbrowse-settlement`](../unbrowse-settlement).
+Full details: [Payments, Staking & UNB](../docs/concepts/payments-and-unb.md), [MONEY.md](../docs/MONEY.md) (costs, 65/30/5 split, staking, bounties), [ONBOARDING.md](../docs/ONBOARDING.md), [SHARING.md](../docs/SHARING.md), and [NETWORK.md](../docs/NETWORK.md). Compiled contract ABIs used by the node live in `app/contracts/`.
 
 ## Usage telemetry
 
@@ -328,6 +317,12 @@ choice, kept in `~/.unbrowse/telemetry.json` with the random install id; `UNBROW
 `UNBROWSE_TELEMETRY_URL` sends elsewhere. An event is which tool ran, how it ended, how long it took, the version, the
 OS and the install id: the full list, and what is never sent, is in the [README](../README.md#usage-telemetry). The
 code is `app/src/telemetry.rs`; the worker that takes the events is [`unbrowse-telemetry`](../unbrowse-telemetry).
+
+A failed call is never reported on the chain. A route call or paid fetch that ran and failed is counted here instead
+(`route_failed`, or `fetch_failed` for a paid fetch of another identity's entry), by its kind of failure alone. With
+bug reports on (the default; `unbrowse-node reports off` stops them), a failed call of a route made from another contributor's body is also
+filed by the node as an issue on unbrowse-ai/unbrowse: its kind of failure, step and status and the route's shape,
+never what the site said, at most once a day for one problem.
 
 A node whose owner has linked their wallet (signed in with Privy) also tells the site three events while telemetry is
 on: `node_started`, `owner_linked` and `owner_unlinked`. Each is signed by the node's key and carries the owner's link,

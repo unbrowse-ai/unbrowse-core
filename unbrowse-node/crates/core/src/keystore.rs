@@ -67,7 +67,7 @@ impl KeyStore for KeychainStore {
     }
 
     fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
-        self.entry.set_secret(secret).map_err(unavailable)
+        retrying(|| self.entry.set_secret(secret)).map_err(unavailable)
     }
 
     fn seed(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
@@ -78,12 +78,12 @@ impl KeyStore for KeychainStore {
         if entropy.is_empty() {
             return remove(&self.seed);
         }
-        self.seed.set_secret(entropy).map_err(unavailable)
+        retrying(|| self.seed.set_secret(entropy)).map_err(unavailable)
     }
 }
 
 fn read(entry: &keyring::Entry) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
-    match entry.get_secret() {
+    match retrying(|| entry.get_secret()) {
         Ok(secret) => Ok(Some(Zeroizing::new(secret))),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(unavailable(e)),
@@ -91,7 +91,7 @@ fn read(entry: &keyring::Entry) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreEr
 }
 
 fn remove(entry: &keyring::Entry) -> Result<(), KeystoreError> {
-    match entry.delete_credential() {
+    match retrying(|| entry.delete_credential()) {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(unavailable(e)),
     }
@@ -99,6 +99,38 @@ fn remove(entry: &keyring::Entry) -> Result<(), KeystoreError> {
 
 fn unavailable(e: keyring::Error) -> KeystoreError {
     KeystoreError::Unavailable(e.to_string())
+}
+
+/// How many times a keystore call is made before its failure is the answer. Each call opens a session of its own.
+pub const KEYSTORE_TRIES: usize = 4;
+
+/// Whether `e` is a Secret Service session whose key exchange went wrong, which another session gets past. On Linux
+/// every keystore call opens a session with a fresh Diffie-Hellman key pair, and about one in a hundred of them fails
+/// on the Deck's ksecretd (measured, UNB-146): a public key with a zero first byte is sent one byte short, which
+/// ksecretd refuses ("Client public key size is invalid"); a shared secret with a zero first byte is hashed by
+/// ksecretd without it, so the reply is sealed under another key ("Crypto error: Unpad Error"); and about one in six
+/// hundred is sealed under another key for no reason seen from here. None of these says anything about the item.
+pub fn is_handshake_fault(e: &keyring::Error) -> bool {
+    match e {
+        keyring::Error::PlatformFailure(inner) => {
+            let said = inner.to_string();
+            said.contains("Client public key size is invalid") || said.starts_with("Crypto error")
+        }
+        _ => false,
+    }
+}
+
+/// `op`, made again (up to [`KEYSTORE_TRIES`] times in all) while it fails on a session's key exchange
+/// ([`is_handshake_fault`]); any other answer, kept item, missing item or refusal, is returned at once. A call to the
+/// keystore that fails this way one time in a hundred fails four times running about once in a hundred million.
+pub fn retrying<T>(mut op: impl FnMut() -> keyring::Result<T>) -> keyring::Result<T> {
+    let mut tries = 1;
+    loop {
+        match op() {
+            Err(e) if tries < KEYSTORE_TRIES && is_handshake_fault(&e) => tries += 1,
+            answer => return answer,
+        }
+    }
 }
 
 /// A file only its owner can read (mode 0600), for a dev build's test identity on a local devnet. A rebuilt dev
@@ -244,6 +276,109 @@ fn write_file(path: &std::path::Path, secret: &[u8]) -> Result<(), KeystoreError
         .map_err(|e| KeystoreError::Unavailable(format!("{}: {e}", path.display())))
 }
 
+/// A store whose key is read once a run (`vault.unlock-once`): the first read that finds the key keeps it in memory,
+/// and every later read is answered from there, so the system's keystore asks the owner at most once a run however
+/// often the node signs, seals or opens. A write goes to the store first and then replaces what is held, so the node
+/// never holds a key the store doesn't. A read that finds nothing or fails keeps nothing, and the next one asks the
+/// store again, except a read the owner refused (cancelled the system's prompt, `is_refusal`): that answer is kept for
+/// the run, so the owner is asked once and every later read is refused without asking (UNB-152). Restarting the node,
+/// or a key written here, asks again. The seed words are read from the store each time: only the owner reads them,
+/// and rarely.
+///
+/// What is held is the key of this process. Another program that replaces the key in the store (a shell's `wallet
+/// restore`) does so only while no node runs here, so a running node never holds a key the store has replaced.
+pub struct Remembered<S> {
+    store: S,
+    held: Mutex<Held>,
+}
+
+/// What a `Remembered` store holds from its reads so far.
+enum Held {
+    Nothing,
+    Key(Zeroizing<Vec<u8>>),
+    /// The owner refused the read: what the store said, given again to every later read of the run.
+    Refused(String),
+}
+
+/// Whether `e` is the owner saying no to the system's prompt for the key (the macOS Keychain's "User canceled the
+/// operation."), as against a store that failed on its own, which the next read may get past.
+pub fn is_refusal(e: &KeystoreError) -> bool {
+    let KeystoreError::Unavailable(said) = e;
+    let said = said.to_ascii_lowercase();
+    said.contains("canceled") || said.contains("cancelled")
+}
+
+impl<S: KeyStore> Remembered<S> {
+    pub fn new(store: S) -> Self {
+        Self { store, held: Mutex::new(Held::Nothing) }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<S: KeyStore> KeyStore for Remembered<S> {
+    fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        // Held while the store is read: two reads at once ask the store once, not twice.
+        let mut held = self.held();
+        match &*held {
+            Held::Key(key) => return Ok(Some(key.clone())),
+            Held::Refused(said) => return Err(KeystoreError::Unavailable(said.clone())),
+            Held::Nothing => {}
+        }
+        let read = match self.store.get() {
+            Ok(read) => read,
+            Err(e) => {
+                if is_refusal(&e) {
+                    let KeystoreError::Unavailable(said) = &e;
+                    *held = Held::Refused(format!("{said} (the owner was asked once this run and said no; restart the node to be asked again)"));
+                }
+                return Err(e);
+            }
+        };
+        if let Some(key) = &read {
+            *held = Held::Key(key.clone());
+        }
+        Ok(read)
+    }
+
+    fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
+        let mut held = self.held();
+        self.store.set(secret)?;
+        *held = Held::Key(Zeroizing::new(secret.to_vec()));
+        Ok(())
+    }
+
+    fn seed(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        self.store.seed()
+    }
+
+    fn set_seed(&self, entropy: &[u8]) -> Result<(), KeystoreError> {
+        self.store.set_seed(entropy)
+    }
+}
+
+/// One store shared by everything in a process that reads the key: what one reader's first read holds, every other
+/// reader has.
+impl<S: KeyStore + ?Sized> KeyStore for std::sync::Arc<S> {
+    fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        (**self).get()
+    }
+
+    fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
+        (**self).set(secret)
+    }
+
+    fn seed(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        (**self).seed()
+    }
+
+    fn set_seed(&self, entropy: &[u8]) -> Result<(), KeystoreError> {
+        (**self).set_seed(entropy)
+    }
+}
+
 /// In-memory store for tests.
 #[derive(Default)]
 pub struct MemoryStore {
@@ -274,6 +409,99 @@ impl KeyStore for MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store that counts its reads and can be made to fail: the system's keystore, as `Remembered` sees it.
+    #[derive(Default)]
+    struct Counting {
+        inner: MemoryStore,
+        reads: std::sync::atomic::AtomicUsize,
+        refuse: std::sync::atomic::AtomicBool,
+        /// A failure of the store's own, not the owner's: what it says.
+        fail: Mutex<Option<String>>,
+    }
+
+    impl KeyStore for Counting {
+        fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(KeystoreError::Unavailable("User canceled the operation.".into()));
+            }
+            if let Some(said) = self.fail.lock().unwrap().clone() {
+                return Err(KeystoreError::Unavailable(said));
+            }
+            self.inner.get()
+        }
+        fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(KeystoreError::Unavailable("User canceled the operation.".into()));
+            }
+            self.inner.set(secret)
+        }
+        fn seed(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+            self.inner.seed()
+        }
+        fn set_seed(&self, entropy: &[u8]) -> Result<(), KeystoreError> {
+            self.inner.set_seed(entropy)
+        }
+    }
+
+    #[test]
+    fn the_key_is_read_from_the_store_once_a_run() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let store = Remembered::new(Counting::default());
+        // Nothing there yet: each read asks, and nothing is held.
+        assert!(store.get().unwrap().is_none());
+        assert!(store.get().unwrap().is_none());
+        assert_eq!(store.store.reads.load(SeqCst), 2);
+        store.store.inner.set(&[7; 32]).unwrap();
+        // The first read that finds the key keeps it; however many follow, the store is asked once.
+        for _ in 0..50 {
+            assert_eq!(store.get().unwrap().unwrap().as_slice(), &[7; 32]);
+        }
+        assert_eq!(store.store.reads.load(SeqCst), 3, "one read found the key; the rest were answered from memory");
+        // Held, the key reads even while the store would refuse: the owner isn't asked again.
+        store.store.refuse.store(true, SeqCst);
+        assert_eq!(store.get().unwrap().unwrap().as_slice(), &[7; 32]);
+        // A write the store refuses leaves the held key as it was: the node never holds a key the store doesn't.
+        assert!(store.set(&[9; 32]).is_err());
+        assert_eq!(store.get().unwrap().unwrap().as_slice(), &[7; 32]);
+        // A write the store takes replaces the held key.
+        store.store.refuse.store(false, SeqCst);
+        store.set(&[9; 32]).unwrap();
+        assert_eq!(store.get().unwrap().unwrap().as_slice(), &[9; 32]);
+        assert_eq!(store.store.inner.get().unwrap().unwrap().as_slice(), &[9; 32]);
+        assert_eq!(store.store.reads.load(SeqCst), 3);
+    }
+
+    #[test]
+    fn a_refused_read_is_kept_for_the_run_and_the_owner_is_not_asked_again() {
+        // UNB-152: the owner who cancels the Keychain's prompt is asked once a run, not at every request.
+        use std::sync::atomic::Ordering::SeqCst;
+        let store = Remembered::new(Counting::default());
+        store.store.inner.set(&[1; 32]).unwrap();
+        store.store.refuse.store(true, SeqCst);
+        assert!(store.get().is_err());
+        store.store.refuse.store(false, SeqCst);
+        let again = store.get().unwrap_err().to_string();
+        assert!(again.contains("User canceled") && again.contains("restart the node"), "{again}");
+        assert_eq!(store.store.reads.load(SeqCst), 1, "the store was asked once");
+        // A key written here is held, and read from memory, refusal or not.
+        store.set(&[2; 32]).unwrap();
+        assert_eq!(store.get().unwrap().unwrap().as_slice(), &[2; 32]);
+        assert_eq!(store.store.reads.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn a_read_the_store_failed_on_its_own_holds_nothing_and_the_next_asks_again() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let store = Remembered::new(Counting::default());
+        store.store.inner.set(&[1; 32]).unwrap();
+        *store.store.fail.lock().unwrap() = Some("Platform secure storage failure: Client public key size is invalid".into());
+        assert!(store.get().is_err());
+        *store.store.fail.lock().unwrap() = None;
+        assert_eq!(store.get().unwrap().unwrap().as_slice(), &[1; 32]);
+        assert_eq!(store.store.reads.load(SeqCst), 2);
+    }
 
     #[test]
     #[cfg(unix)]
@@ -327,6 +555,57 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("root.key"), dir.join("linked.key")).unwrap();
         assert!(linked.get().is_err(), "a link in a key's place is refused");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn platform(said: &str) -> keyring::Error {
+        keyring::Error::PlatformFailure(said.to_string().into())
+    }
+
+    /// The two faults ksecretd gives on a bad key exchange (UNB-146), word for word as keyring shows them, are made
+    /// again with a new session; the answer after is the one returned.
+    #[test]
+    fn a_failed_key_exchange_is_made_again() {
+        for said in ["DBus error: Client public key size is invalid", "Crypto error: Unpad Error"] {
+            let mut calls = 0;
+            let got = retrying(|| {
+                calls += 1;
+                if calls < 3 { Err(platform(said)) } else { Ok("secret".to_string()) }
+            });
+            assert_eq!(got.unwrap(), "secret", "{said}");
+            assert_eq!(calls, 3, "{said}");
+        }
+    }
+
+    /// A fault that keeps happening is still said, after [`KEYSTORE_TRIES`] calls, not hidden or looped on.
+    #[test]
+    fn a_key_exchange_that_keeps_failing_is_said_after_four_tries() {
+        let mut calls = 0;
+        let got: keyring::Result<()> = retrying(|| {
+            calls += 1;
+            Err(platform("Crypto error: Unpad Error"))
+        });
+        assert!(matches!(got, Err(keyring::Error::PlatformFailure(_))));
+        assert_eq!(calls, KEYSTORE_TRIES);
+    }
+
+    /// Anything else is the keystore's answer and is returned at once: a missing item, a locked store, another
+    /// platform failure.
+    #[test]
+    fn other_answers_are_not_made_again() {
+        let answers: Vec<fn() -> keyring::Error> = vec![
+            || keyring::Error::NoEntry,
+            || keyring::Error::NoStorageAccess("Secret Service: object locked".to_string().into()),
+            || keyring::Error::PlatformFailure("No DBus session or Secret Service provider found".to_string().into()),
+        ];
+        for make in answers {
+            let mut calls = 0;
+            let got: keyring::Result<()> = retrying(|| {
+                calls += 1;
+                Err(make())
+            });
+            assert!(got.is_err());
+            assert_eq!(calls, 1, "{}", make());
+        }
     }
 
     /// Reports this machine's real OS keystore round-trip. Ignored in CI (no keystore there); run by hand on a box

@@ -1,11 +1,11 @@
 ---
-sut_path: /private/tmp/claude-501/-Users-lewistham-unbrowse/5b85a6cb-e9d4-4f8a-9232-a6da19ecd1b4/scratchpad/antithesis
+sut_path: <checkout>/antithesis
 commit: 9111520494c5399d61a6b044050a293219f19ff1
 updated: 2026-10-30
 external_references:
-  - path: /Users/lewistham/unbrowse/papers/protocol.md
+  - path: <checkout>/papers/protocol.md
     why: The protocol spec. Its numbered requirements (R1.15, R3.9-R3.28, R6.8-R6.22, R7.18-R7.27) are the claimed guarantees for routes, listings, fetching, serving, seeding, NAT, admission and joining with no bootstrap list. Read as claims to test.
-  - path: /Users/lewistham/unbrowse/papers/economy.md
+  - path: <checkout>/papers/economy.md
     why: The fee rail, the 55/30/5/5/5 split, the bond, withholding, vesting and the burn. Read as claims to test.
   - path: AGENTS.md (repo root)
     why: The network section ("standing is read from the registry", "one owner is one source", "a listing is checked before an agent sees it").

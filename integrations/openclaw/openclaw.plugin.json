@@ -19,14 +19,17 @@
     "tools": [
       "unbrowse_search",
       "unbrowse_do",
+      "unbrowse_walk",
       "unbrowse_browse",
+      "unbrowse_challenge",
+      "unbrowse_observe",
       "unbrowse_logins",
       "unbrowse_open",
       "unbrowse_call",
+      "unbrowse_inspect",
       "unbrowse_judge",
-      "unbrowse_verify_candidates",
-      "unbrowse_verify",
       "unbrowse_whoami",
+      "unbrowse_setup",
       "unbrowse_report"
     ]
   },
@@ -37,7 +40,16 @@
     "unbrowse_do": {
       "sideEffecting": true
     },
+    "unbrowse_walk": {
+      "sideEffecting": true
+    },
     "unbrowse_browse": {
+      "sideEffecting": true
+    },
+    "unbrowse_challenge": {
+      "sideEffecting": true
+    },
+    "unbrowse_observe": {
       "sideEffecting": true
     },
     "unbrowse_logins": {
@@ -49,17 +61,17 @@
     "unbrowse_call": {
       "sideEffecting": true
     },
-    "unbrowse_judge": {
-      "sideEffecting": true
-    },
-    "unbrowse_verify_candidates": {
+    "unbrowse_inspect": {
       "replaySafe": true
     },
-    "unbrowse_verify": {
+    "unbrowse_judge": {
       "sideEffecting": true
     },
     "unbrowse_whoami": {
       "replaySafe": true
+    },
+    "unbrowse_setup": {
+      "sideEffecting": true
     },
     "unbrowse_report": {
       "sideEffecting": true
@@ -73,7 +85,7 @@
     },
     "agentToken": {
       "label": "Agent token",
-      "help": "The agent key's token: `unbrowse agent token` prints it, or `unbrowse agent new <name>` makes a key of its own (fallback: UNBROWSE_AGENT_TOKEN env var).",
+      "help": "This agent's key token: `unbrowse agent token` prints it, or `unbrowse agent new <name>` makes a key of its own. Required; no process-wide fallback.",
       "sensitive": true
     }
   },

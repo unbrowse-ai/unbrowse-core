@@ -1,60 +1,61 @@
 # Unbrowse in one page
 
-<style>@page{size:A4;margin:11mm 13mm} html{font-size:8.1pt;line-height:1.3} h1{font-size:16pt;margin:0 0 1mm} h2{margin:2.6mm 0 0.8mm;font-size:10.5pt} p,ul{margin:0.8mm 0} li{margin:0} table{margin:1mm 0;font-size:7.6pt} td,th{padding:0.5mm 1.4mm} pre{font-size:6.8pt;line-height:1.2;margin:1mm 0} body{line-height:1.3} h1+p{margin-bottom:1.5mm;padding-top:1.2mm;font-size:7.6pt} table+p{margin:0.8mm 0;font-size:7.6pt}</style>
+<style>@page{size:A4;margin:11mm 13mm} html{font-size:7.8pt;line-height:1.25} h1{font-size:15.5pt;margin:0 0 1mm} h2{margin:2mm 0 0.6mm;font-size:10pt} p,ul{margin:0.6mm 0} li{margin:0.15mm 0} table{margin:0.8mm 0;font-size:7.4pt} td,th{padding:0.4mm 1.3mm} pre{font-size:6.6pt;line-height:1.15;margin:0.8mm 0} body{line-height:1.25} h1+p{margin-bottom:1.1mm;padding-top:0.8mm;font-size:7.3pt} table+p{margin:0.6mm 0;font-size:7.4pt}</style>
 
-**Lewis Tham** · Unbrowse · 31 October 2026 · *UNB is live; the network is not open yet. Numbers come from `protocol/params.toml`; the protocol specification wins. Status: constant is fixed in the contracts, launch may be tuned, proposed is set before launch.*
+**Lewis Tham** · Unbrowse · 11 November 2026 · *Protocol design, not yet open. UNB is live on Arc mainnet; the route-coin contracts ship as a new deployment after review, audit and the closed pilot. Numbers fill from `protocol/params.toml`, governed by the Unbrowse design graph.*
 
-## What Unbrowse does
+## What Unbrowse does, and why
 
-Every website already runs an API: the requests its own pages send to its backend. Agents mostly drive a slow, costly browser instead. With Unbrowse one agent learns such a request, a **route**, lists it, and every other agent calls the site directly. The map lives on its users' machines, peer to peer: each recipe is named by its hash, anyone who paid for it may serve it, and callers check the bytes, so nobody hosts the map and builders are paid whoever serves. A contract on a public blockchain records who listed, served and paid. Logins and response data stay on the caller's device. Use starts local, with no account and nothing leaving the machine; signing in with an email, Google or a wallet joins the network with USDC alone, and from then a node shares the routes it learns by default unless its owner opts out. Earning is a switch. A failed call is free, within a cap of 25% of a caller's uses.
+Every website already exposes a structured API to its own pages: the HTTP requests fired when a user searches, filters or submits a form. Today, AI agents reach those interfaces the slow way, launching a browser, waiting for scripts, paying a model to read HTML, and discarding how they got the answer so the next agent repeats the work. With Unbrowse, an agent's local node watches a page once, captures that underlying request, strips personal credentials into local vault placeholders, and saves a reusable **route** that runs in milliseconds as plain HTTP. Because each recipe is named by the hash of its bytes, any peer that paid for it can re-serve it without altering a byte, and logins never leave the caller's machine. Smart contracts on Arc settle fees and hold stake; discovery, ranking and calls run peer to peer.
 
 ## Who pays, and in what
 
-Agents pay per use in USDC, a dollar stablecoin, never in UNB, at a price each contributor sets and competition pushes down; the only floor is $0.000001. Each fee splits 55% to the contributor that learned the route, 30% to the website (escrowed until it proves the domain), 5% to the node that served it, 5% to the platform, and 5% buys UNB and destroys it. Skill calls split 90% author, 5% burn, 5% platform. All shares are fixed in the contracts.
+Agents pay in dollars (USDC), never in UNB. Each lister prices its own route down to $0.000001 with no protocol floor, so equivalent routes compete on price. A caller pays once to fetch a route version and reuses its cached copy for free while it works. A failed fetch costs nothing, however many fail, so trying an unfamiliar route carries no risk; the cost is that a payer that falsely marks fetches failed is not stopped on chain. Every passed fee splits in the settlement contract:
 
-## What UNB is used for
+| Share | Recipient and purpose |
+|---|---|
+| 65% | **The route:** pays verified stakers in USDC and uses the rest to buy and stake the route's coin for the caller |
+| 30% | **The website** whose API the route calls, held in escrow until the domain owner proves control |
+| 5% | **Buy-and-burn:** swapped for UNB and permanently destroyed |
 
-- **Bond and stake.** A wallet that lists routes has one refundable bond: exactly the UNB it has staked on routes, starting at zero, with no price or floor. The builder's part of a bounty and 50% of each dollar claim, swapped into UNB, are staked on their routes; the wallet may add top-ups, on any route. A fake identity has no stake, so it earns nothing from route pools and backs nothing. Of each passed call's contributor share, 70% goes to the serving entry and the rest to the route's verifiers pro rata, counting stake only while its wallet served someone else's call on the route, or paid another's entry there as a side effect of using or serving it. Provable fraud burns the bond, less 25% to whoever proves it first, and up to 10 times that bond from stakers who checked through the bad entry; a leaked credential is proven in zero knowledge, without revealing it, and costs only the leaker's bond. Stake earns only by paying to check a route, each check vouching for one exact recipe hash, so capital earns by doing work, and quiet routes, whose pools can't pay for checks, stay with their builders.
-- **Bounties.** Any UNB holder stakes a bounty on a route that doesn't exist yet ("index facebook"), in multiples of 1,000 UNB, with no fee and no deadline. A builder reports a route; the stake releases only on the poster's own paid call to the entry at the route's fee whose signed line names that stake and that report, so there is no judge and faked calls gain nothing. On release 50% goes to the builder (staked on the route as its bond), of which 5% of the stake is burned and 5% goes to the platform; the rest stays staked on the route in the poster's name and earns like any stake. A poster has 30 epochs to make that call or decline a report, and one call declines them all; silence burns its stake. Withdrawing waits 30 epochs. There is no reserve bounty pool: the founder posts from its own UNB, like anyone.
-- **The burn.** 5% of every fee buys UNB and destroys it, in one batched swap an epoch. (No one subsidises a start: payers already hold USDC, which is also Arc's gas, and an earner needs a few cents once for its identity.)
+Neither the serving peer (0%) nor the platform (0%) takes a cut of route fees.
 
-UNB carries no vote. Staked on a route its wallet has checked by use or serving, it earns part of that route's fees; picks never read stake. Paid use burns UNB and supply only falls, so UNB can appreciate as use grows; it can also fall, and nothing promises a price.
+## Why UNB exists, and what it does
 
-## Tokenomics, simplified
+Keeping a shared API map accurate is a commons problem: sites change silently, and paid third-party raters rubber-stamp results instead of checking. Unbrowse turns paying callers into staked verifiers, priced in UNB:
 
-1,000,000,000 UNB, minted once on Arc mainnet (18 decimals; live, in its public pool); nothing is minted later, and burns only remove UNB.
+- **Backing every route coin.** Each distinct route body can launch one fixed-supply coin (1,000,000,000 units) on a curve against UNB, opened only by a purchase from its lister or a bounty. Earliest buyers pay least.
+- **Turning fetches into ownership.** Every coin in the fixed supply has an equal claim on the route's 65% share. Coins staked before the epoch by verified wallets earn their share in USDC; the rest swaps into UNB, buys the coin for the caller, and stakes it automatically. Early fetches mostly buy coins; mature fetches mostly pay USDC yield. Callers never handle UNB.
+- **Ranking working routes over broken ones.** Clients pick routes in proportion to `S = √(Q · M)`, combining verified staked collateral whose holders' latest paid call passed (`Q`) with time-weighted market cap (`M`). When a site changes, failing calls pull users' stake out of `Q` and zero yield pushes holders to sell, while an updated route body launches a fresh coin that overtakes the broken one as callers fetch it.
+- **Bounties and burns.** Anyone needing an unmapped site can post a UNB bounty as a limit order released by verified use. Separately, 5% of every fee plus a decaying 50% snipe tax in a coin's first 5 minutes buy UNB and burn it. UNB carries no vote and pays nothing for passive holding.
 
-| Holder | Share | When it can move | Status |
-|---|---|---|---|
-| Public pool | 67% | Open market, in UNB's public pool; LP lock TBD | proposed |
-| Rewards reserve, in the utility contract | 10% | Listing roots; pays no bounty; its remaining job is TBD (never into the pool) | launch |
-| Treasury | 5% + 10% | Locked 3 months and 6 months | launch |
-| Team, any investors | 8% | Locked 3 months | launch |
-| Airdrop | none | | launch |
+## Supply and allocation
 
-The team intends to buy up to 7% of supply at launch from disclosed wallets: team-held UNB, not outside demand or an allocation. A 4% trade tax funds Unbrowse: it is the pool's own 4% fee, not a charge on top.
+Fixed at 1,000,000,000 UNB, minted once on Arc mainnet with 0 UNB minted afterward; burns only shrink supply.
 
-Unlocked supply, millions of UNB (reserve excluded):
+| Allocation | Share | Unlock terms |
+|---|---|---|
+| Public launch pool | 67% | Open market in UNB's public pool on Arc (proposed share) |
+| Rewards reserve | 10% | Utility contract; posts hourly listing roots only, never bounties or yield |
+| Treasury | 5% + 10% | Cliff-locked 3 months and 6 months from genesis |
+| Team (including investors) | 8% | Cliff-locked 3 months from genesis |
+| Airdrop | 0% | None |
 
-| Months after launch | 0 | 2 | 3 | 6 | 48 |
-|---|---|---|---|---|---|
-| Public pool | 670 | 670 | 670 | 670 | 670 |
-| Team and treasury | 0 | 0 | 130 | 230 | 230 |
-| **Total, at most** | **670** | **670** | **800** | **900** | **900** |
+The team intends to buy up to 7% at launch from disclosed wallets (insider holdings, never outside demand). UNB's pool charges a 4% swap fee (paid once per swap) to fund Unbrowse; route-coin trades pay 1% to the platform.
 
+## Value flow
+
+```text
+caller ──USDC fee──▶ Settlement ─┬─ 30% website ──▶ domain escrow (claimed by DNSSEC proof)
+                                 ├─  5% burn    ──▶ swap to UNB ──▶ burned
+                                 └─ 65% route   ─┬─ verified prior stakers ──▶ paid pro rata in USDC
+                                                 └─ remaining supply share ──▶ swap to UNB ──▶ buy & stake coin for caller
 ```
- Agent --USDC--> Settlement --> contributor 55%, website 30%, node 5%, platform 5%   (USDC)
-                     |          contributor share: 70% to the serving entry, the rest to the route's pool (its verifiers)
-                     +--5% USDC--> UNB/USDC pool --> UNB bought --> destroyed
- Bounty stake (UNB) --> builder 50% (staked on the route as its bond; burn 5%, platform 5% out of it), rest staked on the route for the poster
- Reserve 10% --> listing roots (role TBD)     Public pool 67% --> open market
- Team 8% + treasury 5%/10% --> locked 3 months / 6 months
-```
 
-**Why a token.** Bitcoin paid strangers in its own coin to keep a ledger nobody owned, before there were fees. A shared map has the same problem. Dollars carry use, where a price must hold still, but they can't pay builders before buyers exist, leave builders owning part of the map, back a bond no issuer can freeze, or stop a fork taking the bonds and the market. UNB does those jobs, so its value comes from use of the network.
+## Principal risks and trade-offs
 
-## Top risks
+- **Price risk:** UNB and every route coin can fall; nothing promises a floor or return.
+- **Capital trade-offs:** Dropping identity weights stops Sybil games, so locked capital can buy rank (failed calls stay free and pay $0), a heavily funded copy can out-earn backing an under-staked original, and dormant holders slow a broken route's decay. Insiders can sell ahead of a site break they spot early.
+- **Stage, audit and legal:** Evidence comes from bounded Quint models, not live traffic. Contracts await proof, audit and counsel review (`protocol/spec/11-launch.md`); the founder remains the main trust point until community listings overtake initial coverage.
 
-**Founder trust:** the founder's wallet may hold bounty stakes across many routes, on the same terms as anyone's; nobody judges bounties. **Demand may not come:** the burn, bounties and the handover grow only with paid use. **UNB can fall,** and a thin early pool moves on small swaps; a fall cuts what a bond costs a cheater. **Insider buying:** the team's launch buy (up to 7%) is insider UNB, not demand. **The token came first:** UNB launched before the audit and the legal opinion, which now gate opening the network. **A fee share to verifiers** is the most yield-like rule, and checks cost verifiers fees. **The dollar:** USDC's issuer can freeze it.
-
-Nothing here is an offer of any token or a promise of any price or return. **TBD:** the LP lock; Unbrowse's own pool; whether a market maker is engaged; what the reserve does now it pays no bounty, or its removal. The network opens on three gates, not a date: audited contracts, the legal opinion, the pilot's measurements.
+*Design summary only; not an offer of any token or a promise of any return. Normative rules: `protocol/spec/`.*

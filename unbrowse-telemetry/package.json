@@ -8,6 +8,6 @@
     "node": ">=20.3"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs && TELEMETRY_TEST_STORE=do node --test test/*.test.mjs"
   }
 }

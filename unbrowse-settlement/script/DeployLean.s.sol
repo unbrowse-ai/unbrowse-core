@@ -1,35 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {Script, console} from "forge-std/Script.sol";
+import {console} from "forge-std/Script.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {UNB} from "../src/lean/UNB.sol";
 import {USDC} from "../src/lean/USDC.sol";
 import {UnbPool} from "../src/lean/Pool.sol";
+import {IUnbPool} from "../src/lean/IUnbPool.sol";
 import {LeanSettlement} from "../src/lean/LeanSettlement.sol";
 import {Domains} from "../src/lean/Domains.sol";
-import {RouteStakes} from "../src/lean/RouteStakes.sol";
-import {Bounties} from "../src/lean/Bounties.sol";
-import {ISP1Verifier, SP1MockVerifier} from "../src/lean/ISP1Verifier.sol";
 import {IIdentityRegistry} from "../src/lean/Listings.sol";
+import {ICoinFetch, ICoinStakes, ICoinBounties} from "../src/coins/ICoins.sol";
+import {DeployCoins} from "./DeployCoins.s.sol";
 
-/// @notice Deploys the test USDC and UNB, a stand-in UNB/USDC pool seeded from the deployer's faucets, the route
-///         stakes' books naming the Settlement deployed straight after them, the lean Settlement (spec §27) on that pool, with its DNSSEC verifier on the IANA root anchors, to a devnet, such as the node app's local Anvil. The
-///         deployer owns the test tokens' faucets and receives the platform share; Settlement gives it no other power.
+/// @notice The one deployment of the whole set, to a devnet such as the node app's local Anvil: the test USDC and UNB,
+///         a stand-in UNB/USDC pool seeded from the deployer's faucets, and then, from one key with nothing sent between
+///         them, in this order:
 ///
-///   The bounties (spec §80, §84) are deployed just before Settlement, which names them, on the adopted parameters
-///   (builder share 50%, respond window 30 epochs; constants in `Bounties`): they ship in every deployment (owner,
-///   4 November 2026, R8.11).
+///           n      Domains          naming Settlement (n+5); makes the DNSSEC verifier
+///           n+1    RouteCoins       naming CoinBounties (n+4) and Settlement (n+5); the whole supply on the curve
+///           n+2    CoinStakes       naming CoinFetch (n+3) and Settlement
+///           n+3    CoinFetch        naming Settlement; checks CoinStakes names it
+///           n+4    CoinBounties     naming Settlement; checks RouteCoins and CoinStakes name it
+///           n+5    LeanSettlement   checks Domains and the coin contracts name it; makes Listings
+///
+///         The key's nonce is checked before each, so a transaction sent in between fails the run instead of wiring the
+///         set to an address nobody holds; after it, every link and the absence of any owner, admin, pause or upgrade
+///         path are checked.
 ///
 ///   IDENTITY_REGISTRY names the chain's ERC-8004 IdentityRegistry, whose owners sign listings (R2.15); unset, a listing
-///   names its contributor by wallet, as on a devnet with no registry.
+///   names its contributor by wallet. COINS_FEE_RECIPIENT names who the curves' 1% trade fee accrues to (brief Q3,
+///   open); unset, the deployer.
 ///
-///   forge script script/DeployLean.s.sol --rpc-url http://127.0.0.1:8545 --broadcast \
-///     --private-key <anvil key>
-contract DeployLean is Script {
+///   forge script script/DeployLean.s.sol --rpc-url http://127.0.0.1:8545 --broadcast --private-key <anvil key>
+contract DeployLean is DeployCoins {
     uint64 constant EPOCH_BLOCKS = 86400; // 24 hours (§26.1) of a devnet's blocks, one a second; a live chain's are its own
-    // The bond is stake on routes only, from zero, with no price (spec §85). Stake taken off a route cools 30 epochs
-    // (`claims.unbond`), which must outlast the 14-epoch vesting so a late fraud still finds it.
-    uint64 constant UNBOND_EPOCHS = 30;
     // The devnet's test USDC counts in 18 decimals, as the node's devnet does; Arc's own counts in 6.
     uint8 constant USDC_DECIMALS = 18;
     // The stand-in pool opens at one USDC a UNB, deep enough that a day's claims barely move it.
@@ -40,67 +45,115 @@ contract DeployLean is Script {
     bytes constant ROOT_ANCHORS = hex"00002b000100000e1000244f660802e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d"
         hex"00002b000100000e10002497280802683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16";
 
-    function run()
-        external
-        returns (USDC usdc, UNB unb, UnbPool pool, LeanSettlement settlement)
-    {
-        vm.startBroadcast();
-        usdc = new USDC(USDC_DECIMALS);
-        unb = new UNB();
-        pool = new UnbPool(usdc, unb);
-        usdc.faucet(msg.sender, SEED);
-        unb.faucet(msg.sender, SEED);
-        usdc.approve(address(pool), SEED);
-        unb.approve(address(pool), SEED);
-        pool.addLiquidity(SEED, SEED, 0, msg.sender);
-        (address verifier, bytes32 program) = leakVerifier();
-        // The books, the domain proofs and the bounties name the contract the deployer makes after them, which Settlement
-        // must be (its constructor checks each).
-        LeanSettlement next = LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + 3));
-        // The open values (R10.11) have no default: the deployer names each, and the constructors refuse zero.
-        // `fraud.juror_stake` (R6.34): JUROR_STAKE, in UNB's smallest unit.
-        RouteStakes stakes = new RouteStakes(next, EPOCH_BLOCKS, ISP1Verifier(verifier), program, vm.envUint("JUROR_STAKE"));
-        // `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6): DOMAIN_DEPOSIT and DOMAIN_WITNESS_FEE, in
-        // USDC's smallest unit; `domain.minority_loss` (spec §87): DOMAIN_MINORITY_LOSS_BPS, in basis points.
-        Domains domains = new Domains(
-            next,
-            ROOT_ANCHORS,
-            ESCROW_WAIT,
-            EPOCH_BLOCKS,
-            vm.envUint("DOMAIN_DEPOSIT"),
-            vm.envUint("DOMAIN_WITNESS_FEE"),
-            vm.envUint("DOMAIN_MINORITY_LOSS_BPS")
-        );
-        address bounties = address(new Bounties(next, unb));
-        settlement = new LeanSettlement(
-            usdc, unb, EPOCH_BLOCKS, UNBOND_EPOCHS, msg.sender, pool,
-            IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes, domains, bounties
-        );
-        vm.stopBroadcast();
-        console.log("USDC:", address(usdc));
-        console.log("UNB:", address(unb));
-        console.log("Pool:", address(pool));
-        console.log("FixedDNSSEC:", settlement.dnssec());
-        console.log("LeanSettlement:", address(settlement));
-        console.log("Listings:", address(settlement.listings()));
-        console.log("RouteStakes:", address(settlement.stakes()));
-        console.log("Domains:", address(settlement.domains()));
-        console.log("Bounties:", bounties);
+    /// @notice Everything the run deployed.
+    struct Lean {
+        USDC usdc;
+        UNB unb;
+        UnbPool pool;
+        Domains domains;
+        LeanSettlement settlement;
+        Deployment coins;
     }
 
-    /// The leak proof's verifier (`fraud.proof_system`) and the pinned leak program's key: SP1's Groth16 verifier and
-    /// `unbrowse-leak-prover vkey`. A local devnet named neither gets SP1's mock shape, which takes only empty proofs;
-    /// any other chain must name both, and never the mock, since with it anyone could forfeit any bond (audit H2, #178).
-    function leakVerifier() internal returns (address verifier, bytes32 program) {
-        verifier = vm.envOr("LEAK_VERIFIER", address(0));
-        program = vm.envOr("LEAK_PROGRAM", bytes32(0));
-        if (verifier == address(0)) {
-            require(block.chainid == 31337, "name LEAK_VERIFIER and LEAK_PROGRAM");
-            verifier = address(new SP1MockVerifier());
-        } else if (block.chainid != 31337) {
-            require(verifier.code.length != 0, "LEAK_VERIFIER has no code");
-            require(verifier.codehash != keccak256(type(SP1MockVerifier).runtimeCode), "LEAK_VERIFIER is the mock");
-            require(program != bytes32(0), "name LEAK_PROGRAM");
+    function run() external returns (Lean memory) {
+        return runFrom(msg.sender);
+    }
+
+    /// @notice Deploys the whole set from `deployer`, then checks it.
+    function runFrom(address deployer) public returns (Lean memory l) {
+        requireDevnet();
+        vm.startBroadcast(deployer);
+        l.usdc = new USDC(USDC_DECIMALS);
+        l.unb = new UNB();
+        l.pool = new UnbPool(l.usdc, l.unb);
+        l.usdc.faucet(deployer, SEED);
+        l.unb.faucet(deployer, SEED);
+        l.usdc.approve(address(l.pool), SEED);
+        l.unb.approve(address(l.pool), SEED);
+        l.pool.addLiquidity(SEED, SEED, 0, deployer);
+        _between(0);
+
+        // The set: Domains at n, the four coin contracts at n+1 to n+4, Settlement at n+5.
+        uint64 n = vm.getNonce(deployer);
+        address settlementAt = vm.computeCreateAddress(deployer, n + 5);
+        Inputs memory inputs = Inputs({
+            unb: address(l.unb),
+            usdc: address(l.usdc),
+            settlement: settlementAt,
+            unbPool: address(l.pool),
+            feeRecipient: vm.envOr("COINS_FEE_RECIPIENT", deployer)
+        });
+        validate(inputs); // the pool trades this USDC for this UNB and answers its mean (audit round 2 M-1)
+        Plan memory p = planFrom(deployer, n + 1);
+
+        _expectNonce(deployer, n, "Domains");
+        l.domains = new Domains(LeanSettlement(settlementAt), ROOT_ANCHORS, ESCROW_WAIT, EPOCH_BLOCKS);
+        _between(5);
+        l.coins = deployCoins(inputs, p);
+        _between(6);
+        _expectNonce(deployer, n + 5, "LeanSettlement");
+        l.settlement = new LeanSettlement(
+            l.usdc,
+            l.unb,
+            EPOCH_BLOCKS,
+            l.pool,
+            IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))),
+            l.domains,
+            ICoinFetch(address(l.coins.fetch)),
+            ICoinStakes(address(l.coins.stakes)),
+            ICoinBounties(address(l.coins.bounties))
+        );
+        vm.stopBroadcast();
+
+        check(l.coins, inputs);
+        checkLean(l);
+        printLean(l);
+    }
+
+    /// @notice What Settlement and Domains must be, beyond the coin set's own checks.
+    function checkLean(Lean memory l) public view {
+        LeanSettlement s = l.settlement;
+        _same(address(s.usdc()), address(l.usdc), "LeanSettlement.usdc");
+        _same(address(s.unb()), address(l.unb), "LeanSettlement.unb");
+        _same(address(s.pool()), address(l.pool), "LeanSettlement.pool");
+        _same(address(s.domains()), address(l.domains), "LeanSettlement.domains");
+        _same(address(s.fetch()), address(l.coins.fetch), "LeanSettlement.fetch");
+        _same(address(s.coinStakes()), address(l.coins.stakes), "LeanSettlement.coinStakes");
+        _same(address(s.coinBounties()), address(l.coins.bounties), "LeanSettlement.coinBounties");
+        _same(address(l.domains.settlement()), address(s), "Domains.settlement");
+        _same(address(s.listings().settlement()), address(s), "Listings.settlement");
+        _same(s.dnssec(), l.domains.dnssec(), "LeanSettlement.dnssec");
+        _equal(s.epochBlocks(), EPOCH_BLOCKS, "LeanSettlement.epochBlocks");
+        // The DNSSEC verifier Domains made keeps ENS's `owner` field, renounced at construction: zero, so nobody can add
+        // or change its algorithms or digests.
+        (bool ok, bytes memory owner) = s.dnssec().staticcall(abi.encodeWithSignature("owner()"));
+        require(ok && abi.decode(owner, (address)) == address(0), "DeployLean: the DNSSEC verifier has an owner");
+        address[3] memory all = [address(s), address(l.domains), address(s.listings())];
+        string[3] memory names = ["LeanSettlement", "Domains", "Listings"];
+        for (uint256 i; i < all.length; ++i) {
+            noAdmin(all[i], names[i]);
+            require(
+                all[i].code.length != 0 && all[i].code.length <= EIP170,
+                string.concat("DeployLean: ", names[i], " is empty or over EIP-170")
+            );
         }
+    }
+
+    function printLean(Lean memory l) public {
+        console.log("USDC:", address(l.usdc));
+        console.log("UNB:", address(l.unb));
+        console.log("Pool:", address(l.pool));
+        console.log("FixedDNSSEC:", l.settlement.dnssec());
+        console.log("LeanSettlement:", address(l.settlement));
+        console.log("Listings:", address(l.settlement.listings()));
+        console.log("Domains:", address(l.domains));
+        print(l.coins);
+    }
+
+    /// This script deploys test tokens with open faucets and a stand-in pool, so it runs only on a local devnet (Anvil
+    /// and Hardhat's 31337, geth's dev 1337), whatever else is named. A live network is deployed by `unbrowse-node chain
+    /// deploy`, on its own USDC and UNB.
+    function requireDevnet() internal view {
+        require(block.chainid == 31337 || block.chainid == 1337, "DeployLean deploys test tokens: devnets only");
     }
 }

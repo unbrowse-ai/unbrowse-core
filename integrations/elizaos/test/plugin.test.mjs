@@ -3,6 +3,9 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { nodeProof, tokenKey } from "unbrowse";
+// The node's signed door, as the SDK's own fake nodes have it.
+import { signing } from "../../../unbrowse-sdk/typescript/test/signed-fixture.mjs";
 import { readFileSync } from "node:fs";
 import plugin, { UnbrowseService, unbrowse, doAction, browseAction, searchAction, callAction, unbrowseProvider, unbrowseRoutesProvider } from "../dist/index.js";
 
@@ -10,6 +13,14 @@ import plugin, { UnbrowseService, unbrowse, doAction, browseAction, searchAction
 const api = JSON.parse(readFileSync(new URL("../../../unbrowse-node/agent-api.json", import.meta.url), "utf8"));
 
 const TOKEN = "agent-token";
+
+/** The node's answer to `/v1/node/proof`: the proof for TOKEN when the asker names its key. */
+function proofAnswer(url, port) {
+  const u = new URL(url, "http://x");
+  if (u.pathname !== "/v1/node/proof") return undefined;
+  const challenge = Uint8Array.from(u.searchParams.get("challenge")?.match(/../g) ?? [], (b) => parseInt(b, 16));
+  return { agents: u.searchParams.get("key") === tokenKey(TOKEN) ? [nodeProof(TOKEN, port, challenge)] : [] };
+}
 const seen = [];
 let server;
 let base;
@@ -27,6 +38,7 @@ function answer(req, body) {
       return [200, { routes: [story, { id: "post-listing", site: "market.example", what: "post a listing", write: true, inputs: [{ name: "title" }] }] }];
     case "POST /v1/do": {
       const call = { ok: true, ms: 212, data: { hits: [{ title: body.inputs?.q ?? "rust" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" };
+      if (body.ask === "ask_0f9b3e4a5e46facc" && body.goal === undefined) return [200, { how: "called", route: story, result: call, outcome: "answered", ask: body.ask }];
       if (body.goal === "search stories") return [200, { how: "called", route: story, result: call }];
       if (body.goal === "search comments") return [200, { how: "learned", picked_by: "judge", route: { ...story, id: "comment-search", what: body.goal }, result: call }];
       if (body.goal === "buy a ticket") return [200, { how: "called", route: { ...story, id: "buy", write: true }, result: { ...call, data: { order: 1 } } }];
@@ -37,8 +49,8 @@ function answer(req, body) {
       return [200, { ok: true, ms: 90, data: { hits: [{ title: body.inputs?.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" }];
     case "POST /v1/routes/post-listing/call":
       return [200, { ok: false, ms: 900, data: null, error: "the site answered 502", paid_unb: null, possible_commit: true, retry: "check_first" }];
-    case "POST /v1/verify":
-      return [200, { route: body.route, entry: body.entry, staked: body.amount }];
+    case "POST /v1/routes/r1/judge":
+      return [200, { route: "r1", verdict: body.verdict, bounty: body.bounty ?? null }];
     case "POST /v1/routes/paused/call":
       return [503, { error: "the node is paused by its owner" }];
     case "POST /v1/browse": {
@@ -53,17 +65,23 @@ function answer(req, body) {
 }
 
 before(async () => {
-  server = http.createServer((req, res) => {
+  server = http.createServer(signing((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       const body = raw ? JSON.parse(raw) : undefined;
+      // The SDK asks the node to prove it holds the token before the token goes: not a request the plugin made.
+      const proof = proofAnswer(req.url, server.address().port);
+      if (proof) {
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify(proof));
+      }
       seen.push({ method: req.method, url: req.url, headers: req.headers, body });
       const [status, json] = answer(req, body);
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(json));
     });
-  });
+  }, () => [TOKEN]));
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -117,7 +135,7 @@ test("the plugin carries a service, an action for every tool the node serves, an
 
 test("actions and the provider stay off without a token", async () => {
   const saved = process.env.UNBROWSE_AGENT_TOKEN;
-  delete process.env.UNBROWSE_AGENT_TOKEN;
+  process.env.UNBROWSE_AGENT_TOKEN = "foreign-process-token";
   try {
     const rt = await runtime({ settings: { UNBROWSE_NODE: base } });
     for (const a of plugin.actions) assert.equal(await a.validate(rt, message("hi")), false);
@@ -162,15 +180,16 @@ test("parameters the planner gives are used as they are, with no model call", as
 });
 
 test("a number the conversation never named is not sent", async () => {
-  const rt = await runtime({ model: "<response><route>r1</route><entry>e1</entry><amount>50</amount></response>" });
-  const before = seen.length;
-  const { result } = await run(plugin.actions.find((a) => a.name === "UNBROWSE_VERIFY"), rt, message("stake on r1 through e1"));
-  assert.equal(result.success, false);
-  assert.match(result.text, /needs amount/);
-  assert.equal(seen.length, before);
-  const named = await runtime({ model: "<response><route>r1</route><entry>e1</entry><amount>5</amount></response>" });
-  const ok = await run(plugin.actions.find((a) => a.name === "UNBROWSE_VERIFY"), named, message("stake 5 on r1 through e1"));
-  assert.deepEqual(last().body, { route: "r1", entry: "e1", amount: 5 });
+  const judge = plugin.actions.find((a) => a.name === "UNBROWSE_JUDGE");
+  const said = "<response><route_id>r1</route_id><verdict>right</verdict><bounty>4</bounty><entry>e1</entry></response>";
+  const rt = await runtime({ model: said });
+  await run(judge, rt, message("r1's answer does the bounty, through entry e1"));
+  assert.equal(last().url, "/v1/routes/r1/judge");
+  assert.equal(last().body.bounty, undefined, "a bounty id the model made up is dropped");
+  assert.equal(last().body.entry, "e1");
+  const named = await runtime({ model: said });
+  const ok = await run(judge, named, message("r1's answer does bounty 4, through entry e1"));
+  assert.equal(last().body.bounty, 4);
   assert.equal(ok.result.success, true);
 });
 
@@ -181,6 +200,16 @@ test("a goal with no value is asked for, and nothing is sent", async () => {
   assert.equal(result.success, false);
   assert.match(said[0].text, /UNBROWSE_DO needs goal/);
   assert.equal(seen.length, before);
+});
+
+test("an ask alone is sent to the node to collect its answer", async () => {
+  const rt = await runtime({ model: "<response><ask>ask_0f9b3e4a5e46facc</ask></response>" });
+  const { result } = await run(doAction, rt, message("collect ask_0f9b3e4a5e46facc"));
+  assert.equal(last().url, "/v1/do");
+  assert.equal(last().body.ask, "ask_0f9b3e4a5e46facc");
+  assert.equal(last().body.goal, undefined);
+  assert.equal(result.success, true);
+  assert.equal(result.data.reply.ask, "ask_0f9b3e4a5e46facc");
 });
 
 test("a node that refuses is answered as text, not thrown", async () => {
