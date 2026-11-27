@@ -346,6 +346,7 @@ jobs:
               "unbrowse-node/target/release/unb",
               "unbrowse-browser/cli/target/release/agent-browser",
               "unbrowse-node/window/zig-out/Unbrowse.app",
+              "integrations/apple-intelligence/.build/dist",
           )
           with tarfile.open("inputs/mac-inputs.tar.gz") as archive:
               members = archive.getmembers()
@@ -366,6 +367,10 @@ jobs:
           done
           mkdir -p unbrowse-node/window/zig-out
           ditto "$root/unbrowse-node/window/zig-out/Unbrowse.app" unbrowse-node/window/zig-out/Unbrowse.app
+          if [ -d "$root/integrations/apple-intelligence/.build/dist" ]; then
+            mkdir -p integrations/apple-intelligence/.build/dist
+            ditto "$root/integrations/apple-intelligence/.build/dist" integrations/apple-intelligence/.build/dist
+          fi
       - name: Load Developer ID and package
         env:
           VERSION: ${{ needs.version.outputs.version }}

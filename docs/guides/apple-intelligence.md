@@ -47,7 +47,19 @@ Pass `--json` for machine-readable output (`{"ok": true, "model": "apple-intelli
 
 ## 3. Use in Shortcuts, Siri, and Spotlight
 
-Unbrowse defines four macOS `AppIntents` and a `UnbrowseRouteEntity` type:
+### Chain Unbrowse with Shortcuts' "Use Model" action (macOS 26+)
+
+Shortcuts on macOS 26 includes Apple's built-in **Use Model** action (On-Device or Private Cloud Compute). You can combine it with `unbrowse-apple` in two steps:
+
+1. Add **Run Shell Script** running `~/.local/bin/unbrowse-apple do --goal "top stories" --url "https://hn.algolia.com/?q=apple"` (or `unbrowse-apple ask "..."`).
+2. Add **Use Model**, pass the output of step 1 as input, and write your instruction (for example: *"List the top 5 stories with titles and links as bullet points"*).
+3. Send the result to **Show Result**, **Create Note**, **Add Reminder**, or **Copy to Clipboard**, and trigger it from Siri, Spotlight, or the menu bar.
+
+Because Unbrowse returns clean structured JSON instead of megabytes of HTML, the on-device model gets high-signal data while staying well inside its token limit.
+
+### Native `AppIntents` in Swift macOS apps
+
+The `UnbrowseAppleIntelligence` Swift package also provides four macOS `AppIntents` and a `UnbrowseRouteEntity` type ready to compile into any Swift macOS app or App Intents extension built with Xcode:
 
 | Action | Siri / Spotlight phrase | What it does |
 |---|---|---|
@@ -55,16 +67,6 @@ Unbrowse defines four macOS `AppIntents` and a `UnbrowseRouteEntity` type:
 | **Search Unbrowse Routes** (`UnbrowseSearchIntent`) | "Search routes in Unbrowse" | Searches learned and network routes and returns selectable `UnbrowseRouteEntity` items |
 | **Run Unbrowse Route** (`UnbrowseCallIntent`) | "Run a route with Unbrowse" | Calls a learned route with optional JSON inputs |
 | **Ask Apple Intelligence with Unbrowse** (`UnbrowseAskAppleIntelligenceIntent`) | — | Runs the on-device `FoundationModels` agent with Unbrowse tools (macOS 26+) |
-
-### Chain Unbrowse with Shortcuts' "Use Model" action (macOS 26+)
-
-Shortcuts on macOS 26 includes Apple's built-in **Use Model** action (On-Device or Private Cloud Compute). You can combine it with Unbrowse in two steps:
-
-1. Add **Ask Website with Unbrowse** (or **Run Shell Script** with `/Users/<you>/.local/bin/unbrowse-apple do --goal "top stories" --url "https://hn.algolia.com/?q=apple"`).
-2. Add **Use Model**, pass the output of step 1 as input, and write your instruction (for example: *"List the top 5 stories with titles and points as bullet points"*).
-3. Send the result to **Show Result**, **Create Note**, **Add Reminder**, or **Copy to Clipboard**.
-
-Because Unbrowse returns clean structured JSON instead of megabytes of HTML, the on-device model gets high-signal data while staying well inside its token limit.
 
 ## 4. Embed Unbrowse tools in your Swift Mac app
 
@@ -98,4 +100,4 @@ swift run unbrowse-apple ask "What routes do I have?"
 swift run unbrowse-apple-tests
 ```
 
-See [`integrations/apple-intelligence/README.md`](../../integrations/apple-intelligence/README.md) for architecture details, `Metadata.appintents` extraction, and live testing.
+See [`integrations/apple-intelligence/README.md`](../../integrations/apple-intelligence/README.md) for architecture details and live testing.

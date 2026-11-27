@@ -45,9 +45,6 @@ apple_dist="$root/integrations/apple-intelligence/.build/dist"
 if [ -x "$apple_dist/unbrowse-apple" ]; then
   install -m 0755 "$apple_dist/unbrowse-apple" "$app/Contents/MacOS/"
 fi
-if [ -d "$apple_dist/Metadata.appintents" ]; then
-  ditto "$apple_dist/Metadata.appintents" "$app/Contents/Resources/Metadata.appintents"
-fi
 
 # Each program, then the bundle that seals them and its Resources. Ad hoc, a downloaded copy is quarantined until its
 # owner opens it once by hand (the release notes say how).

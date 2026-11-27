@@ -363,6 +363,33 @@ struct SelfTestRunner {
         try assertTrue(envOut.contains("Real Story Title"), "unwrapped site data preserved")
         try assertTrue(envOut.contains("rt_1"), "route_id preserved")
         try assertTrue(!envOut.contains("xxxx"), "bulky route metadata stripped")
+
+        // Write-safety warnings (possible_commit + retry) MUST survive compaction on both do and call paths.
+        let doWriteFail: [String: Any] = [
+            "how": "called",
+            "route": ["id": "rt_write_1"],
+            "result": [
+                "ok": false,
+                "error": "connection reset after POST",
+                "possible_commit": true,
+                "retry": "check_first",
+            ],
+        ]
+        let doWriteOut = ResponseCompactor.compactJSON(try JSONSerialization.data(withJSONObject: doWriteFail), maxChars: 800)
+        try assertTrue(doWriteOut.contains("\"possible_commit\":true"), "possible_commit preserved on do: \(doWriteOut)")
+        try assertTrue(doWriteOut.contains("\"retry\":\"check_first\""), "retry preserved on do: \(doWriteOut)")
+
+        let callWriteFail: [String: Any] = [
+            "ok": false,
+            "data": NSNull(),
+            "error": "timed out after submit",
+            "possible_commit": true,
+            "retry": "never",
+            "fields": ["ignored"],
+        ]
+        let callWriteOut = ResponseCompactor.compactJSON(try JSONSerialization.data(withJSONObject: callWriteFail), maxChars: 800)
+        try assertTrue(callWriteOut.contains("\"possible_commit\":true"), "possible_commit preserved on call: \(callWriteOut)")
+        try assertTrue(callWriteOut.contains("\"retry\":\"never\""), "retry preserved on call: \(callWriteOut)")
     }
 
     static func testClientSignsAndResolvesGrant() async throws {

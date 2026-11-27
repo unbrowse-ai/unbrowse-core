@@ -39,10 +39,46 @@ public struct UnbrowseRouteEntityQuery: EntityStringQuery {
     public init() {}
 
     public func entities(for identifiers: [String]) async throws -> [UnbrowseRouteEntity] {
-        let wanted = Set(identifiers)
         let client = UnbrowseNodeClient()
-        let routes = try await client.searchRoutes(query: "")
-        return routes.filter { wanted.contains($0.id) }.map(UnbrowseRouteEntity.init(summary:))
+        let local = (try? await client.searchRoutes(query: "")) ?? []
+        var byID = Dictionary(uniqueKeysWithValues: local.map { ($0.id, UnbrowseRouteEntity(summary: $0)) })
+        var resolved: [UnbrowseRouteEntity] = []
+        for id in identifiers {
+            if let hit = byID[id] {
+                resolved.append(hit)
+                continue
+            }
+            // Fall back to search by id or route inspect so saved network routes also resolve.
+            if let searched = try? await client.searchRoutes(query: id),
+               let match = searched.first(where: { $0.id == id })
+            {
+                let entity = UnbrowseRouteEntity(summary: match)
+                byID[id] = entity
+                resolved.append(entity)
+                continue
+            }
+            if let data = try? await client.inspectRoute(id: id),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            {
+                let site = (obj["site"] as? String) ?? ""
+                let desc = (obj["what"] as? String) ?? (obj["description"] as? String) ?? id
+                let method = (obj["method"] as? String) ?? "GET"
+                let path = (obj["path"] as? String) ?? ""
+                let summary = UnbrowseRouteSummary(
+                    id: id,
+                    site: site,
+                    title: site.isEmpty ? desc : "\(site): \(desc)",
+                    description: desc,
+                    method: method,
+                    path: path,
+                    remote: true
+                )
+                let entity = UnbrowseRouteEntity(summary: summary)
+                byID[id] = entity
+                resolved.append(entity)
+            }
+        }
+        return resolved
     }
 
     public func entities(matching string: String) async throws -> [UnbrowseRouteEntity] {
