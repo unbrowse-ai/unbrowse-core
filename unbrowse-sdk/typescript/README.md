@@ -8,12 +8,11 @@ A **route** is a website's own API call, learned once by the node's browser and 
 The node keeps the routes, the logins and, once something needs it, the browser; the client is how an agent or a
 script talks to it.
 
-> This is the client for the **local node** (`http://127.0.0.1:7788`). For the hosted API at unbrowse.ai, use
-> [`@unbrowse/sdk`](https://www.npmjs.com/package/@unbrowse/sdk).
+> This is the client for the **local node** (`http://127.0.0.1:7788`). Legacy hosted API users should migrate to the local node.
 
 **Install the app** (no Node or npm needed). Open the [latest release](https://github.com/unbrowse-ai/unbrowse/releases/latest)
-and choose your platform's installer under Assets if available. The release lists its SHA-256 in `SHA256SUMS`.
-If your platform's installer is absent, use the npm instructions below.
+and choose your platform's installer under Assets (Apple-silicon Mac, Windows x64, Linux x64 or ARM64). The release lists its SHA-256 in `SHA256SUMS`.
+On supported platforms without a standalone installer, you can also install via npm below (or use the npm package as a TypeScript client against a running node).
 The window starts the node (MCP at `http://127.0.0.1:7788/mcp`) and connects your
 agents and a remote MCP address.
 
