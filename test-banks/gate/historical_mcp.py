@@ -40,13 +40,20 @@ def valid_request(message):
     return request_id is None or type(request_id) in (str, int, float)
 
 
-def valid_reply(answer, request_id):
+def valid_reply(answer, request_id, method=None):
     if not isinstance(answer, dict) or answer.get("jsonrpc") != "2.0" or "id" not in answer:
         return False
     if type(answer["id"]) is bool or answer["id"] != request_id:
         return False
     if "result" in answer:
-        return "error" not in answer and isinstance(answer["result"], dict)
+        if "error" in answer:
+            return False
+        result = answer["result"]
+        if method == "tools/list":
+            return isinstance(result, dict) and isinstance(result.get("tools"), list)
+        if method == "initialize":
+            return isinstance(result, dict)
+        return True
     error = answer.get("error")
     return (isinstance(error, dict) and type(error.get("code")) is int
             and isinstance(error.get("message"), str))
@@ -66,7 +73,7 @@ def forward(url, headers, line, message, output_lock):
         body = response.read()
         if response.status == 200:
             answer = read_json(body)
-            if not valid_reply(answer, message["id"]):
+            if not valid_reply(answer, message["id"], message.get("method")):
                 raise ValueError("MCP reply has an invalid response envelope")
             if "result" in answer:
                 sessions = [value.strip() for value in (response.headers.get_all("mcp-session-id") or []) if value.strip()]
