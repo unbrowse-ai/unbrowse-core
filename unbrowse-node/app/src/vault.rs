@@ -917,7 +917,7 @@ pub(crate) fn route_sharing_guard(keys: &dyn KeyStore) -> Result<impl Fn(&str) -
 }
 
 fn sharing_passwords(keys: &dyn KeyStore, logins: Vec<Login>) -> Result<Vec<unbrowse_learn::trace::Written>, String> {
-    let keep = crate::vault_keep(Ok(keys))?;
+    let keep = crate::vault::keep(Ok(keys))?;
     let sealed: BTreeMap<String, String> = store::read_json_strict(&keep.file, &unbrowse_files::VAULT_SEALED)?;
     let root = RootKey::load(keys).map_err(|e| e.to_string())?;
     let mut passwords = Vec::with_capacity(logins.len());
@@ -2071,7 +2071,7 @@ mod tests {
     #[test]
     fn sharing_checks_the_bounded_response_before_publication() {
         let keys = with_login();
-        let keep = crate::vault_keep(Ok(&keys)).unwrap();
+        let keep = crate::vault::keep(Ok(&keys)).unwrap();
         add(&keep, "other.example", "owner", "stored", Some("object"), "test").unwrap();
         let shape = serde_json::Value::Object((0..400).map(|i| (format!("field{i}"), serde_json::json!("int"))).collect());
         let body = serde_json::json!({"response": &shape});
@@ -2084,7 +2084,7 @@ mod tests {
     #[test]
     fn sharing_refuses_vault_passwords_in_any_outbound_field() {
         let keys = with_login();
-        let keep = crate::vault_keep(Ok(&keys)).unwrap();
+        let keep = crate::vault::keep(Ok(&keys)).unwrap();
         let stored = "test-password / with symbols";
         add(&keep, "other.example", "owner", "stored", Some(stored), "test").unwrap();
         add(&keep, "other.example", "short", "stored", Some("q9"), "test").unwrap();
