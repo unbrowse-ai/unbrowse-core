@@ -669,11 +669,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         // Whether the call went through a sign-in or a choice: its own answer is what says that took.
         let signed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let browser_signed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signed_in_browser = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut chose = false;
+        let mut chose_in_browser = false;
         // Whether the sign-in's own request carried the login in this call and the site didn't take it: nothing types
         // it again behind that.
         let spent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut client = client.with_sign_in(if browser_setups { crate::setups::signing_in(site.clone(), root_host.clone(), who.to_string(), node.clone(), browser_signed.clone(), spent.clone()) } else { None });
+        let mut client = client.with_sign_in(if browser_setups { crate::setups::signing_in(site.clone(), root_host.clone(), who.to_string(), node.clone(), browser_signed.clone(), spent.clone(), signed_in_browser.clone()) } else { None });
         // The sign-in's own request, where the node holds it: the owner's sign-in made again for the agent's request,
         // kept with the choices a site asks again (`own_asks::Ask::Setups`).
         client = client.with_plain_sign_in(if own && !crate::learn::own_asks::held(crate::learn::own_asks::Ask::Setups) { crate::setups::signing_in_plainly(site.clone(), root_host.clone(), who.to_string(), node.clone(), signed.clone(), spent) } else { None });
@@ -693,7 +695,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             let sends: Vec<&str> = route.graph.steps.iter().flat_map(|s| &s.fields).filter_map(|f| if let unbrowse_learn::Loc::Cookie(c) = &f.loc { Some(c.as_str()) } else { None }).collect();
             let jar: HashMap<String, String> = store::read_json(&store::jar_path(&root_host), &unbrowse_files::JAR);
             if let Some(choice) = crate::setups::load(&site).into_iter().find(|s| s.lost_from(&sends, &|c| jar.contains_key(c))).filter(|_| !crate::learn::own_asks::held_at(crate::learn::own_asks::Ask::Setups, "run::setups::earn")) {
-                if let Some(earned) = crate::setups::earn(&choice, &root_host, &site, who, None) {
+                let (jar, opened) = crate::setups::earn(&choice, &root_host, &site, who, None);
+                chose_in_browser |= opened;
+                if let Some(earned) = jar {
                     client.absorb(earned);
                     chose = true;
                 }
@@ -734,7 +738,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         };
         // The site answered with the page that asks what the owner already chose: it is chosen again, and asked again.
         if let Some(choice) = answer.as_ref().ok().filter(|_| can_choose).and_then(|v| crate::setups::load(&site).into_iter().find(|s| s.asked_by(v))).filter(|_| !crate::learn::own_asks::held_at(crate::learn::own_asks::Ask::Setups, "run::setups::earn")) {
-            if let Some(jar) = crate::setups::earn(&choice, &root_host, &site, who, None) {
+            let (jar, opened) = crate::setups::earn(&choice, &root_host, &site, who, None);
+            chose_in_browser |= opened;
+            if let Some(jar) = jar {
                 client.absorb(jar);
                 chose = true;
                 (answer, ledger) = client.call_with_ledger(&values);
@@ -752,7 +758,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         if route.body.is_some() && calls_the_body() {
             eprintln!("   [call] {}: ran {}", route.id, if answered_by.ran_body() { "the body it was learned as by example" } else { "its graph, the body beside it" });
         }
-        browser_used = setup_used_browser || answered_by.used_browser();
+        browser_used = chose_in_browser || signed_in_browser.load(std::sync::atomic::Ordering::Relaxed) || answered_by.used_browser();
         fell_back = answered_by.fell_back();
         unheld = answered_by.unheld();
         made = answered_by.made().clone();
