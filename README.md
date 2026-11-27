@@ -103,9 +103,11 @@ On Apple silicon Macs running macOS 26+ with Apple Intelligence enabled, `unbrow
 ```bash
 unbrowse-apple status                                                           # check Apple Intelligence and the local node
 unbrowse-apple ask "Top Rust stories on Hacker News" --url "https://hn.algolia.com/?q=rust"
+unbrowse-apple notch                                                            # MacBook Notch Dynamic Island HUD + Menu Bar companion
+unbrowse-apple shortcut                                                         # sign and open Ask Unbrowse.shortcut in Apple Shortcuts
 ```
 
-Use `unbrowse-apple` directly from Terminal or Shortcuts' **Run Shell Script** (chainable with Shortcuts' **Use Model** Apple Intelligence action), or embed the Swift package ([`integrations/apple-intelligence/`](integrations/apple-intelligence)) in any macOS Swift app or extension for `UnbrowseTools.all()` (`FoundationModels`) and native `AppIntents` (Siri, Spotlight, and Shortcuts). Full setup and examples: [docs/guides/apple-intelligence.md](docs/guides/apple-intelligence.md).
+Use `unbrowse-apple` from Terminal, the **MacBook Notch HUD** (`unbrowse-apple notch`, supporting URL drag-and-drop and clipboard detection), or **Apple Shortcuts** (`unbrowse-apple shortcut` for one-click Siri/Spotlight/Menu Bar setup, plus native `UnbrowseIntents.appex` in Xcode-built Mac releases). Embed [`integrations/apple-intelligence/`](integrations/apple-intelligence) in any macOS Swift app for `UnbrowseTools.all()` (`FoundationModels`) and `AppIntents`. Full setup and examples: [docs/guides/apple-intelligence.md](docs/guides/apple-intelligence.md).
 
 ### Useful local commands
 

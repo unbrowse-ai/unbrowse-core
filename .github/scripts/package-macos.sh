@@ -45,6 +45,10 @@ apple_dist="$root/integrations/apple-intelligence/.build/dist"
 if [ -x "$apple_dist/unbrowse-apple" ]; then
   install -m 0755 "$apple_dist/unbrowse-apple" "$app/Contents/MacOS/"
 fi
+if [ -d "$apple_dist/UnbrowseIntents.appex/Contents/Resources/Metadata.appintents" ]; then
+  mkdir -p "$app/Contents/PlugIns"
+  ditto "$apple_dist/UnbrowseIntents.appex" "$app/Contents/PlugIns/UnbrowseIntents.appex"
+fi
 
 # Each program, then the bundle that seals them and its Resources. Ad hoc, a downloaded copy is quarantined until its
 # owner opens it once by hand (the release notes say how).
@@ -63,6 +67,10 @@ for p in "$app"/Contents/MacOS/*; do
   esac
   sign --identifier "$id" "$p"
 done
+if [ -d "$app/Contents/PlugIns/UnbrowseIntents.appex" ]; then
+  sign --identifier network.unbrowse.window.intents "$app/Contents/PlugIns/UnbrowseIntents.appex/Contents/MacOS/UnbrowseIntents"
+  sign --identifier network.unbrowse.window.intents "$app/Contents/PlugIns/UnbrowseIntents.appex"
+fi
 sign "$app"
 codesign --verify --strict "$app"
 # The browser program, signed the same way on its own, for the tarball and the add-on.
