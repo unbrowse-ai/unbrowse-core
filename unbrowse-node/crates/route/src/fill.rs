@@ -38,6 +38,11 @@ impl Built {
                 cookies.iter().find(|(k, _)| k == name).or_else(|| cookies.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))).map(|(_, v)| v.clone())
             }
             Sent::Header(name) => self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name) && !k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone()),
+            Sent::Origin => Some(self.url.origin().ascii_serialization()),
+            Sent::Host => self.url.host_str().map(String::from),
+            Sent::Pathname => Some(self.url.path().to_string()),
+            Sent::Address => Some(self.url.to_string()),
+            Sent::Search => Some(self.url.query().map(|q| format!("?{q}")).unwrap_or_default()),
         }
     }
 
@@ -414,6 +419,34 @@ mod tests {
 
     fn part(name: &str) -> Part {
         Part { name: name.into(), filename: None, content_type: None, text: None, json: None, types: Default::default() }
+    }
+
+    /// A value the page's own script makes is a way of its own (`route.value-dag`, `learn.reference`): one function of
+    /// that script, called with what the page handed it (the request's origin, its path, its method as it is sent), and
+    /// run by the world, which holds the page. After it, the value the first learn's request carried, sent only where
+    /// no way before it made one: a world that runs no page code still sends what the page sent. The function counts
+    /// at rung 2, the recalled value at 0, and the hole reads back as it was written: data, never code (`R2.7`).
+    #[test]
+    fn a_function_of_the_pages_own_script_is_a_way_its_world_runs() {
+        let made: Expr = serde_json::from_value(json!({ "op": "function", "module": "100", "export": "kc", "args": [
+            { "op": "sent", "part": { "of": "origin" } }, { "op": "sent", "part": { "of": "pathname" } }, { "op": "sent", "part": { "of": "method" } },
+        ] }))
+        .expect("a function is an expression");
+        let recalled: Expr = serde_json::from_value(json!({ "op": "recalled", "was": "walked-sig" })).expect("a recalled value is an expression");
+        let sig = Hole { at: Place::Header("x-sig".into()), ways: vec![crate::body::Way { rung: 2, expr: made }, crate::body::Way { rung: 0, expr: recalled }], over: false, open: false };
+        let step = Step { id: "s".into(), method: "GET".into(), url: "https://shop.example/api/search".into(), holes: vec![hole(Place::Query("q".into()), "q"), sig.clone()], body: None, expect: 200, script: None, page: false, writes: false, on_load: false, sets_cookie: false, lifetime: None, shape: None };
+
+        let mut page = said(&[("q", "lamp")]).running_page_code();
+        let built = request(&step, &mut page).expect("the page's function makes the value");
+        assert_eq!(built.part(&Sent::Header("x-sig".into())).as_deref(), Some("100.kc(https://shop.example,/api/search,GET)"), "called with the request as it is sent, not the walk's");
+        assert_eq!(built.rung(), 2);
+
+        let built = request(&step, &mut said(&[("q", "lamp")])).expect("a world with no page code still builds the request");
+        assert_eq!(built.part(&Sent::Header("x-sig".into())).as_deref(), Some("walked-sig"), "the first learn's value, recalled");
+        assert_eq!(built.rung(), 0);
+
+        let text = serde_json::to_string(&sig).unwrap();
+        assert_eq!(serde_json::from_str::<Hole>(&text).unwrap(), sig, "the hole reads back as it was written");
     }
 
     /// A multipart body is written part by part on its own boundary: a part's fixed text as walked, a JSON part with the

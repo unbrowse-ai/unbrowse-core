@@ -231,8 +231,59 @@ fn form_of(step: &Step, body: &Body) -> route::Form {
     }
 }
 
+/// The way a function of the page's own script makes a value (`route.value-dag`): the export, handed what the page
+/// handed it, each a part of the request as it is sent or a literal. None for a function handed something no part of
+/// a request says as a text (the headers as an object): the page makes that value.
+fn function_way(f: &crate::graph::PageFunction) -> Option<Expr> {
+    use crate::graph::{Arg, CallField};
+    let sent = |part: route::Sent| Some(Expr::Sent { part });
+    let args = f
+        .args
+        .iter()
+        .map(|a| match a {
+            Arg::Literal { value } => Some(Expr::text(value.as_str())),
+            Arg::Call { field } => match field {
+                CallField::Origin => sent(route::Sent::Origin),
+                CallField::Host => sent(route::Sent::Host),
+                CallField::Path => sent(route::Sent::Pathname),
+                CallField::Method => sent(route::Sent::Method),
+                CallField::Url => sent(route::Sent::Address),
+                CallField::Search => sent(route::Sent::Search),
+                CallField::Body => sent(route::Sent::Body),
+                CallField::Headers => None,
+            },
+        })
+        .collect::<Option<Vec<Expr>>>()?;
+    Some(Expr::Function { module: f.module.clone(), export: f.export.clone(), args })
+}
+
+/// The holes of the values a step's page makes anew on every call that a function of its own script makes: that
+/// function first, then the value the first learn's request carried (recompute, else recall, else the browser:
+/// `decide.recompute-recall-browser`).
+fn page_made_holes(step: &Step) -> Vec<route::Hole> {
+    step.page_producers
+        .iter()
+        .filter(|p| !step.fields.iter().any(|f| f.loc == p.loc))
+        .filter_map(|p| {
+            let made = function_way(p.function.as_ref()?)?;
+            let mut ways = vec![Way { rung: 2, expr: made }];
+            if let Some(was) = &p.recalled {
+                ways.push(Way { rung: 0, expr: Expr::Recalled { was: was.clone() } });
+            }
+            Some(route::Hole { at: place_of(&p.loc), ways, over: false, open: false })
+        })
+        .collect()
+}
+
 /// One step of a graph as a step of a body.
 pub fn step_of(graph: &Graph, step: &Step) -> route::Step {
+    let made_by_the_page = page_made_holes(step);
+    // The page's own request is the step's only while some value of it has no way of the body's: a step whose every
+    // page-made value a function of the page's makes is the body's to build.
+    let the_pages = step.is_page_signed()
+        && (step.page_producers.is_empty()
+            || made_by_the_page.len() < step.page_producers.len()
+            || step.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed)));
     let holes = step
         .fields
         .iter()
@@ -247,6 +298,7 @@ pub fn step_of(graph: &Graph, step: &Step) -> route::Step {
             }
             route::Hole { at: place_of(&f.loc), ways, over: !held.is_empty(), open }
         })
+        .chain(made_by_the_page)
         .collect();
     route::Step {
         id: step_id(step.exchange),
@@ -257,7 +309,7 @@ pub fn step_of(graph: &Graph, step: &Step) -> route::Step {
         expect: step.status,
         // A page is asked for as a page; a call a page's script made goes out from that page.
         script: (!graph.asks_as_a_page(step)).then(|| route::Caller { origin: graph.page_origin.clone() }),
-        page: step.is_page_signed(),
+        page: the_pages,
         writes: crate::ledger::writes(step),
         on_load: step.on_load,
         sets_cookie: step.sets_cookie,
@@ -1288,6 +1340,13 @@ impl<F: Fetch + ?Sized> route::World for Replaying<'_, F> {
         crate::generated::compute(source, &request, &sent.cookies(), &self.fetch.environment())
     }
 
+    /// The page's own export, run on the page the route carries (`Fetch::environment`), handed what the body made for
+    /// it: the one runner of a page's function, as the graph's caller runs it (`slice::call`).
+    fn function(&mut self, module: &str, export: &str, args: &[String], _sent: &route::Built) -> Option<String> {
+        let function = crate::graph::PageFunction { module: module.to_string(), export: export.to_string(), args: args.iter().map(|v| crate::graph::Arg::Literal { value: v.clone() }).collect() };
+        crate::slice::call(&function, &serde_json::Value::Null, &self.fetch.environment())
+    }
+
     fn program_reading(&mut self, source: &str, sent: &route::Built, fed: &[(route::Reach, Option<String>)]) -> Option<String> {
         let request = Request { method: sent.method.clone(), url: sent.url.clone(), exchange: 0, headers: sent.headers.clone(), body: sent.body.as_deref().map(unbrowse_route::wire::bytes_of) };
         // The program sees what its reads were fed and nothing else of the session, as it was held to the walks: the
@@ -1742,6 +1801,73 @@ pub(crate) mod tests {
         assert_eq!(hole("lang").ways[0].expr, Expr::text("en"), "the graph's, as it stands");
         // A body whose every hole a graph says lays nothing: what runs is the graph's own.
         assert!(overlay(&graph, Some(&body_of(vec![script_step("x0", "/api/search", vec![own], &items)]))).laid.is_empty());
+    }
+
+    /// A value the page makes anew on every call, written by an export of the page's own module, is a hole of its step
+    /// (`route.value-dag`): its ways are that function, handed the request as it is sent, then the value the first
+    /// learn's request carried. The step is the body's to make, no longer the page's: a call makes the value by running
+    /// the page's own export in the sandbox, on the page the route carries, and where no page code runs the first
+    /// learn's value goes. A page-made value with no function of the page's to call stays the page's to make.
+    #[test]
+    fn a_page_made_value_the_pages_function_makes_is_a_hole_it_fills_then_the_walks_value() {
+        let items = serde_json::json!({ "items": [] });
+        let mut step = graph_step_at(0, "/api/search?q={q}", serde_json::json!([query_input("q", "q", "lamp")]), &items);
+        step["page_signed"] = serde_json::json!(true);
+        step["needs_browser"] = serde_json::json!(true);
+        step["page_producers"] = serde_json::json!([{
+            "loc": { "in": "header", "key": "x-sig" },
+            "producer": { "script": "https://cdn.app.example/main.js", "at": 0 },
+            "recalled": "walked-sig",
+            "function": { "module": "100", "export": "kc", "args": [{ "from": "call", "field": "origin" }, { "from": "call", "field": "path" }, { "from": "call", "field": "method" }] },
+        }]);
+        let graph = the_graph(vec![step.clone()]);
+        let body = from_graph(&graph, "shop.example");
+        let sent = |part: route::Sent| Expr::Sent { part };
+        let hole = body.steps[0].holes.iter().find(|h| h.at == Place::Header("x-sig".into())).expect("a hole for the value the page makes");
+        assert_eq!(
+            hole.ways,
+            vec![
+                Way { rung: 2, expr: Expr::Function { module: "100".into(), export: "kc".into(), args: vec![sent(route::Sent::Origin), sent(route::Sent::Pathname), sent(route::Sent::Method)] } },
+                Way { rung: 0, expr: Expr::Recalled { was: "walked-sig".into() } },
+            ],
+            "the page's function, then the first learn's value"
+        );
+        assert!(!body.steps[0].page, "every value the page made has a way of the body's: the step is the body's to make");
+
+        let mut bare = step.clone();
+        bare["page_producers"][0].as_object_mut().unwrap().remove("function");
+        let without = from_graph(&the_graph(vec![bare]), "shop.example");
+        assert!(without.steps[0].page && !without.steps[0].holes.iter().any(|h| h.at == Place::Header("x-sig".into())), "with no function to call, the page makes it");
+
+        let header = |built: &route::Built| built.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.clone());
+        let built = filled_from(&body.steps[0], &graph, &asked("kettle"), &Empty { jar: false }, &HashMap::new(), &HashMap::new(), Reading::take()).expect("the step builds");
+        assert_eq!(header(&built).as_deref(), Some("walked-sig"), "no page code runs here: the first learn's value");
+
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the page's function is not run");
+            return;
+        }
+        struct Page;
+        impl Fetch for Page {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                Empty { jar: false }.fetch(req)
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn environment(&self) -> crate::generated::Environment {
+                use crate::slice::module_call_tests::{CHUNK, MAIN, RUNTIME};
+                crate::generated::Environment {
+                    page_url: Some("https://shop.example/search".into()),
+                    html: Some("<html><head></head><body></body></html>".into()),
+                    scripts: [("https://cdn.app.example/runtime.js", RUNTIME), ("https://cdn.app.example/main.js", MAIN), ("https://cdn.app.example/chunk7.js", CHUNK)].iter().map(|(u, b)| (u.to_string(), b.to_string())).collect(),
+                    ..crate::generated::Environment::default()
+                }
+            }
+        }
+        let built = filled_from(&body.steps[0], &graph, &asked("kettle"), &Page, &HashMap::new(), &HashMap::new(), Reading::take()).expect("the step builds");
+        assert_eq!(header(&built).as_deref(), Some("sig:/api/search:GET"), "the page's own export, run on the route's page, for this request");
+        assert_eq!(built.rung(), 2);
     }
 
     /// A step the graph reads as the page's to make only because it could not say one value (it reads that value as
