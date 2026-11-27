@@ -1082,7 +1082,9 @@ fn run(
             // So is a header the step sends as the walk saw it, with no source (`Unconfirmed`): the first learn's value,
             // recalled. A refusal (the site answered, and not a door) is the browser's to make the call on its page.
             let recalls_the_walk = step.fields.iter().any(|f| matches!(f.loc, Loc::Header(_)) && matches!(f.class, Class::Unconfirmed { .. }));
-            if recalled_at == Some(n) || (recalls_the_walk && (400..500).contains(&ex.status)) {
+            // Only a read: a step that may change the site is never made again, by the browser or anything else, for a
+            // refusal of what it sent (the write rule, `ledger::writes`, is the one reader of that).
+            if (recalled_at == Some(n) || (recalls_the_walk && (400..500).contains(&ex.status))) && !crate::ledger::writes(step) {
                 eprintln!("   [replay] step {} {} answered {} to the recalled value: the browser makes it", n, req.url.path(), ex.status);
                 let loc = step.page_producers.first().map(|p| p.loc.clone()).unwrap_or(Loc::Url);
                 return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
