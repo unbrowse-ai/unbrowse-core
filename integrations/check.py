@@ -109,8 +109,9 @@ for entry in claude_market.get("plugins", []):
                 fail(f"{rel(mcp_path)}: ${{user_config.{name}}} isn't in plugin.json's userConfig")
         servers = (load_json(mcp_path) or {}).get("mcpServers", {})
         for sname, server in servers.items():
-            if not str(server.get("url", "")).endswith("/mcp"):
-                fail(f"{rel(mcp_path)}: server {sname} should be the node's /mcp")
+            # The token goes through `unbrowse mcp`, which proves the node first; an HTTP entry hands it to the client.
+            if server.get("command") != "unbrowse" or (server.get("args") or [None])[0] != "mcp" or "--agent" not in (server.get("args") or []) or "UNBROWSE_AGENT_TOKEN" in json.dumps(server) or "url" in server or "headers" in server:
+                fail(f"{rel(mcp_path)}: server {sname} should start `unbrowse mcp`, never send the token itself")
     skills = plugin / "skills"
     if skills.is_dir():
         for skill in skills.iterdir():
@@ -139,8 +140,15 @@ for entry in codex_market.get("plugins", []):
         must_exist(skill / "SKILL.md", f"Codex plugin skill {skill.name}")
     servers = (load_json(plugin / manifest.get("mcpServers", ".mcp.json")) or {}).get("mcpServers", {})
     for sname, server in servers.items():
-        if server.get("bearer_token_env_var") != "UNBROWSE_AGENT_TOKEN":
-            fail(f"{src}: server {sname} should send UNBROWSE_AGENT_TOKEN as its bearer token")
+        if (
+            server.get("command") != "unbrowse"
+            or (server.get("args") or [None])[0] != "mcp"
+            or "--agent" not in (server.get("args") or [])
+            or "UNBROWSE_AGENT_TOKEN" in json.dumps(server)
+            or "url" in server
+            or "bearer_token_env_var" in server
+        ):
+            fail(f"{src}: server {sname} should start `unbrowse mcp --agent <which>`, naming the agent, never carrying or sending its token")
 
 # ---- the tools each plugin declares, against what the node serves ----
 
@@ -164,6 +172,11 @@ for skill in [REPO / "skills" / "unbrowse" / "SKILL.md", *HERE.glob("*/skills/un
     text = skill.read_text(encoding="utf-8") if skill.exists() else ""
     if not re.match(r"---\nname: unbrowse\ndescription: .{80,}\n", text):
         fail(f"{rel(skill)}: front matter should open with name: unbrowse and a description")
+    # A bounty is released or a report declined only on the owner's yes (`autobounty::answer`): the skill must never tell
+    # an agent its own word does it.
+    bounties = text.split("**Bounties**", 1)[1].split("\n\n", 1)[0] if "**Bounties**" in text else ""
+    if bounties and not ("your owner" in bounties and "their yes" in bounties):
+        fail(f"{rel(skill)}: the Bounties paragraph must say a release or a decline waits on the owner's yes")
 # The plugins' tool lists and the skill's copies are written by the generator, from agent-api.json and skills/unbrowse:
 # the same check CI's SDK job runs.
 r = subprocess.run([sys.executable, "-I", str(REPO / "unbrowse-sdk" / "codegen" / "generate.py"), "--check"], capture_output=True, text=True)
@@ -172,10 +185,19 @@ if r.returncode:
 
 # ---- links in the READMEs, and words that are no longer true ----
 
+# Where an agent key is made: `unbrowse agent new <name>` on any install, or the window's Agents screen, whose Add agent
+# shows once Settings has Show advanced screens on (window/src/screens/access.zig). Money has no Add agent of its own.
+KEY_PLACE = "`unbrowse agent token` prints the first key's token; `unbrowse agent new <name>` makes another, as the app's Agents screen does (Add agent)"
 STALE = {
-    "Wallet, New agent key": "the window's agent keys are under Money (Add agent); `unbrowse agent token` prints the first",
-    "pays_usd": "the node pays a route's fee itself; no tool takes pays_usd",
+    "Wallet, New agent key": f"there is no Wallet screen: {KEY_PLACE}",
+    "Money, Add agent": f"Money has no Add agent: {KEY_PLACE}",
+    "Money (Add agent": f"Money has no Add agent: {KEY_PLACE}",
+    "window's New agent key": f"the window's button is Add agent, on Agents: {KEY_PLACE}",
+    # unbrowse-core is private: its releases answer 404 to everyone outside the org. Releases are public on unbrowse-ai/unbrowse.
+    "unbrowse-core/releases": "unbrowse-core is private, so outsiders get a 404: link https://github.com/unbrowse-ai/unbrowse/releases",
 }
+# The plugins only: the SDKs still accept pays_usd from older code, and ignore it with a warning.
+STALE_HERE = {"pays_usd": "the node pays a route's fee itself; no tool takes pays_usd"}
 for md in [*HERE.glob("**/*.md")]:
     if SKIP & set(md.relative_to(HERE).parts):
         continue
@@ -186,11 +208,15 @@ for md in [*HERE.glob("**/*.md")]:
         path = target.split("#", 1)[0]
         if path and not (md.parent / path).exists():
             fail(f"{rel(md)}: link to {target} doesn't resolve")
-for p in walk(HERE):
+# What a developer reads on the way to a first call: the integrations, the SDKs, the README, the docs, the skill and the
+# installers' notes.
+WORDED = [HERE, REPO / "unbrowse-sdk", REPO / "docs", REPO / "skills", REPO / "README.md", REPO / ".github" / "scripts"]
+for p in (q for root in WORDED for q in (walk(root) if root.is_dir() else [root])):
     # The tests name the stale words to check they're gone.
     if p.is_file() and p.suffix in {".md", ".json", ".ts", ".py", ".yaml", ".sh", ".toml"} and p.name != "check.py" and not {"test", "tests"} & set(p.parts):
         text = p.read_text(encoding="utf-8")
-        for words, why in STALE.items():
+        stale = {**STALE, **STALE_HERE} if HERE in p.parents else STALE
+        for words, why in stale.items():
             if words in text:
                 fail(f"{rel(p)}: says {words!r}, which is no longer true: {why}")
 

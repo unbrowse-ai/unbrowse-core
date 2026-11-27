@@ -1,3 +1,8 @@
+# Every job here runs on a fresh machine, never on the local runner pool (UNB-166): the pool runs pull-request code
+# and shares a cargo cache across jobs, so nothing built or signed for users runs there. Blacksmith gives each job a
+# fresh VM (UNB-224). Only `updates`, which publishes to npm by trusted publishing, runs on GitHub's own machines:
+# npm's trusted publishing works from cloud-hosted runners only.
+#
 # The update metadata between releases (.github/scripts/updates.mjs): a fresh timestamp every day, so nodes can tell
 # metadata a mirror keeps serving from what is current (a timestamp lasts a week), and canary's release promoted to
 # stable once it has run two days unhalted. Run it by hand to promote a release now, set the canary share, or halt and
@@ -29,23 +34,24 @@ concurrency:
   group: ${{ inputs.action == 'halt' && 'halt' || 'release' }}
   cancel-in-progress: false
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  # The keys sign here and nowhere else: the runner's own Node and npm, the checkout of the script and the roots, and
-  # nothing installed, so nothing a package registry gave a job shares a runner with them.
+  # The key-bearing job runs no dependency install or package manager.
   sign:
     name: Sign the update metadata
     # The default branch (staging) only, where the schedule runs: its updates.mjs is the one that knows a release candidate
     # never reaches stable, which main has only once a release that carries it ships.
     if: github.ref == 'refs/heads/staging'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     environment: release
+    outputs:
+      targets_changed: ${{ steps.sign.outputs.targets_changed }}
+      cosign_required: ${{ steps.sign.outputs.cosign_required }}
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -53,7 +59,17 @@ jobs:
             unbrowse-node/app/src/update.rs
             unbrowse-node/updates
           sparse-checkout-cone-mode: false
-      - name: Sign
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: trusted-main
+          persist-credentials: false
+          sparse-checkout: .github/scripts/updates.mjs
+          sparse-checkout-cone-mode: false
+      - name: Check update root transition metadata before signing
+        run: node .github/scripts/updates.mjs root-check --main-updates "$GITHUB_WORKSPACE/trusted-main/.github/scripts/updates.mjs"
+      - id: sign
+        name: Sign
         env:
           ACTION: ${{ inputs.action || 'refresh' }}
           VALUE: ${{ inputs.value }}
@@ -62,15 +78,50 @@ jobs:
           UNBROWSE_TIMESTAMP_KEY: ${{ secrets.UNBROWSE_TIMESTAMP_KEY }}
         run: |
           case $ACTION in
-            refresh | resume) node .github/scripts/updates.mjs "$ACTION" --out "$RUNNER_TEMP/updates" ;;
-            promote | share | halt) node .github/scripts/updates.mjs "$ACTION" "$VALUE" --out "$RUNNER_TEMP/updates" ;;
+            refresh | resume) node .github/scripts/updates.mjs "$ACTION" --out "$RUNNER_TEMP/updates" --github-output "$GITHUB_OUTPUT" ;;
+            promote | share | halt) node .github/scripts/updates.mjs "$ACTION" "$VALUE" --out "$RUNNER_TEMP/updates" --github-output "$GITHUB_OUTPUT" ;;
             *) echo "::error::no action $ACTION"; exit 1 ;;
           esac
-          mkdir -p updates && (cd "$RUNNER_TEMP/updates" && npm pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/updates" >/dev/null)
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: updates
-          path: updates/*.tgz
+          name: updates-dir
+          path: ${{ runner.temp }}/updates/**
+          if-no-files-found: error
+
+  # Timestamp-only refreshes skip this separately protected quorum step.
+  cosign:
+    name: Co-sign changed targets
+    needs: sign
+    if: needs.sign.outputs.cosign_required == 'true'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    environment: targets-cosign
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/updates.mjs
+            unbrowse-node/app/src/update.rs
+            unbrowse-node/updates
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: updates-dir
+          path: ${{ runner.temp }}/partial
+      - name: Add the independent targets signature
+        env:
+          ACTION: ${{ inputs.action || 'refresh' }}
+          VALUE: ${{ inputs.value }}
+          UNBROWSE_TARGETS_KEY_2: ${{ secrets.UNBROWSE_TARGETS_KEY_2 }}
+          UNBROWSE_TIMESTAMP_KEY: ${{ secrets.UNBROWSE_TIMESTAMP_KEY }}
+        run: node .github/scripts/updates.mjs co-sign "$RUNNER_TEMP/partial" --action "$ACTION" --value "$VALUE" --out "$RUNNER_TEMP/updates"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: updates-cosigned
+          path: ${{ runner.temp }}/updates/**
           if-no-files-found: error
 
   # The root's expiry, read every day: an expired root fails every node's check, and nothing else says it is near. A job
@@ -79,11 +130,11 @@ jobs:
   root:
     name: The root isn't about to expire
     if: github.event_name == 'schedule' && github.ref == 'refs/heads/staging'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -91,13 +142,57 @@ jobs:
             unbrowse-node/app/src/update.rs
             unbrowse-node/updates
           sparse-checkout-cone-mode: false
-      - run: node .github/scripts/updates.mjs root-check
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: trusted-main
+          persist-credentials: false
+          sparse-checkout: .github/scripts/updates.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.2
+      - run: node .github/scripts/updates.mjs root-check --main-updates "$GITHUB_WORKSPACE/trusted-main/.github/scripts/updates.mjs"
+
+  package:
+    name: Package signed update metadata
+    needs: [sign, cosign]
+    if: always() && needs.sign.result == 'success' && (needs.cosign.result == 'success' || needs.cosign.result == 'skipped') && github.ref == 'refs/heads/staging'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/tools/npm
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.2
+      - name: Install lockfile-pinned npm without lifecycle scripts
+        run: npm ci --ignore-scripts --prefix .github/tools/npm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.sign.outputs.cosign_required == 'true' && 'updates-cosigned' || 'updates-dir' }}
+          path: ${{ runner.temp }}/updates
+      - name: Pack with the lockfile-pinned npm CLI
+        run: |
+          mkdir -p updates
+          cd "$RUNNER_TEMP/updates"
+          "$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin/npm" pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/updates" >/dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: updates
+          path: updates/*.tgz
+          if-no-files-found: error
 
   # Publishes what `sign` made, by npm's trusted publishing, which names this workflow and the `release` environment.
   # It reads no signing key.
   updates:
     name: Update metadata
-    needs: sign
+    needs: package
     if: github.ref == 'refs/heads/staging'
     runs-on: ubuntu-24.04
     environment: release
@@ -105,17 +200,26 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
-      - uses: actions/download-artifact@v8
+          sparse-checkout: |
+            .github/scripts/npm-publish.sh
+            .github/tools/npm
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.2
+      - name: Install lockfile-pinned npm without lifecycle scripts
+        run: npm ci --ignore-scripts --prefix .github/tools/npm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: updates
           path: updates
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24
-      - run: npm install -g npm@11.6.2
+          node-version: 24.22.2
       - name: Publish
-        run: sh .github/scripts/npm-publish.sh metadata updates.yml ./updates/*.tgz
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin:$PATH"
+          sh .github/scripts/npm-publish.sh metadata updates.yml ./updates/*.tgz

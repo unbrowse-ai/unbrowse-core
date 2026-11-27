@@ -1,10 +1,17 @@
-"""The signing keys sit in jobs of their own (release-check.yml runs this; external security review round 3,
+"""The signing keys sit in jobs of their own (ci.yml's `papers` job runs this; external security review round 3,
 2026-11-04).
 
 - release.yml has no trigger a pull request can fire.
-- Every job, in any workflow, that names a signing key runs in the `release` environment, installs nothing (no action
-  but checkout and the artifact actions; no `npm install`/`npm ci`/`pip install`/`setup-*`; no script but the signing
-  scripts), and only release.yml and updates.yml have such jobs.
+- Every job, in any workflow, that names a signing key runs in the `release` environment, except the targets quorum
+  co-signer which runs in `targets-cosign`; signing jobs install nothing and build nothing (no action
+  but checkout and the artifact actions; no `npm install`/`npm ci`/`pip install`/`setup-*`, no `cargo build`/`zig build`;
+  no script but the signing scripts), and only release.yml and updates.yml have such jobs.
+- A secret is named however it is written: GitHub reads `secrets.unbrowse_release_key` as `UNBROWSE_RELEASE_KEY`, so
+  names are compared case-folded. The Mac signing and notary secrets are signing keys too.
+- In release.yml and updates.yml, every secret a job reads makes it a signing job: a secret added there under a new
+  name is held to the same rules without this list growing.
+
+- Every job that can mint an OIDC token (`id-token: write`, its own or the workflow's) carries a ref check in its `if`.
 
     python3 .github/scripts/test/check_signing_jobs.py [workflows folder]
 """
@@ -15,18 +22,72 @@ import sys
 
 import yaml
 
-KEYS = ("UNBROWSE_RELEASE_KEY", "UNBROWSE_TARGETS_KEY", "UNBROWSE_TIMESTAMP_KEY")
+KEYS = ("UNBROWSE_RELEASE_KEY", "UNBROWSE_TARGETS_KEY", "UNBROWSE_TARGETS_KEY_2", "UNBROWSE_TIMESTAMP_KEY")
+# The Developer ID certificate and the notary login: they sign and notarize what Macs run.
+MAC_KEYS = ("MACOS_CERTIFICATE", "MACOS_CERTIFICATE_PASSWORD", "APPLE_ID", "APPLE_TEAM_ID", "APPLE_APP_PASSWORD")
+SIGNING = frozenset(KEYS + MAC_KEYS)
+# `secrets.NAME`, in any case: GitHub's secret names are case-insensitive.
+SECRET_REF = re.compile(r"\bsecrets\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
+# Building runs the build's dependencies' code (build scripts, macros, plugins): never beside a key.
+BUILDS = re.compile(r"\b(cargo\s+(build|run|test|check|clippy)|zig\s+build|(npm|bun|pnpm|yarn)\s+run|go\s+(build|run|generate)|xcodebuild|swift\s+build|gradle|mvn)\b")
 ALLOWED_ACTIONS = ("actions/checkout@", "actions/download-artifact@", "actions/upload-artifact@")
 INSTALLS = re.compile(r"\b(npm\s+(install|ci|i|exec)\b|npx\b|bunx\b|bun\s+(install|x)\b|pnpm\s+(install|dlx)\b|yarn(\s+install)?\b|pip3?\s+install|pipx\b|uvx?\b|python3?\s+-m\s+pip|cargo\s+install|apt(-get)?\s+install|brew\s+install|make\b|curl\b|wget\b)")
 SIGNERS = {"release.yml", "updates.yml"}
+# A ref check: the job's `if` names the ref the run is for, or reads the version job's verdict on it (release-version.sh
+# refuses any ref that doesn't release).
+REF_CHECK = re.compile(r"\bgithub\s*\.\s*ref(_name)?\b|\bneeds\s*\.\s*version\s*\.\s*outputs\s*\.\s*(version|channel|sha)\b")
 # A signing job runs the signing scripts, which use Node's built-in crypto and the system's tar, and nothing else from
 # the repository: a packing script runs package managers.
-SCRIPTS = re.compile(r"\b(sh|bash|zsh|python3?|node)\s+(\S+)")
-# A program run by its path (`./x`, `scripts/x.sh`) is a script too.
-RUN_BY_PATH = re.compile(r"(?:^|[\s;&|(])(\.{0,2}/?[\w.-]+/[\w./-]+)")
+# The interpreter is a word of its own: `unbrowse-node <path>` names a file, not `node` running one.
+SCRIPTS = re.compile(r"(?<![\w./-])(sh|bash|zsh|python3?|node)\s+(?:-I\s+)?(\S+)")
+# A program run by its path (`./x`, `scripts/x.sh`) is a script too: a path where a command starts (a line's start, after
+# `;`, `&`, `|`, `(`, `then`, `do` or `exec`), not one handed to a command as an argument.
+RUN_BY_PATH = re.compile(r"(?:^|[;&|(]|\b(?:then|do|exec)\b)[ \t]*(\.{0,2}/?[\w.-]+/[\w./-]+)", re.MULTILINE)
 # Ways to hand a job every secret without naming one: no job, in any workflow, may use them.
 ALL_SECRETS = re.compile(r"toJSON\(\s*secrets\s*\)|secrets\s*\[|secrets:\s*inherit")
-SIGNING_SCRIPTS = (".github/scripts/sign-manifest.mjs", ".github/scripts/updates.mjs")
+SIGNING_SCRIPTS = (
+    ".github/scripts/sign-manifest.mjs",
+    ".github/scripts/sign-artifact-manifest.mjs",
+    ".github/scripts/updates.mjs",
+    ".github/scripts/verify-artifact-manifest.mjs",
+    ".github/scripts/artifact-hashes.py",
+    # Seals the Mac app with codesign, hdiutil and ditto: the system's tools only.
+    ".github/scripts/package-macos.sh",
+    # `python3 - <<'PY'`: code written in the workflow itself.
+    "-",
+)
+
+
+def secrets_in(text: str) -> set[str]:
+    """The secrets `text` reads, by their case-folded names (the token GitHub gives every job is not one)."""
+    return {name.upper() for name in SECRET_REF.findall(text)} - {"GITHUB_TOKEN"}
+
+
+def signing_secrets(text: str, workflow: str) -> set[str]:
+    """The secrets in `text` held to the signing rules: the signing keys anywhere, and any secret in a signing workflow."""
+    names = secrets_in(text)
+    return names if workflow in SIGNERS else names & SIGNING
+
+
+def can_mint_oidc(job: dict, workflow_permissions) -> bool:
+    """Whether the job can ask GitHub for an OIDC token (npm's trusted publishing): its own permissions, else the workflow's."""
+    permissions = job["permissions"] if "permissions" in job else workflow_permissions
+    if permissions == "write-all":
+        return True
+    return isinstance(permissions, dict) and permissions.get("id-token") == "write"
+
+
+def has_ref_check(job: dict) -> bool:
+    """Every way the job's `if` can be true (each side of an `||`) names the ref, or the version job's verdict on it."""
+    condition = job.get("if")
+    if not isinstance(condition, str):
+        return False
+    return all(REF_CHECK.search(alternative) for alternative in condition.split("||"))
+
+
+def names_a_key(text: str) -> bool:
+    upper = text.upper()
+    return any(k in upper for k in SIGNING)
 
 
 def problems(folder: pathlib.Path) -> list[str]:
@@ -41,21 +102,32 @@ def problems(folder: pathlib.Path) -> list[str]:
             bad.append(f"{wf.name} hands a job every secret ({ALL_SECRETS.search(raw).group(0)}): a signing key goes only where it is named")
         doc = yaml.safe_load(raw) or {}
         # A key in the workflow's own env reaches every job of it.
-        if any(k in yaml.safe_dump(doc.get("env") or {}) for k in KEYS):
+        workflow_env = yaml.safe_dump(doc.get("env") or {})
+        if signing_secrets(workflow_env, wf.name) or names_a_key(workflow_env):
             bad.append(f"{wf.name} names a signing key in the workflow's env, which every job reads")
         for name, job in (doc.get("jobs") or {}).items():
+            # A job that can publish by OIDC publishes as this workflow, as a signing job signs as it: a run for a
+            # ref that doesn't release must never reach it (the `release` environment's branch rule is a second lock).
+            if can_mint_oidc(job, doc.get("permissions")) and not has_ref_check(job):
+                bad.append(f"{wf.name}: job {name} can publish by OIDC with no ref check: its `if` must name the ref or read the version job's verdict on it")
             text = yaml.safe_dump(job)
-            if not any(k in text for k in KEYS):
+            held = signing_secrets(text, wf.name)
+            if not held and not names_a_key(text):
                 continue
             where = f"{wf.name}: job {name}"
             if job.get("uses"):
                 bad.append(f"{where} hands a signing key to another workflow ({job['uses']})")
-            if any(k in yaml.safe_dump(job.get("env") or {}) for k in KEYS):
+            job_env = yaml.safe_dump(job.get("env") or {})
+            if signing_secrets(job_env, wf.name) or names_a_key(job_env):
                 bad.append(f"{where} names a signing key in the job's env, which every step reads: name it on the signing step")
             if wf.name not in SIGNERS:
                 bad.append(f"{where} names a signing key: only the release and update metadata jobs may")
-            if job.get("environment") != "release":
-                bad.append(f"{where} reads a signing key outside the release environment")
+            contains_cosign_key = "UNBROWSE_TARGETS_KEY_2" in held
+            expected_environment = "targets-cosign" if contains_cosign_key else "release"
+            if job.get("environment") != expected_environment:
+                bad.append(f"{where} reads a signing key outside the {expected_environment} environment")
+            if contains_cosign_key and held & {"UNBROWSE_RELEASE_KEY", "UNBROWSE_TARGETS_KEY", *MAC_KEYS}:
+                bad.append(f"{where} exposes a key 1, the release key or a Mac key in the co-signing environment")
             for step in job.get("steps", []):
                 uses = step.get("uses")
                 if uses and not uses.startswith(ALLOWED_ACTIONS):
@@ -63,6 +135,8 @@ def problems(folder: pathlib.Path) -> list[str]:
                 run = step.get("run", "")
                 if run and INSTALLS.search(run):
                     bad.append(f"{where} installs something beside a signing key: {INSTALLS.search(run).group(0)}")
+                if run and BUILDS.search(run):
+                    bad.append(f"{where} builds beside a signing key: {BUILDS.search(run).group(0)}")
                 for _, script in SCRIPTS.findall(run or ""):
                     if script not in SIGNING_SCRIPTS:
                         bad.append(f"{where} runs {script} beside a signing key")

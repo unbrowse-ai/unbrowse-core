@@ -12,7 +12,6 @@ Setup runs before any fault, so it may wait as long as the nodes need. Each step
 restarted workload container picks up where it stopped and only signals again.
 """
 
-import re
 import subprocess
 import sys
 import time
@@ -57,7 +56,6 @@ def main():
     # ERC-8004 metadata lands: a peer the registry doesn't list yet is asked again within seconds, so the callers
     # finding the listing below is a-site-listed-by-nodes-booting-together-is-found, not a wait.
     if not N.recall("roles"):
-        # No opening bond: a bond starts at zero and fills only as stake on routes (spec §85, R6.4, R6.8).
         once("fee", lambda: must("node-1", "set_pricing", {"fee": FEE, "auto": False, "floor": 0.1, "ceiling": 1.0}))
         entries = N.recall("entries", {})
         for route in ("route-items", "route-cart", "route-lookup"):
@@ -70,8 +68,8 @@ def main():
                 continue
             once(f"deposit:{name}", lambda: must(name, "deposit", {"amount": DEPOSIT}))
             made = must(name, "agent_create", {"name": "workload", "cap_usdc": CAP, "days": 365})
-            # The token is shown once, in the setup lines an agent is given (agents.rs `create`).
-            token = re.search(r"UNBROWSE_AGENT_TOKEN=(\S+)", made["setup"]).group(1)
+            # The token comes on the owner's signed answer alone (`NewAgent.token`), never in the setup text.
+            token = made["token"]
             a = made["agent"]
             if not a.get("tx"):
                 say(name, "the agent key wasn't authorised on the chain; its calls are refused until it is")

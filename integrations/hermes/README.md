@@ -16,17 +16,20 @@ The Unbrowse app runs the node. Install it and start it first (`npm install -g u
 ([ONBOARDING.md](../../docs/ONBOARDING.md#2-linking-a-wallet-optional)).
 
 The tools need the `unbrowse` Python SDK in the Python Hermes runs. It isn't on PyPI (the name there is another
-project's), so install it from this repository, or from the `unbrowse-<version>-py3-none-any.whl` a
-[release](https://github.com/unbrowse-ai/unbrowse-core/releases) carries:
+project's), so install the `unbrowse-<version>-py3-none-any.whl` a
+[release](https://github.com/unbrowse-ai/unbrowse/releases) carries, at the version of the app you run (or
+the newest release). A release's wheel is what that release built and signed; the
+repository's head is whatever was pushed last, so never install from it:
 
 ```bash
-pip install "unbrowse @ git+https://github.com/unbrowse-ai/unbrowse-core#subdirectory=unbrowse-sdk/python"
+VERSION=13.18.1   # the release, without its v
+pip install "https://github.com/unbrowse-ai/unbrowse/releases/download/v$VERSION/unbrowse-$VERSION-py3-none-any.whl"
 ```
 
 Then install the plugin from this folder:
 
 ```bash
-hermes plugins install unbrowse-ai/unbrowse-core/integrations/hermes --enable
+hermes plugins install unbrowse-ai/unbrowse/integrations/hermes --enable
 ```
 
 Hermes asks for `UNBROWSE_AGENT_TOKEN` and saves it to `~/.hermes/.env`.
@@ -43,7 +46,7 @@ Restart Hermes. `/plugins` lists `unbrowse` with its tools.
 ## Configure
 
 The node makes its first agent key itself on its first run, and `unbrowse agent token` prints that key's token. For a
-key of Hermes's own, `unbrowse agent new hermes` (or the window's Money, Add agent) makes one and prints its setup
+key of Hermes's own, `unbrowse agent new hermes` (or the window's Agents, Add agent) makes one and prints its setup
 once, with the node's address and the token. Put them in `~/.hermes/.env`:
 
 ```bash
@@ -57,8 +60,9 @@ asked: when it isn't running, a call says so.
 ## Tools
 
 Each tool is the node's MCP tool of the same name ([CLI.md §5](../../docs/CLI.md#5-the-agent-api-and-mcp-tools)
-lists them): `unbrowse_do`, `unbrowse_browse`, `unbrowse_search`, `unbrowse_call`, `unbrowse_logins`,
-`unbrowse_judge`, `unbrowse_whoami`, `unbrowse_report`, `unbrowse_verify` and `unbrowse_verify_candidates`.
+lists them): `unbrowse_search`, `unbrowse_do`, `unbrowse_walk`, `unbrowse_browse`, `unbrowse_challenge`,
+`unbrowse_observe`, `unbrowse_logins`, `unbrowse_open`, `unbrowse_call`, `unbrowse_inspect`, `unbrowse_judge`,
+`unbrowse_whoami` and `unbrowse_report`.
 `unbrowse_do` says what you want (`goal`) with the `url` of a page that does it; its reply's `how` says which way it
 went: `called`, `network` (another contributor's route, whose fee the node paid itself from its balance), `learned`,
 or `browse` when the page needs clicks or typing. Every call of the plugin shares one browsing session, so each
@@ -100,13 +104,17 @@ Hermes can also reach the node as an MCP server. Add it to `~/.hermes/config.yam
 ```yaml
 mcp_servers:
   unbrowse:
-    url: "http://127.0.0.1:7788/mcp"
-    headers:
-      Authorization: "Bearer ${UNBROWSE_AGENT_TOKEN}"
+    command: "unbrowse"
+    args: ["mcp", "--agent", "first"]   # the key's number, or first; let it in once with `unbrowse grant first`
+    env:
+      UNBROWSE_NODE: "http://127.0.0.1:7788"
     timeout: 330   # unbrowse_do may walk a page, which can take minutes
 ```
 
-Hermes resolves `${UNBROWSE_AGENT_TOKEN}` from your environment and `~/.hermes/.env` when it connects. The tools then
+`unbrowse mcp` (from `npm install -g unbrowse`) relays Hermes's MCP messages to the node, each signed with the token: the token
+never goes over the wire, so a process that took or relays the node's port keeps nothing it can use. It reads the
+token of the key it names (`--agent`) from the grant the owner gave it once (`unbrowse grant`), so the config holds
+no token. The tools then
 show as `mcp__unbrowse__unbrowse_do` and so on. The skill isn't included this way; copy the repository's
 [skills/unbrowse](../../skills/unbrowse) into `~/.hermes/skills/` if you want it.
 

@@ -10,10 +10,11 @@ request and typed value; the learner then builds the dependency graph of the flo
 and replays the route over plain HTTP. No recording commands, no HAR exports —
 the capture log appears as a side effect of browsing.
 
-The client identifies itself and ships nothing that defeats a site's defences
-(no stealth, no fingerprint spoofing, no captcha solving): routes replay
-browserless when the site allows it, and the browser only re-runs a step when
-the site's front door demands it.
+The client meets a site's defences head-on, and Unbrowse is open about that:
+the session comes from the node's own browsing, calls carry the browser's own
+shape, and a challenge is a problem to solve. Routes replay browserless once
+the front door is behind them, and the browser only re-runs a step when the
+site's front door demands it.
 
 ## Setup
 

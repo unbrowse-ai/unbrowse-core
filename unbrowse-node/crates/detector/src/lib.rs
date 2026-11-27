@@ -1,10 +1,8 @@
 //! The pinned credential detector, `unbrowse-detector/1` (protocol R6.36, spec §73.7 item 3).
 //!
-//! One open, versioned set of patterns, run in three places on the same bytes: by the publishing node before it lists a
-//! recipe (it refuses one the detector flags), by a verifier's node on every body it fetches, and inside the leak
-//! prover's zkVM guest, which proves that a body hashing to an entry's content identifier matches pattern `k` of this
-//! version without revealing the body. A match is a leak; liveness is never tested, because testing a credential
-//! means using it.
+//! One open, versioned set of patterns, run in two places on the same bytes: by the publishing node before it lists a
+//! recipe (it refuses one the detector flags), and by a verifier's node on every body it fetches. A match is a leak;
+//! liveness is never tested, because testing a credential means using it.
 //!
 //! Patterns 1 to 11 are known key formats, matched anywhere in the bytes; 12 to 14 are session values known by where
 //! they sit. Every pattern also needs its random part to pass the randomness threshold (`random`) and not be a
@@ -18,6 +16,7 @@ use std::sync::OnceLock;
 
 use regex::bytes::Regex;
 
+pub mod card;
 mod cloud;
 mod code;
 pub mod exclude;
@@ -28,7 +27,7 @@ pub mod random;
 pub mod synth;
 
 pub use keys::b64url;
-pub use named::random_value;
+pub use named::{random_value, secret_name};
 
 /// The detector's version string (`fraud.detector`).
 pub const VERSION: &str = "unbrowse-detector/1";
@@ -86,8 +85,8 @@ pub fn scan(bytes: &[u8]) -> Vec<Hit> {
     hits
 }
 
-/// The first hit of pattern `k` alone, compiling only that pattern: what the prover's guest runs, where compiling the
-/// other patterns would cost cycles for nothing.
+/// The first hit of pattern `k` alone, compiling only that pattern: for a caller that asks about one pattern once, where
+/// compiling the others would cost time for nothing.
 pub fn find_one(bytes: &[u8], k: u32) -> Option<Hit> {
     if k == named::COOKIE || k == named::NAMED {
         return named::find_named(k, bytes, &named::pairs(bytes)).map(|offset| Hit { pattern: k, offset });

@@ -10,7 +10,12 @@ const fmt = @import("../fmt.zig");
 const types = @import("../types.zig");
 const App = @import("../app.zig").App;
 
-const cols = [_]look.Col{
+/// The table's columns at three widths, so the route's own name always keeps room: all six when the window is wide;
+/// the last call folded under the calls and the buttons stacked when it is narrower; and sharing folded under the
+/// state too when it is narrow.
+const Fit = enum { wide, mid, narrow };
+
+const cols_wide = [_]look.Col{
     .{ .name = "Route" },
     .{ .name = "Calls", .w = 84, .end = true },
     .{ .name = "Last call", .w = 84, .end = true },
@@ -18,30 +23,44 @@ const cols = [_]look.Col{
     .{ .name = "Sharing", .w = 168 },
     .{ .name = "", .w = 152, .end = true },
 };
+const cols_mid = [_]look.Col{
+    .{ .name = "Route" },
+    .{ .name = "Calls", .w = 96, .end = true },
+    .{ .name = "State", .w = 144 },
+    .{ .name = "Sharing", .w = 150 },
+    .{ .name = "", .w = 76, .end = true },
+};
+const cols_narrow = [_]look.Col{
+    .{ .name = "Route" },
+    .{ .name = "Calls", .w = 84, .end = true },
+    .{ .name = "State", .w = 160 },
+    .{ .name = "", .w = 76, .end = true },
+};
 
-/// The routes a page shows.
-pub const per_page = 25;
+/// Which columns fit the table's width (look.tableWidth).
+fn fit(c: *ui.Context) Fit {
+    const w = look.tableWidth(c);
+    return if (w >= 952) .wide else if (w >= 722) .mid else .narrow;
+}
+
+fn colsOf(f: Fit) []const look.Col {
+    return switch (f) {
+        .wide => &cols_wide,
+        .mid => &cols_mid,
+        .narrow => &cols_narrow,
+    };
+}
 
 /// Whether the owner's search `query` finds `r`: every word of it, in any case, somewhere in what the route does, its
 /// site, its method and path, an input's name or its id. A search of no words finds every route.
 pub fn matches(r: types.Route, query: []const u8) bool {
     var words = std.mem.tokenizeAny(u8, query, " \t\r\n");
     while (words.next()) |w| {
-        const has = struct {
-            fn f(s: []const u8, word: []const u8) bool {
-                return std.ascii.findIgnoreCase(s, word) != null;
-            }
-        }.f;
-        var found = has(r.what, w) or has(r.site, w) or has(r.method, w) or has(r.path, w) or has(r.id, w);
-        for (r.inputs) |in| found = found or has(in.name, w);
+        var found = look.findsAll(&.{ r.what, r.site, r.method, r.path, r.id }, w);
+        for (r.inputs) |in| found = found or look.findsAll(&.{in.name}, w);
         if (!found) return false;
     }
     return true;
-}
-
-/// How many pages `n` routes take: none for none.
-pub fn pages(n: usize) usize {
-    return (n + per_page - 1) / per_page;
 }
 
 fn find(a: *App, id: []const u8) ?types.Route {
@@ -65,17 +84,14 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     howRoutesArrive(a, c);
     waitingToShare(a, c);
-    if (list.len > 0) search(a, c);
+    if (list.len > 0) look.search(c, "routes-search", &a.routes_query, &a.routes_page, "Search by what a route does, its site, path or inputs", &a.routes_find);
     const query = std.mem.trim(u8, a.routes_query.text(), " \t\r\n");
     var found: std.ArrayList(types.Route) = .empty;
     for (list) |r| if (matches(r, query)) found.append(fa, r) catch {};
     const shown = found.items;
-    // A page past the end (a delete, a narrower search) is the last one there is.
-    a.routes_page = @min(a.routes_page, pages(shown.len) -| 1);
-    const from = a.routes_page * per_page;
-    const to = @min(from + per_page, shown.len);
+    const rows = look.pageRows(&a.routes_page, shown.len);
     {
-        const t = look.tableHead(c, "Routes", if (query.len > 0) c.print("{s} of {s}", .{ fmt.count(fa, @floatFromInt(shown.len)), fmt.count(fa, @floatFromInt(list.len)) }) else fmt.count(fa, @floatFromInt(list.len)), &cols);
+        const t = look.tableHead(c, "Routes", look.countOf(c, shown.len, list.len, query.len > 0), colsOf(fit(c)));
         defer t.end();
         if (a.store.err(.routes)) |e| if (!a.store.loaded(.routes)) {
             look.rule(c);
@@ -91,46 +107,28 @@ pub fn view(a: *App, c: *ui.Context) void {
             look.rule(c);
             return look.empty(c, c.print("No route matches \u{201C}{s}\u{201D}.", .{query}));
         }
-        for (shown[from..to]) |r| row(a, c, r);
+        for (shown[rows.from..rows.to]) |r| row(a, c, r);
     }
-    if (pages(shown.len) > 1) pager(a, c, from, to, shown.len);
-}
-
-/// The search over the routes: typing narrows them and goes back to the first page.
-fn search(a: *App, c: *ui.Context) void {
-    const r = ui.div(c).row().wFull().gap(8).itemsCenter();
-    defer r.end();
-    ui.key(c, "routes-search");
-    if (a.routes_find) {
-        c.focus = c.peekId(null);
-        a.routes_find = false;
-    }
-    if (ui.textField(c, &a.routes_query, .{ .width = .{ .px = 420 }, .placeholder = "Search by what a route does, its site, path or inputs" }).changed) a.routes_page = 0;
-    if (a.routes_query.len > 0 and look.ghost(c, "Clear", .{ .size = .sm })) {
-        a.routes_query.clear();
-        a.routes_page = 0;
-    }
-}
-
-/// Which routes this page shows, of how many, and the pages to move to.
-fn pager(a: *App, c: *ui.Context, from: usize, to: usize, n: usize) void {
-    const fa = c.alloc();
-    const r = ui.div(c).row().wFull().gap(12).itemsCenter();
-    defer r.end();
-    look.small(c, c.print("Showing {s}\u{2013}{s} of {s}", .{ fmt.count(fa, @floatFromInt(from + 1)), fmt.count(fa, @floatFromInt(to)), fmt.count(fa, @floatFromInt(n)) }));
-    ui.spacer(c);
-    ui.key(c, "routes-pages");
-    _ = kit.pagination(c, &a.routes_page, pages(n));
+    look.pager(c, "routes-pages", &a.routes_page, rows, shown.len);
 }
 
 fn row(a: *App, c: *ui.Context, r: types.Route) void {
     const fa = c.alloc();
     const x = look.x(c);
     const ch = chainOf(a, r.id);
+    const f = fit(c);
+    const cols = colsOf(f);
+    var at: usize = 0;
+    const next = struct {
+        fn cell(cc: *ui.Context, cs: []const look.Col, i: *usize) ui.Div {
+            defer i.* += 1;
+            return look.cellBox(cc, cs[i.*]);
+        }
+    }.cell;
     const tr = look.tableRow(c, r.id, r.broken());
     defer tr.end();
     {
-        const cell = look.cellBox(c, cols[0]);
+        const cell = next(c, cols, &at);
         defer cell.end();
         ui.text(c, r.what, .{ .size = 13.5, .weight = .medium, .wrap = true });
         // Where it calls: the site, then the request, so a long site never pushes the name out of its column.
@@ -144,19 +142,20 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
             if (r.inputs.len > 0) c.print("Inputs: {s}", .{ins.items}) else "No inputs",
             if (r.browser_assisted) ", one step in the browser" else "",
             if (r.provisional) ", one sighting so far" else "",
-        }), .{ .size = 11.5, .color = x.text3 });
+        }), .{ .size = 11.5, .color = x.text3, .wrap = true });
         // Why the last call failed, in a line: Try it calls it again with its inputs.
         if (r.broken()) ui.text(c, look.clipTo(c, r.stats.last_error orelse "", 160), .{ .size = 11.5, .color = x.fail_text, .wrap = true });
     }
     {
-        // How many calls, and what share passed: one figure and its rate under it.
-        const cell = look.cellBox(c, cols[1]);
+        // How many calls, and what share passed: one figure and its rate under it; narrower, the last call too.
+        const cell = next(c, cols, &at);
         defer cell.end();
         look.figure(c, fmt.count(fa, r.stats.calls), false);
         ui.text(c, if (r.stats.calls > 0) c.print("{s} passed", .{fmt.pct(fa, r.stats.passed / r.stats.calls, 0)}) else "None yet", .{ .size = 11.5, .color = x.text3 });
+        if (f != .wide) if (r.stats.last_ms) |ms| ui.text(c, c.print("{s} ms, {s}", .{ fmt.count(fa, ms), fmt.ago(fa, r.stats.last_at, a.now) }), .{ .size = 11.5, .color = x.text3, .wrap = true });
     }
-    {
-        const cell = look.cellBox(c, cols[2]);
+    if (f == .wide) {
+        const cell = next(c, cols, &at);
         defer cell.end();
         if (r.stats.last_ms) |ms| {
             look.figure(c, c.print("{s} ms", .{fmt.count(fa, ms)}), false);
@@ -164,24 +163,30 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
         } else look.figure(c, "Never", true);
     }
     {
-        // Where it stands, and its fee once it is listed.
-        const cell = look.cellBox(c, cols[3]);
+        // Where it stands, and its fee once it is listed; narrow, whether it is shared under it.
+        const cell = next(c, cols, &at);
         defer cell.end();
         if (r.broken()) look.status(c, .fail, "Last call failed") //
         else if (ch != null and ch.?.live) look.status(c, .ok, if (ch.?.held) "Listed, held here" else "Listed") //
-        else if (ch != null and ch.?.listed) look.status(c, .idle, "Delisted, unbonding") //
+        else if (ch != null and ch.?.listed) look.status(c, .idle, "Delisted") //
         else if (r.yours) look.status(c, .idle, "Acts as you") //
         else look.status(c, .idle, "Yours only");
         if (ch != null and ch.?.live) ui.text(c, c.print("${s} a fetch", .{fmt.usdcd(fa, ch.?.fee, 3)}), .{ .size = 11.5, .color = x.text3 });
+        if (f == .narrow) {
+            const gap = ui.div(c).h(6);
+            gap.end();
+            sharing(a, c, r.id);
+        }
     }
-    {
-        const cell = look.cellBox(c, cols[4]);
+    if (f != .narrow) {
+        const cell = next(c, cols, &at);
         defer cell.end();
         sharing(a, c, r.id);
     }
-    const cell = look.cellBox(c, cols[5]);
+    const cell = next(c, cols, &at);
     defer cell.end();
-    const btns = ui.div(c).row().gap(4);
+    // Side by side when there is room, else one above the other.
+    const btns = if (f == .wide) ui.div(c).row().gap(4) else ui.div(c).column().gap(4).itemsEnd();
     defer btns.end();
     if (look.secondary(c, "Try it", .{ .size = .xs })) openRun(a, r);
     // A route learned from the owner's own browsing acts as them: it isn't offered to list by hand. One the node listed
@@ -220,8 +225,9 @@ fn sharing(a: *App, c: *ui.Context, id: []const u8) void {
         else if (is(r.why, "preview")) .{ .status = .idle, .word = "Will be shared", .note = "Within a day, unless you keep it off" } //
         else if (is(r.why, "local")) .{ .status = .idle, .word = "On this computer", .note = "Learned before this node joined the network, so it stays here" } //
         else if (is(r.why, "queued")) .{ .status = .running, .word = "Listing next" } //
+        else if (is(r.why, "unsigned")) .{ .status = .warn, .word = "Waiting", .note = "Listed under your account, and waiting for you to approve it under Money before anyone can find it" } //
         else if (is(r.why, "unspread")) .{ .status = .warn, .word = "Waiting", .note = if (r.poster) "Listed, and waiting for the reserve's next root before anyone can find it" else "Listed, and needs a few cents for network fees to post its root before anyone can find it" } //
-        else if (is(r.why, "below_threshold")) .{ .status = .idle, .word = "Not yet", .note = c.print("Shared once used on {d} days or {d} times: {d} days, {d} runs so far", .{ @as(u64, @intFromFloat(r.days_needed)), @as(u64, @intFromFloat(r.runs_needed)), @as(u64, @intFromFloat(r.days)), @as(u64, @intFromFloat(r.runs)) }) } //
+        else if (is(r.why, "below_threshold")) .{ .status = .idle, .word = "Not yet", .note = c.print("Shared once used on {d} days or {d} times: {s}, {s} so far", .{ @as(u64, @intFromFloat(r.days_needed)), @as(u64, @intFromFloat(r.runs_needed)), fmt.plural(c.alloc(), @floor(r.days), "day"), fmt.plural(c.alloc(), @floor(r.runs), "run") }) } //
         else if (is(r.why, "not_run_yet")) .{ .status = .idle, .word = "Not yet", .note = "Shared once it has run successfully" } //
         else if (is(r.why, "cap_reached")) .{ .status = .warn, .word = "Waiting", .note = c.print("Today's {d} listings are made; it goes tomorrow", .{@as(u64, @intFromFloat(r.per_day))}) } //
         else if (is(r.why, "blocked")) .{ .status = .warn, .word = "Waiting", .note = "The node can't list now: it needs a few cents for network fees (add funds on Money), or payments aren't open on this network yet" } //
@@ -337,7 +343,7 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
     const split = wallet.split;
     const d = kit.dialog(c, "list", &a.dialog_open, .{
         .title = if (live) r.what else c.print("List {s}", .{r.what}),
-        .description = if (live) c.print("Agents pay your node's fee per detail fetch that passes. {d}% comes to you, {d}% to the site, {d}% to the nodes that serve it.", .{ split.contributor, split.site, split.serving }) else "Listing lets other agents find this route, fetch its recipe and pay your node's fee for it. You put nothing in up front: your one security hold fills from your earnings. It never buys ranking.",
+        .description = if (live) c.print("Agents pay your node's fee per detail fetch that passes. {d}% goes to the route's coin, or to you while it has none, and {d}% to the site.", .{ split.contributor, split.site }) else "Listing lets other agents find this route, fetch its recipe and pay your node's fee for it. You put nothing in up front.",
         .ok = "",
         .cancel = "",
         .width = 500,
@@ -348,21 +354,12 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
         defer row_.end();
         const col = ui.div(c).column().grow().gap(2);
         look.label(c, if (n > 0) c.print("${s} a fetch, your node's fee", .{fmt.usdcd(fa, n, 3)}) else "Your node has no fee yet");
-        look.small(c, if (n > 0) c.print("Every route you list is priced the same{s}. You earn ${s} each time an agent's fetch passes; a failed call is never charged.", .{ if (wallet.pricing.auto) ", following demand" else "", fmt.usdcd(fa, n * split.contributor / 100, 4) }) else "Set one on Money, under Advanced; it prices every route you list.");
+        look.small(c, if (n > 0) c.print("Every route you list is priced the same{s}. ${s} of it goes to the route's coin each time an agent's fetch passes, or to you while it has none; a failed call is never charged.", .{ if (wallet.pricing.auto) ", following demand" else "", fmt.usdcd(fa, n * split.contributor / 100, 4) }) else "Set one on Money, under Advanced; it prices every route you list.");
         col.end();
         if (look.secondary(c, "Change on Money", .{})) {
             a.close();
             a.go(.wallet);
         }
-    }
-    if (live) {
-        const row_ = ui.div(c).row().wFull().gap(16).itemsCenter();
-        defer row_.end();
-        const w = ui.div(c).column().grow().gap(2);
-        look.label(c, "Hold this route for the network");
-        look.small(c, c.print("Your node keeps the body and serves it, earning the {d}% serving share; your one security hold backs it, and holding locks nothing.", .{split.serving}));
-        w.end();
-        if (look.secondary(c, if (ch.?.held) "Stop holding" else "Hold it", .{ .loading = a.store.isBusy("hold") })) a.store.actWith(.close, "hold", "hold_route", .{ .id = r.id, .on = !ch.?.held });
     }
     if (a.err.len > 0) look.failText(c, a.err.get());
     if (a.devnet()) look.chip(c, "Test mode", false);

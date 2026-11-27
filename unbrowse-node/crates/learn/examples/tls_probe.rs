@@ -54,5 +54,19 @@ fn main() {
         let exts = v.pointer("/tls/extensions").and_then(|e| e.as_array()).map(|a| a.len()).unwrap_or(0);
         let akamai = v.pointer("/http2/akamai_fingerprint").and_then(|x| x.as_str()).unwrap_or("?");
         println!("chrome fingerprint: ja4={ja4} extensions={exts} h2_akamai={akamai}");
+        // The extension list itself, in order: the JA4 hash is over these names, so a diff against the browser's own
+        // list (a walk of tls.peet.ws) names the extension that is missing or out of place.
+        if let Some(list) = v.pointer("/tls/extensions").and_then(|e| e.as_array()) {
+            for (i, e) in list.iter().enumerate() {
+                println!("  ext {i}: {}", e.get("name").and_then(|n| n.as_str()).unwrap_or("?"));
+            }
+        }
+        if let Some(j4r) = v.pointer("/tls/ja4_r").and_then(|x| x.as_str()) {
+            println!("chrome ja4_r={j4r}");
+        }
+        // peetprint reads more than JA4: the curves and point formats a post-quantum browser sends, which JA4 omits.
+        println!("chrome peetprint={:?}", v.pointer("/tls/peetprint"));
+        println!("chrome supported_groups={:?}", v.pointer("/tls/supported_groups"));
+        println!("chrome ec_point_formats={:?}", v.pointer("/tls/ec_point_formats"));
     }
 }

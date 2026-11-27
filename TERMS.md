@@ -50,11 +50,12 @@ it stays at your node's address, or in your node's deposit in those contracts, u
 If you add funds by card or bank transfer, you buy USDC from the third-party provider named on the payment page, under
 that provider's terms and identity checks. Unbrowse is not the seller and does not receive that money.
 
-Fees for routes are paid in USDC, not in UNB. UNB backs the routes a node lists, as a bond that can be returned when
-the node leaves and can be forfeited under the Network's fraud rules. Until a contributor's bond is full, part of what
-it earns may be converted into UNB to fill it. The Software may show UNB as "UNB points". UNB is not an investment,
-security, deposit, or promise of any return, and we make no promise about its value; the value of UNB, and of a bond
-held in it, can change. Test chains and test tokens have no value. You are responsible for any taxes on what you earn
+Fees for routes are paid in USDC, not in UNB. Each listed route can have its own route coin, bought and sold with
+UNB on the Network's contracts. When your node pays a fee, part of that fee is converted into UNB and buys the route's
+coin, which is staked in your node's name; staked coins of a route your node has checked are paid a part of later fees
+on that route, in USDC. Nothing is bonded, and the Network's rules forfeit nothing. The Software may show UNB as "UNB
+points". UNB and route coins are not an investment, security, deposit, or promise of any return, and we make no
+promise about their value; it can change, and it can fall to nothing. Test chains and test tokens have no value. You are responsible for any taxes on what you earn
 or pay.
 
 ## 4. Content complaints

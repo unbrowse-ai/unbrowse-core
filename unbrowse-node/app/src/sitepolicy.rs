@@ -5,7 +5,7 @@
 //! - **The delisting.** A delisted site's entries leave the live set: they are not called and are shown unavailable.
 //! - **The hosts.** A host the policy lists, exactly, with the path prefix it gives, is the site's own for the calls a
 //!   route on the site makes (R2.27 (b)): a body may send this node's session values there. The contract takes hosts
-//!   only from an owner proven with DNSSEC or bound by HTTP and seasoned, so a listed host is the site's own word.
+//!   only from the owner its DNSSEC proof names, so a listed host is the site's own word.
 //!
 //! A site's policy is read at most once an epoch, for the sites the node uses: those its routes call, and those whose
 //! entries it is about to pick. Nothing here names a site: the policy is the site's own, read from the chain.
@@ -34,7 +34,7 @@ static READ: Mutex<Option<HashMap<String, Policy>>> = Mutex::new(None);
 
 /// The key a site's policy is kept under: the domain in the one form the chain keys it by.
 fn key(site: &str) -> Option<String> {
-    crate::witness::canonical(site).ok()
+    crate::domains::canonical(site).ok()
 }
 
 /// The policy last read for `site`, if any was.
@@ -157,5 +157,70 @@ mod tests {
         assert!(due("read.example", 8), "due the next");
         assert!(due("read.example", 6), "and on a new deployment's lower count");
         assert!(due("never-read.example", 0));
+    }
+
+    /// The node honours the policy a DNSSEC-proven owner sets on the chain (R4.17): a floor and a delisting, read at
+    /// most once an epoch, and declared hosts, all set at once. The devnet's verifier trusts the IANA root only, so the
+    /// proof's result is written where `claimEscrow` keeps it (`Domains._sites`, slot 0: the wallet, the epoch proven,
+    /// the proof's inception), and the owner then sets its policy with its own key.
+    /// `cargo test -p unbrowse-node-app the_node_honours_a_sites_policy -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn the_node_honours_a_sites_policy_from_the_chain() {
+        use crate::chain::*;
+        use crate::rpc::ProviderBuilder;
+        use alloy::primitives::{keccak256, FixedBytes, U256};
+        use alloy::providers::Provider;
+        use alloy::sol_types::SolValue;
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("site-policy-anvil");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let chain = Chain::default();
+        let d = chain.start().await.expect("chain").expect("the devnet's contracts");
+        let site_name = "policy.example";
+        let site = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&site).unwrap();
+        faucet(&chain, &site, 10.0).await.unwrap();
+        let wallet = owner_address(&site).unwrap();
+        let p = ProviderBuilder::new().connect_http(url());
+        let proven = U256::from_be_slice(wallet.as_slice()) | (U256::from(1u64) << 224);
+        let slot = keccak256((keccak256(site_name.as_bytes()), U256::ZERO).abi_encode());
+        let _: serde_json::Value = p.raw_request("anvil_setStorageAt".into(), (d.domains, U256::from_be_bytes(slot.0), FixedBytes::<32>::from(proven))).await.unwrap();
+        assert_eq!(Domains::new(d.domains, &p).siteOf(site_name.into()).call().await.unwrap().wallet, wallet, "proven");
+
+        let owner = as_signer(owner_signer(&site).unwrap()).await.unwrap();
+        let dm = Domains::new(d.domains, &owner);
+        let set = |floor: f64, delisted: bool, hosts: Vec<String>| {
+            let dm = dm.clone();
+            let d = d.clone();
+            async move {
+                let r = crate::rpc::mined!(dm.setSitePolicy(site_name.into(), d.usdc_units(floor), U256::ZERO, delisted, hosts), "setting the site policy");
+                Ok::<bool, String>(r.status())
+            }
+        };
+
+        // A floor, read by the node.
+        assert!(set(0.5, false, vec![]).await.unwrap());
+        refresh(&chain, site_name).await.unwrap();
+        assert!(refuses(site_name, 0.1).is_some_and(|w| w.contains("0.5")), "under the floor, with the floor said");
+        assert_eq!(refuses(site_name, 0.5), None);
+
+        // A delisting is read in the next epoch, not again in this one.
+        assert!(set(0.5, true, vec![]).await.unwrap());
+        refresh(&chain, site_name).await.unwrap();
+        assert!(!delisted(site_name), "read at most once an epoch");
+        mine_epochs(&p, DEVNET_EPOCH_BLOCKS, 1).await.unwrap();
+        refresh(&chain, site_name).await.unwrap();
+        assert!(delisted(site_name) && refuses(site_name, 1.0).is_some(), "a delisted site's routes leave the live set");
+
+        // Hosts at once: a DNSSEC owner waits for nothing, and a declared host is the site's own.
+        let host = "data.partner-of-policy.example/v1/".to_string();
+        assert!(set(0.0, false, vec![host]).await.unwrap());
+        mine_epochs(&p, DEVNET_EPOCH_BLOCKS, 1).await.unwrap();
+        refresh(&chain, site_name).await.unwrap();
+        let declared = |u: &str| declares(site_name, &url::Url::parse(u).unwrap());
+        assert!(declared("https://data.partner-of-policy.example/v1/items"));
+        assert!(!declared("https://data.partner-of-policy.example/v2/items"));
+        assert!(!delisted(site_name), "the owner listed its routes again");
     }
 }

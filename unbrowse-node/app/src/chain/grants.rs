@@ -81,6 +81,25 @@ pub async fn own_grant(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32) 
     Ok((Some((d.usdc_f(a.capPerEpoch), expiry_time(&p, &d, a.expiry).await?)), false))
 }
 
+/// Whether the chain still pays `agent` from `payer`, by a reading of `agentOf` at the final block that a witness
+/// stands behind (`rpc::read_witnessed`): `Some(false)` when its grant is revoked or holds nothing, `None` when no
+/// witness stands behind the reading now. A revoke owed is let go of only on this value (R6-CHAIN-2), never on
+/// whether a witness is configured.
+pub async fn grant_pays_witnessed(p: &impl Provider, settlement: Address, payer: Address, agent: Address) -> Result<Option<bool>, String> {
+    use alloy::sol_types::SolCall;
+    let call = LeanSettlement::agentOfCall { payer, agent };
+    let Some(got) = crate::rpc::read_witnessed(p, settlement, call.abi_encode().into()).await? else { return Ok(None) };
+    let a = LeanSettlement::agentOfCall::abi_decode_returns(&got).map_err(|e| e.to_string())?;
+    Ok(Some(!a.capPerEpoch.is_zero() && !a.revoked))
+}
+
+/// `grant_pays_witnessed` for this node's own agent key `index`, granted by the node's own wallet.
+pub async fn own_grant_pays_witnessed(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32) -> Result<Option<bool>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    grant_pays_witnessed(&p, d.settlement, owner_signer(keys)?.address(), agent_signer(keys, index)?.address()).await
+}
+
 /// `payer`'s grant to `agent`, as `agent_grant` reads it: the owner's wallet's grant to one of this node's keys.
 pub async fn grant_of(chain: &Chain, payer: Address, agent: Address) -> Result<Option<(f64, u64)>, String> {
     let d = chain.deployed()?;
@@ -131,7 +150,9 @@ pub async fn granted_by(chain: &Chain, payer: Address) -> Result<Vec<Address>, S
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let filter = alloy::rpc::types::Filter::new().address(d.settlement).event_signature(<LeanSettlement::AgentAuthorized as alloy::sol_types::SolEvent>::SIGNATURE_HASH).topic1(payer.into_word());
-    let mut out: Vec<Address> = logs(&p, filter, chain.registry_from().unwrap_or(0), None).await?.iter().filter_map(|l| l.topics().get(2).map(|t| Address::from_word(*t))).collect();
+    // From Settlement's own block: it logged nothing before it was deployed. The registry's start, read here before,
+    // is 3 million blocks earlier on Arc testnet, 309 windows of nothing on each read.
+    let mut out: Vec<Address> = logs(&p, filter, d.block, None).await?.iter().filter_map(|l| l.topics().get(2).map(|t| Address::from_word(*t))).collect();
     out.dedup();
     let mut seen = std::collections::HashSet::new();
     out.retain(|a| seen.insert(*a));
@@ -151,9 +172,14 @@ pub async fn agent_spend(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32
     if a.capPerEpoch.is_zero() {
         return Ok((0.0, 0.0));
     }
+    // Read at the head and at the final block, and the less room of the two taken: a line is signed against the
+    // state that will still hold once the claim's block is final, whichever the RPC answered from.
     let spent = s.claimedOf(me, agent, epoch).call().await.map_err(|e| e.to_string())?;
-    let terms = s.termsFor(me, agent, epoch).call().await.map_err(|e| e.to_string())?;
-    Ok((d.usdc_f(spent), d.usdc_f(terms.capPerEpoch)))
+    // The final reading at the head the node just followed, agreed by the second RPC when one is named (R9-CHAIN-1).
+    let spent_final = crate::rpc::call_agreed(&p, d.settlement, &LeanSettlement::claimedOfCall { payer: me, agent, epoch_: epoch }).await?;
+    let cap = s.termsFor(me, agent, epoch).call().await.map_err(|e| e.to_string())?.capPerEpoch;
+    let cap_final = crate::rpc::call_agreed(&p, d.settlement, &LeanSettlement::termsForCall { payer: me, agent, epoch_: epoch }).await?.capPerEpoch;
+    Ok((d.usdc_f(spent.max(spent_final)), d.usdc_f(cap.min(cap_final))))
 }
 
 pub async fn advance_day(chain: &Chain) -> Result<(), String> {
@@ -164,16 +190,26 @@ pub async fn advance_day(chain: &Chain) -> Result<(), String> {
     mine_epochs(&ProviderBuilder::new().connect_http(url()), d.blocks_per_epoch(), 1).await
 }
 
-/// Mines `epochs` of `blocks` each on a devnet: a day passes as blocks do (R1.28). The clock moves with them, at
-/// `EPOCH` an epoch, for what is wall time on any chain (a USDC authorisation, a DNSSEC signature). One epoch a request:
-/// ninety in one (a binding's seasoning) outlasts the RPC's timeout.
-pub(crate) async fn mine_epochs(p: &impl Provider, blocks: u64, epochs: u64) -> Result<(), String> {
-    let (count, gap) = (U256::from(blocks), U256::from((EPOCH / blocks.max(1)).max(1)));
+/// Mines `epochs` of `blocks` each on the devnet the node runs (`url`): a day passes as blocks do (R1.28). The clock
+/// moves with them, at `EPOCH` an epoch, for what is wall time on any chain (a USDC authorisation, a DNSSEC signature).
+/// At most `MINE_PER_REQUEST` blocks a request, each through `rpc::devnet_cheat`, whose bound is the devnet's own: a
+/// devnet's Anvil slows as its chain grows (it saves its whole state every few seconds), and ninety epochs mined on a
+/// busy machine in one request outlasted the bound every other request keeps (`rpc::REQUEST_TIMEOUT`). `_p` is the provider the caller reaches the devnet with; the cheat goes to the same URL.
+pub(crate) async fn mine_epochs(_p: &impl Provider, blocks: u64, epochs: u64) -> Result<(), String> {
+    let gap = U256::from((EPOCH / blocks.max(1)).max(1));
     for _ in 0..epochs {
-        let _: serde_json::Value = p.raw_request("anvil_mine".into(), (count, gap)).await.map_err(|e| e.to_string())?;
+        let mut left = blocks;
+        while left > 0 {
+            let n = left.min(MINE_PER_REQUEST);
+            crate::rpc::devnet_cheat("anvil_mine", serde_json::json!([U256::from(n), gap])).await?;
+            left -= n;
+        }
     }
     Ok(())
 }
+
+/// The most blocks one `anvil_mine` request makes (`mine_epochs`).
+const MINE_PER_REQUEST: u64 = 1_440;
 
 pub async fn current_epoch(chain: &Chain) -> Result<u64, String> {
     let d = chain.deployed()?;

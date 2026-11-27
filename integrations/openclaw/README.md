@@ -7,9 +7,10 @@ every step.
 
 A **route** is a website's own API call, learned once by the node's browser and replayed after that as plain HTTP.
 
-The plugin adds every agent tool the node serves (`unbrowse_do`, `unbrowse_browse`, `unbrowse_search`,
-`unbrowse_call`, `unbrowse_logins`, `unbrowse_judge`, `unbrowse_whoami`, `unbrowse_report`, `unbrowse_verify` and
-`unbrowse_verify_candidates`) and the `unbrowse` skill, which tells the agent how to use them. The tools are the
+The plugin adds every agent tool the node serves (`unbrowse_search`, `unbrowse_do`, `unbrowse_walk`,
+`unbrowse_browse`, `unbrowse_challenge`, `unbrowse_observe`, `unbrowse_logins`, `unbrowse_open`, `unbrowse_call`,
+`unbrowse_inspect`, `unbrowse_judge`, `unbrowse_whoami` and `unbrowse_report`) and the `unbrowse` skill, which tells
+the agent how to use them. The tools are the
 [`unbrowse`](../../unbrowse-sdk/typescript) TypeScript client's `unbrowse/tools`, written from the node's own
 `agent-api.json`, so their names, descriptions and input schemas are the node's MCP server's, word for word. The client
 is bundled into the plugin, so it has no dependencies. It needs OpenClaw 2026.10.8 or later.
@@ -37,26 +38,31 @@ openclaw plugins inspect unbrowse --runtime
 ## Connect
 
 The node makes its first agent key itself on its first run, and `unbrowse agent token` prints that key's token. For
-a key of OpenClaw's own, `unbrowse agent new openclaw` (or the window's Money, Add agent) makes one and prints its
-setup once, with the node's address and the token. Give the token to OpenClaw one of two ways:
+an OpenClaw-specific key, `unbrowse agent new openclaw` (or the window's Agents, Add agent) makes one and prints its
+setup once. Set that key in this plugin's `agentToken` configuration for this agent. The plugin never reads a
+process-wide `UNBROWSE_AGENT_TOKEN`, which could belong to another agent.
 
-```bash
-# In the gateway's environment:
-export UNBROWSE_AGENT_TOKEN=<token>
-
-# Or in OpenClaw's config, which puts it in the environment for each agent run:
-openclaw config set skills.entries.unbrowse.apiKey <token>
+```json5
+{
+  plugins: {
+    entries: {
+      unbrowse: {
+        config: {
+          node: "http://127.0.0.1:7788",
+          agentToken: "<this agent's token>"
+        }
+      }
+    }
+  }
+}
 ```
-
-Either way, the `unbrowse` skill shows to the agent only once `UNBROWSE_AGENT_TOKEN` is set
-(`openclaw skills info unbrowse` says if it's ready).
 
 The plugin's own config, `plugins.entries.unbrowse.config`, takes two keys:
 
 | Key | Default | What it is |
 |---|---|---|
 | `node` | `UNBROWSE_NODE`, then `http://127.0.0.1:7788` | The node's address. |
-| `agentToken` | `UNBROWSE_AGENT_TOKEN` | The agent token. The tools use it, but the skill still waits for the env var. |
+| `agentToken` | required | This agent's token. A missing value fails closed; the plugin never borrows a process-wide token. |
 
 ```bash
 openclaw config set plugins.entries.unbrowse.config.node http://127.0.0.1:7788
@@ -77,8 +83,8 @@ A tool answers what the MCP server would: the node's JSON in its own field names
 running, paused, no route for the goal), so the model reads what went wrong. A call that reached the site and didn't
 pass is a result, not an error: `ok: false` with `retry` (`as_is`, `check_first` or `never`).
 
-The manifest marks the tools that only read (`unbrowse_search`, `unbrowse_logins`, `unbrowse_whoami`,
-`unbrowse_verify_candidates`) safe to replay and every other side-effecting, so OpenClaw never runs a write twice on
+The manifest marks the tools that only read (`unbrowse_search`, `unbrowse_logins`, `unbrowse_open`,
+`unbrowse_inspect`, `unbrowse_whoami`) safe to replay and every other side-effecting, so OpenClaw never runs a write twice on
 its own. Another contributor's route costs its fee, which the node pays by itself up to the owner's per-fetch maximum
 and each key's daily limit; a card payment waits for the owner in their window. To keep an agent read-only, deny the
 others in OpenClaw's tool policy (`tools.deny`).

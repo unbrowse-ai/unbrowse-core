@@ -1,8 +1,15 @@
 {
   "mcpServers": {
     "unbrowse": {
-      "url": "http://127.0.0.1:7788/mcp",
-      "bearer_token_env_var": "UNBROWSE_AGENT_TOKEN",
+      "command": "unbrowse",
+      "args": [
+        "mcp",
+        "--agent",
+        "first"
+      ],
+      "env_vars": [
+        "UNBROWSE_NODE"
+      ],
       "startup_timeout_sec": 20,
       "tool_timeout_sec": 330
     }

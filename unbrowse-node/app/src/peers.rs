@@ -122,10 +122,17 @@ static KEPT: std::sync::Mutex<Option<std::collections::HashMap<Address, (std::ti
 /// Held while the chain is read for `KEPT`.
 static READING_KEPT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Whether a kept route's listing is one to serve: never in light mode (R1.11), never one its contributor withdrew,
-/// only with its body on disk to back it, and never this node's own, which are served as its own.
-fn serves_kept(light: bool, withdrawn: bool, has_body: bool, own: bool) -> bool {
-    !light && !withdrawn && has_body && !own
+/// Whether a kept route's listing is one to serve: only when the owner chose to serve kept routes (`serve_kept`), never
+/// in light mode (R1.11), never one its contributor withdrew, only with its body on disk to back it, and never this
+/// node's own, which are served as its own.
+fn serves_kept(settings: &store::Settings, withdrawn: bool, has_body: bool, own: bool) -> bool {
+    announces_kept(settings) && !withdrawn && has_body && !own
+}
+
+/// Whether the node tells the network about the routes it keeps for others: only by the owner's choice, and never in
+/// light mode. Off, a route used here says nothing to the network.
+pub fn announces_kept(settings: &store::Settings) -> bool {
+    settings.serve_kept && !settings.light
 }
 
 /// The most bytes one signed listing may take in an answer: a provider's answer carries many, within the network's
@@ -144,8 +151,8 @@ impl ServedListings {
         // delisted is withdrawn between nodes by no longer being spread, whether or not a claim ever credited it
         // (R2.16). The chain has a say only once a claim has credited the body's entry: it must still be this wallet's
         // and live. Before that, a listing spreads with no entry on the chain at all (R2.15).
-        let listed: std::collections::HashSet<String> =
-            store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).map(|r| r.id).collect();
+        // And only while each would still be listed today (`share::listed_today`).
+        let listed: std::collections::HashSet<String> = store::load_routes().into_iter().filter(crate::share::listed_today).map(|r| r.id).collect();
         let book = listing::load_book(&self.0.chain);
         let posted_at = |root: FixedBytes<32>| book.roots.iter().find(|r| r.root == root).map(|r| r.block).unwrap_or(0);
         let mut current: Vec<listing::Proven> = book.current().into_iter().filter(|p| listed.contains(&p.listing.route_id)).collect();
@@ -224,17 +231,17 @@ impl ServedListings {
         // One reading at a time: anyone else is answered from what was read last.
         let Ok(_one) = READING_KEPT.try_lock() else { return cached.map(|(_, ls)| ls).unwrap_or_default() };
         let wallet = listing::lister_wallet(&self.0.chain, self.0.keys.as_ref()).await.ok();
-        let light = store::load_settings().light;
+        let settings = store::load_settings();
         let mut out = Vec::new();
         for r in store::load_routes() {
             let Some(f) = r.fetched else { continue };
             let Ok(id) = f.entry_id.parse::<FixedBytes<32>>() else { continue };
-            if !serves_kept(light, self.0.share.withdrawn(id), crate::recipe::load_body(&f.content_id).is_some(), false) {
+            if !serves_kept(&settings, self.0.share.withdrawn(id), crate::recipe::load_body(&f.content_id).is_some(), false) {
                 continue;
             }
             let Some(p) = listing::held_listing(&self.0.chain, id) else { continue };
             let Ok(v) = listing::verify(&self.0.chain, &p).await else { continue };
-            if !serves_kept(light, false, true, v.contributor == me || Some(v.contributor) == wallet) {
+            if !serves_kept(&settings, false, true, v.contributor == me || Some(v.contributor) == wallet) {
                 continue;
             }
             let Some(signed) = serde_json::to_value(&p).ok().filter(|s| s.to_string().len() <= MAX_SIGNED_BYTES) else { continue };
@@ -370,6 +377,17 @@ pub(crate) struct Published {
     addrs: Vec<String>,
 }
 
+/// Where another machine dials this node, each with its peer ID, from what it published last: what `unb mcp --peer`
+/// takes as `--addr` (`gateway.direct`). Empty until the node has joined the network and published.
+pub(crate) fn dial_addresses() -> (Option<String>, Vec<String>) {
+    let saved: Published = store::read_json(&store::home().join("peer-published.json"), &unbrowse_files::PEER_PUBLISHED);
+    if saved.peer_id.is_empty() {
+        return (None, vec![]);
+    }
+    let with_peer = |a: &String| if a.contains("/p2p/") { a.clone() } else { format!("{a}/p2p/{}", saved.peer_id) };
+    (Some(saved.peer_id.clone()), saved.addrs.iter().map(with_peer).collect())
+}
+
 /// The addresses to publish, given what was published last and what the node finds now. Until the node has run
 /// `SETTLE`, an address published before and not seen yet is kept: peers haven't had time to confirm it again, and
 /// dropping it now to add it back a minute later is two writes for nothing. The same addresses in another order are
@@ -459,6 +477,8 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     cfg.min_peer_version = crate::update::network_minimum();
     let bits = cfg.rules.position_bits;
     let key = tokio::task::spawn_blocking(move || key_for(&identity, anchor, bits)).await.map_err(|e| e.to_string())??;
+    // A client that signs its requests reaches this node's MCP over the network, with no gateway (`gateway.direct`).
+    cfg.mcp = unbrowse_net::McpDoor(Some(Arc::new(crate::api::Direct::new(node.clone(), &key.public().to_peer_id()))));
     let net = Net::start_with(key, cfg, Arc::new(registry), Arc::new(ServedListings(node.clone())), bodies, Arc::new(crate::watchtower::Watch(node.clone()))).await?;
     // Change notices from the nodes on the topics it watches make it read the chain again for their entries.
     crate::share::hear_changes(node.clone(), &net);
@@ -509,11 +529,12 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     // The sites of the routes it lists live: what it announces itself a provider of. Read from its own book, never the
     // chain, which learns of a listing only at its first claim (R2.18).
     let _: Address = me.parse().map_err(|e| format!("{e}"))?;
-    // And of the routes it keeps, so a seeker finds them while their contributor is offline (spec §103).
-    let light = store::load_settings().light;
+    // And of the routes it keeps, so a seeker finds them while their contributor is offline (spec §103), only when the
+    // owner chose to serve them: otherwise a route used here says nothing to the network.
+    let kept = announces_kept(&store::load_settings());
     let sites: std::collections::BTreeSet<String> = store::load_routes()
         .iter()
-        .filter(|r| r.listing.as_ref().is_some_and(|l| l.live) || (r.fetched.is_some() && !light))
+        .filter(|r| crate::share::listed_today(r) || (r.fetched.is_some() && kept))
         .filter_map(|r| unbrowse_net::site_of(&r.site))
         .collect();
     tokio::spawn(async move {
@@ -587,50 +608,33 @@ fn max_held(storage_gb: f64) -> usize {
 pub static HOLDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The §6 serving role, run on a tick: when the owner has turned on holding, the node finds other contributors' routes
-/// for the sites it already touches, registers as a holder on-chain and stores each so it serves them (earning the
-/// serving share when a seeker names it). Over the `storage_gb` bound it drops the oldest; turned off, or in light mode
-/// (which serves nothing for others, R1.11), it releases all.
+/// for the sites it already touches and stores each so it serves them to seekers, and the peer network finds it as a
+/// provider for those sites. Over the `storage_gb` bound it drops the oldest; turned off, or in light mode (which
+/// serves nothing for others, R1.11), it drops all.
 ///
-/// `held.json` follows the chain: a hold is kept on record until its release is seen on the chain, so a release that
-/// failed is tried again next tick, and a route the chain already shows held (a hold whose record a crash lost) is
-/// recorded rather than sent again. The first tick after the node starts reconciles the record with the chain.
+/// Holding writes nothing to the chain: the public note that a node serves an entry was `RouteStakes.holdRoute`,
+/// which went with route stakes, and a serving node is paid no share of a fee (`fees.server` = 0, `coin.split`).
+/// `held.json` is the whole record.
 ///
 /// The pilot discovers routes for the sites the node already engages — its own routes and what it already holds —
 /// rather than by its exact DHT position; holding by position is a follow-up (§26, §53).
 pub async fn hold_tick(node: &Arc<Node>) {
     use std::collections::BTreeSet;
     let _one = HOLDS.lock().await;
-    /// The owners whose holds this process has reconciled with the chain.
-    static RECONCILED: std::sync::Mutex<BTreeSet<Address>> = std::sync::Mutex::new(BTreeSet::new());
     let s = store::load_settings();
-    let Ok(me) = chain::owner_address(node.keys.as_ref()) else { return };
     let mut held = store::load_held();
     let mut changed = false;
-    if !RECONCILED.locked().contains(&me) {
-        match reconcile(node, me, &mut held).await {
-            Ok(c) => {
-                if c {
-                    sut_reachable!("a node's held routes were reconciled with the holds the chain shows");
-                }
-                changed |= c;
-                RECONCILED.locked().insert(me);
-            }
-            Err(e) => eprintln!("holding: couldn't read the holds on the chain yet: {e}"),
-        }
-    }
     // A hold with no site to serve it under takes one of the node's places and serves nobody. A listing read later
     // holds it again, with its site.
     let (named, nameless): (Vec<_>, Vec<_>) = held.into_iter().partition(|h| unbrowse_net::site_of(&h.site).is_some());
     held = named;
     if !nameless.is_empty() {
-        held.extend(release_all(node, me, nameless).await);
+        drop(nameless);
         changed = true;
     }
     if !s.hold_routes || s.light {
-        let before = held.len();
-        held = release_all(node, me, held).await;
-        if held.len() != before || changed {
-            let _ = store::save_held(&held);
+        if !held.is_empty() || changed {
+            let _ = store::save_held(&[]);
         }
         return;
     }
@@ -654,14 +658,6 @@ pub async fn hold_tick(node: &Arc<Node>) {
             if held.iter().any(|h| h.entry_id == r.entry_id) {
                 continue;
             }
-            // Held on the chain already (its record lost): the hold is recorded, not sent again to be refused.
-            let on_chain = chain::is_holding(&node.chain, me, &r.entry_id).await.unwrap_or(false);
-            if on_chain {
-                sut_reachable!("a hold the chain already had was recorded instead of sent again", &serde_json::json!({ "entry": r.entry_id }));
-            }
-            if !on_chain && chain::hold_entry(&node.chain, node.keys.as_ref(), &r.entry_id, true).await.is_err() {
-                continue;
-            }
             held.push(store::HeldRoute {
                 entry_id: r.entry_id,
                 site: site.clone(),
@@ -670,7 +666,6 @@ pub async fn hold_tick(node: &Arc<Node>) {
                 fee: r.fee,
                 held_at: store::now(),
             });
-            // Kept at once: a hold on the chain is never left without its record by a later step of the tick.
             let _ = store::save_held(&held);
             changed = true;
             store::log_activity(&store::Activity {
@@ -678,21 +673,20 @@ pub async fn hold_tick(node: &Arc<Node>) {
                 who: "Node".into(),
                 site: site.clone(),
                 what: "Held a route to serve for others".into(),
-                kind: "bond".into(),
+                kind: "serve".into(),
                 result: "done".into(),
                 ms: None,
                 unb: None,
                 tx: None,
-                note: Some("Earns the 5% serving share when a seeker routes through this node".into()),
+                note: Some("Served to seekers that route through this node".into()),
             });
         }
     }
-    // Over the bound: drop the oldest, releasing each on-chain; one whose release fails stays held and on record.
+    // Over the bound: drop the oldest.
     if held.len() > cap {
         held.sort_by_key(|a| a.held_at);
         let drop = held.len() - cap;
-        let over: Vec<store::HeldRoute> = held.drain(0..drop).collect();
-        held.extend(release_all(node, me, over).await);
+        held.drain(0..drop);
         changed = true;
     }
     if changed {
@@ -704,50 +698,6 @@ pub async fn hold_tick(node: &Arc<Node>) {
             let _ = net.provide(&site).await;
         }
     }
-}
-
-/// Releases each hold on the chain. Returns those still held: a release that failed while the chain still shows the
-/// hold. One the chain no longer shows held is gone whether or not this release was the one that ended it.
-pub(crate) async fn release_all(node: &Node, me: Address, held: Vec<store::HeldRoute>) -> Vec<store::HeldRoute> {
-    let mut kept = Vec::new();
-    for h in held {
-        if let Err(e) = chain::hold_entry(&node.chain, node.keys.as_ref(), &h.entry_id, false).await {
-            if chain::is_holding(&node.chain, me, &h.entry_id).await.unwrap_or(true) {
-                sut_reachable!("a hold whose release failed stayed on record to be released again", &serde_json::json!({ "entry": h.entry_id }));
-                eprintln!("holding: couldn't release {}, tried again next tick: {e}", h.entry_id);
-                kept.push(h);
-            }
-        }
-    }
-    kept
-}
-
-/// Makes `held` what the chain holds for this node: a record the chain doesn't show held is dropped, and a hold the
-/// chain shows with no record (a crash between the hold and its record) is recorded, from the entry as listed, so it
-/// is served, or released when holding is off. Returns whether `held` changed.
-async fn reconcile(node: &Node, me: Address, held: &mut Vec<store::HeldRoute>) -> Result<bool, String> {
-    let on_chain = chain::holds_of(&node.chain, me).await?;
-    let before = held.len();
-    held.retain(|h| h.entry_id.parse::<FixedBytes<32>>().is_ok_and(|id| on_chain.contains(&id)));
-    let mut changed = held.len() != before;
-    let missing: Vec<FixedBytes<32>> =
-        on_chain.iter().filter(|id| !held.iter().any(|h| h.entry_id.parse::<FixedBytes<32>>().ok().as_ref() == Some(*id))).copied().collect();
-    if !missing.is_empty() {
-        let listed = chain::listed_entries(&node.chain).await?;
-        for id in missing {
-            let e = listed.iter().find(|e| e.entry_id == id);
-            held.push(store::HeldRoute {
-                entry_id: format!("{id:#x}"),
-                site: e.map(|e| e.domain.clone()).unwrap_or_default(),
-                contributor: e.map(|e| format!("{:#x}", e.contributor)).unwrap_or_default(),
-                description: e.map(|e| e.description.clone()).unwrap_or_default(),
-                fee: e.map(|e| e.fee).unwrap_or_default(),
-                held_at: store::now(),
-            });
-            changed = true;
-        }
-    }
-    Ok(changed)
 }
 
 /// What other contributors charge for routes to the sites this node lists: the median of their fees, as the peer
@@ -779,31 +729,37 @@ fn median(mut xs: Vec<f64>) -> Option<f64> {
     }
 }
 
-/// Other nodes' signed listings for the site a query names, each kept only once it checks (`listing::verify`): signed
+/// Other nodes' signed listings for the site a query names, each kept only once it checks (`listing::verify_found`), the
+/// lookup's bound counted over those that check (`listing::checked_found`): signed
 /// by its contributor identity's key and under a posted root; and, once a claim has credited the body's entry, the
 /// entry is live, that contributor's, and for that site. Unsigned listings, from nodes that predate signing, are dropped. `checked` says whether
 /// enough distinct identities answered to catch one leaving listings out.
 pub async fn find_signed(node: &Node, query: &str) -> Option<(Vec<listing::Verified>, bool)> {
     let net = node.net.get()?;
-    let site = query.split_whitespace().find_map(|w| unbrowse_net::site_of(w.trim_matches(|c: char| ",;()\"'".contains(c))).filter(|_| w.contains('.')))?;
+    let site = looked_up_site(query)?;
     let found = net.find(&site).await.ok()?;
     let me = chain::owner_address(node.keys.as_ref()).ok();
     // The wallet this node lists under (`listing::lister`): its own, since a granted key signs no listing (issue #184).
     let wallet = listing::lister_wallet(&node.chain, node.keys.as_ref()).await.ok();
+    let domain = chain::domain(&node.chain.deployed().ok()?);
+    // Limits count only listings that check (`listing::checked_found`): junk sent ahead never crowds out a true one.
+    // Each chain check goes through the node's `listing::ChainChecks`: searching again for the same listings reads the
+    // chain once while the check stands, accepted or refused, and every lookup shares one bound on new checks.
+    let verified = listing::checked_found(found.listings, &site, &domain, |p| listing::verify_found(&node.chain, p)).await;
     let mut out = Vec::new();
-    for l in found.listings {
-        let Some(p) = l.signed.and_then(|v| serde_json::from_value::<listing::Proven>(v).ok()) else { continue };
-        // The listing must be for the entry and site the answer files it under.
-        if unbrowse_net::site_of(&p.listing.site).as_deref() != Some(site.as_str()) || format!("{:#x}", p.listing.entry()) != l.entry_id.to_lowercase() {
-            continue;
-        }
-        let Ok(v) = listing::verify(&node.chain, &p).await else { continue };
+    for v in verified {
         if Some(v.contributor) != me && Some(v.contributor) != wallet {
             node.share.saw(&v.proven);
             out.push(v);
         }
     }
     Some((out, found.checked))
+}
+
+/// The site a lookup asks the peer network for: the first word of `query` that names one. What is asked goes to
+/// strangers, so it is only ever a site anyone can look up (audit 1118 M17).
+fn looked_up_site(query: &str) -> Option<String> {
+    query.split_whitespace().find_map(|w| unbrowse_net::public_site_of(w.trim_matches(|c: char| ",;()\"'".contains(c))).filter(|_| w.contains('.')))
 }
 
 /// The same listings as routes an agent is shown: the description stays the contributor's words, quoted (R2.25).
@@ -827,6 +783,18 @@ pub async fn find(node: &Node, query: &str) -> Option<(Vec<network::NetworkRoute
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit 1118 M17: a lookup tells peer-network strangers the site it asks about, so a page under a name no public
+    /// registry hands out (an intranet's, a home network's, a reserved one) is never asked of them; a public site is.
+    #[test]
+    fn a_private_name_is_never_asked_of_strangers() {
+        for private in ["https://wiki.corp.internal/runbooks", "read http://nas.lan/share", "printer.local", "https://jira.intranet/browse/X-1", "https://app.example/"] {
+            assert_eq!(looked_up_site(private), None, "{private}: asked of the peer network");
+        }
+        for (public, site) in [("search flights on https://example.com/", "example.com"), ("https://www.example.co.uk/flights?from=SIN", "example.co.uk"), ("search items on localtest.me", "localtest.me")] {
+            assert_eq!(looked_up_site(public).as_deref(), Some(site), "{public}");
+        }
+    }
 
     #[test]
     fn the_peer_port_stays_the_same_across_starts() {
@@ -959,84 +927,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// What `held.json` records is what the chain holds once a tick has run: a hold whose record a crash lost is found
-    /// and released with holding off, a record of a hold the chain doesn't show is dropped, and a release that failed
-    /// is kept on record and done at a later tick. `cargo test -p unbrowse-node-app peers -- --ignored`
-    #[tokio::test]
-    #[ignore = "needs Anvil"]
-    async fn holding_on_chain_converges_to_held_json() {
-        use crate::testchain;
-        let _one = testchain::one_at_a_time().await;
-        let home = testchain::home("holding");
-        std::env::set_var("UNBROWSE_DEVNET_PORT", testchain::free_port().to_string());
-        std::env::set_var("UNBROWSE_DEVNET_FORK", "none");
-        let n = testchain::node("h");
-        n.chain.start().await.expect("the devnet");
-        let cut = testchain::Cut::to(chain::url().port().unwrap());
-        std::env::set_var("UNBROWSE_DEVNET_PORT", cut.port.to_string());
-        let me = chain::owner_address(n.keys.as_ref()).unwrap();
-        let entry = |i: u8| format!("{:#x}", FixedBytes::<32>::repeat_byte(i));
-        let record = |id: String| store::HeldRoute { entry_id: id, site: "example.com".into(), contributor: String::new(), description: String::new(), fee: 0.0, held_at: 1 };
-        let holds = |id: String| {
-            let n = n.clone();
-            async move { chain::is_holding(&n.chain, me, &id).await.unwrap() }
-        };
-
-        // Held on the chain with no record (a crash between the hold and its record), and a record of a hold the chain
-        // doesn't show. Holding is off.
-        chain::hold_entry(&n.chain, n.keys.as_ref(), &entry(1), true).await.unwrap();
-        store::save_held(&[record(entry(2))]).unwrap();
-        hold_tick(&n).await;
-        assert!(store::load_held().is_empty());
-        assert!(!holds(entry(1)).await, "the lost hold is released");
-
-        // A release that fails while the chain is cut off stays on record, and is done once it answers.
-        chain::hold_entry(&n.chain, n.keys.as_ref(), &entry(3), true).await.unwrap();
-        store::save_held(&[record(entry(3))]).unwrap();
-        cut.set(false);
-        hold_tick(&n).await;
-        assert_eq!(store::load_held().iter().map(|h| h.entry_id.clone()).collect::<Vec<_>>(), [entry(3)], "kept until it is released");
-        cut.set(true);
-        hold_tick(&n).await;
-        assert!(store::load_held().is_empty());
-        assert!(!holds(entry(3)).await);
-        drop(n);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// A hold whose record a crash lost, on an entry this node holds no listing of, has no site to serve it under. Kept,
-    /// it would take one of the node's places for good and serve nobody: it is released, and a listing read later
-    /// holds the route again whole.
-    #[tokio::test]
-    #[ignore = "needs Anvil"]
-    async fn a_hold_with_no_site_gives_its_place_back() {
-        use crate::testchain;
-        let _one = testchain::one_at_a_time().await;
-        let home = testchain::home("holding-nameless");
-        let _env = testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
-        let n = testchain::node("nameless");
-        n.chain.start().await.expect("the devnet");
-        let mut set = store::load_settings();
-        set.hold_routes = true;
-        store::save_settings(&set).unwrap();
-        let me = chain::owner_address(n.keys.as_ref()).unwrap();
-        let entry = format!("{:#x}", FixedBytes::<32>::repeat_byte(4));
-        chain::hold_entry(&n.chain, n.keys.as_ref(), &entry, true).await.unwrap();
-        hold_tick(&n).await;
-        assert!(store::load_held().is_empty(), "{:?}", store::load_held().iter().map(|h| h.site.clone()).collect::<Vec<_>>());
-        assert!(!chain::is_holding(&n.chain, me, &entry).await.unwrap(), "and the chain agrees");
-        drop(n);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// A keeper serves what it can back: a body on disk, a listing still standing, and nothing in light mode.
+    /// A keeper serves what it can back, and only when its owner chose to: a body on disk, a listing still standing,
+    /// and nothing in light mode.
     #[test]
     fn a_keeper_serves_only_what_it_can_back() {
-        assert!(serves_kept(false, false, true, false), "by default, a kept route is served");
-        assert!(!serves_kept(true, false, true, false), "a light node serves nothing for others (R1.11)");
-        assert!(!serves_kept(false, true, true, false), "one its contributor withdrew");
-        assert!(!serves_kept(false, false, false, false), "one whose body the store let go of");
-        assert!(!serves_kept(false, false, true, true), "this node's own is served as its own");
+        let serving = store::Settings { serve_kept: true, ..Default::default() };
+        let light = store::Settings { serve_kept: true, light: true, ..Default::default() };
+        assert!(serves_kept(&serving, false, true, false), "the owner chose to serve kept routes");
+        assert!(!serves_kept(&light, false, true, false), "a light node serves nothing for others (R1.11)");
+        assert!(!serves_kept(&serving, true, true, false), "one its contributor withdrew");
+        assert!(!serves_kept(&serving, false, false, false), "one whose body the store let go of");
+        assert!(!serves_kept(&serving, false, true, true), "this node's own is served as its own");
+    }
+
+    /// Using a route says nothing to the network: a node announces, seeds and serves the routes it keeps for others
+    /// only when its owner turned that on. Off by default, and off for a settings file written before the choice
+    /// existed, so an upgrade doesn't turn it on.
+    #[test]
+    fn a_kept_route_is_not_announced_unless_the_owner_serves_kept_routes() {
+        assert!(!store::Settings::default().serve_kept, "off by default");
+        let upgraded: store::Settings = serde_json::from_str(r#"{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[],"light":false}"#).unwrap();
+        assert!(!upgraded.serve_kept, "an upgraded node's file turns nothing on");
+        assert!(!announces_kept(&upgraded) && !serves_kept(&upgraded, false, true, false), "nothing kept is announced or served");
+        assert!(!crate::share::seeds_kept_body(&upgraded), "and no kept body is seeded");
+        let chose = store::Settings { serve_kept: true, ..upgraded };
+        assert!(announces_kept(&chose) && serves_kept(&chose, false, true, false) && crate::share::seeds_kept_body(&chose));
     }
 
     /// Two nodes on one Anvil chain, in a scratch folder: one lists a route for a site, the other names the site and
@@ -1062,7 +977,7 @@ mod tests {
         let route: store::Route = serde_json::from_value(serde_json::json!({
             "id": "route-flights", "site": "www.example.com", "what": "Search flights", "method": "GET", "path": "/api/flights",
             "root": "https://www.example.com/flights?from=SIN", "inputs": [{ "name": "q", "secret": false, "default": "SIN-BKK" }],
-            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://www.example.com/api/flights?q={q}",
                 "needs_browser": false, "response_shape": { "flights": [{ "price": "number" }] },
                 "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "SIN-BKK" },
@@ -1124,8 +1039,7 @@ mod tests {
         let (root, proofs) = chain::merkle(&[unposted.leaf, FixedBytes::repeat_byte(9)]);
         (unposted.root, unposted.proof) = (root, proofs[0].clone());
         assert!(listing::verify(&b.chain, &unposted).await.unwrap_err().contains("no posted root"));
-        // b turns on the serving role (§6): it holds a's route and serves it, so a line it serves names it a holder and
-        // it earns the serving share. b engages example.com (a walked profile), which seeds what it holds.
+        // b turns on the serving role (§6): it holds a's route and serves it, so a line it serves names it a holder. b engages example.com (a walked profile), which seeds what it holds.
         std::fs::create_dir_all(store::profiles_dir().join("example.com")).unwrap();
         let mut set = store::load_settings();
         set.hold_routes = true;
@@ -1135,8 +1049,6 @@ mod tests {
         let entry_hex = format!("{:#x}", chain::test_entry("route-flights"));
         assert_eq!(held.len(), 1, "b holds a's route");
         assert_eq!(held[0].entry_id, entry_hex);
-        let b_me = chain::owner_address(b.keys.as_ref()).unwrap();
-        assert!(chain::is_holding(&b.chain, b_me, &entry_hex).await.unwrap(), "b is a holder on-chain");
         let served = ServedListings(b.clone()).site("example.com").await;
         assert!(served.iter().any(|l| l.entry_id == entry_hex), "b serves the held route to seekers");
 
@@ -1145,7 +1057,6 @@ mod tests {
         store::save_settings(&set).unwrap();
         hold_tick(&b).await;
         assert!(store::load_held().is_empty(), "b drops its held routes");
-        assert!(!chain::is_holding(&b.chain, b_me, &entry_hex).await.unwrap(), "and releases them on-chain");
 
         // Once a delists, its listing no longer checks.
         crate::delist_route(&a, "route-flights".into()).await.unwrap();

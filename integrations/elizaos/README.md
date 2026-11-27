@@ -36,22 +36,15 @@ on npm today is an older one, so until a current release reaches npm, install th
 ## Configure
 
 The node makes its first agent key itself on its first run, and `unbrowse agent token` prints that key's token. For
-a key of the agent's own, `unbrowse agent new <name>` (or the window's Money, Add agent) makes one and prints its
+a key of the agent's own, `unbrowse agent new <name>` (or the window's Agents, Add agent) makes one and prints its
 setup once. Two values:
 
 | Setting | Required | What it is |
 |---|---|---|
-| `UNBROWSE_AGENT_TOKEN` | yes | The agent token. Keep it secret. |
+| `UNBROWSE_AGENT_TOKEN` | yes | This character/runtime's agent token. Keep it secret. Process environment variables are not used as token fallbacks. |
 | `UNBROWSE_NODE` | no | The node's address. Defaults to `http://127.0.0.1:7788`. |
 
-Put them in the project's `.env`:
-
-```bash
-UNBROWSE_NODE=http://127.0.0.1:7788
-UNBROWSE_AGENT_TOKEN=<token>
-```
-
-Or in the character, which wins over the environment:
+Set the key in the character's secret settings:
 
 ```ts
 export const character: Character = {
@@ -64,20 +57,22 @@ export const character: Character = {
 };
 ```
 
-Without a token the plugin loads, logs a warning, and keeps its actions off until one is set: settings are read each
-time they are needed, so a token that changes takes effect without a restart.
+Without a character/runtime token the plugin loads, logs a warning, and keeps its actions off. A process-wide token
+never fills in a missing character key; settings are read each time they are needed, so a character token change takes
+effect without a restart.
 
 ## What it adds
 
 **`UnbrowseService`** (`unbrowse`) holds the client. Other plugins can reach it with
 `runtime.getService("unbrowse")` and use `service.node` (an `UnbrowseNode`).
 
-**Actions.** One for each agent tool the node serves, in the node's order: `UNBROWSE_DO`, `UNBROWSE_BROWSE`,
-`UNBROWSE_SEARCH`, `UNBROWSE_CALL`, `UNBROWSE_LOGINS`, `UNBROWSE_JUDGE`, `UNBROWSE_WHOAMI`, `UNBROWSE_REPORT`,
-`UNBROWSE_VERIFY` and `UNBROWSE_VERIFY_CANDIDATES` ([CLI.md §5](../../docs/CLI.md#5-the-agent-api-and-mcp-tools) says
-what each does). Each reads its parameters, which are its tool's input schema, off the conversation with the agent's
+**Actions.** One for each agent tool the node serves, in the node's order: `UNBROWSE_SEARCH`, `UNBROWSE_DO`,
+`UNBROWSE_WALK`, `UNBROWSE_BROWSE`, `UNBROWSE_CHALLENGE`, `UNBROWSE_OBSERVE`, `UNBROWSE_LOGINS`, `UNBROWSE_OPEN`,
+`UNBROWSE_CALL`, `UNBROWSE_INSPECT`, `UNBROWSE_JUDGE`, `UNBROWSE_WHOAMI` and `UNBROWSE_REPORT`
+([CLI.md §5](../../docs/CLI.md#5-the-agent-api-and-mcp-tools) says what each does). Each reads its parameters, which are its tool's input schema, off the conversation with the agent's
 small text model. If the planner already gives them in `content.actionParams`, those are used as they are. A number
-the model reads off the conversation (an amount to stake) is dropped unless the conversation says that number.
+the model reads off the conversation (a bounty's id, a click's place) is dropped unless the conversation says that
+number.
 
 Each action answers in the chat with the node's JSON (cut at 4,000 characters) and returns an `ActionResult` with the
 whole reply in `data.reply`, so later actions in the same run can read it. A refusal from the node, or a node that

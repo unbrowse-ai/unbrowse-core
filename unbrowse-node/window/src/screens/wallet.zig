@@ -1,6 +1,6 @@
 //! Money: one balance in dollars with Add funds, each agent's
 //! daily limit, earnings with Cash out, and an Advanced fold for the
-//! deposit, the security hold, the price and the addresses.
+//! deposit, the route coins, the price and the addresses.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
@@ -21,6 +21,26 @@ fn dollars(c: *ui.Context, s: []const u8) []const u8 {
 
 fn num(s: []const u8) f64 {
     return std.fmt.parseFloat(f64, s) catch 0;
+}
+
+/// USDC as cents, or to four places when it is less than a cent but not nothing: earnings come a fraction of a fee at a
+/// time.
+fn cents(a: std.mem.Allocator, n: f64) []const u8 {
+    return fmt.usdcd(a, n, if (n > 0 and n < 0.01) 4 else 2);
+}
+
+/// What `coins` are worth in dollars, estimated at the UNB pool's steady price (R1.30): none when a coin has no estimate.
+fn coinsUsd(coins: []const types.Holding) ?f64 {
+    var usd: f64 = 0;
+    for (coins) |h| usd += h.value_usd orelse return null;
+    return usd;
+}
+
+/// ", about $X" for `coins`' dollar estimate, said beside their value in UNB; nothing when there is none to say.
+fn aboutUsd(c: *ui.Context, coins: []const types.Holding) []const u8 {
+    if (coins.len == 0) return "";
+    const usd = coinsUsd(coins) orelse return "";
+    return c.print(", about {s}", .{dollars(c, cents(c.alloc(), usd))});
 }
 
 /// Money: one balance in dollars with Add funds and "Add $X to start", each agent's daily limit, earnings
@@ -62,7 +82,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         card(c);
         // The balance counts to its new figure when funds arrive or go.
         const balance = ui.motion.number(c, "balance", @floatCast(num(m.balance)), look.change);
-        look.stat(c, if (test_mode) "Balance (test mode)" else "Balance", dollars(c, c.print("{d:.2}", .{balance})), "", c.print("{s} available to spend now", .{dollars(c, m.available_to_spend)}), true);
+        look.stat(c, "Balance", dollars(c, c.print("{d:.2}", .{balance})), "", c.print("{s} available to spend now", .{dollars(c, m.available_to_spend)}), true);
         c.end();
     }
     if (a.money_arrived > 0 and a.now - a.money_arrived_at < 60) look.status(c, .ok, c.print("Your balance rose by ${s}.", .{fmt.usdcd(fa, a.money_arrived, 2)}));
@@ -73,7 +93,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     if (look.ghost(c, "Already have USDC?", .{})) a.money_own = !a.money_own;
     if (a.money_own) {
         const me = if (a.store.get(.identity)) |i| i.address else "";
-        look.small(c, "Send USDC on Arc to your node's address. It counts in your balance as soon as it lands, and the node keeps a little of it for network fees.");
+        look.small(c, "Send only USDC, and only on the Arc network, to your node's address: USDC sent on another network doesn't reach this balance. It counts as soon as it lands, and the node keeps a little of it for network fees.");
         const r = ui.div(c).row().gap(8).itemsCenter();
         defer r.end();
         look.mono(c, if (me.len > 0) me else "Reading the address…", null);
@@ -81,42 +101,33 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     // Above the fold: past that date agents quietly pay from this node's own balance instead.
     renewBanner(a, c);
+    signBanner(a, c);
     agentsSummary(a, c, m);
-    earningsSummary(a, c, m);
+    earningsSummary(a, c, w);
     advancedFold(a, c);
     if (!a.money_advanced) return;
     details(a, c, m, w);
     {
-        const r = ui.div(c).row().wFull().gap(16).itemsStart();
-        defer r.end();
-        {
-            const col = ui.div(c).column().grow().minW(0);
-            defer col.end();
-            const p = look.panel(c, "Earned by day", "From your routes other agents use");
-            defer p.end();
-            look.panelBody(c);
-            const b = look.pad(c);
-            defer b.end();
-            const days = w.earned.by_day;
-            if (days.len > 0) {
-                const n = @min(days.len, 14);
-                const vals = fa.alloc(f64, n) catch return;
-                const labels = fa.alloc([]const u8, n) catch return;
-                for (days[days.len - n ..], 0..) |d, i| {
-                    vals[i] = d[1];
-                    labels[i] = fmt.day(fa, d[0] * 86400);
-                }
-                look.bars(c, vals, labels, 110);
-            } else look.body(c, c.print("Nothing earned yet. List a route on My routes; each paid fetch an agent makes pays you {d}% of its fee.", .{w.split.contributor}));
-            kvRow(c, c.print("As contributor ({d}% of each fee)", .{w.split.contributor}), c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.entries, 3)}));
-            kvRow(c, c.print("As the serving node (your share of {d}%)", .{w.split.serving}), c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.holding, 3)}));
-        }
-        {
-            const col = ui.div(c).column().grow().minW(0);
-            defer col.end();
-            bond(a, c, w);
-        }
+        const p = look.panel(c, "Earned by day", "From your routes other agents use");
+        defer p.end();
+        look.panelBody(c);
+        const b = look.pad(c);
+        defer b.end();
+        const days = w.earned.by_day;
+        if (days.len > 0) {
+            const n = @min(days.len, 14);
+            const vals = fa.alloc(f64, n) catch return;
+            const labels = fa.alloc([]const u8, n) catch return;
+            for (days[days.len - n ..], 0..) |d, i| {
+                vals[i] = d[1];
+                labels[i] = fmt.day(fa, d[0] * 86400);
+            }
+            look.bars(c, vals, labels, 110);
+        } else look.body(c, c.print("Nothing earned yet. List a route on My routes; each paid fetch an agent makes sends {d}% of its fee to the route's coin, or to you while it has none.", .{w.split.contributor}));
+        kvRow(c, c.print("Your routes' share ({d}% of each fee)", .{w.split.contributor}), c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.entries, 3)}));
+        kvRow(c, "From staking route coins", c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.staking, 3)}));
     }
+    routeCoins(a, c);
     earnings(a, c);
     price(a, c, w);
     withdrawPanel(a, c, w);
@@ -129,13 +140,20 @@ fn advancedFold(a: *App, c: *ui.Context) void {
     const r = ui.div(c).row().wFull().gap(8).itemsCenter();
     defer r.end();
     if (look.ghost(c, if (a.money_advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.money_advanced = !a.money_advanced;
-    look.small(c, "Where the balance sits, the deposit, the security hold, your price and paying from your account");
+    look.small(c, "Where the balance sits, the deposit, your route coins, your price and paying from your account");
 }
 
-/// Earnings in plain words: available to cash out, on hold, and the security hold in UNB.
-fn earningsSummary(a: *App, c: *ui.Context, m: types.Money) void {
-    const signed = if (a.store.get(.link_status)) |l| l.owner != null else false;
-    const p = look.panel(c, "Earnings", "From your routes other agents use");
+/// Earnings in plain words: what is ready to take (`earnings`), paid whole, with Cash out (`collect_earnings`), and what
+/// the owner's route coins are worth in UNB (`coin_holdings`).
+fn earningsSummary(a: *App, c: *ui.Context, w: types.Wallet) void {
+    const fa = c.alloc();
+    const ready = if (a.store.get(.earnings)) |e| e.to_claim else w.to_claim;
+    const coins = (a.store.get(.coin_holdings) orelse types.Holdings{}).coins;
+    var worth: f64 = 0;
+    for (coins) |h| worth += h.value_unb;
+    // Route coins show here only once the owner holds some; before that, earnings are their routes' share alone.
+    const has_coins = coins.len > 0;
+    const p = look.panel(c, "Earnings", if (has_coins) "From other agents using your routes, and your route coins" else "From other agents using your routes");
     defer p.end();
     look.panelBody(c);
     const b = look.pad(c);
@@ -143,14 +161,13 @@ fn earningsSummary(a: *App, c: *ui.Context, m: types.Money) void {
     {
         const r = ui.div(c).row().wFull().gap(20).itemsStart();
         defer r.end();
-        look.stat(c, "Available", dollars(c, m.earnings.available), "", "Ready to cash out", false);
-        look.stat(c, "On hold", dollars(c, m.earnings.on_hold), "", "Available 14 days after it is earned", false);
-        look.stat(c, "Security hold", m.earnings.security_hold, "UNB", "Staked behind the routes you share. Only a proven fraud can take it; its value can change", false);
+        look.stat(c, "Ready to cash out", dollars(c, cents(fa, ready)), "", if (has_coins) "Your routes' share of paid calls, and what your route coins earned. Nothing is on hold" else "Your routes' share of other agents' paid calls. Nothing is on hold", false);
+        if (has_coins) look.stat(c, "Route coins", fmt.unb(fa, worth), "UNB", c.print("{s}, staked or not, at today's prices{s}. Their value can change", .{ fmt.plural(fa, @floatFromInt(coins.len), "route coin"), aboutUsd(c, coins) }), false);
     }
     const r = ui.div(c).row().gap(12).itemsCenter();
     defer r.end();
-    if (look.primary(c, "Cash out", .{ .disabled = num(m.earnings.available) <= 0, .loading = a.store.isBusy("vested") })) a.store.act(.cash_out, "vested", "withdraw_vested", "{}");
-    look.small(c, if (signed) "Cash out sends it to your linked wallet." else "Cash out sends it to this node's own wallet.");
+    if (look.primary(c, "Cash out", .{ .disabled = ready <= 0, .loading = a.store.isBusy("collect") })) a.store.act(.cash_out, "collect", "collect_earnings", "{}");
+    look.small(c, "Cash out adds all of it to your balance.");
 }
 
 /// Advanced: where the balance sits, in USDC on Arc, and the chain's day.
@@ -168,23 +185,6 @@ fn details(a: *App, c: *ui.Context, m: types.Money, w: types.Wallet) void {
     kvRow(c, "Used by agents, collected automatically", c.print("{s} USDC", .{m.parts.signed}));
     kvRow(c, c.print("Today (epoch {d}) ends in", .{w.epoch}), fmt.duration(fa, w.epoch_ends_in));
     if (look.secondary(c, "Collect usage now", .{ .loading = a.store.isBusy("claim") })) a.store.act(.generic, "claim", "claim_now", "{}");
-}
-
-/// Advanced: the security hold (the bond), in UNB: exactly the stake on routes, from zero (spec §85).
-fn bond(a: *App, c: *ui.Context, w: types.Wallet) void {
-    const fa = c.alloc();
-    const p = look.panel(c, "Security hold", "Staked on routes");
-    defer p.end();
-    look.panelBody(c);
-    const b = look.pad(c);
-    defer b.end();
-    ui.text(c, c.print("{s} UNB staked on routes.", .{fmt.unbd(fa, w.bond, 0)}), .{ .size = 13.5, .wrap = true });
-    if (w.bond_cooling > 0) look.small(c, c.print("{s} UNB taken off routes and cooling, still part of the hold.", .{fmt.unb(fa, w.bond_cooling)}));
-    if (w.bond_free > 0) look.small(c, c.print("{s} UNB have cooled out of the hold and are yours to take back.", .{fmt.unb(fa, w.bond_free)}));
-    bullets(c, &bond_said);
-    const r2 = ui.div(c).row().gap(8);
-    defer r2.end();
-    if (w.bond_free > 0 and look.primary(c, "Take back free points", .{ .loading = a.store.isBusy("unbonded") })) a.store.act(.generic, "unbonded", "unbond", "{}");
 }
 
 /// Advanced: withdrawing from the Settlement deposit, which takes two days. The main path never offers it.
@@ -223,14 +223,6 @@ fn leaving(w: types.Wallet) f64 {
     return @min(w.pending_withdrawal, w.deposit);
 }
 
-/// The bond, said plainly (spec §74.3, §85: the bond is the UNB a listing wallet stakes on routes behind its identity).
-pub const bond_said = [_][]const u8{
-    "Your security hold is the UNB you stake on routes, behind your identity. It is what a proven fraud takes, and the only thing it takes.",
-    "You put nothing in up front: it starts at zero. Half of every payout is staked on the routes that earned it, with no target, so this never stops.",
-    "Stake you take off a route cools for 30 days, still in the hold, then comes back to you. Its value can change.",
-    "Wrong data, downtime or a broken route never cost your hold. They cost you picks and ratings.",
-};
-
 /// Lines of plain explanation, one a bullet.
 pub fn bullets(c: *ui.Context, lines: []const []const u8) void {
     const col = ui.div(c).column().wFull().gap(4);
@@ -238,37 +230,134 @@ pub fn bullets(c: *ui.Context, lines: []const []const u8) void {
     for (lines) |l| look.small(c, c.print("•  {s}", .{l}));
 }
 
-/// Where earnings come from.
-const Source = struct { label: []const u8, said: []const u8, always: bool, collects: bool };
+const coin_cols = [_]look.Col{
+    .{ .name = "Entry" },
+    .{ .name = "Staked", .w = 150, .end = true },
+    .{ .name = "Asked back", .w = 170, .end = true },
+    .{ .name = "To claim", .w = 110, .end = true },
+    .{ .name = "Parked", .w = 96, .end = true },
+};
+
+/// Route coins, said plainly: what buys them, what makes their stake earn, and how they come back.
+pub const coins_said = [_][]const u8{
+    "A paid fetch your agents make on an entry with a coin buys some of it and stakes it for you, by itself.",
+    "Staked coins earn their entry's share of each paid fetch once you have checked the entry, while your own latest paid call on it passed.",
+    "Coins you ask back stop earning at once, and are yours to take back after their lot's exit delay. Their value can change.",
+    "Parked is what a paid fetch put towards a buy that couldn't go through at once; the node completes it on a later pass.",
+};
+
+/// An exit delay in words: "1 day", "7 days", else hours and minutes.
+fn delayWord(a: std.mem.Allocator, secs: f64) []const u8 {
+    if (secs >= 86400 and @mod(secs, 86400) == 0) return fmt.plural(a, secs / 86400, "day");
+    return fmt.duration(a, secs);
+}
+
+/// Advanced: the owner's route coins (`coin_holdings`), in place of the bond, route stakes and vesting: per coin, its
+/// entry, the coins staked in each lot with its exit delay, the coins asked back and when they are ready (taken back
+/// here once they are, `coin_withdraw`), what its stake earned to claim, and USDC a fetch paid whose buy is parked.
+fn routeCoins(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const h = a.store.get(.coin_holdings) orelse types.Holdings{};
+    var worth: f64 = 0;
+    for (h.coins) |x| worth += x.value_unb;
+    const t = look.tableHead(c, "Route coins", if (h.coins.len > 0) c.print("{s} UNB at today's prices{s}", .{ fmt.unb(fa, worth), aboutUsd(c, h.coins) }) else "", &coin_cols);
+    defer t.end();
+    if (a.store.err(.coin_holdings)) |e| if (!a.store.loaded(.coin_holdings)) {
+        look.rule(c);
+        const d = ui.div(c).wFull().p(16);
+        defer d.end();
+        look.failText(c, e);
+    };
+    if (h.coins.len == 0 and a.store.loaded(.coin_holdings)) {
+        look.rule(c);
+        look.empty(c, "No route coins yet. A paid fetch your agents make on an entry with a coin buys some and stakes it for you.");
+    }
+    const muted = look.x(c).text3;
+    for (h.coins) |x| {
+        const tr = look.tableRow(c, x.entry, false);
+        defer tr.end();
+        {
+            const cell = look.cellBox(c, coin_cols[0]);
+            defer cell.end();
+            {
+                const rr = ui.div(c).row().gap(8).itemsCenter();
+                defer rr.end();
+                look.mono(c, fmt.short(fa, x.entry), c.theme.text);
+                if (x.state.len > 0) look.chip(c, fmt.capital(fa, x.state), false);
+            }
+            if (x.held > 0) look.small(c, c.print("{s} coins not staked", .{fmt.unb(fa, x.held)}));
+            if (!x.checked or !x.latest_passed) look.small(c, "Not earning: its stake earns once you have checked the entry, while your latest paid call on it passed.");
+        }
+        {
+            const cell = look.cellBox(c, coin_cols[1]);
+            defer cell.end();
+            var any = false;
+            for (x.lots) |l| if (l.earning + l.pending > 0) {
+                any = true;
+                look.figure(c, fmt.unb(fa, l.earning + l.pending), false);
+                ui.text(c, c.print("{s} exit delay", .{delayWord(fa, l.delay)}), .{ .size = 11.5, .color = muted });
+            };
+            if (!any) look.figure(c, "None", true);
+        }
+        {
+            const cell = look.cellBox(c, coin_cols[2]);
+            defer cell.end();
+            var any = false;
+            for (x.lots) |l| if (l.unstaking > 0) {
+                any = true;
+                ui.key(c, c.print("out-{d}", .{l.delay}));
+                const lot = ui.div(c).column().gap(2).itemsEnd();
+                defer lot.end();
+                look.figure(c, fmt.unb(fa, l.unstaking), false);
+                const ready = l.ready_at <= a.now;
+                ui.text(c, if (ready) "Ready now" else c.print("Ready {s}, {s}", .{ fmt.date(fa, l.ready_at), fmt.clock(fa, l.ready_at) }), .{ .size = 11.5, .color = muted });
+                const label = c.print("take-{s}-{d}", .{ x.entry, l.delay });
+                if (ready and look.secondary(c, "Take back", .{ .size = .xs, .loading = a.store.isBusy(label) }))
+                    a.store.actWith(.generic, label, "coin_withdraw", .{ .entry = x.entry, .delay = @as(u64, @intFromFloat(l.delay)) });
+            };
+            if (!any) look.figure(c, "None", true);
+        }
+        {
+            const cell = look.cellBox(c, coin_cols[3]);
+            defer cell.end();
+            look.figure(c, c.print("{s} USDC", .{fmt.usdcd(fa, x.owed_usdc, 4)}), x.owed_usdc <= 0);
+        }
+        const cell = look.cellBox(c, coin_cols[4]);
+        defer cell.end();
+        look.figure(c, c.print("{s} USDC", .{fmt.usdcd(fa, x.parked_usdc, 4)}), x.parked_usdc <= 0);
+    }
+    look.rule(c);
+    const b = look.pad(c);
+    defer b.end();
+    bullets(c, &coins_said);
+    look.small(c, c.print("The coins your paid fetches buy are staked with a {s} exit delay.", .{delayWord(fa, h.fetch_delay)}));
+}
+
+/// Where earnings come from (`earnings`).
+const Source = struct { label: []const u8, said: []const u8 };
 const sources = [_]Source{
-    .{ .label = "From your routes", .said = "55% of each paid fetch of a route you learned, less the 30% of that its verifiers share", .always = true, .collects = false },
-    .{ .label = "From verifying", .said = "Your share of the routes' pools your stake checks, by stake", .always = true, .collects = true },
-    .{ .label = "From serving", .said = "Your share of the 5% for serving a route's recipe", .always = false, .collects = false },
+    .{ .label = "From staking route coins", .said = "Your staked, checked coins' part of each paid fetch of their entries" },
+    .{ .label = "As contributor", .said = "Your entries' share of paid fetches while they had no coin" },
 };
 
 const earn_cols = [_]look.Col{
     .{ .name = "Where from" },
-    .{ .name = "Earned", .w = 84, .end = true },
-    .{ .name = "On hold", .w = 84, .end = true },
-    .{ .name = "Available", .w = 120, .end = true },
-    .{ .name = "Into your hold", .w = 100, .end = true },
-    .{ .name = "To collect", .w = 84, .end = true },
-    .{ .name = "Held", .w = 72, .end = true },
+    .{ .name = "Earned", .w = 96, .end = true },
+    .{ .name = "Taken", .w = 96, .end = true },
+    .{ .name = "Ready", .w = 110, .end = true },
 };
 
-pub const earnings_note = "In USDC. Every payout is on hold for 14 days before you can cash it out, so a fraud proof can still reach a recent one. Until your security hold is full, up to half goes into it as UNB. Verifying earnings wait in their pools until you collect them; held is stake earnings frozen while a fraud vote runs, paid back if the vote spares you.";
+pub const earnings_note = "In USDC, paid whole: nothing is on hold and nothing vests. Cash out, above, adds everything ready to your balance.";
 
-/// Earnings by where they came from (the owner, 1 Nov 2026): your own routes, verifying and serving, each apart, with
-/// what is vesting, ready to withdraw, held with stake a fraud proof froze, and still to collect (`earnings`).
+/// Earnings by where they came from (`earnings`): staking route coins and as a contributor, each apart, with what was
+/// taken and what is ready to take; and what the owner's entries sent to their coins.
 fn earnings(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const e = a.store.get(.earnings) orelse types.Earnings{};
-    const lines = [_]types.EarningsLine{ e.routes, e.verifying, e.serving };
-    const to_collect = e.verifying.uncollected;
-    const t = look.tableHead(c, "Earnings by where they came from", c.print("{s} USDC available, {s} on hold", .{ fmt.usdcd(fa, e.withdrawable, 4), fmt.usdcd(fa, e.vesting, 4) }), &earn_cols);
+    const lines = [_]types.EarningsLine{ e.staking, e.contributor };
+    const t = look.tableHead(c, "Earnings by where they came from", c.print("{s} USDC ready to cash out", .{fmt.usdcd(fa, e.to_claim, 4)}), &earn_cols);
     defer t.end();
     for (sources, lines, 0..) |src, l, i| {
-        if (!src.always and l.earned <= 0 and l.uncollected <= 0) continue;
         const tr = look.tableRow(c, c.print("earn-{d}", .{i}), false);
         defer tr.end();
         {
@@ -277,21 +366,18 @@ fn earnings(a: *App, c: *ui.Context) void {
             look.label(c, src.label);
             look.small(c, src.said);
         }
-        const vals = [_]?f64{ l.earned, l.vesting, l.withdrawable, l.to_bond, if (src.collects) l.uncollected else null, l.held };
-        for (vals, 1..) |v, k| {
+        const vals = [_]f64{ l.earned, l.claimed, l.to_claim };
+        for (vals, 1..) |n, k| {
             const cell = look.cellBox(c, earn_cols[k]);
             defer cell.end();
-            if (v) |n| look.figure(c, fmt.usdcd(fa, n, 4), n <= 0) else look.figure(c, "n/a", true);
+            look.figure(c, fmt.usdcd(fa, n, 4), n <= 0);
         }
     }
     look.rule(c);
     const b = look.pad(c);
     defer b.end();
+    if (e.routes_paid > 0) look.small(c, c.print("Your entries' paid fetches sent {s} USDC to their coins, which pays whoever stakes them.", .{fmt.usdcd(fa, e.routes_paid, 4)}));
     look.small(c, earnings_note);
-    const r = ui.div(c).row().gap(8);
-    defer r.end();
-    if (look.secondary(c, if (to_collect > 0) c.print("Collect {s} USDC", .{fmt.usdcd(fa, to_collect, 4)}) else "Collect", .{ .disabled = to_collect <= 0, .loading = a.store.isBusy("collect") })) a.store.act(.generic, "collect", "collect_earnings", "{}");
-    if (look.primary(c, "Cash out", .{ .disabled = e.withdrawable <= 0, .loading = a.store.isBusy("vested") })) a.store.act(.cash_out, "vested", "withdraw_vested", "{}");
 }
 
 /// Asked before the wallet's grant to this node's agents runs out (§76.2 item 3): renew it in one step.
@@ -306,6 +392,22 @@ fn renewBanner(a: *App, c: *ui.Context) void {
     if (look.primary(c, "Renew", .{ .loading = a.store.isBusy("renew") })) a.store.act(.generic, "renew", "wallet_renew", "{}");
 }
 
+/// The listings this node keeps for the owner's wallet to sign (`listings_to_sign`): it lists under the wallet's
+/// identity and doesn't hold its key, and no agent key signs for it, so the wallet signs each one on the sign-in page,
+/// as it sends its grants. Each is said as the node words it, and nothing spreads before it is signed.
+fn signBanner(a: *App, c: *ui.Context) void {
+    const all = a.store.get(.listings_to_sign) orelse return;
+    if (all.len == 0) return;
+    const p = look.panel(c, if (all.len == 1) "A listing to approve" else c.print("{d} listings to approve", .{all.len}), "Only you can approve them; no agent key can");
+    defer p.end();
+    look.panelBody(c);
+    const b = look.pad(c);
+    defer b.end();
+    for (all) |l| look.small(c, l.what);
+    look.small(c, "You approve each one in your browser, with the account you signed in with. It sends nothing and costs nothing. Until you approve them, nobody else can find these routes.");
+    if (look.primary(c, "Approve in my browser", .{ .loading = a.store.isBusy("sign_listings") })) a.store.act(.generic, "sign_listings", "listings_sign", "{}");
+}
+
 /// The node's own address (the key that signs its writes and pays their gas) and the owner's wallet linked to it,
 /// read from `identity` and `link_status` rather than the chain's wallet reply, so both show while Settlement isn't
 /// deployed: when the owner needs the address to fund it. Settlement's address, once there is one.
@@ -314,7 +416,7 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
     defer p.end();
     look.panelBody(c);
     {
-        const it = look.item(c, "node-address", "This node's wallet", "An Arc wallet made from this node's own key. The node joins the network with it, signs its listings with it, pays its network fees and earns into it, with no sign-in. USDC sent here counts in your balance.");
+        const it = look.item(c, "node-address", "This node's wallet", "An Arc wallet made from this node's own key. The node joins the network with it and pays its network fees from it, with no sign-in. With no wallet of yours linked, it also signs its listings and earns into it; once you link one, it lists and earns under your wallet, which signs each listing. USDC sent here counts in your balance.");
         defer it.end();
         const me = if (a.store.get(.identity)) |i| i.address else "";
         look.mono(c, if (me.len > 0) me else "Reading the key", null);
@@ -322,18 +424,21 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
         copyButton(a, c, "Copy", me, "Copied the node's address");
     }
     look.rule(c);
-    {
-        const owner = if (a.store.get(.link_status)) |l| l.owner orelse "" else "";
-        const it = look.item(c, "owner-wallet", "Linked wallet", if (owner.len > 0) "Earnings cash out here" else "None, and none is needed: your node uses its own wallet");
+    // The linked wallet in one row: what it is, or that none is needed, with the one thing to do about it on the right.
+    if (a.store.get(.link_status)) |l| {
+        const owner = l.owner orelse "";
+        const it = look.item(c, "owner-wallet", "Linked wallet", if (owner.len > 0) "Withdrawals from the deposit go here" else if (l.waiting) "" else none_linked);
         defer it.end();
-        if (owner.len > 0) look.mono(c, owner, null);
-        it.right();
-        copyButton(a, c, "Copy", owner, "Copied the linked wallet's address");
-        if (owner.len > 0) {
-            if (look.ghost(c, "Unlink", .{ .disabled = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+        if (owner.len > 0) look.mono(c, owner, null) else {
+            if (l.waiting) look.status(c, .running, waiting_said) else look.small(c, LINK_HOLDS_LISTINGS);
+            if (l.@"error") |e| look.failText(c, e);
         }
+        it.right();
+        if (owner.len > 0) {
+            copyButton(a, c, "Copy", owner, "Copied the linked wallet's address");
+            if (look.ghost(c, "Unlink", .{ .disabled = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+        } else linkButton(a, c, l.waiting);
     }
-    signIn(a, c);
     if (settlement.len > 0) {
         look.rule(c);
         const it = look.item(c, "settlement", "Settlement contract", "");
@@ -343,29 +448,37 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
     }
 }
 
-/// Linking a wallet, which is optional: the node is on the network with its own wallet (spec §86). A button that opens
-/// the website's sign-in in the owner's browser (`link_start`), and, while the node waits for it, that it is waiting,
-/// with a way to start again. Why the last one failed shows under it. The node says when the link lands (its
-/// `identity` event), and the window reads `link_status` again then. Nothing once a wallet is linked.
+const none_linked = "None, and none is needed: your node uses its own wallet";
+const waiting_said = "Waiting for you to finish in your browser…";
+
+/// What linking a wallet does to listing, said before the owner links one and while one is linked: the node lists
+/// under the wallet's identity, and only the wallet signs a listing, so each one waits for the owner (R1.12, #184).
+pub const LINK_HOLDS_LISTINGS = "Once you sign in, your node lists and earns under your account, and every listing waits for you to approve it under Money, in your browser: nothing is shared until you do.";
+
+/// Linking a wallet, which is optional: the node is on the network with its own wallet (spec §86). One row: not linked,
+/// or waiting on the website's sign-in in the owner's browser (`link_start`), with the button that starts it or starts
+/// it again; why the last one failed under it. The node says when the link lands (its `identity` event), and the window
+/// reads `link_status` again then. Nothing once a wallet is linked.
 pub fn signIn(a: *App, c: *ui.Context) void {
     const l = a.store.get(.link_status) orelse return;
     if (l.owner != null) return;
     ui.key(c, "sign-in");
-    const b = look.pad(c);
-    defer b.end();
-    if (l.waiting) {
-        look.body(c, "Waiting for you to finish in your browser…");
-        look.small(c, "Sign in with email or Google on the page that opened. Closed it? Start again.");
-    } else {
-        look.body(c, "Your node is on the network with its own wallet already. Linking yours, with email or Google, is optional: earnings then cash out to it.");
+    const col = ui.div(c).column().wFull().gap(8);
+    defer col.end();
+    {
+        const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+        defer r.end();
+        if (l.waiting) look.status(c, .running, waiting_said) else look.label(c, "Not signed in");
+        ui.spacer(c);
+        linkButton(a, c, l.waiting);
     }
+    if (!l.waiting) look.small(c, LINK_HOLDS_LISTINGS);
     if (l.@"error") |e| look.failText(c, e);
-    const r = ui.div(c).row().gap(8);
-    defer r.end();
-    const busy = a.store.isBusy("link_start");
-    if (l.waiting) {
-        if (look.secondary(c, "Start again", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
-    } else if (look.secondary(c, "Link a wallet", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
+}
+
+/// Link a wallet, or Start again while the browser's sign-in is open: both open it anew.
+fn linkButton(a: *App, c: *ui.Context, waiting: bool) void {
+    if (look.secondary(c, if (waiting) "Start again" else "Sign in", .{ .loading = a.store.isBusy("link_start") })) a.store.act(.generic, "link_start", "link_start", "{}");
 }
 
 /// A copy button labelled `label` for `value`, when there is one: it goes to the clipboard and a toast says so.
@@ -377,15 +490,21 @@ pub fn copyButton(a: *App, c: *ui.Context, label: []const u8, value: []const u8,
     }
 }
 
-/// The node's address, shortened, with its Copy button: for the sidebar, so it is a click away from any screen.
+/// The node's address, shortened, for the sidebar: a click away from any screen. The address is its own Copy button,
+/// so the sidebar's narrow card never cuts a label short.
 pub fn shortAddress(a: *App, c: *ui.Context) void {
     const me = if (a.store.get(.identity)) |i| i.address else "";
     if (me.len == 0) return;
     ui.key(c, "sidebar-address");
-    const r = ui.div(c).row().gap(4).itemsCenter();
-    defer r.end();
+    const b = ui.div(c).row().px(4).py(1).offset(-4, 0).gap(6).itemsCenter().rounded(5).control().hover(c.theme.surface_hover);
+    defer b.end();
     look.mono(c, fmt.short(c.alloc(), me), null);
-    copyButton(a, c, "Copy address", me, "Copied the node's address");
+    if (b.hovered()) ui.text(c, "Copy", .{ .size = 11.5, .weight = .medium, .color = look.x(c).text3 });
+    if (b.clicked()) {
+        c.clipboard.write(c.clipboard.ctx, me);
+        a.toaster.push(.{ .status = .success, .title = "Copied the node's address", .duration = 2 });
+        a.cheer();
+    }
 }
 
 /// The node's recovery phrase: 12 seed words for a node made from them, which open its wallet in any wallet app, or 24
@@ -491,12 +610,12 @@ fn price(a: *App, c: *ui.Context, w: types.Wallet) void {
 fn pricingDialog(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const split = (a.store.get(.wallet) orelse types.Wallet{}).split;
-    const d = kit.dialog(c, "pricing", &a.dialog_open, .{ .title = "Your price", .description = c.print("Agents pay this fee per detail fetch that passes, on every route your node lists. {d}% comes to you, {d}% to the site, {d}% to the nodes that serve it, {d}% to the platform and {d}% is a network fee.", .{ split.contributor, split.site, split.serving, split.platform, split.burn }), .ok = "", .cancel = "", .width = 500 }) orelse return;
+    const d = kit.dialog(c, "pricing", &a.dialog_open, .{ .title = "Your price", .description = c.print("Agents pay this fee per detail fetch that passes, on every route your node lists. {d}% goes to the route's coin, paying whoever stakes it, or to you while the route has no coin; {d}% goes to the site and {d}% is a network fee.", .{ split.contributor, split.site, split.burn }), .ok = "", .cancel = "", .width = 500 }) orelse return;
     const fee = a.number(0) orelse 0;
     const floor = a.number(1) orelse 0;
     const ceiling = a.number(2) orelse 0;
     {
-        const f = look.field(c, "Detail fee per fetch, USDC", .{ .hint = if (fee > 0) c.print("You earn {s} USDC each time an agent's fetch passes. A failed call is never charged.", .{fmt.usdcd(fa, fee * split.contributor / 100, 4)}) else "Set a fee above zero." });
+        const f = look.field(c, "Detail fee per fetch, USDC", .{ .hint = if (fee > 0) c.print("{s} USDC of it goes to the route's coin each time an agent's fetch passes, or to you while it has none. A failed call is never charged.", .{fmt.usdcd(fa, fee * split.contributor / 100, 4)}) else "Set a fee above zero." });
         _ = ui.textField(c, &a.fields[0], .{ .width = .fill });
         f.end();
     }

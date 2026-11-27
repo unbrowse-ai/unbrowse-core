@@ -184,7 +184,9 @@ class Node:
             "map_while_browsing": False, "hold_routes": False, "signed_in_calls": True, "paused": False, "api_port": self.api,
             "storage_gb": 1.0, "excluded": [], "share_routes": "all", "share_notice_seen": True, "share_previewed": True, "private_network": True,
             "peer_network": True, "light": False, "auto_update": False, "passkeys": False,
-            "passkeys_never": [], "chain": "arc-testnet", "max_fetch_usdc": 0.5}))
+            "passkeys_never": [], "chain": "arc-testnet", "max_fetch_usdc": 0.5,
+            # The harness's clients send a plain bearer token (`_post`): a scratch node takes it.
+            "accept_bearer": True}))
         # The node holds off the network until its terms are acknowledged; a node with no window does it from a shell.
         subprocess.run([self.binary, "terms", "accept"], env=self.env(), stdout=subprocess.DEVNULL, check=True)
 
@@ -284,7 +286,7 @@ def bring_up(a, root):
     e.update(HOME=str(deployer), UNBROWSE_HOME=str(deployer / ".unbrowse"), UNBROWSE_CHAIN="arc-testnet", UNBROWSE_RPC=chain.rpc,
              UNBROWSE_TELEMETRY="0")
     chain.rpc_call("anvil_mine", hex(EPOCH_BLOCKS))  # past epoch 0, as every chain Settlement runs on is
-    out = run(a.bin, "chain", "deploy", "--juror-stake", "1000", "--domain-deposit", "10", "--witness-fee", "1", "--minority-loss", "0.25",
+    out = run(a.bin, "chain", "deploy",
               "--pool", "1000", "1000", env=e, timeout=200)
     network = json.loads((deployer / ".unbrowse/networks/arc-testnet.json").read_text())
     network["registry_from"] = 0
@@ -656,7 +658,9 @@ def s_load(a, chain, network, nodes):
 
 
 def solvency(chain, network, nodes, W):
-    """Settlement's USDC is exactly what it owes (settlement-usdc-equals-its-liabilities)."""
+    """Settlement's USDC is exactly what it owes (settlement-usdc-equals-its-liabilities): deposits, escrow, the burn
+    buffer and the route shares it holds. Beside it, what the fetch accounts for (parked buys and what it owes
+    contributors), which it must hold exactly (the-fetch-holds-exactly-what-it-owes)."""
     d = network["deployment"]
     S, rpc = d["settlement"], chain.rpc
 
@@ -668,17 +672,15 @@ def solvency(chain, network, nodes, W):
 
     wallets = [n.address for n in nodes] + [chain.address(chain.key(0))]
     deposits = sum(num(call(S, "account(address)(uint256,uint256,uint256)", w)[0]) for w in wallets)
-    vest = sum(num(call(S, "vestingOf(address)(uint256)", w)[0]) + num(call(S, "vestedOf(address)(uint256)", w)[0]) for w in wallets)
     every = {**W.entries, **W.gone}
     hosts = {e["route"]["site"] for e in every.values()} | set(every)
     escrow = {h: num(call(S, "escrow(bytes32)(uint256)", chain.cast("keccak", h))[0]) for h in hosts}
-    stakes = call(S, "stakes()(address)")[0]
-    pooled = sum(num(call(stakes, "routePool(bytes32)(uint256,uint256,uint256,uint256)", call(S, "entryRoute(bytes32)(bytes32)", e["entry"])[0])[3]) for e in every.values())
-    burn, held = num(call(S, "burnBuffer()(uint256)")[0]), num(call(S, "heldBuffer()(uint256)")[0])
-    platform = num(call(S, "platformOwed()(uint256)")[0])
+    burn, held = num(call(S, "burnBuffer()(uint256)")[0]), num(call(S, "heldRoute()(uint256)")[0])
     usdc = chain.usdc_of(S)
-    parts = {"deposits": deposits, "vesting": vest, "escrow": sum(escrow.values()), "pooled": pooled, "burn": burn, "held": held, "platform": platform}
-    return usdc, parts, escrow
+    parts = {"deposits": deposits, "escrow": sum(escrow.values()), "burn": burn, "held": held}
+    fetch = call(S, "fetch()(address)")[0]
+    owed = {"held": chain.usdc_of(fetch), "accounted": num(call(fetch, "accounted()(uint256)")[0])}
+    return usdc, parts, escrow, owed
 
 
 def s_dark(a, chain, network, nodes):
@@ -718,6 +720,10 @@ def supply(chain, network, nodes):
     """All the USDC in the simulation, by holder. Nothing mints during a run, so the total can't move."""
     d = network["deployment"]
     who = {"settlement": d["settlement"], "pool": d["pool"], "platform": chain.address(chain.key(0))}
+    # The coin contracts and the domain proofs a line's money can reach, as the network file records them.
+    who.update({k: v for k, v in (d.get("coins") or {}).items() if isinstance(v, str) and v.startswith("0x") and len(v) == 42})
+    if d.get("domains"):
+        who["domains"] = d["domains"]
     who.update({n.name: n.address for n in nodes})
     return {k: chain.usdc_of(v) for k, v in who.items()}
 
@@ -726,9 +732,10 @@ def s_money(a, chain, network, nodes):
     """An epoch passes and the lines are claimed: every fee lands, and Settlement still owes exactly what it holds."""
     W = World
     paid = getattr(W, "paid", [])
-    usdc, mid, _ = solvency(chain, network, nodes, W)
+    usdc, mid, _, fetch = solvency(chain, network, nodes, W)
     check("money: mid-run, Settlement holds exactly what it owes", usdc == sum(mid.values()), {"held": usdc, **mid})
-    usdc, before, _ = W.baseline
+    check("money: mid-run, the fetch holds exactly what it accounts for", fetch["held"] == fetch["accounted"], fetch)
+    usdc, before, _, fetch_before = W.baseline
     log("before any payment", before)
     log("before the epoch ends", mid)
     chain.rpc_call("anvil_mine", hex(EPOCH_BLOCKS + 60), hex(86400 // EPOCH_BLOCKS))
@@ -742,11 +749,12 @@ def s_money(a, chain, network, nodes):
         st, v = n.own("claim_now", timeout=120)
         log(n.name, "claim_now", st, str(v)[:160])
     time.sleep(6)
-    usdc2, after, escrow = solvency(chain, network, nodes, W)
+    usdc2, after, escrow, fetch = solvency(chain, network, nodes, W)
     check("money: after claims, Settlement holds exactly what it owes", usdc2 == sum(after.values()), {"held": usdc2, **after})
+    check("money: after claims, the fetch holds exactly what it accounts for", fetch["held"] == fetch["accounted"], fetch)
     moved = before["deposits"] - after["deposits"]
     fee_units = 250000
-    log("paid out of deposits", moved / 1e6, "USDC; escrow", after["escrow"] / 1e6, "platform", after["platform"] / 1e6, "burn", after["burn"] / 1e6, "pooled", after["pooled"] / 1e6, "vesting", after["vesting"] / 1e6, "held", after["held"] / 1e6)
+    log("paid out of deposits", moved / 1e6, "USDC; escrow", after["escrow"] / 1e6, "burn", after["burn"] / 1e6, "held", after["held"] / 1e6, "owed by the fetch", (fetch["accounted"] - fetch_before["accounted"]) / 1e6)
     expected = fee_units * len(paid) + W.paid_units
     check("money: every paid line left a deposit", moved == expected, f"{moved} of {expected}")
     if moved:
@@ -890,8 +898,9 @@ def s_soak(a, chain, network, nodes):
     n = W.callers[0]
     got = wait("after", lambda: remote(search(n, site), site), 90, 3)
     check("soak: the network finds routes again after the faults", got, routes_of(search(n, site)))
-    usdc, parts, _ = solvency(chain, network, nodes, W)
+    usdc, parts, _, fetch = solvency(chain, network, nodes, W)
     check("soak: Settlement holds exactly what it owes after the faults", usdc == sum(parts.values()), {"usdc": usdc, **parts})
+    check("soak: the fetch holds exactly what it accounts for after the faults", fetch["held"] == fetch["accounted"], fetch)
     now = supply(chain, network, nodes)
     check("soak: no USDC was created or lost", sum(now.values()) == sum(W.supply.values()), sum(now.values()) - sum(W.supply.values()))
 

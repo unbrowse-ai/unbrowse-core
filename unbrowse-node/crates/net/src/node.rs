@@ -39,7 +39,7 @@
 //! and DCUtR turns a relayed connection into a direct one by punching through both routers at once. A node others
 //! reach serves the table and relays for others; one they can't only asks, and holds a reservation on a relay.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -61,12 +61,13 @@ use libp2p::{autonat, dcutr, identify, noise, ping, relay, tcp, yamux, Multiaddr
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::admission::{self, Claim, Refusal, Registry, Rules};
+use crate::admission::{self, Claim, Identity, Refusal, Registry, Rules};
 use crate::body::{self, BodyAnswer, BodyAsk, BodyCodec, Bodies, FetchError, NoBodies, BODY_TIMEOUT, MAX_BODY_PROVIDERS, SERVE_TIMEOUT};
 use crate::dial::OwnPort;
 use crate::budget::{self, Asked, Budget, Gated, KadGate, Payers, PerPeer, Slot, Slots, BODY_RATE, LISTINGS_RATE, SLOT_WAIT, STRANGERS_BODIES, STRANGERS_LISTINGS};
 use crate::changes::{self, Change, Heard};
 use crate::tower::{self, Desk, HandError, NoTowers, TowerAnswer, TowerCodec, Towers, TOWER_TIMEOUT};
+use crate::mcp::{self, McpAnswer, McpAsk, McpCodec, McpDoor};
 use crate::wire::{self, Speaks};
 use crate::{reach, site};
 
@@ -89,9 +90,10 @@ const MAX_PROVIDERS: usize = 4 * MAX_SOURCES;
 /// Providers met at once: enough that those not connected now are dialled together, so a provider that has gone costs
 /// a lookup one connect timeout, not one each.
 const ADMITTING: usize = 16;
-/// Listings taken from one provider's answer, and from one lookup's answers together, at most.
+/// Listings taken from one provider's answer, at most. Nothing here can check a listing's signature, so nothing here
+/// bounds what one lookup takes across providers: the reader does that over the listings that check, so one provider's
+/// junk never takes another's place (`interleaved`).
 const MAX_LISTINGS_PER_SOURCE: usize = 32;
-const MAX_LISTINGS: usize = 64;
 /// The most bytes a listings answer, and a listings or hello request, may hold.
 const MAX_ANSWER_BYTES: u64 = 256 * 1024;
 const MAX_ASK_BYTES: u64 = 4 * 1024;
@@ -115,7 +117,8 @@ const UNREAD_RETRY: Duration = Duration::from_secs(5);
 const UNREAD_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How long a peer the registry doesn't list yet stays turned away, at first and at most, before it is asked again
 /// while still connected. A node meets others before its metadata lands (its network starts first), so "not listed"
-/// is often "not listed yet": it stands seconds, rising to minutes, never as long as a refusal the registry made.
+/// is often "not listed yet": it stands seconds, rising to minutes, never as long as a refusal the registry made. The
+/// first wait is `Config::unlisted_retry`, this unless a test on one machine passes a shorter one.
 const UNLISTED_RETRY: Duration = Duration::from_secs(3);
 const UNLISTED_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How soon after a peer is first admitted the node announces again what it provides, so admissions that come
@@ -206,8 +209,13 @@ pub struct Config {
     pub admission_ttl: Duration,
     /// How long a refusal the registry made stands (a peer placed where its identity's node can't sit, an index past
     /// the identity's nodes, a release too old). A peer the registry doesn't list under its identity is refused only
-    /// seconds to minutes (`UNLISTED_RETRY`): its metadata may not have landed yet.
+    /// seconds to minutes (`unlisted_retry`): its metadata may not have landed yet.
     pub refusal_ttl: Duration,
+    /// How long a peer the registry doesn't list yet stays turned away the first time, before it is asked again while
+    /// still connected; the wait doubles each time it is still unlisted, to five minutes at most.
+    pub unlisted_retry: Duration,
+    /// How long the registry's answer about one identity stands before it is read again.
+    pub registry_fresh: Duration,
     /// How long reading a peer's identity from the registry may take. Past it the peer isn't judged, and is asked
     /// again soon: a read that hangs never keeps a peer out for good.
     pub registry_timeout: Duration,
@@ -224,6 +232,9 @@ pub struct Config {
     /// The versions of each wire protocol the node speaks, newest first (`wire.rs`): this release's, unless a test
     /// stands up a node of another.
     pub speaks: Speaks,
+    /// What answers the MCP asks clients send this node over the network (`mcp`, graph `gateway.direct`): none, the
+    /// default, refuses every one.
+    pub mcp: McpDoor,
 }
 
 impl Config {
@@ -251,6 +262,8 @@ impl Config {
             goodbye_within: Duration::from_secs(2),
             admission_ttl: day,
             refusal_ttl: Duration::from_secs(600),
+            unlisted_retry: UNLISTED_RETRY,
+            registry_fresh: REGISTRY_FRESH,
             registry_timeout: Duration::from_secs(30),
             saved: None,
             version: env!("CARGO_PKG_VERSION").into(),
@@ -258,6 +271,7 @@ impl Config {
             slots: budget::SLOTS,
             slots_per_peer: budget::SLOTS_PER_PEER,
             speaks: Speaks::default(),
+            mcp: McpDoor::default(),
         }
     }
 }
@@ -265,7 +279,10 @@ impl Config {
 /// What a site lookup found.
 #[derive(Clone, Debug, Default)]
 pub struct Found {
-    /// The site's listings, one per entry, only for the site asked about.
+    /// The site's listings, only for the site asked about, unchecked: each provider's answer at most
+    /// `MAX_LISTINGS_PER_SOURCE`, each listing once within it, the providers' answers taken in turn (first of each,
+    /// then second of each, ...). Two providers may carry the same listing, and either copy may be forged: only the
+    /// reader, checking signatures, can say which to keep, and bounds what it keeps by what checks.
     pub listings: Vec<Listing>,
     /// The identities that answered. Several nodes of one identity are one source.
     pub sources: Vec<String>,
@@ -344,22 +361,32 @@ pub struct Load {
     pub refused_kad: u64,
 }
 
-#[derive(NetworkBehaviour)]
-struct Behaviour {
-    kad: Gated<OwnPort<kad::Behaviour<MemoryStore>>>,
-    identify: identify::Behaviour,
-    hello: OwnPort<request_response::json::Behaviour<Hello, Claim>>,
-    listings: OwnPort<request_response::json::Behaviour<ListingsAsk, ListingsAnswer>>,
-    body: OwnPort<request_response::Behaviour<BodyCodec>>,
-    tower: OwnPort<request_response::Behaviour<TowerCodec>>,
-    leaving: OwnPort<request_response::json::Behaviour<Leaving, Left>>,
-    gossip: gossipsub::Behaviour,
-    ping: ping::Behaviour,
-    autonat: autonat::Behaviour,
-    relay: relay::Behaviour,
-    relay_client: relay::client::Behaviour,
-    dcutr: dcutr::Behaviour,
+// `NetworkBehaviour` generates the code that Rust 1.100 reports as an `unreachable call` (rust-lang/rust, lint
+// `unreachable_code`): a sub-behaviour whose handler event is uninhabited (`Infallible`) is handed that event, and the
+// call can never run. The code is the macro's, not ours, so the allow covers this module and the struct alone.
+mod derived {
+    #![allow(unreachable_code)]
+    use super::*;
+
+    #[derive(NetworkBehaviour)]
+    pub(super) struct Behaviour {
+        pub(super) kad: Gated<OwnPort<kad::Behaviour<MemoryStore>>>,
+        pub(super) identify: identify::Behaviour,
+        pub(super) hello: OwnPort<request_response::json::Behaviour<Hello, Claim>>,
+        pub(super) listings: OwnPort<request_response::json::Behaviour<ListingsAsk, ListingsAnswer>>,
+        pub(super) body: OwnPort<request_response::Behaviour<BodyCodec>>,
+        pub(super) tower: OwnPort<request_response::Behaviour<TowerCodec>>,
+        pub(super) mcp: OwnPort<request_response::Behaviour<McpCodec>>,
+        pub(super) leaving: OwnPort<request_response::json::Behaviour<Leaving, Left>>,
+        pub(super) gossip: gossipsub::Behaviour,
+        pub(super) ping: ping::Behaviour,
+        pub(super) autonat: autonat::Behaviour,
+        pub(super) relay: relay::Behaviour,
+        pub(super) relay_client: relay::client::Behaviour,
+        pub(super) dcutr: dcutr::Behaviour,
+    }
 }
+use derived::{Behaviour, BehaviourEvent};
 
 /// AutoNAT as the network runs it. A peer may confirm a private address: on a LAN or a tailnet the nodes that dial
 /// this one are on that network too. Dial-backs it does for others are few, each to the address the asker is seen at.
@@ -409,6 +436,7 @@ enum Cmd {
     Fetch(PeerId, String, oneshot::Sender<Result<Vec<Listing>, String>>),
     FetchBody(PeerId, Vec<Multiaddr>, BodyAsk, oneshot::Sender<Result<BodyAnswer, request_response::OutboundFailure>>),
     HandOver(PeerId, Vec<Multiaddr>, Vec<u8>, tower::Handing),
+    AskMcp(PeerId, Vec<Multiaddr>, McpAsk, mcp::Asking),
     Dial(Option<PeerId>, Vec<Multiaddr>),
     Table(oneshot::Sender<Vec<(PeerId, Vec<Multiaddr>)>>),
     Listening(oneshot::Sender<Vec<Multiaddr>>),
@@ -460,14 +488,19 @@ enum Inner {
     Enough(QueryId),
     /// The registry couldn't be read for this peer's identity, in time or at all.
     Unread(PeerId),
+    /// The registry read for this peer's hello has ended, however it ended: its place goes to the next peer waiting.
+    LookupDone(PeerId),
     /// Time to ask a peer whose identity couldn't be read again.
     AskAgain(PeerId),
+    /// Time to look at the hellos waiting for a registry read again.
+    ReadsFree,
     /// A listings answer, or none when it couldn't be made in time: the asker then hears nothing.
     Answer(ResponseChannel<ListingsAnswer>, Slot, Option<Vec<Listing>>),
     Body(ResponseChannel<BodyAnswer>, Slot, BodyAnswer),
     /// An ask that waited for a slot under this ticket has waited `SLOT_WAIT`: listings (true) or bodies.
     Waited(bool, u64),
     Tower(ResponseChannel<TowerAnswer>, TowerAnswer),
+    Mcp(ResponseChannel<McpAnswer>, McpAnswer),
     /// A notice whose source wasn't judged when it came, and the verdict since: its id, who forwarded it, its source.
     Vouched(MessageId, PeerId, PeerId, Change, Standing),
 }
@@ -580,14 +613,16 @@ impl Net {
         gossip.with_peer_score(params, thresholds)?;
         let gate = KadGate::new();
         let kad_gate = gate.clone();
-        let mut swarm = libp2p::SwarmBuilder::with_existing_identity(key)
+        let builder = libp2p::SwarmBuilder::with_existing_identity(key)
             .with_tokio()
             .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
             .map_err(|e| e.to_string())?
             .with_quic()
             .with_relay_client(noise::Config::new, yamux::Config::default)
-            .map_err(|e| e.to_string())?
-            .with_behaviour(|k, relay_client| Behaviour {
+            .map_err(|e| e.to_string())?;
+        // The closure returns a `Behaviour`, not a `Result`, so `with_behaviour` cannot fail (its error type is
+        // `Infallible`): Rust 1.100 reports a `map_err` on it as an unreachable call, so the pattern takes the `Ok` alone.
+        let Ok(builder) = builder.with_behaviour(|k, relay_client| Behaviour {
                 kad: Gated::new(OwnPort::new(kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kcfg)), kad_gate),
                 identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), k.public()).with_agent_version(agent.clone())),
                 hello: OwnPort::new(request_response::json::Behaviour::with_codec(
@@ -610,6 +645,7 @@ impl Net {
                     speaks.protocols(wire::TOWER),
                     request_response::Config::default().with_request_timeout(TOWER_TIMEOUT).with_max_concurrent_streams(MAX_ANSWERING),
                 )),
+                mcp: OwnPort::new(mcp::behaviour(speaks.protocols(wire::MCP))),
                 leaving: OwnPort::new(request_response::json::Behaviour::with_codec(
                     request_response::json::codec::Codec::default().set_request_size_maximum(MAX_ASK_BYTES).set_response_size_maximum(MAX_ASK_BYTES),
                     speaks.protocols(wire::LEAVING),
@@ -623,10 +659,8 @@ impl Net {
                 relay: relay::Behaviour::new(peer_id, relay_config()),
                 relay_client,
                 dcutr: dcutr::Behaviour::new(peer_id),
-            })
-            .map_err(|e| e.to_string())?
-            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
-            .build();
+        });
+        let mut swarm = builder.with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120))).build();
         // A machine without IPv6, say, can't listen on every address asked for; the node needs one.
         let mut failed = Vec::new();
         for a in &cfg.listen {
@@ -646,7 +680,8 @@ impl Net {
         let (heard_tx, heard_rx) = mpsc::channel(MAX_HEARD);
         let state = State::new(&cfg, kad_proto, signer, gate, heard_tx);
         serve_as(&mut swarm, &state);
-        tokio::spawn(run(swarm, state, registry.clone(), listings, bodies, towers, rx, itx, irx));
+        let door = cfg.mcp.clone();
+        tokio::spawn(run(swarm, state, registry.clone(), listings, bodies, towers, door, rx, itx, irx));
         let net = Net { tx, heard: Arc::new(std::sync::Mutex::new(Some(heard_rx))), peer_id, sources: cfg.listing_sources, connect_timeout: cfg.connect_timeout, goodbye_within: cfg.goodbye_within };
         tokio::spawn(join(net.clone(), registry, cfg.saved.clone()));
         tokio::spawn(watching(net.clone()));
@@ -680,12 +715,13 @@ impl Net {
         }
         let fetched = futures::future::join_all(by_identity.into_iter().take(MAX_SOURCES).map(|(id, p)| async move { (id, self.fetch(p, site).await) })).await;
         let mut found = Found::default();
-        let mut seen = HashSet::new();
+        let mut answers = Vec::new();
         for (id, answer) in fetched {
             let Ok(listings) = answer else { continue };
             found.sources.push(id);
-            found.listings.extend(kept(listings, site, &mut seen, MAX_LISTINGS - found.listings.len()));
+            answers.push(kept(listings, site));
         }
+        found.listings = interleaved(answers);
         found.checked = found.sources.len() >= self.sources;
         Ok(found)
     }
@@ -847,6 +883,17 @@ impl Net {
         }
     }
 
+    /// Asks node `peer` an MCP request over the network (`mcp`, graph `gateway.direct`), dialling `addrs` and any
+    /// address the table knows, and waits for its answer.
+    pub async fn ask_mcp(&self, peer: PeerId, addrs: Vec<Multiaddr>, ask: McpAsk) -> Result<McpAnswer, String> {
+        match tokio::time::timeout(mcp::MCP_TIMEOUT + Duration::from_secs(5), self.ask(|r| Cmd::AskMcp(peer, addrs, ask, r))).await {
+            Ok(Ok(Ok(answer))) => Ok(answer),
+            Ok(Ok(Err(e))) => Err(format!("the node didn't answer: {e}")),
+            Ok(Err(_)) => Err("the network stopped".into()),
+            Err(_) => Err("the node didn't answer in time".into()),
+        }
+    }
+
     /// Hands `peer` the bytes of the lines this node would have claimed, for it to claim them if this node doesn't
     /// (see `tower`). The peer's node checks and keeps them; what it says back is its answer.
     pub async fn hand_over(&self, peer: PeerId, handed: Vec<u8>) -> Result<(), HandError> {
@@ -992,19 +1039,34 @@ async fn watching(net: Net) {
 }
 
 /// The listings one provider's answer adds to a lookup: only for the site asked about (anything else it sends is
-/// dropped), each naming an entry id the chain could hold, none already taken, at most `MAX_LISTINGS_PER_SOURCE` and
-/// at most `room`.
-fn kept(listings: Vec<Listing>, site: &str, seen: &mut HashSet<String>, room: usize) -> Vec<Listing> {
+/// dropped), each naming an entry id the chain could hold, each once, at most `MAX_LISTINGS_PER_SOURCE`. Nothing is
+/// dropped for what another provider sent: that one's copy may be the forged one.
+fn kept(listings: Vec<Listing>, site: &str) -> Vec<Listing> {
     let entry_id = |id: &str| id.strip_prefix("0x").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    let mut seen = HashSet::new();
     listings
         .into_iter()
         .filter(|l| l.site == site && entry_id(&l.entry_id))
         // Once per listing, not per entry: listings of one body are one entry (R2.4) and only accumulate (R2.16), and
-        // each contributor's words are what a goal finds its listing by (R2.22). The same listing from two providers
-        // is taken once.
+        // each contributor's words are what a goal finds its listing by (R2.22).
         .filter(|l| seen.insert(format!("{}|{}|{}", l.entry_id.to_ascii_lowercase(), l.contributor.to_ascii_lowercase(), l.description)))
-        .take(MAX_LISTINGS_PER_SOURCE.min(room))
+        .take(MAX_LISTINGS_PER_SOURCE)
         .collect()
+}
+
+/// The providers' answers taken in turn: the first listing of each, then the second of each, and so on. A reader that
+/// stops after some number of listings has then given every provider the same share, so one that sends a full answer
+/// of junk spends its own share and never another's.
+fn interleaved(answers: Vec<Vec<Listing>>) -> Vec<Listing> {
+    let mut answers: Vec<std::vec::IntoIter<Listing>> = answers.into_iter().map(Vec::into_iter).collect();
+    let mut out = Vec::new();
+    loop {
+        let before = out.len();
+        out.extend(answers.iter_mut().filter_map(Iterator::next));
+        if out.len() == before {
+            return out;
+        }
+    }
 }
 
 /// What of a node's listings one answer carries: in the order given, as many as fit the bounds the asker reads an answer
@@ -1134,6 +1196,383 @@ fn save_table(path: &std::path::Path, table: &[(PeerId, Vec<Multiaddr>)]) {
     let _ = unbrowse_files::PEER_TABLE.write_at(path, &saved);
 }
 
+/// How many registry reads, each judging one peer's hello, the node runs at once. Every peer with a key of its own can
+/// say hello, and keys cost nothing: without a bound, as many reads as peers could connect at once would run against the
+/// registry.
+const REGISTRY_LOOKUPS: usize = 8;
+
+/// How many hellos may wait for a registry read. Past it a hello is left unjudged and asked again later (`unread`).
+const LOOKUPS_WAITING: usize = 256;
+
+/// How many peers refused a place because the queue is full (`Source::places`) are remembered as next in line: when one
+/// says hello again it waits ahead of every hello that came since, past `LOOKUPS_WAITING` if need be.
+const NEXT_IN_LINE: usize = 64;
+
+/// How many hellos from one source (`Source`) may wait at once. Keys cost nothing, so one machine could otherwise fill
+/// every place with peers of its own and leave the rest refused.
+const SOURCE_WAITING: usize = 16;
+
+/// Of the `LOOKUPS_WAITING` places, how many hellos over relayed connections may hold at once; the rest are kept for
+/// direct ones. Of the `NEXT_IN_LINE` remembered, how many may be relayed. Each kind has places the other can't take:
+/// relays carry whoever reaches them, so the peers behind every relay together can't crowd out a peer that connected
+/// directly, and a busy direct crowd can't leave relayed peers, whose only way in is a relay, without a place.
+const RELAYED_WAITING: usize = LOOKUPS_WAITING / 4;
+const RELAYED_NEXT_IN_LINE: usize = NEXT_IN_LINE / 4;
+
+/// Where a hello comes from, for sharing the registry reads and the waiting places fairly. A source is something a
+/// peer can't mint for free: keys cost nothing, so a peer is never a source of its own.
+///
+/// - A direct connection's source is the address it came from (an IPv6 one by its /64, which one machine is commonly
+///   given whole), so a machine minting peers counts once.
+/// - A relayed connection's source is the relay it came through, one source for every peer behind it. A relay client
+///   can be anyone and can name as many peers as it likes; the relay is one the node itself dialed or reserved on.
+/// - A connection whose address names neither shares one source with every other such connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Source {
+    Ip(std::net::IpAddr),
+    /// The relay's peer, or `None` for every relay whose address doesn't name it.
+    Relayed(Option<PeerId>),
+    Unplaced,
+}
+
+impl Source {
+    fn of(endpoint: &libp2p::core::ConnectedPoint) -> Source {
+        use libp2p::core::ConnectedPoint;
+        // A circuit is named in the address dialed, or in the relayed address the node listens on (the peer's own
+        // address then names only the peer).
+        let (remote, ours) = match endpoint {
+            ConnectedPoint::Dialer { address, .. } => (address, None),
+            ConnectedPoint::Listener { local_addr, send_back_addr } => (send_back_addr, Some(local_addr)),
+        };
+        if let Some(relay) = Source::relay_in(remote).or_else(|| ours.and_then(Source::relay_in)) {
+            return Source::Relayed(relay);
+        }
+        for p in remote.iter() {
+            match p {
+                Protocol::Ip4(v4) => return Source::Ip(v4.into()),
+                Protocol::Ip6(v6) => {
+                    let s = v6.segments();
+                    return Source::Ip(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).into());
+                }
+                _ => {}
+            }
+        }
+        Source::Unplaced
+    }
+
+    /// If `addr` goes through a relay, the relay: the peer named just before the circuit, if any.
+    fn relay_in(addr: &Multiaddr) -> Option<Option<PeerId>> {
+        let mut last = None;
+        for p in addr.iter() {
+            match p {
+                Protocol::P2p(peer) => last = Some(peer),
+                Protocol::P2pCircuit => return Some(last),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn relayed(&self) -> bool {
+        matches!(self, Source::Relayed(_))
+    }
+
+    /// The places hellos of this kind may hold waiting, and how many of this kind are remembered as next in line.
+    fn places(&self) -> (usize, usize) {
+        if self.relayed() {
+            (RELAYED_WAITING, RELAYED_NEXT_IN_LINE)
+        } else {
+            (LOOKUPS_WAITING - RELAYED_WAITING, NEXT_IN_LINE - RELAYED_NEXT_IN_LINE)
+        }
+    }
+}
+
+/// The registry reads for hellos: those running and those waiting, in the order they came. A peer has at most one read
+/// running or waiting, each read ends by `registry_timeout`, and a freed place goes to the peer that has waited longest,
+/// never to whoever says hello again first. So peers that hold their reads as long as they can (a registry slow for
+/// their identity) take their turn and give it up, and a peer that came while they held every place is next, not
+/// refused for as long as they keep coming back.
+///
+/// A peer refused because every place its kind may hold is taken (`Source::places`: direct and relayed hellos each
+/// have their own, `LOOKUPS_WAITING` in all) is remembered, the first of them in the order they were refused, up to
+/// its kind's share of `NEXT_IN_LINE`, while it stays connected. Its hello asked again then waits at the front, behind
+/// only remembered peers that came back before it, so peers that keep arriving can't refuse it again on every retry.
+///
+/// The places, and the registry reads they spend (`Reads`), go round the sources with a hello waiting: the next is
+/// the waiting hello whose source was served longest ago, oldest first among equals. One source holds at most
+/// `SOURCE_WAITING` places in the queue. So a machine naming a fresh identity on every hello, from one peer or a
+/// thousand, takes its turn with every other source, and a hello from anywhere else is next once a read is free.
+#[derive(Default)]
+struct Lookups {
+    running: HashSet<PeerId>,
+    waiting: VecDeque<(PeerId, Source, Claim)>,
+    /// How many hellos at the front of `waiting` are from peers that were next in line.
+    ahead: usize,
+    /// Each with whether it came relayed, so each kind keeps to its share.
+    next_in_line: VecDeque<(PeerId, bool)>,
+    /// When each source was last served, by a count of hellos served; a source not here has never been, or not lately.
+    served: HashMap<Source, u64>,
+    turn: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum Offer {
+    Waiting,
+    /// The peer has a read running or waiting already: this hello is that one's, and starts nothing.
+    AlreadyAsked,
+    /// `LOOKUPS_WAITING` hellos are waiting.
+    Full,
+}
+
+impl Lookups {
+    fn offer(&mut self, peer: PeerId, source: Source, claim: Claim) -> Offer {
+        if self.running.contains(&peer) || self.waiting.iter().any(|(p, _, _)| *p == peer) {
+            return Offer::AlreadyAsked;
+        }
+        if self.waiting.iter().filter(|(_, s, _)| *s == source).count() >= SOURCE_WAITING {
+            return Offer::Full;
+        }
+        let (places, remembered) = source.places();
+        let relayed = source.relayed();
+        if let Some(i) = self.next_in_line.iter().position(|(p, _)| *p == peer) {
+            if self.next_in_line[i].1 == relayed && self.waiting.iter().take(self.ahead).filter(|(_, s, _)| s.relayed() == relayed).count() >= remembered {
+                // As many of its kind as are ever remembered wait at the front already: it stays remembered, and
+                // comes in when one of them is served. The front is the kind's share of `NEXT_IN_LINE` and no more,
+                // so refusing, remembering and coming back never grows the queue past its ceiling.
+                return Offer::Full;
+            }
+            let (_, was_relayed) = self.next_in_line.remove(i).expect("just found");
+            if was_relayed == relayed {
+                // Remembered when it was refused: it waits ahead of every hello not remembered.
+                self.waiting.insert(self.ahead, (peer, source, claim));
+                self.ahead += 1;
+                return Offer::Waiting;
+            }
+            // It was remembered as the other kind: that turn was in the other kind's share, and coming back another
+            // way doesn't carry it into this one's. It is a newcomer here.
+        }
+        if self.waiting.iter().filter(|(_, s, _)| s.relayed() == relayed).count() >= places {
+            if self.next_in_line.iter().filter(|(_, r)| *r == relayed).count() < remembered {
+                self.next_in_line.push_back((peer, relayed));
+            }
+            return Offer::Full;
+        }
+        self.waiting.push_back((peer, source, claim));
+        Offer::Waiting
+    }
+
+    /// If a place is free, the waiting hello whose source was served longest ago (the oldest of those) of the ones
+    /// `ready` takes, now counted as running.
+    fn next(&mut self, mut ready: impl FnMut(&Claim, Source) -> bool) -> Option<(PeerId, Source, Claim)> {
+        if self.running.len() >= REGISTRY_LOOKUPS {
+            return None;
+        }
+        let i = (0..self.waiting.len())
+            .filter(|&i| ready(&self.waiting[i].2, self.waiting[i].1))
+            .min_by_key(|&i| (self.served.get(&self.waiting[i].1).copied().unwrap_or(0), i))?;
+        let (peer, source, claim) = self.waiting.remove(i)?;
+        if i < self.ahead {
+            self.ahead -= 1;
+        }
+        self.turn += 1;
+        self.served.insert(source, self.turn);
+        // What is remembered is bounded: a source served long ago and with nothing waiting is as one never served.
+        if self.served.len() > 2 * LOOKUPS_WAITING {
+            let (turn, waiting) = (self.turn, &self.waiting);
+            self.served.retain(|s, at| turn - *at < LOOKUPS_WAITING as u64 || waiting.iter().any(|(_, w, _)| w == s));
+        }
+        self.running.insert(peer);
+        Some((peer, source, claim))
+    }
+
+    fn done(&mut self, peer: PeerId) {
+        self.running.remove(&peer);
+    }
+
+    /// The peer has gone: it is no longer next in line.
+    fn gone(&mut self, peer: &PeerId) {
+        self.next_in_line.retain(|(p, _)| p != peer);
+    }
+}
+
+/// How long the registry's answer about one identity stands before it is read again: short, so a node its identity
+/// has just added is admitted soon after, and long enough that peers naming one identity again and again (retries,
+/// several nodes, fresh keys) cost one read. `Config::registry_fresh`, this unless a test on one machine passes a
+/// shorter one.
+const REGISTRY_FRESH: Duration = Duration::from_secs(10);
+/// Identities whose answers are remembered, at most.
+const REGISTRY_REMEMBERED: usize = 4096;
+/// Registry reads for identities with no fresh answer: a burst, then one a second, however many peers say hello. Keys
+/// and identity numbers cost a peer nothing, so without it peers naming a new one each time would have the node read
+/// the chain as fast as they connect, and the RPC the node pays and claims through would turn it away. Past it a hello
+/// is left unjudged and asked again later, as one whose read failed is.
+const REGISTRY_READ_BURST: f64 = 32.0;
+const REGISTRY_READS_PER_SECOND: f64 = 1.0;
+/// Each source's own share of those reads (`Source`): a few at once, then one every four seconds. One machine naming
+/// fresh identities, however many keys it mints, spends at most a quarter of the steady rate, and the rest stays for
+/// everyone else.
+const SOURCE_READ_BURST: f64 = 4.0;
+const SOURCE_READS_PER_SECOND: f64 = 0.25;
+
+/// The registry's recent answers, by the identity as a peer named it, and the allowance for reads past them: the
+/// node's, and each source's within it.
+struct Reads {
+    answers: HashMap<String, (Instant, Option<Identity>)>,
+    tokens: f64,
+    at: Instant,
+    sources: HashMap<Source, (f64, Instant)>,
+    /// How long an answer stands (`Config::registry_fresh`).
+    fresh: Duration,
+}
+
+#[derive(Debug)]
+enum Answer {
+    /// A fresh answer: no read.
+    Known(Option<Identity>),
+    /// Read the registry; the allowance is spent.
+    Read,
+    /// The allowance is spent: ask again later.
+    Later,
+}
+
+impl Reads {
+    fn new(now: Instant, fresh: Duration) -> Reads {
+        Reads { answers: HashMap::new(), tokens: REGISTRY_READ_BURST, at: now, sources: HashMap::new(), fresh }
+    }
+
+    fn known(&self, id: &str, now: Instant) -> Option<Option<Identity>> {
+        let (at, answer) = self.answers.get(id)?;
+        (now.saturating_duration_since(*at) < self.fresh).then(|| answer.clone())
+    }
+
+    /// The node's allowance and `source`'s at `now`.
+    fn allowance(&self, source: Source, now: Instant) -> (f64, f64) {
+        let node = (self.tokens + now.saturating_duration_since(self.at).as_secs_f64() * REGISTRY_READS_PER_SECOND).min(REGISTRY_READ_BURST);
+        let own = self.sources.get(&source).map_or(SOURCE_READ_BURST, |(t, at)| {
+            (t + now.saturating_duration_since(*at).as_secs_f64() * SOURCE_READS_PER_SECOND).min(SOURCE_READ_BURST)
+        });
+        (node, own)
+    }
+
+    /// Whether a hello naming `id` from `source` can be judged now: its answer is fresh, or both allowances have a read.
+    fn ready(&self, id: &str, source: Source, now: Instant) -> bool {
+        let (node, own) = self.allowance(source, now);
+        self.known(id, now).is_some() || (node >= 1.0 && own >= 1.0)
+    }
+
+    fn ask(&mut self, id: &str, source: Source, now: Instant) -> Answer {
+        if let Some(answer) = self.known(id, now) {
+            return Answer::Known(answer);
+        }
+        let (node, own) = self.allowance(source, now);
+        self.tokens = node;
+        self.at = now;
+        if node < 1.0 || own < 1.0 {
+            return Answer::Later;
+        }
+        self.tokens -= 1.0;
+        // A source with a full allowance is as one never seen, so only those that spent lately are kept.
+        if self.sources.len() >= REGISTRY_REMEMBERED {
+            self.sources.retain(|_, (t, at)| *t + now.saturating_duration_since(*at).as_secs_f64() * SOURCE_READS_PER_SECOND < SOURCE_READ_BURST);
+        }
+        self.sources.insert(source, (own - 1.0, now));
+        Answer::Read
+    }
+
+    /// Keeps what the registry answered for `id`. A failed read is never kept: it said nothing.
+    fn answered(&mut self, id: String, answer: Option<Identity>, now: Instant) {
+        if !self.answers.contains_key(&id) && self.answers.len() >= REGISTRY_REMEMBERED {
+            let fresh = self.fresh;
+            self.answers.retain(|_, (at, _)| now.saturating_duration_since(*at) < fresh);
+            if self.answers.len() >= REGISTRY_REMEMBERED {
+                return;
+            }
+        }
+        self.answers.insert(id, (now, answer));
+    }
+}
+
+/// Says the read for `peer` has ended when dropped, so a read that panics gives its place back too.
+struct LookupEnds(mpsc::UnboundedSender<Inner>, PeerId);
+
+impl Drop for LookupEnds {
+    fn drop(&mut self) {
+        let _ = self.0.send(Inner::LookupDone(self.1));
+    }
+}
+
+/// How often waiting hellos are looked at again while none can be judged yet, for want of a registry read.
+const READS_WAKE: Duration = Duration::from_millis(500);
+
+/// The hellos to judge now, in turn by source (`Lookups::next`), while places are free and each has a fresh answer or
+/// a read both its source's allowance and the node's can spend; each with the read spent on it. A hello that can't be
+/// judged yet stays waiting, never refused, and its turn keeps its place. A peer gone while its hello waited is passed
+/// over.
+fn next_lookups(lookups: &mut Lookups, reads: &mut Reads, now: Instant, mut connected: impl FnMut(&PeerId) -> bool) -> Vec<(PeerId, Claim, Answer)> {
+    let mut started = Vec::new();
+    while let Some((peer, source, claim)) = lookups.next(|c, s| reads.ready(&c.identity, s, now)) {
+        if !connected(&peer) {
+            lookups.done(peer);
+            continue;
+        }
+        let asked = reads.ask(&claim.identity, source, now);
+        started.push((peer, claim, asked));
+    }
+    started
+}
+
+/// Starts the registry reads for the hellos that can be judged now (`next_lookups`), and looks again shortly while
+/// some wait for a read.
+fn start_lookups<R: Registry>(swarm: &Swarm<Behaviour>, st: &mut State, registry: &Arc<R>, itx: &mpsc::UnboundedSender<Inner>) {
+    let reads = st.reads.clone();
+    let started = {
+        let mut reads = reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        next_lookups(&mut st.lookups, &mut reads, Instant::now(), |p| swarm.is_connected(p))
+    };
+    if !st.lookups.waiting.is_empty() && st.lookups.running.len() < REGISTRY_LOOKUPS && !st.reads_wake {
+        st.reads_wake = true;
+        later(itx, READS_WAKE, Inner::ReadsFree);
+    }
+    for (peer, claim, asked) in started {
+        let (registry, itx, rules, wait, reads) = (registry.clone(), itx.clone(), st.rules, st.registry_timeout, st.reads.clone());
+        tokio::spawn(async move {
+            let _ends = LookupEnds(itx.clone(), peer);
+            let reads_now = || reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let answer = match asked {
+                Answer::Known(identity) => Ok(Ok(identity)),
+                Answer::Later => {
+                    sut_reachable!("a peer was left unjudged because the node had read the registry as often as it may", &serde_json::json!({ "peer": peer.to_string() }));
+                    let _ = itx.send(Inner::Unread(peer));
+                    return;
+                }
+                Answer::Read => {
+                    let answer = tokio::time::timeout(wait, registry.identity(&claim.identity)).await;
+                    if let Ok(Ok(identity)) = &answer {
+                        reads_now().answered(claim.identity.clone(), identity.clone(), Instant::now());
+                    }
+                    answer
+                }
+            };
+            match answer {
+                Ok(Ok(identity)) => {
+                    let verdict = admission::admit(&peer, &claim, identity.as_ref(), rules);
+                    // A peer counts under the identity as the registry names it, never as the peer spelled it:
+                    // "5" and "0x5" are one identity, and count once.
+                    let claim = match (&verdict, &identity) {
+                        (Ok(()), Some(i)) => Claim { identity: i.id.clone(), ..claim },
+                        _ => claim,
+                    };
+                    let _ = itx.send(Inner::Judged(peer, claim, verdict));
+                }
+                Ok(Err(_)) | Err(_) => {
+                    sut_reachable!("a peer was left unjudged because its registry read failed or timed out", &serde_json::json!({ "peer": peer.to_string() }));
+                    let _ = itx.send(Inner::Unread(peer));
+                }
+            }
+        });
+    }
+}
+
 struct State {
     /// The node's own key, which signs its leaving notices.
     key: Keypair,
@@ -1141,7 +1580,16 @@ struct State {
     rules: Rules,
     admission_ttl: Duration,
     refusal_ttl: Duration,
+    unlisted_retry: Duration,
     registry_timeout: Duration,
+    /// The registry reads for hellos, running and waiting (`Lookups`).
+    lookups: Lookups,
+    /// The registry's recent answers and the allowance for reads past them (`Reads`).
+    reads: Arc<std::sync::Mutex<Reads>>,
+    /// A look at the waiting hellos is due (`READS_WAKE`).
+    reads_wake: bool,
+    /// Where each connected peer's first connection came from (`Source`).
+    sources: HashMap<PeerId, Source>,
     announce_listen: bool,
     announce: Vec<Multiaddr>,
     serve: Serve,
@@ -1157,7 +1605,7 @@ struct State {
     /// Peers turned away, when, and for how long.
     refused: HashMap<PeerId, (Instant, Duration)>,
     /// Peers the registry didn't list under the identity they named, and how many times in a row: each is asked again
-    /// while connected, later each time (`UNLISTED_RETRY`).
+    /// while connected, later each time (`Config::unlisted_retry`, doubling).
     unlisted: HashMap<PeerId, u32>,
     /// Peers per bucket: a table holding fewer is small, and re-announces on admissions and on `REANNOUNCE_EVERY`.
     k: usize,
@@ -1199,6 +1647,7 @@ struct State {
     change_rate: PerPeer,
     heard: mpsc::Sender<Heard>,
     tower: Desk,
+    mcp: mcp::Desk,
     provider_ttl: Duration,
     connect_timeout: Duration,
     check_after: Duration,
@@ -1232,7 +1681,12 @@ impl State {
             rules: cfg.rules,
             admission_ttl: cfg.admission_ttl,
             refusal_ttl: cfg.refusal_ttl,
+            unlisted_retry: cfg.unlisted_retry,
             registry_timeout: cfg.registry_timeout,
+            lookups: Lookups::default(),
+            reads: Arc::new(std::sync::Mutex::new(Reads::new(Instant::now(), cfg.registry_fresh))),
+            reads_wake: false,
+            sources: HashMap::new(),
             announce_listen: cfg.announce_listen,
             announce: cfg.announce.clone(),
             serve: cfg.serve,
@@ -1270,6 +1724,7 @@ impl State {
             change_rate: PerPeer::new(changes::CHANGE_RATE),
             heard,
             tower: Desk::new(),
+            mcp: mcp::Desk::new(),
             provider_ttl: cfg.provider_ttl,
             connect_timeout: cfg.connect_timeout,
             check_after: cfg.check_after,
@@ -1439,6 +1894,7 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
     listings: Arc<L>,
     bodies: Arc<B>,
     towers: Arc<T>,
+    door: McpDoor,
     mut rx: mpsc::Receiver<Cmd>,
     itx: mpsc::UnboundedSender<Inner>,
     mut irx: mpsc::UnboundedReceiver<Inner>,
@@ -1473,6 +1929,14 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
                     }
                 }
                 Inner::Unread(peer) => unread(&mut st, &itx, peer),
+                Inner::LookupDone(peer) => {
+                    st.lookups.done(peer);
+                    start_lookups(&swarm, &mut st, &registry, &itx);
+                }
+                Inner::ReadsFree => {
+                    st.reads_wake = false;
+                    start_lookups(&swarm, &mut st, &registry, &itx);
+                }
                 Inner::Enough(id) => {
                     if let Some((found, reply)) = st.finding.remove(&id) {
                         let _ = reply.send(found);
@@ -1533,12 +1997,20 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
                     st.tower.answered();
                     let _ = swarm.behaviour_mut().tower.send_response(channel, answer);
                 }
+                Inner::Mcp(channel, answer) => {
+                    st.mcp.answered();
+                    let _ = swarm.behaviour_mut().mcp.send_response(channel, answer);
+                }
                 Inner::Vouched(id, from, source, change, s) => vouched(&mut swarm, &mut st, id, from, source, change, s),
             },
             event = swarm.select_next_some() => match event {
                 SwarmEvent::Behaviour(BehaviourEvent::Tower(e)) => {
                     let itx = itx.clone();
                     tower::event(&mut swarm.behaviour_mut().tower, &mut st.tower, &towers, move |c, a| { let _ = itx.send(Inner::Tower(c, a)); }, e);
+                }
+                SwarmEvent::Behaviour(BehaviourEvent::Mcp(e)) => {
+                    let itx = itx.clone();
+                    mcp::event(&mut swarm.behaviour_mut().mcp, &mut st.mcp, &door, move |c, a| { let _ = itx.send(Inner::Mcp(c, a)); }, e);
                 }
                 event => event_of(&mut swarm, &mut st, &registry, &listings, &bodies, &itx, event),
             },
@@ -1582,6 +2054,13 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) -> bool {
             }
             let id = swarm.behaviour_mut().body.send_request(&peer, ask);
             st.fetching_bodies.insert(id, reply);
+        }
+        Cmd::AskMcp(peer, addrs, ask, reply) => {
+            for a in addrs {
+                swarm.add_peer_address(peer, a);
+            }
+            let id = swarm.behaviour_mut().mcp.send_request(&peer, ask);
+            st.mcp.asking.insert(id, reply);
         }
         Cmd::HandOver(peer, addrs, handed, reply) => {
             for a in addrs {
@@ -1930,7 +2409,7 @@ fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::UnboundedSen
         Err(Refusal::Unregistered | Refusal::NotItsNode) => {
             let tries = st.unlisted.entry(peer).or_insert(0);
             *tries += 1;
-            let wait = UNLISTED_RETRY.saturating_mul(1 << (*tries - 1).min(16)).min(UNLISTED_RETRY_MAX);
+            let wait = st.unlisted_retry.saturating_mul(1 << (*tries - 1).min(16)).min(UNLISTED_RETRY_MAX);
             st.refused.insert(peer, (Instant::now(), wait));
             st.admitted.remove(&peer);
             recount(swarm, st, &peer);
@@ -2080,8 +2559,9 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                 swarm.add_external_address(address);
             }
         }
-        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+        SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
             st.last_seen.insert(peer_id, Instant::now());
+            st.sources.entry(peer_id).or_insert_with(|| Source::of(&endpoint));
             // A peer that said it was leaving and opens a connection after it said so is back, and is judged afresh
             // like any peer met. Its old connections may not have closed yet: a node that stops and starts again at
             // once can connect before this node has noticed the old connections end, and waiting for them to go
@@ -2101,6 +2581,8 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
             }
             st.hop.remove(&peer_id);
             st.asking.remove(&peer_id);
+            st.lookups.gone(&peer_id);
+            st.sources.remove(&peer_id);
             if st.standing(&peer_id).is_none() || st.unlisted.contains_key(&peer_id) {
                 st.held.remove(&peer_id);
             }
@@ -2229,32 +2711,25 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
             // The registry read is bounded: one that hangs, or fails, leaves the peer unjudged (`unread`), never stuck
             // as being asked nor refused as unregistered.
             request_response::Message::Response { response: claim, .. } => {
-                let (registry, itx, rules, wait) = (registry.clone(), itx.clone(), st.rules, st.registry_timeout);
-                tokio::spawn(async move {
-                    match tokio::time::timeout(wait, registry.identity(&claim.identity)).await {
-                        Ok(Ok(identity)) => {
-                            let verdict = admission::admit(&peer, &claim, identity.as_ref(), rules);
-                            // A peer counts under the identity as the registry names it, never as the peer spelled it:
-                            // "5" and "0x5" are one identity, and count once.
-                            let claim = match (&verdict, &identity) {
-                                (Ok(()), Some(i)) => Claim { identity: i.id.clone(), ..claim },
-                                _ => claim,
-                            };
-                            let _ = itx.send(Inner::Judged(peer, claim, verdict));
-                        }
-                        Ok(Err(_)) | Err(_) => {
-                            sut_reachable!("a peer was left unjudged because its registry read failed or timed out", &serde_json::json!({ "peer": peer.to_string() }));
-                            let _ = itx.send(Inner::Unread(peer));
-                        }
-                    }
-                });
+                // At most REGISTRY_LOOKUPS reads at once, however many peers say hello, and one per peer: a hello waits
+                // its turn, by where it came from and then in the order it came (`Lookups`). Past LOOKUPS_WAITING
+                // waiting, or SOURCE_WAITING from its source, it is left unjudged, never admitted, and asked again
+                // later, as one whose read failed is.
+                let source = st.sources.get(&peer).copied().unwrap_or(Source::Unplaced);
+                if st.lookups.offer(peer, source, claim) == Offer::Full {
+                    let _ = itx.send(Inner::Unread(peer));
+                    return;
+                }
+                start_lookups(swarm, st, registry, itx);
             }
         },
         SwarmEvent::Behaviour(BehaviourEvent::Hello(request_response::Event::OutboundFailure { peer, .. })) => {
             // Still connected (the ask went out on a connection that closed, or timed out): no word on the peer, so
             // it is asked again later, as one whose identity couldn't be read is. Nothing else would ask it while
-            // the connection stands.
+            // the connection stands. A peer next in line that doesn't answer when asked again gives its place up: a
+            // place is held by coming back, never by staying connected and silent.
             st.asking.remove(&peer);
+            st.lookups.gone(&peer);
             st.tell(&peer, Standing::Unreachable);
             if swarm.is_connected(&peer) {
                 later(itx, UNREAD_RETRY, Inner::AskAgain(peer));
@@ -2418,6 +2893,343 @@ fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::Unbounded
 mod tests {
     use super::*;
 
+    /// A peer that is a source of its own: one connected directly from an address nobody else has used.
+    fn alone(_peer: PeerId) -> Source {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x0a00_0000);
+        Source::Ip(std::net::Ipv4Addr::from(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).into())
+    }
+
+    /// The places, and the remembered, a direct connection's hellos have.
+    fn direct() -> (usize, usize) {
+        alone(PeerId::random()).places()
+    }
+
+    /// A hello from a new peer of its own.
+    fn fresh(lookups: &mut Lookups) -> Offer {
+        let peer = PeerId::random();
+        lookups.offer(peer, alone(peer), Claim { identity: "7".into(), index: 0 })
+    }
+
+    /// A peer refused because the hello queue was full is next in line: when it says hello again it is served before
+    /// every peer that arrived after it was refused, however many keep arriving and however full the queue is. Those
+    /// remembered are served in the order they come back, at most their kind's share of NEXT_IN_LINE are remembered, and
+    /// one that leaves
+    /// gives its place up.
+    #[test]
+    fn a_peer_refused_at_capacity_is_served_before_newer_arrivals() {
+        let claim = || Claim { identity: "7".into(), index: 0 };
+        let mut lookups = Lookups::default();
+        let (places, remembered) = direct();
+        for _ in 0..REGISTRY_LOOKUPS {
+            assert_eq!(fresh(&mut lookups), Offer::Waiting);
+            assert!(lookups.next(|_, _| true).is_some());
+        }
+        while lookups.waiting.len() < places {
+            assert_eq!(fresh(&mut lookups), Offer::Waiting);
+        }
+        let (first, honest) = (PeerId::random(), PeerId::random());
+        assert_eq!(lookups.offer(first, alone(first), claim()), Offer::Full);
+        assert_eq!(lookups.offer(honest, alone(honest), claim()), Offer::Full);
+        // Fresh keys keep arriving while the queue is full: each is refused, and none goes ahead of those refused before.
+        let churn: Vec<PeerId> = (0..remembered * 2).map(|_| PeerId::random()).collect();
+        for p in &churn {
+            assert_eq!(lookups.offer(*p, alone(*p), claim()), Offer::Full);
+        }
+        assert_eq!(lookups.next_in_line.len(), remembered, "the remembered are bounded");
+        // The honest peer is asked again before the one refused ahead of it; the newcomers retry too. It still gets a
+        // place, past the full queue, ahead of every newcomer.
+        assert_eq!(lookups.offer(honest, alone(honest), claim()), Offer::Waiting);
+        assert_eq!(fresh(&mut lookups), Offer::Full, "a newcomer is still refused");
+        assert_eq!(lookups.offer(churn[remembered - 3], alone(churn[remembered - 3]), claim()), Offer::Waiting, "one remembered after it, waiting behind it");
+        assert_eq!(lookups.offer(first, alone(first), claim()), Offer::Waiting);
+        assert_eq!(lookups.offer(churn[remembered], alone(churn[remembered]), claim()), Offer::Full, "one refused past the bound wasn't remembered");
+        let order: Vec<PeerId> = lookups.waiting.iter().take(3).map(|(p, _, _)| *p).collect();
+        assert_eq!(order, vec![honest, churn[remembered - 3], first], "the remembered wait at the front, in the order they came back");
+        let ended = *lookups.running.iter().next().unwrap();
+        lookups.done(ended);
+        assert_eq!(lookups.next(|_, _| true).map(|(p, _, _)| p), Some(honest), "served before every newer arrival");
+        assert!(lookups.waiting.len() <= LOOKUPS_WAITING + NEXT_IN_LINE);
+        // One that leaves gives its place up, and a peer refused now is remembered in its stead.
+        lookups.gone(&churn[0]);
+        let late = PeerId::random();
+        assert_eq!(lookups.offer(late, alone(late), claim()), Offer::Full);
+        assert!(lookups.next_in_line.contains(&(late, false)));
+    }
+
+    /// Peers can't have the node read the registry faster than its allowance, however many fresh keys or identity
+    /// numbers they name: an identity read lately is answered from that read, and past the burst a read waits its
+    /// turn at the steady rate. A failed read is never kept as an answer, and an answer is read afresh once it is old.
+    #[test]
+    fn peers_cannot_make_the_node_read_the_registry_past_its_rate() {
+        let t = Instant::now();
+        let mut reads = Reads::new(t, REGISTRY_FRESH);
+        let fresh_ids: Vec<Answer> = (0..1000).map(|n| reads.ask(&n.to_string(), alone(PeerId::random()), t)).collect();
+        assert_eq!(fresh_ids.iter().filter(|r| matches!(r, Answer::Read)).count(), REGISTRY_READ_BURST as usize, "a burst, then nothing");
+        assert!(matches!(reads.ask("7", alone(PeerId::random()), t + Duration::from_millis(500)), Answer::Later));
+        assert!(matches!(reads.ask("7", alone(PeerId::random()), t + Duration::from_secs(1)), Answer::Read), "one a second");
+        let known = Identity { id: "7".into(), anchor: [1; 32], nodes: vec![] };
+        reads.answered("7".into(), Some(known), t + Duration::from_secs(1));
+        reads.answered("8".into(), None, t + Duration::from_secs(1));
+        // Asked again and again, by any number of peers, an identity read lately costs nothing.
+        for _ in 0..100 {
+            assert!(matches!(reads.ask("7", alone(PeerId::random()), t + Duration::from_secs(2)), Answer::Known(Some(ref i)) if i.id == "7"));
+            assert!(matches!(reads.ask("8", alone(PeerId::random()), t + Duration::from_secs(2)), Answer::Known(None)), "nobody there, lately");
+        }
+        assert!(matches!(reads.ask("9", alone(PeerId::random()), t + Duration::from_secs(2)), Answer::Read), "the allowance wasn't spent on them");
+        // Once old it is read again, so a node an identity just added counts.
+        assert!(matches!(reads.ask("7", alone(PeerId::random()), t + Duration::from_secs(1) + REGISTRY_FRESH + Duration::from_secs(5)), Answer::Read));
+        // What is remembered is bounded.
+        for n in 0..(2 * REGISTRY_REMEMBERED) {
+            reads.answered(format!("x{n}"), None, t + Duration::from_secs(30));
+        }
+        assert!(reads.answers.len() <= REGISTRY_REMEMBERED);
+    }
+
+    /// Runs the hello queue against the registry allowance in steps of 100ms for `secs`: each step every attacking
+    /// machine (`machines` addresses) offers the hello of one peer that names a fresh identity on every hello and of
+    /// as many freshly minted peers as it likes, each naming a fresh identity too; a peer from elsewhere says hello
+    /// once at `arrives`. Every read ends at once with nobody there. Returns how long that peer waited to be judged,
+    /// the reads the attackers had made, and the identities they named.
+    fn churn(machines: u8, arrives: Duration, secs: u64) -> (Option<Duration>, usize, usize) {
+        let t0 = Instant::now();
+        let mut lookups = Lookups::default();
+        let mut reads = Reads::new(t0, REGISTRY_FRESH);
+        let attackers: Vec<(PeerId, Source)> = (0..machines).map(|m| (PeerId::random(), Source::Ip(std::net::Ipv4Addr::new(203, 0, 113, m).into()))).collect();
+        let honest = PeerId::random();
+        let honest_from = Source::Ip(std::net::Ipv4Addr::new(198, 51, 100, 1).into());
+        let (mut named, mut attacker_reads, mut waited) = (0usize, 0usize, None);
+        let mut now = t0;
+        while now < t0 + Duration::from_secs(secs) {
+            for (churner, machine) in &attackers {
+                for peer in std::iter::once(*churner).chain((0..32).map(|_| PeerId::random())) {
+                    named += 1;
+                    let _ = lookups.offer(peer, *machine, Claim { identity: format!("{}", 1_000_000 + named), index: 0 });
+                }
+            }
+            if now.duration_since(t0) == arrives {
+                assert_eq!(lookups.offer(honest, honest_from, Claim { identity: "42".into(), index: 0 }), Offer::Waiting);
+            }
+            for (peer, claim, asked) in next_lookups(&mut lookups, &mut reads, now, |_| true) {
+                if peer == honest {
+                    waited = Some(now.duration_since(t0) - arrives);
+                } else if matches!(asked, Answer::Read) {
+                    attacker_reads += 1;
+                }
+                if matches!(asked, Answer::Read) {
+                    reads.answered(claim.identity, None, now);
+                }
+                lookups.done(peer);
+            }
+            now += Duration::from_millis(100);
+        }
+        (waited, attacker_reads, named)
+    }
+
+    /// One peer naming a thousand fresh identities, alone or with as many keys as it can mint on one machine, takes
+    /// its turn and its own share of the registry reads: another peer's single hello is judged within about a second
+    /// of saying it, however long the churn has gone on, and the node never reads past its own ceiling.
+    #[test]
+    fn identity_churn_from_one_peer_does_not_delay_another_peers_admission() {
+        let secs = 120;
+        let (waited, reads, named) = churn(1, Duration::from_secs(60), secs);
+        assert!(named >= 1000, "the churn named {named} identities");
+        let waited = waited.expect("the other peer was judged");
+        assert!(waited <= Duration::from_millis(1500), "it waited {waited:?}");
+        // One machine has its own share, a quarter of the node's steady rate, and the node's ceiling holds.
+        assert!(reads as f64 <= SOURCE_READ_BURST + secs as f64 * SOURCE_READS_PER_SECOND + 1.0, "{reads} reads from one machine");
+        assert!(reads as f64 <= REGISTRY_READ_BURST + secs as f64 * REGISTRY_READS_PER_SECOND);
+        // Several machines churning at once: they and the newcomer take turns, so it waits about one turn each.
+        let (waited, reads, _) = churn(8, Duration::from_secs(60), secs);
+        let waited = waited.expect("the other peer was judged");
+        assert!(waited <= Duration::from_secs(9), "it waited {waited:?}");
+        assert!(reads as f64 <= REGISTRY_READ_BURST + secs as f64 * REGISTRY_READS_PER_SECOND, "the node's ceiling holds: {reads}");
+    }
+
+    /// One machine holds at most SOURCE_WAITING places in the hello queue, however many keys it mints, so it can't
+    /// fill the queue and leave others refused; and the address a peer came from is its source, by the /64 on IPv6.
+    #[test]
+    fn one_machine_cannot_fill_the_hello_queue() {
+        let mut lookups = Lookups::default();
+        let machine = Source::Ip(std::net::Ipv4Addr::new(203, 0, 113, 9).into());
+        let claim = || Claim { identity: "7".into(), index: 0 };
+        let taken = (0..1000).filter(|_| lookups.offer(PeerId::random(), machine, claim()) == Offer::Waiting).count();
+        assert_eq!(taken, SOURCE_WAITING);
+        assert_eq!(fresh(&mut lookups), Offer::Waiting, "another source still has a place");
+        let a: Multiaddr = "/ip6/2001:db8:1:2:aaaa::1/tcp/4001".parse().unwrap();
+        let b: Multiaddr = "/ip6/2001:db8:1:2:bbbb::9/udp/4001/quic-v1".parse().unwrap();
+        assert_eq!(Source::of(&inbound(&a)), Source::of(&inbound(&b)));
+        assert_ne!(Source::of(&inbound(&a)), Source::of(&inbound(&"/ip6/2001:db8:1:3::1/tcp/4001".parse().unwrap())));
+    }
+
+    /// A connection that came in from `addr`, on the node's own listening address.
+    fn inbound(addr: &Multiaddr) -> libp2p::core::ConnectedPoint {
+        libp2p::core::ConnectedPoint::Listener { local_addr: "/ip4/0.0.0.0/tcp/4001".parse().unwrap(), send_back_addr: addr.clone() }
+    }
+
+    /// A connection relayed to the node through `relay`, from `peer`: the node listens on the relay's circuit and
+    /// knows the peer only by its key, which costs nothing.
+    fn through(relay: PeerId, peer: PeerId) -> libp2p::core::ConnectedPoint {
+        libp2p::core::ConnectedPoint::Listener {
+            local_addr: format!("/ip4/192.0.2.1/tcp/4001/p2p/{relay}/p2p-circuit").parse().unwrap(),
+            send_back_addr: Multiaddr::empty().with(Protocol::P2p(peer)),
+        }
+    }
+
+    /// A source is something a peer can't mint: every peer behind one relay is one source, the relay's, however many
+    /// keys its client names, whether the node listens on the relay's circuit or dialed through it. Over a thousand
+    /// churned identities that relay's client holds at most its source's places and can't fill the relayed share, let
+    /// alone the queue; a peer connected directly finds a place and is judged at the next free read; a peer behind
+    /// another relay still finds one; and the queue never holds more than its ceiling.
+    #[test]
+    fn peers_behind_one_relay_are_one_source_and_cannot_starve_direct_newcomers() {
+        let relay = PeerId::random();
+        let churned: Vec<Source> = (0..1000).map(|_| Source::of(&through(relay, PeerId::random()))).collect();
+        assert!(churned.iter().all(|s| *s == Source::Relayed(Some(relay))), "one source for every peer behind the relay");
+        let dialed: Multiaddr = format!("/ip4/192.0.2.1/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{}", PeerId::random()).parse().unwrap();
+        let dialed = libp2p::core::ConnectedPoint::Dialer { address: dialed, role_override: libp2p::core::Endpoint::Dialer, port_use: libp2p::core::transport::PortUse::New };
+        assert_eq!(Source::of(&dialed), Source::Relayed(Some(relay)), "dialed through it, the same relay");
+        assert_ne!(Source::of(&through(PeerId::random(), PeerId::random())), Source::Relayed(Some(relay)), "another relay is another source");
+
+        let claim = |n: usize| Claim { identity: format!("{}", 1_000_000 + n), index: 0 };
+        let mut lookups = Lookups::default();
+        // Every read is held, so nothing leaves the queue while the client churns.
+        for n in 0..REGISTRY_LOOKUPS {
+            let p = PeerId::random();
+            assert_eq!(lookups.offer(p, alone(p), claim(n)), Offer::Waiting);
+            assert!(lookups.next(|_, _| true).is_some());
+        }
+        let mut taken = 0;
+        for (n, source) in churned.iter().enumerate() {
+            if lookups.offer(PeerId::random(), *source, claim(n)) == Offer::Waiting {
+                taken += 1;
+            }
+        }
+        assert_eq!(taken, SOURCE_WAITING, "the relay's client holds its source's places, no more");
+        assert!(lookups.next_in_line.is_empty(), "refused for its source's share, none of its peers is next in line");
+        // Behind another relay, a peer still finds a place.
+        let elsewhere = PeerId::random();
+        assert_eq!(lookups.offer(elsewhere, Source::of(&through(PeerId::random(), elsewhere)), claim(0)), Offer::Waiting);
+
+        // Relays enough to fill the relayed share, each churning: they take that share and no place of a direct peer.
+        let relays: Vec<Source> = (0..2 * RELAYED_WAITING / SOURCE_WAITING).map(|_| Source::Relayed(Some(PeerId::random()))).collect();
+        for (n, source) in relays.iter().cycle().take(1000).enumerate() {
+            let _ = lookups.offer(PeerId::random(), *source, claim(n));
+        }
+        assert_eq!(lookups.waiting.iter().filter(|(_, s, _)| s.relayed()).count(), RELAYED_WAITING, "relayed hellos fill their own share");
+        assert_eq!(lookups.next_in_line.len(), RELAYED_NEXT_IN_LINE, "and their own share of the remembered");
+        let newcomer = PeerId::random();
+        let from = Source::of(&inbound(&"/ip4/198.51.100.7/tcp/4001".parse().unwrap()));
+        assert_eq!(lookups.offer(newcomer, from, claim(42)), Offer::Waiting, "a direct newcomer finds a place");
+        // The next read freed goes to it: its source has never been served, every relay's has.
+        let ended = *lookups.running.iter().next().unwrap();
+        lookups.done(ended);
+        let mut served = Vec::new();
+        while served.len() < SOURCE_WAITING {
+            let (peer, _, _) = lookups.next(|_, _| true).expect("a read is free");
+            served.push(peer);
+            lookups.done(peer);
+        }
+        assert!(served.contains(&newcomer), "judged within one turn of each source waiting");
+        // Direct peers fill their share too and can't take the relayed one: relayed places freed by those reads stay
+        // for relayed peers.
+        while lookups.offer(PeerId::random(), alone(PeerId::random()), claim(7)) == Offer::Waiting {}
+        assert_eq!(lookups.waiting.iter().filter(|(_, s, _)| !s.relayed()).count(), direct().0);
+        let behind = PeerId::random();
+        assert_eq!(lookups.offer(behind, Source::of(&through(PeerId::random(), behind)), claim(8)), Offer::Waiting);
+        assert!(lookups.waiting.len() <= LOOKUPS_WAITING + NEXT_IN_LINE, "the node's ceiling holds");
+    }
+
+    /// A turn remembered for one kind of connection is a turn in that kind's share. A peer refused directly that comes
+    /// back through a relay (or the reverse) is a newcomer among the relayed: it can't enter their full share ahead of
+    /// them, and the memory of its refusal is spent.
+    #[test]
+    fn a_remembered_turn_never_crosses_into_the_other_kinds_places() {
+        let claim = |n: usize| Claim { identity: format!("{n}"), index: 0 };
+        let mut lookups = Lookups::default();
+        while lookups.offer(PeerId::random(), alone(PeerId::random()), claim(1)) == Offer::Waiting {}
+        let relays: Vec<Source> = (0..RELAYED_WAITING / SOURCE_WAITING).map(|_| Source::Relayed(Some(PeerId::random()))).collect();
+        for source in relays.iter().cycle().take(RELAYED_WAITING) {
+            assert_eq!(lookups.offer(PeerId::random(), *source, claim(2)), Offer::Waiting);
+        }
+        let waiting = lookups.waiting.len();
+        // Refused directly and remembered, with the direct share full.
+        let switcher = PeerId::random();
+        assert_eq!(lookups.offer(switcher, alone(switcher), claim(3)), Offer::Full);
+        assert!(lookups.next_in_line.contains(&(switcher, false)));
+        // Back through a relay nobody has used, while the relayed share is full: no place, and no turn ahead.
+        assert_eq!(lookups.offer(switcher, Source::Relayed(Some(PeerId::random())), claim(3)), Offer::Full);
+        assert_eq!(lookups.waiting.len(), waiting, "the relayed share holds what it held");
+        assert_eq!(lookups.ahead, 0);
+        assert!(!lookups.next_in_line.contains(&(switcher, false)), "the direct turn is spent");
+        // The same way it was refused, a remembered peer still waits at the front.
+        let patient = PeerId::random();
+        assert_eq!(lookups.offer(patient, alone(patient), claim(4)), Offer::Full);
+        assert_eq!(lookups.offer(patient, alone(patient), claim(4)), Offer::Waiting);
+        assert_eq!(lookups.waiting[0].0, patient);
+    }
+
+    /// Being refused, remembered and coming back is a turn at the front, not more places: however long fresh peers
+    /// from fresh sources keep being refused and keep coming back, each kind holds at most its places and its share
+    /// of the remembered, and the queue its ceiling.
+    #[test]
+    fn remembered_peers_coming_back_never_grow_the_queue_past_its_ceiling() {
+        let claim = || Claim { identity: "7".into(), index: 0 };
+        for relayed in [false, true] {
+            let from = |_: PeerId| if relayed { Source::Relayed(Some(PeerId::random())) } else { alone(PeerId::random()) };
+            let (places, remembered) = from(PeerId::random()).places();
+            let mut lookups = Lookups::default();
+            for _ in 0..50 {
+                let refused: Vec<(PeerId, Source)> = (0..2 * NEXT_IN_LINE).map(|_| PeerId::random()).map(|p| (p, from(p))).collect();
+                for _ in 0..2 {
+                    for (peer, source) in &refused {
+                        let _ = lookups.offer(*peer, *source, claim());
+                    }
+                }
+                assert!(lookups.waiting.len() <= places + remembered, "{} waiting", lookups.waiting.len());
+                assert!(lookups.next_in_line.len() <= remembered);
+            }
+            assert_eq!(lookups.waiting.len(), places + remembered, "the kind's places and its remembered, all taken");
+            assert!(lookups.waiting.len() <= LOOKUPS_WAITING + NEXT_IN_LINE);
+            // One held back stays remembered and comes in at the front once a remembered one before it is served.
+            let held = lookups.next_in_line[0].0;
+            assert_eq!(lookups.offer(held, from(held), claim()), Offer::Full);
+            assert_eq!(lookups.next_in_line[0].0, held, "still next in line");
+            let front = lookups.waiting[0].1;
+            let (served, _, _) = lookups.next(|_, s| s == front).unwrap();
+            lookups.done(served);
+            assert_eq!(lookups.offer(held, from(held), claim()), Offer::Waiting);
+            assert!(lookups.waiting.iter().take(lookups.ahead).any(|(p, _, _)| *p == held));
+        }
+    }
+
+    /// Peers holding every registry read can't keep a peer that came meanwhile out: at most REGISTRY_LOOKUPS run, one
+    /// per peer, and a freed place goes to the peer that has waited longest, ahead of the holders saying hello again.
+    #[test]
+    fn hello_registry_slots_cannot_starve_waiting_peer() {
+        let claim = || Claim { identity: "7".into(), index: 0 };
+        let mut lookups = Lookups::default();
+        let holders: Vec<PeerId> = (0..REGISTRY_LOOKUPS).map(|_| PeerId::random()).collect();
+        for p in &holders {
+            assert_eq!(lookups.offer(*p, alone(*p), claim()), Offer::Waiting);
+            assert_eq!(lookups.next(|_, _| true).map(|(q, _, _)| q), Some(*p));
+        }
+        assert_eq!(lookups.offer(holders[0], alone(holders[0]), claim()), Offer::AlreadyAsked, "one read per peer");
+        let honest = PeerId::random();
+        assert_eq!(lookups.offer(honest, alone(honest), claim()), Offer::Waiting);
+        assert!(lookups.next(|_, _| true).is_none(), "every place is held");
+        // A holder's read ends, and it says hello again at once, with a fresh key too: the honest peer goes first.
+        lookups.done(holders[0]);
+        assert_eq!(lookups.offer(holders[0], alone(holders[0]), claim()), Offer::Waiting);
+        assert_eq!(fresh(&mut lookups), Offer::Waiting);
+        assert_eq!(lookups.next(|_, _| true).map(|(q, _, _)| q), Some(honest), "the longest waiting goes first");
+        assert!(lookups.next(|_, _| true).is_none(), "never past the cap");
+        // The queue has a bound: past it a hello is refused a place, not kept.
+        while lookups.waiting.len() < direct().0 {
+            assert_eq!(fresh(&mut lookups), Offer::Waiting);
+        }
+        assert_eq!(fresh(&mut lookups), Offer::Full);
+    }
+
     /// A node nobody can dial holds reservations, and AutoNAT losing its answer doesn't end them. Only a node reachable
     /// without them, or one that never needed any, goes without.
     #[test]
@@ -2450,29 +3262,46 @@ mod tests {
     #[test]
     fn a_providers_answer_adds_bounded_listings_once_each() {
         let id = |n: usize| format!("0x{n:064x}");
-        let mut seen = HashSet::new();
         let answer: Vec<_> = (0..1000).map(|n| listing(&id(n % 40), "example.com")).collect();
-        let got = kept(answer, "example.com", &mut seen, MAX_LISTINGS);
+        let got = kept(answer, "example.com");
         assert_eq!(got.len(), MAX_LISTINGS_PER_SOURCE, "one provider's share");
         let ids: HashSet<_> = got.iter().map(|l| l.entry_id.clone()).collect();
         assert_eq!(ids.len(), got.len(), "each entry once");
-        // Another site's, or an id the chain can't hold, is dropped; one already taken isn't taken again.
+        // Another site's, or an id the chain can't hold, is dropped.
         let more = vec![listing(&id(1), "example.com"), listing(&id(99), "other.example"), listing("route-1", "example.com"), listing(&id(500), "example.com")];
-        assert_eq!(kept(more, "example.com", &mut seen, 1).iter().map(|l| l.entry_id.clone()).collect::<Vec<_>>(), [id(500)]);
-        assert!(kept(vec![listing(&id(501), "example.com")], "example.com", &mut seen, 0).is_empty(), "no room left");
+        assert_eq!(kept(more, "example.com").iter().map(|l| l.entry_id.clone()).collect::<Vec<_>>(), [id(1), id(500)]);
+    }
+
+    /// Limits on what a lookup takes can't be spent by a provider on another's behalf: nothing is checked here, so
+    /// providers that each send a full answer of junk, or a copy of an honest provider's listing, still leave the
+    /// honest provider's listings in the lookup, at the front, among the first of every provider's.
+    #[test]
+    fn one_providers_unchecked_listings_never_crowd_out_anothers() {
+        let id = |n: usize| format!("0x{n:064x}");
+        let by = |who: &str, n: usize| Listing { contributor: who.into(), ..listing(&id(n), "example.com") };
+        let junk = |who: &str| (0..MAX_LISTINGS_PER_SOURCE).map(|n| by(who, n)).collect::<Vec<_>>();
+        let honest = vec![by("0xh", 0), by("0xh", 1)];
+        let answers = vec![kept(junk("0xh"), "example.com"), kept(junk("0xm"), "example.com"), kept(honest.clone(), "example.com"), kept(junk("0xn"), "example.com")];
+        let got = interleaved(answers);
+        assert_eq!(got.len(), 3 * MAX_LISTINGS_PER_SOURCE + 2, "nothing is capped across providers before it is checked");
+        // A forged copy of the honest listing, with the honest contributor's name, from the first provider doesn't
+        // stand in for the honest provider's own: both are there, for the reader to check.
+        assert_eq!(got.iter().filter(|l| **l == honest[0]).count(), 2);
+        // Each provider's first listing comes before any provider's second: a reader that stops early stops fairly.
+        assert_eq!(&got[2], &honest[0]);
+        assert_eq!(&got[6], &honest[1]);
+        assert!(interleaved(vec![vec![], vec![]]).is_empty());
     }
 
     /// Two listings of one body are one entry (R2.4) and both stand (R2.16): an answer keeps each, by its own words
-    /// or its own contributor, and still takes a listing two providers both carry once.
+    /// or its own contributor, and takes one listing the answer repeats once.
     #[test]
     fn listings_that_share_a_body_are_each_kept() {
         let e = format!("0x{:064x}", 7);
         let said = |d: &str, by: &str| Listing { description: d.into(), contributor: by.into(), ..listing(&e, "example.com") };
-        let mut seen = HashSet::new();
-        let got = kept(vec![said("Look up items", "0xa"), said("Add to cart", "0xa"), said("Look up items", "0xb"), said("Add to cart", "0xA")], "example.com", &mut seen, MAX_LISTINGS);
+        let got = kept(vec![said("Look up items", "0xa"), said("Add to cart", "0xa"), said("Look up items", "0xb"), said("Add to cart", "0xA")], "example.com");
         let words: Vec<_> = got.iter().map(|l| (l.description.as_str(), l.contributor.as_str())).collect();
         assert_eq!(words, [("Look up items", "0xa"), ("Add to cart", "0xa"), ("Look up items", "0xb")]);
-        assert!(kept(vec![said("Add to cart", "0xa")], "example.com", &mut seen, MAX_LISTINGS).is_empty(), "a second provider's copy");
     }
 
     /// What a node answers always reads within the asker's bounds, keeping the listings it put first.

@@ -324,13 +324,41 @@ fn every_class_the_report_names_has_its_gate() {
         // Every value the caller can change is an input, however short, and every placeholder is one.
         ("app/src/learn.rs", "a_one_character_value_the_page_was_asked_is_an_input"),
         ("app/src/learn.rs", "every_placeholder_a_route_sends_is_an_input"),
-        // Nothing to choose from is no question, and a door is met with a browser.
+        // Nothing to choose from is no question, and a door is met with whatever satisfies it.
         ("crates/learn/src/judge.rs", "an_empty_question_is_never_sent"),
         // Signing is the page's own code run again, never a signature computed here.
         ("crates/learn/src/sandbox.rs", "a_bundles_own_signed_call_is_read_back"),
-        // A header the page set is the header, and a door that refuses a headless browser is met with a window, not a
-        // spoof.
+        // A header the page set is the header, and a door that refuses a headless browser is met with a window, or with
+        // whatever else the site accepts.
         ("crates/learn/src/replay.rs", "a_script_signed_step_is_signed_once_the_request_stands"),
+        // The session is recomputed, not re-walked: a stale value is re-minted from the page itself (cookies, header
+        // and meta tokens), the page's own storages go in front of its scripts when they sign, and the cookies a call
+        // sends go in the order a browser sends them.
+        ("crates/learn/src/client.rs", "a_stale_session_is_refreshed_from_the_page_without_a_browser"),
+        ("crates/learn/src/client.rs", "a_page_that_hands_back_nothing_new_leaves_the_jar_alone"),
+        ("crates/learn/src/client.rs", "a_page_that_states_a_routes_token_hands_it_over"),
+        ("crates/learn/src/client.rs", "cookies_go_out_in_the_order_a_browser_sends_them"),
+        ("crates/learn/src/sandbox.rs", "the_pages_own_storage_and_cookies_are_in_front_of_it_when_it_signs"),
+        ("crates/learn/src/sandbox.rs", "the_page_the_walk_saw_is_in_front_of_the_scripts_when_they_sign"),
+        ("crates/learn/src/trace.rs", "a_routes_page_is_the_walks_own_document"),
+        ("crates/learn/src/page.rs", "a_pages_meta_tag_is_read_by_its_name"),
+        // A door a site puts up is told apart from drift: the wall's class and credential are read from what it
+        // answered with, and a refusal it caused says so instead of sending every call to a browser.
+        ("crates/learn/src/graph.rs", "a_wall_is_classed_from_what_it_answered"),
+        // An answer the site streams: what it has said is the answer, and the call stops at the quiet mark.
+        // One egress per site: the browser and the calls leave through the same address, so the client that earned a
+        // credential and the calls that spend it are the same client.
+        // A route that names its contributor goes out as the caller's to fill, and a shared route mints only on its
+        // own site, only when the owner allows it.
+        ("app/src/recipe.rs", "a_value_that_names_the_contributor_goes_out_as_the_callers"),
+        ("app/src/recipe.rs", "a_route_shares_an_account_key_as_a_parameter"),
+        ("crates/learn/src/client.rs", "a_shared_route_mints_only_on_its_own_site_and_only_when_allowed"),
+        ("crates/learn/src/proxy.rs", "a_pinned_site_leaves_through_its_upstream"),
+        ("crates/learn/src/proxy.rs", "a_pinned_calls_transport_leaves_through_the_same_upstream"),
+        ("crates/learn/src/paging.rs", "a_token_an_earlier_answer_gave_is_not_paging"),
+        ("crates/learn/src/http.rs", "an_event_streams_answer_is_what_it_said_so_far"),
+        ("crates/learn/src/http.rs", "a_blocking_event_streams_answer_is_what_it_said_so_far"),
+        ("crates/learn/src/replay.rs", "a_known_door_is_said_as_a_door"),
     ];
     let mut missing: Vec<String> = Vec::new();
     for (file, test) in gates {

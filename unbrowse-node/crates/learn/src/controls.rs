@@ -79,6 +79,62 @@ fn label_of(doc: &Html, control: &ElementRef) -> Option<String> {
     named.or(holding).map(|l| squash(&l.text().collect::<String>())).filter(|t| !t.is_empty())
 }
 
+/// The pieces of `page`'s path its own form says are an address: a GET form on the page that submits to this very
+/// path, or to one the page's path begins with, writes those pieces itself and puts what its reader types in its
+/// fields (`<form action="/search" method="get">` on `/search?q=lasagna`). A piece the form writes is never the
+/// caller's value, whatever else on the page hands the same word on. Lowercased; empty when no form says so.
+pub fn form_address_pieces(html: &str, page: &Url) -> Vec<String> {
+    let doc = Html::parse_document(html);
+    let pieces = |u: &Url| -> Vec<String> { u.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(|p| p.to_lowercase()).collect()).unwrap_or_default() };
+    let here = pieces(page);
+    let mut out: Vec<String> = Vec::new();
+    for form in doc.select(&sel("form[action]")) {
+        if !form.value().attr("method").unwrap_or("get").eq_ignore_ascii_case("get") {
+            continue;
+        }
+        let Some(to) = form.value().attr("action").filter(|a| !a.is_empty()).and_then(|a| page.join(a).ok()) else { continue };
+        let there = pieces(&to);
+        if to.host_str() != page.host_str() || there.is_empty() || there.len() > here.len() || here[..there.len()] != there[..] {
+            continue;
+        }
+        // A form with nothing to type into sends no value of its reader's: it says nothing of where values go.
+        if form.select(&sel("input[name], select[name], textarea[name]")).next().is_none() {
+            continue;
+        }
+        for piece in there {
+            if !out.contains(&piece) {
+                out.push(piece);
+            }
+        }
+    }
+    out
+}
+
+/// The pieces of `page`'s path its own links say are where the site lives: a piece that most of the page's links to
+/// its own host carry in the same place (`/en/` on a page whose menus, footer and results all begin `/en/`). A value
+/// the page was asked sits in its own address and in few of its links: the menus go elsewhere without it. Only
+/// where the page links to enough of its own site to say so. Lowercased, with each piece's place.
+pub fn link_address_pieces(html: &str, page: &Url) -> Vec<(usize, String)> {
+    const ENOUGH_LINKS: usize = 12;
+    let doc = Html::parse_document(html);
+    let pieces = |u: &Url| -> Vec<String> { u.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(|p| p.to_lowercase()).collect()).unwrap_or_default() };
+    let here = pieces(page);
+    let links: Vec<Vec<String>> = doc
+        .select(&sel("a[href]"))
+        .filter_map(|a| a.value().attr("href").and_then(|h| page.join(h).ok()))
+        .filter(|to| to.host_str() == page.host_str() && to.path() != page.path() && to.path() != "/")
+        .map(|to| pieces(&to))
+        .collect();
+    if links.len() < ENOUGH_LINKS {
+        return Vec::new();
+    }
+    here.iter()
+        .enumerate()
+        .filter(|(at, piece)| links.iter().filter(|l| l.get(*at) == Some(*piece)).count() * 5 >= links.len() * 4)
+        .map(|(at, piece)| (at, piece.clone()))
+        .collect()
+}
+
 /// Reads what the form sending to this page takes. Only a GET form asks for a page: a POST changes something.
 fn forms(doc: &Html, page: &Url, keys: &mut BTreeMap<String, Vec<Choice>>) {
     for form in doc.select(&sel("form")) {
@@ -305,4 +361,40 @@ mod tests {
         let links: String = (0..30).map(|k| format!(r#"<a href="?k{k}=a">a</a><a href="?k{k}=b">b</a>"#)).collect();
         assert_eq!(read(&links, &page("https://shop.example/s")).keys.len(), MOST_KEYS);
     }
+    /// The walk that exposed it: a recipe site's `/search?q=lasagna`, whose route offered the word `search` to its
+    /// caller as a value because a call on the page sent the same word. The page's own form submits to `/search` and
+    /// takes what is typed in its field: the form writes that piece, so it is the address.
+    #[test]
+    fn a_piece_the_pages_own_form_submits_to_is_the_address() {
+        let page: Url = "https://www.recipes.example/search?q=lasagna".parse().unwrap();
+        let html = r#"<form role="search" action="/search" method="get"><input name="q"></form><form action="/newsletter" method="post"><input name="email"></form>"#;
+        assert_eq!(form_address_pieces(html, &page), vec!["search".to_string()]);
+        // A form to another page, one that posts, and one with no field say nothing of this page's path.
+        let other: Url = "https://www.recipes.example/recipes/lasagna".parse().unwrap();
+        assert!(form_address_pieces(html, &other).is_empty());
+        assert!(form_address_pieces(r#"<form action="/search" method="post"><input name="q"></form>"#, &page).is_empty());
+        assert!(form_address_pieces(r#"<form action="/search"><button>Go</button></form>"#, &page).is_empty());
+        // A path that goes on past the form's address keeps the rest for the caller.
+        let deeper: Url = "https://shop.example/search/lamps".parse().unwrap();
+        assert_eq!(form_address_pieces(r#"<form action="/search"><input name="q"></form>"#, &deeper), vec!["search".to_string()]);
+    }
+
+    /// The walk that exposed it: a hotel site's `/en/search/?query=paris`, whose language piece was taken for one of
+    /// the caller's words. The second walk put its word there too, asked for `/tokyo/search/?query=tokyo`, and met the
+    /// site's door. Every link on the page begins `/en/`: that piece is where the site lives. A searched word in the
+    /// path is in the page's own address and few of its links.
+    #[test]
+    fn a_piece_the_pages_own_links_all_carry_is_where_the_site_lives() {
+        let menu: String = (0..20).map(|i| format!(r#"<a href="/en/hotels/place-{i}/">Place {i}</a>"#)).collect();
+        let page: Url = "https://www.stay.example/en/search/?query=paris".parse().unwrap();
+        assert_eq!(link_address_pieces(&format!("<nav>{menu}</nav><a href='/en/search/?query=paris&page=2'>Next</a>"), &page), vec![(0, "en".to_string())]);
+        // A shop's search word in its path: the menus go elsewhere without it.
+        let shop: Url = "https://shop.example/search/lamps/".parse().unwrap();
+        let aisles: String = (0..20).map(|i| format!(r#"<a href="/aisle/{i}/">Aisle {i}</a>"#)).collect();
+        let pages: String = (2..5).map(|i| format!(r#"<a href="/search/lamps/?page={i}">{i}</a>"#)).collect();
+        assert!(link_address_pieces(&format!("{aisles}{pages}"), &shop).is_empty());
+        // Too few links say nothing.
+        assert!(link_address_pieces(r#"<a href="/en/a">a</a><a href="/en/b">b</a>"#, &page).is_empty());
+    }
+
 }

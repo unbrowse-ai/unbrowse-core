@@ -295,6 +295,86 @@ pub fn empty(c: *ui.Context, s: []const u8) void {
     body(c, s);
 }
 
+/// The rows a long table shows at a time.
+pub const per_page = 25;
+
+/// How many pages `n` rows take: none for none.
+pub fn pages(n: usize) usize {
+    return pagesBy(n, per_page);
+}
+
+/// How many pages `n` rows take at `per` to a page: none for none.
+pub fn pagesBy(n: usize, per: usize) usize {
+    return (n + per - 1) / per;
+}
+
+pub const Rows = struct { from: usize, to: usize };
+
+/// The rows of `n` that page `page` shows. A page past the end (a delete, a narrower search) becomes the last one there is.
+pub fn pageRows(page: *usize, n: usize) Rows {
+    return pageRowsBy(page, n, per_page);
+}
+
+/// The rows of `n` that page `page` shows at `per` to a page, for a list whose rows are shorter or taller than a
+/// table's (a log's lines, a row of tabs).
+pub fn pageRowsBy(page: *usize, n: usize, per: usize) Rows {
+    page.* = @min(page.*, pagesBy(n, per) -| 1);
+    const from = page.* * per;
+    return .{ .from = from, .to = @min(from + per, n) };
+}
+
+/// Under a table of `n` rows: which this page shows, of how many, and the pages to move to. Nothing for one page.
+pub fn pager(c: *ui.Context, key: []const u8, page: *usize, rows: Rows, n: usize) void {
+    pagerBy(c, key, page, rows, n, per_page);
+}
+
+/// `pager` for a list of `per` to a page.
+pub fn pagerBy(c: *ui.Context, key: []const u8, page: *usize, rows: Rows, n: usize, per: usize) void {
+    if (pagesBy(n, per) < 2) return;
+    const r = ui.div(c).row().wFull().gap(12).itemsCenter();
+    defer r.end();
+    small(c, c.print("Showing {s}\u{2013}{s} of {s}", .{ count(c, rows.from + 1), count(c, rows.to), count(c, n) }));
+    ui.spacer(c);
+    ui.key(c, key);
+    _ = kit.pagination(c, page, pagesBy(n, per));
+}
+
+fn count(c: *ui.Context, n: usize) []const u8 {
+    return @import("fmt.zig").count(c.alloc(), @floatFromInt(n));
+}
+
+/// A table's count: "15 of 30" while a search narrows it.
+pub fn countOf(c: *ui.Context, shown: usize, all: usize, searching: bool) []const u8 {
+    return if (searching) c.print("{s} of {s}", .{ count(c, shown), count(c, all) }) else count(c, all);
+}
+
+/// A search over a table: typing narrows it and goes back to the first page; Clear shows all again.
+pub fn search(c: *ui.Context, key: []const u8, q: *ui.TextBuffer, page: *usize, hint: []const u8, focus: ?*bool) void {
+    const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+    defer r.end();
+    ui.key(c, key);
+    if (focus) |f| if (f.*) {
+        c.focus = c.peekId(null);
+        f.* = false;
+    };
+    if (ui.textField(c, q, .{ .width = .{ .px = 420 }, .placeholder = hint }).changed) page.* = 0;
+    if (q.len > 0 and ghost(c, "Clear", .{ .size = .sm })) {
+        q.clear();
+        page.* = 0;
+    }
+}
+
+/// Whether every word of `query` is in one of `fields`, in any case. A search of no words finds everything.
+pub fn findsAll(fields: []const []const u8, query: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, query, " \t\r\n");
+    while (words.next()) |w| {
+        var found = false;
+        for (fields) |f| found = found or std.ascii.findIgnoreCase(f, w) != null;
+        if (!found) return false;
+    }
+    return true;
+}
+
 /// A grey well for code and setup strings.
 pub fn well(c: *ui.Context, s: []const u8) void {
     const d = ui.div(c).wFull().p(12).rounded(8).bg(x(c).well);
@@ -327,6 +407,22 @@ pub fn chip(c: *ui.Context, s: []const u8, warn: bool) void {
     const d = ui.div(c).px(8).py(2).rounded(4).bg(if (warn) Color.hex(0xd99a1e).alpha(0.18) else x(c).selected);
     defer d.end();
     ui.text(c, s, .{ .size = 11.5, .weight = .medium, .color = if (warn) x(c).warn else c.theme.text });
+}
+
+/// The top bar's balance: what this node has to spend, and the way to add more. The count and "Top up" are one pill
+/// because they are one control, sized to sit beside `chip`. While payments aren't open there is nowhere to top up:
+/// the count still shows, as a plain chip, and nothing pretends to be a button.
+pub fn creditBadge(c: *ui.Context, balance: []const u8, can_top_up: bool) bool {
+    if (!can_top_up) {
+        chip(c, balance, false);
+        return false;
+    }
+    return kit.button(c, c.print("{s}  Top up", .{balance}), .{
+        .variant = .default,
+        .size = .xs,
+        .pill = true,
+        .tooltip = "Add funds with USDC on Arc",
+    }).clicked;
 }
 
 /// A switch, on in ink as Quartz's (the theme's success green is for status).
@@ -370,6 +466,12 @@ pub const Table = struct {
         t.box.end();
     }
 };
+
+/// The width a table on the sheet has: the window's, less the sidebar and the sheet's padding. A table with more
+/// columns than fit picks a narrower set by it, so nothing is pushed past the window's edge.
+pub fn tableWidth(c: *ui.Context) f32 {
+    return c.size.w - 216 - 92;
+}
 
 /// A table's frame and header row; rows go in with `cell`.
 pub fn tableHead(c: *ui.Context, t: []const u8, n: []const u8, cols: []const Col) Table {

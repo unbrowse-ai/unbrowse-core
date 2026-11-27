@@ -2,7 +2,7 @@
 """The owners at work while agents call: one owner command on one node, drawn from the whole surface the property
 catalog touches. The contributor reprices, delists and lists its routes again, and claims; the callers turn holding
 (seeding) and light mode on and off, leave and rejoin the peer network, move their per-fetch maximum around the fee,
-top up, ask to withdraw, withdraw vested earnings, make and revoke agent keys, and claim now.
+top up, ask to withdraw, collect what their earnings hold for them, make and revoke agent keys, and claim now.
 
 A refused command is the node saying no (an empty balance, a route already listed, a fault): recorded, not judged.
 What the commands must never do is break the settlement invariants or the network's properties, which the other
@@ -32,7 +32,7 @@ def settings_change(name, change):
 
 
 def contributor_action():
-    kind = random_choice(["set_pricing", "delist", "list", "claim_now", "share_status", "withdraw_vested"])
+    kind = random_choice(["set_pricing", "delist", "list", "claim_now", "share_status", "collect_earnings"])
     route = random_choice(["route-items", "route-cart", "route-lookup"])
     if kind == "set_pricing":
         return kind, N.owner("node-1", "set_pricing", {"fee": random_choice(FEES), "auto": random_choice([False, False, True]), "floor": 0.1, "ceiling": 1.0})
@@ -49,7 +49,7 @@ def contributor_action():
 
 
 def caller_action(name):
-    kind = random_choice(["hold", "light", "peer_network", "max_fetch", "deposit", "request_withdraw", "withdraw_vested", "claim_now", "agent_create", "agent_revoke"])
+    kind = random_choice(["hold", "light", "peer_network", "max_fetch", "deposit", "request_withdraw", "collect_earnings", "claim_now", "agent_create", "agent_revoke"])
     if kind == "hold":
         on = random_choice([True, False])
         return kind, settings_change(name, lambda s: s.__setitem__("hold_routes", on))

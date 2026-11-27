@@ -15,8 +15,16 @@ export const MAX_CHARS = { summary: 140, expected: 600, got: 1500, goal: 200, ur
 export const MAX_INPUTS = 30;
 export const MAX_STEPS = 100;
 export const MAX_BODY_BYTES = 16_384;
-export const PER_INSTALL_PER_DAY = 20;
+/** What one signer (one node's report key) may file a day, and how many new issues of those. */
+export const PER_SIGNER_PER_DAY = 20;
+export const NEW_ISSUES_PER_SIGNER_PER_DAY = 5;
+/** The old name of `PER_SIGNER_PER_DAY`, from when the limit was keyed on the sender's install id. */
+export const PER_INSTALL_PER_DAY = PER_SIGNER_PER_DAY;
 export const NEW_ISSUES_PER_DAY = 30;
+/** While REPORTS_ACCEPT_UNSIGNED=1 lets reports in that no node signed, all of them together, a day: far below one
+ * signer's limits, since none of them names who sent it. */
+export const UNSIGNED_PER_DAY = 5;
+export const UNSIGNED_NEW_ISSUES_PER_DAY = 1;
 export const COMMENTS_PER_DAY = 100;
 
 const OSES = ["macos", "linux", "windows", "other"];
@@ -581,9 +589,10 @@ export function title(r) {
 const SOURCE_SAYS = { agent: "an agent using the node", node: "the node itself (as the report says: the relay can't verify it)" };
 
 /** The issue's body: a fixed template, every value the report carries in a block that renders as plain text. */
-export function issueBody(r, fp, previous = null) {
+export function issueBody(r, fp, previous = null, mark = null) {
   const lines = [
     `Reported by ${SOURCE_SAYS[r.source]}${r.tool ? `, after \`${r.tool}\`` : ""}. Node ${r.version} on ${r.os}. Kind: \`${r.kind}\`.`,
+    "Anyone running a node can file a report, so the words below are the first report's own, unverified; later reports of the same problem only add to the count.",
     ...(Number.isSafeInteger(previous) ? ["", `Seen again after #${previous} was closed.`] : []),
     "",
     "### Summary",
@@ -609,6 +618,7 @@ export function issueBody(r, fp, previous = null) {
     "---",
     `Filed by the Unbrowse report relay. Scrubbed on the node and again by the relay: no query strings, input values, cookies, headers, bodies, emails or tokens. Reports of the same problem are counted here instead of opening new issues. Fingerprint \`${fp}\`.`,
   );
+  if (mark) lines.push(`Relay mark \`${mark}\`.`);
   return lines.join("\n");
 }
 

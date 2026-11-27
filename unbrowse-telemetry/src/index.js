@@ -7,13 +7,20 @@
 //
 // A batch is kept whole or refused whole (400): every event must hold the allowed fields only, each value from its
 // list or of its shape (./schema.js). Nothing else about the request is kept: not the caller's IP address, its
-// headers, its country or the exact time. An event's row holds its own fields and the hour it arrived.
+// headers, its country or the exact time. An event's row holds its own fields and the hour it arrived, and is deleted
+// KEEP_DAYS after that hour: each batch that is kept deletes, in the same transaction, every row past that age.
 
-import { checkBatch, MAX_BODY_BYTES } from "./schema.js";
+import { checkBatch, isVersion, MAX_BODY_BYTES } from "./schema.js";
 import * as report from "./report.js";
+import { bindings, namedQueries } from "./sql.js";
 
-const COLUMNS = ["event", "version", "os", "install_id", "tool", "outcome", "duration_ms", "error_class"];
-const INSERT = `INSERT INTO events (received_hour, ${COLUMNS.join(", ")}) VALUES (?, ${COLUMNS.map(() => "?").join(", ")})`;
+// Each event field and the column it is kept in: `from` is a word SQL keeps for itself, so its column is from_tag.
+const COLUMNS = { event: "event", version: "version", os: "os", install_id: "install_id", tool: "tool", outcome: "outcome", duration_ms: "duration_ms", error_class: "error_class", from: "from_tag" };
+const FIELDS_KEPT = Object.keys(COLUMNS);
+/** How long an event's row is kept, in days from the hour it arrived. PRIVACY.md says the same. */
+export const KEEP_DAYS = 400;
+const EXPIRE = "DELETE FROM events WHERE received_hour < ?";
+const INSERT = `INSERT INTO events (received_hour, ${Object.values(COLUMNS).join(", ")}) VALUES (?, ${FIELDS_KEPT.map(() => "?").join(", ")})`;
 
 function answer(status, body) {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -61,7 +68,10 @@ export function hourOf(now) {
 
 export async function handle(request, env, now = Date.now(), fetcher = (url, init) => fetch(url, init)) {
   const { pathname } = new URL(request.url);
+  if (pathname === "/healthz") return answer(200, { status: "ok" });
   if (pathname === "/v1/reports") return relay(request, env, now, fetcher);
+  if (pathname === "/v1/ours") return oursList(request, env, now);
+  if (pathname.startsWith("/v1/stats/")) return stats(request, env, pathname.slice("/v1/stats/".length), new URL(request.url).searchParams);
   if (pathname !== "/v1/events") return answer(404, { error: "not found" });
   if (request.method !== "POST") return answer(405, { error: "POST a batch of events" });
   if (!isJson(request)) return answer(415, { error: "send JSON" });
@@ -78,7 +88,10 @@ export async function handle(request, env, now = Date.now(), fetcher = (url, ini
   const hour = hourOf(now);
   const insert = env.TELEMETRY_DB.prepare(INSERT);
   try {
-    await env.TELEMETRY_DB.batch(events.map((e) => insert.bind(hour, ...COLUMNS.map((c) => e[c] ?? null))));
+    await env.TELEMETRY_DB.batch([
+      ...events.map((e) => insert.bind(hour, ...FIELDS_KEPT.map((f) => e[f] ?? null))),
+      env.TELEMETRY_DB.prepare(EXPIRE).bind(hour - KEEP_DAYS * 86400),
+    ]);
   } catch {
     return answer(503, { error: "not kept; the node drops it" });
   }
@@ -91,12 +104,24 @@ export async function handle(request, env, now = Date.now(), fetcher = (url, ini
 // is scrubbed again here (./report.js), whatever the node did. Reports of one problem (one fingerprint) share one
 // issue: the first opens it, later ones bump its count and add a comment that says only the count, at most once a
 // day per issue and at most COMMENTS_PER_DAY a day in all. A problem whose issue was closed opens a new one. D1 keeps
-// the fingerprint, its issue and its counts, and a count of reports per install per day under a hash of the install
-// id and the day; never a report's text, which lives only in the public issue.
+// the fingerprint, its issue and its counts, and a count of reports per signer per day under a hash of the signer
+// key and the day; never a report's text, which lives only in the public issue.
 //
-// The install id is the sender's own word, so the per-install limit only slows an honest node: the daily caps on new
-// issues and comments hold whatever ids are sent, and a rate limit by IP at Cloudflare's edge (README) slows one
-// sender, without the worker ever seeing the IP.
+// Only a node files: a report is signed by the node that sends it, with its own report key (Ed25519, kept by the node,
+// apart from its wallet so a report names no one), over "unbrowse/report\n" and the body's exact bytes. The key and the
+// signature ride in `x-unbrowse-key` and `x-unbrowse-signature` (hex). An unsigned or badly signed report is refused
+// (401) before anything is read or kept. The limits are per signer: what one key files a day, and how many new issues
+// of those, so one sender can't spend the day's issues or comments. A key costs nothing to make, so the daily caps
+// on new issues and comments still hold for everyone, and a rate limit by IP at Cloudflare's edge (README) slows one
+// sender without the worker ever seeing the IP. The install id is the sender's own word and limits nothing.
+//
+// While nodes from before signing are still out, REPORTS_ACCEPT_UNSIGNED=1 takes unsigned reports too: all of them
+// together under limits far below one signer's (UNSIGNED_PER_DAY, UNSIGNED_NEW_ISSUES_PER_DAY), each one logged as a
+// warning that says how to turn it off, since nothing about them says who sent them.
+
+/** Said in the worker's log for every unsigned report taken, so the switch isn't left on unseen. */
+export const UNSIGNED_WARNING =
+  "REPORTS_ACCEPT_UNSIGNED=1: took a report no node signed. Turn it off once nodes sign their reports: `npx wrangler secret delete REPORTS_ACCEPT_UNSIGNED` (or remove it from the dashboard's variables), then `npx wrangler deploy`.";
 
 const DAY_MS = 86_400_000;
 const REPO = "unbrowse-ai/unbrowse";
@@ -133,13 +158,32 @@ async function json(call) {
   return res.ok ? res.json().catch(() => null) : null;
 }
 
-/** The issue a fingerprint was filed under, found by its fingerprint in the body: for a claim whose issue may have
- *  been opened without its number being kept. `undefined` when GitHub couldn't be asked. */
+/** The relay's mark for a fingerprint's issue: an HMAC of the fingerprint under the relay's own GitHub token, so only
+ *  the relay can make it. The fingerprint is public (it is in every issue), and anyone can open an issue in the
+ *  repository; the mark is what says an issue is one the relay opened. 32 hex digits. */
+export async function issueMark(env, fp) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(String(env.GITHUB_TOKEN)), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`unbrowse/report-issue\n${fp}`));
+  return Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+}
+
+/** The issue a fingerprint was filed under, for a claim whose issue may have been opened without its number being
+ *  kept: only an issue the relay opened, one carrying its mark and its label, and of those the first, since a copy of
+ *  a public issue's body comes after it. Never an issue someone else opened with the fingerprint in its body.
+ *  `undefined` when GitHub couldn't be asked. */
 async function findIssue(env, fetcher, fp) {
-  const q = encodeURIComponent(`repo:${env.REPORTS_REPO || REPO} is:issue in:body ${fp}`);
+  const mark = await issueMark(env, fp);
+  const q = encodeURIComponent(`repo:${env.REPORTS_REPO || REPO} is:issue label:agent-report in:body ${mark}`);
   const found = await json(github(env, fetcher, `/search/issues?q=${q}`, undefined, { repoPath: false }));
   if (found === undefined || found === null) return undefined;
-  const issue = (found.items || []).find((i) => Number.isSafeInteger(i.number) && String(i.body || "").includes(fp));
+  const ours = (found.items || []).filter(
+    (i) =>
+      Number.isSafeInteger(i.number) &&
+      String(i.body || "").includes(`Relay mark \`${mark}\``) &&
+      String(i.body || "").includes(`Fingerprint \`${fp}\``) &&
+      (i.labels || []).some((l) => (typeof l === "string" ? l : l && l.name) === "agent-report"),
+  );
+  const issue = ours.sort((a, b) => a.number - b.number)[0];
   return issue ? { number: issue.number, html_url: issue.html_url } : null;
 }
 
@@ -152,11 +196,39 @@ async function write(stmt) {
   }
 }
 
+const SIGNED = new TextEncoder().encode("unbrowse/report\n");
+
+const unhex = (h) => Uint8Array.from(h.match(/../g) ?? [], (b) => parseInt(b, 16));
+
+/** The report key that signed `text`, in hex: `x-unbrowse-key` (32 bytes) and `x-unbrowse-signature` (64 bytes, over
+ *  "unbrowse/report\n" and the body), checked with Ed25519. Null when either is missing, malformed or doesn't verify. */
+export async function signerOf(request, text) {
+  const key = (request.headers.get("x-unbrowse-key") || "").toLowerCase();
+  const sig = (request.headers.get("x-unbrowse-signature") || "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(key) || !/^[0-9a-f]{128}$/.test(sig)) return null;
+  const body = new TextEncoder().encode(text);
+  const message = new Uint8Array(SIGNED.length + body.length);
+  message.set(SIGNED);
+  message.set(body, SIGNED.length);
+  try {
+    const k = await crypto.subtle.importKey("raw", unhex(key), { name: "Ed25519" }, false, ["verify"]);
+    return (await crypto.subtle.verify({ name: "Ed25519" }, k, unhex(sig), message)) ? key : null;
+  } catch {
+    return null;
+  }
+}
+
 async function relay(request, env, now, fetcher) {
   if (request.method !== "POST") return answer(405, { error: "POST a report" });
   if (!isJson(request)) return answer(415, { error: "send JSON" });
   const text = await readCapped(request, report.MAX_BODY_BYTES);
   if (text === null) return answer(413, { error: `at most ${report.MAX_BODY_BYTES} bytes a report` });
+  const signer = (await signerOf(request, text)) ?? (env.REPORTS_ACCEPT_UNSIGNED === "1" ? "unsigned" : null);
+  if (signer === null) return answer(401, { error: "a report is signed by the node that sends it (x-unbrowse-key, x-unbrowse-signature)" });
+  const unsigned = signer === "unsigned";
+  if (unsigned) console.warn(UNSIGNED_WARNING);
+  const perSigner = unsigned ? report.UNSIGNED_PER_DAY : report.PER_SIGNER_PER_DAY;
+  const issuesPerSigner = unsigned ? report.UNSIGNED_NEW_ISSUES_PER_DAY : report.NEW_ISSUES_PER_SIGNER_PER_DAY;
   let body;
   try {
     body = JSON.parse(text);
@@ -174,9 +246,9 @@ async function relay(request, env, now, fetcher) {
   try {
     // Yesterday's counts go (report_limits is indexed by day).
     await db.prepare("DELETE FROM report_limits WHERE day < ?").bind(day).run();
-    const mine = await db.prepare(BUMP).bind(await report.sha256hex(`${body.install_id}:${day}`), day).first();
-    if (mine.count > report.PER_INSTALL_PER_DAY) {
-      return answer(429, { error: `at most ${report.PER_INSTALL_PER_DAY} reports an install a day` });
+    const mine = await db.prepare(BUMP).bind(await report.sha256hex(`signer:${signer}:${day}`), day).first();
+    if (mine.count > perSigner) {
+      return answer(429, { error: unsigned ? `at most ${perSigner} unsigned reports a day, all of them together: sign reports (an updated node does)` : `at most ${perSigner} reports a node a day` });
     }
     let row = await db.prepare(CLAIM).bind(fp, r.kind, day, day).first();
 
@@ -194,9 +266,12 @@ async function relay(request, env, now, fetcher) {
 
     /** Opens the problem's issue (`previous`: the closed one it follows), within the day's cap. */
     const file = async (previous) => {
+      const own = await db.prepare(BUMP).bind(await report.sha256hex(`issues:${signer}:${day}`), day).first();
+      if (own.count > issuesPerSigner) return { capped: true };
       const filed = await db.prepare(BUMP).bind(`issues:${day}`, day).first();
       if (filed.count > report.NEW_ISSUES_PER_DAY) return { capped: true };
-      const res = await github(env, fetcher, "/issues", { title: report.title(r), body: report.issueBody(r, fp, previous), labels: ["agent-report", r.kind] }).catch(() => undefined);
+      const body = report.issueBody(r, fp, previous, await issueMark(env, fp));
+      const res = await github(env, fetcher, "/issues", { title: report.title(r), body, labels: ["agent-report", r.kind] }).catch(() => undefined);
       if (res === undefined) return { lost: true };
       const issue = res.ok ? await res.json().catch(() => null) : null;
       if (!issue || !Number.isSafeInteger(issue.number)) return {};
@@ -238,6 +313,86 @@ async function relay(request, env, now, fetcher) {
   } catch {
     return answer(503, { error: "not kept; the node tries later" });
   }
+}
+
+// ---- reading the counts ----
+//
+//   GET /v1/stats/<name>   Authorization: Bearer <ADMIN_TOKEN>   → 200 {"name": …, "rows": [...]}
+//   GET /v1/stats/install?id=<install id>   the one question that takes a value: bound, after its shape is checked
+//
+// Only the named questions in queries.sql, never SQL from the caller. With no ADMIN_TOKEN secret the door doesn't
+// exist (404), and a wrong token gets the same 404, so the worker never says whether it has one.
+
+/** Whether two strings are equal, in time that depends only on their lengths. */
+function same(a, b) {
+  const x = new TextEncoder().encode(a);
+  const y = new TextEncoder().encode(b);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+  return diff === 0;
+}
+
+async function stats(request, env, name, search = new URLSearchParams()) {
+  if (!admin(request, env)) return answer(404, { error: "not found" });
+  if (request.method !== "GET") return answer(405, { error: "GET a named question" });
+  const queries = namedQueries(env.QUERIES || "");
+  if (!name) return answer(200, { names: Object.keys(queries) });
+  if (!Object.hasOwn(queries, name)) return answer(404, { error: `no question named ${name}`, names: Object.keys(queries) });
+  const bound = bindings(name, search);
+  if (bound.error) return answer(400, { error: bound.error });
+  try {
+    const { results } = await env.TELEMETRY_DB.prepare(queries[name]).bind(...bound.values).all();
+    return answer(200, { name, rows: results });
+  } catch {
+    return answer(503, { error: "the store didn't answer" });
+  }
+}
+
+/** Whether the request carries the admin token; with no ADMIN_TOKEN secret, nothing does. */
+function admin(request, env) {
+  const token = env.ADMIN_TOKEN || "";
+  const given = (request.headers.get("authorization") || "").replace(/^Bearer /, "");
+  return token.length >= 16 && same(given, token);
+}
+
+// ---- our own installs (UNB-303) ----
+//
+//   POST   /v1/ours  {"kind": "install" | "version", "value": "…", "why": "…"}   Authorization: Bearer <ADMIN_TOKEN>
+//   DELETE /v1/ours  {"kind": …, "value": …}
+//
+// An install of ours (a team member's node, a test box) or a version never offered to anyone (a device test build):
+// the counts leave it out from then on, and `ours` shows what was left out. 404 without the token, as the stats door.
+
+const OURS_SHAPE = { install: (v) => /^[0-9a-f]{32}$/.test(v), version: (v) => isVersion(v) };
+/** A reason in plain words: no address, path or markup can be one. */
+const WHY = /^[A-Za-z0-9][A-Za-z0-9 .,'()-]{0,79}$/;
+const OURS_ADD = "INSERT INTO ours_list (kind, value, why, added_hour) VALUES (?, ?, ?, ?) ON CONFLICT (kind, value) DO UPDATE SET why = excluded.why";
+const OURS_REMOVE = "DELETE FROM ours_list WHERE kind = ? AND value = ?";
+
+async function oursList(request, env, now) {
+  if (!admin(request, env)) return answer(404, { error: "not found" });
+  if (request.method !== "POST" && request.method !== "DELETE") return answer(405, { error: "POST or DELETE one of ours" });
+  if (!isJson(request)) return answer(415, { error: "send JSON" });
+  const text = await readCapped(request, 1024);
+  if (text === null) return answer(413, { error: "at most 1024 bytes" });
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return answer(400, { error: "not JSON" });
+  }
+  const { kind, value, why } = body ?? {};
+  if (!Object.hasOwn(OURS_SHAPE, kind)) return answer(400, { error: "kind is install or version" });
+  if (typeof value !== "string" || !OURS_SHAPE[kind](value)) return answer(400, { error: `value is not an ${kind}` });
+  const add = request.method === "POST";
+  if (add && (typeof why !== "string" || !WHY.test(why.trim()))) return answer(400, { error: "why: up to 80 letters, digits, spaces and . , ' ( ) -" });
+  try {
+    const stmt = add ? env.TELEMETRY_DB.prepare(OURS_ADD).bind(kind, value, why.trim(), hourOf(now)) : env.TELEMETRY_DB.prepare(OURS_REMOVE).bind(kind, value);
+    await stmt.run();
+  } catch {
+    return answer(503, { error: "the store didn't answer" });
+  }
+  return answer(204);
 }
 
 export default {

@@ -1,20 +1,20 @@
 //! The money, on a local chain (PRD §3 Figure 3, US-003, US-004, US-009, US-010, US-017, US-026; spec §27).
 //!
 //! The node runs Anvil with its state kept in `~/.unbrowse/devnet`, deploys the test USDC and UNB tokens, a stand-in
-//! UNB/USDC pool seeded from the devnet's faucets, and the lean Settlement contract the first time, and signs every
-//! write with the owner's root key. A new devnet forks Arc
-//! testnet (`arc`), so the real USDC and ERC-8004 registries sit at their real addresses; it forks nothing when
-//! `UNBROWSE_DEVNET_FORK=none` or Arc testnet doesn't answer. Stock Anvil can't reproduce Arc's own rules (the base
-//! fee's 20 Gwei floor, the blocklist, its precompiles): its fork lets the base fee fall below the floor, so a devnet
-//! is cheaper than Arc, never dearer. The node never sets fees by hand; its estimates are twice the base fee Arc
-//! reports plus a tip, which clears the floor. Agents' payments are real
-//! running vouchers: each paid detail fetch adds a receipt line, the agent's key signs the voucher, and the node
-//! claims the passed lines from the contract, which splits each one 55% contributor, 30% the site's escrow, 5%
-//! platform, 5% the node that served the use and 5% bought and burned (spec §47.2). Of the contributor's 55%, 30% goes
-//! to the pool of the line's route while stake counts there, paid pro rata to the stake (spec §71, R6.25 to R6.27;
-//! `RouteStakes`), and the entry is paid the rest. Fees settle in USDC and the bond
-//! in UNB (spec §41); the two meet only in the pool Settlement names, where the withheld part of a claim buys the
-//! bond's UNB and, once an epoch, the burn buffer buys UNB to burn (`burnBatch`).
+//! UNB/USDC pool seeded from the devnet's faucets, and then, from one key with nothing sent between them, the domain
+//! proofs, the four route-coin contracts and the lean Settlement contract the first time, and signs every write with
+//! the owner's root key. A new devnet forks Arc testnet (`arc`), so the real USDC and ERC-8004 registries sit at their
+//! real addresses; it forks nothing when `UNBROWSE_DEVNET_FORK=none` or Arc testnet doesn't answer. Stock Anvil can't
+//! reproduce Arc's own rules (the base fee's 20 Gwei floor, the blocklist, its precompiles): its fork lets the base fee
+//! fall below the floor, so a devnet is cheaper than Arc, never dearer. The node never sets fees by hand; its
+//! estimates are twice the base fee Arc reports plus a tip, which clears the floor. Agents' payments are real running
+//! vouchers: each paid detail fetch adds a receipt line, the agent's key signs the voucher, and the node claims the
+//! passed lines from the contract, which splits each one 65% to the entry's route coin, 30% to the site's escrow and
+//! 5% bought and burned (R4.1, `coin.split`). The route's 65% goes to `CoinFetch`, which pays the coin's earlier staked,
+//! checked holders their part of the fixed supply in USDC and buys the coin with the rest for the payer, staked for it
+//! (`coin.fetch-pays`, `-buys`, `-stakes`; `chain::coins`). Fees settle in USDC and coins trade against UNB; the two
+//! meet only in the pool Settlement names, where the fetch buys UNB and, once an epoch, the burn buffer buys UNB to
+//! burn (`burnBatch`). There is no bond, no vesting and no fraud court (`bond.none`, `fraud.none`).
 //! Arc testnet is the same contracts at another RPC URL.
 //!
 //! A node can instead run on a live Arc network (`chain` in Settings, or `UNBROWSE_CHAIN`): then no Anvil is started,
@@ -23,7 +23,7 @@
 //! node never makes any.
 //!
 //! Devnet only: the faucet mints test UNB (on a live network only UNB's owner can), and "advance a day" moves the
-//! chain's clock so withdrawals and unbonding can be seen without waiting.
+//! chain's clock so withdrawals and exit delays can be seen without waiting.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -50,117 +50,13 @@ sol!(
     "contracts/LeanSettlement.json"
 );
 sol!(
-    #[sol(rpc)]
-    RouteStakes,
-    "contracts/RouteStakes.json"
-);
-sol!(
-    /// Where domains are proven, by DNSSEC or by HTTP witnesses (R4.14, R4.15), their escrow released and their site
-    /// policy kept (R4.17): deployed just before Settlement, which names it (`LeanSettlement.domains()`).
+    /// Where domains are proven by DNSSEC (R4.14), their escrow released and their site policy kept (R4.17):
+    /// deployed first, naming the Settlement deployed after the coin contracts (`LeanSettlement.domains()`).
     #[sol(rpc)]
     #[allow(clippy::too_many_arguments)]
     Domains,
     "contracts/Domains.json"
 );
-sol! {
-    /// What the node calls of the fraud court (`FraudCourt`, made by RouteStakes's own constructor, so its code is part
-    /// of RouteStakes's): committed proofs, the vote, `markBroken`, and checks that carry the entry's signed listing.
-    #[sol(rpc)]
-    #[allow(clippy::too_many_arguments)]
-    interface FraudCourt {
-        struct Listing {
-            string routeId;
-            string site;
-            string contentId;
-            string agentId;
-            uint64 version;
-            string supersedes;
-            bytes32 terms;
-        }
-        struct Voucher {
-            address payer;
-            address agent;
-            uint64 epoch;
-            uint256 cumulative;
-            uint64 lines;
-            uint64 passedLines;
-            bytes32 receiptsRoot;
-        }
-        struct Line {
-            uint256 index;
-            bytes32 entryId;
-            uint256 amount;
-            bool passed;
-            address[] holders;
-            uint256 bounty;
-        }
-        function check(
-            Voucher calldata v, bytes calldata agentSig, Line calldata l, bytes32[] calldata proof, address staker,
-            bytes calldata stakerSig, Listing calldata listing, bytes calldata listingSig, bytes calldata terms
-        ) external;
-        function listedPrice(bytes32 entryId, Listing calldata l, bytes calldata sig, bytes calldata terms) external view returns (uint256);
-        function priceOf(bytes calldata terms) external pure returns (uint256);
-        function commit(bytes32 c) external;
-        function reveal(Listing calldata a, bytes calldata sigA, Listing calldata b, bytes calldata sigB) external;
-        function markBroken(string calldata routeId, uint64 version) external;
-        function commitVote(bytes32 pair, bytes32 c, bytes32[] calldata routes) external;
-        function revealVote(bytes32 pair, bool accidental, bytes32 salt) external;
-        function close(bytes32 pair) external;
-        function commits(bytes32 c) external view returns (uint64 blockNumber, uint64 epoch);
-        function voteCommits(bytes32 pair, address juror) external view returns (bytes32);
-        function pairOf(bytes32 da, bytes32 db) external pure returns (bytes32);
-        function commitment(bytes32 key, address submitter, bytes32 evidence) external pure returns (bytes32);
-        function evidenceOf(bytes calldata sigA, bytes calldata sigB) external pure returns (bytes32);
-        function leakEvidenceOf(bytes calldata publicValues, bytes calldata proof) external pure returns (bytes32);
-        function payerDigest(address staker, address payer) external view returns (bytes32);
-        function pin(address wallet, bytes32 digest, bytes calldata sig) external;
-        function voteCommitment(bytes32 pair, bool accidental, bytes32 salt, address juror) external pure returns (bytes32);
-        function cases(bytes32 pair) external view returns (
-            address fraudster, uint32 proof, uint64 opened, bytes32 route, address reporter, uint64 since, uint128 share,
-            uint32 votes, uint32 accidental, bool decided, bool closed, bytes32 broken
-        );
-        function revealLeak(Listing calldata l, bytes calldata sig, bytes calldata publicValues, bytes calldata proof) external;
-        function leakOf(bytes32 digest) external pure returns (bytes32);
-        function verifier() external view returns (address);
-        function leakProgram() external view returns (bytes32);
-        event Leaked(
-            bytes32 indexed digest, bytes32 indexed entry, bytes32 indexed domainHash, address leaker, uint32 pattern,
-            uint32 version, address by, bool committed
-        );
-        event SkillCallsSite(bytes32 indexed digest, bytes32 indexed entry, address indexed author, address by, uint256 at);
-        event Revealed(bytes32 indexed pair, address indexed fraudster, bytes32 indexed route, address by, bool committed);
-    }
-}
-sol!(
-    /// SP1's mock verifier shape: takes only empty proofs. A devnet asked for it (`UNBROWSE_LEAK_VERIFIER=mock`, and
-    /// the node's own tests) deploys it, so a leak is proven by executing the leak program rather than proving it.
-    #[sol(rpc)]
-    SP1MockVerifier,
-    "contracts/SP1MockVerifier.json"
-);
-sol!(
-    /// SP1's Groth16 verifier (`fraud.proof_system`), as SP1 v6.10.0's circuit artifacts publish it.
-    #[sol(rpc)]
-    SP1VerifierGroth16,
-    "contracts/SP1VerifierGroth16.json"
-);
-
-/// The pinned leak program's verifying key (`unbrowse-leak-prover vkey`): the program, and so the detector version it
-/// runs (`fraud.detector`), that a leak proof must be a proof of. Rebuilt with the prover whenever the detector or the
-/// program changes, and checked against the prover's own answer in the prover's tests.
-pub const LEAK_PROGRAM: &str = include_str!("../../prover/program.vkey");
-
-/// Whether the operator asked for SP1's mock leak verifier (`UNBROWSE_LEAK_VERIFIER=mock`).
-fn leak_mock_asked() -> bool {
-    std::env::var("UNBROWSE_LEAK_VERIFIER").is_ok_and(|v| v.trim() == "mock")
-}
-
-/// Whether this devnet proves leaks with SP1's mock verifier rather than its Groth16 one: when asked, and in the node's
-/// own tests. Only a devnet's deploy reads it; a shared network's refuses the mock (`deploy::shared_leak_verifier`).
-fn leak_mock() -> bool {
-    cfg!(test) || leak_mock_asked()
-}
-
 sol!(
     #[sol(rpc)]
     UNB,
@@ -192,8 +88,7 @@ sol! {
 sol! {
     /// What the node calls of `Listings` (made by Settlement's own constructor, at `listings()`): the EIP-712 digest a
     /// listing's contributor signs; showing listings at their first claim (`showAndClaim`), which credits an entry to
-    /// the earliest listing of its content (R2.18); and where an entry's credited listing sits. The public note that a
-    /// node serves an entry (`holdRoute`) is on `RouteStakes`, for room in Settlement's creation code.
+    /// the earliest listing of its content (R2.18); and where an entry's credited listing sits.
     #[sol(rpc)]
     #[allow(clippy::too_many_arguments)]
     interface ListingsDigest {
@@ -250,83 +145,42 @@ sol! {
         function anchors() external view returns (bytes);
     }
 }
-sol! {
-    /// What the node reads of Settlement's free-failure cap (`FailureCap`, made by Settlement's own constructor,
-    /// at `failures()`): how many of a payer's failed lines a claim may charge now, and whether a payer's
-    /// next failure would be free (R4.21).
-    #[sol(rpc)]
-    interface FailureCap {
-        function chargeableFailures(address payer, address agent, uint64 epoch, uint64 lines, uint64 passedLines) external view returns (uint256);
-        function failFree(address payer, uint64 epoch) external view returns (bool);
-    }
-}
 
 /// The devnet's port; `UNBROWSE_DEVNET_PORT` moves it (tests run their own chain beside the app's).
 fn port() -> u16 {
     std::env::var("UNBROWSE_DEVNET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8546)
 }
-/// Spec values (§26, protocol/params.toml [claims]): a 24-hour epoch, and stake taken off a route cooling 30 epochs
-/// before it leaves the bond (it must outlast the 14-epoch vesting). The bond is stake on routes only, from zero, with
-/// no price (spec §85). `EPOCH` is what an epoch is meant to last, in seconds: the chain counts it in blocks
-/// (`Deployment::epoch_blocks`, R1.28), so a rule that says when something falls due counts blocks, and this only turns
-/// a count of blocks into a time to show or wait.
+/// Spec values (§26, protocol/params.toml [claims]): a 24-hour epoch. `EPOCH` is what an epoch is meant to last, in
+/// seconds: the chain counts it in blocks (`Deployment::epoch_blocks`, R1.28), so a rule that says when something
+/// falls due counts blocks, and this only turns a count of blocks into a time to show or wait. Claims are paid whole:
+/// there is no vesting and no bond (`bond.none`).
 pub const EPOCH: u64 = 86_400;
 /// A devnet's epoch, in blocks. Anvil mines a block per write, so it takes more writes than a test makes to cross one
 /// by chance, and few enough that `advance_day` mines it in a moment and Anvil's saved state stays small.
 pub(crate) const DEVNET_EPOCH_BLOCKS: u64 = 14_400;
-const UNBOND: u64 = 30;
-/// `claims.vest`: a claim vests this many epochs after it is made, and a fraud commitment not revealed within it is void
-/// (R6.14, R6.16).
-pub const VEST_EPOCHS: u64 = 14;
-/// The values the papers leave OPEN (owner) that the contracts take at deployment (R10.11): `fraud.juror_stake` (R6.34),
-/// in whole UNB; `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6), in whole USDC; and
-/// `domain.minority_loss` (spec §87), a share of an answer deposit. None has a default: `chain deploy` takes each from
-/// the owner (`--juror-stake`, `--domain-deposit`, `--witness-fee`, `--minority-loss`), and the contracts refuse zero.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OpenValues {
-    pub juror_stake: f64,
-    pub domain_deposit: f64,
-    pub witness_fee: f64,
-    pub minority_loss: f64,
-}
+/// The values the papers leave OPEN (owner) that the contracts take at deployment (R10.11): none any more. The domain
+/// witnesses' deposit, fee and minority loss went with the witnesses (owner, 11 November 2026), and the juror stake
+/// with the fraud court, so `chain deploy` asks for none.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OpenValues {}
 
 impl OpenValues {
-    /// The values as the constructors take them: UNB and USDC (of `usdc_decimals`) in smallest units, the share in
-    /// basis points. Each must be above zero, the share at most 1 in whole basis points, and five fees at most the
-    /// deposit, as the contracts check, so a deploy is refused before anything is sent.
-    pub(crate) fn units(&self, usdc_decimals: u8) -> Result<(U256, U256, U256, U256), String> {
-        let unb = amounts::units(self.juror_stake, UNB_DECIMALS, Round::Down);
-        let deposit = amounts::units(self.domain_deposit, usdc_decimals, Round::Down);
-        let fee = amounts::units(self.witness_fee, usdc_decimals, Round::Down);
-        let bps = self.minority_loss * 10_000.0;
-        if unb.is_zero() {
-            return Err("--juror-stake (fraud.juror_stake) must be some UNB above zero".into());
-        }
-        if deposit.is_zero() || fee.is_zero() {
-            return Err("--domain-deposit and --witness-fee (domain.deposit, domain.witness_fee) must each be some USDC above zero".into());
-        }
-        if fee.saturating_mul(U256::from(5u8)) > deposit {
-            return Err("--domain-deposit must cover the five witnesses' fees (5 × --witness-fee)".into());
-        }
-        if !((1.0..=10_000.0).contains(&bps) && bps.fract() == 0.0) {
-            return Err("--minority-loss (domain.minority_loss) is a share above 0 and at most 1, in whole basis points (0.0001)".into());
-        }
-        Ok((unb, deposit, fee, U256::from(bps as u64)))
+    /// Nothing to check: there is no open value left.
+    pub(crate) fn units(&self) -> Result<(), String> {
+        Ok(())
     }
 }
 
-/// The devnet's own stand-ins for the open values: the node's private test chain needs some to deploy itself, and these
-/// are never a live network's (`chain deploy` takes the owner's). Not protocol values.
-pub(crate) const DEVNET_OPEN: OpenValues = OpenValues { juror_stake: 1_000.0, domain_deposit: 100.0, witness_fee: 1.0, minority_loss: 0.25 };
+/// The devnet's stand-in for the open values: there are none.
+pub(crate) const DEVNET_OPEN: OpenValues = OpenValues {};
 /// How many epochs after a domain's wallet is proven its escrow is released to it (`escrow.wait`), unless the deploy
-/// names another (`escrow_wait`), and an HTTP binding's challenge window (R4.14, R4.15); two weeks, as long as a claim vests, gives a
+/// names another (`escrow_wait`) (R4.14); two weeks gives a
 /// domain's real owner time to notice a hijacked record and prove a newer one before any USDC moves.
 pub const ESCROW_WAIT: u64 = 14;
 
 /// The escrow wait a deploy gives Settlement (R4.14, `escrow.wait`): what the network's file names
 /// (`escrow_wait`), else `UNBROWSE_ESCROW_WAIT`, else `ESCROW_WAIT`. It is a constructor argument, fixed for the
-/// deployment's life, so choosing another means a new deployment. It is also how long an HTTP binding's shares are
-/// held before they are paid (R4.15).
+/// deployment's life, so choosing another means a new deployment.
 pub fn escrow_wait(file: Option<u64>) -> Result<u64, String> {
     let w = match file {
         Some(w) => w,
@@ -363,27 +217,33 @@ pub(crate) fn dir() -> PathBuf {
 /// by nonce and hash, whatever contract the write was for. Named this way round so that state added later starts out
 /// the deployment's, where a stale reading can't act on the new contracts.
 fn outlasts_a_deployment(name: &str) -> bool {
-    matches!(name, "deployer.key" | "mark.key" | "deployment.json" | "network.json" | "state.json" | "sending.json") || name.starts_with("before-")
+    // The locks too: a lock moved aside while held is no lock, since the next process to ask makes a new file in its
+    // place and takes that.
+    matches!(name, "root.key" | "deployer.key" | "mark.key" | "deployment.json" | "network.json" | "state.json" | "sending.json") || name.starts_with("before-") || name.ends_with(".lock")
 }
 
 /// Makes `d` the deployment `dir()` holds the state of, recording it in `deployment.json`, on the devnet and on a live
-/// network alike. A deployment restarts the chain's counts: bounty ids, witness rounds and the epochs of a line all
-/// start over under the same names, and a record of the last one would be read as this one's. So state from another
-/// deployment goes to `before-<settlement>-<time>/`, kept for the owner and read by nothing. `fresh` is for a deployment
-/// just made: a devnet whose chain was wiped deploys at the same addresses, so only the deploying says it is new.
+/// network alike. A deployment restarts the chain's counts: bounty ids and the epochs of a line all
+/// start over under the same names, and a record of the last one would be read as this one's: a receipt line already
+/// paid by the last Settlement, signed again into this one's voucher, would be paid again. So state from another
+/// deployment goes to `before-<settlement>-<time>/`, kept for the owner and read by nothing. A folder with no record
+/// can't say whose its state is, so it is another deployment's too. `fresh` is for a deployment just made: a devnet
+/// whose chain was wiped deploys at the same addresses, so only the deploying says it is new.
 fn own_folder(d: &Deployment, fresh: bool) -> Result<(), String> {
     let record = dir().join("deployment.json");
     let kept: Option<Deployment> = store::read_json_opt(&record, &unbrowse_files::DEPLOYMENT);
-    if let Some(old) = kept.filter(|k| fresh || k.settlement != d.settlement) {
-        set_aside(old.settlement)?;
+    match kept {
+        Some(old) if !fresh && old.settlement == d.settlement => {}
+        Some(old) => set_aside(&format!("{:#x}", old.settlement))?,
+        None => set_aside("unrecorded")?,
     }
     store::write_json(&record, &unbrowse_files::DEPLOYMENT, d)
 }
 
-/// Moves what `dir()` holds of the deployment at `settlement` out of the way. Stops at the first file that won't move,
+/// Moves what `dir()` holds of the deployment `whose` names out of the way. Stops at the first file that won't move,
 /// and `own_folder` then records nothing, so the next start finishes the job.
-fn set_aside(settlement: Address) -> Result<(), String> {
-    let to = dir().join(format!("before-{settlement:#x}-{}", store::now()));
+fn set_aside(whose: &str) -> Result<(), String> {
+    let to = dir().join(format!("before-{whose}-{}", store::now()));
     let e = |e: std::io::Error| format!("couldn't set aside the last deployment's files: {e}");
     let mut moved = 0;
     for f in std::fs::read_dir(dir()).map_err(e)?.flatten() {
@@ -404,7 +264,7 @@ fn set_aside(settlement: Address) -> Result<(), String> {
             ms: None,
             unb: None,
             tx: None,
-            note: Some(format!("What this node kept of the last one, at {settlement:#x}, is in {}", to.display())),
+            note: Some(format!("What this node kept of the last one ({whose}) is in {}", to.display())),
         });
     }
     Ok(())
@@ -434,14 +294,68 @@ pub fn names() -> Vec<&'static str> {
     std::iter::once(DEVNET).chain(arc::NETWORKS.iter().map(|n| n.name)).collect()
 }
 
-/// The chain this node runs on: `UNBROWSE_CHAIN` when set, else the `chain` setting; on a live network, its RPC from
-/// the table unless `UNBROWSE_RPC` names another. Read once, when the chain starts.
-pub fn chosen() -> Result<Mode, String> {
-    let env = |k: &str| std::env::var(k).ok();
-    choose(env("UNBROWSE_CHAIN").as_deref(), &store::load_settings().chain, env("UNBROWSE_RPC").as_deref())
+/// The live network to offer a node whose owner never picked a chain (`chain_chosen`): this build's default, when the
+/// node is on another live network, the one an older build started it on (UNB-99: every node a testnet release set up,
+/// once the release moves to Arc mainnet). None when the owner picked, the two are one network, either is the devnet,
+/// or `saved` names no network this build knows.
+pub(crate) fn build_moved(saved: &str, chosen: bool, build: &str) -> Option<&'static str> {
+    let live = |n: &str| arc::NETWORKS.iter().map(|net| net.name).find(|name| *name == n);
+    if chosen || saved == build {
+        return None;
+    }
+    live(saved)?;
+    live(build)
 }
 
-fn choose(env: Option<&str>, setting: &str, rpc: Option<&str>) -> Result<Mode, String> {
+/// The owner's pick of a chain, as `unbrowse-node chain <name>` and a yes to a move make it: kept with `chain_chosen`,
+/// so no release offers to move it.
+pub fn pick(name: &str) -> Result<(), String> {
+    let _held = store::settings_held();
+    let mut s = store::load_settings();
+    s.chain = name.into();
+    s.chain_chosen = true;
+    store::save_settings(&s)
+}
+
+/// Offers the owner `build`'s network when [`build_moved`] says to: moving is moving where the node pays, with that
+/// chain's money (`store::SPENDING`), so it moves only on the owner's yes in the dialog. The line to log, and whether it
+/// moved: the node then restarts to run there. A no, or no dialog, moves nothing and names the command that does.
+pub async fn offer_chain(build: &str, keys: Option<&(dyn unbrowse_core::KeyStore + Send + Sync)>) -> Option<(String, bool)> {
+    let s = store::load_settings();
+    let to = build_moved(&s.chain, s.chain_chosen, build)?;
+    let from = s.chain;
+    let question = format!(
+        "Unbrowse's network is on {to} now, and this node is still on {from}. Move it to {to}? There it pays network fees and paid calls in real USDC, once its wallet holds some. The node restarts to move. No keeps it on {from}."
+    );
+    if crate::owner_dialog::ask(keys, question).await.is_err() {
+        return Some((format!("chain: this node is on {from}, and Unbrowse's network is on {to}: `unbrowse-node chain {to}` moves it"), false));
+    }
+    match pick(to) {
+        Ok(()) => Some((format!("chain: moved to {to} on the owner's yes; `unbrowse-node chain {from}` goes back"), true)),
+        Err(e) => Some((format!("chain: the owner said yes to {to}, and the setting couldn't be written ({e}): `unbrowse-node chain {to}` moves it"), false)),
+    }
+}
+
+/// [`offer_chain`] as the node starts: never while `UNBROWSE_CHAIN` (`env`) names the chain, since the setting isn't
+/// what runs then. Logs what it did; true when the node moved and must restart to run there.
+pub async fn offer_on_start(build: &str, env: Option<String>, keys: Option<&(dyn unbrowse_core::KeyStore + Send + Sync)>) -> bool {
+    if env.is_some_and(|c| !c.trim().is_empty()) {
+        return false;
+    }
+    let Some((said, moved)) = offer_chain(build, keys).await else { return false };
+    eprintln!("{said}");
+    moved
+}
+
+/// The chain this node runs on: `UNBROWSE_CHAIN` when set, else the `chain` setting; on a live network, the RPC
+/// `UNBROWSE_RPC` names, else Unbrowse's gateway while the node holds a pass it hasn't refused (`gateway::url_for`),
+/// else the network's public RPC from the table. Read once, when the chain starts.
+pub fn chosen() -> Result<Mode, String> {
+    let env = |k: &str| std::env::var(k).ok();
+    choose(env("UNBROWSE_CHAIN").as_deref(), &store::load_settings().chain, env("UNBROWSE_RPC").as_deref(), crate::gateway::url_for)
+}
+
+fn choose(env: Option<&str>, setting: &str, rpc: Option<&str>, gateway: impl Fn(&str) -> Option<String>) -> Result<Mode, String> {
     fn given(v: Option<&str>) -> Option<&str> {
         v.map(str::trim).filter(|v| !v.is_empty())
     }
@@ -450,7 +364,8 @@ fn choose(env: Option<&str>, setting: &str, rpc: Option<&str>) -> Result<Mode, S
         return Ok(Mode::Devnet);
     }
     let net = arc::by_name(name).ok_or_else(|| format!("there's no chain named {name}: it is one of {}", names().join(", ")))?;
-    let rpc = given(rpc).unwrap_or(net.rpc);
+    let through = gateway(net.name);
+    let rpc = given(rpc).or(through.as_deref()).unwrap_or(net.rpc);
     let rpc = rpc.parse().map_err(|e| format!("the RPC {rpc} isn't a URL: {e}"))?;
     Ok(Mode::Live(Live { net, rpc }))
 }
@@ -466,6 +381,19 @@ fn set_live(l: Option<Live>) {
     *LIVE.writing() = l;
 }
 
+/// The chain ID of the devnet this process started and proved its own (its mark, `devnet_mark`), as it said it then.
+static DEVNET_CHAIN: RwLock<Option<u64>> = RwLock::new(None);
+
+/// The chain ID every transaction and typed signature the node makes names (`rpc::signing_chain`): the live network's
+/// own, from the build's table, or the devnet's as it answered when the node proved it its own. Never what an RPC says
+/// later.
+pub fn signing_chain_id() -> Option<u64> {
+    match live() {
+        Some(l) => Some(l.net.chain_id),
+        None => *DEVNET_CHAIN.reading(),
+    }
+}
+
 /// Back to the devnet, for a test that started a live chain.
 #[cfg(test)]
 pub fn forget_live() {
@@ -476,11 +404,46 @@ pub fn forget_live() {
 /// signed on the wrong chain would pay there.
 async fn check_rpc(l: &Live) -> Result<(), String> {
     let p = ProviderBuilder::new().connect_http(l.rpc.clone());
+    let at = crate::gateway::shown(l.rpc.as_str());
     match tokio::time::timeout(Duration::from_secs(10), p.get_chain_id()).await {
         Ok(Ok(id)) if id == l.net.chain_id => Ok(()),
-        Ok(Ok(id)) => Err(format!("the RPC at {} is chain {id}, not {} ({})", l.rpc, l.net.name, l.net.chain_id)),
-        Ok(Err(e)) => Err(format!("{} doesn't answer at {}: {e}", l.net.name, l.rpc)),
-        Err(_) => Err(format!("{} didn't answer at {} within 10 seconds", l.net.name, l.rpc)),
+        Ok(Ok(id)) => Err(format!("the RPC at {at} is chain {id}, not {} ({})", l.net.name, l.net.chain_id)),
+        Ok(Err(e)) => Err(format!("{} doesn't answer at {at}: {}", l.net.name, crate::gateway::scrub(&e.to_string()))),
+        Err(_) => Err(format!("{} didn't answer at {at} within 10 seconds", l.net.name)),
+    }
+}
+
+/// `check_rpc` for the RPC the node chose. When that is Unbrowse's gateway and it fails, the node goes on with the
+/// network's public RPC: for good when the gateway refused this node (not a member; the owner is told once), for this
+/// start when it didn't answer (down, or its name doesn't resolve), so a renewed pass can take the gateway again. The
+/// live network it ends on.
+async fn check_or_public(l: Live) -> Result<Live, String> {
+    let through = crate::gateway::is_gateway(l.rpc.as_str());
+    check_or_public_from(l, through).await
+}
+
+async fn check_or_public_from(l: Live, through_gateway: bool) -> Result<Live, String> {
+    let e = match check_rpc(&l).await {
+        Ok(()) => return Ok(l),
+        Err(e) if through_gateway => e,
+        Err(e) => return Err(e),
+    };
+    let refused = crate::gateway::refusal(&e);
+    if refused {
+        crate::gateway::refuse(&e);
+        store::tell_once(&dir().join("gateway-refused"), &crate::gateway::refused_note(&e));
+    }
+    let public = Live { net: l.net, rpc: l.net.rpc.parse().map_err(|e| format!("the RPC {} isn't a URL: {e}", l.net.rpc))? };
+    set_live(Some(public.clone()));
+    match check_rpc(&public).await {
+        Ok(()) => {
+            if !refused {
+                eprintln!("chain: Unbrowse's RPC didn't answer ({e}): the node reads {}'s public RPC until its pass is renewed", l.net.name);
+            }
+            Ok(public)
+        }
+        Err(p) if refused => Err(p),
+        Err(p) => Err(format!("{e}; and the public RPC: {p}")),
     }
 }
 
@@ -506,22 +469,22 @@ pub struct Deployment {
     /// deployment made before it existed.
     #[serde(default)]
     pub dnssec: Address,
-    /// Where domains are proven and their escrow released (`LeanSettlement.domains()`, R4.14, R4.15); zero in a
+    /// Where domains are proven and their escrow released (`LeanSettlement.domains()`, R4.14); zero in a
     /// deployment made before it existed.
     #[serde(default)]
     pub domains: Address,
-    /// The epochs a proven domain waits before its escrow is released, and an HTTP binding's challenge window
-    /// (`Domains.escrowWait()`).
+    /// The epochs a proven domain waits before its escrow is released (`Domains.escrowWait()`).
     #[serde(default)]
     pub escrow_wait: u64,
     /// One epoch, in this chain's blocks (`LeanSettlement.epochBlocks()`, R1.28): the unit of every rule that says when
     /// something falls due. A live network's is the chain's word, read when the deployment is checked (`usable`).
     #[serde(default)]
     pub epoch_blocks: u64,
-    /// The bounties Settlement names (`LeanSettlement.bounties()`, spec §80, §84): every deployment made since bounties
-    /// ship by default (R8.11, 4 November 2026) has them. None in a deployment made before, or a file that names none.
+    /// The route-coin contracts Settlement pays the route share to and the node trades, stakes and posts bounties
+    /// through (`chain::coins`): the object `script/DeployCoins.s.sol` prints, kept under `coins`. Zero addresses in a
+    /// deployment made before route coins: such a deployment is not one this node runs on.
     #[serde(default)]
-    pub bounties: Option<Address>,
+    pub coins: Coins,
     pub chain_id: u64,
     pub block: u64,
     /// The contracts' code this deployment was made from: when the node's contracts change, the devnet gets new ones.
@@ -542,7 +505,7 @@ impl Default for Deployment {
             domains: Address::ZERO,
             escrow_wait: 0,
             epoch_blocks: 0,
-            bounties: None,
+            coins: Coins::default(),
             chain_id: 0,
             block: 0,
             code: String::new(),
@@ -572,22 +535,77 @@ impl Deployment {
     }
 }
 
+/// The route-coin contracts of a deployment, as `script/DeployCoins.s.sol` prints them (`unbrowse-settlement/script/
+/// README-coins.md`): the factory and curves (`RouteCoins`) with the implementation every coin is a clone of, the
+/// stakes, the fetch Settlement pays the route share to, and the bounties.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Coins {
+    #[serde(default)]
+    pub route_coins: Address,
+    #[serde(default)]
+    pub route_coin_implementation: Address,
+    #[serde(default)]
+    pub coin_stakes: Address,
+    #[serde(default)]
+    pub coin_fetch: Address,
+    #[serde(default)]
+    pub coin_bounties: Address,
+    /// What the deploy script prints beside the addresses: the chain and the head it ran against. Read and kept, never
+    /// trusted: the deployment's own `chain_id` and `block` are the ones the node holds it to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<u64>,
+}
+
+impl Coins {
+    /// Whether every coin contract a node trades, stakes and posts through is named.
+    pub fn named(&self) -> bool {
+        [self.route_coins, self.route_coin_implementation, self.coin_stakes, self.coin_fetch, self.coin_bounties].iter().all(|a| *a != Address::ZERO)
+    }
+}
+
 /// What the node's contracts are, by their creation code.
 fn code_hash() -> String {
     let mut all = LeanSettlement::BYTECODE.to_vec();
-    all.extend_from_slice(&RouteStakes::BYTECODE);
-    all.extend_from_slice(&Domains::BYTECODE);
-    all.extend_from_slice(&SP1MockVerifier::BYTECODE);
-    all.extend_from_slice(&SP1VerifierGroth16::BYTECODE);
-    all.extend_from_slice(LEAK_PROGRAM.trim().as_bytes());
-    all.extend_from_slice(&UNB::BYTECODE);
-    all.extend_from_slice(&USDC::BYTECODE);
-    all.extend_from_slice(&UnbPool::BYTECODE);
-    // Every contract a deployment makes: `deploy_as` deploys Bounties with every Settlement, and V4UnbPool where a v4
-    // pool backs it, so a change to either is a new devnet too.
-    all.extend_from_slice(&Bounties::BYTECODE);
-    all.extend_from_slice(&V4UnbPool::BYTECODE);
+    // Every contract a deployment makes: `deploy_as` deploys Domains and the coin set with every Settlement, and
+    // V4UnbPool where a v4 pool backs it, so a change to any is a new devnet too.
+    for code in [
+        &Domains::BYTECODE,
+        &UNB::BYTECODE,
+        &USDC::BYTECODE,
+        &UnbPool::BYTECODE,
+        &V4UnbPool::BYTECODE,
+        &RouteCoins::BYTECODE,
+        &CoinStakes::BYTECODE,
+        &CoinFetch::BYTECODE,
+        &CoinBounties::BYTECODE,
+    ] {
+        all.extend_from_slice(code);
+    }
     format!("{:#x}", keccak256(&all))
+}
+
+/// Addresses a deployment fixed when it was made (its listings), by Settlement and name: read once a
+/// run, since nothing changes them, rather than on every pass that needs them.
+static FIXED: std::sync::Mutex<Vec<(Address, &'static str, Address)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn fixed(settlement: Address, name: &'static str) -> Option<Address> {
+    FIXED.locked().iter().find(|(s, n, _)| *s == settlement && *n == name).map(|(_, _, a)| *a)
+}
+
+/// Records `at` as the deployment's `name`, over anything kept before: what the deployment check verified is the word.
+pub(crate) fn pin_fixed(settlement: Address, name: &'static str, at: Address) {
+    let mut all = FIXED.locked();
+    all.retain(|(s, n, _)| !(*s == settlement && *n == name));
+    all.push((settlement, name, at));
+}
+
+pub(crate) fn keep_fixed(settlement: Address, name: &'static str, at: Address) {
+    let mut all = FIXED.locked();
+    if !all.iter().any(|(s, n, _)| *s == settlement && *n == name) {
+        all.push((settlement, name, at));
+    }
 }
 
 pub struct Chain {
@@ -724,6 +742,52 @@ pub(crate) fn agent_signer(keys: &(dyn KeyStore + Sync), index: u32) -> Result<P
 }
 
 /// The RPC every provider uses: the live network's, or the devnet's on loopback.
+/// What a node on a live network with no deployment recorded says, wherever a chain write or read is refused: this
+/// build runs only on the route-coin contracts (`decide.old-testnet-dropped`: the deployment from before them is no
+/// longer read), so until they are deployed there it sends nothing there, and runs its identity and nothing else.
+pub fn not_deployed(network: &str) -> String {
+    format!(
+        "{network} has no route-coin contracts yet: this build runs only on them (the deployment from before route coins is no longer used), so the node sends no transaction on {network} until they are deployed and recorded in its network file (`unbrowse-node chain deploy`)"
+    )
+}
+
+/// Back onto Unbrowse's gateway at `url`, for a node that fell to the public RPC because the gateway refused it or
+/// didn't answer: the live network to read from now on when the gateway answers there as that network (its owner
+/// signed in since), `None` when the node is on the gateway already or the gateway still doesn't take it.
+async fn retaken(l: &Live, url: &str) -> Option<Live> {
+    if crate::gateway::is_gateway(l.rpc.as_str()) {
+        return None;
+    }
+    let back = Live { net: l.net, rpc: url.parse().ok()? };
+    check_rpc(&back).await.ok().map(|()| back)
+}
+
+/// `retaken` for the live network: true when the node reads through the gateway again from now on.
+pub async fn retake(url: &str) -> bool {
+    let Some(l) = live() else { return false };
+    match retaken(&l, url).await {
+        Some(back) => {
+            set_live(Some(back));
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whether the live network is read through Unbrowse's gateway.
+pub fn on_gateway() -> bool {
+    live().is_some_and(|l| crate::gateway::is_gateway(l.rpc.as_str()))
+}
+
+/// Points the live network's reads at `url` from now on (the gateway's, with a renewed pass): every provider made after
+/// this reads there.
+pub fn use_rpc(url: &str) {
+    if let (Some(mut l), Ok(rpc)) = (live(), url.parse()) {
+        l.rpc = rpc;
+        set_live(Some(l));
+    }
+}
+
 pub(crate) fn url() -> reqwest_url::Url {
     match live() {
         Some(l) => l.rpc,
@@ -752,8 +816,15 @@ impl Chain {
         // Named before the RPC is asked: a node waiting on its network's RPC is still on that network, so `dir` and `url`
         // must never answer with the devnet's folder and port meanwhile, however long the wait.
         set_live(Some(l.clone()));
-        check_rpc(&l).await?;
+        // One process signs from a chain's folder: a second, reading the same nonces, kept writes and gas count, would
+        // sign beside it.
+        store::hold_for_process(&dir())?;
+        let l = check_or_public(l).await?;
         let file = network_file(l.net)?;
+        // Told once at the start, not only when a write is held back: what one RPC alone holds back.
+        if let (state @ ("missing" | "misnamed"), Some(held)) = crate::rpc::second_rpc_state() {
+            store::tell_once(&dir().join("no-second-rpc"), &format!("Second RPC {state}: {held}"));
+        }
         *self.live.locked() = Some(l.clone());
         *self.registry_from.locked() = file.registry_from;
         Ok(self.settle(&l, &file).await.ok())
@@ -764,13 +835,14 @@ impl Chain {
         let p = ProviderBuilder::new().connect_http(l.rpc.clone());
         let found = match &file.deployment {
             Some(d) => usable(&p, l.net, d, file.epoch_blocks).await,
-            None => Err(Missing::Absent(format!("Settlement isn't deployed on {} yet", l.net.name))),
+            None => Err(Missing::Absent(not_deployed(l.net.name))),
         };
         // A folder still holding another deployment's state is no state to run on: Settlement waits until it is moved.
         let found = found.and_then(|d| own_folder(&d, false).map(|()| d).map_err(Missing::Absent));
         match &found {
             Ok(d) => {
                 *self.unavailable.locked() = None;
+                set_line_decimals(d.usdc_decimals);
                 *self.deployment.locked() = Some(d.clone());
             }
             Err(why) => *self.unavailable.locked() = Some(why.why().to_string()),
@@ -796,6 +868,7 @@ impl Chain {
     async fn start_devnet(&self) -> Result<Deployment, String> {
         set_live(None);
         std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+        store::hold_for_process(&dir())?;
         let probe = ProviderBuilder::new().connect_http(url());
         let mut started = false;
         if probe.get_chain_id().await.is_err() {
@@ -845,22 +918,26 @@ impl Chain {
                 port()
             ));
         }
+        // The devnet is proven this node's own: the chain it says it is now is the one every write names from here on.
+        *DEVNET_CHAIN.writing() = Some(probe.get_chain_id().await.map_err(|e| e.to_string())?);
         let saved: Option<Deployment> = store::read_json_opt(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT);
         if let Some(d) = saved {
             let code = probe.get_code_at(d.settlement).await.map_err(|e| e.to_string())?;
-            if !code.is_empty() && d.code == code_hash() {
+            // A record made on another chain is no deployment of this one: its domains would name that chain.
+            if !code.is_empty() && d.code == code_hash() && Some(d.chain_id) == *DEVNET_CHAIN.reading() {
+                set_line_decimals(d.usdc_decimals);
                 *self.deployment.locked() = Some(d.clone());
                 return Ok(d);
             }
         }
-        let verifier = if leak_mock() { LeakVerifier::Mock } else { LeakVerifier::Groth16 };
         // A new Anvil is at block 0, in epoch 0, which the contracts read as "never" in places: a chain they run on is
         // always past its first epoch (Arc is hundreds in), so a devnet starts past it too.
         if probe.get_block_number().await.map_err(|e| e.to_string())? < DEVNET_EPOCH_BLOCKS {
             mine_epochs(&probe, DEVNET_EPOCH_BLOCKS, 1).await?;
         }
-        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, DEVNET_EPOCH_BLOCKS, &DEVNET_OPEN, verifier, Progress::default(), &|_: &Progress| Ok(())).await?;
+        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, DEVNET_EPOCH_BLOCKS, &DEVNET_OPEN, Progress::default(), &|_: &Progress| Ok(())).await?;
         own_folder(&d, true)?;
+        set_line_decimals(d.usdc_decimals);
         *self.deployment.locked() = Some(d.clone());
         Ok(d)
     }
@@ -920,11 +997,9 @@ mod network;
 mod conform;
 mod amounts;
 mod deploy;
-mod gas;
+pub(crate) mod gas;
 mod wallet;
-mod stake;
-mod court;
-mod cases;
+pub mod coins;
 mod claims;
 mod listing;
 mod grants;
@@ -937,11 +1012,7 @@ pub use amounts::*;
 pub use deploy::*;
 pub use gas::*;
 pub use wallet::*;
-pub use stake::*;
-pub use court::*;
-pub use cases::cases_pass;
-#[cfg(test)]
-pub use cases::CaseBook;
+pub use coins::{CoinBounties, CoinFetch, CoinStakes, RouteCoins};
 pub use claims::*;
 pub use listing::*;
 pub use grants::*;

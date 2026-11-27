@@ -260,9 +260,80 @@ class EvidenceTests(unittest.TestCase):
         read = read_answer({"response": {"body": {"hits": {"hits": [{"fields": {"title": "Jazz at noon"}}, {"fields": {"title": "Jazz age"}}]}}}})
         self.assertEqual((read["kind"], read["lines"]), ("records", ["Jazz at noon", "Jazz age"]))
 
+    def test_a_record_wrapped_in_a_list_of_its_own_is_named_by_what_it_wraps(self):
+        games = lambda word: {"searchResults": [{"contents": [{"universeId": 100 + n, "name": f"{word} game {n}"}], "topicId": "Invalid"} for n in range(6)]}
+        read = read_answer(games("Tycoon"))
+        self.assertEqual((read["count"], read["lines"][:2]), (6, ["Tycoon game 0", "Tycoon game 1"]))
+        answers = {"first": ("tycoon", read), "other": ("obby", read_answer(games("Obby")))}
+        self.assertEqual(judge_check("first", "tycoon", read, compare(answers)["first"], True), ("pass", None))
+
+    def test_a_list_every_record_holds_one_of_is_its_part_and_the_record_says_it(self):
+        tags = lambda *names: [{"name": n, "search_term": n.lower()} for n in names]
+        filler = ("Aqua", "Blue", "Calm", "Coast", "Deep", "Flow", "Wide")
+        photos = [{"attributes": {"title": f"Waves in motion {n}", "tags": tags(*filler[: 4 + n % 3], "Ocean")}} for n in range(4)]
+        read = read_answer({"data": photos})
+        self.assertEqual(read["count"], 4, "the photos, not one photo's longer list of tags")
+        self.assertTrue(all(mentions(line, "ocean") for line in read["lines"]), "a photo tagged with the value is a photo of it")
+        self.assertTrue(read["lines"][0].startswith("Waves in motion 0"), "its own name first")
+
+    def test_a_list_that_holds_most_of_what_its_like_hold_stands_on_its_own(self):
+        products = [{"title": f"Steel kettle {n}"} for n in range(20)]
+        zones = [{"name": "Results", "items": products}, {"name": "Sponsored", "items": [{"title": "Glass teapot"}]}, {"name": "Related", "items": []}]
+        self.assertEqual(read_answer({"zones": zones})["count"], 20)
+
     def test_a_door_needs_its_words(self):
         self.assertIsNone(door_in("How to fix a kettle"))
         self.assertEqual(door_in("Please log in to see this"), ("requires_account", "login_wall"))
+
+
+class KeptWalkTests(unittest.TestCase):
+    """A run's walks, kept as cases the learner reads again with no site asked."""
+
+    def test_a_walk_is_kept_with_the_page_and_the_goal_it_was_walked_for(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            walks, corpus = Path(tmp) / "walks", Path(tmp) / "corpus"
+            walks.mkdir()
+            (walks / "learn_aa11.jsonl").write_text('{"type":"request"}\n')
+            (walks / "learn_bb22.jsonl").write_text("")
+            log = [
+                'eye {"kind":"started","walk":"aa11","url":"https://www.shop.test/search?q=lamps","goal":"search the shop","agent":"bank"}',
+                'eye {"kind":"started","walk":"bb22","url":"https://www.shop.test/search?q=kettles","goal":"search the shop","agent":"bank"}',
+                'eye {"kind":"started","walk":"cc33","url":"https://gone.test/","goal":"read it","agent":"bank"}',
+                'eye {"kind":"picked","walk":"aa11","index":4}',
+                "browser proxy: something else",
+            ]
+            kept = run_bank.keep_walks(log, walks, corpus)
+            self.assertEqual(kept, ["shop.test--aa11"], "a walk that recorded nothing, or left no capture, is no case")
+            case = json.loads((corpus / "shop.test--aa11" / "case.json").read_text())
+            self.assertEqual((case["url"], case["goal"]), ("https://www.shop.test/search?q=lamps", "search the shop"))
+            self.assertTrue((corpus / "shop.test--aa11" / "learn_aa11.jsonl").is_file())
+            self.assertFalse((walks / "learn_aa11.jsonl").exists(), "moved, not copied: a capture is large")
+            self.assertEqual(corpus.stat().st_mode & 0o077, 0, "a capture holds a session: the corpus is its owner's alone")
+
+    def test_a_kept_case_is_its_owners_alone_whatever_was_there(self):
+        """A corpus or a case folder already there and open to others is narrowed to its owner, every file kept in it is
+        0600 (the case holds the page's whole address, fragment and all), and a corpus that is a link is refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            walks, corpus = Path(tmp) / "walks", Path(tmp) / "corpus"
+            walks.mkdir()
+            corpus.mkdir(mode=0o755)
+            os.chmod(corpus, 0o755)
+            case_dir = corpus / "shop.test--aa11"
+            case_dir.mkdir(mode=0o777)
+            os.chmod(case_dir, 0o777)
+            (case_dir / "case.json").write_text("{}")
+            os.chmod(case_dir / "case.json", 0o644)
+            (walks / "learn_aa11.jsonl").write_text('{"type":"request"}\n')
+            os.chmod(walks / "learn_aa11.jsonl", 0o644)
+            log = ['eye {"kind":"started","walk":"aa11","url":"https://www.shop.test/cb#code=7391","goal":"read it","agent":"bank"}']
+            self.assertEqual(run_bank.keep_walks(log, walks, corpus), ["shop.test--aa11"])
+            for path, mode in [(corpus, 0o700), (case_dir, 0o700), (case_dir / "case.json", 0o600), (case_dir / "learn_aa11.jsonl", 0o600)]:
+                self.assertEqual(path.stat().st_mode & 0o777, mode, path)
+            self.assertIn("#code=7391", (case_dir / "case.json").read_text())
+            link = Path(tmp) / "linked"
+            link.symlink_to(corpus, target_is_directory=True)
+            with self.assertRaises(PermissionError):
+                run_bank.keep_walks(log, walks, link)
 
 
 class RunTests(unittest.TestCase):
@@ -611,6 +682,49 @@ class SafetyTests(unittest.TestCase):
         doc = {"sites": [{"site": "a.test", "checks": [{"step": "first", "outcome": "ok_but_wrong"}], "calls": 1, "paid_usdc": 0, "retried_timeout": False, "links": None}], "judgments": [], "odd_links": []}
         self.assertTrue(any("no reason" in p for p in problems(build_report(doc, {"a.test": {"classification": "pass"}}))))
         self.assertEqual(problems(build_report(doc, {"a.test": {"classification": "pass", "note": "semantic matches, read by hand"}})), [])
+
+
+class CollectTests(unittest.TestCase):
+    """A reply that says the node is still working names an ask: the bank collects that ask's answer before it scores."""
+
+    def node(self, replies):
+        sent = []
+
+        class Reply:
+            def __init__(self, body):
+                self.status, self.body = 200, json.dumps(body).encode()
+
+            def read(self):
+                return self.body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def opener(request, timeout):
+            sent.append(json.loads(request.data))
+            return Reply(replies[len(sent) - 1])
+
+        return Node("http://127.0.0.1:17810", "t", opener=opener), sent
+
+    def test_a_working_reply_is_collected_by_its_ask(self):
+        answer = {"how": "learned", "result": {"ok": True, "data": {"items": ["kettle"]}}}
+        node, sent = self.node([{"how": "working", "ask": "a1", "phase": "walking"}, answer])
+        self.assertEqual(node.do("search", "https://shop.test/s?q=kettle"), (200, answer))
+        self.assertEqual(sent[1], {"ask": "a1", "wait_ms": run_bank.COLLECT_WAIT_MS})
+
+    def test_collecting_stops_after_its_limit(self):
+        working = {"how": "working", "ask": "a1", "phase": "walking"}
+        node, sent = self.node([working] * (run_bank.COLLECTS + 2))
+        self.assertEqual(node.do("search", "https://shop.test/s?q=kettle")[1]["how"], "working")
+        self.assertEqual(len(sent), 1 + run_bank.COLLECTS)
+
+    def test_an_answer_is_not_collected_again(self):
+        node, sent = self.node([{"how": "called", "result": {"ok": True, "data": {}}}])
+        node.do("search", "https://shop.test/s?q=kettle")
+        self.assertEqual(len(sent), 1)
 
 
 class SampleTests(unittest.TestCase):
@@ -981,6 +1095,60 @@ class DataRouteTests(unittest.TestCase):
         self.assertEqual(site["findings"]["data_route"]["outcome"], "fail")
 
 
+
+class BrowserlessFindingTests(unittest.TestCase):
+    """A warm call that needed the node's browser fails the site's `browserless` finding, whatever it answered."""
+
+    def test_a_search_reads_on_when_its_next_page_lists_other_things(self):
+        from run_bank import reads_on_finding
+        first = [f"lamp {i}" for i in range(20)]
+        other = [f"lamp {i}" for i in range(20, 40)]
+        self.assertEqual(reads_on_finding({"page": "2"}, True, True, first, other)["outcome"], "pass")
+        # The first page over again is the repeated-page loop.
+        self.assertEqual(reads_on_finding({"page": "2"}, True, True, first, first)["why"], "the_next_page_is_the_first_again")
+        self.assertEqual(reads_on_finding({"page": "2"}, True, True, first, [])["why"], "the_next_page_lists_nothing")
+        self.assertEqual(reads_on_finding({"page": "2"}, True, False, first, [])["why"], "the_call_for_the_next_page_failed")
+        self.assertEqual(reads_on_finding({"page": "2"}, True, True, first, other, browser=True)["why"], "the_browser_ran_the_next_page")
+        # A results page carries its frame on every page: 800 lines of filters shared, 100 packages of its own.
+        frame = [f"filter {i}" for i in range(800)]
+        self.assertEqual(reads_on_finding({"page": "2"}, True, True, frame + first, frame + other)["outcome"], "pass")
+        self.assertEqual(reads_on_finding({"page": "2"}, True, True, frame + first, frame + first + ["updated a moment ago"])["why"], "the_next_page_is_the_first_again")
+        # A route that offers no way on is not judged: a search may fit on one page.
+        self.assertEqual(reads_on_finding(None, False, None, first, [])["outcome"], "not_run")
+        self.assertEqual(reads_on_finding({"page": "2"}, False, None, first, [])["why"], "the_site_stopped_before_it_was_asked")
+
+    def test_one_link_of_the_sites_own_is_followed(self):
+        from run_bank import link_to_follow, follows_a_link_finding
+        answer = {"title": "Search", "links": [
+            {"text": "logo", "url": "https://static.shop.example/logo.png"},
+            {"text": "this search", "url": "https://www.shop.example/search?q=chair"},
+            {"text": "elsewhere", "url": "https://ads.example/click?x=1"},
+            {"text": "Brass lamp", "url": "https://www.shop.example/p/brass-lamp-17"},
+        ]}
+        asked = "https://www.shop.example/search?q=lamp"
+        self.assertEqual(link_to_follow(answer, "shop.example", asked), "https://www.shop.example/p/brass-lamp-17")
+        self.assertIsNone(link_to_follow({"items": [{"name": "lamp", "price": "9"}]}, "shop.example", asked))
+        self.assertEqual(link_to_follow({"results": [{"pageUrl": "https://docs.shop.example/guide/lamps"}]}, "www.shop.example", asked), "https://docs.shop.example/guide/lamps")
+        link = "https://www.shop.example/p/brass-lamp-17"
+        self.assertEqual(follows_a_link_finding(link, True, 200, True, ["Brass lamp", "$40"], "www.shop.example", "shop.example")["outcome"], "pass")
+        self.assertEqual(follows_a_link_finding(link, True, 200, True, ["x"], "www.other.example", "shop.example")["why"], "the_link_left_the_site")
+        self.assertEqual(follows_a_link_finding(link, True, 200, True, [], "www.shop.example", "shop.example")["why"], "the_link_led_to_nothing_readable")
+        self.assertEqual(follows_a_link_finding(link, True, 502, False, [], None, "shop.example", "the site answered 404")["why"], "the_link_did_not_resolve")
+        self.assertEqual(follows_a_link_finding(link, True, 200, False, [], None, "shop.example", "the site answered with a page that asks for a person")["outcome"], "blocked")
+        self.assertEqual(follows_a_link_finding(None, False, None, None, [], None, "shop.example")["outcome"], "not_run")
+
+    def test_a_warm_call_the_browser_ran_is_not_browserless(self):
+        from run_bank import browserless_finding
+        plain = {"step": "replay", "result_ok": True, "browser": False}
+        through = {"step": "call_unrelated", "result_ok": True, "browser": True}
+        self.assertEqual(browserless_finding([plain])["outcome"], "pass")
+        found = browserless_finding([plain, through])
+        self.assertEqual(found["outcome"], "fail")
+        self.assertIn("call_unrelated", found["why"])
+        # A failed call, or a node that never says, measures nothing.
+        self.assertEqual(browserless_finding([{"step": "replay", "result_ok": False, "browser": True}])["outcome"], "not_run")
+        self.assertEqual(browserless_finding([{"step": "replay", "result_ok": True}])["outcome"], "not_run")
+
 class CorrectAnswerTests(unittest.TestCase):
     """Finding 3: what came back for each site in the report, read against its query."""
 
@@ -992,6 +1160,16 @@ class CorrectAnswerTests(unittest.TestCase):
         listing = lambda n, r: {"listingId": str(70000000 + n), "avgRating": r}
         got = self.judged("bangkok", {"results": [listing(n, f"4.{n}") for n in range(9)]}, {"results": [listing(n + 50, f"3.{n}") for n in range(9)]})
         self.assertEqual(got, ("ok_but_wrong", "records_known_only_by_ids"))
+
+    def test_places_in_nested_arrays_are_read_by_what_they_say(self):
+        # Google Maps' `/search?tbm=map` answers in arrays of arrays, the ask said back first (UNB-165, 16 Nov 2026).
+        place = lambda fid, name, kind, area: [None, [fid, name, [None, None, 25.03, 121.56], None, [kind]], area, None]
+        shops = [["bookstore taipei", [[None, "UOz6", ["bookstore taipei", 0]]]], [place("0x1:0x2", "Eslite Spectrum Taipei Station Store", "Book store", "Taipei City, Taiwan 100"), place("0x3:0x4", "TSUTAYA BOOKSTORE Xinyi Store", "Book store", "Taipei City, Taiwan 110")]]
+        trails = [["hiking trail", [[None, "Vez6", ["hiking trail", 0]]]], [place("0x5:0x6", "Clementi Nature Trail", "Hiking area", "Singapore 596470"), place("0x7:0x8", "MacRitchie Nature Trail", "Hiking area", "Singapore 298735")]]
+        read = read_answer(shops)
+        self.assertIn("Eslite Spectrum Taipei Station Store", read["lines"])
+        self.assertEqual(self.judged("bookstore taipei", shops, trails), ("pass", None))
+        self.assertEqual(self.judged("hiking trail", trails, shops), ("pass", None))
 
     def test_ids_that_mention_the_query_are_still_no_stays(self):
         listing = lambda n: {"id": f"bangkok{n}"}
@@ -1628,6 +1806,13 @@ class BlueFindingTests(unittest.TestCase):
             cases.write_text(json.dumps({"cases": [dict(CASE, site="a.test", registrable="a.test"), dict(CASE, site="www.a.test"), dict(CASE, site="b.test")]}))
         return ["run", "--token-file", str(Path(tmp, "token")), "--cases", str(cases), "--seed", "s", "--out", str(Path(tmp, "out.json")), "--gap", "0", "--site-gap", "0", "--browser-program", "none", *more]
 
+    def test_a_runtime_that_cant_hold_a_page_stops_the_run_before_the_node_is_asked(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(run_bank, "Node") as node, mock.patch.dict(os.environ, {"SIGNING_PROGRAM": runtime(tmp, False)}):
+            with self.assertRaises(SystemExit) as stopped:
+                run_bank.main(self.run_args(tmp, "--sites", "a.test"))
+            self.assertIn("Node 25", str(stopped.exception))
+            node.assert_not_called()
+
     def test_one_ask_without_logs_stops_before_the_node_is_asked(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(run_bank, "Node") as node:
             with self.assertRaises(SystemExit) as stopped:
@@ -1738,6 +1923,35 @@ def walled_of(sites):
     return run_bank.walled_domains({"sites": sites})
 
 
+def runtime(folder, holds):
+    """A stand-in for the runtime a node signs a page's calls in: one that takes the permission flag and passes the probe,
+    or one that refuses the flag as a Node before the permission model does."""
+    path = Path(folder, "holds" if holds else "old")
+    path.write_text("#!/bin/sh\nexit 0\n" if holds else '#!/bin/sh\necho "bad option: $1" >&2\nexit 9\n')
+    path.chmod(0o755)
+    return str(path)
+
+
+class RuntimeRefusalTests(unittest.TestCase):
+    """The bank runs only where the runtime the node signs in can hold a page's code: no child process, no network."""
+
+    def test_a_runtime_that_holds_is_let_through_and_one_that_cant_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(run_bank.runtime_refusal(runtime(tmp, True)))
+            self.assertIn("Node 25", run_bank.runtime_refusal(runtime(tmp, False)))
+            self.assertIn("Node 25", run_bank.runtime_refusal(str(Path(tmp, "nowhere"))))
+
+    def test_scratch_node_refuses_it_before_it_writes_anything(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp, "run")
+            # A node that isn't there: were the refusal ever lost, nothing would start.
+            env = {"PATH": os.environ["PATH"], "PORT": "17899", "NODE": str(Path(tmp, "debug", "unbrowse-node")), "SIGNING_PROGRAM": runtime(tmp, False)}
+            done = subprocess.run(["sh", str(HERE / "scratch-node.sh"), str(folder)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertFalse(folder.exists(), "nothing written")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("Node 25", done.stderr)
+
+
 class ScratchScriptRefusalTests(unittest.TestCase):
     """scratch-node.sh refuses what would reach the owner, before it writes anything."""
 
@@ -1786,8 +2000,11 @@ class ScratchScriptRefusalTests(unittest.TestCase):
 
 
 FAKE_NODE = r"""#!/bin/sh
-# A stand-in for a debug node: says a key to `agent new`, writes the environment it was started with, answers health.
-if [ "$1" = agent ]; then echo "unb_fake_token_for_tests"; exit 0; fi
+# A stand-in for a debug node: names the agent's number to `agent new` as the node does, says a key to `agent token <n>`,
+# writes the environment it was started with, answers health.
+if [ "$1 $2" = "agent new" ]; then echo 'export UNBROWSE_AGENT_TOKEN="$(/x/debug/unbrowse-node agent token 1)"'; exit 0; fi
+if [ "$1 $2 $3" = "agent token 1" ]; then echo "unb_fake_token_for_tests"; exit 0; fi
+if [ "$1" = agent ]; then exit 1; fi
 env > "$UNBROWSE_HOME/node.env"
 exec /usr/bin/python3 -c '
 import http.server, json, os
@@ -1863,6 +2080,17 @@ class ScratchScriptGuardTests(unittest.TestCase):
         subprocess.run([str(run / "guard-chrome"), "--headless", "--user-data-dir=/x/profiles/1b4e28ba-2fa1-11d2-883f-0016d3cca427"])
         self.assertIn("PROGRAM_RAN --session browse_shop_test open", self.ran(folder))
         self.assertIn("CHROME_RAN --headless", self.ran(folder))
+
+    def test_the_script_leaves_no_copy_of_itself_behind_the_node(self):
+        # The node it started runs on; the script that started it does not. A copy left waiting per node started was the
+        # `scratch-node.sh` shells a day of restarts left behind.
+        _, run = self.start()
+        self.node_env(run)
+        left = subprocess.run(["ps", "-A", "-o", "command="], capture_output=True, text=True).stdout
+        self.assertEqual([l for l in left.splitlines() if "scratch-node.sh" in l and str(run) in l], [])
+        node = (run / "node.pid").read_text().strip()
+        parent = subprocess.run(["ps", "-o", "command=", "-p", subprocess.run(["ps", "-o", "ppid=", "-p", node], capture_output=True, text=True).stdout.strip()], capture_output=True, text=True).stdout
+        self.assertNotIn("scratch-node.sh", parent, "the node's parent is no copy of the script")
 
     def test_a_node_nobody_named_a_model_for_gets_no_clef_key(self):
         _, run = self.start()

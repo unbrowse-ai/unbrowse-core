@@ -14,3 +14,5 @@ This product includes software developed by others:
   https://github.com/succinctlabs/sp1-contracts
 - OpenZeppelin Contracts (unbrowse-settlement/lib/openzeppelin-contracts),
   MIT License.
+- Unbrowse 12.x (https://github.com/unbrowse-ai/unbrowse, npm `unbrowse` 12.x and earlier), Copyright (c) 2025 Unbrowse AI,
+  MIT License. Code carried from it keeps that licence and its notice (LICENSE-MIT); the 12.x releases stay MIT.

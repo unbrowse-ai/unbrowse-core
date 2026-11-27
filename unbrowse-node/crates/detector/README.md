@@ -2,18 +2,16 @@
 
 The pinned credential detector, **`unbrowse-detector/1`** (protocol R6.36, `fraud.detector`; spec §73.7 item 3).
 
-One open set of patterns, run on the same bytes in three places:
+One open set of patterns, run on the same bytes in two places:
 
 - **The publishing node**, before it lists: `recipe::of_route` refuses a recipe whose canonical bytes it flags, and the
   compiler refuses a fixed value with no public source that it reads as a credential (R2.2).
 - **Every verifier and caller**, on every body it fetches (`share::fetch`), before the body is run, kept or paid for.
-- **The leak prover's guest** (`unbrowse-node/prover`), which proves in zero knowledge that a body whose SHA-256 is an
-  entry's content identifier matches pattern `k` of this version, without revealing the body.
 
 A match is a leak. Liveness is never tested, because testing a credential means using it.
 
-The crate has no SP1 dependency and no float: byte regexes with Unicode off, integer entropy, and serde_json. The node
-links it; the prover's guest links it too, so both read the bytes the same way.
+The crate has no float: byte regexes with Unicode off, integer entropy, and serde_json, so every node reads the bytes
+the same way. (A zero-knowledge leak prover once linked it too; it went with the fraud court.)
 
 ## Patterns
 
@@ -47,6 +45,11 @@ character, or a run of more than six of one character.
 The documented-examples list ships empty in version 1, so only the shape rules exclude examples: one without a marker
 word or a long run would match. Filling the list means hashing the examples in vendors' documentation without writing
 them down; that wasn't done for version 1, and a hash added later is a new version.
+
+**Card numbers** (`card.rs`) are not a pattern of version 1. A Luhn-valid run of 13 to 19 digits, standing on its
+own, with at most one space, dash or dot between two digits, is refused by the publishing node before it lists a body
+(`recipe::leaks`). Verifiers don't read it: making it a pattern needs a new version. A long
+id that happens to pass the check digit (about one in ten random ones) is refused too, and stays unlisted.
 
 ## False-positive rates (measured 1 November 2026, before pinning)
 

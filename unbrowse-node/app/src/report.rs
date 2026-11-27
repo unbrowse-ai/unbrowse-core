@@ -1,7 +1,9 @@
 //! Bug reports: an agent says what went wrong (`unbrowse_report`), or the node notices it itself (a panic, an internal
-//! error, a route that still failed after its page was walked again), and the node sends a scrubbed report to the
-//! report relay (`unbrowse-telemetry/`, `POST /v1/reports`). The relay files it as a public issue on
-//! unbrowse-ai/unbrowse, or counts it on the issue its problem already has.
+//! error, a route that still failed after its page was walked again, a route made from another identity's body that
+//! ran and failed), and the node sends a scrubbed report to the report relay (`unbrowse-telemetry/`,
+//! `POST /v1/reports`). The relay files it as a public issue on unbrowse-ai/unbrowse, or counts it on the issue its
+//! problem already has. A failed fetch is reported here and in telemetry, never on the chain
+//! (`decide.failures-reported-off-chain`): see [`failed_use`].
 //!
 //! What a report holds is fixed ([`FIELDS`], the relay's `schema.json` `reports`), and every value is scrubbed here
 //! before it leaves, then again by the relay: text is decoded first; a URL keeps its scheme, site and path (ids in the
@@ -12,11 +14,16 @@
 //! names, the write flag and its step count, never an input's value, a cookie, a header or a body. Nothing a site said
 //! goes in a report the node makes: a failure is its variant and status ([`crate::run::failure_variant`]).
 //!
-//! Reports are off until the owner turns them on (`unbrowse-node reports on`, or `UNBROWSE_REPORTS=1`): each becomes a
-//! public issue. They also follow telemetry: off with telemetry, off in a dev build unless `UNBROWSE_REPORTS=1`, and off with
-//! `unbrowse-node reports off` (kept in `reports.json`, and read before each send, so a running node stops at once) or
-//! `UNBROWSE_REPORTS=0`. A report the relay can't take now is
+//! Reports are on unless the owner turns them off, as telemetry is: each becomes a public issue, scrubbed as above, and an
+//! agent's waits for the owner to send it (below). They follow telemetry: off with telemetry, off in a dev build unless
+//! `UNBROWSE_REPORTS=1`, and off with `unbrowse-node reports off` (kept in `reports.json`, and read before each send, so
+//! a running node stops at once) or `UNBROWSE_REPORTS=0`. A report the relay can't take now is
 //! kept in `reports-queue.json` and sent later. One problem (one [`fingerprint`]) is sent at most once a day.
+//!
+//! An agent's report carries the agent's own words, and an agent can be steered by a page it read: so what it writes
+//! leaves only as the owner saw it. It waits in `reports-waiting.json` until the owner reads it, scrubbed, in their
+//! window and sends it (`report_send`, asked in the node's own dialog with the report's text shown) or drops it
+//! (`report_discard`). A report the node makes itself carries no words from a site, and goes as before.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -742,7 +749,7 @@ impl Known {
 
     /// `text` with every known word replaced; the longest first, so a home folder goes before the user name in it.
     pub fn apply(&self, text: &str, c: &mut Counts) -> String {
-        let mut words: Vec<&(String, &'static str)> = self.0.iter().filter(|(w, _)| w.chars().count() >= 4 && w != "/").collect();
+        let mut words: Vec<&(String, &'static str)> = self.0.iter().filter(|(w, _)| w.chars().count() >= 4 && w != "/" && !a_reports_own_word(w)).collect();
         words.sort_by_key(|(w, _)| std::cmp::Reverse(w.len()));
         let mut out = text.to_string();
         for (w, with) in words {
@@ -750,6 +757,15 @@ impl Known {
         }
         out
     }
+}
+
+/// Whether `word` is one every report may hold, so no one's name: a value JSON writes (`true`, `false`, `null`), or a
+/// word a report is built from (its fields, kinds, sources and tools, a route's parts and methods). A vault account
+/// named `false` turned every "asks: false" an agent wrote into "asks: [account]", and the report read wrong.
+fn a_reports_own_word(word: &str) -> bool {
+    let w = word.to_ascii_lowercase();
+    ["true", "false", "null"].contains(&w.as_str())
+        || [FIELDS, KINDS, SOURCES, TOOLS, METHODS, ROUTE_FIELDS, LAST_ERROR_FIELDS].iter().any(|words| words.iter().any(|k| k.eq_ignore_ascii_case(&w)))
 }
 
 /// `text` with `needle` replaced, in any case, where neither side of it continues a word (a path's own `/` is an
@@ -920,6 +936,9 @@ fn page(u: &str, known: &Known, c: &mut Counts) -> Option<String> {
 /// A route's shape: its method, host ([`public_host`]), path template ([`public_path`]), input names, write flag and
 /// step count. Never an input's value or default, a cookie, a header or a body.
 pub fn shape(r: &store::Route, known: &Known, c: &mut Counts) -> Option<Value> {
+    // As an agent is shown the route: nothing the owner's own session gave its page, in its address or elsewhere.
+    let shown = r.shown_to_an_agent();
+    let r = &shown;
     let method = if r.socket.is_some() { "WS".to_string() } else { r.method.to_uppercase() };
     if !METHODS.contains(&method.as_str()) {
         return None;
@@ -1072,12 +1091,14 @@ fn saved_path() -> std::path::PathBuf {
     store::home().join("reports.json")
 }
 
-/// The owner's choice; off when there is none, since a report becomes a public issue: only the owner turns them on
-/// (`unbrowse-node reports on`). One a newer node saved reads as off: this node can't tell what it says.
+/// The owner's choice; on when there is none, as telemetry is: what a report holds is scrubbed, an agent's waits for the
+/// owner to send it, and `unbrowse-node reports off` stops them. One that can't be read (a newer node's) reads as off:
+/// this node can't tell what it says, and an owner's off must never be read as on.
 fn load_saved() -> Saved {
     match unbrowse_files::REPORTS.read_at(&saved_path()) {
         Ok(Some(s)) => s,
-        _ => Saved { on: false },
+        Ok(None) => Saved { on: true },
+        Err(_) => Saved { on: false },
     }
 }
 
@@ -1102,9 +1123,13 @@ fn still_on(cfg: &Config) -> bool {
 /// What a report holds, in one line, for `unbrowse-node reports` and the first-run notice.
 pub const WHAT: &str = "what the agent says went wrong (scrubbed: no query strings, emails, numbers, tokens, secrets, vault references \
 or your names), the route's shape (method, site, plain path words, input names: never input values, cookies, headers or bodies), \
-the status or kind of the agent's last error (never what the site said), the node's version and OS. It becomes a public GitHub \
-issue on unbrowse-ai/unbrowse";
+the status or kind of the agent's last error (never what the site said), the node's version and OS; and, made by the node itself, \
+a route call or paid fetch of another contributor's route that failed, by its kind of failure, step and status and the route's shape. \
+It becomes a public GitHub issue on unbrowse-ai/unbrowse";
 pub const HOW_TO_STOP: &str = "turn them off with `unbrowse-node reports off` or UNBROWSE_REPORTS=0 (telemetry off turns them off too)";
+/// What an agent is told of reports off, where a report was not sent: who can turn them on, never a command
+/// (`said_to_agents`). The owner's own terminal names the command (`cli`).
+pub const HOW_TO_START: &str = "only the node's owner can turn them on (with telemetry), on the node's own computer";
 
 /// `unbrowse-node reports [on|off]`.
 pub fn cli(args: &[String]) -> i32 {
@@ -1117,7 +1142,7 @@ pub fn cli(args: &[String]) -> i32 {
             let on = decide(env, saved.on, tel, cfg!(debug_assertions));
             println!("bug reports: {}{}", if on { "on" } else { "off" }, if !tel { " (telemetry is off)" } else if env.is_some() { " (set by UNBROWSE_REPORTS)" } else { "" });
             println!("a report holds: {WHAT}");
-            println!("{}", if on { HOW_TO_STOP } else { "turn them on with `unbrowse-node reports on` (and telemetry on)" });
+            println!("{}", if on { HOW_TO_STOP } else { "turn them on with `unbrowse-node reports on` (telemetry on too)" });
             0
         }
         Some(c @ ("on" | "off")) => {
@@ -1192,6 +1217,98 @@ fn load_state(now: u64) -> State {
     s
 }
 
+fn waiting_path() -> std::path::PathBuf {
+    store::home().join("reports-waiting.json")
+}
+
+/// An agent's report, scrubbed and checked, waiting for the owner.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Waiting {
+    at: u64,
+    report: Value,
+    #[serde(default)]
+    scrubbed: Counts,
+}
+
+/// The agents' reports that wait for the owner, fewer than a week old, the newest last.
+fn load_waiting(now: u64) -> Vec<Waiting> {
+    let mut w: Vec<Waiting> = store::read_json(&waiting_path(), &unbrowse_files::REPORTS_WAITING);
+    w.retain(|e| now.saturating_sub(e.at) <= QUEUE_DAYS * 86_400);
+    w
+}
+
+/// Keeps an agent's report for the owner: one per problem, at most `QUEUE_MAX`, the oldest let go first.
+fn hold_for_owner(report: &Value, scrubbed: &Counts, now: u64) {
+    let _g = FILES.locked();
+    let mut w = load_waiting(now);
+    w.retain(|e| fingerprint(&e.report) != fingerprint(report));
+    w.push(Waiting { at: now, report: report.clone(), scrubbed: scrubbed.clone() });
+    if w.len() > QUEUE_MAX {
+        let drop = w.len() - QUEUE_MAX;
+        w.drain(..drop);
+    }
+    let _ = store::write_json(&waiting_path(), &unbrowse_files::REPORTS_WAITING, &w);
+}
+
+/// Takes the report `fp` out of what waits, if it is there.
+fn take_waiting(fp: &str, now: u64) -> Option<Waiting> {
+    let _g = FILES.locked();
+    let mut w = load_waiting(now);
+    let at = w.iter().position(|e| fingerprint(&e.report) == fp)?;
+    let taken = w.remove(at);
+    let _ = store::write_json(&waiting_path(), &unbrowse_files::REPORTS_WAITING, &w);
+    Some(taken)
+}
+
+/// A report as the owner is shown it: what it would be filed with, the install id left out.
+fn as_shown(report: &Value) -> Value {
+    let mut shown = report.clone();
+    if let Some(o) = shown.as_object_mut() {
+        o.remove("install_id");
+    }
+    shown
+}
+
+/// The agents' reports waiting for the owner (`reports_waiting`): each with its fingerprint, when it was written and
+/// what it would be filed with.
+pub fn waiting() -> Vec<Value> {
+    load_waiting(store::now())
+        .into_iter()
+        .map(|e| json!({ "fingerprint": fingerprint(&e.report), "at": e.at, "contents": as_shown(&e.report), "scrubbed": e.scrubbed }))
+        .collect()
+}
+
+/// The text of the waiting report `fp`, as the owner's dialog shows it before it is sent: every field it would be
+/// filed with, on its own line.
+pub fn waiting_text(fp: &str) -> Option<String> {
+    let w = load_waiting(store::now()).into_iter().find(|e| fingerprint(&e.report) == fp)?;
+    let shown = as_shown(&w.report);
+    let lines: Vec<String> = shown
+        .as_object()?
+        .iter()
+        .map(|(k, v)| format!("{k}: {}", v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
+        .collect();
+    Some(lines.join("\n"))
+}
+
+/// Sends the waiting report `fp`, as it waits, once the owner said to (`report_send`): from then it goes as any
+/// report goes, within the day's limits.
+pub async fn send_waiting(fp: &str) -> Result<Value, String> {
+    let off = Config::off();
+    let cfg = filed_under(GLOBAL.get().map(|g| &g.cfg), &off, crate::link::on_network_now().is_some());
+    send_waiting_under(cfg, fp, store::now()).await
+}
+
+async fn send_waiting_under(cfg: &Config, fp: &str, now: u64) -> Result<Value, String> {
+    let w = take_waiting(fp, now).ok_or("no report waits under that fingerprint: it was sent, dropped, or is over a week old")?;
+    Ok(file(cfg, w.report, w.scrubbed, "agent", now).await)
+}
+
+/// Drops the waiting report `fp` unsent (`report_discard`).
+pub fn discard_waiting(fp: &str) -> Result<(), String> {
+    take_waiting(fp, store::now()).map(|_| ()).ok_or_else(|| "no report waits under that fingerprint".to_string())
+}
+
 fn enqueue(report: &Value, now: u64) {
     let mut q: Vec<Queued> = store::read_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE);
     q.retain(|e| fingerprint(&e.report) != fingerprint(report));
@@ -1246,12 +1363,50 @@ fn refused_for_good(status: u16) -> bool {
     (400..500).contains(&status) && !matches!(status, 408 | 425 | 429)
 }
 
-/// Sends one report to the relay.
+/// The node's report key: Ed25519, made once, kept owner-only in the node's folder. The relay files only what a node
+/// signed and limits each key's reports a day. It is its own key, never the wallet's, so a report names no one.
+fn report_key(home: &std::path::Path) -> Option<ed25519_dalek::SigningKey> {
+    let path = home.join("report.key");
+    let read = || std::fs::read(&path).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+    if let Some(seed) = read() {
+        return Some(ed25519_dalek::SigningKey::from_bytes(&seed));
+    }
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).ok()?;
+    let _ = unbrowse_files::private::dir_at(home);
+    // Another process may have made it first: whichever file is there is the key.
+    let _ = unbrowse_files::private::create_new(&path, &seed);
+    read().map(|seed| ed25519_dalek::SigningKey::from_bytes(&seed))
+}
+
+/// The headers that sign `body` with `key`, as the relay checks them: the key, and the signature over
+/// "unbrowse/report\n" and the body's exact bytes, both in hex.
+pub fn signature_headers(key: &ed25519_dalek::SigningKey, body: &[u8]) -> [(&'static str, String); 2] {
+    use ed25519_dalek::Signer;
+    let mut message = b"unbrowse/report\n".to_vec();
+    message.extend_from_slice(body);
+    [
+        ("x-unbrowse-key", hex::encode(key.verifying_key().to_bytes())),
+        ("x-unbrowse-signature", hex::encode(key.sign(&message).to_bytes())),
+    ]
+}
+
+/// Sends one report to the relay, signed with the node's report key.
 pub async fn send(cfg: &Config, report: &Value) -> Outcome {
     let Ok(client) = reqwest::Client::builder().timeout(cfg.timeout).connect_timeout(cfg.timeout).build() else {
         return Outcome::Later("couldn't make an HTTP client".into());
     };
-    let res = match client.post(&cfg.endpoint).json(report).send().await {
+    let Some(key) = report_key(&store::home()) else {
+        return Outcome::Later("the node's report key couldn't be made".into());
+    };
+    let Ok(body) = serde_json::to_vec(report) else {
+        return Outcome::Refused("the report isn't JSON".into());
+    };
+    let mut req = client.post(&cfg.endpoint).header("content-type", "application/json");
+    for (name, value) in signature_headers(&key, &body) {
+        req = req.header(name, value);
+    }
+    let res = match req.body(body).send().await {
         Ok(r) => r,
         Err(_) => return Outcome::Later("the relay didn't answer (offline?)".into()),
     };
@@ -1332,7 +1487,7 @@ pub async fn file(cfg: &Config, report: Value, counts: Counts, source: &'static 
     }
     if !still_on(cfg) {
         out["report"] = json!("off");
-        out["why"] = json!(format!("the owner has bug reports off; nothing was sent. {HOW_TO_STOP}"));
+        out["why"] = json!(format!("the owner has bug reports off; nothing was sent. {HOW_TO_START}"));
         return out;
     }
     {
@@ -1433,6 +1588,51 @@ pub fn by_node(kind: &str, summary: &str, tool: Option<&'static str>, route: Opt
     }
 }
 
+/// Whether a route use that ran and failed becomes a report of the node's own: a route made from another identity's
+/// body (`fetched`), which this node can't walk again as its own, so the rule for its own routes (still failing after
+/// a walk) never reaches it; and failed as `api::call::use_failed` judges a use, the judgment that demotes the entry
+/// (R5.4). Not when its variant is `Transport`: the node's own connection failed, which says nothing of the route.
+pub fn reports_failed_use(fetched: bool, variant: Option<&str>) -> bool {
+    fetched && variant.is_some_and(|v| telemetry::failure_class(Some(v)) != "transport")
+}
+
+#[cfg(test)]
+mod failed_use_tests {
+    use super::*;
+
+    /// A failed use of a route made from another identity's body is reported by the node; one of its own route, or a
+    /// connection of the node's own that failed, isn't (its own route is reported once a walk of its page still fails).
+    #[test]
+    fn a_failed_network_route_is_reported_and_a_connection_of_the_nodes_own_is_not() {
+        assert!(reports_failed_use(true, Some("Failed: step 1 of 2 answered 500")));
+        assert!(reports_failed_use(true, Some("NotAnAnswer: the target answered 200, not with an answer")));
+        assert!(!reports_failed_use(false, Some("Failed: step 1 of 2 answered 500")), "a route of its own");
+        assert!(!reports_failed_use(true, Some("Transport")), "the node's own connection");
+        assert!(!reports_failed_use(true, None), "nothing to say of it");
+    }
+}
+
+/// What a failed route use told each channel, for a test: the route's id, the telemetry event and class, and whether
+/// a report was asked for.
+#[cfg(test)]
+pub static FAILED_USES: Mutex<Vec<(String, &'static str, &'static str, bool)>> = Mutex::new(Vec::new());
+
+/// A route use an agent made that ran and failed (`api::call::use_failed`): counted in telemetry, by its event
+/// (`fetch_failed` when `paid`, a fetch of another identity's entry; else `route_failed`) and its failure's class alone,
+/// and, for a route made from another identity's body (`reports_failed_use`), reported as the node's own: its variant
+/// and status and the route's shape, never what the site said. Each goes only as its own switch allows, and one
+/// problem is reported at most once a day (`by_node`). Nothing is said of the entry, its contributor or the payment.
+pub fn failed_use(route: &store::Route, paid: bool, ms: u64, variant: Option<&str>) {
+    let class = telemetry::failure_class(variant);
+    telemetry::failed_use(paid, Some(Duration::from_millis(ms)), class);
+    let report = reports_failed_use(route.fetched.is_some(), variant);
+    #[cfg(test)]
+    FAILED_USES.locked().push((route.id.clone(), telemetry::failed_use_event(paid), class, report));
+    if let (true, Some(v)) = (report, variant) {
+        by_node("failed", "a route made from another contributor's body ran and failed", None, Some(route), v);
+    }
+}
+
 /// A primitive the node answered with its own error (500), other than a panic, which the panic hook reports. The
 /// report says the status, never the message, which can carry what a site said.
 pub fn internal_error(tool: &'static str, route_id: Option<&str>, error: &str) {
@@ -1503,6 +1703,24 @@ fn filed_under<'a>(global: Option<&'a Config>, off: &'a Config, on_network: bool
     global.filter(|_| on_network).unwrap_or(off)
 }
 
+/// An agent's report that would go, kept for the owner to read, scrubbed, and send or not; what the agent hears is that
+/// it waits. `None` for one that would not go (refused, or reports off): that is answered as before, and nothing waits.
+fn for_the_owner(cfg: &Config, report: &Value, counts: &Counts, now: u64) -> Option<Value> {
+    if check(report).is_err() || !still_on(cfg) {
+        return None;
+    }
+    hold_for_owner(report, counts, now);
+    Some(json!({
+        "fingerprint": fingerprint(report),
+        "scrubbed": counts,
+        "contents": as_shown(report),
+        "report": "waiting_for_owner",
+        "why": "an agent's report is sent only once the owner has read it in their window and sent it",
+        "public": format!("A report the owner sends becomes a public issue on github.com/{REPO}: what it holds is above, as it would be filed."),
+        "next": "Carry on with your task. Report each distinct problem once.",
+    }))
+}
+
 pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<Value, (StatusCode, String)> {
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let asked = Asked {
@@ -1530,6 +1748,9 @@ pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<V
     let version = if telemetry::is_version(&node.info.version) { node.info.version.as_str() } else { "0.0.0" };
     let cx = Context { source: "agent", version, install_id: &install_id, known: &known, last: last_of(agent), now };
     let (report, counts) = build(&asked, &cx);
+    if let Some(waits) = for_the_owner(cfg, &report, &counts, now) {
+        return Ok(waits);
+    }
     let mut out = file(cfg, report, counts, "agent", now).await;
     if !on_network && out["report"] == "off" {
         out["why"] = json!("this node is off the network, so nothing leaves it: nothing was sent");
@@ -1591,6 +1812,33 @@ pub fn start(version: &str, dev: bool, node_name: &str) {
 mod tests {
     use super::*;
 
+    /// The relay files only what a node signed: the headers verify over exactly the body sent, with the key they name,
+    /// and the key is the same one each time, kept for the owner alone.
+    #[test]
+    fn a_report_is_signed_by_the_nodes_own_report_key() {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let dir = std::env::temp_dir().join(format!("report-key-{}-{}", std::process::id(), store::now()));
+        let key = report_key(&dir).unwrap();
+        assert_eq!(report_key(&dir).unwrap().to_bytes(), key.to_bytes(), "made once, then kept");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join("report.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let body = br#"{"kind":"failed","summary":"x"}"#;
+        let [(kname, k), (sname, sig)] = signature_headers(&key, body);
+        assert_eq!((kname, sname), ("x-unbrowse-key", "x-unbrowse-signature"));
+        let k = VerifyingKey::from_bytes(&hex::decode(k).unwrap().try_into().unwrap()).unwrap();
+        let sig = Signature::from_slice(&hex::decode(sig).unwrap()).unwrap();
+        let mut signed = b"unbrowse/report\n".to_vec();
+        signed.extend_from_slice(body);
+        assert!(k.verify(&signed, &sig).is_ok());
+        let mut changed = b"unbrowse/report\n".to_vec();
+        changed.extend_from_slice(br#"{"kind":"failed","summary":"y"}"#);
+        assert!(k.verify(&changed, &sig).is_err(), "a changed body fails");
+    }
+
     /// An agent's report is a public issue, so a node off the network files none, whatever its owner chose for reports.
     #[test]
     fn a_node_off_the_network_files_no_agents_report() {
@@ -1599,6 +1847,23 @@ mod tests {
         assert!(std::ptr::eq(filed_under(Some(&on), &off, false), &off), "off it, nothing goes");
         assert!(std::ptr::eq(filed_under(None, &off, true), &off), "reports never started");
     }
+    /// B8 (UNB-158): reports are filed on unbrowse-ai/unbrowse, the public repository core becomes at the cutover, and
+    /// every place that names it says the same: the node, the relay that files them, and what agents are told.
+    #[test]
+    fn reports_go_to_the_repository_core_becomes() {
+        assert_eq!(REPO, "unbrowse-ai/unbrowse");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (file, says) in [
+            ("unbrowse-telemetry/wrangler.jsonc", r#""REPORTS_REPO": "unbrowse-ai/unbrowse""#),
+            ("unbrowse-telemetry/wrangler.staging.jsonc", r#""REPORTS_REPO": "unbrowse-ai/unbrowse""#),
+            ("unbrowse-telemetry/src/index.js", r#"const REPO = "unbrowse-ai/unbrowse";"#),
+            ("unbrowse-sdk/typescript/src/adapters/tools.ts", "a public GitHub issue on unbrowse-ai/unbrowse;"),
+        ] {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            assert!(text.contains(says), "{file} names the repository reports go to as {REPO}");
+        }
+    }
+
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -1653,13 +1918,13 @@ mod tests {
         let mut r: store::Route = serde_json::from_value(json!({
             "id": "r1", "site": "api.github.com", "what": "repo stars", "method": "get",
             "path": "https://api.github.com/repos/firecrawl/firecrawl/issues/123456?per_page={limit}&q={q}&token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
-            "root": "https://github.com/firecrawl/firecrawl", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
+            "root": "https://github.com/firecrawl/firecrawl", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false,
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .unwrap();
         r.inputs = vec![
-            store::RouteInput { name: "q".into(), secret: false, default: Some("lewis@unbrowse.ai".into()), file: false, optional: false, options: Vec::new() },
-            store::RouteInput { name: "password".into(), secret: true, default: Some("vault:github.com:lewis".into()), file: false, optional: false, options: Vec::new() },
+            store::RouteInput { name: "q".into(), secret: false, default: Some("alice@example.com".into()), file: false, optional: false, options: Vec::new() },
+            store::RouteInput { name: "password".into(), secret: true, default: Some("vault:github.com:alice".into()), file: false, optional: false, options: Vec::new() },
         ];
         r
     }
@@ -1670,10 +1935,19 @@ mod tests {
         let shape = shape(&route(), &Known::none(), &mut c).unwrap();
         assert_eq!(shape, json!({ "method": "GET", "host": "*.github.com", "path": "/repos/firecrawl/firecrawl/issues/{number}", "inputs": ["q", "password"], "write": false, "steps": 0 }));
         let text = shape.to_string();
-        for leak in ["lewis", "ghp_", "per_page", "vault:"] {
+        for leak in ["alice", "ghp_", "per_page", "vault:"] {
             assert!(!text.contains(leak), "{leak} in {text}");
         }
         assert_eq!((c.get("query"), c.get("path"), c.get("subdomain")), (Some(&1), Some(&1), Some(&1)));
+    }
+
+    /// A bug report says a route's shape, and nothing of the body it was learned as.
+    #[test]
+    fn a_bug_report_carries_no_body() {
+        let mut c = Counts::new();
+        let with = shape(&store::with_a_body_saying(route(), "only-the-body-says-this"), &Known::none(), &mut c).unwrap();
+        assert!(!with.to_string().contains("only-the-body-says-this"), "{with}");
+        assert_eq!(with, shape(&route(), &Known::none(), &mut Counts::new()).unwrap());
     }
 
     fn route_at(path: &str) -> store::Route {
@@ -1685,20 +1959,20 @@ mod tests {
 
     #[test]
     fn a_route_or_page_names_no_tenant_machine_address_or_handle() {
-        let known = Known::of(&[("lewistham", "[user]")]);
+        let known = Known::of(&[("alicesmith", "[user]")]);
         let host_path = |p: &str| {
             let s = shape(&route_at(p), &known, &mut Counts::new()).unwrap();
             format!("{}{}", s["host"].as_str().unwrap(), s["path"].as_str().unwrap())
         };
         assert_eq!(host_path("https://acme-corp.atlassian.net/in/john-smith-1a2b3c/{id}"), "*.atlassian.net/in/{id}/{id}", "a tenant under a company's suffix");
-        assert_eq!(host_path("https://lewistham.github.io/blog"), "*.github.io/blog");
+        assert_eq!(host_path("https://alicesmith.github.io/blog"), "*.github.io/blog");
         assert_eq!(host_path("https://shop.acme-corp.co.uk/basket"), "*.acme-corp.co.uk/basket");
         assert_eq!(host_path("http://intranet.corp:8080/admin"), "[internal]/admin", "a name the public DNS doesn't answer");
         assert_eq!(host_path("http://localhost:3000/a"), "[internal]/a");
         assert_eq!(host_path("http://[2001:db8::1]:8080/a"), "[ip]/a");
         assert_eq!(host_path("http://192.168.1.20/a"), "[ip]/a");
-        assert_eq!(host_path("https://github.com/lewistham/settings"), "github.com/[user]/settings", "the owner's own name");
-        assert_eq!(host_path("https://LewisTham.com/a"), "[personal]/a");
+        assert_eq!(host_path("https://github.com/alicesmith/settings"), "github.com/[user]/settings", "the owner's own name");
+        assert_eq!(host_path("https://AliceSmith.com/a"), "[personal]/a");
         assert_eq!(host_path("https://github.com/repos/firecrawl/firecrawl"), "github.com/repos/firecrawl/firecrawl");
         assert_eq!(host_path("https://api.example.com/api/v2/users/u8f3/Report.pdf"), "*.example.com/api/v2/users/{id}/{id}");
         let mut c = Counts::new();
@@ -1714,16 +1988,61 @@ mod tests {
         Context { source: "agent", version: "1.4.2", install_id: ID, known, last, now: 1_000_000 }
     }
 
+    /// B7: a report built on a machine holding `unbrowse connect`'s backup (`<home>/migration/`, which keeps the old
+    /// hosted entries' keys) carries none of it: a report is made of what the agent said and a route's shape, never a
+    /// file, and a key an agent pastes into it is scrubbed. Neither the report's nor telemetry's fields can carry a
+    /// path or a file.
+    #[test]
+    fn a_report_built_beside_a_connect_backup_holds_no_ub_live_key() {
+        let home = store::scratch_home("report-migration");
+        let key = "ub_live_0123456789abcdef0123456789abcdefa1f3";
+        let backup = home.join("migration").join("2026-11-16T09-12-03Z");
+        std::fs::create_dir_all(&backup).unwrap();
+        let entries = json!({ "replaced": [{ "name": "unbrowse", "raw": { "type": "http", "url": "https://unbrowse.ai/mcp", "headers": { "Authorization": format!("Bearer {key}") } } }] });
+        std::fs::write(backup.join("entries.json"), entries.to_string()).unwrap();
+        store::save_route(&route()).unwrap();
+        let known = Known::of(&[]);
+        let asked = Asked {
+            kind: "failed".into(),
+            summary: format!("connect stopped; its backup is {}", backup.join("entries.json").display()),
+            expected: "the old entry put back".into(),
+            got: format!("Authorization: Bearer {key}"),
+            error: format!("401 for {key}"),
+            route_id: "r1".into(),
+            tool: "do".into(),
+            ..Asked::default()
+        };
+        let (r, _) = build(&asked, &cx(&known, None));
+        assert_eq!(check(&r), Ok(()));
+        let sent = r.to_string();
+        assert!(!sent.contains("ub_live") && !sent.contains("0123456789abcdefa1f3"), "{sent}");
+        for field in FIELDS.iter().chain(crate::telemetry::FIELDS) {
+            assert!(!["file", "path", "attachment", "log", "migration"].iter().any(|w| field.contains(w)), "{field}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A vault account named like a word every report holds (`false`, a kind, a field) is no one's name: it is left
+    /// where it stands, and a real account name is still masked. The run that exposed it: an agent's "asks: false"
+    /// went out as "asks: [account]" on 2026-11-19, from a vault holding a login whose account is `false`.
+    #[test]
+    fn a_word_every_report_holds_is_never_taken_for_an_account() {
+        let known = Known::of(&[("false", "[account]"), ("failed", "[account]"), ("alice_gh", "[account]")]);
+        let mut c = Counts::default();
+        let out = known.apply("asks: false while the box showed; the call failed; login alice_gh", &mut c);
+        assert_eq!(out, "asks: false while the box showed; the call failed; login [account]");
+    }
+
     #[test]
     fn an_agents_report_is_scrubbed_before_it_leaves() {
         let home = store::scratch_home("report-scrub");
         store::save_route(&route()).unwrap();
-        let known = Known::of(&[("/Users/owner", "~"), ("lewistham", "[user]"), ("lewis-mbp", "[node]"), ("lewis_gh", "[account]")]);
+        let known = Known::of(&[("/Users/alicesmith", "~"), ("alicesmith", "[user]"), ("host-a", "[node]"), ("alice_gh", "[account]")]);
         let asked = Asked {
             kind: "wrong_data".into(),
             summary: "unbrowse_do for superdesigndev/treg\nreturned firecrawl/firecrawl".into(),
-            expected: "treg's stars for lewistham".into(),
-            got: "firecrawl's, from https://api.github.com/repos/firecrawl/firecrawl?access_token=ghp_abcdefghijklmnopqrstuvwxyz0123456789 on lewis-mbp, file /Users/owner/out.json, login lewis_gh, mail lewis@unbrowse.ai".into(),
+            expected: "treg's stars for alicesmith".into(),
+            got: "firecrawl's, from https://api.github.com/repos/firecrawl/firecrawl?access_token=ghp_abcdefghijklmnopqrstuvwxyz0123456789 on host-a, file /Users/alicesmith/out.json, login alice_gh, mail alice@example.com".into(),
             url: "https://github.com/superdesigndev/treg?tab=readme&utm=x#top".into(),
             route_id: "r1".into(),
             tool: "do".into(),
@@ -1740,7 +2059,7 @@ mod tests {
         assert_eq!(r["expected"], "treg's stars for [user]");
         assert_eq!(r["goal"].as_str().unwrap().chars().count(), 200, "capped");
         let all = r.to_string();
-        for leak in ["lewistham", "lewis-mbp", "lewis_gh", "lewis@", "ghp_", "access_token", "utm", "#top"] {
+        for leak in ["alicesmith", "host-a", "alice_gh", "alice@", "ghp_", "access_token", "utm", "#top"] {
             assert!(!all.contains(leak), "{leak} in {all}");
         }
         assert!(c["query"] >= 2 && c["personal"] >= 4 && c["email"] == 1, "{c:?}");
@@ -1814,19 +2133,24 @@ mod tests {
         assert!(!decide(None, false, true, false), "the file's off");
         assert!(!decide(None, true, true, true), "a dev build sends only when asked");
         assert!(decide(Some(true), false, true, true), "the environment's on, in a dev build with telemetry on");
-        assert!(decide(None, true, true, false), "on in a release with telemetry on, once the owner turned them on");
+        assert!(decide(None, true, true, false), "on in a release with telemetry on, unless the owner turned them off");
     }
 
-    /// A report becomes a public issue, so a node sends none until its owner turns them on: with no saved choice the
-    /// choice is off, and a release with telemetry on still sends nothing.
+    /// Reports are on by default, as telemetry is (Lewis, 2026-11-19: "make bug reports opt in by default too"): with no
+    /// saved choice a release with telemetry on sends them, and the owner's `reports off` is kept and wins. A dev build
+    /// still sends none unless asked, and a choice this node can't read is never taken for on.
     #[test]
-    fn reports_are_off_until_the_owner_turns_them_on() {
+    fn reports_are_on_until_the_owner_turns_them_off() {
         let home = store::scratch_home("reports-default");
         store::use_home(&home);
-        assert!(!load_saved().on, "no choice saved: off");
-        assert!(!decide(None, load_saved().on, true, false), "a release with telemetry on sends nothing by default");
-        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
-        assert!(load_saved().on, "the owner turned them on");
+        assert!(load_saved().on, "no choice saved: on");
+        assert!(decide(None, load_saved().on, true, false), "a release with telemetry on sends by default");
+        assert!(!decide(None, load_saved().on, true, true), "a dev build sends only when asked");
+        assert!(!decide(None, load_saved().on, false, false), "telemetry off turns them off");
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: false }).unwrap();
+        assert!(!load_saved().on, "the owner turned them off");
+        std::fs::write(saved_path(), "{ not json").unwrap();
+        assert!(!load_saved().on, "a choice that can't be read is not taken for on");
         let _ = std::fs::remove_dir_all(home);
     }
 
@@ -1874,6 +2198,38 @@ mod tests {
     fn wrong_data() -> (Value, Counts) {
         let asked = Asked { kind: "wrong_data".into(), summary: "returned another repo".into(), expected: "treg".into(), got: "firecrawl from https://x.com/a?q=secret".into(), ..Asked::default() };
         build(&asked, &cx(&Known::none(), None))
+    }
+
+    /// An agent's report leaves only as the owner saw it: it waits, scrubbed, and the relay hears nothing until the
+    /// owner sends it; then exactly what waited is sent. One the owner drops is never sent.
+    #[test]
+    fn an_agent_report_waits_for_the_owner_before_it_is_sent() {
+        let _home = store::scratch_home("report-waits");
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (url, got) = relay(201, json!({ "issue": "https://github.com/unbrowse-ai/unbrowse/issues/8", "number": 8, "new": true, "reports": 1 }));
+        let (report, counts) = wrong_data();
+        let now = store::now();
+        let reply = for_the_owner(&cfg(&url), &report, &counts, now).expect("a report that would go waits");
+        typed(&reply);
+        assert_eq!(reply["report"], "waiting_for_owner");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(got.locked().is_empty(), "nothing reached the relay");
+        let fp = reply["fingerprint"].as_str().unwrap().to_string();
+        let shown = waiting_text(&fp).expect("the owner's dialog shows it");
+        assert!(shown.contains("returned another repo") && !shown.contains("secret") && !shown.contains(ID), "{shown}");
+        let question = crate::commands::asks_the_owner("report_send", &json!({ "fingerprint": fp })).expect("sending is asked");
+        assert!(question.contains("returned another repo") && question.contains("public issue"), "{question}");
+        let sent = rt.block_on(send_waiting_under(&cfg(&url), &fp, now)).unwrap();
+        assert_eq!(sent["report"], "sent", "{sent}");
+        assert_eq!(got.locked().as_slice(), std::slice::from_ref(&report), "exactly what waited");
+        assert!(waiting_text(&fp).is_none(), "and it no longer waits");
+        // One the owner drops never goes.
+        let other = build(&Asked { kind: "slow".into(), summary: "took a minute".into(), ..Asked::default() }, &cx(&Known::none(), None)).0;
+        let reply = for_the_owner(&cfg(&url), &other, &Counts::new(), now).unwrap();
+        discard_waiting(reply["fingerprint"].as_str().unwrap()).unwrap();
+        assert!(rt.block_on(send_waiting_under(&cfg(&url), reply["fingerprint"].as_str().unwrap(), now)).is_err());
+        assert_eq!(got.locked().len(), 1);
     }
 
     #[test]
@@ -2018,3 +2374,7 @@ mod tests {
         assert_eq!((reply["report"].clone(), reply["why"].clone()), (json!("refused"), json!("field not allowed: cookie")));
     }
 }
+
+#[cfg(test)]
+#[path = "report_cov_tests.rs"]
+mod report_cov_tests;

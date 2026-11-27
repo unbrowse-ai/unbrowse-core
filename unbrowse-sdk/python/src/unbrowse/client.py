@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import socket
 import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import warnings
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union
 
 from . import _generated as wire
+from ._proof import answer_holds, node_proof, port_of, token_key
+from ._signed import STREAM, answer_is_the_nodes, body_hash, sign_request
 from ._generated import primitive_request
 from .browser import Browser
 from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, JudgeResult, LinkPreview, Login, PagesResult, ReportResult, Route, Whoami
@@ -256,7 +261,7 @@ class UnbrowseNode:
         self._ensure_started()
         if not self._token:
             raise error_for(
-                "no agent token: pass token= or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)",
+                "no agent token: pass token= or set UNBROWSE_AGENT_TOKEN (`unbrowse agent token` prints one; `unbrowse agent new <name>` makes a key of the agent's own)",
                 401,
                 "unauthorized",
             )
@@ -269,6 +274,9 @@ class UnbrowseNode:
 
     def _primitive(self, tool: str, args: Dict[str, Any], timeout: Optional[float] = None) -> Any:
         """One agent primitive, as its ``/v1`` route takes it (``_generated.PRIMITIVES``), answering the wire record."""
+        if tool == "unbrowse_call" and args.get("browser") == "never":
+            if (self._primitive("unbrowse_whoami", {}, timeout=timeout) or {}).get("call_browser") is not True:
+                raise error_for("this node does not support browser: never on direct route calls. Update it or leave browser unset", 0, "unsupported")
         method, path, body = primitive_request(tool, args)
         return self._request(method, path, body, timeout=timeout)
 
@@ -276,7 +284,19 @@ class UnbrowseNode:
         """Which agent key this client holds, and the node it's live on. A cheap way to check the setup."""
         r: wire.Whoami = self._primitive("unbrowse_whoami", {})
         fetch = r.get("browser_fetch")
-        return Whoami(agent=r.get("agent", ""), address=r.get("address", ""), node=r.get("node", ""), browser=r.get("browser"), browser_fetch=fetch if isinstance(fetch, bool) else None)
+        return Whoami(agent=r.get("agent", ""), address=r.get("address", ""), node=r.get("node", ""), browser=r.get("browser"), browser_fetch=fetch if isinstance(fetch, bool) else None, owner=r.get("owner"))
+
+    def setup(self, do: Optional[str] = None, host: Optional[str] = None) -> Dict[str, Any]:
+        """The node's setup, step by step: each step done or not, a line saying where it stands, and the ``setup`` call
+        that does it. ``do`` acts on one (``accept_terms``, ``sign_in``, ``connect_apps``, ``web``, ``connect_site``
+        with ``host``), asking the owner on their screen first. ``person`` in the answer is what to hand them (a link, a
+        place in the app), never a command to type."""
+        args: Dict[str, Any] = {}
+        if do:
+            args["do"] = do
+        if host:
+            args["host"] = host
+        return self._primitive("unbrowse_setup", args)
 
     def capabilities(self) -> Capabilities:
         """What the node can do now: whether it has its browser (``present``, ``missing``, ``installing``, or
@@ -286,16 +306,44 @@ class UnbrowseNode:
         w = self.whoami()
         return Capabilities(browser=w.browser or "unknown", fetches_browser=w.browser_fetch is True, browser_option=w.browser is not None)
 
-    def candidates(self) -> Dict[str, Any]:
-        """Routes this agent could verify to earn from their pools (spec §74), when the owner turned on Earn from routes I
-        use: ranked by what a UNB staked there can expect from the pool over the next window, less one check
-        (``net_per_unb``), each with the live entries to check through. The entry picked is the one the wallet answers
-        for."""
-        return self._primitive("unbrowse_verify_candidates", {})
+    def observe(self, site: str = "", session: str = "", goal: str = "") -> Dict[str, Any]:
+        """The page in the node's browser as actions, not text: each interactive element with its stable ref, role,
+        name, state and the commands it takes (click, fill, type, select, check). Nothing is clicked and nothing is
+        paid. Use the same ``site`` and ``session`` with :meth:`browse`."""
+        return self._primitive("unbrowse_observe", {"site": site, "session": session, "goal": goal})
 
-    def verify(self, route: str, entry: str, amount: float) -> Dict[str, Any]:
-        """Stakes ``amount`` UNB of the owner's bond on ``route`` and checks it through ``entry``; 0 takes it off."""
-        return self._primitive("unbrowse_verify", {"route": route, "entry": entry, "amount": amount})
+    def challenge(
+        self,
+        action: str,
+        url: str = "",
+        site: str = "",
+        session: str = "",
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        to_x: Optional[float] = None,
+        to_y: Optional[float] = None,
+        text: Optional[str] = None,
+        key: Optional[str] = None,
+        ms: Optional[int] = None,
+        quick: Optional[bool] = None,
+        steps: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """A page that asks for a person, met with your own eyes: ``look`` shows it as a picture (``image``, at ``w`` x
+        ``h`` CSS pixels) with its text and ``asks`` (whether it still asks), and ``click``, ``drag``, ``type``,
+        ``press``, ``wait`` or ``done`` take one step. Every reply is the page again, so you see what your step did;
+        ``asks`` is the page's own answer. For a short challenge timer, ``quick=True`` lands a hand step with no
+        picture after it, and ``steps`` lands a batch of hand steps (``{action, x, y, ...}``) over one browser
+        attachment (it overrides ``action``); ``look`` afterwards."""
+        return self._primitive(
+            "unbrowse_challenge",
+            {"action": action, "url": url, "site": site, "session": session, "x": x, "y": y, "to_x": to_x, "to_y": to_y, "text": text, "key": key, "ms": ms, "quick": quick, "steps": steps},
+        )
+
+    def inspect(self, route_id: str) -> Dict[str, Any]:
+        """A route's values before you call or change it: each step, each field's class and where it comes from,
+        whether a step needs a browser, the scripts the route carries, and its own description. Nothing is called and
+        nothing is paid; no value is shown, only its class and where it came from."""
+        return self._primitive("unbrowse_inspect", {"route_id": route_id})
 
     def search(self, query: str = "") -> List[Route]:
         """Routes for what you want, by plain words or the site's name.
@@ -306,6 +354,16 @@ class UnbrowseNode:
         r: wire.SearchResult = self._primitive("unbrowse_search", {"query": query})
         return [Route.of(x) for x in (r or {}).get("routes") or []]
 
+    def walk(self, url: str, goal: str = "", pick: Optional[int] = None, what: str = "", session: str = "") -> Dict[str, Any]:
+        """The calls a page makes, so you can pick the one that does your goal instead of guessing.
+
+        Walks ``url`` once in the node's browser (or reuses the walk this session already made) and returns its
+        candidates: ``index`` (the candidate's own index to pick), method, host, path, status, bytes, the top-level
+        keys of the answer, and ``page`` when it is the page itself. With ``pick`` the node keeps that candidate as a
+        route, named ``what`` (or ``goal``), and returns it in ``route``, ready for :meth:`call`.
+        """
+        return self._primitive("unbrowse_walk", {"url": url, "goal": goal, "pick": pick, "what": what, "session": session})
+
     def do(
         self,
         goal: str,
@@ -314,6 +372,8 @@ class UnbrowseNode:
         *,
         browser: Optional[str] = None,
         fields: Optional[Sequence[str]] = None,
+        wait_ms: Optional[int] = None,
+        ask: Optional[str] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
     ) -> DoResult:
@@ -340,9 +400,19 @@ class UnbrowseNode:
         ``fields`` are the answer's fields to get besides the ones a call hands back by default (the goal's fields and
         each record's name), by the paths ``result.fields.more`` lists, or ``["*"]`` for the whole answer.
 
+        ``wait_ms`` is how long the node waits for the answer (its default 45 s, at most 300 s): when its work goes on
+        past that (learning the page, waiting for the site's browser), the answer is ``still_working`` (``how ==
+        "working"``) with its ``ask``, and the work goes on: ``do("", ask=r.ask)`` collects it, waiting again. Without
+        ``wait_ms`` the client collects it itself, within its own wait, so a caller sees the answer as before.
+
         ``pays_usd`` and ``pays`` are accepted from older code and ignored: nothing is sent for them.
         """
         _ignored(pays_usd, pays)
+        if ask:
+            collect: Dict[str, Any] = {"ask": ask, "session": self.session}
+            if wait_ms is not None:
+                collect["wait_ms"] = int(wait_ms)
+            return self._collected(self._primitive("unbrowse_do", collect), wait_ms)
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
         if browser == "never":
@@ -356,7 +426,17 @@ class UnbrowseNode:
             args["browser"] = browser  # type: ignore[typeddict-item]
         if fields:
             args["fields"] = list(fields)  # type: ignore[typeddict-item]
-        return DoResult.of(self._primitive("unbrowse_do", dict(args)))
+        if wait_ms is not None:
+            args["wait_ms"] = int(wait_ms)  # type: ignore[typeddict-item]
+        return self._collected(self._primitive("unbrowse_do", dict(args)), wait_ms)
+
+    def _collected(self, r: Any, wait_ms: Optional[int]) -> DoResult:
+        """A do's answer: as the node gave it when the caller said how long to wait; else, while the node is still
+        working on it, collected by its ask until the work ends or the client's own wait runs out."""
+        until = time.monotonic() + self.timeout
+        while wait_ms is None and isinstance(r, dict) and r.get("how") == "working" and r.get("ask") and time.monotonic() < until:
+            r = self._primitive("unbrowse_do", {"ask": r["ask"], "session": self.session})
+        return DoResult.of(r)
 
     def do_pages(
         self,
@@ -366,6 +446,8 @@ class UnbrowseNode:
         *,
         browser: Optional[str] = None,
         fields: Optional[Sequence[str]] = None,
+        wait_ms: Optional[int] = None,
+        ask: Optional[str] = None,
     ) -> PagesResult:
         """Several pages at once, each done as ``do`` does one url, side by side on the node.
 
@@ -374,7 +456,20 @@ class UnbrowseNode:
         site's other pages (another coin's, item's or user's) in one call each. Each answer is cut to how it went, its
         time and its data; a page that needs clicks or typing says so (``how == "browse"``) and isn't opened: ask
         ``do`` for it alone. At most 100 pages. ``browser`` and ``fields`` are as for ``do``.
+
+        The batch is one ask (``ask``) and each page an ask of its own (each page's ``ask``). Answered within ``wait_ms``
+        (the node's 40 s unsaid) while pages are still being learned, it says ``still_working``, with the pages answered
+        so far and the rest ``how == "working"``, listed in ``pending``: ``do_pages("", [], ask=r.ask)`` collects the
+        whole batch, and ``do("", ask=page.ask)`` that page alone.
         """
+        if ask:
+            collect: Dict[str, Any] = {"ask": ask, "session": self.session}
+            if wait_ms is not None:
+                collect["wait_ms"] = int(wait_ms)
+            r = self._primitive("unbrowse_do", collect)
+            if (r or {}).get("how") != "pages":
+                raise error_for("this ask is not a batch of pages: collect it with do", 0, "unsupported")
+            return PagesResult.of(r)
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
         asked: List[Dict[str, Any]] = []
@@ -393,6 +488,8 @@ class UnbrowseNode:
             args["browser"] = browser
         if fields:
             args["fields"] = list(fields)
+        if wait_ms is not None:
+            args["wait_ms"] = int(wait_ms)
         r = self._primitive("unbrowse_do", args)
         if (r or {}).get("how") != "pages":
             raise error_for("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported")
@@ -404,6 +501,7 @@ class UnbrowseNode:
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         fields: Optional[Sequence[str]] = None,
+        browser: Optional[Literal["auto", "never"]] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
     ) -> CallResult:
@@ -421,6 +519,8 @@ class UnbrowseNode:
         args: wire.CallArgs = {"route_id": route_id, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
         if fields:
             args["fields"] = list(fields)
+        if browser is not None:
+            args["browser"] = browser
         return CallResult.of(self._primitive("unbrowse_call", dict(args)))
 
     def open(self, link: str) -> LinkPreview:
@@ -432,7 +532,7 @@ class UnbrowseNode:
     def logins(self) -> List[Login]:
         """Logins saved on the node, as references (``vault:<site>:<account>``). Values never leave the node."""
         r: wire.LoginsResult = self._primitive("unbrowse_logins", {})
-        return [Login(ref=x.get("ref", ""), site=x.get("site", ""), code=x.get("code")) for x in (r or {}).get("logins") or []]
+        return [Login(ref=x.get("ref", ""), site=x.get("site", ""), code=x.get("code"), from_=x.get("from")) for x in (r or {}).get("logins") or []]
 
     def cards(self) -> List[Card]:
         """Payment cards saved on the node, each by its label and last four digits, with a reference for every field a
@@ -493,24 +593,14 @@ class UnbrowseNode:
         r: wire.JudgeResult = self._primitive("unbrowse_judge", args)
         return JudgeResult.of(r or {})
 
-    def answer_bounty(
-        self,
-        route_id: str,
-        verdict: str,
-        *,
-        intent: Optional[str] = None,
-        bounty: Optional[int] = None,
-        report: Optional[int] = None,
-    ) -> wire.BountyAnswer:
-        """Answer what a call's ``bounties`` asked (spec §88), once each.
+    def answer_bounty(self, route_id: str, verdict: str, *, bounty: int, entry: str) -> wire.BountyAnswer:
+        """Answer what a call's ``bounties.confirm`` asked (spec ch. 8), once each, with its ``bounty`` and ``entry``.
 
-        ``intent`` (an ``intent_id`` from ``bounties.judge``) with ``verdict="right"``: this route does that bounty's
-        intent, and the node reports it for the bounty, free. ``bounty`` and ``report`` (from ``bounties.release`` or
-        ``bounties.owed``) with ``"right"``: the reported route's answer does your owner's bounty, and your next paid call to
-        the entry names it, so the bounty is released to the builder once that call is claimed (spec §84): call the entry
-        once more. ``"wrong"`` declines that report.
+        ``verdict="right"``: the answer you got from that entry does your owner's bounty, and the node asks your owner,
+        confirming the bounty (it buys that entry's coin) only on their yes. ``"wrong"``: it doesn't, and you won't be
+        asked about that entry again. Never call an entry only to answer: calls are paid.
         """
-        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "intent": intent, "bounty": bounty, "report": report}
+        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "bounty": bounty, "entry": entry}
         return self._primitive("unbrowse_judge", args)
 
     def browser(self, goal: str = "", site: str = "", session: Optional[str] = None) -> Browser:
@@ -534,33 +624,103 @@ class UnbrowseNode:
         return BrowseReply.of(self._primitive("unbrowse_browse", dict(browse), timeout=timeout))
 
     def mcp_server(self) -> Dict[str, Any]:
-        """The node as an MCP server (Streamable HTTP), for agent frameworks that take one.
+        """The node as an MCP server, for agent frameworks that take one: ``unbrowse mcp`` over stdio.
 
-        Tools ``unbrowse_do``, ``unbrowse_browse``, ``unbrowse_search``, ``unbrowse_call`` and ``unbrowse_report``.
-        Carries the token: keep it out of logs.
+        Tools ``unbrowse_do``, ``unbrowse_browse``, ``unbrowse_search``, ``unbrowse_call`` and ``unbrowse_report``. The
+        bridge signs each message with the token, so the framework never sends the token, and a process that took or
+        relays the node's address never sees it. The config carries the token in the bridge's environment: keep it out
+        of logs.
         """
-        if not self._token:
+        self._ensure_started()
+        token = self._token
+        if not token:
             raise error_for("no agent token: pass token= or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized")
-        return {"type": "http", "url": f"{self.base_url}/mcp", "headers": {"Authorization": f"Bearer {self._token}"}}
+        prove_node(self.base_url, token, self.timeout)
+        # ``unbrowse mcp`` signs each message with the token: the framework never sends it over a transport of its own.
+        return {"type": "stdio", "command": "unbrowse", "args": ["mcp"], "env": {"UNBROWSE_NODE": self.base_url, "UNBROWSE_AGENT_TOKEN": token}}
+
+
+def prove_node(base_url: str, token: str, timeout: Optional[float]) -> None:
+    """Asks what listens at ``base_url`` to answer a fresh challenge with ``token`` before the token goes there: only the
+    node the token is for can (``/v1/node/proof``). Raises ``AuthenticationError`` when it can't (the listener isn't the
+    node, or the node no longer holds the token), and the token is never sent."""
+    port = port_of(base_url)
+
+    def refused(why: str) -> UnbrowseError:
+        return error_for(f"{why}; the token wasn't sent", 401, "unauthorized")
+
+    if port is None:
+        raise refused(f"the node's address ({base_url}) names no port to prove")
+    challenge = os.urandom(32)
+    url = f"{base_url}/v1/node/proof?challenge={challenge.hex()}&key={token_key(token)}"
+    wait = min(timeout, 30.0) if timeout else 30.0
+    try:
+        with _NO_REDIRECT.open(urllib.request.Request(url, method="GET"), timeout=wait) as res:
+            answer = _json(res.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        answer = _json(e.read().decode("utf-8", "replace"))
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, (socket.timeout, TimeoutError)):
+            raise error_for(f"the node didn't answer within {wait} s", 0, "timeout") from None
+        raise error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({e.reason})", 0, "unreachable") from None
+    except (socket.timeout, TimeoutError):
+        raise error_for(f"the node didn't answer within {wait} s", 0, "timeout") from None
+    except ConnectionError as e:
+        raise error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({e})", 0, "unreachable") from None
+    if not answer_holds(answer, node_proof(token, port, challenge)):
+        raise refused(f"what answers at {base_url} couldn't prove it is the node this token is for (or the node no longer holds the token)")
+
+
+class _Unfollowed(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect: a request to the node goes to its address and nowhere else, and an answer that points
+    elsewhere ends it (as the ``HTTPError`` it is)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+#: Every request to the node, the proof included, goes through this opener.
+_NO_REDIRECT = urllib.request.build_opener(_Unfollowed)
 
 
 def _send(base_url: str, token: Optional[str], method: str, path: str, body: Optional[Dict[str, Any]], timeout: Optional[float], raw: bool = False) -> Any:
-    """One request to the node: the answer as JSON, or with ``raw`` the open response itself (a stream, a picture),
-    which the caller closes. Without a token it goes unsigned, for a proxy in front of the node that signs it."""
-    headers = {"authorization": f"Bearer {token}"} if token else {}
-    data = None
-    if body is not None:
+    """One request to the node: the answer as JSON, or with ``raw`` the open response itself (a stream) or its bytes (a
+    picture), which the caller closes. Without a token it goes as it is, for a proxy in front of the node that adds what
+    it needs. With one, the listener proves first that it is the node the token is for (``prove_node``), so nothing a
+    request says goes to one that can't reach the node; the request is signed with the token, which is never sent
+    (``_signed``), and an answer is used only when the node signed it for this request."""
+    if token:
+        prove_node(base_url, token, timeout)
+    url = f"{base_url}{path}"
+    data = json.dumps(body).encode() if body is not None else None
+    headers: Dict[str, str] = {}
+    nonce = ""
+    if token:
+        headers, nonce = sign_request(token, method, url, data or b"")
+    if data is not None:
         headers["content-type"] = "application/json"
-        data = json.dumps(body).encode()
-    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        res = urllib.request.urlopen(req, timeout=timeout)
-        if raw:
+        res = _NO_REDIRECT.open(req, timeout=timeout)
+        streams = (res.headers.get("content-type") or "").startswith("text/event-stream")
+        if raw and streams:
+            if token and not answer_is_the_nodes(token, res.status, res.headers, STREAM, nonce):
+                res.close()
+                raise _not_the_nodes(base_url, res.status)
+            res.unbrowse_nonce = nonce  # type: ignore[attr-defined]
             return res
         with res:
-            text = res.read().decode("utf-8", "replace")
+            got = res.read()
+            status, answer_headers = res.status, res.headers
     except urllib.error.HTTPError as e:
-        text = e.read().decode("utf-8", "replace")
+        if 300 <= e.code < 400:
+            raise error_for(f"what answered at {base_url} pointed elsewhere (status {e.code}): a request to the node is never sent on", 0, "unreachable") from None
+        # A refusal the node didn't sign (it couldn't tell whose the request was) may be anyone's words: only its status
+        # is read, and what is said is this client's own. One the node signed is said in its words.
+        got = e.read()
+        if token and not answer_is_the_nodes(token, e.code, e.headers, body_hash(got), nonce):
+            raise error_for(unsigned_refusal(e.code), e.code, CODES.get(e.code, f"http_{e.code}")) from None
+        text = got.decode("utf-8", "replace")
         parsed = _json(text)
         why = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), str) else (text or e.reason)
         # A code the node names (``browser_missing``) says more than the status; a node from before codes names none.
@@ -575,7 +735,33 @@ def _send(base_url: str, token: Optional[str], method: str, path: str, body: Opt
         raise error_for(f"the node didn't answer within {timeout} s", 0, "timeout") from None
     except ConnectionError as e:
         raise error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({e})", 0, "unreachable") from None
+    text = got.decode("utf-8", "replace")
+    if token and not answer_is_the_nodes(token, status, answer_headers, body_hash(got), nonce):
+        raise _not_the_nodes(base_url, status)
+    if raw:
+        return io.BytesIO(got)
     return _json(text)
+
+
+def _not_the_nodes(base_url: str, status: int) -> UnbrowseError:
+    return error_for(
+        f"what answered at {base_url} didn't sign its answer as the node this token is for does (status {status}): nothing it said is used or shown",
+        0,
+        "unreachable",
+    )
+
+
+def unsigned_refusal(status: int) -> str:
+    """What a client says of a refusal the node didn't sign, by its status alone: the node signs every answer once it
+    knows whose the request is, so an unsigned one is the node refusing before that (an unknown key, a bad signature, a
+    clock too far off, a node not ready) or something else holding its address. Its words are never shown."""
+    said = {
+        401: "the node refused this request before it could tell whose it was: the key may be unknown, revoked or expired, or this machine's clock too far off (get a fresh key: `unbrowse connect`, or `unbrowse agent token`)",
+        413: "the request was larger than the node takes",
+        421: "the node takes requests at 127.0.0.1 or localhost on its own port only",
+        503: "the node isn't ready for this (starting, paused, or waiting for its key, or it couldn't record the request): try again shortly",
+    }.get(status, "the node refused this request")
+    return f"{said} (status {status}; the answer wasn't signed, so nothing it said is shown)"
 
 
 def _json(text: str) -> Any:

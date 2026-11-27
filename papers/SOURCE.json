@@ -1,55 +1,55 @@
 {
   "repo": "lekt9/unbrowse-papers",
   "ref": "origin/staging",
-  "commit": "415d6e196b519bafa8bc30d698e5020c7b5e2c47",
+  "commit": "c7e14fc09a7829bf3d188baeed35fe584b5ec720",
   "files": {
     "abstract.md": {
       "from": "papers/build/abstract.md",
-      "sha256": "84b6ea3b75e53cac837a7093658538d5adf8a2ba3af59e77113e51d36bdd2d7e"
+      "sha256": "7a57b9a644b23766a323115ab13aa42b60225d642a32815ccfaa5677517bb5ea"
     },
     "abstract.pdf": {
       "from": "papers/build/abstract.pdf",
-      "sha256": "79faab525469deb5c81393c7b6ce4ad1ec6a0a08fd3ccdaae42987437b6de90f"
+      "sha256": "dabfc6bb4d41498eb269c02f8d063c3d21d4c38648179e813d04bae718c89a38"
     },
     "whitepaper.md": {
       "from": "papers/build/whitepaper.md",
-      "sha256": "dbee7b795de3b99b9d2e48433b3e923e2905445fcd352ef502cb4be7dbbe7e4a"
+      "sha256": "0feb529e04058f57432a6bb28a23dfb5d67497e7cba246bcb3c552a9cec1192d"
     },
     "whitepaper.pdf": {
       "from": "papers/build/whitepaper.pdf",
-      "sha256": "af8b8737e4d216612f7dc736172274c1ab068b204992345a5db6021c74ce6ee7"
+      "sha256": "06f3c07bce6f0b37fbce25b27e812fea8618027bb9453a2bf948534aedb0ac46"
     },
     "economy.md": {
       "from": "papers/build/economy.md",
-      "sha256": "09c0ae9714ed7e88bf90ec6a46ee4530f597720ded3525f9f7b3adf05f885792"
+      "sha256": "1560e0393ea7f464ddd08b3da32fb033c85111d062d81ba940289eb2069db0d5"
     },
     "economy.pdf": {
       "from": "papers/build/economy.pdf",
-      "sha256": "04f15d7ad3d3045abcb3e5f87eca9eb4b670825cd11679ce3b9a07c568fdd82e"
+      "sha256": "6ec228ccafe636bb30713a39f8ff76bb574fac9cc96b809f6475b28b4ed426a6"
     },
     "selection.md": {
       "from": "papers/build/selection.md",
-      "sha256": "b329300576c5d6ff4469dab82d852512a93c8a78b4ab88f526712186130cd300"
+      "sha256": "933d18dc3a622aa50f00143602e2b562e630b8f30c0750d613aaf3fe79913708"
     },
     "selection.pdf": {
       "from": "papers/build/selection.pdf",
-      "sha256": "43ec8c18aa890769f016f612736200c1ae4f1a26a08a1d79028ce491b6b8696e"
+      "sha256": "5fb92f3042a62e62f83f44098a6dfbba6080d22f867beee3da932ce555f2a1e0"
     },
     "protocol.md": {
       "from": "protocol/build/spec.md",
-      "sha256": "936212942e8a0b2334442179855ec080c13f960eb2a057023dfff3981fdec08e"
+      "sha256": "49e4270c51ef163aba7192a8a3d53b5317f379d5a8072e475cb4d409d5e7c393"
     },
     "protocol.pdf": {
       "from": "protocol/build/spec.pdf",
-      "sha256": "e73cb748941d2b4daaff5aeb61300e36e976965e423137edf62dd702d33321ee"
+      "sha256": "201582b14b91fc025065574f42d6609a74e2e8ca55918a4b3e70488e8ddaac97"
     },
     "params.toml": {
       "from": "protocol/params.toml",
-      "sha256": "3a061f6c4f007df09a37ec71227ab7ae5ed4ebfe78ec4132842ee237f2109044"
+      "sha256": "0c38c67eacb03873bd242f94e2e855bdb306ee2f611a7f70ecc9cf5b0aab2a4d"
     },
     "mining-the-machine-web.pdf": {
       "from": "arxiv/main.pdf",
-      "sha256": "e861c7f7708c82508913f10e4369dca2379befa1953d811fb3c707540be2460e"
+      "sha256": "1d4a98f49626883371f3b4568b8fd82c16fb7db138ea99b34fa7e617ecad2e12"
     },
     "internal-apis-drift.pdf": {
       "from": "paper/internal-apis-maintenance.pdf",

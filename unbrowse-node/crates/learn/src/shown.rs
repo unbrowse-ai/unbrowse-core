@@ -13,6 +13,9 @@ use crate::trace::Exchange;
 /// scripts fill in (or a refusal): what it shows reaches the walk only once the agent reads the page.
 pub const LEAST_WORDS: usize = 60;
 
+/// How many places a value must stand at in what a page showed for the page to list records of it (`Shown::lists`).
+pub const RECORDS: usize = 3;
+
 /// The most values of one answer looked for in the page: a big answer says what it shares with the page early.
 const MOST_VALUES: usize = 4000;
 
@@ -92,6 +95,13 @@ impl Shown {
         spelled_first && spelled_rest && ids.iter().all(|i| self.served.contains(i))
     }
 
+    /// Whether the page's own document lists records of a value it was asked (`asked`): the value stands whole in what
+    /// it showed at [`RECORDS`] places or more, as a list of results or releases names it on each line. A page that is
+    /// a shell names it in a heading at most, and its records come from elsewhere.
+    pub fn lists(&self, asked: &[String]) -> bool {
+        asked.iter().map(|v| v.to_lowercase()).filter(|v| v.chars().count() >= 3).any(|v| whole_count(&self.text, &v) >= RECORDS)
+    }
+
     /// Whether the page showed enough to judge a call by.
     pub fn judges(&self) -> bool {
         self.words >= LEAST_WORDS
@@ -105,9 +115,35 @@ impl Shown {
     /// `search`) turns up in a vendor's settings and in a page's tabs alike; and a value that is only the site's name
     /// is on every page.
     pub fn says(&self, e: &Exchange) -> bool {
+        e.json_body().is_some_and(|answer| self.says_of(&answer))
+    }
+
+    /// Whether `e`'s answer says what a page that lists records showed: [`RECORDS`] of the things it showed or more,
+    /// besides the values the page was asked (`asked`) and their words, as the records the page lists do. A record
+    /// about the page's subject names it, as the page's address does, and may share its one line of summary; neither
+    /// is the page's listing.
+    pub fn says_besides(&self, e: &Exchange, asked: &[String]) -> bool {
+        let asked: Vec<String> = asked.iter().map(|a| squash(a)).collect();
+        let words: Vec<String> = asked.iter().flat_map(|a| a.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>()).collect();
+        let found = std::cell::RefCell::new(std::collections::BTreeSet::new());
         let Some(answer) = e.json_body() else { return false };
+        self.says_where(&answer, &|t: &str| {
+            if !asked.iter().any(|a| a == t) && !words.iter().any(|w| w == t) {
+                found.borrow_mut().insert(t.replace(',', ""));
+            }
+            found.borrow().len() >= RECORDS
+        })
+    }
+
+    /// [`Shown::says`], of an answer in hand: whether one of its values is one the page showed.
+    pub fn says_of(&self, answer: &Value) -> bool {
+        self.says_where(answer, &|_| true)
+    }
+
+    /// [`Shown::says_of`], of the values `counts` keeps.
+    fn says_where(&self, answer: &Value, counts: &dyn Fn(&str) -> bool) -> bool {
         let mut values = Vec::new();
-        said(&answer, &mut values);
+        said(answer, &mut values);
         values.into_iter().take(MOST_VALUES).any(|v| {
             let telling = match &v {
                 Said::Figure(_) => true,
@@ -116,7 +152,7 @@ impl Shown {
             let t = match &v {
                 Said::Figure(t) | Said::Text(t) => t,
             };
-            telling && !self.names.contains(t) && whole_in(&self.text, t)
+            telling && !self.names.contains(t) && whole_in(&self.text, t) && counts(t)
         })
     }
 }
@@ -197,6 +233,17 @@ fn squash(s: &str) -> String {
 }
 
 /// Whether `text` holds `value` whole: not as part of a longer word or number.
+/// How many places `value` stands whole at in `text`.
+fn whole_count(text: &str, value: &str) -> usize {
+    text.match_indices(value)
+        .filter(|(at, _)| {
+            let before = text[..*at].chars().next_back();
+            let after = text[at + value.len()..].chars().next();
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
+        .count()
+}
+
 fn whole_in(text: &str, value: &str) -> bool {
     text.match_indices(value).any(|(at, _)| {
         let before = text[..at].chars().next_back();
@@ -230,6 +277,33 @@ mod tests {
 
     fn filler() -> String {
         (0..LEAST_WORDS).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ")
+    }
+
+    /// A page lists records of what it was asked when the value stands whole at three places or more of what it
+    /// showed; one heading naming it, or the value inside longer words, is no listing.
+    #[test]
+    fn a_page_that_names_the_ask_on_each_line_lists_its_records() {
+        let at = "https://shop.example/c/desks";
+        let listing = Shown::of([&page(&format!("<li>Oak desk, small</li><li>Oak desk, tall</li><li>White oak desk</li>{}", filler()))], &[], at);
+        assert!(listing.lists(&["Oak Desk".to_string()]));
+        assert!(!listing.lists(&["ok".to_string()]), "a value under three letters names nothing");
+        let heading = Shown::of([&page(&format!("<h1>Oak desk</h1><p>Our range</p>{}", filler()))], &[], at);
+        assert!(!heading.lists(&["oak desk".to_string()]), "a heading names it once");
+        let inside = Shown::of([&page(&format!("<p>oakdesks oakdesk oakdesker</p>{}", filler()))], &[], at);
+        assert!(!inside.lists(&["oakdesk".to_string()]), "inside longer words it stands whole once");
+    }
+
+    /// An answer says what a listing page showed when three things it showed are in it besides the ask and its words.
+    #[test]
+    fn an_answer_says_a_listing_by_three_things_it_showed_besides_the_ask() {
+        let shown = Shown::of([&page(&format!("<li>Oak Writing Desk</li><li>Pine Standing Desk</li><li>Walnut Corner Desk</li>{}", filler()))], &[], "https://shop.example/c/desks");
+        let three = exchange("https://api.shop.example/items", "application/json", r#"{"items":[{"name":"Oak Writing Desk"},{"name":"Pine Standing Desk"},{"name":"Walnut Corner Desk"}]}"#);
+        assert!(shown.says_besides(&three, &["desk".to_string()]));
+        assert!(!shown.says_besides(&three, &["Oak Writing Desk".to_string()]), "the ask itself is not one of the three");
+        let one = exchange("https://api.shop.example/items", "application/json", r#"{"query":"desk","items":[{"name":"Oak Writing Desk"}]}"#);
+        assert!(!shown.says_besides(&one, &["desk".to_string()]));
+        let html = exchange("https://api.shop.example/items", "text/html", "<p>Oak Writing Desk</p>");
+        assert!(!shown.says_besides(&html, &[]), "an answer that isn't JSON says nothing here");
     }
 
     #[test]

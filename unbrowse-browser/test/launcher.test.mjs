@@ -1,29 +1,56 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
-import { chmod, copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 const repositoryRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const launcherPath = join(repositoryRoot, 'bin', 'agent-browser.js');
-const postinstallPath = join(repositoryRoot, 'scripts', 'postinstall.js');
+const sharedModules = ['native.js', 'link-native.js'];
 
-async function runLauncher(t, { platform, arch, binaries, args }) {
-  const packageRoot = await mkdtemp(join(tmpdir(), 'agent-browser-launcher-'));
-  const binDirectory = join(packageRoot, 'bin');
-  const copiedLauncherPath = join(binDirectory, 'agent-browser.js');
+// Creates a package directory holding the launcher and the modules it imports.
+async function createPackage(t, packageRoot) {
+  if (!packageRoot) {
+    packageRoot = await mkdtemp(join(tmpdir(), 'agent-browser-launcher-'));
+    t.after(() => rm(packageRoot, { recursive: true, force: true }));
+  }
+  await mkdir(join(packageRoot, 'bin'), { recursive: true });
+  await mkdir(join(packageRoot, 'scripts'), { recursive: true });
+  await writeFile(join(packageRoot, 'package.json'), '{"type":"module"}\n');
+  await copyFile(launcherPath, join(packageRoot, 'bin', 'agent-browser.js'));
+  await chmod(join(packageRoot, 'bin', 'agent-browser.js'), 0o755);
+  for (const name of sharedModules) {
+    await copyFile(join(repositoryRoot, 'scripts', name), join(packageRoot, 'scripts', name));
+  }
+  return packageRoot;
+}
+
+async function writeFakeBinary(path, marker) {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(
+    path,
+    `#!/bin/sh
+printf '%s\\n' ${JSON.stringify(marker)} "$@"
+`,
+  );
+  await chmod(path, 0o755);
+}
+
+// Installs a fake platform package, as npm does for optionalDependencies.
+async function writePlatformPackage(packageRoot, packageName, file, marker) {
+  const directory = join(packageRoot, 'node_modules', ...packageName.split('/'));
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'package.json'), JSON.stringify({ name: packageName }));
+  await writeFakeBinary(join(directory, 'bin', file), marker);
+  return join(directory, 'bin', file);
+}
+
+async function runLauncher(t, { platform, arch, binaries = [], platformPackage, args }) {
+  const packageRoot = await createPackage(t);
   const bootstrapPath = join(packageRoot, 'bootstrap.mjs');
 
-  t.after(() => rm(packageRoot, { recursive: true, force: true }));
-
-  await mkdir(binDirectory, { recursive: true });
-  await writeFile(join(packageRoot, 'package.json'), '{"type":"module"}\n');
-  await copyFile(launcherPath, copiedLauncherPath);
-  await chmod(copiedLauncherPath, 0o755);
   await writeFile(
     bootstrapPath,
     `import { createRequire, syncBuiltinESMExports } from 'node:module';
@@ -38,14 +65,10 @@ await import('./bin/agent-browser.js');
 `,
   );
   for (const { name, marker } of binaries) {
-    const fakeBinaryPath = join(binDirectory, name);
-    await writeFile(
-      fakeBinaryPath,
-      `#!/bin/sh
-printf '%s\\n' ${JSON.stringify(marker)} "$@"
-`,
-    );
-    await chmod(fakeBinaryPath, 0o755);
+    await writeFakeBinary(join(packageRoot, 'bin', name), marker);
+  }
+  if (platformPackage) {
+    await writePlatformPackage(packageRoot, platformPackage.name, platformPackage.file, platformPackage.marker);
   }
 
   return spawnSync(process.execPath, [bootstrapPath, ...args], {
@@ -117,172 +140,127 @@ test('macOS ARM64 launcher keeps selecting the ARM64 executable', async (t) => {
   assert.deepEqual(result.stdout.trim().split('\n'), ['arm64-binary-ran', ...args]);
 });
 
-// The install, run for real against a fake network: `https.get` answers the binary as `plan` says, the release's
-// SHA256SUMS as `plan.sums` says (by default, listing the binary that works), and `npm prefix -g` names `prefix`. Each
-// address asked for is written to stderr as `GET <url>`.
-const BINARY = 'agent-browser-darwin-arm64';
-const WORKS = '#!/bin/sh\necho agent-browser\n';
-const sha256 = (text) => createHash('sha256').update(text).digest('hex');
-const SUMS = `${sha256('another file')}  agent-browser-linux-x64\n${sha256(WORKS)}  ${BINARY}\n`;
-const RELEASE = 'https://github.com/unbrowse-ai/unbrowse-core/releases/download/v0.0.1';
-
-async function packageAt(t, root) {
-  const top = await mkdtemp(join(tmpdir(), 'agent-browser-install-'));
-  t.after(() => rm(top, { recursive: true, force: true }));
-  const packageRoot = join(top, root);
-  await mkdir(join(packageRoot, 'scripts'), { recursive: true });
-  await mkdir(join(packageRoot, 'bin'), { recursive: true });
-  await writeFile(join(packageRoot, 'package.json'), '{"type":"module","version":"0.0.1"}\n');
-  await writeFile(join(packageRoot, 'bin', 'agent-browser.js'), '// the wrapper\n');
-  await copyFile(postinstallPath, join(packageRoot, 'scripts', 'postinstall.js'));
-  return { top, packageRoot, binary: join(packageRoot, 'bin', BINARY) };
-}
-
-async function install({ packageRoot }, plan, prefix = join(packageRoot, 'no-global')) {
-  const bootstrapPath = join(packageRoot, 'bootstrap.mjs');
-  await writeFile(
-    bootstrapPath,
-    `import { createRequire, syncBuiltinESMExports } from 'node:module';
-import { EventEmitter } from 'node:events';
-import { PassThrough } from 'node:stream';
-
-const require = createRequire(import.meta.url);
-const os = require('node:os');
-const https = require('node:https');
-const childProcess = require('node:child_process');
-const whole = ${JSON.stringify(plan)};
-os.platform = () => 'darwin';
-os.arch = () => 'arm64';
-https.get = (url, answer) => {
-  const request = new EventEmitter();
-  process.stderr.write('GET ' + url + '\\n');
-  const sums = url.endsWith('/SHA256SUMS');
-  const plan = sums ? (whole.sums ?? { body: ${JSON.stringify(SUMS)} }) : whole;
-  setImmediate(() => {
-    if (plan.refuse || (sums && whole.refuse)) return request.emit('error', new Error(plan.refuse ?? whole.refuse));
-    const response = new PassThrough();
-    response.statusCode = plan.status ?? 200;
-    response.headers = plan.length === undefined ? {} : { 'content-length': String(plan.length) };
-    answer(response);
-    if (plan.cut) {
-      response.write(plan.body);
-      setImmediate(() => response.destroy(new Error('aborted')));
-    } else {
-      response.end(plan.body ?? '');
-    }
+test('Linux launcher runs the binary from the platform package', async (t) => {
+  const args = ['--version'];
+  const result = await runLauncher(t, {
+    platform: 'linux',
+    arch: 'x64',
+    platformPackage: { name: '@agent-browser/cli-linux-x64-gnu', file: 'agent-browser', marker: 'platform-package-ran' },
+    args,
   });
-  return request;
-};
-const execSync = childProcess.execSync;
-childProcess.execSync = (command, options) => (command === 'npm prefix -g' ? ${JSON.stringify(prefix)} + '\\n' : execSync(command, options));
-syncBuiltinESMExports();
 
-await import('./scripts/postinstall.js');
-`,
-  );
-  return spawnSync(process.execPath, [bootstrapPath], { cwd: packageRoot, encoding: 'utf8' });
-}
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n'), ['platform-package-ran', ...args]);
+});
 
-/** A global `agent-browser` link in `prefix`, pointing where npm points it. */
-async function globalLink(prefix, target) {
-  await mkdir(join(prefix, 'bin'), { recursive: true });
-  const link = join(prefix, 'bin', 'agent-browser');
-  await symlink(target, link);
-  return link;
-}
-
-for (const [what, plan] of [
-  ['a refused download', { status: 404, body: 'Not Found' }],
-  ['a download the connection cut', { body: '#!/bin/sh\n', cut: true }],
-  ['a download shorter than it said', { body: '#!/bin/sh\n', length: 4096 }],
-  ['an answer that does not run', { body: '<html>a proxy page</html>' }],
-]) {
-  test(`${what} keeps no file, so the next install fetches it and never calls it ready`, async (t) => {
-    const p = await packageAt(t, 'pkg');
-    const failed = await install(p, plan);
-    assert.equal(existsSync(p.binary), false, failed.stdout + failed.stderr);
-    assert.doesNotMatch(failed.stdout, /Downloaded native binary/);
-
-    const next = await install(p, { body: WORKS });
-    assert.doesNotMatch(next.stdout, /Native binary ready/);
-    assert.match(next.stdout, /Downloaded native binary/);
-    assert.equal(readFileSync(p.binary, 'utf8'), WORKS);
+test('Windows launcher runs the binary from the platform package', async (t) => {
+  const args = ['open', 'https://example.com'];
+  const result = await runLauncher(t, {
+    platform: 'win32',
+    arch: 'arm64',
+    platformPackage: { name: '@agent-browser/cli-win32-x64-msvc', file: 'agent-browser.exe', marker: 'win32-package-ran' },
+    args,
   });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n'), ['win32-package-ran', ...args]);
+});
+
+test('launcher reports a missing platform package', async (t) => {
+  const result = await runLauncher(t, { platform: 'darwin', arch: 'arm64', args: ['--version'] });
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /@agent-browser\/cli-darwin-arm64/);
+});
+
+// The remaining tests run the launcher on the real host, the way a package
+// manager's bin entry does, so they only apply where bin links are symlinks.
+const posix = process.platform !== 'win32';
+
+async function hostTarget() {
+  const { nativeTarget } = await import('../scripts/native.js');
+  return nativeTarget();
 }
 
-const asked = (result) => result.stderr.split('\n').filter((l) => l.startsWith('GET ')).map((l) => l.slice(4));
+test('first run through a bin symlink relinks it to the native binary', { skip: !posix }, async (t) => {
+  const target = await hostTarget();
+  const prefix = await mkdtemp(join(tmpdir(), 'agent-browser-global-'));
+  t.after(() => rm(prefix, { recursive: true, force: true }));
+  const packageRoot = await createPackage(t, join(prefix, 'lib', 'node_modules', 'agent-browser'));
+  await writePlatformPackage(packageRoot, target.packageName, target.file, 'native-ran');
+  const entry = join(prefix, 'bin', 'agent-browser');
+  await mkdir(dirname(entry), { recursive: true });
+  await symlink('../lib/node_modules/agent-browser/bin/agent-browser.js', entry);
 
-test("the binary and its checksums come from this repository's release of the package's version", async (t) => {
-  const p = await packageAt(t, 'pkg');
-  const result = await install(p, { body: WORKS });
-  assert.deepEqual(asked(result), [`${RELEASE}/SHA256SUMS`, `${RELEASE}/${BINARY}`], result.stdout);
-  assert.match(result.stdout, /SHA-256 checked/);
-  assert.equal(readFileSync(p.binary, 'utf8'), WORKS);
+  const first = spawnSync(entry, ['--version'], { encoding: 'utf8' });
+  assert.equal(first.status, 0, first.stderr);
+  assert.deepEqual(first.stdout.trim().split('\n'), ['native-ran', '--version']);
+
+  // The link now targets a copy inside this package's own bin directory, so
+  // package managers still recognize and remove it on uninstall.
+  const linkedBinary = join(await realpath(packageRoot), 'bin', target.binaryName);
+  assert.equal(await readlink(entry), linkedBinary);
+
+  const second = spawnSync(entry, ['snapshot'], { encoding: 'utf8' });
+  assert.equal(second.status, 0, second.stderr);
+  assert.deepEqual(second.stdout.trim().split('\n'), ['native-ran', 'snapshot']);
 });
 
-test("a download whose SHA-256 isn't the release's is refused and kept nowhere, even one that runs", async (t) => {
-  const p = await packageAt(t, 'pkg');
-  const swapped = '#!/bin/sh\necho something else\n';
-  const result = await install(p, { body: swapped });
-  assert.equal(existsSync(p.binary), false, result.stdout);
-  assert.equal(existsSync(`${p.binary}.download`), false);
-  assert.match(result.stdout, new RegExp(`Refused: its SHA-256 is ${sha256(swapped)}, and the release lists ${sha256(WORKS)}`));
-  assert.doesNotMatch(result.stdout, /Downloaded native binary/);
+test('linkNative leaves bin entries that do not target the launcher', { skip: !posix }, async (t) => {
+  const target = await hostTarget();
+  const { linkNative } = await import('../scripts/link-native.js');
+  const packageRoot = await realpath(await createPackage(t));
+  const binary = await writePlatformPackage(packageRoot, target.packageName, target.file, 'native-ran');
+
+  const otherPackage = await createPackage(t);
+  const foreignLink = join(packageRoot, 'foreign-link');
+  await symlink(join(otherPackage, 'bin', 'agent-browser.js'), foreignLink);
+  const regularFile = join(packageRoot, 'regular-file');
+  await copyFile(launcherPath, regularFile);
+
+  const changed = linkNative({ packageRoot, binary, target, entries: [foreignLink, regularFile] });
+
+  assert.equal(changed, false);
+  assert.equal(await readlink(foreignLink), join(otherPackage, 'bin', 'agent-browser.js'));
+  assert.equal(await readFile(regularFile, 'utf8'), await readFile(launcherPath, 'utf8'));
 });
 
-for (const [what, sums] of [
-  ['a release with no SHA256SUMS', { status: 404, body: 'Not Found' }],
-  ['a release whose SHA256SUMS lists no file for this machine', { body: `${sha256(WORKS)}  agent-browser-linux-x64\n` }],
-  ['a SHA256SUMS that cannot be fetched', { refuse: 'no network here' }],
-]) {
-  test(`${what} is skipped, and nothing unchecked is fetched`, async (t) => {
-    const p = await packageAt(t, 'pkg');
-    const result = await install(p, { body: WORKS, sums });
-    assert.deepEqual(asked(result), [`${RELEASE}/SHA256SUMS`], 'the binary itself is never asked for');
-    assert.equal(existsSync(p.binary), false);
-    assert.match(result.stdout, /Skipped the native binary: release v0\.0\.1 of unbrowse-ai\/unbrowse-core lists no SHA-256 for agent-browser-darwin-arm64/);
-    assert.match(result.stdout, /npm run build:native/);
-  });
-}
+test('linkNative rewrites the pnpm shim that runs this launcher', { skip: !posix }, async (t) => {
+  const target = await hostTarget();
+  const { linkNative } = await import('../scripts/link-native.js');
+  const pnpmHome = await mkdtemp(join(tmpdir(), 'agent-browser-pnpm-'));
+  t.after(() => rm(pnpmHome, { recursive: true, force: true }));
+  const packageRoot = await createPackage(t, join(pnpmHome, 'global', 'v11', 'abc123', 'node_modules', 'agent-browser'));
+  const binary = await writePlatformPackage(packageRoot, target.packageName, target.file, 'native-ran');
+  const launcher = join(packageRoot, 'bin', 'agent-browser.js');
 
-test('a binary an old install left empty is fetched again, not called ready', async (t) => {
-  const p = await packageAt(t, 'pkg');
-  await writeFile(p.binary, '');
-  const result = await install(p, { body: WORKS });
-  assert.doesNotMatch(result.stdout, /Native binary ready/);
-  assert.equal(readFileSync(p.binary, 'utf8'), WORKS);
+  const shim = join(pnpmHome, 'bin', 'agent-browser');
+  await mkdir(dirname(shim), { recursive: true });
+  await writeFile(shim, `#!/bin/sh\nexec node "${launcher}" "$@"\n# cmd-shim-target=${launcher}\n`, { mode: 0o755 });
+
+  assert.equal(linkNative({ packageRoot, binary, target, entries: [launcher] }), true);
+  const content = await readFile(shim, 'utf8');
+  assert.match(content, new RegExp(`^# cmd-shim-target=${launcher.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
+  assert.doesNotMatch(content, /exec node/);
+
+  const result = spawnSync(shim, ['--version'], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n'), ['native-ran', '--version']);
 });
 
-test('a binary that runs is ready, and nothing is fetched', async (t) => {
-  const p = await packageAt(t, 'pkg');
-  await writeFile(p.binary, WORKS);
-  const result = await install(p, { refuse: 'no network here' });
-  assert.match(result.stdout, /Native binary ready/);
-});
+test('linkNative leaves a pnpm shim for another target untouched', { skip: !posix }, async (t) => {
+  const target = await hostTarget();
+  const { linkNative } = await import('../scripts/link-native.js');
+  const pnpmHome = await mkdtemp(join(tmpdir(), 'agent-browser-pnpm-'));
+  t.after(() => rm(pnpmHome, { recursive: true, force: true }));
+  const packageRoot = await createPackage(t, join(pnpmHome, 'global', 'v11', 'abc123', 'node_modules', 'agent-browser'));
+  const binary = await writePlatformPackage(packageRoot, target.packageName, target.file, 'native-ran');
 
-test('a failed download leaves the global link on the wrapper, which says what went wrong', async (t) => {
-  const p = await packageAt(t, join('prefix', 'lib', 'node_modules', 'agent-browser'));
-  const prefix = join(p.top, 'prefix');
-  const wrapper = join('..', 'lib', 'node_modules', 'agent-browser', 'bin', 'agent-browser.js');
-  const link = await globalLink(prefix, wrapper);
-  await install(p, { status: 404, body: 'Not Found' }, prefix);
-  assert.equal(readlinkSync(link), wrapper);
-});
+  const shim = join(pnpmHome, 'bin', 'agent-browser');
+  const original = '#!/bin/sh\nexec node "/elsewhere/agent-browser.js" "$@"\n# cmd-shim-target=/elsewhere/agent-browser.js\n';
+  await mkdir(dirname(shim), { recursive: true });
+  await writeFile(shim, original, { mode: 0o755 });
 
-test('a project install leaves the global link alone', async (t) => {
-  const p = await packageAt(t, join('project', 'node_modules', 'agent-browser'));
-  const prefix = join(p.top, 'prefix');
-  const wrapper = join('..', 'lib', 'node_modules', 'agent-browser', 'bin', 'agent-browser.js');
-  const link = await globalLink(prefix, wrapper);
-  await install(p, { body: WORKS }, prefix);
-  assert.equal(existsSync(p.binary), true);
-  assert.equal(readlinkSync(link), wrapper, "the global command doesn't move into one project's node_modules");
-});
-
-test('a global install that worked points the global link at the native binary', async (t) => {
-  const p = await packageAt(t, join('prefix', 'lib', 'node_modules', 'agent-browser'));
-  const prefix = join(p.top, 'prefix');
-  const link = await globalLink(prefix, join('..', 'lib', 'node_modules', 'agent-browser', 'bin', 'agent-browser.js'));
-  await install(p, { body: WORKS }, prefix);
-  assert.equal(readlinkSync(link), realpathSync(p.binary));
+  linkNative({ packageRoot, binary, target, entries: [join(packageRoot, 'bin', 'agent-browser.js')] });
+  assert.equal(await readFile(shim, 'utf8'), original);
 });
