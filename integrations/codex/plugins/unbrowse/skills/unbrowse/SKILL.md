@@ -184,9 +184,13 @@ unbrowse_browse  do: ["fill", "@e15", "vault:card:visa:name"]
 
 When `unbrowse_browse` says the page needs the owner and the check is one you can see — a checkbox, an image grid, a
 slider, a queued page — meet it yourself with `unbrowse_challenge`: the node shows you the page as a picture and takes
-one step at a time.
+one step at a time. For a checkbox, an invisible check or a Turnstile, try `solve` first: the node's captcha solver
+(the owner's own, or Unbrowse's once the owner is signed in on unbrowse.ai) reads the check's key, gets a token and
+hands it to the page, and the reply is the page after it. When it says no solver is configured, or the page still
+asks, go on by hand.
 
 ```
+unbrowse_challenge  action: "solve", url: "https://example.com/verify"
 unbrowse_challenge  action: "look", url: "https://example.com/verify"
 unbrowse_challenge  action: "click", x: 120, y: 88
 unbrowse_challenge  action: "drag", x: 40, y: 120, to_x: 220, to_y: 120
@@ -233,7 +237,7 @@ For an agent with a shell of its own, the same tools as `unb` commands (you run 
 unb do search Hacker News stories --url "https://hn.algolia.com/?q=rust"
 unb do search Hacker News stories q=tauri
 unb browse fill @e8 vault:github.com:me     # the node's browser by hand; --site picks the site's browser
-unb challenge look --url https://example.com/verify   # the page as a picture; then click x y, drag, type, done
+unb challenge look --url https://example.com/verify   # the page as a picture; then solve, or click x y, drag, type, done
 printf '%s' "$CODE" | unb challenge type --text -   # what is typed comes on stdin, never the command line
 unb logins
 unb setup                                       # the node's setup; unb setup connect_site github.com does one step

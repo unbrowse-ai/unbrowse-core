@@ -177,9 +177,13 @@ unbrowse_browse  do: ["fill", "@e15", "vault:card:visa:name"]
 
 When `unbrowse_browse` says the page needs the owner and the check is one you can see — a checkbox, an image grid, a
 slider, a queued page — meet it yourself with `unbrowse_challenge`: the node shows you the page as a picture and takes
-one step at a time.
+one step at a time. For a checkbox, an invisible check or a Turnstile, try `solve` first: the node's captcha solver
+(the owner's own, or Unbrowse's once the owner is signed in on unbrowse.ai) reads the check's key, gets a token and
+hands it to the page, and the reply is the page after it. When it says no solver is configured, or the page still
+asks, go on by hand.
 
 ```
+unbrowse_challenge  action: "solve", url: "https://example.com/verify"
 unbrowse_challenge  action: "look", url: "https://example.com/verify"
 unbrowse_challenge  action: "click", x: 120, y: 88
 unbrowse_challenge  action: "drag", x: 40, y: 120, to_x: 220, to_y: 120

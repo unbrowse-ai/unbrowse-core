@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import warnings
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union
 
 from . import _generated as wire
 from ._proof import answer_holds, node_proof, port_of, token_key
@@ -274,6 +274,9 @@ class UnbrowseNode:
 
     def _primitive(self, tool: str, args: Dict[str, Any], timeout: Optional[float] = None) -> Any:
         """One agent primitive, as its ``/v1`` route takes it (``_generated.PRIMITIVES``), answering the wire record."""
+        if tool == "unbrowse_call" and args.get("browser") == "never":
+            if (self._primitive("unbrowse_whoami", {}, timeout=timeout) or {}).get("call_browser") is not True:
+                raise error_for("this node does not support browser: never on direct route calls. Update it or leave browser unset", 0, "unsupported")
         method, path, body = primitive_request(tool, args)
         return self._request(method, path, body, timeout=timeout)
 
@@ -498,6 +501,7 @@ class UnbrowseNode:
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         fields: Optional[Sequence[str]] = None,
+        browser: Optional[Literal["auto", "never"]] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
     ) -> CallResult:
@@ -515,6 +519,8 @@ class UnbrowseNode:
         args: wire.CallArgs = {"route_id": route_id, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
         if fields:
             args["fields"] = list(fields)
+        if browser is not None:
+            args["browser"] = browser
         return CallResult.of(self._primitive("unbrowse_call", dict(args)))
 
     def open(self, link: str) -> LinkPreview:
