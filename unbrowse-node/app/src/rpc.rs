@@ -589,10 +589,38 @@ pub fn second_url() -> Result<Option<reqwest::Url>, String> {
     Ok(Some(url))
 }
 
-/// The second RPC a node has when its owner names none, on the live network it runs on (`default_second_of`).
+/// The second RPC a node has when its owner names none, on the live network it runs on (`default_second_of`). The
+/// witness a build names counts only once it was found apart from the node's own RPC by address as well as by domain
+/// (`vouch_default_witness`): a first RPC under another name for the witness's own server would otherwise have every
+/// reading that needs a witness (a claim's line, a voucher's epoch, a followed head) agree with itself.
 fn default_second() -> Option<reqwest::Url> {
     let live = crate::chain::live()?;
-    default_second_of(live.net, &live.rpc, crate::gateway::is_gateway(live.rpc.as_str()))
+    let gateway = crate::gateway::is_gateway(live.rpc.as_str());
+    let second = default_second_of(live.net, &live.rpc, gateway)?;
+    (gateway || witness_vouched(&live.rpc, &second)).then_some(second)
+}
+
+/// The (first, witness) pair `vouch_default_witness` last found apart.
+static WITNESS_APART: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+fn witness_vouched(first: &reqwest::Url, witness: &reqwest::Url) -> bool {
+    use crate::sync::Locked;
+    WITNESS_APART.locked().as_ref().is_some_and(|(a, b)| *a == first.as_str() && *b == witness.as_str())
+}
+
+/// Checks the witness the network gives (`default_second_of`) against the node's own RPC by `independent` (one domain,
+/// or one address, is one witness), and records the pair when they are apart; until then, or when they aren't, the
+/// node has no default second. Asked when the chain starts and before each follow (`anchor::advance`); `independent`
+/// keeps its answer ten minutes. Nothing to do when the owner names a second or the node reads through the gateway.
+pub async fn vouch_default_witness() {
+    use crate::sync::Locked;
+    let Some(live) = crate::chain::live() else { return };
+    if crate::store::load_settings().check_rpc.is_some_and(|v| !v.trim().is_empty()) || crate::gateway::is_gateway(live.rpc.as_str()) {
+        return;
+    }
+    let Some(witness) = default_second_of(live.net, &live.rpc, false) else { return };
+    let apart = independent(&live.rpc, &witness).await.is_ok();
+    *WITNESS_APART.locked() = apart.then(|| (live.rpc.to_string(), witness.to_string()));
 }
 
 /// The rule for `default_second`, on plain values: a node reading through Unbrowse's gateway (`gateway`) checks against
@@ -1460,6 +1488,21 @@ pub(crate) mod tests {
         assert_eq!(default_second_of(&crate::arc::ARC_TESTNET, &u(crate::arc::ARC_TESTNET.rpc), false), None, "no witness named, none");
         assert_eq!(default_second_of(mainnet, &u("http://127.0.0.1:8545"), false), None, "a mainnet fork on this machine is the owner's own: no witness");
         assert_eq!(default_second_of(mainnet, &u("http://localhost:8545"), false), None, "localhost too");
+    }
+
+    /// The witness a build names is a second only for the first RPC it was found apart from (`vouch_default_witness`):
+    /// never before it was checked, and never for another first.
+    #[test]
+    fn a_default_witness_counts_only_once_vouched_for_this_first_rpc() {
+        use crate::sync::Locked;
+        let u = |s: &str| -> reqwest::Url { s.parse().unwrap() };
+        let (first, witness) = (u(crate::arc::ARC_MAINNET.rpc), u("https://arc-rpc.publicnode.com/"));
+        *WITNESS_APART.locked() = None;
+        assert!(!witness_vouched(&first, &witness), "unchecked: no witness");
+        *WITNESS_APART.locked() = Some((first.to_string(), witness.to_string()));
+        assert!(witness_vouched(&first, &witness));
+        assert!(!witness_vouched(&u("https://rpc.other.example/"), &witness), "vouched for another first RPC");
+        *WITNESS_APART.locked() = None;
     }
 
     /// On a chain reached over the network a write that must not go twice needs a second RPC named, and an ordinary one
