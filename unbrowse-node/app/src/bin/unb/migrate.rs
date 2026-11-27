@@ -26,7 +26,7 @@ pub struct Opts {
     pub purge: bool,
 }
 
-pub const USAGE: &str = "usage: unbrowse connect [agent index] [--dry-run] [--yes]   |   unbrowse connect --undo [<time>] [--purge]";
+pub const USAGE: &str = "usage: unbrowse connect [--client <id>[,<id>…] | --client all] [agent index] [--dry-run] [--yes]   |   unbrowse connect --undo [<time>] [--purge]\n       with no --client, every agent app found on this machine is connected";
 
 pub fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts::default();
@@ -206,12 +206,24 @@ impl Plan {
         for u in &self.unread {
             t.push_str(&format!("  Couldn't read: {u}\n"));
         }
+        // What going ahead adds, said even when nothing was found: a dry run on a fresh machine said only "Found: no
+        // Unbrowse entry", never what it would register (Claude QA check 24). The program and its words, no token.
+        let ready = self.found.iter().any(|f| f.host == Host::ClaudeCode && f.scope == Scope::User && f.name == "unbrowse" && self.action(f) == Action::Already);
+        if !ready {
+            let words: Vec<&str> = self.entry["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect();
+            t.push_str(&format!(
+                "\nWill add: Claude Code  unbrowse  → {} {}, your node at {}\n",
+                self.entry["command"].as_str().unwrap_or("unb"),
+                words.join(" "),
+                self.entry["env"]["UNBROWSE_NODE"].as_str().unwrap_or("")
+            ));
+        }
         let kept: Vec<String> = self.found.iter().filter(|f| f.host == Host::Files).map(legacy::describe).collect();
         t.push_str(&format!(
             "\nKept as is: {}your hosted account and saved logins.\n",
             kept.iter().map(|k| format!("{k}, ")).collect::<String>()
         ));
-        t.push_str(&format!("Backup: {}/\n", self.backup.display()));
+        t.push_str(&format!("Backup (made only when it goes ahead): {}/\n", self.backup.display()));
         t
     }
 }
@@ -823,6 +835,18 @@ mod tests {
         assert!(out.contains(&stamp(1_763_284_323)), "{out}");
     }
 
+    /// A machine with no Unbrowse entry still hears what connect would add (Claude QA check 24), with no token; one
+    /// already set up does not.
+    #[test]
+    fn the_plan_says_what_it_would_add_even_when_nothing_was_found() {
+        let h = home("nothing-found");
+        let m = machine(&h);
+        let text = plan_for(&h, &m).text();
+        assert!(text.contains("Found: no Unbrowse entry in any agent's settings."), "{text}");
+        assert!(text.contains("Will add: Claude Code  unbrowse  → /opt/unb mcp --agent first, your node at http://127.0.0.1:7788"), "{text}");
+        assert!(!text.contains("unb_") && !text.contains("Bearer"), "{text}");
+    }
+
     /// The plan names the right command for a plugin that isn't ours: Claude removes plugins with `plugin
     /// uninstall`, not `mcp remove`.
     #[test]
@@ -1101,3 +1125,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "migrate_cov_tests.rs"]
+mod migrate_cov_tests;

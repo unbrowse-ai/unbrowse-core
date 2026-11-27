@@ -82,7 +82,9 @@ class ScopeTest(unittest.TestCase):
         outputs = jobs["scope"]["outputs"]
         self.assertEqual(set(outputs), set(module.JOBS) | {f"{job}-key" for job in module.READS})
         gated = {name: job for name, job in jobs.items() if "needs.scope" in str(job.get("if", ""))}
-        self.assertEqual(set(gated), {"settlement", "coins-spec", "engine", "node", "elsewhere", "window"})
+        self.assertEqual(set(gated), {"settlement", "coins-spec", "engine", "node", "lint", "elsewhere", "window"})
+        # The node's lint runs exactly when its tests do (UNB-235: beside them, not before them).
+        self.assertEqual(gated["lint"]["if"], gated["node"]["if"])
         for name, job in gated.items():
             self.assertEqual(job["needs"], "scope", name)
             # A scope job that failed runs the long job rather than leaving it out.
@@ -157,8 +159,13 @@ class PassedTest(unittest.TestCase):
 
     def test_every_file_a_job_reads_reaches_it(self):
         # Otherwise a pull request could change a file the job reads and the table would leave the job out.
+        # A read under a top folder this checkout doesn't carry is a part the public copy leaves out (the contracts):
+        # its jobs run only where the part is, and that repository's run checks it. It is named here, not passed.
         for job, reads in module.READS.items():
             for read in reads:
+                if not (CI.parents[2] / Path(read).parts[0]).exists():
+                    print(f"not checked here: {job} reads {read}, a part this repository doesn't carry", file=sys.stderr)
+                    continue
                 self.assertTrue((CI.parents[2] / read).exists(), f"{job} reads {read}, which isn't in the repository")
                 path = read + "/any/file" if (CI.parents[2] / read).is_dir() else read
                 self.assertIn(job, module.reaches(path), f"{path} doesn't reach {job}")
@@ -207,6 +214,34 @@ class PassedTest(unittest.TestCase):
             self.assertNotIn("always()", str(last.get("if", "")), name)
             self.assertNotIn("failure()", str(last.get("if", "")), name)
         self.assertIn("needs.coins-spec.result == 'success'", jobs["coins-spec-all"]["steps"][-1]["if"])
+
+
+class QaScopeTest(unittest.TestCase):
+    def test_non_runtime_folders_only_skip_pr_qa(self):
+        for paths in (["docs/README.md"], ["papers/params.toml", "unbrowse-settlement/src/Pool.sol"],
+                      ["unbrowse-dashboard/app.ts", "unbrowse-telemetry/schema.json", "unbrowse-rpc/index.ts", "antithesis/Dockerfile"]):
+            runs_qa, _ = module.qa_scope(paths, "pull_request")
+            self.assertFalse(runs_qa, paths)
+
+    def test_any_runtime_skill_workflow_or_unknown_file_runs_pr_qa(self):
+        for path in ("unbrowse-node/app/src/main.rs", "unbrowse-browser/cli/src/main.rs", "unbrowse-node/window/src/main.zig",
+                     "skills/unbrowse/SKILL.md", "unbrowse-sdk/typescript/src/index.ts", ".github/workflows/pr-check.yml",
+                     ".github/qa/mcp_check.py", "test-banks/gate/slice.json", "AGENTS.md", "new-folder/file.txt"):
+            runs_qa, _ = module.qa_scope(["docs/README.md", path], "pull_request")
+            self.assertTrue(runs_qa, path)
+
+    def test_empty_incomplete_or_non_pr_runs_qa(self):
+        self.assertTrue(module.qa_scope([], "pull_request")[0])
+        for event in ("push", "workflow_dispatch", "schedule"):
+            self.assertTrue(module.qa_scope(["docs/README.md"], event)[0], event)
+        out = io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO("docs/README.md\n")), redirect_stdout(out), redirect_stderr(io.StringIO()):
+            module.main(["--event", "pull_request", "--complete", "false", "--qa"])
+        self.assertEqual(out.getvalue().strip(), "qa=true")
+        out = io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO("docs/README.md\n")), redirect_stdout(out), redirect_stderr(io.StringIO()):
+            module.main(["--event", "pull_request", "--complete", "true", "--qa"])
+        self.assertEqual(out.getvalue().strip(), "qa=false")
 
 
 if __name__ == "__main__":

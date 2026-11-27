@@ -87,6 +87,9 @@ pub struct Machine {
     pub xdg_config_home: Option<PathBuf>,
     /// The node's own address (`UNBROWSE_NODE`), so an entry pointing at it is Core whatever its port.
     pub node: String,
+    /// Where installed programs are looked for (`connect::Client::found`): the PATH, the folders installers put
+    /// command-line agents in (a GUI app's PATH reaches none of them), and the Applications folders.
+    pub programs: Vec<PathBuf>,
 }
 
 impl Machine {
@@ -94,6 +97,7 @@ impl Machine {
         let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let home = var("HOME").or_else(|| var("USERPROFILE")).unwrap_or_else(|| PathBuf::from("."));
         Machine {
+            programs: program_dirs(&home),
             home,
             claude_config_dir: var("CLAUDE_CONFIG_DIR"),
             codex_home: var("CODEX_HOME"),
@@ -139,6 +143,26 @@ impl Machine {
             self.home.join("AppData").join("Roaming").join("Code").join("User"),
         ]
     }
+}
+
+/// Where an agent's program may be: the PATH, then where installers put them (npm, bun, Homebrew, nvm, the agents'
+/// own installers), then the Applications folders.
+fn program_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for d in [".local/bin", ".bun/bin", ".npm-global/bin", ".volta/bin", ".cargo/bin", ".opencode/bin", ".lmstudio/bin", ".claude/local", "bin"] {
+        dirs.push(home.join(d));
+    }
+    if let Ok(versions) = std::fs::read_dir(home.join(".nvm/versions/node")) {
+        dirs.extend(versions.filter_map(Result::ok).map(|v| v.path().join("bin")));
+    }
+    dirs.extend([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin"), PathBuf::from("/Applications"), home.join("Applications")]);
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("Programs"));
+    }
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(roaming).join("npm"));
+    }
+    dirs
 }
 
 /// The names an Unbrowse entry goes by: `unbrowse`, or `unbrowse-<account>` as the 12.x CLI named a second account's.
@@ -494,7 +518,7 @@ pub(crate) mod tests {
     }
 
     pub fn machine(h: &Home) -> Machine {
-        Machine { home: h.0.clone(), claude_config_dir: None, codex_home: None, unbrowse_config_dir: None, xdg_config_home: None, node: "http://127.0.0.1:7788".into() }
+        Machine { home: h.0.clone(), claude_config_dir: None, codex_home: None, unbrowse_config_dir: None, xdg_config_home: None, node: "http://127.0.0.1:7788".into(), programs: vec![] }
     }
 
     fn write(path: &Path, text: &str) {
@@ -696,3 +720,7 @@ pub(crate) mod tests {
         assert_eq!(here.home, home_var.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")));
     }
 }
+
+#[cfg(test)]
+#[path = "legacy_cov_tests.rs"]
+mod legacy_cov_tests;

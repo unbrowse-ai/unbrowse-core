@@ -76,8 +76,12 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export UNBROWSE_CLAUDE=none
 command -v python3 >/dev/null || fail "python3 isn't in /usr/bin"
 
-# The four clients, as their installers leave them, each with something of its own.
-mkdir -p "$HOME/.claude"
+# The four clients, as their installers leave them, each with something of its own. A client counts as installed by
+# its program, not its folder (connect.rs `Client::found`): Claude Code by its ~/.claude.json, the other three by a
+# command where installers put them, which the node looks in although a GUI app's PATH doesn't reach it.
+mkdir -p "$HOME/.local/bin"
+for p in claude-desktop cursor codex; do printf '#!/bin/sh\n' > "$HOME/.local/bin/$p"; chmod +x "$HOME/.local/bin/$p"; done
+mkdir -p "$HOME/.claude" "$HOME/.hermes/skills"
 printf '{"numStartups": 2, "mcpServers": {"github": {"command": "gh-mcp"}}}\n' > "$HOME/.claude.json"
 if [ "$(uname -s)" = Darwin ]; then desktop="$HOME/Library/Application Support/Claude"; else desktop="$HOME/.config/Claude"; fi
 mkdir -p "$desktop"
@@ -162,9 +166,12 @@ done
 owner agent_clients '{}' > "$work/clients1.json"
 python3 -I - "$work/clients1.json" <<'PY' || fail "agent_clients: $(cat "$work/clients1.json")"
 import json, sys
-c = {x["id"]: x for x in json.load(open(sys.argv[1]))["clients"]}
-assert sorted(c) == ["claude_code", "claude_desktop", "codex", "cursor"], c
+every = {x["id"]: x for x in json.load(open(sys.argv[1]))["clients"]}
+four = ["claude_code", "claude_desktop", "codex", "cursor"]
+c = {k: every[k] for k in four}
 assert all(x["found"] and not x["connected"] for x in c.values()), c
+# A client with only its settings folder isn't installed: a skills sync makes ~/.hermes/skills with no Hermes.
+assert not every["hermes"]["found"], every["hermes"]
 PY
 
 # The owner's click on Connect.
@@ -230,7 +237,7 @@ for c in claude_code claude_desktop cursor codex; do
 done
 
 owner agent_clients '{}' > "$work/clients2.json"
-python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1]))["clients"]; assert all(x["connected"] for x in c), c' "$work/clients2.json" || fail "agent_clients doesn't say every client is connected"
+python3 -I -c 'import json,sys; c=[x for x in json.load(open(sys.argv[1]))["clients"] if x["id"] in ("claude_code","claude_desktop","cursor","codex")]; assert len(c) == 4 and all(x["connected"] for x in c), c' "$work/clients2.json" || fail "agent_clients doesn't say every client is connected"
 
 # No token anywhere connect wrote, answered or logged.
 for t in "$HOME"/.unbrowse/bridges/agent-*.token; do

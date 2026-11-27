@@ -225,7 +225,7 @@ fn sharing(a: *App, c: *ui.Context, id: []const u8) void {
         else if (is(r.why, "preview")) .{ .status = .idle, .word = "Will be shared", .note = "Within a day, unless you keep it off" } //
         else if (is(r.why, "local")) .{ .status = .idle, .word = "On this computer", .note = "Learned before this node joined the network, so it stays here" } //
         else if (is(r.why, "queued")) .{ .status = .running, .word = "Listing next" } //
-        else if (is(r.why, "unsigned")) .{ .status = .warn, .word = "Waiting", .note = "Listed under your wallet's identity, and waiting for your wallet to sign it, under Money, before anyone can find it" } //
+        else if (is(r.why, "unsigned")) .{ .status = .warn, .word = "Waiting", .note = "Listed under your account, and waiting for you to approve it under Money before anyone can find it" } //
         else if (is(r.why, "unspread")) .{ .status = .warn, .word = "Waiting", .note = if (r.poster) "Listed, and waiting for the reserve's next root before anyone can find it" else "Listed, and needs a few cents for network fees to post its root before anyone can find it" } //
         else if (is(r.why, "below_threshold")) .{ .status = .idle, .word = "Not yet", .note = c.print("Shared once used on {d} days or {d} times: {s}, {s} so far", .{ @as(u64, @intFromFloat(r.days_needed)), @as(u64, @intFromFloat(r.runs_needed)), fmt.plural(c.alloc(), @floor(r.days), "day"), fmt.plural(c.alloc(), @floor(r.runs), "run") }) } //
         else if (is(r.why, "not_run_yet")) .{ .status = .idle, .word = "Not yet", .note = "Shared once it has run successfully" } //
