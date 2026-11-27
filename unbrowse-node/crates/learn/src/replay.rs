@@ -927,6 +927,8 @@ fn run(
         // computed value always has.
         // The page's own request is this step's request. `is_page_signed` covers both the step marker and the
         // Script/Computed fields older routes carry; the page's call is authoritative either way.
+        // The step whose page-made value went as the first learn recalled it, this run: its refusal is the browser's.
+        let mut recalled_at: Option<usize> = None;
         let script_signed = step.is_page_signed();
         if script_signed {
             match fetch.sign_request(&req, inputs) {
@@ -977,11 +979,32 @@ fn run(
                         eprintln!("   [replay] step {} {} does not carry {value:?}: the page's code makes it, so nothing is sent", n, req.url.path());
                         return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
                     }
-                    eprintln!("   [replay] step {} {} is sent as the route builds it: the page's code made nothing for it", n, req.url.path());
-                    fetch.fell_back(format!(
-                        "the page's own code made no call for step {n} ({}), so it was sent as the route builds it: the site's answer says whether it needed the page's values",
-                        req.url.path()
-                    ));
+                    // Recompute failed, so recall: a value the page makes there goes as the first learn's request carried
+                    // it, never the call without it. The site's answer says whether it still holds; a refusal sends the
+                    // call to the browser, whose page makes the value itself.
+                    let mut recalled_names: Vec<String> = Vec::new();
+                    for p in &step.page_producers {
+                        let (crate::slots::Loc::Header(name), Some(value)) = (&p.loc, p.recalled.as_ref()) else { continue };
+                        if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                            req.headers.push((name.clone(), value.clone()));
+                            recalled_names.push(name.clone());
+                        }
+                    }
+                    if recalled_names.is_empty() {
+                        eprintln!("   [replay] step {} {} is sent as the route builds it: the page's code made nothing for it", n, req.url.path());
+                        fetch.fell_back(format!(
+                            "the page's own code made no call for step {n} ({}), so it was sent as the route builds it: the site's answer says whether it needed the page's values",
+                            req.url.path()
+                        ));
+                    } else {
+                        eprintln!("   [replay] step {} {}: the page's code made nothing, so the first learn's {} recalled", n, req.url.path(), recalled_names.join(", "));
+                        fetch.fell_back(format!(
+                            "the page's own code made nothing for step {n} ({}), so the first learn's {} was recalled: a refusal sends the call to the browser",
+                            req.url.path(),
+                            recalled_names.join(", ")
+                        ));
+                        recalled_at = Some(n);
+                    }
                 }
             }
         }
@@ -1053,6 +1076,18 @@ fn run(
             if let Some(door) = met {
                 let wall = crate::refusal::read(&crate::refusal::Answer { status: ex.status, body: ex.response_body.as_deref().unwrap_or_default(), url: &ex.url, asked: Some(&req.url) });
                 return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door, wall });
+            }
+            // A value recalled from the first learn that the site refuses is one only the page can make now: the
+            // browser makes the call, and its page makes the value.
+            // So is a header the step sends as the walk saw it, with no source (`Unconfirmed`): the first learn's value,
+            // recalled. A refusal (the site answered, and not a door) is the browser's to make the call on its page.
+            let recalls_the_walk = step.fields.iter().any(|f| matches!(f.loc, Loc::Header(_)) && matches!(f.class, Class::Unconfirmed { .. }));
+            // Only a read: a step that may change the site is never made again, by the browser or anything else, for a
+            // refusal of what it sent (the write rule, `ledger::writes`, is the one reader of that).
+            if (recalled_at == Some(n) || (recalls_the_walk && (400..500).contains(&ex.status))) && !crate::ledger::writes(step) {
+                eprintln!("   [replay] step {} {} answered {} to the recalled value: the browser makes it", n, req.url.path(), ex.status);
+                let loc = step.page_producers.first().map(|p| p.loc.clone()).unwrap_or(Loc::Url);
+                return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
             }
             return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: ex.response_body.clone().unwrap_or_default() });
         }
@@ -1956,6 +1991,95 @@ mod tests {
             "a write is never sent without the values the page's code makes"
         );
         assert!(write.seen.borrow().is_empty(), "nothing was sent: {:?}", write.seen.borrow());
+    }
+
+    /// A value the page's own code makes per call is recomputed first; when the page's code makes nothing this run, the
+    /// value the first learn's request carried is recalled and sent in its place, never the call without it (a site
+    /// that checks the value refuses a call that lacks it every time: a timeline site's search, 27 November 2026); and
+    /// when the site refuses the recalled value, the call goes to the browser, whose page makes the value itself.
+    #[test]
+    fn a_page_made_value_is_recomputed_else_recalled_from_the_first_learn_else_the_browser_makes_it() {
+        struct Site { accepts: &'static str, seen: RefCell<Vec<Option<String>>>, told: RefCell<Vec<String>> }
+        impl Fetch for Site {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let sent = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-request-sig")).map(|(_, v)| v.clone());
+                let ok = sent.as_deref() == Some(self.accepts);
+                self.seen.borrow_mut().push(sent);
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None,
+                    status: if ok { 200 } else { 404 },
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(if ok { r#"{"items":[{"id":1}]}"# } else { "" }.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+            fn sign_request(&mut self, _req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                None
+            }
+            fn fell_back(&mut self, why: String) {
+                self.told.borrow_mut().push(why);
+            }
+        }
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 0, "method": "GET", "status": 200, "url": "https://app.example/api/search",
+                "needs_browser": true, "page_signed": true,
+                "page_producers": [{ "loc": { "in": "header", "key": "x-request-sig" }, "producer": { "script": "https://app.example/app.js", "at": 12 }, "recalled": "sig-from-the-first-learn" }],
+                "fields": []
+            }]
+        }))
+        .unwrap();
+        let mut still = Site { accepts: "sig-from-the-first-learn", seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        let ran = replay(&graph, &HashMap::new(), &mut still).expect("the recalled value answers");
+        assert_eq!(ran.target.status, 200);
+        assert_eq!(&*still.seen.borrow(), &[Some("sig-from-the-first-learn".to_string())], "the first learn's value, never the call without it");
+        assert!(still.told.borrow().iter().any(|t| t.contains("recalled")), "the call says it recalled: {:?}", still.told.borrow());
+        let mut refuses = Site { accepts: "a value only the page can make now", seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        assert!(
+            matches!(replay(&graph, &HashMap::new(), &mut refuses), Err(ReplayError::NeedsBrowser { step: 1, .. })),
+            "a recalled value the site refuses sends the call to the browser"
+        );
+        assert_eq!(refuses.seen.borrow().len(), 1, "asked once with the recalled value, then the browser");
+    }
+
+    /// A plain step that sends a value as the first learn carried it (a header seen with no source, `Unconfirmed`: the
+    /// walk's own value recalled) is answered on that value while the site takes it; when the site refuses it, the
+    /// call goes to the browser, whose page makes the value now. A refusal of a step that recalls nothing (its values
+    /// constants, inputs, the session's) fails as it always did.
+    #[test]
+    fn a_refused_step_that_recalled_the_first_learns_value_goes_to_the_browser() {
+        struct Site { status: u16 }
+        impl Fetch for Site {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: self.status,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(if self.status == 200 { r#"{"items":[{"id":1}]}"# } else { "" }.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+        }
+        let graph = |class: serde_json::Value| -> Graph {
+            let mut field = serde_json::json!({ "loc": { "in": "header", "key": "x-request-id" } });
+            field.as_object_mut().unwrap().extend(class.as_object().unwrap().clone());
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+                "exchange": 0, "method": "GET", "status": 200, "url": "https://app.example/api/search", "needs_browser": false,
+                "fields": [field]
+            }]}))
+            .unwrap()
+        };
+        let recalled = graph(serde_json::json!({ "class": "unconfirmed", "value": "rid-from-the-first-learn" }));
+        assert_eq!(replay(&recalled, &HashMap::new(), &mut Site { status: 200 }).expect("taken").target.status, 200);
+        assert!(matches!(replay(&recalled, &HashMap::new(), &mut Site { status: 404 }), Err(ReplayError::NeedsBrowser { step: 1, .. })), "a refused recall is the browser's");
+        let constant = graph(serde_json::json!({ "class": "constant", "value": "v1" }));
+        assert!(matches!(replay(&constant, &HashMap::new(), &mut Site { status: 404 }), Err(ReplayError::Failed { status: 404, .. })), "a step that recalls nothing fails as it did");
     }
 
     /// A value at a path segment fills that segment: a `..` or `.` never walks the request to another path of the site,

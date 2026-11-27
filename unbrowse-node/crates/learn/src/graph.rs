@@ -125,6 +125,10 @@ pub struct PageProducer {
     pub loc: Loc,
     /// The page's code that writes it.
     pub producer: crate::signing::Producer,
+    /// The value the first learn's request carried there: what a call recalls when the page's code makes nothing this
+    /// run, before the browser makes it (recompute, else recall, else the browser). Never a reason to skip the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recalled: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1653,18 +1657,95 @@ fn immutable_public_script(e: &Exchange) -> bool {
         && vary.split(',').map(str::trim).all(|part| matches!(part, "" | "accept-encoding" | "origin"))
 }
 
-/// Whether the walk kept the header `name` at `value` across its requests: it sent the header once, or some request
-/// repeated a value (session state: a token the session keeps, rotated now and then). One different on every request
-/// is the page's to compute, per call (a signature), and stays for a producer or a recipe to be fitted to.
+/// Whether the walk kept the header `name` at `value` across its requests: it sent the header once, or some value went
+/// out on two different calls (session state: a token the session keeps, rotated now and then). One different on every
+/// call is the page's to compute, per call (a signature), and stays for a producer or a recipe to be fitted to.
+///
+/// A sending is a call and the value it carried: the same call seen twice with the same value is one sending. A page
+/// whose requests a service worker relays shows each one twice, the page's request and then the worker's, to the same
+/// address with the same headers; counted twice, every value the page signed anew would look repeated, and a per-call
+/// signature would be kept as the session's and sent stale on every later call.
 fn held_across(trace: &Trace, name: &str, value: &str) -> bool {
-    let (mut sent, mut values) = (0usize, std::collections::HashSet::new());
-    for s in trace.exchanges.iter().flat_map(slots) {
-        if matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name)) {
-            sent += 1;
-            values.insert(s.value);
+    let (sent, calls_of) = sendings(trace, name);
+    (sent == 1 || calls_of.values().any(|&n| n > 1)) && calls_of.contains_key(value)
+}
+
+/// The walk's sendings of the header `name`: how many there were, and on how many calls each value went out. A sending
+/// is a call and the value it carried, so the same call seen twice with the same value (a service worker's relay of
+/// the page's own request) is one. The one reader for "was this value kept, or made anew" ([`held_across`],
+/// [`made_per_call`]).
+fn sendings(trace: &Trace, name: &str) -> (usize, HashMap<String, usize>) {
+    let mut seen: std::collections::HashSet<(&str, &str, String)> = std::collections::HashSet::new();
+    for e in &trace.exchanges {
+        for s in slots(e) {
+            if matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name)) {
+                seen.insert((e.method.as_str(), e.url.as_str(), s.value));
+            }
         }
     }
-    (sent == 1 || values.len() < sent) && values.contains(value)
+    let mut calls_of: HashMap<String, usize> = HashMap::new();
+    for (_, _, v) in &seen {
+        *calls_of.entry(v.clone()).or_default() += 1;
+    }
+    (seen.len(), calls_of)
+}
+
+/// Whether the walk shows the page writing the header `name` anew on each call: sent on two calls at least, and no
+/// value went out on two different calls. Such a value is computed per call; a route that keeps one and sends it again
+/// sends a value the page would never have sent, and the site may refuse it.
+pub fn made_per_call(trace: &Trace, name: &str) -> bool {
+    let (sent, calls_of) = sendings(trace, name);
+    sent >= 2 && calls_of.values().all(|&n| n == 1)
+}
+
+/// The headers a route keeps as one value although the walk shows the page writing them anew on every call: a field of
+/// one that is a constant or the session's, on a step a plain call makes (one the browser makes, the page writes
+/// itself). Each is `(step, header, class)`. Empty is the contract: whatever the walk shows made per call reaches the
+/// route recomputed (an input, a value from an earlier answer, the page's own producer, a recipe, a program, a fresh
+/// clock id), else recalled from the first learn (the walk's value, `Unconfirmed`, whose refusal the replay hands to
+/// the browser), never kept as the session's or as a constant.
+pub fn kept_though_made_per_call(graph: &Graph, trace: &Trace) -> Vec<(usize, String, &'static str)> {
+    let mut out = Vec::new();
+    for (i, step) in graph.steps.iter().enumerate() {
+        if step.needs_browser {
+            continue;
+        }
+        for f in &step.fields {
+            let Loc::Header(name) = &f.loc else { continue };
+            let class = match f.class {
+                Class::Constant { .. } => "a constant",
+                Class::Minted { .. } => "the session's",
+                _ => continue,
+            };
+            if made_per_call(trace, name) {
+                out.push((i, name.to_ascii_lowercase(), class));
+            }
+        }
+    }
+    out
+}
+
+/// A header the walk shows made anew on each call is never the route's to keep: wherever a field of one reads as the
+/// session's, a constant, or the walk's value sent again, it goes back to being a value seen with no source
+/// (`Unconfirmed`), which is what the signer looks for a producer, a recipe or a program for. Returns the headers it
+/// put back. Run before the signer: what it puts back is recomputed per call, never recalled.
+pub fn keep_per_call_values_for_a_producer(graph: &mut Graph, trace: &Trace) -> Vec<String> {
+    let mut put_back: Vec<String> = Vec::new();
+    for step in &mut graph.steps {
+        for f in &mut step.fields {
+            let Loc::Header(name) = &f.loc else { continue };
+            if !matches!(f.class, Class::Minted { .. } | Class::Constant { .. }) || !made_per_call(trace, name) {
+                continue;
+            }
+            let walked = trace.exchanges.iter().rev().flat_map(slots).find(|s| matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name))).map(|s| s.value);
+            let Some(value) = walked else { continue };
+            f.class = Class::Unconfirmed { value };
+            if !put_back.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                put_back.push(name.to_ascii_lowercase());
+            }
+        }
+    }
+    put_back
 }
 
 /// Whether the header `name`, which the call at `i` of `trace` sends as `value`, is the session's: the jar keeps it,
@@ -1964,6 +2045,162 @@ mod session_header_tests {
         assert!(!text.contains("tok_dummy_123456"), "{text}");
         assert!(g.steps[0].fields.iter().any(|f| f.loc == Loc::Header("authorization".into()) && f.class == Class::Minted { name: "authorization".into() }));
         assert!(g.provisional, "what the value is, a second sighting still settles");
+    }
+
+    /// A page whose requests a service worker relays is seen sending each one twice: the page's own request, then
+    /// the worker's, to the same address with the same headers, moments later and from another target. That is one
+    /// sending of each value, not a value kept across requests. A header the page signs anew on every call (a
+    /// transaction id) stays the page's to compute, for a producer or a recipe, while a bearer the session keeps on
+    /// every call is still the session's. (The walk that exposed it: a timeline site's search, where 11 relayed calls
+    /// made 51 per-call values look held, so the route sent one stale id and the site refused it about half the time.)
+    #[test]
+    fn a_request_a_worker_relays_is_one_sending_not_a_value_kept() {
+        let bearer = "Bearer app_token_0123456789abcdef";
+        let call = |path: &str, sig: &str, by: &str| Exchange {
+            method: "GET".into(),
+            url: format!("https://app.example{path}").parse().unwrap(),
+            request_headers: vec![("authorization".into(), bearer.into()), ("x-request-sig".into(), sig.into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"data":{"items":[{"id":1}]}}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some(by.into()),
+            main_frame: None,
+        };
+        // Each call the page makes, and the worker's copy of the first two: the same address and the same values.
+        let sigs = ["k3Jq9vXtR5nB8yLpZ1dQ4sU6wJ0hC3eKmA2", "Tb7Hn1Lw4Qe8Rz0Yc6Vx2Ps5Mk9Df3Gj7Ua1", "Wq5Er8Ty2Ui6Op0As4Df7Gh1Jk3Lz9Xc5Vb2"];
+        let trace = Trace {
+            exchanges: vec![
+                call("/api/search?q=kettle", sigs[0], "XHR"),
+                call("/api/search?q=kettle", sigs[0], "Fetch"),
+                call("/api/sidebar", sigs[1], "XHR"),
+                call("/api/sidebar", sigs[1], "Fetch"),
+                call("/api/badges", sigs[2], "XHR"),
+            ],
+            inputs: vec![],
+        };
+        let mut g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/api/search").expect("a graph");
+        for f in g.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+            match &f.loc {
+                Loc::Header(h) if h == "x-request-sig" => f.class = Class::Unconfirmed { value: sigs[0].into() },
+                Loc::Header(h) if h == "authorization" => f.class = Class::Unconfirmed { value: bearer.into() },
+                _ => {}
+            }
+        }
+        let moved = session_headers(&mut g, &trace);
+        let class = |name: &str| g.steps.last().unwrap().fields.iter().find(|f| matches!(&f.loc, Loc::Header(h) if h == name)).map(|f| f.class.clone());
+        assert!(matches!(class("x-request-sig"), Some(Class::Unconfirmed { .. })), "a value new on every call is the page's, relayed or not: {:?}", class("x-request-sig"));
+        assert!(!moved.iter().any(|(k, _)| k == "x-request-sig"), "the jar never keeps it: {moved:?}");
+        assert!(matches!(class("authorization"), Some(Class::Minted { ref name }) if name == "authorization"), "the bearer every call sends is the session's: {:?}", class("authorization"));
+    }
+
+    /// Contract: a value the walk shows the page writing anew on every call is never the route's to keep. Whatever an
+    /// earlier pass read it as (the session's, a constant), it goes back to a value with no source, for the signer to
+    /// find what makes it; a value the page kept across calls (a bearer) stays the session's, and a header sent only
+    /// once says nothing about how it is made and is left as it was. (A kept per-call id is sent stale on every later
+    /// call: a timeline site refused its search about half the time for it, 27 November 2026.)
+    #[test]
+    fn a_value_made_anew_on_every_call_is_never_kept_whatever_it_was_read_as() {
+        let call = |path: &str, sig: &str, once: Option<&str>| Exchange {
+            method: "GET".into(),
+            url: format!("https://app.example{path}").parse().unwrap(),
+            request_headers: [("authorization", "Bearer app_token_0123456789abcdef"), ("x-request-sig", sig)]
+                .into_iter()
+                .chain(once.map(|v| ("x-once", v)))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"data":{"items":[{"id":1}]}}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let trace = Trace {
+            exchanges: vec![call("/api/badges", "Sig-one-aaaaaaaaaaaa", None), call("/api/sidebar", "Sig-two-bbbbbbbbbbbb", None), call("/api/search?q=kettle", "Sig-three-cccccccccc", Some("only-sent-here"))],
+            inputs: vec![],
+        };
+        for read_as in [Class::Minted { name: "x-request-sig".into() }, Class::Constant { value: "Sig-three-cccccccccc".into(), origin: None }] {
+            let mut g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/api/search").expect("a graph");
+            for f in g.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+                match &f.loc {
+                    Loc::Header(h) if h == "x-request-sig" => f.class = read_as.clone(),
+                    Loc::Header(h) if h == "authorization" => f.class = Class::Minted { name: "authorization".into() },
+                    Loc::Header(h) if h == "x-once" => f.class = Class::Constant { value: "only-sent-here".into(), origin: None },
+                    _ => {}
+                }
+            }
+            let put_back = keep_per_call_values_for_a_producer(&mut g, &trace);
+            let class = |name: &str| g.steps.last().unwrap().fields.iter().find(|f| matches!(&f.loc, Loc::Header(h) if h == name)).map(|f| f.class.clone());
+            assert!(matches!(class("x-request-sig"), Some(Class::Unconfirmed { .. })), "read as {read_as:?}, a per-call value is kept: {:?}", class("x-request-sig"));
+            assert_eq!(put_back, vec!["x-request-sig".to_string()]);
+            assert!(matches!(class("authorization"), Some(Class::Minted { .. })), "the bearer every call sends stays the session's: {:?}", class("authorization"));
+            assert!(matches!(class("x-once"), Some(Class::Constant { .. })), "one sending says nothing about how it is made: {:?}", class("x-once"));
+        }
+    }
+
+    /// Contract, over generated walks: for any number of calls, any of them relayed by a worker (sent twice the same),
+    /// and any earlier reading of the header, a header whose value differs on every call the walk made is never left
+    /// as the session's or a constant after the route's passes (`session_headers`, then the per-call guard), and a
+    /// value sent the same on every call is never taken from the session. Five hundred walks from a fixed seed.
+    #[test]
+    fn no_generated_walk_leaves_a_per_call_value_kept() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let token = |n: u64| format!("t{n:016x}{:08x}", n.rotate_left(17) as u32);
+        for walk in 0..500u64 {
+            let calls = 2 + (next() % 7) as usize;
+            let kept = token(next());
+            let mut exchanges = Vec::new();
+            for i in 0..calls {
+                let ex = Exchange {
+                    method: "GET".into(),
+                    url: format!("https://app.example/api/{}?i={i}", if i + 1 == calls { "search" } else { "other" }).parse().unwrap(),
+                    request_headers: vec![("x-per-call".into(), token(next())), ("x-kept".into(), kept.clone())],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"{"data":{"items":[{"id":1}]}}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()),
+                    main_frame: None,
+                };
+                // A worker's relay of the page's own request: the same call, the same values.
+                if next() % 3 == 0 {
+                    exchanges.push(Exchange { resource_type: Some("Fetch".into()), ..ex.clone() });
+                }
+                exchanges.push(ex);
+            }
+            let trace = Trace { exchanges, inputs: vec![] };
+            let mut g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/api/search").expect("a graph");
+            let pick = next() % 3;
+            for f in g.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+                if let Loc::Header(h) = &f.loc {
+                    let value = trace.exchanges.last().and_then(|e| e.request_headers.iter().find(|(k, _)| k == h)).map(|(_, v)| v.clone()).unwrap_or_default();
+                    f.class = match pick {
+                        0 => Class::Unconfirmed { value },
+                        1 => Class::Minted { name: h.clone() },
+                        _ => Class::Constant { value, origin: None },
+                    };
+                }
+            }
+            let _ = session_headers(&mut g, &trace);
+            let _ = keep_per_call_values_for_a_producer(&mut g, &trace);
+            let class = |name: &str| g.steps.last().unwrap().fields.iter().find(|f| matches!(&f.loc, Loc::Header(h) if h == name)).map(|f| f.class.clone());
+            assert!(
+                !matches!(class("x-per-call"), Some(Class::Minted { .. } | Class::Constant { .. })),
+                "walk {walk} ({calls} calls, read as {pick}): a per-call value was kept: {:?}",
+                class("x-per-call")
+            );
+            assert!(made_per_call(&trace, "x-per-call") && !made_per_call(&trace, "x-kept"), "walk {walk}: the reader itself");
+        }
     }
 }
 
