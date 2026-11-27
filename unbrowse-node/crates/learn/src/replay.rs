@@ -1398,10 +1398,7 @@ fn realize(
             // (`share::bound`) lets a body reach any host of the site, and the jar no longer knows which of its
             // cookies that host would be sent. The node's own walk saw the browser send it, so its step sends it.
             Class::Minted { name } => match match &f.loc {
-                // Someone else's body gets the owner's session value only on the host that value belongs to, or a
-                // host its recorded Domain reaches: the rule a cookie already follows. A bearer header has no Domain,
-                // so it stays on the site's own host and never reaches a subdomain the body's author picked.
-                _ if step.foreign => fetch.minted_cookie(name, step_host(&step.url).as_deref()),
+                Loc::Cookie(_) if step.foreign => fetch.minted_cookie(name, step_host(&step.url).as_deref()),
                 _ => fetch.minted(name),
             } {
                 Some(v) => v,

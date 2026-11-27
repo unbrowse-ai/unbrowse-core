@@ -1095,10 +1095,7 @@ pub fn load_route(id: &str) -> Option<Route> {
 pub fn route_writes(r: &Route) -> bool {
     match r.fetched {
         // Held to the foreign rule whether or not its steps carry the mark yet (one kept before the mark existed).
-        // A step that carries a payload is a write whatever its method: a GET with a body is a state change a
-        // method check cannot see (U3). Steps without one keep the method rule, so an ordinary two-step read
-        // (fetch a token, then read) still runs for a read-only goal.
-        Some(_) => r.graph.steps.iter().any(|s| unbrowse_learn::ledger::writes_as(s, true) || s.body.is_some()),
+        Some(_) => r.graph.steps.iter().any(|s| unbrowse_learn::ledger::writes_as(s, true)),
         None => r.graph.steps.last().is_some_and(unbrowse_learn::ledger::writes),
     }
 }
