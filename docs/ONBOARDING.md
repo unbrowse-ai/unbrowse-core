@@ -7,17 +7,7 @@ earns. Written for an owner, with the code named so an engineer can follow each 
 **The node has its own wallet, and needs no account** (spec §86, which replaces §75's sign-in step). Its root key is
 an ordinary Arc wallet (§1). It joins the network with that wallet; nobody signs in.
 
-1. **On the network, with its own wallet.** Once the owner has acknowledged the terms, on the window's first-run screen
-   or with `unbrowse-node terms accept`, and with the peer network on (the default), the node joins the peer network, registers itself once from its own wallet, sets up its agents' keys with their daily limits and
-   renews them (`agents::keep_granted`), and lists the routes it learns by default, after showing the owner which
-   (`share_status`). Registering costs a few cents of USDC on Arc, once (§3); until the wallet holds it, the node's
-   health says so and it joins as soon as it does. Its first agent key is made for it on its first run
-   (`agents::ensure_first`), so `unbrowse connect` works at once: `npm i -g unbrowse && unbrowse connect`. On a Mac
-   the disk image needs no terminal: the app is dragged to Applications, and the window's Connect screen writes every
-   agent `connect.rs` knows that is installed on the Mac, by its program (24: Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI,
-   opencode, Hermes, OpenClaw and the rest, `agent_connect`) with `<app>/Contents/MacOS/unb mcp --agent first`, which starts the node
-   when a client opens it, then offers ChatGPT and Claude on the web by the node's remote address (`remote_set`,
-   screens/cloud.zig). The window opens on Agents, which holds both ([design](design/mac-installer.md)).
+1. **On the network, with its own wallet.** Once you accept the terms on the window's first-run screen (or via `unbrowse-node terms accept`) with the peer network on (the default), the node joins with its own wallet, registers its on-chain identity once, sets up its agent keys with daily spending limits (`agents::keep_granted`), and automatically shares routes you have proven (`share_status`). Registering costs a few cents of USDC on Arc once (§3). Its first agent key is created automatically (`agents::ensure_first`), so `npm i -g unbrowse && unbrowse connect` works right away. On macOS, drag the app to Applications and open it: the **Agents** screen connects every installed local agent automatically (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, OpenCode, Hermes, OpenClaw, and more) and offers a remote MCP address for ChatGPT and Claude on the web ([design](design/mac-installer.md)).
 2. **Local, if the owner keeps it off.** With the peer network off (`unbrowse-node network off`, or "Keep my node off
    the network" in the window), and until the terms are acknowledged, the node learns and calls its owner's routes and shares nothing
    (`health::LOCAL`). Its chain work goes on: it still claims what its agents paid, and keeps its route coins
