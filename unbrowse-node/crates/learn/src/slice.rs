@@ -628,6 +628,12 @@ function sign(ctx) {{
 /// The value may be made after a chunk loads (`await` on first use): the program answers a promise, and the runner
 /// waits for it. The site's answer judges the value, as for every program.
 pub fn module_call(scripts: &[(&str, &str)], producer: &Producer, header: &str) -> Option<String> {
+    page_function(scripts, producer, header).map(|f| render(&f))
+}
+
+/// The page function at a value's write site, as data (`module_call` says what it reads): None where the write site
+/// calls no export of its own module, or hands it something that is not the request's own.
+pub fn page_function(scripts: &[(&str, &str)], producer: &Producer, header: &str) -> Option<crate::graph::PageFunction> {
     let (_, body) = scripts.iter().find(|(u, _)| *u == producer.script)?;
     let at = producer.at;
     // `["header"] =`, then the called function and its arguments.
@@ -644,15 +650,42 @@ pub fn module_call(scripts: &[(&str, &str)], producer: &Producer, header: &str) 
     }
     let args_at = rest[end..].trim_start().strip_prefix('(')?;
     let args_src = &args_at[..closing_paren(args_at)?];
-    let args: Vec<String> = top_level_args(args_src).iter().map(|a| request_field(a.trim())).collect::<Option<_>>()?;
+    let args: Vec<crate::graph::Arg> = top_level_args(args_src).iter().map(|a| request_field(a.trim())).collect::<Option<_>>()?;
     let (id, start, close) = enclosing_module(body, at)?;
     let export = exported_as(&body[start..close], func)?;
-    Some(format!(
-        "var __ub_f=null,__ub_n=0;function __ub_find(){{if(__ub_f)return __ub_f;var ns=Object.getOwnPropertyNames(globalThis);for(var i=0;i<ns.length;i++){{var reg;try{{reg=globalThis[ns[i]]}}catch(e){{continue}}if(!Array.isArray(reg)||typeof reg.push!=='function'||reg.push===Array.prototype.push)continue;var req=null;try{{reg.push([['__ub_call_'+i+'_'+(__ub_n++)],{{}},function(r){{req=r}}])}}catch(e){{continue}}if(typeof req!=='function')continue;var m;try{{m=req({id})}}catch(e){{continue}}var f=m&&m[{export}];if(typeof f==='function')return __ub_f=f}}return null}}function sign(ctx){{var f=__ub_find();if(!f)return '';return Promise.resolve(f({args})).then(function(v){{return v==null?'':String(v)}})}}",
-        id = id,
-        export = serde_json::to_string(&export).ok()?,
+    Some(crate::graph::PageFunction { module: id.trim_matches('"').to_string(), export, args })
+}
+
+/// The program that calls a page function on the booted page with a call's own fields (`sign(ctx)`): the registry is
+/// the global array whose `push` the page's runtime replaced, which hands its `require` to a chunk it is pushed, once.
+/// The program is the engine's, written from the route's data; the route carries none (R2.7).
+pub fn render(f: &crate::graph::PageFunction) -> String {
+    use crate::graph::{Arg, CallField};
+    let module = if !f.module.is_empty() && f.module.chars().all(|c| c.is_ascii_digit()) { f.module.clone() } else { serde_json::to_string(&f.module).unwrap_or_default() };
+    let args: Vec<String> = f
+        .args
+        .iter()
+        .map(|a| match a {
+            Arg::Literal { value } => serde_json::to_string(value).unwrap_or_default(),
+            Arg::Call { field } => match field {
+                CallField::Origin => "ctx.origin",
+                CallField::Host => "ctx.host",
+                CallField::Path => "ctx.path",
+                CallField::Method => "ctx.method",
+                CallField::Url => "ctx.url",
+                CallField::Search => "ctx.search",
+                CallField::Body => "ctx.body",
+                CallField::Headers => "ctx.headers",
+            }
+            .to_string(),
+        })
+        .collect();
+    format!(
+        "var __ub_f=null,__ub_n=0;function __ub_find(){{if(__ub_f)return __ub_f;var ns=Object.getOwnPropertyNames(globalThis);for(var i=0;i<ns.length;i++){{var reg;try{{reg=globalThis[ns[i]]}}catch(e){{continue}}if(!Array.isArray(reg)||typeof reg.push!=='function'||reg.push===Array.prototype.push)continue;var req=null;try{{reg.push([['__ub_call_'+i+'_'+(__ub_n++)],{{}},function(r){{req=r}}])}}catch(e){{continue}}if(typeof req!=='function')continue;var m;try{{m=req({module})}}catch(e){{continue}}var f=m&&m[{export}];if(typeof f==='function')return __ub_f=f}}return null}}function sign(ctx){{var f=__ub_find();if(!f)return '';return Promise.resolve(f({args})).then(function(v){{return v==null?'':String(v)}})}}",
+        module = module,
+        export = serde_json::to_string(&f.export).unwrap_or_default(),
         args = args.join(","),
-    ))
+    )
 }
 
 /// The `)` that closes the call whose arguments start `src`, skipping strings and nested brackets.
@@ -713,25 +746,27 @@ fn top_level_args(src: &str) -> Vec<&str> {
 
 /// What one argument of the write site's call is, as the program fills it from the call: a field of the request it
 /// was handed (`t.host`, `t.path`, `t.method`, its address, its body), or a literal. None for anything else.
-fn request_field(arg: &str) -> Option<String> {
-    if arg.starts_with('"') || arg.starts_with('\'') || arg.parse::<f64>().is_ok() {
-        return Some(arg.to_string());
+fn request_field(arg: &str) -> Option<crate::graph::Arg> {
+    use crate::graph::{Arg, CallField};
+    if let Some(q) = arg.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        return arg.strip_prefix(q).and_then(|v| v.strip_suffix(q)).map(|v| Arg::Literal { value: v.to_string() });
+    }
+    if arg.parse::<f64>().is_ok() {
+        return Some(Arg::Literal { value: arg.to_string() });
     }
     let (_, field) = arg.split_once('.')?;
-    Some(
-        match field {
-            "host" | "origin" | "baseUrl" | "baseURL" => "ctx.origin",
-            "hostname" => "ctx.host",
-            "path" | "pathname" => "ctx.path",
-            "method" => "ctx.method",
-            "url" | "uri" | "href" => "ctx.url",
-            "search" | "query" => "ctx.search",
-            "body" | "data" => "ctx.body",
-            "headers" => "ctx.headers",
-            _ => return None,
-        }
-        .to_string(),
-    )
+    let field = match field {
+        "host" | "origin" | "baseUrl" | "baseURL" => CallField::Origin,
+        "hostname" => CallField::Host,
+        "path" | "pathname" => CallField::Path,
+        "method" => CallField::Method,
+        "url" | "uri" | "href" => CallField::Url,
+        "search" | "query" => CallField::Search,
+        "body" | "data" => CallField::Body,
+        "headers" => CallField::Headers,
+        _ => return None,
+    };
+    Some(Arg::Call { field })
 }
 
 /// The module of a bundle whose body holds `at`: its id as the bundle keys it, and its body's span. A module is an
@@ -891,6 +926,11 @@ mod module_call_tests {
         let producer = Producer { script: "https://cdn.app.example/main.js".into(), at, frame: false };
         let program = module_call(&scripts, &producer, "x-sig").expect("a call of the module's export");
         assert!(program.contains("100") && program.contains("kc"), "the module and its export, read from the write site: {program}");
+        use crate::graph::{Arg, CallField};
+        let data = page_function(&scripts, &producer, "x-sig").expect("the function as data");
+        assert_eq!((data.module.as_str(), data.export.as_str()), ("100", "kc"));
+        assert_eq!(data.args, vec![Arg::Call { field: CallField::Origin }, Arg::Call { field: CallField::Path }, Arg::Call { field: CallField::Method }], "its arguments are edges to the call's own fields");
+        assert!(!serde_json::to_string(&data).unwrap().contains("function"), "the route carries data, never code (R2.7)");
         let ctx = crate::generated::context_of("GET", "https://app.example/api/search?q=kettle", None, &[], &[]);
         let owned: Vec<(String, String)> = scripts.iter().map(|(u, b)| (u.to_string(), b.to_string())).collect();
         let made = crate::sandbox::run_program_on_page_many(&program, std::slice::from_ref(&ctx), &serde_json::Value::Null, &Default::default(), "https://app.example/search", "<html><head></head><body></body></html>", &[], &owned).expect("the export answers");

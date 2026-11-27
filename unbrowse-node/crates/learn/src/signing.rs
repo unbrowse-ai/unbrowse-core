@@ -496,7 +496,8 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
             // The page's own function for the value, called with the call's own fields, where the write site is a
             // module export's awaited answer: kept when it ran on the walk's page (its values are per call, so it
             // differs from the walk's: the site judges each).
-            let page_call = crate::slice::module_call(&scripts, &producer, name).filter(|program| {
+            let function = crate::slice::page_function(&scripts, &producer, name).filter(|f| {
+                let program = &crate::slice::render(f);
                 let samples = call.map(|ex| samples_for(name, ex, trace, probes, history)).unwrap_or_default();
                 // The page booted with every script the walk loaded, as a call boots it with the route's: a function that
                 // loads its module on first use finds the chunk the page loaded, with no network to fetch it from here.
@@ -511,7 +512,7 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
                 }
                 ran
             });
-            page_producers.push(crate::graph::PageProducer { loc: field.loc.clone(), producer: producer.clone(), recalled, call: page_call });
+            page_producers.push(crate::graph::PageProducer { loc: field.loc.clone(), producer: producer.clone(), recalled, function });
             field.class = Class::Computed;
             found += 1;
         }
@@ -519,7 +520,7 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
         for f in step.fields.iter() {
             if let Class::Script { producer } = &f.class {
                 if !page_producers.iter().any(|p| p.loc == f.loc) {
-                    page_producers.push(crate::graph::PageProducer { loc: f.loc.clone(), producer: producer.clone(), recalled: None, call: None });
+                    page_producers.push(crate::graph::PageProducer { loc: f.loc.clone(), producer: producer.clone(), recalled: None, function: None });
                 }
             }
         }

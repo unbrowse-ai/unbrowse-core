@@ -129,11 +129,47 @@ pub struct PageProducer {
     /// run, before the browser makes it (recompute, else recall, else the browser). Never a reason to skip the page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recalled: Option<String>,
-    /// The page's own function that makes the value, as a program the call runs on the booted page with this call's
-    /// own fields (`slice::module_call`): the recompute a page whose UI never reaches the call still has. Kept only
-    /// when it ran on the walk's page; the site's answer judges each value it makes.
+    /// The page's own function that makes the value, as data (`route.value-dag`, R2.7): the module and export of the
+    /// page's own scripts and its arguments as edges to the call's own fields. The engine writes the program that calls
+    /// it (`slice::render`) and runs it on the booted page: the recompute a page whose UI never reaches the call still
+    /// has. Kept only when it ran on the walk's page; the site's answer judges each value it makes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call: Option<String>,
+    pub function: Option<PageFunction>,
+}
+
+/// A function of the page's own scripts, as data: the module its bundle keys it by, the name that module exports it
+/// under, and what it is called with. No code: the engine writes the call (`slice::render`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageFunction {
+    /// The module's id as the bundle keys it (`265390`, or a quoted name).
+    pub module: String,
+    pub export: String,
+    pub args: Vec<Arg>,
+}
+
+/// One argument of a page function: an edge to a field of the call being made, or a literal the write site wrote.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum Arg {
+    Call { field: CallField },
+    Literal { value: String },
+}
+
+/// A field of the call being made, as a page function's argument reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallField {
+    /// The scheme and host (`https://app.example`).
+    Origin,
+    /// The host alone.
+    Host,
+    Path,
+    Method,
+    Url,
+    /// The query, with its `?`.
+    Search,
+    Body,
+    Headers,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1723,7 +1759,7 @@ pub fn opaque_leaves(graph: &Graph, trace: &Trace) -> Vec<(usize, String, &'stat
     let mut out = Vec::new();
     for (i, step) in graph.steps.iter().enumerate() {
         for p in &step.page_producers {
-            if p.call.is_none() {
+            if p.function.is_none() {
                 out.push((i, place(&p.loc), "only the page's own code makes it"));
             }
         }
@@ -2250,8 +2286,8 @@ mod session_header_tests {
                     _ => {}
                 }
             }
-            step.page_producers.push(PageProducer { loc: Loc::Header("x-page-made".into()), producer: producer.clone(), recalled: None, call: None });
-            step.page_producers.push(PageProducer { loc: Loc::Header("x-page-fn".into()), producer, recalled: None, call: Some("function sign(ctx){return 1}".into()) });
+            step.page_producers.push(PageProducer { loc: Loc::Header("x-page-made".into()), producer: producer.clone(), recalled: None, function: None });
+            step.page_producers.push(PageProducer { loc: Loc::Header("x-page-fn".into()), producer, recalled: None, function: Some(PageFunction { module: "1".into(), export: "a".into(), args: vec![Arg::Call { field: CallField::Path }] }) });
         }
         let leaves = opaque_leaves(&g, &trace);
         let places: Vec<&str> = leaves.iter().map(|(_, p, _)| p.as_str()).collect();

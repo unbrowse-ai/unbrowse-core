@@ -3251,7 +3251,8 @@ impl Runner {
                     .page_producers
                     .iter()
                     .filter_map(|p| {
-                        let (Loc::Header(name), Some(program)) = (&p.loc, p.call.as_ref()) else { return None };
+                        let (Loc::Header(name), Some(function)) = (&p.loc, p.function.as_ref()) else { return None };
+                        let program = &crate::slice::render(function);
                         let value = crate::sandbox::run_program_on_page_many(program, std::slice::from_ref(&ctx), &fingerprint, &storage, &page, &html, &answers, &owned)
                             .ok()?
                             .into_iter()
@@ -5496,7 +5497,7 @@ mod tests {
                 loc: Loc::Header("x-canva-analytics".into()),
                 producer: crate::signing::Producer { script: "https://shop.example/app.js".into(), at: 12, frame: false },
                 recalled: None,
-                call: None,
+                function: None,
             }],
             exchange: 2,
             method: "POST".into(),
