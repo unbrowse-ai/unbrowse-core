@@ -9,8 +9,9 @@ public enum ResponseCompactor {
     public static let defaultMaxChars = 3_600
 
     /// Envelope fields the local node returns alongside `data` that waste tokens in a 4K on-device window.
+    /// Never strip `possible_commit` or `retry`: they warn the model not to repeat a write that may have landed.
     private static let lowSignalEnvelopeKeys: Set<String> = [
-        "fields", "outcome_from", "possible_commit", "paid_unb", "paid_usdc",
+        "fields", "outcome_from", "paid_unb", "paid_usdc",
         "truncated", "browser", "ask", "ms", "also_sends", "inputs_schema",
     ]
 
@@ -38,11 +39,13 @@ public enum ResponseCompactor {
     }
 
     /// Unwrap verbose node envelopes (`{how, route, result: {ok, data, ...}}`) so the on-device
-    /// model sees the site's actual `data` first instead of burning tokens on metadata.
+    /// model sees the site's actual `data` first instead of burning tokens on metadata, while
+    /// always preserving safety fields (`ok`, `error`, `possible_commit`, `retry`).
     private static func focusNodeEnvelope(_ value: Any) -> Any {
         guard let dict = value as? [String: Any] else { return value }
-        if let result = dict["result"] as? [String: Any], result["data"] != nil {
-            var slim: [String: Any] = ["data": result["data"]!]
+        if let result = dict["result"] as? [String: Any] {
+            var slim: [String: Any] = [:]
+            if let data = result["data"] { slim["data"] = data }
             if let ok = result["ok"] { slim["ok"] = ok }
             if let how = dict["how"] { slim["how"] = how }
             if let route = dict["route"] as? [String: Any], let id = route["id"] {
@@ -51,9 +54,15 @@ public enum ResponseCompactor {
                 slim["route_id"] = id
             }
             if let err = result["error"], !(err is NSNull) { slim["error"] = err }
-            return slim
+            if let pc = result["possible_commit"] ?? dict["possible_commit"], !(pc is NSNull) {
+                slim["possible_commit"] = pc
+            }
+            if let retry = result["retry"] ?? dict["retry"], !(retry is NSNull) {
+                slim["retry"] = retry
+            }
+            if !slim.isEmpty { return slim }
         }
-        if dict["data"] != nil {
+        if dict["data"] != nil || dict["possible_commit"] != nil || dict["retry"] != nil {
             var slim: [String: Any] = [:]
             for (k, v) in dict where !lowSignalEnvelopeKeys.contains(k) {
                 if v is NSNull { continue }

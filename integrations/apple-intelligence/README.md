@@ -38,12 +38,12 @@ unbrowse-apple call <route-id> --inputs '{"q":"swift"}'
 
 ## Using with Apple Shortcuts, Siri, and Spotlight
 
-- **Mac app releases (`Unbrowse.app`)** expose Unbrowse's App Intents (`Ask Website with Unbrowse`, `Search Unbrowse Routes`, `Run Unbrowse Route`, and `Ask Apple Intelligence with Unbrowse`) plus built-in Siri phrases (`"Ask a website with Unbrowse"`, `"Search routes in Unbrowse"`, `"Run a route with Unbrowse"`).
-- **Chaining with Apple Intelligence's Use Model action in Shortcuts (macOS 26+):**
+- **Chaining `unbrowse-apple` with Apple Intelligence's Use Model action in Shortcuts (macOS 26+):**
   1. Open **Shortcuts** on macOS 26 and create a new shortcut.
-  2. Add **Ask Website with Unbrowse** (or **Run Shell Script** running `unbrowse-apple do --goal "..." --url "..."`).
+  2. Add **Run Shell Script** calling `unbrowse-apple do --goal "..." --url "..."` (or `unbrowse-apple ask "..." --url "..."`).
   3. Add Apple's **Use Model** action (choose **On-Device** or **Private Cloud Compute**), pass the Unbrowse JSON output as input, and tell Apple Intelligence how to summarize, extract, or act on it (for example, create a Note, Reminder, or Mail draft).
   4. Pin the shortcut to the menu bar, Spotlight, or trigger it by voice with Siri.
+- **Native `AppIntents` for Swift macOS apps & extensions:** the `UnbrowseAppleIntelligence` Swift package exports `UnbrowseDoIntent`, `UnbrowseSearchIntent`, `UnbrowseCallIntent`, `UnbrowseAskAppleIntelligenceIntent`, `UnbrowseRouteEntity`, and `UnbrowseShortcuts` (`AppShortcutsProvider`) for any Swift macOS app or App Intents extension built with Xcode. (`Unbrowse.app` itself uses a Zig window and bundles the `unbrowse-apple` binary.)
 
 ## Using in your own Swift / macOS app
 
@@ -98,7 +98,7 @@ swift run unbrowse-apple-tests
 # Include a live on-device Apple Intelligence tool-calling check (requires macOS 26+ with Apple Intelligence on)
 UNBROWSE_LIVE_APPLE_INTELLIGENCE=1 swift run unbrowse-apple-tests
 
-# Build release binary (and Metadata.appintents if Xcode is installed)
+# Build release binary (`unbrowse-apple`)
 sh Scripts/build-apple-intelligence.sh
 ```
 
