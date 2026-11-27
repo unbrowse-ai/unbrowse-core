@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/unbrowse-ai/unbrowse",
+    "url": "https://github.com/unbrowse-ai/unbrowse-core",
     "directory": "integrations/openclaw"
   },
   "type": "module",

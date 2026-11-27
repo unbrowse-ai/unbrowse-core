@@ -421,7 +421,8 @@ root never expires.
 
 A live network's contracts are deployed once, by hand, by one node's key: `unbrowse-node chain deploy`
 (`chain_deploy` in [`main.rs`](../unbrowse-node/app/src/main.rs), `chain::deploy_shared` and `chain::deploy_as` in
-[`chain/`](../unbrowse-node/app/src/chain/)). The compiled contract ABIs used by the node are in [`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts) (the Solidity sources live in the separate settlement contracts repository).
+[`chain/`](../unbrowse-node/app/src/chain/)). The contracts themselves are in the
+[contracts reference](../unbrowse-settlement/README.md).
 
 ### Network files
 

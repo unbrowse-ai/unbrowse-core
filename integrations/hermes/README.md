@@ -29,7 +29,7 @@ pip install "https://github.com/unbrowse-ai/unbrowse/releases/download/v$VERSION
 Then install the plugin from this folder:
 
 ```bash
-hermes plugins install unbrowse-ai/unbrowse/integrations/hermes --enable
+hermes plugins install unbrowse-ai/unbrowse-core/integrations/hermes --enable
 ```
 
 Hermes asks for `UNBROWSE_AGENT_TOKEN` and saves it to `~/.hermes/.env`.
