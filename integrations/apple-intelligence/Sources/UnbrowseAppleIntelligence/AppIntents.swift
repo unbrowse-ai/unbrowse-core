@@ -149,11 +149,16 @@ public struct UnbrowseDoIntent: AppIntent {
         self.url = url
     }
 
-    public func perform() async throws -> some IntentResult & ReturnsValue<String> {
+    public static var parameterSummary: some ParameterSummary {
+        Summary("Ask \(\.$goal) on \(\.$url)")
+    }
+
+    public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         let client = UnbrowseNodeClient()
         let data = try await client.doGoal(goal: goal, url: url?.absoluteString)
         let output = String(data: data, encoding: .utf8) ?? ""
-        return .result(value: output)
+        let summary = ResponseCompactor.compactJSON(data, maxChars: 600)
+        return .result(value: output, dialog: IntentDialog(stringLiteral: summary))
     }
 }
 
@@ -167,7 +172,7 @@ public struct UnbrowseSearchIntent: AppIntent {
     )
     public static let openAppWhenRun: Bool = false
 
-    @Parameter(title: "Query", description: "Site or task to search for.")
+    @Parameter(title: "Query", description: "Site or task to search for.", default: "")
     public var query: String
 
     public init() {}
@@ -176,10 +181,18 @@ public struct UnbrowseSearchIntent: AppIntent {
         self.query = query
     }
 
-    public func perform() async throws -> some IntentResult & ReturnsValue<[UnbrowseRouteEntity]> {
+    public func perform() async throws -> some IntentResult & ReturnsValue<[UnbrowseRouteEntity]> & ProvidesDialog {
         let client = UnbrowseNodeClient()
         let routes = try await client.searchRoutes(query: query)
-        return .result(value: routes.map(UnbrowseRouteEntity.init(summary:)))
+        let entities = routes.map(UnbrowseRouteEntity.init(summary:))
+        let dialogText: String
+        if entities.isEmpty {
+            dialogText = query.isEmpty ? "No Unbrowse routes found yet." : "No Unbrowse routes matched '\(query)'."
+        } else {
+            let preview = entities.prefix(5).map(\.title).joined(separator: "\n")
+            dialogText = "Found \(entities.count) Unbrowse routes:\n\(preview)"
+        }
+        return .result(value: entities, dialog: IntentDialog(stringLiteral: dialogText))
     }
 }
 
@@ -210,7 +223,11 @@ public struct UnbrowseCallIntent: AppIntent {
         self.requireTouchID = requireTouchID
     }
 
-    public func perform() async throws -> some IntentResult & ReturnsValue<String> {
+    public static var parameterSummary: some ParameterSummary {
+        Summary("Run \(\.$route) with \(\.$inputsJSON)")
+    }
+
+    public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         let inputs = try parseJSONObject(inputsJSON)
         let client = UnbrowseNodeClient()
         let isWrite = await client.routeIsWrite(id: route.id)
@@ -219,25 +236,27 @@ public struct UnbrowseCallIntent: AppIntent {
         }
         let data = try await client.callRoute(id: route.id, inputs: inputs)
         let output = String(data: data, encoding: .utf8) ?? ""
-        return .result(value: output)
+        let summary = ResponseCompactor.compactJSON(data, maxChars: 600)
+        return .result(value: output, dialog: IntentDialog(stringLiteral: summary))
     }
 }
 
 @available(macOS 15.0, *)
 extension UnbrowseRouteEntity: IndexedEntity {}
 
-#if canImport(FoundationModels)
-/// App Intent (macOS 26+): Ask Apple Intelligence on-device with Unbrowse tools enabled.
-@available(macOS 26.0, *)
+/// App Intent: Ask Unbrowse in Type to Siri (⌘ ⌘), Siri voice, or Shortcuts.
+/// Uses Apple Intelligence's on-device Foundation Model on macOS 26+, falling back to direct
+/// `unbrowse_do` over plain HTTP on macOS 14–15.
+@available(macOS 14.0, *)
 public struct UnbrowseAskAppleIntelligenceIntent: AppIntent {
-    public static let title: LocalizedStringResource = "Ask Apple Intelligence with Unbrowse"
+    public static let title: LocalizedStringResource = "Ask Unbrowse"
     public static let description = IntentDescription(
         "Use macOS's on-device Apple Intelligence model with Unbrowse tools to answer a question from live websites.",
         categoryName: "Intelligence"
     )
     public static let openAppWhenRun: Bool = false
 
-    @Parameter(title: "Prompt", description: "Question or task for Apple Intelligence.")
+    @Parameter(title: "Prompt", description: "Question or task for Unbrowse.")
     public var prompt: String
 
     @Parameter(title: "Website URL", description: "Optional starting URL for Unbrowse.")
@@ -250,18 +269,40 @@ public struct UnbrowseAskAppleIntelligenceIntent: AppIntent {
         self.url = url
     }
 
+    public static var parameterSummary: some ParameterSummary {
+        Summary("Ask \(\.$prompt) on \(\.$url)")
+    }
+
     public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
-        let agent = UnbrowseAppleIntelligenceAgent()
-        let answer = try await agent.ask(prompt, url: url?.absoluteString)
-        return .result(value: answer, dialog: IntentDialog(stringLiteral: answer))
+        #if canImport(FoundationModels)
+        if #available(macOS 26.0, *), UnbrowseAppleIntelligenceAgent.availability().isAvailable {
+            let agent = UnbrowseAppleIntelligenceAgent()
+            let answer = try await agent.ask(prompt, url: url?.absoluteString)
+            return .result(value: answer, dialog: IntentDialog(stringLiteral: answer))
+        }
+        #endif
+        let client = UnbrowseNodeClient()
+        let data = try await client.doGoal(goal: prompt, url: url?.absoluteString)
+        let summary = ResponseCompactor.compactJSON(data, maxChars: 600)
+        return .result(value: summary, dialog: IntentDialog(stringLiteral: summary))
     }
 }
-#endif
 
-/// Built-in Siri and Spotlight phrases for Unbrowse.
+/// Built-in Type to Siri (⌘ ⌘), Siri voice, and Spotlight phrases for Unbrowse.
+/// Apple requires every AppShortcut phrase to include `\(.applicationName)` ("Unbrowse").
 @available(macOS 14.0, *)
 public struct UnbrowseShortcuts: AppShortcutsProvider {
     public static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: UnbrowseAskAppleIntelligenceIntent(),
+            phrases: [
+                "Ask \(.applicationName)",
+                "Use \(.applicationName)",
+                "Check the web with \(.applicationName)",
+            ],
+            shortTitle: "Ask Unbrowse",
+            systemImageName: "sparkles"
+        )
         AppShortcut(
             intent: UnbrowseDoIntent(),
             phrases: [
@@ -275,7 +316,8 @@ public struct UnbrowseShortcuts: AppShortcutsProvider {
             intent: UnbrowseSearchIntent(),
             phrases: [
                 "Search routes in \(.applicationName)",
-                "Find a route in \(.applicationName)",
+                "List \(.applicationName) routes",
+                "Show \(.applicationName) routes",
             ],
             shortTitle: "Search Routes",
             systemImageName: "magnifyingglass"
@@ -284,6 +326,7 @@ public struct UnbrowseShortcuts: AppShortcutsProvider {
             intent: UnbrowseCallIntent(),
             phrases: [
                 "Run a route with \(.applicationName)",
+                "Run \(\.$route) in \(.applicationName)",
             ],
             shortTitle: "Run Route",
             systemImageName: "bolt.fill"
