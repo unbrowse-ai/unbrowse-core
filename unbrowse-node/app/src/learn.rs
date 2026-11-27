@@ -1098,7 +1098,7 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
         }
     }
     let pieces: Vec<(usize, &String)> = segs.iter().enumerate().filter(|(_, s)| s.len() >= 2).collect();
-    let mut said = said_back(&segs, &answering, &u);
+    let mut said = said_back(&segs, &answering, &u, goal);
     said.extend(worded);
     let named = |at: &std::collections::BTreeSet<usize>| -> Vec<(String, String)> {
         at.iter()
@@ -1180,15 +1180,18 @@ pub fn data_names(data: &serde_json::Value, subject: &[String]) -> bool {
 /// same kind asks about in its place. A site's own route words (`repos`, `downloads`, `api`) are carried too, but an
 /// answer never says them back. A value said back whole may span pieces (`@scope/name`, `owner/repo`), and a piece may
 /// join values said back one by one (`2024-01-01:2024-06-30`).
-/// The page itself carries every piece of its address by being asked for it, so what the state it embeds says is no
-/// sign of whose a piece is: OpenTable's `/restaurant/profile/1414` embeds photos whose source is "restaurant", and
-/// the route word became the caller's (UNB-314). Only an address that answers with data of its own says its own pieces
-/// back (`/api/packages/react`).
-fn said_back(segs: &[String], answering: &[&Exchange], page: &url::Url) -> std::collections::BTreeSet<usize> {
+/// The page itself carries every piece of its address by being asked for it, so where its own state says a piece back,
+/// the piece may be the thing it shows (`/package/react`, its state naming `react`) or the kind of thing it is: a
+/// word the goal names (`an OpenTable restaurant`) is the kind, the site's word for its pages, and OpenTable's
+/// `/restaurant/profile/1414`, embedding photos whose source is "restaurant", made the route word a caller's value
+/// (UNB-314). Another call carrying the piece says whose it is either way.
+fn said_back(segs: &[String], answering: &[&Exchange], page: &url::Url, goal: &str) -> std::collections::BTreeSet<usize> {
     let mut out = std::collections::BTreeSet::new();
+    let named = words(goal);
+    let the_kind = |piece: &str| named.iter().any(|w| w == piece || w.strip_suffix('s') == Some(piece) || piece.strip_suffix('s') == Some(w.as_str()));
     for e in answering {
         let itself = e.url.host_str() == page.host_str() && e.url.path() == page.path();
-        let Some(answer) = (if itself { e.own_json() } else { e.json_body() }) else { continue };
+        let Some(answer) = e.json_body() else { continue };
         let leaves: Vec<String> = unbrowse_learn::slots::json_leaves(&answer).into_iter().map(|(_, v)| v.to_lowercase()).filter(|v| v.len() >= 2).collect();
         if leaves.is_empty() {
             continue;
@@ -1201,7 +1204,7 @@ fn said_back(segs: &[String], answering: &[&Exchange], page: &url::Url) -> std::
         let is_leaf = |v: &str| leaves.iter().any(|l| l == v);
         for (i, seg) in segs.iter().enumerate() {
             let piece = seg.to_lowercase();
-            if piece.len() < 2 || !carried(&piece) {
+            if piece.len() < 2 || !carried(&piece) || (itself && the_kind(&piece)) {
                 continue;
             }
             let whole = is_leaf(&piece);
@@ -3884,6 +3887,12 @@ fn named_by_the_goal(graph: &mut unbrowse_learn::Graph, inputs: &[Input], goal: 
         words(&spaced)
     };
     let Some(step) = graph.steps.last_mut() else { return };
+    // A value the call already sends under the caller's own key (`adults: 1` for `?adults=1`) is placed: another field
+    // holding the same short value (`roomType: 1`) is the call's own, whatever the goal's words.
+    let placed: Vec<String> = step.fields.iter().filter_map(|f| match &f.class {
+        Class::Input { name, .. } => Some(name.clone()),
+        _ => None,
+    }).collect();
     let mut taken = Vec::new();
     for f in &mut step.fields {
         let value = match &f.class {
@@ -3900,6 +3909,9 @@ fn named_by_the_goal(graph: &mut unbrowse_learn::Graph, inputs: &[Input], goal: 
         }
         let mut theirs = inputs.iter().filter(|i| !i.secret && i.value == value);
         let (Some(input), None) = (theirs.next(), theirs.next()) else { continue };
+        if placed.contains(&input.name) {
+            continue;
+        }
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
             eprintln!("   [route] {key} is the caller's {}: the goal names it", input.name);
         }
@@ -10120,6 +10132,12 @@ mod tests {
         let goal = "list available booking times for an OpenTable restaurant on a date for a party size";
         let (path, _) = path_inputs(url, goal, &trace);
         assert_eq!(path, vec![("profile".to_string(), "1414".to_string())], "the restaurant's id is the caller's; its route word is the site's");
+        // The thing a page shows, which its own state names and the goal doesn't, is still the caller's: a page that
+        // makes no call of its own has nothing else to say so.
+        let pkg = "https://pkg.example/package/react";
+        let state = serde_json::json!({ "windowVariables": { "__STATE__": { "package": { "name": "react", "versions": ["19.0.0", "18.3.1"] } } } });
+        let shown = Trace { exchanges: vec![main_page(200, pkg, &format!("<html><head><title>react</title><script type=\"application/json\">{state}</script></head><body><p>react</p></body></html>"))], inputs: vec![] };
+        assert_eq!(path_inputs(pkg, "list versions of a package", &shown).0, vec![("package".to_string(), "react".to_string())]);
         let site = site_of("book.example");
         let view = view_of("t", url, &site, &trace, 0);
         let values = asked_values(url, &path);
@@ -10158,6 +10176,37 @@ mod tests {
         // And the body the call sends holds nothing of the walk's party there, so the caller's is what goes.
         let template = match &route.graph.steps.last().unwrap().body { Some(unbrowse_learn::Body::Json { template, .. }) => template.clone(), other => panic!("a JSON body: {other:?}") };
         assert_eq!(template.pointer("/variables/partySize"), Some(&serde_json::Value::Null), "{template}");
+        // On OpenTable a second sighting had settled the party size as the call's constant, so it stood in the body
+        // as the number 2: it is blanked there, a number still.
+        let mut settled = unbrowse_learn::build(std::slice::from_ref(&trace), |e| e.url.path() == "/dapi/fe/gql").expect("a graph");
+        let step = settled.steps.last_mut().unwrap();
+        for f in step.fields.iter_mut().filter(|f| f.loc == unbrowse_learn::slots::Loc::Json("/variables/partySize".into())) {
+            f.class = unbrowse_learn::Class::Constant { value: "2".into(), origin: None };
+        }
+        if let Some(unbrowse_learn::Body::Json { template, types }) = step.body.as_mut() {
+            *template.pointer_mut("/variables/partySize").unwrap() = serde_json::json!(2);
+            types.remove("/variables/partySize");
+        }
+        named_by_the_goal(&mut settled, &trace.inputs, goal);
+        let step = settled.steps.last().unwrap();
+        assert!(step.fields.iter().any(|f| f.loc == unbrowse_learn::slots::Loc::Json("/variables/partySize".into()) && matches!(&f.class, unbrowse_learn::Class::Input { name, .. } if name == "covers")));
+        let Some(unbrowse_learn::Body::Json { template, types }) = &step.body else { panic!("a JSON body") };
+        assert_eq!(template.pointer("/variables/partySize"), Some(&serde_json::Value::Null), "{template}");
+        assert_eq!(types.get("/variables/partySize").map(String::as_str), Some("number"), "a party of 4 goes as the number 4: {types:?}");
+        // A value the call already sends under the caller's own key is placed: a field the goal names that holds the
+        // same value is the call's own (`roomType: 1` beside `adults: 1`).
+        let hotel = "https://stay.example/search?adults=1";
+        let rooms = Exchange {
+            request_body: Some(serde_json::json!({ "adults": 1, "roomType": 1 }).to_string()),
+            url: url::Url::parse("https://stay.example/api/rooms").unwrap(),
+            response_body: Some(serde_json::json!({ "rooms": [{ "name": "Twin", "price": 120 }] }).to_string()),
+            ..trace.exchanges[1].clone()
+        };
+        let mut stay = Trace { exchanges: vec![main_page(200, hotel, "<html><body>rooms</body></html>"), rooms], inputs: vec![] };
+        stay.inputs = walk_inputs(hotel, &[], &stay.exchanges);
+        let route = route_of(&stay, 1, "search hotel rooms by room type for 1 adult", hotel, true, &[], &[], None).expect("a route");
+        let room_type = route.graph.steps.last().and_then(|s| s.fields.iter().find(|f| f.loc == unbrowse_learn::slots::Loc::Json("/roomType".into()))).map(|f| f.class.clone());
+        assert!(!matches!(room_type, Some(unbrowse_learn::Class::Input { .. })), "{room_type:?}");
     }
 
     /// A page is handed over only where someone on it could get further: a sign-in or a wall is what hands are for, and

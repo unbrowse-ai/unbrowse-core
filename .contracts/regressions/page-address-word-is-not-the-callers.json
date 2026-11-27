@@ -1,5 +1,5 @@
 {
-  "claim": "A word of the walked page's own address is never the caller's value because the page's embedded state says it back, so the call answering the goal is kept over a list beside it (UNB-314)",
+  "claim": "A word of the walked page's own address that the goal names as the kind asked is never the caller's value because the page's embedded state says it back, while the thing the page shows still is; the call answering the goal is kept over a list beside it (UNB-314)",
   "test": [
     "cargo",
     "test",
