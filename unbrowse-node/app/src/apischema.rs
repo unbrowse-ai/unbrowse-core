@@ -151,7 +151,7 @@ pub fn types() -> Map<String, Value> {
         (
             "PageAnswer",
             obj(
-                json!({ "url": s(), "how": one_of(&["called", "learned", "network", "browse", "error", "working"]), "ms": int(), "ok": yes(), "route_id": s(), "data": {},
+                json!({ "url": s(), "how": one_of(&["called", "learned", "network", "browse", "error", "working"]), "ms": int(), "ok": yes(), "route_id": s(), "browser": yes(), "data": {},
                     "error": s_null(), "truncated": or_null(r("Truncated")), "fields": list(r("AnswerField")), "why": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "route_failed": r("RouteFailure"),
                     "ask": s() }),
                 &["url", "how", "ms", "ok"],

@@ -1143,6 +1143,7 @@ class _PageAnswerRequired(TypedDict):
 
 class PageAnswer(_PageAnswerRequired, total=False):
     route_id: str
+    browser: bool
     data: Any
     error: Optional[str]
     truncated: Optional[Truncated]

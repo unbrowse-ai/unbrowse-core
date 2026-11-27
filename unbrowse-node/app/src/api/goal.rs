@@ -724,11 +724,17 @@ pub(super) fn nothing_for_this_value(
         return None;
     }
     let why: String = said.chars().take(160).collect();
-    Some(json!({
+    let mut result = json!({
         "ok": false,
         "data": Value::Null,
         "error": format!("the site says nothing is there for this value ({why}), and still answers the value this route was learned on. The page was not walked again"),
-    }))
+    });
+    for key in ["browser", "route_id", "learned_again"] {
+        if let Some(value) = reply.get(key) {
+            result[key] = value.clone();
+        }
+    }
+    Some(result)
 }
 
 /// The value a route was learned on, where the site itself can be asked what an answer for another value means: the

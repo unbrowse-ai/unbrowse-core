@@ -612,6 +612,8 @@ mod fit_tests {
         let page = page_answer(url, std::time::Duration::ZERO, Ok(reply.clone()));
         assert_eq!(page["route_id"], "executed");
         assert_eq!(page["browser"], true);
+        let types = crate::apischema::types();
+        crate::apischema::check(&types["PageAnswer"], &page, &types).unwrap();
 
         let mut reply = reply;
         reply["result"].as_object_mut().unwrap().remove("route_id");

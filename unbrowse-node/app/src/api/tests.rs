@@ -3533,11 +3533,13 @@ fn no_answer_for_another_value_from_a_route_that_hears_is_told_at_once() {
     route.write = false;
     route.heard = crate::store::Heard { probed: true, ..Default::default() };
     let said = |q: &str| HashMap::from([("q".to_string(), q.to_string())]);
-    let refused = serde_json::json!({"ok": false, "error": "step 1 answered 404"});
+    let refused = serde_json::json!({"ok": false, "error": "step 1 answered 404", "route_id": "executed", "browser": false});
     let mut answers = |_: &unbrowse_learn::Graph, v: &HashMap<String, String>| (v["q"] == "lamps").then(|| serde_json::json!({"items": [{"name": "Lamp"}]}));
     let mut never_asked = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked again") };
     let told = super::goal::nothing_for_this_value(&route, &said("zqxv"), &refused, &mut answers).expect("told at once");
     assert_eq!(told["ok"], false);
+    assert_eq!(told["route_id"], "executed");
+    assert_eq!(told["browser"], false);
     assert!(told["error"].as_str().unwrap().contains("404") && told["data"].is_null());
     // Any other failure may be the site walling new asks: it is healed and learned as before.
     for other in ["the target answered, but not in the recorded shape", "step 1 (https://www.shop.example/find?q=zqxv) answered 403: Forbidden", "step 1 met the site's door: answered 200"] {
