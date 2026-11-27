@@ -1136,7 +1136,7 @@ class OwnerNodesKeysItem(TypedDict):
 
 class _PageAnswerRequired(TypedDict):
     url: str
-    how: Literal["called", "learned", "network", "browse", "error", "working"]
+    how: Literal["called", "learned", "network", "browse", "error", "working", "nothing", "elsewhere"]
     ms: int
     ok: bool
 

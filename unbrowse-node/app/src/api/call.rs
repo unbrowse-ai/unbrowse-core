@@ -678,7 +678,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
             return Err(e);
         }
     };
-    if r.browser || r.learned_again.is_some() {
+    if r.browser {
         super::goal::note_page_browser_used();
     }
     // A request the rule refused was never sent, so the call was never made: no line, passed or failed, and the body

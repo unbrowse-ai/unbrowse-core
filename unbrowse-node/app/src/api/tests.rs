@@ -82,12 +82,16 @@ async fn a_batched_replay_reports_browser_use_from_an_earlier_route() {
 
 #[tokio::test]
 async fn a_batched_empty_walk_keeps_browser_evidence() {
-    for outcome in [goal::nothing("the site returned no records"), goal::elsewhere("the site sent this value elsewhere")] {
+    for (how, outcome) in [
+        ("nothing", goal::nothing("the site returned no records")),
+        ("elsewhere", goal::elsewhere("the site sent this value elsewhere")),
+    ] {
         let empty = goal::with_page_browser_evidence(true, async {
             goal::note_page_browser_used();
             Ok(outcome)
         }).await;
         let page = page_answer("https://shop.example/items", std::time::Duration::ZERO, empty);
+        assert_eq!(page["how"], how);
         assert_eq!(page["outcome"], "answered_empty");
         assert_eq!(page["browser"], true);
         let types = crate::apischema::types();

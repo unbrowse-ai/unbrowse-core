@@ -629,6 +629,18 @@ class JudgeEvidence(unittest.TestCase):
         self.assertIn("Required completion", evidence)
         self.assertIn("latest", evidence)
 
+    def test_a_route_reply_keeps_room_for_a_browser_observation(self):
+        click = call("unbrowse_browse", "Done")
+        click["input"] = {"do": ["click", "a"]}
+        snapshot = call("unbrowse_browse", "s" * 7970)
+        snapshot["input"] = {"do": ["snapshot"]}
+        route = call("unbrowse_do", json.dumps({"how": "called", "result": {
+            "ok": True, "data": "r" * 7900,
+        }}))
+        observation = call("unbrowse_observe", ("o" * 4000 + "Completion verified").ljust(7970, "p"))
+        evidence = run_gate.judge_evidence([click, snapshot, snapshot, route, observation])
+        self.assertIn("Completion verified", evidence)
+
     def test_four_browser_reads_keep_snapshot_evidence_alongside_a_route(self):
         reads = []
         for action in ("snapshot", "eval"):

@@ -377,7 +377,8 @@ class NetworkEntry:
 @dataclass
 class PageAnswer:
     """One page's answer among several (``do_pages``): ``how`` it went (called, learned, network, browse, error), its
-    time, and its ``data``, or why it has none. A page that needs clicks or typing (``browse``) isn't opened: ask
+    time, and its ``data``, or why it has none. ``nothing`` and ``elsewhere`` are verified empty results.
+    A page that needs clicks or typing (``browse``) isn't opened: ask
     ``do`` for it alone. One still being learned when the reply came is ``working``: its ``ask`` collects it alone
     (``do("", ask=page.ask)``), and a ``do`` of the page alone joins its walk."""
 

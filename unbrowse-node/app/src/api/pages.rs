@@ -558,8 +558,7 @@ pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value,
         Err(f) => return crate::outcome::failure_body(json!({ "url": url, "how": "error", "ms": ms, "ok": false, "error": f.error.clone() }), &f),
     };
     let how = r["how"].as_str().unwrap_or_default();
-    let page_how = if matches!(how, "nothing" | "elsewhere") { "error" } else { how };
-    let mut out = json!({ "url": url, "how": page_how, "ms": ms });
+    let mut out = json!({ "url": url, "how": how, "ms": ms });
     for k in ["outcome", "outcome_from", "next"] {
         if let Some(v) = r.get(k) {
             out[k] = v.clone();

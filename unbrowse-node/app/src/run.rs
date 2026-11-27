@@ -583,7 +583,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // and the activity log says so.
     let mut foreign_minted = false;
     // Whether the call opened a browser at all, for any route: the browserless measure.
-    let browser_used;
+    let mut browser_used;
     // What the call costs the owner's machine (`learn.rung`), and the model requests made before it began.
     let mut made = unbrowse_learn::Made::default();
     let model_before = unbrowse_learn::judge::requests_made();
@@ -931,10 +931,11 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // call is answered by it. The old route is never edited; the new one took its place (`learn::learned_again`).
     // A call that may open no browser (`browser: never`) learns nothing again: the walk is the browser's.
     if let Some(why) = drifted.filter(|_| !ok && !browser_shut()) {
-        match crate::learn::learned_again(&route, &values, who, node.as_deref()) {
+        match crate::learn::learned_again_with_browser(&route, &values, who, node.as_deref(), &mut browser_used) {
             Ok(again) => {
                 eprintln!("   [call] {}: the site drifted, so the route was learned again from its plan, as {}", route.id, again.id);
                 let mut answered = crate::learn::not_learning_again(|| call_with(again.clone(), filled, who, None, asked_for, node))?;
+                answered.browser |= browser_used;
                 answered.fell_back.insert(0, format!("the site no longer answered the route as it was learned ({why}), so the node learned it again from the page it was learned on, as route {}", again.id));
                 answered.learned_again = Some(again.id);
                 return Ok(answered);
