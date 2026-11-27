@@ -53,8 +53,7 @@ Anything already at the skill's name that Unbrowse didn't write is kept beside i
 on the PATH — the links would break when the image went away — and says to open the app from Applications first.
 Windows keeps the commands in the installer's own folder: nothing adds it to the user PATH yet.
 
-**The Mac app is signed ad hoc, not notarized**, so macOS stops its first launch. Open it once by hand as the root
-README says, or from a terminal: `xattr -dr com.apple.quarantine /Applications/Unbrowse.app`.
+**macOS signing:** Production releases are signed with Unbrowse's Developer ID and notarized by Apple, so the app opens normally. Unsigned local or dev builds are blocked by Gatekeeper on first launch; open via right-click → Open, or `xattr -dr com.apple.quarantine /Applications/Unbrowse.app`.
 
 ---
 

@@ -15,10 +15,10 @@ makes another and prints its setup once.
 
 | Agent | Directory | What it is | Install |
 |---|---|---|---|
-| Claude Code | [`claude-code/`](claude-code) | Plugin: the node's MCP server and the skill; asks for the token when enabled | `/plugin marketplace add unbrowse-ai/unbrowse-core`, then `/plugin install unbrowse@unbrowse` (or, without the plugin, `unbrowse connect`) |
-| Codex | [`codex/`](codex) | Plugin: the node's MCP server and the skill, or `install.sh` for `config.toml` | `codex plugin marketplace add unbrowse-ai/unbrowse-core`, then `codex plugin add unbrowse@unbrowse` |
+| Claude Code | [`claude-code/`](claude-code) | Plugin: the node's MCP server and the skill; asks for the token when enabled | `/plugin marketplace add unbrowse-ai/unbrowse`, then `/plugin install unbrowse@unbrowse` (or, without the plugin, `unbrowse connect`) |
+| Codex | [`codex/`](codex) | Plugin: the node's MCP server and the skill, or `install.sh` for `config.toml` | `codex plugin marketplace add unbrowse-ai/unbrowse`, then `codex plugin add unbrowse@unbrowse` |
 | OpenClaw | [`openclaw/`](openclaw) | Plugin: the node's tools as native agent tools, and the skill | `openclaw plugins install npm:@unbrowse/openclaw-plugin --accept-capabilities` (once published; [README](openclaw/README.md) installs it from here) |
-| Hermes Agent | [`hermes/`](hermes) | Plugin: the node's tools in an `unbrowse` toolset, and the skill | `hermes plugins install unbrowse-ai/unbrowse-core/integrations/hermes --enable`, with the Python SDK ([README](hermes/README.md)) |
+| Hermes Agent | [`hermes/`](hermes) | Plugin: the node's tools in an `unbrowse` toolset, and the skill | `hermes plugins install unbrowse-ai/unbrowse/integrations/hermes --enable`, with the Python SDK ([README](hermes/README.md)) |
 | ElizaOS | [`elizaos/`](elizaos) | Plugin: a service, an action for each of the node's tools, and two providers | [README](elizaos/README.md) |
 | Apple Intelligence (Mac) | [`apple-intelligence/`](apple-intelligence) | Native macOS Swift package & `unbrowse-apple` CLI: on-device `FoundationModels` tools (macOS 26+) and `AppIntents` for Siri, Spotlight, and Shortcuts | Bundled in `Unbrowse.app` on Mac, or `swift run` ([README](apple-intelligence/README.md)) |
 
