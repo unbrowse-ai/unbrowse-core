@@ -170,7 +170,7 @@ fn what_sources_every_value_on_every_kept_route() {
                 *by_source.entry(source).or_default() += 1;
             }
             for pp in &step.page_producers {
-                *by_source.entry(if pp.call.is_some() { "the page's function" } else { "the page's code alone" }).or_default() += 1;
+                *by_source.entry(if pp.function.is_some() { "the page's function" } else { "the page's code alone" }).or_default() += 1;
             }
         }
         for (_, place, why) in unbrowse_learn::graph::opaque_leaves(&p.route.graph, &p.trace) {
