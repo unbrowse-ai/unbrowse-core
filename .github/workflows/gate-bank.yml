@@ -110,9 +110,11 @@ concurrency:
 
 permissions: {}
 
-# Model calls use ChatGPT subscription OAuth through agent_cli.py.
+# This run branch (bench/top1k-claude-code-2026-11-27, Lewis 27 Nov 2026: "use the claude code and try again") asks
+# the model through the pinned Claude CLI, as the gate did before #986; agent_cli.py falls back to OpenCode only on an
+# account refusal, and says so in the run's log.
 env:
-  AGENT_AUTH: chatgpt
+  AGENT_CLI: claude
 
 jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
@@ -223,6 +225,10 @@ jobs:
           rm -rf unbrowse-node unbrowse-browser
           mv node-ref/unbrowse-node node-ref/unbrowse-browser .
           rm -rf node-ref
+          if [ "$NODE_REF" = v13.18.1 ]; then
+            echo "SETTINGS_V=2" >> "$GITHUB_ENV"
+            echo "HISTORICAL_BEARER_MCP=1" >> "$GITHUB_ENV"
+          fi
           echo "the node's code and its browser are $NODE_REF's; the bench is $(git rev-parse --short HEAD)'s"
         env:
           NODE_REF: ${{ inputs.node_ref }}
@@ -233,7 +239,7 @@ jobs:
         with:
           run-id: ${{ inputs.resume_run }}
           github-token: ${{ github.token }}
-          pattern: gate-bank-top1k-${{ steps.tree.outputs.tree }}-${{ matrix.shard.i }}of${{ matrix.shard.n }}
+          pattern: gate-bank-top1k-${{ steps.tree.outputs.tree }}-${{ matrix.shard.i }}of${{ matrix.shard.n }}${{ inputs.node_ref && format('-node-{0}', inputs.node_ref) || '' }}
           path: ${{ runner.temp }}/resume
       - if: ${{ env.SCOPE == 'top1k' && inputs.resume_run != '' }}
         name: Keep the earlier run's results
@@ -250,6 +256,19 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
+      # The Claude CLI the bank runs: the locked one, its lifecycle scripts off, in a step with no secret.
+      - name: Install the pinned Claude CLI
+        run: |
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
+          .github/tools/claude-cli/node_modules/.bin/claude --version
+      - name: Pick the Claude credential that answers
+        id: credential
+        env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: sh .github/scripts/claude-credential.sh TOKEN TOKEN_2
       - name: The model CLI (opencode)
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
@@ -308,10 +327,8 @@ jobs:
         run: |
           cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
           cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
-          # node_ref: the node and its browser are the tag's, the client's MCP server is this bench's. A tag older than
-          # `unb mcp` (v13.18.1 has none) leaves every client with no node tool and the run measures nothing (26 Nov
-          # 2026: 2,000 tasks off_node). Two binaries, each built from the code that has it.
-          if [ -n "${NODE_REF:-}" ]; then
+          # The historical build takes a bearer MCP adapter. Other tagged nodes use this bench's signed MCP client.
+          if [ -n "${NODE_REF:-}" ] && [ "${HISTORICAL_BEARER_MCP:-0}" != 1 ]; then
             git worktree add --detach "$RUNNER_TEMP/bench" HEAD
             cargo build --locked --manifest-path "$RUNNER_TEMP/bench/unbrowse-node/Cargo.toml" --bin unb
             cp "$RUNNER_TEMP/bench/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unb-bench"
@@ -348,6 +365,7 @@ jobs:
           OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN_2' && secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           runs="$RUNS"
           nodes="$NODES"
@@ -408,6 +426,7 @@ jobs:
           OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN_2' && secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           for f in "$RUNS/judge"/*.args; do
             [ -e "$f" ] || continue
@@ -447,6 +466,7 @@ jobs:
           OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN_2' && secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           runs="$RUNS"
           nodes="$NODES"
@@ -509,6 +529,7 @@ jobs:
           OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
           OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
           OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN_2' && secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           for f in "$RUNS/judge"/*.args; do
             [ -e "$f" ] || continue
