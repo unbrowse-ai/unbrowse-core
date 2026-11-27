@@ -425,8 +425,7 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
     let jar = std::thread::scope(|scope| {
         scope.spawn(|| follow(&log, &id, &site_of(&host), page.as_deref(), &done, eye));
         scope.spawn(|| pictures.into_iter().for_each(|f| eye(Eye::Frame(walks.1.put(&id, f)))));
-        note_walk_browser_used();
-        let mut jar = mint.mint(&parsed);
+        let mut jar = mint.mint_noting_browser(&parsed, Some(note_walk_browser_used));
         // An interactive door the engine left open in a window is the owner's to pass. The walk waits for them and
         // resumes in that same browser: the accepted session is theirs, and the route is learned from it. A bank with
         // no window never reaches here.
@@ -436,7 +435,7 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
                     eprintln!("   [mint] the door is open in a window: pass it; the walk resumes in that browser");
                     std::thread::sleep(HANDOFF_WAIT);
                     mint.cdp_endpoint = Some(endpoint);
-                    jar = mint.mint(&parsed);
+                    jar = mint.mint_noting_browser(&parsed, Some(note_walk_browser_used));
                 }
             }
         }
@@ -8082,6 +8081,18 @@ mod tests {
         assert_eq!(rest_left(Duration::from_secs(20)), Some(Duration::from_secs(280)));
         assert_eq!(rest_left(REST_AFTER_REFUSAL), None);
         assert_eq!(rest_left(Duration::from_secs(900)), None);
+    }
+
+    #[test]
+    fn a_walk_refused_for_checkout_reports_no_browser_use() {
+        let _home = store::scratch_home("held-walk-browser");
+        crate::browse::hold_requests_where_a_card_sits();
+        crate::payhold::begin("checkout.example", &[]).unwrap();
+        let (walk, browser) = with_browser_walk_evidence(|| {
+            walk_read(&Walks::default(), "https://checkout.example/items", "held", "You", &|_| {})
+        });
+        assert!(walk.err().expect("the checkout refuses the walk").to_string().contains("checkout"));
+        assert!(!browser, "the visit was refused before a browser was used");
     }
 
     /// A page-signed step whose page values the site does not need is made plain by the call, not by a pruning pass:

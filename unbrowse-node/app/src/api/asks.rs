@@ -30,6 +30,8 @@ pub(crate) struct Ask {
     pub(crate) tool: &'static str,
     /// Set when the ask gives up (cancelled, or its request dropped unanswered): every walk it started ends.
     pub(crate) stop: Arc<AtomicBool>,
+    /// Browser evidence shared by a standalone request and batches that join it.
+    pub(super) browser_used: AtomicBool,
     started: std::time::Instant,
     /// `asks.jsonl` in the home of the node that took it (read once, where it was taken).
     log: std::path::PathBuf,
@@ -94,6 +96,7 @@ impl Ask {
             id: format!("ask_{}", hex::encode(bytes)),
             tool,
             stop: Arc::default(),
+            browser_used: AtomicBool::new(false),
             started: std::time::Instant::now(),
             log: crate::store::home().join("asks.jsonl"),
             state: Mutex::default(),
