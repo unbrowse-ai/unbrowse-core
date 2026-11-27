@@ -482,6 +482,11 @@ Arc's gas. Nobody is sent USDC to spend.
     second RPC under the first's registrable domain, or resolving to any address the first resolves to (another port of
     the same host, a DNS alias), is refused (`rpc::independent`), and whether the two that remain are really run by
     different operators is the owner's judgement.
+    With none named, the node still has a second RPC on a network that gives one (`rpc::default_second`): a node
+    reading through Unbrowse's gateway checks against the network's public RPC, and any other checks against the
+    witness its build names for the network (`arc::Network::witness`, on Arc mainnet Allnodes' PublicNode,
+    `https://arc-rpc.publicnode.com`), held to the same independence check, so a node whose owner never signed in
+    still deposits what was sent to it. The owner's `check_rpc` always wins over it.
   - **Every witnessed reading is made at that head.** An operation (a release, a claim pass, a reputation read)
     follows the chain's finalized head once, on that very call (`rpc::Head::follow`, `anchor::advance`), and makes
     every witnessed or agreed reading of it there (`Head::read`, `Head::call_agreed`; the single-shot
@@ -524,7 +529,8 @@ Arc's gas. Nobody is sent USDC to spend.
     (`gas::window_logs`); an answer over either is dropped, its window halved and asked again down to 16 blocks, and
     past that the read gives up and nothing it would have changed is kept. A whole read is held to 200,000 logs. Two
     RPCs' logs are compared window by window (R11-CHAIN-2).
-  - **With one RPC on a chain reached over the network**, the node holds back every write that must not go twice
+  - **With one RPC on a chain reached over the network** (no `check_rpc` named and no witness the network gives),
+    the node holds back every write that must not go twice
     (deposits, stakes, bounty posts, its registration, USDC sends) and gives back no gas it set aside, since whether
     such a write landed decides whether it is signed again (`rpc::Signs::Once`); it says so once, in its health, and in
     its chain status (`second_rpc`, `held_back`). Ordinary writes (claims, fees, listing roots, grants, withdrawals,

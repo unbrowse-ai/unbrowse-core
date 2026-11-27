@@ -569,10 +569,10 @@ pub fn halted() -> Option<String> {
 
 /// The URL of the second RPC the owner named to check the first against (`check_rpc`), if any. A value that isn't an
 /// http(s) URL, or names the node's own RPC, is an error, never taken as no second RPC: a second check the owner
-/// asked for is never quietly dropped. With none named, a node reading through Unbrowse's gateway checks against the
-/// network's public RPC (`gateways_second`).
+/// asked for is never quietly dropped. With none named, the node checks against the one its network gives it
+/// (`default_second`).
 pub fn second_url() -> Result<Option<reqwest::Url>, String> {
-    let Some(named) = crate::store::load_settings().check_rpc.filter(|v| !v.trim().is_empty()) else { return Ok(gateways_second()) };
+    let Some(named) = crate::store::load_settings().check_rpc.filter(|v| !v.trim().is_empty()) else { return Ok(default_second()) };
     let url: reqwest::Url = named.trim().parse().map_err(|e| format!("the second RPC named in check_rpc, {named:?}, isn't a URL ({e}): no write goes out until it is one"))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("the second RPC named in check_rpc, {named:?}, isn't http or https: no write goes out until it is"));
@@ -584,11 +584,23 @@ pub fn second_url() -> Result<Option<reqwest::Url>, String> {
     Ok(Some(url))
 }
 
-/// The second RPC a node reading through Unbrowse's gateway has when its owner names none: the network's public RPC,
-/// run by the network's operator, not the gateway's (`gateway`). Any other node has none until its owner names one.
-fn gateways_second() -> Option<reqwest::Url> {
+/// The second RPC a node has when its owner names none, on the live network it runs on (`default_second_of`).
+fn default_second() -> Option<reqwest::Url> {
     let live = crate::chain::live()?;
-    crate::gateway::is_gateway(live.rpc.as_str()).then(|| live.net.rpc.parse().ok()).flatten()
+    default_second_of(live.net, &live.rpc, crate::gateway::is_gateway(live.rpc.as_str()))
+}
+
+/// The rule for `default_second`, on plain values: a node reading through Unbrowse's gateway (`gateway`) checks against
+/// the network's public RPC, run by the network's operator, not the gateway's. Any other node checks against the
+/// witness its build names for the network (`arc::Network::witness`), unless that is under the same domain as the RPC
+/// the node reads (an owner who made it their first RPC), which leaves it none until its owner names one.
+pub fn default_second_of(net: &crate::arc::Network, first: &reqwest::Url, gateway: bool) -> Option<reqwest::Url> {
+    if gateway {
+        return net.rpc.parse().ok();
+    }
+    let witness: reqwest::Url = net.witness?.parse().ok()?;
+    let apart = !same_registrable(first.host_str().unwrap_or_default(), witness.host_str().unwrap_or_default());
+    apart.then_some(witness)
 }
 
 /// The second RPC the owner named, as a provider (`second_url`).
@@ -1419,6 +1431,23 @@ pub(crate) mod tests {
         assert!(second_url().unwrap().is_some());
         named("");
         assert!(second_url().unwrap().is_none(), "nothing named is no second RPC");
+    }
+
+    /// With no second RPC named, a node on Arc mainnet reading the network's own RPC checks against the witness its
+    /// build names, run by another operator, so a node whose owner never signed in still deposits; one on Unbrowse's
+    /// gateway checks against the network's public RPC as before; one whose first RPC is the witness itself has none;
+    /// and a network that names no witness gives none.
+    #[test]
+    fn a_node_that_names_no_second_rpc_checks_against_its_networks_witness() {
+        let u = |s: &str| -> reqwest::Url { s.parse().unwrap() };
+        let mainnet = &crate::arc::ARC_MAINNET;
+        let own = u(mainnet.rpc);
+        let witness = default_second_of(mainnet, &own, false).expect("Arc mainnet names a witness");
+        assert_eq!(witness.as_str(), "https://arc-rpc.publicnode.com/");
+        assert!(!same_registrable(own.host_str().unwrap(), witness.host_str().unwrap()), "another operator's domain than the network's RPC");
+        assert_eq!(default_second_of(mainnet, &u("https://rpc.unbrowse.ai/arc-mainnet/0xabc"), true), Some(u(mainnet.rpc)), "the gateway's second is the network's RPC");
+        assert_eq!(default_second_of(mainnet, &u("https://arc-rpc.publicnode.com/"), false), None, "the witness as the first RPC is no second");
+        assert_eq!(default_second_of(&crate::arc::ARC_TESTNET, &u(crate::arc::ARC_TESTNET.rpc), false), None, "no witness named, none");
     }
 
     /// On a chain reached over the network a write that must not go twice needs a second RPC named, and an ordinary one
