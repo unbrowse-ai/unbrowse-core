@@ -1,12 +1,4 @@
-"""The switch reaches the model: every step that asks through `agent_cli.py` carries `AGENT_CLI`/`AGENT_MODEL`, so the
-CLI the repository's variables name is the one that runs, and every opencode install is the 2.x CLI the wrapper's
-flags and events belong to.
-
-24 November 2026: `AGENT_CLI=opencode` was set as a repository variable and the workflows installed opencode for it,
-but no step passed the variable on. The wrapper falls back to claude without it, and staging's model jobs died on
-"Credit balance is too low" — a switch flipped in the settings and never reaching a single job. This reads every
-workflow the way the runner would: a step's env is its own, its job's, then the workflow's.
-"""
+"""Verify subscription-only model routing across CI workflows."""
 import pathlib
 import unittest
 
@@ -16,13 +8,13 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github/workflows"
 
 OPENCODE_PIN = "@opencode/cli@2."
+AUTH_MODE = "chatgpt"
+CREDENTIALS = ("OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY")
 
 
 def load(name: str) -> dict:
     return yaml.safe_load((WORKFLOWS / name).read_text())
 
-
-AUTH_MODE = "${{ vars.AGENT_AUTH == 'chatgpt' && 'chatgpt' || vars.AGENT_AUTH }}"
 
 def steps_of(doc: dict):
     """Each step with its job and the env the runner would give it, the workflow's first."""
@@ -39,6 +31,14 @@ def steps_of(doc: dict):
 
 
 class TheSwitchReachesEveryModelStep(unittest.TestCase):
+    def test_ci_model_jobs_cannot_select_api_key_billing(self):
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            source = path.read_text()
+            with self.subTest(workflow=path.name):
+                self.assertNotRegex(source, r"vars\.AGENT_(AUTH|CLI|MODEL)\b")
+                self.assertNotRegex(source, r"secrets\.(OPENCODE_API_KEY|OPENAI_API_KEY|ORCAROUTER_API_KEY|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*)\b")
+                self.assertNotRegex(source, r"(?m)^\s*(?:OPENCODE_API_KEY|OPENAI_API_KEY|ORCAROUTER_API_KEY|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*):")
+
     def test_no_step_asks_a_model_around_the_wrapper(self):
         """A step that runs Claude's own action asks Claude whatever the switch says: the Bank's Writes did, and died on
         a Claude credential with no use left (45325366642: is_error after 427 ms, one turn) while every wrapped step ran
@@ -49,61 +49,23 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                   if str(step.get("uses", "")).startswith("anthropics/claude-code-action@")]
         self.assertEqual(around, [], "every model job must run through .github/scripts/agent_cli.py")
 
-    def test_every_step_that_asks_through_the_wrapper_carries_the_switch(self):
+    def test_model_jobs_install_opencode_without_a_provider_switch(self):
         asking = 0
         for path in sorted(WORKFLOWS.glob("*.yml")):
-            for job, step, env in steps_of(yaml.safe_load(path.read_text()) or {}):
-                run = str(step.get("run") or "")
-                # `--which-model` only checks a model name for a step that runs opencode itself (UNB-248); it asks nothing.
-                if "agent_cli.py" not in run.replace("agent_cli.py --which-model", ""):
+            doc = load(path.name)
+            for job, body in doc.get("jobs", {}).items():
+                steps = body.get("steps") or []
+                runs = [str(step.get("run") or "") for step in steps]
+                if "agent_cli.py" not in "\n".join(runs) and "agent_cli.py" not in str((body.get("env") or {}).get("CLAUDE_BIN")):
                     continue
                 asking += 1
-                where = f"{path.name}: job {job}, step {step.get('name')!r}"
-                self.assertIn("AGENT_CLI", env, f"{where} asks the model without AGENT_CLI: the wrapper would run claude")
-                self.assertEqual(env["AGENT_CLI"], "${{ vars.AGENT_CLI }}", where)
-                self.assertIn("AGENT_MODEL", env, where)
-                self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, where)
-        self.assertGreater(asking, 0, "no workflow asks through the wrapper any more; say why, not silence")
-
-    def test_a_job_that_asks_installs_opencode_whatever_the_switch_says(self):
-        """Claude is tried first and a refusal runs the same job through opencode, so the fallback CLI is installed
-        on that job whether or not AGENT_CLI is opencode. An install gated on the variable is absent when the switch
-        says claude, and the refusal then stands."""
-        gated, missing = [], []
-        asking = 0
-        for path in sorted(WORKFLOWS.glob("*.yml")):
-            for job, body in ((yaml.safe_load(path.read_text()) or {}).get("jobs") or {}).items():
-                if not isinstance(body, dict):
-                    continue
-                steps = [s for s in (body.get("steps") or []) if isinstance(s, dict)]
-                asks = any(
-                    "agent_cli.py" in str(s.get("run") or "").replace("agent_cli.py --which-model", "") for s in steps
-                ) or "agent_cli.py" in str((body.get("env") or {}).get("CLAUDE_BIN") or "")
-                if not asks:
-                    continue
-                asking += 1
-                installs = [s for s in steps if "@opencode/cli@2." in str(s.get("run") or "")
-                            or (".github/tools/opencode" in str(s.get("run") or "") and "npm" in str(s.get("run") or ""))]
-                claude = [s for s in steps if "claude-cli" in str(s.get("run") or "") and "npm" in str(s.get("run") or "")]
+                installs = [step for step, run in zip(steps, runs)
+                            if OPENCODE_PIN in run or (".github/tools/opencode" in run and "npm" in run)]
                 where = f"{path.name}: job {job}"
-                if not installs:
-                    missing.append(where)
-                    continue
-                claude_ifs = {str(s.get("if") or "").replace("vars.AGENT_AUTH != 'chatgpt' && ", "")
-                             .removesuffix(" && vars.AGENT_CLI != 'opencode'")
-                             for s in claude}
-                claude_ifs.difference_update({"vars.AGENT_AUTH != 'chatgpt'", "vars.AGENT_CLI != 'opencode'"})
-                if claude and not claude_ifs:
-                    claude_ifs.add("")
-                for step in installs:
-                    cond = str(step.get("if") or "")
-                    if "AGENT_CLI == 'opencode'" in cond or 'AGENT_CLI == "opencode"' in cond:
-                        gated.append(f"{where} step {step.get('name')!r}")
-                    elif claude_ifs and cond not in claude_ifs:
-                        gated.append(f"{where} step {step.get('name')!r} runs apart from the Claude install ({cond!r})")
+                self.assertTrue(installs, f"{where} does not install OpenCode")
+                self.assertTrue(all("AGENT_" not in str(step.get("if") or "") for step in installs), where)
+                self.assertNotIn(".github/tools/claude-cli", "\n".join(runs), where)
         self.assertGreater(asking, 0)
-        self.assertEqual(missing, [], "these ask a model and install no opencode for the refusal to fall back to")
-        self.assertEqual(gated, [], "these install opencode only when the switch already says opencode, or apart from the Claude install")
 
     def test_code_review_checks_out_trusted_staging_in_full_before_planning(self):
         steps = load("opencode-review.yml")["jobs"]["review"]["steps"]
@@ -118,31 +80,29 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
         self.assertLess(steps.index(checkout), steps.index(plan))
         self.assertLess(steps.index(plan), steps.index(pull_request))
 
-    def test_code_review_installs_claude_only_when_it_uses_it(self):
-        steps = load("opencode-review.yml")["jobs"]["review"]["steps"]
-        install = next(s for s in steps if s.get("name") == "Install the pinned Claude CLI")
-        picker = next(s for s in steps if s.get("id") == "credential")
-        self.assertEqual(install.get("if"), picker.get("if"))
-        self.assertIn("vars.AGENT_CLI != 'opencode'", install["if"])
-
     def test_all_model_steps_receive_only_a_step_scoped_oauth_grant(self):
+        asking = 0
         for path in sorted(WORKFLOWS.glob("*.yml")):
-            doc = yaml.safe_load(path.read_text()) or {}
-            credentials = ("OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY")
-            for secret in credentials:
+            doc = load(path.name)
+            for secret in CREDENTIALS:
                 self.assertNotIn(secret, doc.get("env") or {}, path.name)
             for job in (doc.get("jobs") or {}).values():
-                for secret in credentials:
+                for secret in CREDENTIALS:
                     self.assertNotIn(secret, job.get("env") or {}, path.name)
             for job, step, env in steps_of(doc):
                 run = str(step.get("run") or "")
-                if not ("agent_cli.py" in run.replace("agent_cli.py --which-model", "") or
-                        '"$CLAUDE_BIN"' in run and "OPENCODE_API_KEY" in (step.get("env") or {})):
+                invokes_bank_cli = any(line.strip().startswith(('1200 "$CLAUDE_BIN"', '300 "$CLAUDE_BIN"'))
+                                       for line in run.splitlines())
+                if "agent_cli.py" not in run.replace("agent_cli.py --which-model", "") and not invokes_bank_cli:
                     continue
+                asking += 1
                 self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, (path.name, job))
-                for secret in credentials:
-                    self.assertIn(f"secrets.{secret}", (step.get("env") or {}).get(secret, ""),
-                                  (path.name, job, step.get("name")))
+                for secret in CREDENTIALS:
+                    self.assertEqual((step.get("env") or {}).get(secret), f"${{{{ secrets.{secret} }}}}",
+                                     (path.name, job, step.get("name")))
+                self.assertEqual(env.get("OPENCODE_CHATGPT_CREDENTIAL_URL"),
+                                 "${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}", (path.name, job))
+        self.assertGreater(asking, 0)
 
     def test_every_opencode_install_is_the_cli_the_wrapper_targets(self):
         """The wrapper answers opencode 2.x's events and passes its `--archived`: a 1.x npm package rejects the flag
@@ -154,35 +114,20 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                     continue
                 self.assertNotIn("opencode-ai@", run,
                                  f"{path.name}: job {job} installs an opencode 1.x package; the wrapper passes 2.x's --archived")
-                if OPENCODE_PIN in run:
-                    self.assertIn("AGENT_CLI", env, f"{path.name}: job {job} installs opencode but never carries the switch")
 
     def test_the_gate_banks_runs_exec_the_wrapper(self):
         """The bank's `.args` files are Claude argv, exec'd against CLAUDE_BIN by hand: that has to be the wrapper,
-        which decides claude or opencode at run time and answers in the stream run_gate.py reads either way. The bank
+        which runs OpenCode and translates its events to the stream run_gate.py reads. The bank
         is run from two places — gate-bank.yml's job and pr-agent-checks.yml's own slice copy — and both exec it."""
         runners = 0
         for path in sorted(WORKFLOWS.glob("*.yml")):
-            for job, step, env in steps_of(yaml.safe_load(path.read_text()) or {}):
-                claude_bin = (yaml.safe_load(path.read_text()).get("jobs", {}).get(job) or {}).get("env", {}).get("CLAUDE_BIN")
+            for job, body in load(path.name).get("jobs", {}).items():
+                claude_bin = (body.get("env") or {}).get("CLAUDE_BIN")
                 if not claude_bin:
                     continue
                 runners += 1
-                self.assertIn("agent_cli.py", str(claude_bin),
-                              f"{path.name}: job {job} execs a CLI no switch reaches")
+                self.assertIn("agent_cli.py", str(claude_bin), f"{path.name}: job {job} bypasses the wrapper")
         self.assertGreater(runners, 0, "no job execs a CLAUDE_BIN any more; say why, not silence")
-
-    def test_the_step_that_runs_the_banks_runs_holds_the_key_it_needs(self):
-        """The clients and the judges are where the credential is; opencode authenticates with OPENCODE_API_KEY, and
-        a run without it dies as 'no-route' before it says anything useful."""
-        for path in sorted(WORKFLOWS.glob("*.yml")):
-            for job, step, env in steps_of(yaml.safe_load(path.read_text()) or {}):
-                run = str(step.get("run") or "")
-                if "$CLAUDE_BIN" not in run:
-                    continue
-                if step.get("env"):
-                    self.assertIn("OPENCODE_API_KEY", step["env"],
-                                  f"{path.name}: job {job}, step {step.get('name')!r} runs the bank's CLI without the key")
 
     def test_a_model_session_keeps_the_words_of_one_that_dies(self):
         """A session's stderr is the only place a CLI that died says why: 'Credit balance is too low' lived in the
@@ -194,22 +139,21 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                     continue
                 self.assertNotIn("2>/dev/null", run,
                                  f"{path.name}: job {job}, step {step.get('name')!r} throws away the model CLI's words")
-    def test_a_caller_hands_the_bank_the_switch_s_key_and_the_bank_declares_it(self):
-        """A reusable workflow sees only the secrets it declares and is handed. With opencode on, the bank's clients
-        and judges authenticate with OPENCODE_API_KEY alone: undeclared or unpassed, every task failed in about a
-        second with "Model unavailable" and read as nine broken sites (staging QA 45316072080)."""
+
+    def test_callers_forward_the_oauth_inputs_the_bank_declares(self):
         doc = load("gate-bank.yml")
         triggers = doc.get("on") if isinstance(doc.get("on"), dict) else (doc.get(True) or {})
         declared = ((triggers.get("workflow_call") or {}).get("secrets") or {})
-        self.assertIn("OPENCODE_API_KEY", declared, "gate-bank.yml cannot be handed the switch's key")
+        self.assertTrue(set(CREDENTIALS) <= declared.keys(), "gate-bank.yml must declare both OAuth inputs")
         callers = 0
         for path in sorted(WORKFLOWS.glob("*.yml")):
             for job_name, job in (yaml.safe_load(path.read_text()) or {}).get("jobs", {}).items():
                 if not isinstance(job, dict) or "gate-bank.yml" not in str(job.get("uses") or ""):
                     continue
                 callers += 1
-                self.assertIn("OPENCODE_API_KEY", (job.get("secrets") or {}),
-                              f"{path.name}: job {job_name} calls the bank without the switch's key")
+                for secret in CREDENTIALS:
+                    self.assertEqual((job.get("secrets") or {}).get(secret), f"${{{{ secrets.{secret} }}}}",
+                                     f"{path.name}: job {job_name} calls the bank without {secret}")
         self.assertGreater(callers, 0, "nothing calls the bank any more; if that changed, say why")
 
 
