@@ -10,9 +10,9 @@
     "url": "https://unbrowse.ai"
   },
   "homepage": "https://unbrowse.ai",
-  "repository": "https://github.com/unbrowse-ai/unbrowse-core",
+  "repository": "https://github.com/unbrowse-ai/unbrowse",
   "license": "Apache-2.0",
-  "privacyPolicyUrl": "https://github.com/unbrowse-ai/unbrowse-core/blob/main/PRIVACY.md",
+  "privacyPolicyUrl": "https://github.com/unbrowse-ai/unbrowse/blob/main/PRIVACY.md",
   "keywords": [
     "web",
     "browser",
