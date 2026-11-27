@@ -5052,6 +5052,12 @@ fn an_ask_that_gives_other_values_than_the_walk_is_not_the_walks_answer() {
     let corrected = goal::inputs_for(&route, url, HashMap::from([("after".to_string(), "publication:20200101".to_string())]));
     assert_eq!(corrected.get("after").map(String::as_str), Some("publication:20200101"), "the agent's own value wins");
     assert!(!goal::answers_with_the_walk(&route, &corrected), "an ask the walk never made is the route's to answer");
+    // Short (1-char), empty-string, and no-default overrides also ask for another answer than the walk's.
+    assert!(!goal::answers_with_the_walk(&route, &HashMap::from([("after".to_string(), "2".to_string())])), "1-char override");
+    assert!(!goal::answers_with_the_walk(&route, &HashMap::from([("after".to_string(), String::new())])), "empty-string override");
+    let mut no_default = route.clone();
+    no_default.inputs[0].default = None;
+    assert!(!goal::answers_with_the_walk(&no_default, &HashMap::from([("after".to_string(), "x".to_string())])), "no-default override");
 }
 
 /// A learn whose first reply came from the walk writes the route's first answer as its first sighting, as a call's

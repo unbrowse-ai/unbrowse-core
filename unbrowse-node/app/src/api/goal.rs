@@ -2094,9 +2094,6 @@ pub(super) fn take_the_walks_answer(route: &store::Route, inputs: &HashMap<Strin
     Some(r)
 }
 
-/// Whether a learn's first reply may be the walk's own answer for the value: the route's call writes nothing, so the
-/// site answered it in the walk as it answers the call. Read from the route's call, never from the goal's wording: "the
-/// front page's stories" names no read word and reads all the same. A call that writes is made, as before.
 /// Whether the walk that just taught `route` answers this ask: the route lets a walk's answer stand
 /// (`takes_the_walks_answer`), and the ask is the walk's own (`confirm::asks_as_walked`). An agent that gives an input
 /// another value than the address it walked (a date filter changed, a word put right) asks for an answer the walk
@@ -2105,6 +2102,9 @@ pub(super) fn answers_with_the_walk(route: &store::Route, given: &HashMap<String
     takes_the_walks_answer(route) && learn::confirm::asks_as_walked(route, given)
 }
 
+/// Whether a learn's first reply may be the walk's own answer for the value: the route's call writes nothing, so the
+/// site answered it in the walk as it answers the call. Read from the route's call, never from the goal's wording: "the
+/// front page's stories" names no read word and reads all the same. A call that writes is made, as before.
 pub(super) fn takes_the_walks_answer(route: &store::Route) -> bool {
     !route.write
 }
