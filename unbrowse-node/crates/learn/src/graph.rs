@@ -129,6 +129,11 @@ pub struct PageProducer {
     /// run, before the browser makes it (recompute, else recall, else the browser). Never a reason to skip the page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recalled: Option<String>,
+    /// The page's own function that makes the value, as a program the call runs on the booted page with this call's
+    /// own fields (`slice::module_call`): the recompute a page whose UI never reaches the call still has. Kept only
+    /// when it ran on the walk's page; the site's answer judges each value it makes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

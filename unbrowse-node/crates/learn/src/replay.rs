@@ -937,11 +937,16 @@ fn run(
         // Script/Computed fields older routes carry; the page's call is authoritative either way.
         // The step whose page-made value went as the first learn recalled it, this run: its refusal is the browser's.
         let mut recalled_at: Option<usize> = None;
+        // The step whose page-made values the call recomputed this run: a refusal of them recalls the first learn's.
+        let mut recomputed_at: Option<usize> = None;
         let script_signed = step.is_page_signed();
         if script_signed {
             match fetch.sign_request(&req, inputs) {
                 Some(signed) => {
                     rung = rung.max(signed.by);
+                    if step.page_producers.iter().any(|p| p.recalled.is_some()) {
+                        recomputed_at = Some(n);
+                    }
                     // The page's own request, as it made it: its address, body and signatures travel together. A
                     // header the page set is *that* header, not a second copy beside the route's own value: a stale
                     // value left in front of a signature is a signature the site reads as wrong.
@@ -1054,6 +1059,30 @@ fn run(
                         fetch.fetch(&req)?
                     }
                     None => ex,
+                };
+                // A value the call recomputed that the site refuses: the first learn's value goes in its place, and the
+                // read is sent once more (recompute, else recall, else the browser). A write is never sent twice.
+                let ex = if recomputed_at == Some(n) && (400..500).contains(&ex.status) && !crate::ledger::writes(step) {
+                    let mut again = req.clone();
+                    let mut swapped: Vec<String> = Vec::new();
+                    for p in &step.page_producers {
+                        let (crate::slots::Loc::Header(name), Some(value)) = (&p.loc, p.recalled.as_ref()) else { continue };
+                        again.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                        again.headers.push((name.clone(), value.clone()));
+                        swapped.push(name.clone());
+                    }
+                    if swapped.is_empty() {
+                        ex
+                    } else {
+                        eprintln!("   [replay] step {} {} answered {} to the value the page made: the first learn's {} recalled, sent once more", n, req.url.path(), ex.status, swapped.join(", "));
+                        fetch.fell_back(format!("the site refused the value the page's code made for step {n} ({}), so the first learn's {} was recalled", req.url.path(), swapped.join(", ")));
+                        fetch.allows(&again)?;
+                        req = again;
+                        recalled_at = Some(n);
+                        fetch.fetch(&req)?
+                    }
+                } else {
+                    ex
                 };
                 asked_again_when_busy(fetch, &req, ex, step)?
             }
@@ -2055,6 +2084,55 @@ mod tests {
             "a recalled value the site refuses sends the call to the browser"
         );
         assert_eq!(refuses.seen.borrow().len(), 1, "asked once with the recalled value, then the browser");
+    }
+
+    /// A value the call recomputed with the page's own code that the site refuses is sent once more with the value the
+    /// first learn's request carried, and a refusal of that is the browser's: recompute, else recall, else the browser,
+    /// on every page-made value. A write is never sent twice. (A timeline site refused the ids its own function made
+    /// in the sandbox, and the call failed where the recalled id answered about half the time, 27 November 2026.)
+    #[test]
+    fn a_refused_recompute_is_recalled_once_then_the_browsers() {
+        struct Site { accepts: &'static str, seen: RefCell<Vec<Option<String>>> }
+        impl Fetch for Site {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let sent = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-request-sig")).map(|(_, v)| v.clone());
+                let ok = sent.as_deref() == Some(self.accepts);
+                self.seen.borrow_mut().push(sent);
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: if ok { 200 } else { 404 },
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(if ok { r#"{"items":[{"id":1}]}"# } else { "" }.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+            fn sign_request(&mut self, req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                Some(crate::sandbox::Signed { method: req.method.clone(), url: req.url.to_string(), headers: vec![("x-request-sig".into(), "made-by-the-page-now".into())], body: None, modules: vec![], values: vec![], by: crate::rung::Rung::Function })
+            }
+        }
+        let graph = |method: &str| -> Graph {
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+                "exchange": 0, "method": method, "status": 200, "url": "https://app.example/api/search", "needs_browser": true, "page_signed": true,
+                "page_producers": [{ "loc": { "in": "header", "key": "x-request-sig" }, "producer": { "script": "https://app.example/app.js", "at": 12 }, "recalled": "sig-from-the-first-learn" }],
+                "fields": []
+            }]}))
+            .unwrap()
+        };
+        let mut recall_answers = Site { accepts: "sig-from-the-first-learn", seen: RefCell::new(vec![]) };
+        assert_eq!(replay(&graph("GET"), &HashMap::new(), &mut recall_answers).expect("the recalled value answers").target.status, 200);
+        assert_eq!(&*recall_answers.seen.borrow(), &[Some("made-by-the-page-now".to_string()), Some("sig-from-the-first-learn".to_string())], "recomputed, refused, then recalled once");
+        let mut neither = Site { accepts: "only the browser's", seen: RefCell::new(vec![]) };
+        assert!(matches!(replay(&graph("GET"), &HashMap::new(), &mut neither), Err(ReplayError::NeedsBrowser { step: 1, .. })), "then the browser's");
+        assert_eq!(neither.seen.borrow().len(), 2, "two asks, then the browser");
+        let mut write = Site { accepts: "sig-from-the-first-learn", seen: RefCell::new(vec![]) };
+        let mut posting = graph("POST");
+        posting.steps[0].sets_cookie = true;
+        posting.steps[0].url = "https://app.example/api/cart/checkout".into();
+        assert!(crate::ledger::writes(&posting.steps[0]), "the write rule names it a write");
+        let _ = replay(&posting, &HashMap::new(), &mut write);
+        assert!(write.seen.borrow().len() <= 1, "a write is never sent twice: {:?}", write.seen.borrow());
     }
 
     /// A plain step that sends a value as the first learn carried it (a header seen with no source, `Unconfirmed`: the
