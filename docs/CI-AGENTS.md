@@ -1,48 +1,36 @@
-# The agents on a pull request: OpenCode in CI, without the Claude organization
+# CI agents and ChatGPT authentication
 
-**Which CLI runs them** (Lewis, 25 November 2026: "lets switch back to claude code then instead of opencode"): Code
-Review and PR Steward ask through `agent_cli.py`, as every other model step does, so the repository variable
-`AGENT_CLI` decides. `claude` (the default) runs the pinned Claude Code CLI (`.github/tools/claude-cli`) on
-`CLAUDE_CODE_OAUTH_TOKEN` / `_2`, picked by `claude-credential.sh`; `opencode` runs OpenCode on `OPENCODE_API_KEY`.
-Their limits are Claude Code tool rules: the reviewer reads (`Read,Grep,Glob`), the steward also edits `pr/**` and
-nothing else, neither runs a shell, fetches the web or reads a `.env`. What follows describes the OpenCode setup.
+Every model-backed CI job runs OpenCode with GPT-6.2 Sol, High reasoning and Ultrafast. The workflows set
+`AGENT_AUTH: chatgpt`. The selected ChatGPT account needs Ultrafast access. An unavailable or invalid OAuth grant
+stops the model invocation. CI also runs deterministic checks that need no model credential.
 
-Claude Ship is three agents Anthropic runs for you, on its own infrastructure, once an Owner turns them on in a Claude
-organization on Team or Enterprise. This repository does not use it. The same three are built here out of GitHub
-Actions and [OpenCode](https://opencode.ai), with one OpenCode Console key and no organization, no GitHub App, and no
-plan:
+| Job | What it does |
+|---|---|
+| [Code Review](../.github/workflows/opencode-review.yml) | Posts inline findings and the `Code review` check |
+| [PR Steward](../.github/workflows/opencode-steward.yml) | Proposes fixes for failed checks and review findings |
+| [Claude Approvals](../.github/workflows/opencode-approvals.yml) | Reads the repository's approval policy and reports who still needs to approve |
 
-| Claude Ship | Here | Holds a model key | What it does |
-|---|---|---|---|
-| Code Review | [`opencode-review.yml`](../.github/workflows/opencode-review.yml) | yes | reads a pull request's change, posts findings inline ranked 🔴 / 🟡 / 🟣, and writes the `Code review` check |
-| PR Steward | [`opencode-steward.yml`](../.github/workflows/opencode-steward.yml) | yes | fixes a red check, a review's Important finding, or a person's ask, as one commit on the pull request's branch |
-| Claude Approvals | [`opencode-approvals.yml`](../.github/workflows/opencode-approvals.yml) | no | reads `.claude/approvals.yml` and reports who still has to approve, as the `Claude Approvals` check |
+The reviewer can read the checkout. The steward can also edit `pr/**`. Both are denied shell and web access.
+A credential-free [PR signal](../.github/workflows/pr-signal.yml) starts Code Review through `workflow_run`.
+See `test_workflow_security.py` for the rules governing credential use in pull request checks.
 
-`pr-signal.yml` is the fourth piece: a credential-free workflow that fires on every pull request event and does
-nothing, so the two agents that do hold a key can start without a `pull_request` trigger. This repository refuses a
-`pull_request` trigger to any workflow that names a secret (`test_workflow_security.py`), and that rule is not bent
-here: the key lives only in a `workflow_run` and a person's dispatch.
+## ChatGPT subscription for CI
 
-## Setting it up, once
+OpenCode sends model requests directly to OpenAI with a delegated **Sign in with ChatGPT** access token. The
+wrapper checks plan permission, audience and expiry. It keeps the bearer out of the inherited MCP environment.
+[OpenAI’s ChatGPT plan inference docs](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
 
-```sh
-# the model key: an OpenCode Console key (https://opencode.ai/console), paid by request
-gh secret set OPENCODE_API_KEY --repo unbrowse-ai/unbrowse-core
+CI obtains a current grant for each OpenCode invocation from `OPENCODE_CHATGPT_CREDENTIAL_URL` using the step’s
+`OPENCODE_CHATGPT_CREDENTIAL_KEY`. The Cloudflare Worker in `.github/ci-oauth` only handles credentials. One durable
+session stores and rotates the refresh credential. It issues access tokens with a one-hour lifetime and starts
+renewing with 20 minutes remaining. If an exchange fails, it can still hand out the current grant until expiry.
+Long bank jobs can start new invocations after earlier grants expire. A step-scoped
+`OPENCODE_CHATGPT_ACCESS_TOKEN` overrides the credential endpoint for a one-hour canary.
 
-# optional, per repository; the defaults are in brackets
-gh variable set OPENCODE_MODEL   --body opencode-go/deepseek-v4-pro  # [AGENT_MODEL, then agent_cli.py's DEFAULT_MODEL]
-gh variable set OPENCODE_REVIEW  --body push                          # [push] | manual | off
-gh variable set OPENCODE_STEWARD --body on                            # [on]   | manual | off
-```
-
-A Claude model is refused here (`agent_cli.py --which-model` stops the job): Claude models run through Claude Code
-only, never through opencode (UNB-248, 24 Nov 2026).
-
-The two agent jobs name an environment of their own (`opencode-review`, `opencode-steward`). Putting the key there
-instead of on the repository scopes it to those jobs; do **not** add required reviewers to them, or every review waits
-for a person. The secret may be on either; the workflow names the environment so a GitHub environment secret works.
-
-Nothing else is needed: no Claude organization, no GitHub App, no `/install-github-app`, no plan.
+To provision the credential Worker, use the staging config and set `CI_ACCESS_KEY` and `OPENAI_OAUTH_SEED` as
+Worker secrets. The seed contains `access`, `refresh`, `clientID`, `expiresAt` in milliseconds, and a unique
+`generation` from a dedicated OpenCode ChatGPT login. Use a new generation when reauthorizing a revoked login.
+Only the Worker holds the refresh credential. CI’s key can fetch a short-lived grant from `/v1/chatgpt-access`.
 
 ## When each one runs
 
@@ -129,8 +117,8 @@ Said plainly, so nobody assumes it:
   **Cannot evaluate** and never passes.
 - **An approval that GitHub counts as a person's.** `claude: approves` posts an approving review, but a bot's approval
   may not satisfy a branch rule that requires a human review. The `Claude Approvals` check is the gate to require.
-- **A steward that resolves conflicts, approves, or merges.** It fixes, commits and comments; the merge is the
-  self-merge gate's or a person's.
+- **A steward that resolves conflicts, approves, or merges.** It fixes, commits and comments. An authorized author uses the
+  guarded GitHub CLI after the checks in AGENTS.md pass.
 
 ## Running one by hand
 
