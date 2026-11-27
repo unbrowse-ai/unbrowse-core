@@ -879,10 +879,16 @@ fn run(
         if let Some(why) = chosen_credential(n, step).or_else(|| misplaced_session(n, step)) {
             return Err(ReplayError::Refused(why));
         }
+        // Which way of each of the body's holes made this request: where a refused read goes on from.
+        let mut body_ways: Vec<(unbrowse_route::Place, usize)> = Vec::new();
         let made = match requests {
             Requests::Body(body) => {
                 said_by_name(n, step);
-                sent(crate::body::filled_from(&body.steps[n - 1], graph, inputs, &*fetch, &responses, &fresh, reading))
+                let filled = crate::body::filled_from(&body.steps[n - 1], graph, inputs, &*fetch, &responses, &fresh, reading);
+                if let Ok(built) = &filled {
+                    body_ways = built.ways.clone();
+                }
+                sent(filled)
             }
             Requests::Graph { fill_body } => {
                 let filler_sends = fill_body && !uploads;
@@ -1083,6 +1089,46 @@ fn run(
                     }
                 } else {
                     ex
+                };
+                // A body's read the site refuses (an answer of its own, no door) is built again with each value made per
+                // call one way down: made for this call, then the first learn's (`route.value-dag`, `learn.rung`). The
+                // first learn's refused too, the browser makes the call. A write is never sent twice.
+                let ex = match requests {
+                    Requests::Body(body) if !crate::ledger::writes(step) => {
+                        let held = &body.steps[n - 1];
+                        let mut ex = ex;
+                        let mut from: HashMap<unbrowse_route::Place, usize> = HashMap::new();
+                        while (400..500).contains(&ex.status) && ex.status != step.status && crate::graph::Door::answered(&ex).is_none() {
+                            let mut recalled_refused: Option<unbrowse_route::Place> = None;
+                            let mut moved = false;
+                            for (at, used) in &body_ways {
+                                let Some(r) = held.holes.iter().find(|h| h.at == *at).and_then(|h| h.recalled_at()) else { continue };
+                                if *used < r {
+                                    from.insert(at.clone(), used + 1);
+                                    moved = true;
+                                } else {
+                                    recalled_refused = Some(at.clone());
+                                }
+                            }
+                            if !moved {
+                                if let Some(at) = recalled_refused {
+                                    eprintln!("   [replay] step {} {} answered {} to the first learn's value: the browser makes it", n, req.url.path(), ex.status);
+                                    return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc: crate::body::loc_of(&at) });
+                                }
+                                break;
+                            }
+                            let built = crate::body::filled_below(held, graph, inputs, &*fetch, &responses, &fresh, reading, &from).map_err(|(stuck, built)| crate::body::refusal_of(&stuck, n, step, built.as_ref()).0)?;
+                            eprintln!("   [replay] step {} {} answered {} to the values made for this call: made again one way down", n, req.url.path(), ex.status);
+                            fetch.fell_back(format!("the site refused the values made for step {n} ({}), so they were made one way down", req.url.path()));
+                            body_ways = built.ways.clone();
+                            let again = Request { method: built.method, url: built.url, exchange: step.exchange, headers: built.headers, body: built.body.map(|b| unbrowse_route::wire::bytes_of(&b)) };
+                            fetch.allows(&again)?;
+                            req = again;
+                            ex = fetch.fetch(&req)?;
+                        }
+                        ex
+                    }
+                    _ => ex,
                 };
                 asked_again_when_busy(fetch, &req, ex, step)?
             }

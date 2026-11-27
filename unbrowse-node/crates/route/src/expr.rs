@@ -1300,7 +1300,7 @@ pub(crate) mod tests {
         assert_eq!(world.cookie_for("sid", None), None, "a host built at call time gets no jar's cookie");
         assert_eq!(world.stored(Area::Local, "k"), None);
         assert_eq!(world.list("s", "/l"), None);
-        let built = Built { method: "GET".into(), url: "https://shop.example/a".parse().unwrap(), headers: vec![], body: None, made: vec![] };
+        let built = Built { method: "GET".into(), url: "https://shop.example/a".parse().unwrap(), headers: vec![], body: None, made: vec![], ways: vec![] };
         assert_eq!(world.program("return 1", &built), None);
         assert_eq!(world.program_reading("return 1", &built, &[]), None);
         // So an expression that needs one of them stops, and says it needs a maker.

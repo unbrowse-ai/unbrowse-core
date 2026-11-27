@@ -1394,8 +1394,24 @@ pub(crate) fn filled_from<F: Fetch + ?Sized>(
     fresh: &HashMap<String, String>,
     reading: Reading,
 ) -> Result<route::Built, (route::Stuck, Option<route::Built>)> {
+    filled_below(body, graph, inputs, fetch, responses, fresh, reading, &HashMap::new())
+}
+
+/// [`filled_from`], with the holes `from` names filled from that way of theirs on: a read the site refused, built again
+/// with a value made per call one way down (`route.value-dag`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn filled_below<F: Fetch + ?Sized>(
+    body: &route::Step,
+    graph: &Graph,
+    inputs: &HashMap<String, String>,
+    fetch: &F,
+    responses: &HashMap<usize, Exchange>,
+    fresh: &HashMap<String, String>,
+    reading: Reading,
+    from: &HashMap<Place, usize>,
+) -> Result<route::Built, (route::Stuck, Option<route::Built>)> {
     let mut world = Replaying { graph, inputs, fetch, responses, fresh, reading, chance: Box::new(reading.chance()) };
-    let draft = route::start(body, &mut world).map_err(|stuck| (stuck, None))?;
+    let draft = route::start_below(body, &mut world, &|at| from.get(at).copied().unwrap_or(0)).map_err(|stuck| (stuck, None))?;
     draft.finish_keeping(&mut world).map_err(|(stuck, built)| (stuck, Some(built)))
 }
 
@@ -1551,7 +1567,7 @@ pub(crate) mod tests {
             body: Some(br#"{"to":"tyo"}"#.to_vec()),
         };
         let cookies = vec![("GUID".to_string(), "0903410231".to_string()), ("token".to_string(), "abc_1800".to_string()), ("other".to_string(), "x".to_string())];
-        let built = route::Built { method: request.method.clone(), url: request.url.clone(), headers: request.headers.clone(), body: request.text().map(String::from), made: vec![] };
+        let built = route::Built { method: request.method.clone(), url: request.url.clone(), headers: request.headers.clone(), body: request.text().map(String::from), made: vec![], ways: Vec::new() };
         for algo in [Algo::Md5, Algo::Sha1, Algo::Sha256] {
             for separator in [";", "&", ""] {
                 let recipe = Recipe {
@@ -1801,6 +1817,63 @@ pub(crate) mod tests {
         assert_eq!(hole("lang").ways[0].expr, Expr::text("en"), "the graph's, as it stands");
         // A body whose every hole a graph says lays nothing: what runs is the graph's own.
         assert!(overlay(&graph, Some(&body_of(vec![script_step("x0", "/api/search", vec![own], &items)]))).laid.is_empty());
+    }
+
+    /// A read the site refuses is made again one way down for each value the page makes anew on every call (a hole with
+    /// the first learn's value among its ways: `route.value-dag`, `learn.rung`): the value made for this call, refused,
+    /// gives way to the first learn's; that refused too, the browser makes the call. Only the holes made per call move,
+    /// a site that takes the recalled value answers the call, and a step that may change the site is sent once,
+    /// whatever it answers.
+    #[test]
+    fn a_refused_read_drops_its_per_call_holes_one_way_then_the_browser() {
+        struct Refuses {
+            takes: Option<&'static str>,
+            sent: Vec<String>,
+        }
+        impl Fetch for Refuses {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let sig = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.clone()).unwrap_or_default();
+                self.sent.push(sig.clone());
+                let mut reply = Empty { jar: false }.fetch(req)?;
+                reply.response_body = Some(r#"{"items":[{"name":"red lamp"}]}"#.into());
+                if self.takes != Some(sig.as_str()) {
+                    reply.status = 404;
+                    reply.response_body = Some(r#"{"errors":[{"message":"no"}]}"#.into());
+                }
+                Ok(reply)
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+        }
+        let items = serde_json::json!({ "items": [{ "name": "red lamp" }] });
+        let sig = route::Hole { at: Place::Header("x-sig".into()), ways: vec![Way { rung: 0, expr: Expr::Stamp { form: "made-{ms}".into() } }, Way { rung: 0, expr: Expr::Recalled { was: "walked-sig".into() } }], over: false, open: false };
+        let q = a_hole(Place::Query("q".into()), Expr::Slot { name: "q".into(), or: None, optional: false });
+        let read = body_of(vec![script_step("x0", "/api/search", vec![q.clone(), sig.clone()], &items)]);
+
+        let mut takes_the_recall = Refuses { takes: Some("walked-sig"), sent: Vec::new() };
+        crate::replay::replay_body(&read, &asked("lamp"), &mut takes_the_recall).unwrap_or_else(|e| panic!("the recalled value is taken: {e}"));
+        assert_eq!(takes_the_recall.sent.len(), 2, "made for the call, then recalled: {:?}", takes_the_recall.sent);
+        assert!(takes_the_recall.sent[0].starts_with("made-") && takes_the_recall.sent[1] == "walked-sig");
+
+        let mut takes_nothing = Refuses { takes: None, sent: Vec::new() };
+        let err = crate::replay::replay_body(&read, &asked("lamp"), &mut takes_nothing).unwrap_err();
+        assert!(matches!(err, ReplayError::NeedsBrowser { step: 1, .. }), "the recall refused, the browser's: {err:?}");
+        assert_eq!(takes_nothing.sent.len(), 2, "never a third send of the same read");
+
+        let mut fixed = read.clone();
+        fixed.steps[0].holes[1].ways.truncate(1);
+        let mut once = Refuses { takes: None, sent: Vec::new() };
+        assert!(matches!(crate::replay::replay_body(&fixed, &asked("lamp"), &mut once), Err(ReplayError::Failed { .. })), "a value not made per call is no reason to send again");
+        assert_eq!(once.sent.len(), 1);
+
+        let mut write = read.clone();
+        write.steps[0].method = "POST".into();
+        write.steps[0].url = "https://shop.example/api/cart/checkout".into();
+        write.steps[0].writes = true;
+        let mut sent_once = Refuses { takes: Some("walked-sig"), sent: Vec::new() };
+        assert!(crate::replay::replay_body(&write, &asked("lamp"), &mut sent_once).is_err(), "a refused write is the caller's to see");
+        assert_eq!(sent_once.sent.len(), 1, "a step that may change the site is sent once");
     }
 
     /// A value the page makes anew on every call, written by an export of the page's own module, is a hole of its step
@@ -2186,7 +2259,7 @@ pub(crate) mod tests {
         let graph = one_call();
         let step = &graph.steps[0];
         let theirs = Request { method: "GET".into(), url: "https://shop.example/api/search?q=desk&n=10".parse().unwrap(), exchange: 0, headers: vec![], body: None };
-        let ours = route::Built { method: "GET".into(), url: "https://shop.example/api/search?q=lamp&n=10".parse().unwrap(), headers: vec![], body: None, made: vec![] };
+        let ours = route::Built { method: "GET".into(), url: "https://shop.example/api/search?q=lamp&n=10".parse().unwrap(), headers: vec![], body: None, made: vec![], ways: Vec::new() };
         held_alike(step, &Ok(ours), Ok((&theirs, crate::rung::Rung::Walk)));
     }
 
@@ -2984,7 +3057,7 @@ pub(crate) mod tests {
     #[test]
     fn a_request_is_made_at_the_highest_rung_any_of_its_holes_needed() {
         use crate::rung::Rung;
-        let built = |rung: u8| route::Built { method: "GET".into(), url: "https://shop.example/".parse().unwrap(), headers: vec![], body: None, made: vec![(Place::Query("a".into()), 0), (Place::Query("b".into()), rung)] };
+        let built = |rung: u8| route::Built { method: "GET".into(), url: "https://shop.example/".parse().unwrap(), headers: vec![], body: None, made: vec![(Place::Query("a".into()), 0), (Place::Query("b".into()), rung)], ways: vec![] };
         for (rung, said) in [(0, Rung::Walk), (1, Rung::Expression), (2, Rung::Function), (3, Rung::Bundle), (4, Rung::Page), (5, Rung::Browser), (9, Rung::Browser)] {
             assert_eq!(rung_of(&built(rung)), said, "rung {rung}");
         }
@@ -3015,7 +3088,7 @@ pub(crate) mod tests {
         assert!(matches!(&e, ReplayError::SourceMissing { loc, .. } if *loc == Loc::Url), "{e}: a stop of no place is the address's");
         let (e, past) = refusal(Why::File { slot: "photo".into(), reason: "no such file".into() }, None);
         assert!(matches!(&e, ReplayError::File { input, reason } if input == "photo" && reason == "no such file") && !past);
-        let built = route::Built { method: "GET".into(), url: "https://shop.example/built?q=1".parse().unwrap(), headers: vec![], body: None, made: vec![] };
+        let built = route::Built { method: "GET".into(), url: "https://shop.example/built?q=1".parse().unwrap(), headers: vec![], body: None, made: vec![], ways: Vec::new() };
         for why in [Why::Needs(3), Why::NotSent("header x".into()), Why::Unbuilt] {
             let (e, past) = refusal(why.clone(), None);
             assert!(matches!(&e, ReplayError::NeedsBrowser { step: 2, url, loc } if *url == step.url && *loc == Loc::Query("q".into())) && !past, "{e}");
@@ -3062,7 +3135,7 @@ pub(crate) mod tests {
     #[should_panic(expected = "replay stopped (no value given for input `q`), and the filler built a request")]
     fn a_filler_that_builds_where_replay_stops_fails_the_test() {
         let graph = one_call();
-        let ours = route::Built { method: "GET".into(), url: "https://shop.example/api/search?q=lamp&n=10".parse().unwrap(), headers: vec![], body: None, made: vec![] };
+        let ours = route::Built { method: "GET".into(), url: "https://shop.example/api/search?q=lamp&n=10".parse().unwrap(), headers: vec![], body: None, made: vec![], ways: Vec::new() };
         held_alike(&graph.steps[0], &Ok(ours), Err(&ReplayError::MissingInput("q".into())));
     }
 

@@ -206,7 +206,7 @@ mod tests {
 
     fn step(method: &str, writes: bool) -> (route::Step, route::Built) {
         let step = route::Step { id: "s".into(), method: method.into(), url: "https://shop.example/api/x".into(), holes: vec![], body: None, expect: 200, script: None, page: false, writes, on_load: false, sets_cookie: false, lifetime: None, shape: None };
-        let built = route::Built { method: method.into(), url: "https://shop.example/api/x".parse().unwrap(), headers: vec![], body: None, made: vec![] };
+        let built = route::Built { method: method.into(), url: "https://shop.example/api/x".parse().unwrap(), headers: vec![], body: None, made: vec![], ways: Vec::new() };
         (step, built)
     }
 
@@ -276,7 +276,7 @@ mod tests {
     }
 
     fn the_ask(url: &str, step: &route::Step) -> (route::Step, route::Built) {
-        (step.clone(), route::Built { method: "GET".into(), url: url.parse().unwrap(), headers: vec![], body: None, made: vec![] })
+        (step.clone(), route::Built { method: "GET".into(), url: url.parse().unwrap(), headers: vec![], body: None, made: vec![], ways: Vec::new() })
     }
 
     /// A recording answers the ask it holds, and names the ones it does not: the walked call nearest the ask and where
