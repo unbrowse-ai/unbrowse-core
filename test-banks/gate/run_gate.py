@@ -488,24 +488,26 @@ def judge_evidence(trace):
     # A read can carry more evidence than both brief follow-ups combined.
     earlier = [recent[0] for recent in browser_reads.values()
                if len(recent) == 3 and lengths[recent[0]] > sum(lengths[i] for i in recent[1:])]
-    priority = list(dict.fromkeys(reads + earlier + ([route_read] if route_read is not None else [])))
+    priority = list(dict.fromkeys(reads + ([route_read] if route_read is not None else [])))
     limits = dict(reply_allowances(lengths, priority, available * 2 // 3, cap))
     remaining = available - sum(limits.values())
-    ordinary = [i for i in range(len(replies)) if i not in limits]
+
+    def short_room(indices):
+        return min(available // 5, sum(min(lengths[i], 80) for i in indices))
+
+    # The recent reads keep their reserve. Earlier substantial reads draw from the rest,
+    # leaving room to identify each ordinary reply.
+    earlier = [i for i in earlier if i not in limits]
+    ordinary = [i for i in range(len(replies)) if i not in limits and i not in earlier]
+    for i, size in reply_allowances(lengths, earlier, remaining - short_room(ordinary), cap):
+        limits[i] = size
+        remaining -= size
     ordinary_limits = dict(reply_allowances(lengths, ordinary, remaining))
     for i, size in ordinary_limits.items():
         if i in observed:
             limits[i] = size
-    remaining = available - sum(limits.values())
-    other = [i for i in range(len(replies)) if i not in limits]
-    # Retain short ordinary replies while restoring the earlier read.
-    def short_room(indices):
-        return min(available // 5, sum(min(lengths[i], 80) for i in indices))
-
-    capacity = [max(0, min(length, cap) - limits.get(i, 0)) for i, length in enumerate(lengths)]
-    for i, size in reply_allowances(capacity, earlier, remaining - short_room(other)):
-        limits[i] = limits.get(i, 0) + size
-        remaining -= size
+            remaining -= size
+    other = [i for i in ordinary if i not in limits]
     # A close that saved a route keeps its ordinary allowance ahead of extra space for the route reply.
     saved_closes = [i for i in other if i in closes]
     other = [i for i in other if i not in closes]

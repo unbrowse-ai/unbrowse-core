@@ -1784,10 +1784,16 @@ impl BrowserMint {
             // reputation, so a later mint's front door opens easier.
             let mut cmd = cli(&self.browser, &self.session, profile.as_deref())?;
             cmd.args(args).env("UNBROWSE_CAPTURE_DIR", &self.capture_dir);
-            let out = ran(cmd, most_for(args)).map_err(MintError::Browser)?;
-            if let Some(note) = note.filter(|_| args.first() == Some(&"open") && out.status.success()) {
-                note();
+            let watched = note.filter(|_| args.first() == Some(&"open"));
+            let launches = || agent_browser_core::capture::browser_launches(&self.capture_dir, &self.session);
+            let before = watched.map(|_| launches());
+            let out = ran(cmd, most_for(args));
+            if let (Some(note), Some(before)) = (watched, before) {
+                if launches() > before || out.as_ref().is_ok_and(|output| output.status.success()) {
+                    note();
+                }
             }
+            let out = out.map_err(MintError::Browser)?;
             Ok(String::from_utf8_lossy(&out.stdout).to_string())
         };
         ab(&["close"])?;

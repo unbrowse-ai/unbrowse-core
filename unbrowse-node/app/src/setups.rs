@@ -738,6 +738,54 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_setup_that_starts_chrome_before_navigation_fails_records_browser_use() {
+        const TEST: &str = "setups::tests::a_setup_that_starts_chrome_before_navigation_fails_records_browser_use";
+        const CHILD: &str = "UNBROWSE_TEST_SETUP_LAUNCH";
+        if std::env::var_os(CHILD).is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            let home = store::scratch_home("setup-launch-cli");
+            let cli = home.join("browser-cli");
+            std::fs::write(&cli, r#"#!/bin/sh
+session=
+spawned=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --session) session=$2; shift ;;
+        https://spawned.example/) spawned=true ;;
+    esac
+    shift
+done
+if [ "$spawned" = true ] && [ -n "$session" ]; then
+    printf 1 >> "$UNBROWSE_CAPTURE_DIR/$session.browser-launches"
+fi
+printf 'navigation failed\n' >&2
+exit 1
+"#).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("UNBROWSE_BROWSER", cli)
+                .status().unwrap();
+            let _ = std::fs::remove_dir_all(home);
+            assert!(status.success(), "the isolated setup test failed: {status}");
+            return;
+        }
+        let home = store::scratch_home("setup-launch-node");
+        crate::browsers::for_this_test(Some("/fixture/chrome".into()));
+        let mut choice = sign_in();
+        choice.kind = Kind::Choice;
+        for (site, launched) in [("no-spawn.example", false), ("spawned.example", true)] {
+            choice.page = format!("https://{site}/");
+            let mut browser = false;
+            assert!(earn(&choice, site, site, "agent", None, &mut browser).is_none());
+            assert_eq!(browser, launched, "the failed setup for {site} recorded browser use");
+        }
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     /// The walk that exposed it: a slow site was still on the sign-in page at a fixed wait, which read as a wrong password
     /// and rested a login that worked. The page is watched until the field goes.
     #[test]
