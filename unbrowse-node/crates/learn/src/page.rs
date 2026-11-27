@@ -118,6 +118,7 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     }
 
     let mut links = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     // The content region's own links before the page's: a search's results are its main region's anchors, and a menu's
     // hundred links would fill the budget first.
     let mut anchors: Vec<_> = doc.select(&sel("a[href]")).collect();
@@ -133,7 +134,7 @@ fn read_once(body: &str, base: &url::Url) -> Value {
         // inside the anchor, and that is no part of its name.
         let label = squash(&a.descendants().filter(|n| !skipped.contains(&n.id())).filter_map(|n| n.value().as_text().map(|t| t.to_string())).collect::<Vec<_>>().join(" "));
         let Some(href) = a.value().attr("href").and_then(|h| base.join(h).ok()) else { continue };
-        if label.is_empty() || !matches!(href.scheme(), "http" | "https") {
+        if label.is_empty() || !matches!(href.scheme(), "http" | "https") || !seen.insert(href.as_str().to_owned()) {
             continue;
         }
         links.push(json!({ "text": label, "url": href.as_str() }));
@@ -292,7 +293,7 @@ pub fn answer_asked(body: &str, base: &url::Url, asked: &[&str]) -> (Value, bool
 pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&str]) -> (Value, bool) {
     let page = read(body, base);
     let shaped = like.filter(|l| l.as_object().is_some_and(|o| !o.is_empty()));
-    let embedded = crate::trace::embedded_json_like(body, shaped).and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let embedded = crate::trace::embedded_json_value_like(body, shaped);
     let like_it = |state: &Value| shaped.is_some_and(|l| crate::trace::shares_top_keys(state, l));
     let said = format!("{}\n{}", page["title"].as_str().unwrap_or_default(), page["text"].as_str().unwrap_or_default());
     let drawn_from = |state: &Value| {
@@ -306,6 +307,21 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&
         Some(state) if prices_only_in_text(&state, page["text"].as_str().unwrap_or_default()) => (page, true),
         Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => (state, false),
         _ => (page, true),
+    }
+}
+
+/// The links the received markup actually rendered. Preserve distinct query strings and the first text for a URL.
+pub(crate) fn rendered_links(body: &str, base: &url::Url) -> Vec<Value> {
+    let mut page = read(body, base);
+    std::mem::take(page["links"].as_array_mut().expect("a page read has links"))
+}
+
+/// The links from a document whose structured answer does not already carry a link view.
+pub fn links_beside_state(body: &str, base: &url::Url, state: &Value) -> Vec<Value> {
+    if state.is_object() && state.get("links").is_none() {
+        rendered_links(body, base)
+    } else {
+        Vec::new()
     }
 }
 
@@ -354,6 +370,42 @@ pub fn a_check_not_the_page(page: &Value, asked: &[&str]) -> Option<String> {
         return None;
     }
     Some(format!("the site answered with a page that links nowhere and says nothing of what was asked ({} characters: {}): a check or a wall, not the page", said.chars().count(), said.trim().chars().take(80).collect::<String>().replace('\n', " ")))
+}
+
+/// The address an answer sends its reader on to, when the answer is nothing but a script doing that: no words, no
+/// link, no form, and a script that moves the page (`location.replace`, `location.assign`, or `location`/`href`
+/// assigned) to an address it names on the answer's own site. A call that asked for the site's data and was handed
+/// this was not answered; it was sent to the page that stands in front of the answer. `None` for anything else,
+/// including a script that sends the reader to another site.
+pub fn sent_on(body: &str, at: &url::Url) -> Option<url::Url> {
+    let head = body.trim_start();
+    if !head.starts_with('<') || !head.get(..4096).unwrap_or(head).to_ascii_lowercase().contains("<script") {
+        return None;
+    }
+    let sel = |s: &str| Selector::parse(s).expect("static selector");
+    let doc = Html::parse_document(body);
+    if doc.select(&sel("a[href], form, input, button, img, iframe")).next().is_some() {
+        return None;
+    }
+    let scripts: String = doc.select(&sel("script")).map(|s| s.text().collect::<String>()).collect::<Vec<_>>().join("\n");
+    let words: String = doc.select(&sel("body")).flat_map(|b| b.text()).collect::<String>();
+    // The body's words, less what the scripts hold (a body of only scripts reads as their source).
+    if words.split_whitespace().collect::<String>().len() > scripts.split_whitespace().collect::<String>().len() + 40 {
+        return None;
+    }
+    let moves = ["location.replace(", "location.assign(", "location.href=", "location.href =", "location=", "location ="];
+    if !moves.iter().any(|m| scripts.contains(m)) {
+        return None;
+    }
+    let here = at.host_str()?;
+    let addresses = regex::Regex::new(r#"["'](?:https?:)?//[^"'\s<>]+["']"#).ok()?;
+    let text = scripts.replace("\\/", "/");
+    let found = addresses
+        .find_iter(&text)
+        .filter_map(|m| at.join(m.as_str().trim_matches(|c| c == '"' || c == '\'')).ok())
+        .filter(|u| u.host_str().is_some_and(|h| crate::identity::same_site(h, here)))
+        .find(|u| !matches!(u.path().rsplit('.').next(), Some("js" | "css" | "png" | "gif" | "jpg" | "svg" | "ico" | "woff" | "woff2")));
+    found
 }
 
 /// Whether an answer to a request for a page at `at` is a door rather than the page: the site refused it while it
@@ -713,6 +765,52 @@ mod tests {
         // The result's link, not the menu's: a page's chrome is not its answer.
         assert_eq!(v["links"][0]["url"], "https://www.example.com/packages/playwright");
         assert!(!v["links"].as_array().unwrap().iter().any(|l| l["url"] == "https://www.example.com/login"));
+    }
+
+    #[test]
+    fn rendered_links_do_not_change_the_structured_answer() {
+        let base = url::Url::parse("https://shop.example/search?q=desk").unwrap();
+        let html = |state: &str, link: &str| format!(r#"<html><body><main><a href="{link}">Browse catalog</a></main><script type="application/json">{state}</script></body></html>"#);
+        let initial = json!({ "items": [{"name": "desk"}], "total": 1 });
+        let state = initial.to_string();
+        let (first, _) = answer_asked(&html(&state, "/catalog?view=a"), &base, &["desk"]);
+        let (second, _) = answer_like(&html(&state, "/catalog?view=b"), &base, Some(&initial), &["desk"]);
+        assert_eq!(first, initial);
+        assert_eq!(first, second);
+        let empty = json!({ "items": [] });
+        let (reply, _) = answer_like(&html(&empty.to_string(), "/catalog"), &base, Some(&initial), &["desk"]);
+        assert_eq!(reply, empty);
+        assert!(crate::answer::lists_nothing(&reply, &["desk"]));
+        assert!(crate::replay::answers_like(&crate::graph::shape(&first), &crate::graph::shape(&empty)));
+    }
+
+    #[test]
+    fn a_page_answer_keeps_links_alongside_its_embedded_state() {
+        let html = r#"<html><head><title>Packages</title></head><body>
+            <nav><a href="/login">Sign in</a></nav>
+            <main><a href="/packages/playwright">playwright</a><a href="/packages/playwright">Read more</a>
+                <a href="/packages/playwright?tab=versions">Versions</a></main>
+            <script type="application/json">{"items":[{"name":"playwright","version":"1.56.0"}]}</script>
+            </body></html>"#;
+        let base = url::Url::parse("https://www.example.com/search?q=playwright").unwrap();
+        let shape = json!({ "items": [{"name": "playwright", "version": "1.56.0"}] });
+        let (replayed, is_page) = answer_like(html, &base, Some(&shape), &["playwright"]);
+        assert!(!is_page);
+        assert_eq!(replayed["items"], shape["items"]);
+        assert_eq!(Value::Array(rendered_links(html, &base)), json!([
+            { "text": "playwright", "url": "https://www.example.com/packages/playwright" },
+            { "text": "Versions", "url": "https://www.example.com/packages/playwright?tab=versions" }
+        ]));
+
+        let html = html.replace(r#"{"items":"#, r#"{"links":["/packages/docs"],"items":"#);
+        let (replayed, _) = answer_like(&html, &base, Some(&shape), &["playwright"]);
+        assert_eq!(replayed["links"], json!(["/packages/docs"]));
+
+        let repeats = r#"<a href="/packages/playwright">playwright</a>"#.repeat(LINK_LIMIT);
+        let html = format!(r#"<html><body><main>{repeats}<a href="/packages/docs">docs</a></main></body></html>"#);
+        let links = rendered_links(&html, &base);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[1]["url"], "https://www.example.com/packages/docs");
     }
 
     #[test]
