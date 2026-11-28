@@ -474,37 +474,68 @@ pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
         }
     }
     // A piece of an address's path names a place on the site, the same for everyone the page sends there (a part's
-    // folder, a file's hashed name), and so does the host a request went to (a search service's host named for the
-    // site's account, UNB-300): what the site issues to one visitor rides in a named place, a query's value, a body or
-    // a header. A value an answer listed among others ([`listed`]) is a pick from what every visitor is shown.
+    // folder, a file's hashed name): what the site issues to one visitor rides in a named place, a query's value, a
+    // body or a header. A value an answer listed among others ([`listed`]) is a pick from what every visitor is shown.
+    // A host is not read so: a value an answer handed this visitor and the page sent back stays held when a host
+    // carries it too (a session's own subdomain), since the host shows it as plainly as the query does. A host name
+    // sent as itself is the request's own address ([`an_address`]), and a bare one is no session value at all
+    // (`provenance::session_values`).
     let pathed: Vec<String> = trace
         .exchanges
         .iter()
         .flat_map(|ex| ex.url.path_segments().into_iter().flatten().map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect::<Vec<_>>())
         .collect();
-    let hosts: Vec<String> = trace.exchanges.iter().filter_map(|ex| ex.url.host_str().map(str::to_ascii_lowercase)).collect();
-    let in_an_address = |v: &str| {
-        let lower = v.to_ascii_lowercase();
-        pathed.iter().any(|p| p == v || p.contains(v)) || hosts.iter().any(|h| h.contains(&lower))
-    };
+    let in_a_path = |v: &str| pathed.iter().any(|p| p == v || p.contains(v));
     // What the site's own scripts carry is its code, the same for every visitor who loads them: a query's operation
     // name, a field's name, a host it calls. A credential is minted for one visitor and isn't in a script anyone fetches.
     let scripts: Vec<&str> = trace.exchanges.iter().filter(|ex| shared_script(ex)).filter_map(|ex| ex.response_body.as_deref()).collect();
     let in_a_script = |v: &str| scripts.iter().any(|s| s.contains(v));
     let answers: Vec<Value> = trace.exchanges.iter().filter_map(unbrowse_learn::trace::Exchange::own_json).collect();
     let listed = |v: &str| answers.iter().any(|a| listed_among_others(v, a));
-    let fields = field_names(&answers);
+    let asked = asked_by_name(trace);
     let back: Vec<String> = unbrowse_learn::provenance::session_values(trace)
         .into_iter()
-        .filter(|v| !own.contains(v) && !in_an_address(v) && unguessable(v) && !in_a_script(v) && !listed(v) && !fields.contains(v.as_str()))
+        .filter(|v| !own.contains(v) && !in_a_path(v) && unguessable(v) && !in_a_script(v) && !listed(v) && !asked(v))
         .collect();
     note(own);
     note(back);
 }
 
-/// The names the walk's answers give a field of two or more records: the site's schema, which every visitor's answer
-/// carries alike (booking.com's `amountPerStay`, under each hotel's price). A page that asks for a field by its name
-/// sends no credential. A token a site keys one record by sits there once, and is no field name.
+/// Whether a request of the walk asked for a value by name: it sent the value, never where a credential goes (a header,
+/// a cookie, a field whose name says secret, `unbrowse_detector::secret_name`), and its own answer gives that value as
+/// a field its records share ([`field_names`]). The page named a field and the site answered with it (booking.com's
+/// `amountPerStay`, under each hotel's price): the site's schema, the same for every visitor. A token a site keys
+/// records by in some other answer (each project's permissions under the visitor's session) is no field the request
+/// that sent it asked for, and a token sent where a credential goes is a credential whatever its answer holds: both
+/// stay held.
+fn asked_by_name(trace: &unbrowse_learn::Trace) -> impl Fn(&str) -> bool {
+    use unbrowse_learn::slots::Loc;
+    let credentials_place = |loc: &Loc| match loc {
+        Loc::Header(_) | Loc::Cookie(_) => true,
+        Loc::Query(k) | Loc::Form(k) | Loc::Part(k, _) => unbrowse_detector::secret_name(k),
+        Loc::Json(p) => unbrowse_detector::secret_name(p.rsplit('/').next().unwrap_or(p)),
+        Loc::Path(_) | Loc::Url => false,
+    };
+    let asked: Vec<(std::collections::HashSet<String>, Vec<unbrowse_learn::slots::Slot>)> = trace
+        .exchanges
+        .iter()
+        .filter_map(|ex| {
+            let answer = ex.own_json()?;
+            let fields: std::collections::HashSet<String> = field_names(std::slice::from_ref(&answer)).into_iter().map(String::from).collect();
+            (!fields.is_empty()).then(|| (fields, unbrowse_learn::slots::slots(ex)))
+        })
+        .collect();
+    move |v: &str| {
+        asked.iter().any(|(fields, slots)| {
+            let mut sent = slots.iter().filter(|s| s.value.contains(v)).peekable();
+            fields.contains(v) && sent.peek().is_some() && sent.all(|s| !credentials_place(&s.loc))
+        })
+    }
+}
+
+/// The names an answer gives a field of two or more records: the site's schema, which every visitor's answer carries
+/// alike (booking.com's `amountPerStay`, under each hotel's price). A token a site keys one record by sits there once,
+/// and is no field name.
 fn field_names(answers: &[Value]) -> std::collections::HashSet<&str> {
     // Every key anywhere inside one record, once.
     fn keys_in<'a>(v: &'a Value, out: &mut std::collections::HashSet<&'a str>) {
@@ -636,11 +667,13 @@ fn plain_text(v: &str) -> bool {
     runs.peek().is_some() && runs.all(|r| unbrowse_learn::provenance::a_plain_word(r) || (r.len() <= 6 && r.chars().all(|c| c.is_ascii_digit())))
 }
 
-/// Whether a request header's value is an address, the request's own or a page's: the host it went to (`Host`,
-/// `:authority`), the path it asked (`:path`), or a whole web address (`Referer`, `Origin`). An address names a place on
-/// a site, the same for everyone sent there, however token-shaped its letters read (a host named for a customer's
-/// account, a query of codes); what a site issues one visitor rides in an address's query, and is read from there
-/// (`provenance::session_values`). UNB-300: a search route's site and an IMDb route's path read `{session}`.
+/// Whether a request header's value is the request's own address: the host it went to, `host:port`, the path it asked,
+/// or its whole web address. That names the place the request went, the same for everyone sent there, however
+/// token-shaped its letters read (a host named for a customer's account, a query of codes); what a site issues one
+/// visitor rides in an address's query, and is read from there (`provenance::session_values`). UNB-300: a search
+/// route's site and an IMDb route's path read `{session}`. The browser's own address fields (`Referer`, `Origin`, the
+/// pseudo-headers) are never held at all (`recipe::session_shaped`). Any other web address a header carries is a value
+/// the page sends, not where the request went (a signed link in `X-Session`), and is held as any token-shaped header is.
 fn an_address(ex: &unbrowse_learn::trace::Exchange, v: &str) -> bool {
     let v = v.trim();
     let host = ex.url.host_str().unwrap_or_default();
@@ -651,7 +684,7 @@ fn an_address(ex: &unbrowse_learn::trace::Exchange, v: &str) -> bool {
     v.eq_ignore_ascii_case(host)
         || ex.url.port().is_some_and(|p| v.eq_ignore_ascii_case(&format!("{host}:{p}")))
         || v == path
-        || url::Url::parse(v).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "ws" | "wss") && u.host_str().is_some())
+        || url::Url::parse(v).is_ok_and(|u| u == ex.url)
 }
 
 /// The fewest characters of a text inside a page's stored record that is held without a name saying it is a secret:
@@ -823,6 +856,68 @@ mod tests {
         assert!(!noted(pick), "a place picked from the site's own list is no session");
         assert!(noted(alone), "a token handed alone and sent back is the session's");
         assert!(noted(key), "a key picked from a list of keys is still a credential");
+    }
+
+    /// A web address in a header of the page's own is a value it sends, not where the request went: a signed link in
+    /// `X-Session` is held whole, as any token-shaped header is, while the request's own address there is not.
+    #[test]
+    fn a_web_address_in_a_header_of_its_own_is_held_unless_it_is_the_requests_own() {
+        let own = "https://api.files.example/v1/list?page=2";
+        let signed = "https://cdn.files.example/s/obj?sig=Hq7mZx2vB9nW4pL8rT3k";
+        note_trace(&unbrowse_learn::Trace {
+            exchanges: vec![exchange(own, &[("X-Session", signed), ("X-Original-Url", own)], "{}")],
+            inputs: Vec::new(),
+        });
+        assert!(noted(signed), "a signed link sent in a header of its own is the session's");
+        assert!(!noted(own), "the request's own address is no session");
+    }
+
+    /// A token the site handed this visitor stays held when the page also makes a host of it (a session's own
+    /// subdomain): a host names a place, but one made of what was handed to one visitor is that visitor's.
+    #[test]
+    fn a_token_handed_back_is_held_though_a_host_carries_it() {
+        let token = "s7kq2xv9mb4wn8pl3rt6";
+        note_trace(&unbrowse_learn::Trace {
+            exchanges: vec![
+                exchange("https://www.stays.example/api/login", &[], &format!(r#"{{"session":"{token}"}}"#)),
+                exchange(&format!("https://{token}.live.stays.example/api/feed?sid={token}"), &[], "{}"),
+            ],
+            inputs: Vec::new(),
+        });
+        assert!(noted(token), "a token handed alone and sent back is the session's, whatever host carries it");
+    }
+
+    /// A token a site keys each record of a list by (each project's permissions under the visitor's session) is no field
+    /// name when another request sends it: that request's own answer does not give it as a field, so nothing asked for
+    /// it by name.
+    #[test]
+    fn a_token_keyed_in_records_and_sent_elsewhere_is_still_held() {
+        let token = "Vb3nM8qZ2xK7wL4pR9tS";
+        let projects = format!(r#"{{"projects":[{{"name":"A","perms":{{"{token}":"rw"}}}},{{"name":"B","perms":{{"{token}":"r"}}}}]}}"#);
+        note_trace(&unbrowse_learn::Trace {
+            exchanges: vec![
+                exchange("https://www.stays.example/api/projects", &[], &projects),
+                exchange(&format!("https://www.stays.example/api/search?q=x&sid={token}"), &[], "{}"),
+            ],
+            inputs: Vec::new(),
+        });
+        assert!(noted(token), "a token keyed in records, sent back in a query, is the session's");
+    }
+
+    /// A token a request sends where a credential goes (under a name that says so) is held even when that request's own
+    /// answer keys its records by it.
+    #[test]
+    fn a_token_sent_under_a_credentials_name_is_held_though_its_answer_keys_records_by_it() {
+        let token = "Jw5cX1nB8vQ3zL6kM2pT";
+        let projects = format!(r#"{{"projects":[{{"name":"A","perms":{{"{token}":"rw"}}}},{{"name":"B","perms":{{"{token}":"r"}}}}]}}"#);
+        note_trace(&unbrowse_learn::Trace {
+            exchanges: vec![
+                exchange("https://www.stays.example/api/me", &[], &format!(r#"{{"handle":"{token}"}}"#)),
+                exchange(&format!("https://www.stays.example/api/projects?session_token={token}"), &[], &projects),
+            ],
+            inputs: Vec::new(),
+        });
+        assert!(noted(token), "a token sent as a session token is the session's");
     }
 
     /// What a page keeps in its storage is held where no one could have written it: a token kept whole, and a token
