@@ -126,6 +126,44 @@ def solver_unsupported(res: dict) -> bool:
     return False
 
 
+def routes_on_node(mcp_path: str, site: str, wait_s: float = 45.0, every: float = 5.0) -> list[str]:
+    """The routes the node behind `mcp_path` holds for `site`, by its own listing (`unbrowse_search`, `GET /v1/routes`):
+    one whose goal is the bench's on that site (`On <site>, …`, whatever host answers it), or whose site is it. Asked
+    again every `every` seconds up to `wait_s`, for a learn the agent's closing of the browser started after its
+    answer. Empty when the node can't be asked or holds none."""
+    try:
+        env = json.loads(Path(mcp_path).read_text())["mcpServers"]["unbrowse"]["env"]
+        node, token = env["UNBROWSE_NODE"].rstrip("/"), env["UNBROWSE_AGENT_TOKEN"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    from urllib.parse import quote
+    deadline = time.monotonic() + wait_s
+    while True:
+        found: list[str] = []
+        try:
+            req = urllib.request.Request(f"{node}/v1/routes?query={quote(site)}", headers={"authorization": f"Bearer {token}"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                listing = json.loads(resp.read().decode() or "{}")
+            for r in listing.get("routes") or []:
+                what, own = str(r.get("what") or ""), str(r.get("site") or "").lower()
+                if what.startswith(f"On {site},") or own == site or own.endswith("." + site):
+                    found.append(str(r.get("id")))
+        except (OSError, ValueError):
+            pass
+        if found or time.monotonic() >= deadline:
+            return found
+        time.sleep(every)
+
+
+def closed_with_its_goal(res: dict) -> bool:
+    """Whether the agent closed the node's browser saying its goal: the close that starts a learn after the answer."""
+    for step in res.get("trace") or []:
+        args = step.get("input") or {}
+        if str(step.get("tool") or "").endswith("unbrowse_browse") and args.get("do") == ["close"] and args.get("goal"):
+            return True
+    return False
+
+
 def contract_graph_script() -> Path | None:
     """The drive-contract plugin's `contract.py`: `DRIVE_CONTRACT_SCRIPTS`, else where the plugin is installed."""
     candidates = [os.environ.get("DRIVE_CONTRACT_SCRIPTS", "")]
@@ -825,7 +863,8 @@ def _gate_kind(res: dict) -> str:
     return str(judged or said or res.get("fail_reason") or "wall")
 
 
-def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bool | None = None) -> tuple[bool, str, dict]:
+def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bool | None = None,
+                     node_routes: list[str] | None = None) -> tuple[bool, str, dict]:
     """Apply Key 1 (deterministic) + Key 2 (judged) contract gate on a single task result.
 
     `cold`: a warm task's cold evidence; a warm passes only when it answered faster than its cold did.
@@ -856,7 +895,13 @@ def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bo
     audit = reply_audit(res)
     if passed and audit:
         passed, outcome = False, "reply_audit"
-    if passed and not is_warm and task.get("phase") != "authed" and not run_gate.saved_routes(res):
+    saved = run_gate.saved_routes(res) if not is_warm else None
+    route_from = "trace" if saved else None
+    if not is_warm and not saved and node_routes:
+        # Learned when the agent closed the browser with its goal: after the answer, so no reply names it. The node
+        # holding a route for the site is the route kept.
+        saved, route_from = list(node_routes), "node"
+    if passed and not is_warm and task.get("phase") != "authed" and not saved:
         # The cold's claim is that it answers *and* learns a reusable route: right with none kept leaves its warm
         # nothing to call, so the warm is blocked instead of spent finding that out.
         passed, outcome = False, "no_route_learned"
@@ -917,7 +962,8 @@ def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bo
         "wall_s": res.get("wall_s"),
         "cold_wall_s": cold_s,
         "cost": cost_val,
-        "saved_routes": run_gate.saved_routes(res) if not is_warm else None,
+        "saved_routes": saved,
+        "route_from": route_from,
         "judge": res.get("judge"),
         "recorded_at": _utc_now(),
     }
@@ -1038,7 +1084,10 @@ def cmd_exec(args: argparse.Namespace) -> int:
         res = run_gate.run_one(task, rg_args, watch)
         if watch:
             watch.done.set()
-        passed, summary, evidence = _evaluate_result(task, res, **_judge_inputs(bench_dir, cfg, slug, task, res))
+        inputs = _judge_inputs(bench_dir, cfg, slug, task, res)
+        if not is_warm and not is_authed and res.get("outcome") == "right" and not run_gate.saved_routes(res):
+            inputs["node_routes"] = routes_on_node(mcp_path, site_of_task(task["id"]), wait_s=45.0 if closed_with_its_goal(res) else 0.0)
+        passed, summary, evidence = _evaluate_result(task, res, **inputs)
         evidence["contract"] = contract_name
         ev_dir = bench_dir / "evidence"
         ev_dir.mkdir(parents=True, exist_ok=True)
@@ -1268,10 +1317,17 @@ def cmd_run(args: argparse.Namespace) -> int:
             return batch_statuses
         finally:
             if node is not None:
+                tag = f"b{batch_idx}-{os.path.basename(node['scratch_dir'])}"
                 passed_sites = [site for site, cold_name, _ in batch if batch_statuses.get(cold_name) == "PASS"]
                 if passed_sites:
                     with results_lock:
-                        _keep_routes(bench_dir, node, f"b{batch_idx}-{os.path.basename(node['scratch_dir'])}", passed_sites)
+                        _keep_routes(bench_dir, node, tag, passed_sites)
+                # The node's log is what the x-ray reads to say why a learn kept nothing: kept with the batch, since
+                # the node's folder goes with it.
+                log = Path(node["scratch_dir"]) / "node.log"
+                if log.is_file():
+                    (bench_dir / KEPT_DIR / tag).mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(log, bench_dir / KEPT_DIR / tag / "node.log")
                 stop_scratch_node(node)
 
     with cf.ThreadPoolExecutor(max(1, min(len(batches) or 1, args.workers))) as ex:
