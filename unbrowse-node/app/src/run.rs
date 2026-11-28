@@ -1647,10 +1647,23 @@ fn jar_secrets(graph: &unbrowse_learn::Graph) -> Vec<(String, String)> {
     let public_site = unbrowse_learn::identity::is_public_name(&host).then(|| unbrowse_learn::identity::site_of(&host));
     let jar: HashMap<String, String> = store::read_json(&store::jar_path(&host), &unbrowse_files::JAR);
     jar.into_iter().filter(|(_, value)| {
-        // An exact copy of the route's public hostname or registrable domain is already present in its URL.
+        // An exact copy of the route's public hostname or registrable domain is already present in its URL, and so is
+        // a plain address on the site itself (`own_address`).
         value.chars().count() >= JAR_SECRET_LEN
-            && public_site.as_deref().is_none_or(|site| value.as_str() != host.as_str() && value.as_str() != site)
+            && public_site.as_deref().is_none_or(|site| value.as_str() != host.as_str() && value.as_str() != site && !own_address(value, site))
     }).map(|(name, v)| (v, format!("jar:{name}"))).collect()
+}
+
+/// Whether a jar value is a plain address on `site` (a page's own URL the site kept): public, as every link the site
+/// answers with carries it. One with a query, a fragment or credentials may hold a session, and isn't.
+fn own_address(value: &str, site: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else { return false };
+    matches!(url.scheme(), "http" | "https")
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|h| unbrowse_learn::identity::site_of(h) == site)
 }
 
 /// The inputs that read on from `answer` to the list's next page, never worked out from a secret: None when the route
@@ -2547,6 +2560,34 @@ mod tests {
         assert_eq!(said["url"], url);
         assert_eq!(said["echo"], "jar:sid");
         assert_eq!(said["other"], "jar:lookalike");
+    }
+
+    /// A jar value that is a plain address on the route's own site (a page's own URL the site kept, digicert.com's
+    /// `currentURL`) is public: masking it turned every link of the warm answer into `jar:currentURL<path>`. One that
+    /// carries a query, a fragment or credentials may hold a session, and stays masked; so does another site's address.
+    #[test]
+    fn a_jars_copy_of_the_sites_own_address_does_not_rewrite_the_page_links() {
+        let _home = store::scratch_home("jar-own-address");
+        let host = "www.certs-example.com";
+        let mut route = route();
+        route.site = host.into();
+        route.root = format!("https://{host}/");
+        route.graph.steps.push(serde_json::from_value(serde_json::json!({
+            "exchange":0,"method":"GET","status":200,"url":route.root,"fields":[],"needs_browser":false
+        })).unwrap());
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        let tokened = format!("https://{host}/account?session=JAR-SESSION-fixture-1234");
+        store::write_json(&store::jar_path(host), &unbrowse_files::JAR, &HashMap::from([
+            ("currentURL", format!("https://{host}/")), ("apex", "https://certs-example.com".to_string()),
+            ("back", tokened.clone()), ("elsewhere", "https://tracker-example.net/".to_string()),
+        ])).unwrap();
+        let scrub = Scrub::of_route(&route, Vec::new());
+        let link = format!("https://{host}/solutions/ai-trust");
+        let said = scrub.json(serde_json::json!({"link": link, "apex": "https://certs-example.com/blog", "back": tokened, "elsewhere": "https://tracker-example.net/x"}));
+        assert_eq!(said["link"], link, "the site's own address is not a secret");
+        assert_eq!(said["apex"], "https://certs-example.com/blog");
+        assert_eq!(said["back"], "jar:back", "an address carrying a query may carry a session");
+        assert_eq!(said["elsewhere"], "jar:elsewherex", "another site's address stays masked");
     }
 
     /// A value's size is the bytes `serde_json` writes for it, counted without writing them anywhere.
