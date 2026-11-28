@@ -1,0 +1,29 @@
+{
+  "claim": "In the extras slice every passing twin answered with no browser and only the node's tools, and every bot wall went to the solver",
+  "test": [
+    "python3",
+    ".contracts/verify_bench_slice.py",
+    "--bench-dir",
+    "/Users/lewistham/.unbrowse-bench/extras-slice",
+    "agentic"
+  ],
+  "requires": [
+    "top1k-extras-live"
+  ],
+  "uses_evidence_from": [
+    "top1k-extras-live"
+  ],
+  "inputs": [
+    ".contracts/verify_bench_slice.py"
+  ],
+  "role": "agentic",
+  "against": "0da516cb",
+  "verifier_inputs": [
+    ".contracts/verify_bench_slice.py"
+  ],
+  "qualified": {
+    "at": "2026-11-28T19:45:11.087576+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

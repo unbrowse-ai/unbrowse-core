@@ -36,21 +36,21 @@ def execution(bench: Path) -> list[str]:
     pairs = bench_contracts._site_contracts(bench)
     problems = []
     warm_passes = 0
-    for site, (cold, warm) in sorted(pairs.items()):
-        if not warm:
-            continue
-        cold_st, warm_st = history.get(cold, {}).get("status"), history.get(warm, {}).get("status")
-        if cold_st is None:
+    for site, (cold, twins) in sorted(pairs.items()):
+        cold_st = history.get(cold, {}).get("status")
+        if twins and cold_st is None:
             problems.append(f"{cold}: never ran")
             continue
-        if cold_st != "PASS" and warm_st not in (None, "BLOCKED"):
-            problems.append(f"{warm}: ran ({warm_st}) though its cold was {cold_st}")
-        if warm_st == "PASS":
-            warm_passes += 1
-            ev = evidence.get(warm, {})
-            if not (isinstance(ev.get("wall_s"), (int, float)) and isinstance(ev.get("cold_wall_s"), (int, float))
-                    and ev["wall_s"] < ev["cold_wall_s"]):
-                problems.append(f"{warm}: passed without beating its cold (warm {ev.get('wall_s')}s, cold {ev.get('cold_wall_s')}s)")
+        for warm in twins:
+            warm_st = history.get(warm, {}).get("status")
+            if cold_st != "PASS" and warm_st not in (None, "BLOCKED"):
+                problems.append(f"{warm}: ran ({warm_st}) though its cold was {cold_st}")
+            if warm_st == "PASS":
+                warm_passes += warm.endswith("-warm")
+                ev = evidence.get(warm, {})
+                if not (isinstance(ev.get("wall_s"), (int, float)) and isinstance(ev.get("cold_wall_s"), (int, float))
+                        and ev["wall_s"] < ev["cold_wall_s"]):
+                    problems.append(f"{warm}: passed without beating its cold (warm {ev.get('wall_s')}s, cold {ev.get('cold_wall_s')}s)")
     if warm_passes == 0:
         problems.append("no site passed cold then warm: nothing shows the bench works")
     if history.get(bench_contracts.RATCHET, {}).get("status") != "PASS":
@@ -73,22 +73,56 @@ def complete(bench: Path) -> list[str]:
     pairs = bench_contracts._site_contracts(bench)
     problems = []
     tally: dict[str, int] = {}
-    for site, (cold, warm) in sorted(pairs.items()):
+    for site, (cold, twins) in sorted(pairs.items()):
         cold_st = history.get(cold, {}).get("status")
         if cold_st is None:
             problems.append(f"{cold}: never ran")
             continue
-        if warm and cold_st == "PASS" and history.get(warm, {}).get("status") is None:
-            problems.append(f"{warm}: its cold passed but it never ran")
+        for warm in twins:
+            if cold_st == "PASS" and history.get(warm, {}).get("status") is None:
+                problems.append(f"{warm}: its cold passed but it never ran")
         outcome = evidence.get(cold, {}).get("outcome") or cold_st
         tally[outcome] = tally.get(outcome, 0) + 1
-        for name in (cold, warm):
-            if name and evidence.get(name, {}).get("outcome") == "confidently_wrong":
-                print(f"CONFIDENTLY_WRONG {name}")
-    warm_pass = sum(1 for _, w in pairs.values() if w and history.get(w, {}).get("status") == "PASS")
-    print(f"TALLY sites={len(pairs)} cold outcomes={dict(sorted(tally.items()))} warm passes={warm_pass}")
+        for name in (cold, *twins):
+            if evidence.get(name, {}).get("outcome") in ("confidently_wrong", "reply_audit"):
+                print(f"{evidence[name]['outcome'].upper()} {name}")
+    warm_pass = sum(1 for _, ts in pairs.values() for w in ts if w.endswith("-warm") and history.get(w, {}).get("status") == "PASS")
+    none_pass = sum(1 for _, ts in pairs.values() for w in ts if w.endswith("-none") and history.get(w, {}).get("status") == "PASS")
+    print(f"TALLY sites={len(pairs)} cold outcomes={dict(sorted(tally.items()))} warm passes={warm_pass} nonsense passes={none_pass}")
     if history.get(bench_contracts.RATCHET, {}).get("status") != "PASS":
         problems.append(f"{bench_contracts.RATCHET}: {history.get(bench_contracts.RATCHET, {}).get('status', 'never ran')}")
+    return problems
+
+
+def extras(bench: Path) -> list[str]:
+    """The checks beyond cold then warm ran for real: a nonsense twin found nothing with no browser, every record went
+    through the reply audit, and every floor site was asked again later on a fresh node, with the ratchet holding."""
+    history, evidence, _ = load(bench)
+    pairs = bench_contracts._site_contracts(bench)
+    problems = []
+    nones = [w for _, ts in pairs.values() for w in ts if w.endswith("-none")]
+    passed = [w for w in nones if history.get(w, {}).get("status") == "PASS"]
+    if not passed:
+        problems.append(f"no nonsense twin passed ({len(nones)} declared)")
+    for w in passed:
+        if evidence.get(w, {}).get("browsed"):
+            problems.append(f"{w}: a passing nonsense twin opened the browser")
+    unaudited = [n for n, ev in evidence.items() if "audit" not in ev]
+    if unaudited:
+        problems.append(f"{len(unaudited)} record(s) never went through the reply audit, e.g. {unaudited[0]}")
+    for n, ev in sorted(evidence.items()):
+        for a in ev.get("audit") or []:
+            print(f"AUDIT {n}: {a}")
+    floor = bench_contracts._read_floor(bench)["sites"]
+    if not floor:
+        problems.append("the floor is empty: nothing to recheck")
+    for site, held in sorted(floor.items()):
+        if not held.get("rechecked"):
+            problems.append(f"{site}: on the floor but never rechecked")
+    if history.get(bench_contracts.RATCHET, {}).get("status") != "PASS":
+        problems.append(f"{bench_contracts.RATCHET}: {history.get(bench_contracts.RATCHET, {}).get('status', 'never ran')}")
+    print(f"EXTRAS nonsense passes {len(passed)} of {len(nones)}; floor {len(floor)} rechecked "
+          f"{sum(1 for h in floor.values() if h.get('rechecked'))}")
     return problems
 
 
@@ -122,13 +156,13 @@ def agentic(bench: Path) -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bench-dir", required=True)
-    ap.add_argument("layer", choices=("execution", "agentic", "complete"))
+    ap.add_argument("layer", choices=("execution", "agentic", "complete", "extras"))
     args = ap.parse_args()
     bench = Path(args.bench_dir).expanduser().resolve()
     if not (bench / ".contract-runs" / "check-results.json").is_file():
         print(f"NOT VERIFIED {args.layer}: no contract run recorded in {bench}")
         return 1
-    problems = {"execution": execution, "agentic": agentic, "complete": complete}[args.layer](bench)
+    problems = {"execution": execution, "agentic": agentic, "complete": complete, "extras": extras}[args.layer](bench)
     for p in problems:
         print(f"BROKEN {p}")
     if problems:

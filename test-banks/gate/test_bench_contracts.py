@@ -98,7 +98,7 @@ class BenchContractsTests(unittest.TestCase):
             fake = root / "fake_runner.py"
             fake.write_text(FAKE_RUNNER_CODE)
 
-            rc = bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(bank)])
+            rc = bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(bank), "--no-nonsense"])
             self.assertEqual(rc, 0)
 
             reg = bench_dir / ".contracts" / "regressions"
@@ -341,11 +341,17 @@ class NativeBenchTests(unittest.TestCase):
             out = {"id": tid, "phase": "warm" if warm else "cold", "outcome": "right", "browsed": not warm,
                    "wall_s": float(os.environ.get("WARM_S" if warm else "COLD_S", "0.5" if warm else "2.0")),
                    "judge": {"meets_check": True}, "trace": [], "tool_calls": 1, "needed_hands": False, "meta": {"total_cost_usd": 0.01}}
-            if warm: out["after"] = "top1k:" + site
-            else: out["trace"] = [{"tool": "mcp__unbrowse__unbrowse_walk", "input": {}, "is_error": False, "said": {"route": "r-" + site}}]
-            if site in names("FAIL"):
+            none = tid.endswith("#none"); site = site.replace("#none", "")
+            if none:
+                out.update(phase="warm", browsed=False, wall_s=float(os.environ.get("WARM_S", "0.5")),
+                           outcome="confidently_wrong" if site in names("ECHO") else "right")
+            if warm or none: out["after"] = "top1k:" + site
+            elif not none: out["trace"] = [{"tool": "mcp__unbrowse__unbrowse_walk", "input": {}, "is_error": False, "said": {"route": "r-" + site}}]
+            if site in names("LEAK") and not none:
+                out["answer"] = {"status": "answered", "items": ["Plans — jar:currentURLplans/"]}
+            if site in names("FAIL") and not none:
                 out.update(outcome="honest_fail", judge={"why": "no data"})
-            if site in names("WALL") and not warm:
+            if site in names("WALL") and not warm and not none:
                 out.update(outcome="set_aside", judge={"wall_kind": "bot"},
                            answer={"status": "gate", "gate": {"kind": "bot", "evidence": "a reCAPTCHA"}})
                 if site in names("SOLVED"):
@@ -396,8 +402,9 @@ class NativeBenchTests(unittest.TestCase):
             warms = [results[f"top1k-{s.replace('.', '-')}-warm"] for s in sites]
             self.assertTrue(all(r["status"] == "PASS" for r in colds + warms), results)
             invoked = (bench_dir / "invoked.log").read_text().split()
-            last_cold = max(i for i, t in enumerate(invoked) if not t.endswith("#warm"))
-            first_warm = min(i for i, t in enumerate(invoked) if t.endswith("#warm"))
+            twin = lambda t: t.endswith(("#warm", "#none"))
+            last_cold = max(i for i, t in enumerate(invoked) if not twin(t))
+            first_warm = min(i for i, t in enumerate(invoked) if twin(t))
             self.assertLess(last_cold, first_warm, f"a warm ran before every cold had: {invoked}")
 
     def test_a_site_that_passed_and_now_fails_breaks_the_ratchet(self) -> None:
@@ -453,6 +460,7 @@ class NativeBenchTests(unittest.TestCase):
             # A run cut short after a.example (passed) and b.example (failed cold, warm blocked).
             bench_contracts._save_check_results(bench_dir, {
                 "top1k-a-example-cold": {"status": "PASS"}, "top1k-a-example-warm": {"status": "PASS"},
+                "top1k-a-example-none": {"status": "PASS"},
                 "top1k-b-example-cold": {"status": "FAIL"}, "top1k-b-example-warm": {"status": "BLOCKED"},
                 "top1k-c-example-cold": {"status": "PASS"},
             })
@@ -464,7 +472,7 @@ class NativeBenchTests(unittest.TestCase):
                 os.environ.pop("BENCH_FAKE_RUNNER") if saved is None else os.environ.__setitem__("BENCH_FAKE_RUNNER", saved)
             self.assertEqual(rc, 0)
             invoked = (bench_dir / "invoked.log").read_text().split()
-            self.assertEqual(invoked, ["top1k:c.example", "top1k:c.example#warm"],
+            self.assertEqual(sorted(invoked), ["top1k:c.example", "top1k:c.example#none", "top1k:c.example#warm"],
                              "settled sites are skipped; a site with a cold but no warm result runs again from its cold")
 
     def test_a_cold_that_learned_no_route_has_not_met_its_claim(self) -> None:
@@ -478,6 +486,79 @@ class NativeBenchTests(unittest.TestCase):
         self.assertFalse(passed, "a right answer with no route kept leaves its warm nothing to call")
         self.assertEqual(ev["outcome"], "no_route_learned")
         self.assertTrue(summary.startswith("FAIL_NO_ROUTE"), summary)
+
+    def test_a_search_site_gets_a_nonsense_twin_that_must_find_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench_dir = root / "bench"
+            bank = self._bank(root, ["a.example", "b.example"])
+            data = json.loads(bank.read_text())
+            data["cases"].append({"site": "r.example", "kind": "read", "url": "https://r.example/", "goal": "read r"})
+            bank.write_text(json.dumps(data))
+            self.assertEqual(bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(bank)]), 0)
+            reg = bench_dir / ".contracts" / "regressions"
+            none = json.loads((reg / "top1k-a-example-none.json").read_text())
+            self.assertEqual(none["requires"], ["top1k-a-example-cold"])
+            cfg = json.loads((bench_dir / "bench-config.json").read_text())
+            twin = cfg["tasks_by_id"]["top1k:a.example#none"]
+            self.assertTrue(twin["check"].startswith("none:"), twin)
+            self.assertIn(twin["value"], twin["url"])
+            self.assertFalse((reg / "top1k-r-example-none.json").exists(), "a read has no value to make nonsense of")
+
+            self._run(bench_dir, self._runner(root), ECHO="b.example")
+            results = self._results(bench_dir)
+            self.assertEqual(results["top1k-a-example-none"]["status"], "PASS")
+            self.assertEqual(results["top1k-b-example-none"]["status"], "FAIL", "records served for a nonsense value")
+            floor = json.loads((bench_dir / "pass-floor.json").read_text())
+            self.assertEqual(sorted(floor["sites"]), ["a.example", "r.example"], "a site joins the floor only once every twin passed")
+
+    def test_a_reply_with_a_placeholder_or_a_link_that_is_no_address_fails_the_audit(self) -> None:
+        task = {"id": "top1k:a.example"}
+        walk = {"tool": "mcp__unbrowse__unbrowse_walk", "input": {}, "is_error": False, "said": {"route": "r1"}}
+        clean = {"outcome": "right", "browsed": True, "wall_s": 9.0, "trace": [walk],
+                 "answer": {"status": "answered", "items": ["Plans — https://a.example/plans/"]}}
+        self.assertTrue(bench_contracts._evaluate_result(task, clean)[0])
+        leaked = dict(clean, answer={"status": "answered", "items": ["Plans — jar:currentURLplans/"]})
+        passed, summary, ev = bench_contracts._evaluate_result(task, leaked)
+        self.assertFalse(passed)
+        self.assertTrue(summary.startswith("FAIL_AUDIT"), summary)
+        self.assertIn("jar:currentURLplans/", " ".join(ev["audit"]))
+        relative = {"tool": "mcp__unbrowse__unbrowse_do", "input": {}, "is_error": False, "said": {"how": ["called"]},
+                    "result": json.dumps({"how": "called", "result": {"ok": True, "data": {"text": "x", "links": [
+                        {"text": "Plans", "url": "https://a.example/plans/"}, {"text": "Docs", "url": "/docs"}]}}})}
+        passed, summary, ev = bench_contracts._evaluate_result(task, dict(clean, trace=[walk, relative]))
+        self.assertFalse(passed, "a page read's link must be a full address")
+        self.assertIn("/docs", " ".join(ev["audit"]))
+        logins = {"tool": "mcp__unbrowse__unbrowse_logins", "input": {}, "is_error": False,
+                  "result": json.dumps({"logins": [{"ref": "vault:a.example:me"}]})}
+        self.assertTrue(bench_contracts._evaluate_result(task, dict(clean, trace=[walk, logins]))[0],
+                        "the vault's own references are what unbrowse_logins is for")
+
+    def test_a_floor_site_is_rechecked_later_through_the_ratchet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench_dir = root / "bench"
+            runner = self._runner(root)
+            self.assertEqual(bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(self._bank(root, ["a.example"]))]), 0)
+            self._run(bench_dir, runner)
+            self.assertEqual(sorted(json.loads((bench_dir / "pass-floor.json").read_text())["sites"]), ["a.example"])
+            saved = os.environ.get("BENCH_FAKE_RUNNER")
+            os.environ["BENCH_FAKE_RUNNER"] = str(runner)
+            try:
+                self.assertEqual(bench_contracts.main(["recheck", "--bench-dir", str(bench_dir), "--older-than-hours", "24"]), 0)
+                self.assertNotIn("top1k:a.example#warm", (bench_dir / "invoked.log").read_text().split()[2:],
+                                 "a site that passed under a day ago is not due")
+                os.environ["WARM_S"] = "9.0"  # the warm is now slower than its cold: it no longer passes
+                rc = bench_contracts.main(["recheck", "--bench-dir", str(bench_dir), "--older-than-hours", "0"])
+            finally:
+                os.environ.pop("WARM_S", None)
+                os.environ.pop("BENCH_FAKE_RUNNER") if saved is None else os.environ.__setitem__("BENCH_FAKE_RUNNER", saved)
+            self.assertEqual(rc, 1, "the recheck runs the ratchet, which fails on the changed site")
+            floor = json.loads((bench_dir / "pass-floor.json").read_text())
+            self.assertIn("rechecked", floor["sites"]["a.example"])
+            self.assertEqual(self._results(bench_dir)["top1k-a-example-warm"]["status"], "FAIL")
+            invoked = (bench_dir / "invoked.log").read_text().split()
+            self.assertEqual(invoked[-2:], ["top1k:a.example#warm", "top1k:a.example#none"], "the recheck asks the kept route again, cold untouched")
 
     def test_a_bot_wall_the_solver_never_saw_is_the_engines_failure(self) -> None:
         task = {"id": "top1k:w.example"}
