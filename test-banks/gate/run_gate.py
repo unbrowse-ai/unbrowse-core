@@ -644,6 +644,10 @@ def task_cost(res):
 
 def write_result(res, out):
     res["cost"] = task_cost(res)
+    # The CI run and attempt that wrote the line: its spend is theirs, counted once however many artifacts carry it (a
+    # rerun's attempts, a shard and the file joining the shards, a resume's copy). None outside CI.
+    if os.environ.get("GITHUB_RUN_ID"):
+        res["written_by"] = {"run": os.environ["GITHUB_RUN_ID"], "attempt": os.environ.get("GITHUB_RUN_ATTEMPT") or "1"}
     with LOCK, open(out, "a") as f:
         f.write(json.dumps(res) + "\n")
     print(f"{res['outcome']:18} {res['id']:45} {res['wall_s']:7.1f}s calls={res['tool_calls']} "

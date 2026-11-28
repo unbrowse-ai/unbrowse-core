@@ -1791,5 +1791,32 @@ class TheResumeStep(unittest.TestCase):
         self.assertIn("kept 3 result line(s) from run 222", said)
 
 
+class WhoWroteALine(unittest.TestCase):
+    """Each result line says which CI run and attempt wrote it, so the dashboard counts a line's spend once: a rerun's
+    attempts, a shard and the file joining the shards, and a resume's copied lines are told apart by it."""
+
+    def write(self, env):
+        res = {"id": "top1k:a.com", "outcome": "right", "wall_s": 1.0, "tool_calls": 0, "needed_hands": False,
+               "meta": {"total_cost_usd": 0.1}}
+        old = {k: os.environ.pop(k, None) for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")}
+        os.environ.update(env)
+        try:
+            with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+                out = pathlib.Path(tmp) / "results.jsonl"
+                run_gate.write_result(res, str(out))
+                return json.loads(out.read_text())
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_a_line_written_in_ci_names_its_run_and_attempt(self):
+        self.assertEqual(self.write({"GITHUB_RUN_ID": "500", "GITHUB_RUN_ATTEMPT": "2"})["written_by"], {"run": "500", "attempt": "2"})
+
+    def test_a_line_written_outside_ci_names_none(self):
+        self.assertNotIn("written_by", self.write({}))
+
+
 if __name__ == "__main__":
     unittest.main()
