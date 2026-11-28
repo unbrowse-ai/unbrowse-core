@@ -67,7 +67,11 @@ fn compact_with_named(v: &Value, named: &[String]) -> (Value, Vec<String>) {
                 let (k, x) = out.iter().next().map(|(k, x)| (k.clone(), x.clone())).expect("one key");
                 match x {
                     Value::Object(inner) if inner.len() == 1 && inner.values().all(Value::is_object) => {
-                        cur_named = cur_named.iter().filter_map(|n| under(n, &k).map(String::from)).collect();
+                        // A field naming the stripped object itself names what it held alone, its one member.
+                        let only = inner.keys().next().cloned().expect("one key");
+                        cur_named = cur_named.iter().filter_map(|n| if names(n, &k) { Some(only.clone()) } else { under(n, &k).map(String::from) }).collect();
+                        cur_named.sort();
+                        cur_named.dedup();
                         out = inner;
                     }
                     _ => {
@@ -86,6 +90,11 @@ fn compact_with_named(v: &Value, named: &[String]) -> (Value, Vec<String>) {
         }
         _ => (v.clone(), named.to_vec()),
     }
+}
+
+/// Whether the field path `n` names the member `key` itself, spelt as the answer does or as fields name it.
+fn names(n: &str, key: &str) -> bool {
+    n == key || n == unbrowse_learn::fields::field_key(key)
 }
 
 /// What of the field path `n` lies under the member `key`: the rest after `key.`, whether `n` spells the key as the
@@ -712,6 +721,23 @@ mod fit_tests {
         let (compacted, mapped) = compact_with_named(&raw, &["search().response.results[].name".into()]);
         assert!(compacted["response"]["results"].is_array(), "the cache key is compacted away: {compacted}");
         assert_eq!(mapped, ["response.results[].name"]);
+    }
+
+    /// A field that names the very object compaction strips names what is left in its place: the member that object
+    /// held alone, so the stripped wrapper's requested contents keep their priority.
+    #[test]
+    fn batch_compaction_remaps_a_field_naming_the_stripped_object_itself() {
+        let raw = json!({
+            "payload": { "wrapper": { "response": { "results": [{"name": "Lamp 1"}], "navigation": [{"label": "Home"}] } } },
+            "sidebar": { "links": ["a", "b"] },
+        });
+        let (compacted, mapped) = compact_with_named(&raw, &["payload.wrapper".into(), "sidebar".into()]);
+        assert!(compacted["payload"]["response"]["results"].is_array(), "the wrapper is compacted away: {compacted}");
+        assert_eq!(mapped, ["payload.response", "sidebar"]);
+        // Named as fields name a cache key, at the top of the answer.
+        let raw = json!({ r#"search({"q":"lamp"})"#: { "response": { "results": [{"name": "Lamp 1"}], "navigation": [{"label": "Home"}] } } });
+        let (_, mapped) = compact_with_named(&raw, &["search()".into()]);
+        assert_eq!(mapped, ["response"]);
     }
 
     /// A page of `records` records of about `each` bytes, answered by a route.

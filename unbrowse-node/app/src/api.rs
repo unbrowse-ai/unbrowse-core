@@ -826,15 +826,7 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
 /// is set when the request is dropped before it is answered (the agent hung up); the reply of a tool that names its
 /// outcome names the ask (`ask`); and the ask's reply is written to its log, with what came of it.
 async fn run_as_ask(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Value, counted_as: &str, ask: Arc<asks::Ask>) -> Result<Value, Failed> {
-    let collected = args.get("ask").and_then(Value::as_str).map(str::trim).filter(|id| !id.is_empty());
-    let named = match collected {
-        Some(id) if p.tool == "unbrowse_do" => {
-            ask.keep_page_fields(asks::page_fields_of(&a.name, id));
-            asks::fields_of(&a.name, id)
-        }
-        _ => list_arg(&args, "fields"),
-    };
-    ask.keep_fields(named);
+    ask.keep_fields(list_arg(&args, "fields"));
     let replying = asks::Replying(ask.clone());
     let unanswered = StopsUnlessAnswered(Some(ask.stop.clone()));
     let mut r = asks::within(ask.clone(), run_primitive(p, node, a, args, counted_as)).await;
@@ -842,8 +834,11 @@ async fn run_as_ask(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Va
     if crate::outcome::TOOLS.contains(&p.tool) {
         asks::put(&ask.id, &mut r);
         // The reply an agent is handed is never over the ceiling, however much the reply around its answer says.
+        // Its fields are those of the ask whose work answered (a collect's or a joined call's is another's), read now:
+        // a batch's pages say theirs as each is heard, which may be after this call began.
         if let Ok(v) = &mut r {
-            crate::run::held_to_ceiling(v, ask.fields(), &ask.page_fields());
+            let (named, pages) = asks::fields_answering(&a.name, &ask, v);
+            crate::run::held_to_ceiling(v, &named, &pages);
         }
     }
     ask.replied(asks::outcome_word(&r).as_deref());
