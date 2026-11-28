@@ -59,6 +59,7 @@ import argparse
 import concurrent.futures as cf
 import json
 import os
+import pathlib
 import re
 import secrets
 import signal
@@ -933,6 +934,71 @@ def cmd_again(args):
     return 0
 
 
+SHARD_JOB = re.compile(r"\bshard (\d+) of (\d+)\)")
+SHARD_VERDICT = re.compile(r"\btop1k shard (\d+)/(\d+)")
+
+
+def finished_shards(jobs):
+    """The top1k shards ("i/n") whose job succeeded in one attempt, from that attempt's jobs: a job carried over from an
+    earlier attempt is listed in it with its result, a shard run again with its new one. Only these are joined: a shard
+    whose run in this attempt failed (before or after it uploaded) is not measured by an older attempt's results. A job's
+    name numbers its shard from 1 (gate-bank.yml's place step: "shard {i + 1} of {n}"); "i/n" counts from 0, as the
+    shard's artifact and verdict.md do (matrix.shard.i)."""
+    done = set()
+    for j in jobs:
+        m = SHARD_JOB.search(j.get("name") or "")
+        if m and j.get("conclusion") == "success":
+            done.add((int(m[1]) - 1, int(m[2])))
+    return [f"{i}/{n}" for i, n in sorted(done)]
+
+
+def _api_pages(path):
+    """Every item of a GitHub API list, page by page, with the job's token (GH_TOKEN)."""
+    import urllib.request
+    base = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    items, page = [], 1
+    while True:
+        req = urllib.request.Request(f"{base}/{path}{'&' if '?' in path else '?'}per_page=100&page={page}",
+                                     headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                                              "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            doc = json.load(r)
+        got = doc.get("jobs") or []
+        items += got
+        if len(got) < 100 or len(items) >= (doc.get("total_count") or 0):
+            return items
+        page += 1
+
+
+def cmd_finished_shards(args):
+    jobs = _api_pages(f"repos/{args.repo}/actions/runs/{args.run}/attempts/{args.attempt}/jobs")
+    done = finished_shards(jobs)
+    with open(args.write, "w") as f:
+        f.write("".join(k + "\n" for k in done))
+    print(f"{len(done)} shard(s) finished in attempt {args.attempt}: {' '.join(done) or 'none'}")
+    return 0
+
+
+def cmd_join(args):
+    """Every finished shard's results as one file. A shard's artifact is known by its own verdict.md ("top1k shard i/n"),
+    however it was unpacked (one artifact straight into the folder, several each into a folder of its name)."""
+    with open(args.finished) as f:
+        finished = set(f.read().split())
+    joined, skipped = [], []
+    for res in sorted(pathlib.Path(args.dir).rglob("results.jsonl")) if os.path.isdir(args.dir) else []:
+        verdict = res.with_name("verdict.md")
+        m = SHARD_VERDICT.search(verdict.read_text()) if verdict.exists() else None
+        key = f"{m[1]}/{m[2]}" if m else None
+        (joined if key in finished else skipped).append((key, res))
+    with open(args.out, "w") as out:
+        for _, res in joined:
+            text = res.read_text()
+            out.write(text if not text or text.endswith("\n") else text + "\n")
+    print(f"joined {len(joined)} shard(s); left out {len(skipped)} whose job did not succeed in this attempt"
+          + (f": {' '.join(k or '?' for k, _ in skipped)}" if skipped else ""))
+    return 0 if joined else 1
+
+
 def cmd_keep(args):
     """Start a shard from an earlier run's results (`resume_run`): copy each line, marking it with the run that wrote it
     (`copied_from_run`; a line copied once already keeps its first run). That run paid for it and reports it; the mark is
@@ -1191,6 +1257,15 @@ def main(argv=None):
     tk.add_argument("--write")
     tk.add_argument("--ids")
     tk.add_argument("--slice")
+    fs = sub.add_parser("finished-shards", help="write the top1k shards whose job succeeded in this attempt")
+    fs.add_argument("--repo", required=True)
+    fs.add_argument("--run", required=True)
+    fs.add_argument("--attempt", required=True)
+    fs.add_argument("--write", required=True)
+    jn = sub.add_parser("join", help="every finished shard's results as one file")
+    jn.add_argument("--dir", required=True)
+    jn.add_argument("--finished", required=True, help="finished-shards --write's file")
+    jn.add_argument("--out", required=True)
     kp = sub.add_parser("keep", help="copy an earlier run's results to start from, each line marked with its run")
     kp.add_argument("--from", dest="src", required=True)
     kp.add_argument("--run", required=True, help="the earlier run's id")
@@ -1215,7 +1290,7 @@ def main(argv=None):
         p.add_argument("--build", default="")
     a = ap.parse_args(argv)
     return {"run": cmd_run, "score": cmd_score, "left": cmd_left, "prepare": cmd_prepare, "judges": cmd_judges,
-            "collect": cmd_collect, "tasks": cmd_tasks, "again": cmd_again, "keep": cmd_keep, "browser-verdict": cmd_browser_verdict}[a.cmd](a)
+            "collect": cmd_collect, "tasks": cmd_tasks, "again": cmd_again, "keep": cmd_keep, "finished-shards": cmd_finished_shards, "join": cmd_join, "browser-verdict": cmd_browser_verdict}[a.cmd](a)
 
 
 if __name__ == "__main__":

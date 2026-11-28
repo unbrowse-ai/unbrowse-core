@@ -576,6 +576,8 @@ jobs:
     runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 10
     permissions:
+      # actions: read for this attempt's jobs: which shards finished in it.
+      actions: read
       contents: read
     env:
       SITES: ${{ inputs.sites }}
@@ -594,12 +596,22 @@ jobs:
         with:
           pattern: gate-bank-top1k-${{ steps.tree.outputs.tree }}-*of*
           path: ${{ runner.temp }}/shards
+      # A shard joins only when its job succeeded in this attempt (carried over from an earlier one, or run again). A
+      # rerun shard that failed, before or after it uploaded, leaves its tasks not run: the newest artifact of its name
+      # may be an earlier attempt's, which measured another execution.
+      - name: The shards that finished in this attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I test-banks/gate/run_gate.py finished-shards --repo "$GITHUB_REPOSITORY" --run "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" --write "$RUNNER_TEMP/finished-shards.txt"
       - name: Every shard's score
         run: |
           tree=$(git rev-parse 'HEAD^{tree}')
           out="$RUNNER_TEMP/top1k"
           mkdir -p "$out"
-          find "$RUNNER_TEMP/shards" -name results.jsonl | sort | xargs -r cat > "$out/results.jsonl"
+          python3 -I test-banks/gate/run_gate.py join --dir "$RUNNER_TEMP/shards" --finished "$RUNNER_TEMP/finished-shards.txt" \
+            --out "$out/results.jsonl" || true
           [ -s "$out/results.jsonl" ] || { echo "::error title=Gate bank (top1k) every shard::no shard of tree $tree left results"; exit 1; }
           python3 -I test-banks/gate/run_gate.py score --out "$out/results.jsonl" --bank test-banks/popular-sites/top-1000.json \
             ${SITES:+--first $SITES} --md "$out/score.md" > /dev/null

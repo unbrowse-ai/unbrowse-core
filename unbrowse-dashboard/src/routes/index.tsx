@@ -8,6 +8,7 @@ import { Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Too
 import { isBranch } from "~/lib/api.mjs";
 import { listRuns } from "~/lib/db.mjs";
 import { TOP1K_COUNTS } from "~/lib/record.mjs";
+import { spendSince } from "~/lib/spend.mjs";
 
 const REPO = "https://github.com/unbrowse-ai/unbrowse-core";
 const BRANCHES = ["staging", "main", "all"];
@@ -194,8 +195,8 @@ function Dashboard() {
   const top1k = runs.filter((r) => (r.workflow === "Gate bank" || r.workflow === "Gate 1k") && has("top1k_tasks")(r));
   const cov = of("Coverage", "coverage_pct");
   const costed = runs.filter(has("cost_usd"));
-  const week = Date.now() - 7 * 86400_000;
-  const weekCost = costed.filter((r) => Date.parse(r.finished_at) >= week).reduce((s, r) => s + r.metrics.cost_usd, 0);
+  // Spend on the day it was spent: a rerun today of a run that spent ten days ago adds only today's.
+  const weekCost = spendSince(costed, Date.now());
 
   const bench = (p: "slice" | "full"): Series[] => [
     { key: `${p}_right`, name: "right", color: C.right },
