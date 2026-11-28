@@ -6348,15 +6348,15 @@ fn a_goal_opening_with_a_command_its_read_route_never_says_is_not_answered_by_it
 
 /// A goal that opens with a word and then the thing it acts on (the page's own thing, a piece of its address, or an id)
 /// is a command, a change, whatever a read route's goal says: "refund booking 1042" on the booking's page is never
-/// answered by the route for "get the refund amount and status of the booking", though that goal says "refund". The
-/// same word followed by what is read of the thing ("refund status", "the refund amount") is a read the route answers.
+/// answered by the route for "get the refund amount and the refund status of the booking", though that goal says
+/// "refund". The route's own phrases ("refund status", "the refund amount") are reads the route answers.
 #[test]
 fn a_command_on_the_pages_thing_is_a_change_whatever_the_read_routes_goal_says() {
     let _old = crate::learn::own_asks::as_the_old_node();
     let booking: &'static str = r#"{"booking":{"id":1042,"amount":"$120.00","refund":{"amount":"$0.00","status":"none"}}}"#;
     let (home, rt, node, a, port) = node_and_site("command-on-the-thing", vec![(200, booking)]);
     let site = format!("http://127.0.0.1:{port}");
-    store::save_route(&a_read_of_the_page(&site, "refund", "get the refund amount and status of the booking", "/bookings/1042", "/api/bookings/1042")).unwrap();
+    store::save_route(&a_read_of_the_page(&site, "refund", "get the refund amount and the refund status of the booking", "/bookings/1042", "/api/bookings/1042")).unwrap();
     let ask = |goal: &str| {
         let body = DoBody { goal: goal.into(), url: format!("{site}/bookings/1042"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
         let (node, a) = (node.clone(), a.clone());
@@ -6400,7 +6400,7 @@ fn a_word_naming_the_pages_thing_is_not_a_field_two_goals_share() {
 }
 
 /// A route found by its page, not its words, hands back the fields of the goal asked, not those of the goal it was
-/// learned for: "lamp price and color" answered by the route for "get the lamp color and name", whose saved defaults
+/// learned for: "get the lamp price and color" answered by the route for "get the lamp color and name", whose saved defaults
 /// are the name and the color, comes back with the price its answer was taken for, though the answer is long enough to
 /// be cut to defaults.
 #[test]
@@ -6415,11 +6415,178 @@ fn a_goal_read_in_other_words_gets_back_the_fields_it_asks_for() {
     route.fields = vec!["lamp.name".into(), "lamp.color".into()];
     route.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
     store::save_route(&route).unwrap();
-    let body = DoBody { goal: "lamp price and color".into(), url: format!("{site}/item/42"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let body = DoBody { goal: "get the lamp price and color".into(), url: format!("{site}/item/42"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
     assert_eq!((r["how"].as_str(), r["route"]["id"].as_str()), (Some("called"), Some("lamp")), "{r}");
     assert_eq!(r["result"]["data"]["lamp"]["price"], "$49.00", "the price the answer was taken for: {r}");
     assert_eq!(r["result"]["data"]["lamp"]["color"], "brass", "{r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An ask of the page at `page` on `site`, its browser off, as `unbrowse_do` sends it.
+fn ask_the_page(rt: &tokio::runtime::Runtime, node: &Arc<Node>, a: &Agent, goal: &str, url: String) -> Result<Value, (StatusCode, String)> {
+    let body = DoBody { goal: goal.into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let (node, a) = (node.clone(), a.clone());
+    rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") })
+}
+
+/// A route reads when every call it makes reads, by its recorded request (`ledger::writes`), whatever its label; and a
+/// goal reads with such a route in other words only by its read verb or by saying the route's own phrases. The matrix:
+/// a GET and a POST to a search read; a route that posts on its way to its GET, and a POST that refunds, do not, though
+/// all four say "get the booking amount". A command ("refund booking 1042", "Refund the booking amount") or a change
+/// ("buy the booking amount") is read by none of them.
+#[test]
+fn a_route_reads_by_its_calls_and_a_goal_reads_with_it_only_in_its_own_phrases() {
+    let site = "http://127.0.0.1:9";
+    let step = |method: &str, path: &str| json!({ "exchange": 0, "method": method, "status": 200, "url": format!("{site}{path}"), "needs_browser": false, "fields": [] });
+    let route = |id: &str, steps: Vec<Value>| -> store::Route {
+        store::relabeled(&serde_json::from_value(json!({
+            "id": id, "site": "127.0.0.1", "what": "get the booking amount", "method": "GET", "path": "/api/b", "root": format!("{site}/bookings/1042"),
+            "inputs": [], "steps": steps.len(), "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": steps }
+        }))
+        .unwrap())
+    };
+    let routes = vec![
+        route("get", vec![step("GET", "/api/bookings/1042")]),
+        route("search", vec![step("POST", "/api/search")]),
+        route("posts-first", vec![step("POST", "/api/bookings/1042/hold"), step("GET", "/api/bookings/1042")]),
+        route("posts", vec![step("POST", "/api/bookings/1042/refund")]),
+    ];
+    let page = format!("{site}/bookings/1042");
+    let reads = ["get", "search"];
+    for (goal, read) in [
+        ("get the booking amount", true),
+        ("show the booking amount", true),
+        ("booking amount", true),
+        ("Refund the booking amount", false),
+        ("refund booking 1042", false),
+        ("refund my booking", false),
+        ("buy the booking amount", false),
+    ] {
+        let found: Vec<&str> = goal::page_routes(&routes, goal, &page).into_iter().map(|r| r.id.as_str()).collect();
+        let want: Vec<&str> = if read { reads.to_vec() } else { Vec::new() };
+        assert_eq!(found, want, "{goal}");
+    }
+}
+
+/// A route found by its page, not its words, is held to the links its answer carries in markup, read as its reply reads
+/// them: "show links" answered by the route for "list the links" with a JSON field of anchors is answered.
+#[test]
+fn a_reworded_read_holds_the_links_its_answers_markup_carries() {
+    let _old = crate::learn::own_asks::as_the_old_node();
+    let cards = (1..=8).map(|id| format!("<li><a href=\"/articles/{id}\">Article {id} {}</a></li>", "related reading ".repeat(20))).collect::<String>();
+    let body: &'static str = Box::leak(json!({ "results": format!("<ul>{cards}</ul>") }).to_string().into_boxed_str());
+    let (home, rt, node, a, port) = node_and_site("reworded-markup-links", vec![(200, body)]);
+    let site = format!("http://127.0.0.1:{port}");
+    store::save_route(&a_read_of_the_page(&site, "links", "list the links", "/articles", "/api/articles")).unwrap();
+    let r = ask_the_page(&rt, &node, &a, "show links", format!("{site}/articles")).unwrap_or_else(|f| panic!("the links are in the answer's markup: {f:?}"));
+    assert_eq!((r["how"].as_str(), r["route"]["id"].as_str()), (Some("called"), Some("links")), "{r}");
+    assert!(r["result"]["data"].to_string().contains("/articles/8"), "{r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The answer check and the reply read links the same way: "read links" answered by the route for "get links", whose
+/// answer holds its links only as anchors in a `searchResults` HTML string, is answered, and the reply hands them back.
+#[test]
+fn a_reworded_link_read_is_judged_on_the_links_its_reply_reads_from_markup() {
+    let _old = crate::learn::own_asks::as_the_old_node();
+    let cards = (1..=5).map(|id| format!("<li><a href='/articles/{id}'>Article {id} {}</a></li>", "further reading ".repeat(40))).collect::<String>();
+    let body: &'static str = Box::leak(json!({ "searchResults": format!("<ol>{cards}</ol>"), "total": 5 }).to_string().into_boxed_str());
+    let (home, rt, node, a, port) = node_and_site("reworded-search-links", vec![(200, body)]);
+    let site = format!("http://127.0.0.1:{port}");
+    store::save_route(&a_read_of_the_page(&site, "links", "get links", "/articles", "/api/search-results")).unwrap();
+    let r = ask_the_page(&rt, &node, &a, "read links", format!("{site}/articles")).unwrap_or_else(|f| panic!("the links are in the answer's markup: {f:?}"));
+    assert_eq!((r["how"].as_str(), r["route"]["id"].as_str()), (Some("called"), Some("links")), "{r}");
+    assert!(r["result"]["data"].to_string().contains("/articles/5"), "the reply hands the links back: {r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Every saved read that may answer is tried in turn: the first, which needs a value the ask doesn't give (a zip code),
+/// gives way to the next, which needs none, for a goal that names no read verb ("lamp price and color").
+#[test]
+fn a_saved_read_that_lacks_a_value_gives_way_to_the_next_saved_read() {
+    let _old = crate::learn::own_asks::as_the_old_node();
+    let lamp: &'static str = r#"{"lamp":{"name":"Desk lamp","price":"$49.00","color":"brass"}}"#;
+    let (home, rt, node, a, port) = node_and_site("lacks-a-value-next", vec![(200, lamp)]);
+    let site = format!("http://127.0.0.1:{port}");
+    let mut zip = a_read_of_the_page(&site, "by-zip", "get the lamp price and color for a zip code", "/item/42", "/api/lamp");
+    zip.learned_at = 2;
+    zip.inputs = serde_json::from_value(json!([{ "name": "zip", "secret": false }])).unwrap();
+    zip.graph.steps[0] = serde_json::from_value(json!({ "exchange": 0, "method": "GET", "status": 200, "url": format!("{site}/api/lamp?zip={{zip}}"), "needs_browser": false,
+        "fields": [{ "loc": { "in": "query", "key": "zip" }, "class": "input", "name": "zip", "secret": false }] })).unwrap();
+    store::save_route(&zip).unwrap();
+    store::save_route(&a_read_of_the_page(&site, "plain", "get the lamp price and color and name", "/item/42", "/api/item/42")).unwrap();
+    let r = ask_the_page(&rt, &node, &a, "lamp price and color", format!("{site}/item/42")).unwrap_or_else(|f| panic!("the second saved read answers: {f:?}"));
+    assert_eq!((r["how"].as_str(), r["route"]["id"].as_str()), (Some("called"), Some("plain")), "{r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Every saved read that may answer is tried in turn: the first, whose answer lacks a field the goal asks (the price),
+/// gives way to the next, whose answer holds them all.
+#[test]
+fn a_saved_read_whose_answer_lacks_a_field_gives_way_to_the_next() {
+    let _old = crate::learn::own_asks::as_the_old_node();
+    let without: &'static str = r#"{"lamp":{"name":"Desk lamp","color":"brass","availability":"in stock"}}"#;
+    let with: &'static str = r#"{"lamp":{"name":"Desk lamp","price":"$49.00","color":"brass"}}"#;
+    let (home, rt, node, a, port) = node_and_site("lacks-a-field-next", vec![(200, without), (200, with)]);
+    let site = format!("http://127.0.0.1:{port}");
+    let mut more = a_read_of_the_page(&site, "more", "get the lamp price and color and availability", "/item/42", "/api/item/42/stock");
+    more.learned_at = 2;
+    store::save_route(&more).unwrap();
+    store::save_route(&a_read_of_the_page(&site, "price", "get the lamp price and color", "/item/42", "/api/item/42")).unwrap();
+    let r = ask_the_page(&rt, &node, &a, "lamp price and color", format!("{site}/item/42")).unwrap_or_else(|f| panic!("the second saved read answers: {f:?}"));
+    assert_eq!((r["how"].as_str(), r["route"]["id"].as_str()), (Some("called"), Some("price")), "{r}");
+    assert_eq!(r["result"]["data"]["lamp"]["price"], "$49.00", "{r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A field the page's address also says is still the field two goals ask: on `/products/honey-price`, "get current
+/// price" is answered by the route for "read honey price"; the slug names the product, and the price is what both ask.
+#[test]
+fn a_field_the_pages_slug_also_says_is_still_the_field_two_goals_share() {
+    let _old = crate::learn::own_asks::as_the_old_node();
+    let (home, rt, node, a, port) = node_and_site("slug-field", vec![(200, r#"{"price":"$5"}"#)]);
+    let site = format!("http://127.0.0.1:{port}");
+    store::save_route(&a_read_of_the_page(&site, "honey", "read honey price", "/products/honey-price", "/api/products/honey-price")).unwrap();
+    let r = ask_the_page(&rt, &node, &a, "get current price", format!("{site}/products/honey-price")).unwrap_or_else(|f| panic!("both goals ask the price: {f:?}"));
+    assert_eq!((r["how"].as_str(), r["route"]["id"].as_str()), (Some("called"), Some("honey")), "{r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A word two goals share that says which (a modifier, "current") is not the field they ask: "current rating" and "get
+/// current rating" are not answered by the route for "get current price", whose answer holds `currentPrice` and no
+/// rating. "current price" is.
+#[test]
+fn a_modifier_two_goals_share_is_not_the_field_they_ask() {
+    let _old = crate::learn::own_asks::as_the_old_node();
+    let (home, rt, node, a, port) = node_and_site("shared-modifier", vec![(200, r#"{"currentPrice":49}"#)]);
+    let site = format!("http://127.0.0.1:{port}");
+    store::save_route(&a_read_of_the_page(&site, "price", "get current price", "/item/42", "/api/item/42")).unwrap();
+    let price = ask_the_page(&rt, &node, &a, "current price", format!("{site}/item/42")).unwrap();
+    assert_eq!(price["how"].as_str(), Some("called"), "{price}");
+    for goal in ["current rating", "get current rating"] {
+        let r = ask_the_page(&rt, &node, &a, goal, format!("{site}/item/42"));
+        assert!(r.as_ref().ok().is_none_or(|r| r["how"] != "called"), "{goal}: a price is not a rating: {r:?}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A command on a thing whose name the page's address spells with a hyphen ("Refund gift-card" on
+/// `/account/gift-card`) is never read by the read route for "read gift card refund status": it doesn't say that
+/// route's phrase. The route's phrase itself ("gift card refund status") is read.
+#[test]
+fn a_command_on_a_hyphenated_thing_is_never_read_by_a_read_route() {
+    let _old = crate::learn::own_asks::as_the_old_node();
+    let (home, rt, node, a, port) = node_and_site("hyphenated-command", vec![(200, r#"{"giftCard":{"balance":"$20.00","refund":{"status":"none"}}}"#)]);
+    let site = format!("http://127.0.0.1:{port}");
+    store::save_route(&a_read_of_the_page(&site, "status", "read gift card refund status", "/account/gift-card", "/api/account/gift-card")).unwrap();
+    for goal in ["Refund gift-card", "refund the gift-card"] {
+        let r = ask_the_page(&rt, &node, &a, goal, format!("{site}/account/gift-card"));
+        assert!(r.as_ref().ok().is_none_or(|r| r["route"]["id"] != "status"), "{goal}: the read route never refunds: {r:?}");
+    }
+    let read = ask_the_page(&rt, &node, &a, "gift card refund status", format!("{site}/account/gift-card")).unwrap();
+    assert_eq!(read["how"].as_str(), Some("called"), "{read}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
