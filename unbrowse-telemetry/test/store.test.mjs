@@ -4,11 +4,23 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-import { handle, KEEP_DAYS } from "../src/index.js";
+import { handle as handleAt, KEEP_DAYS } from "../src/index.js";
 import { client, migrate, namedQueries } from "../src/sql.js";
 import { cloudflareSqlite, fakeStore, sqlExec } from "./d1.mjs";
 
 const QUERIES = readFileSync(new URL("../queries.sql", import.meta.url), "utf8");
+
+// PR #1002 review, round 4: a fixture placed by the wall clock failed between 01:00 and 01:59 UTC. Every request here
+// runs at one fixed clock (a Wednesday, 12:30 UTC) unless it names another, and the questions read the worker's clock,
+// never SQLite's. The tests that read time (`clocked`) run again at 00:30, 01:30 and 23:30 UTC, over a day's and a
+// week's edge, at the end of this file.
+let NOW_MS = Date.UTC(2026, 10, 25, 12, 30);
+const handle = (request, env, now = NOW_MS, ...rest) => handleAt(request, env, now, ...rest);
+const CLOCKED = [];
+const clocked = (name, fn) => {
+  CLOCKED.push([name, fn]);
+  test(name, fn);
+};
 const TOKEN = "an-admin-token-of-length";
 const GATE = "f".repeat(32);
 const ID = "0123456789abcdef0123456789abcdef";
@@ -68,7 +80,7 @@ test("queries.sql names its questions, and every one runs on the schema", async 
   }
 });
 
-test("the counts leave the gate's own events out, and the gate question counts only them", async () => {
+clocked("the counts leave the gate's own events out, and the gate question counts only them", async () => {
   const { env } = store();
   await handle(post([event(), event({ install_id: GATE })]), env);
   const installs = await (await handle(get("installs"), env)).json();
@@ -77,7 +89,7 @@ test("the counts leave the gate's own events out, and the gate question counts o
   assert.equal(gate.rows[0].events, 1);
 });
 
-test("the funnel counts each install once, at its furthest step, and leaves the gate out", async () => {
+clocked("the funnel counts each install once, at its furthest step, and leaves the gate out", async () => {
   const { env } = store();
   const a = "a".repeat(32), b = "b".repeat(32), c = "c".repeat(32);
   await handle(post([
@@ -168,9 +180,9 @@ async function postAt(env, timed) {
   }
 }
 
-test("funnel_by_from splits the funnel by each install's first tag, and an install that sent none is direct", async () => {
+clocked("funnel_by_from splits the funnel by each install's first tag, and an install that sent none is direct", async () => {
   const { env } = store();
-  const t0 = Math.floor(Date.now() / 1000 / D) * D - 2 * D;
+  const t0 = Math.floor(NOW_MS / 1000 / D) * D - 2 * D;
   const [a, b, c, d] = ["a", "b", "c", "d"].map((x) => x.repeat(32));
   await postAt(env, [
     ...at(a, t0, [[0, { ...START, from: "hn-e" }], [1, { tool: "unbrowse_do" }], [2, { ...START, from: "reddit" }]]),
@@ -188,9 +200,9 @@ test("funnel_by_from splits the funnel by each install's first tag, and an insta
   assert.equal(new Set(rows.map((r) => r.week)).size, 1);
 });
 
-test("arms counts a first good call within 7 days per one-letter arm, and settles only installs 7 days old", async () => {
+clocked("arms counts a first good call within 7 days per one-letter arm, and settles only installs 7 days old", async () => {
   const { env } = store();
-  const now = Math.floor(Date.now() / 1000 / H) * H;
+  const now = Math.floor(NOW_MS / 1000 / H) * H;
   const old = now - 10 * D, fresh = now - 1 * D;
   const ids = "01234567".split("").map((x) => x.repeat(32));
   await postAt(env, [
@@ -214,9 +226,9 @@ test("arms counts a first good call within 7 days per one-letter arm, and settle
   ]);
 });
 
-test("install answers one install's first seen, tag, first call, first good call and last seen, by its id", async () => {
+clocked("install answers one install's first seen, tag, first call, first good call and last seen, by its id", async () => {
   const { env } = store();
-  const t0 = Math.floor(Date.now() / 1000 / H) * H - 3 * D;
+  const t0 = Math.floor(NOW_MS / 1000 / H) * H - 3 * D;
   const [a, b] = ["a", "b"].map((x) => x.repeat(32));
   await postAt(env, [
     ...at(a, t0, [
@@ -266,7 +278,7 @@ test("install binds its id only after the id's shape is checked, and asks nothin
 const ours = (body, method = "POST", token = TOKEN) =>
   new Request("https://t/v1/ours", { method, headers: { "content-type": "application/json", ...(token === null ? {} : { authorization: `Bearer ${token}` }) }, body: JSON.stringify(body) });
 
-test("the funnel and the counts leave our own installs out, and `ours` says how many and why", async () => {
+clocked("the funnel and the counts leave our own installs out, and `ours` says how many and why", async () => {
   const { env } = store();
   const person = "a".repeat(32), source = "b".repeat(32), tagged = "c".repeat(32), listed = "d".repeat(32), tester = "e".repeat(32);
   assert.equal((await handle(ours({ kind: "install", value: listed, why: "Lewis's Mac" }), env)).status, 204);
@@ -335,10 +347,10 @@ test("a prerelease build the site never offered is ours, an offered one stays a 
 
 const WEEK = 7 * D;
 /** The Monday (UTC) that starts the week `weeksAgo` weeks before this one, in Unix seconds. */
-const monday = (weeksAgo) => { const d = Math.floor(Date.now() / 1000 / D); return (d - ((d + 3) % 7)) * D - weeksAgo * WEEK; };
+const monday = (weeksAgo) => { const d = Math.floor(NOW_MS / 1000 / D); return (d - ((d + 3) % 7)) * D - weeksAgo * WEEK; };
 const rowsOf = async (env, name) => (await (await handle(get(name), env)).json()).rows;
 
-test("days and weeks split every count into real and ours, and add up to the events", async () => {
+clocked("days and weeks split every count into real and ours, and add up to the events", async () => {
   const { env } = store();
   const w = monday(1), [a, b] = ["a", "b"].map((x) => x.repeat(32));
   await postAt(env, [
@@ -355,7 +367,7 @@ test("days and weeks split every count into real and ours, and add up to the eve
     "day one: new, two calls and no good one; day two: its first good call");
 });
 
-test("cohorts count who called again in the 1st, 2nd and 4th week after the week they were first seen", async () => {
+clocked("cohorts count who called again in the 1st, 2nd and 4th week after the week they were first seen", async () => {
   const { env } = store();
   const w = monday(6), ids = ["a", "b", "c"].map((x) => x.repeat(32));
   await postAt(env, [
@@ -368,7 +380,7 @@ test("cohorts count who called again in the 1st, 2nd and 4th week after the week
     "a start with no call is not coming back, and nor is a first call ever (the second install's, on day 15)");
 });
 
-test("releases give each version's installs, calls, ok calls and call times, and release_errors what broke, real and ours", async () => {
+clocked("releases give each version's installs, calls, ok calls and call times, and release_errors what broke, real and ours", async () => {
   const { env } = store();
   const [a, b] = ["a", "b"].map((x) => x.repeat(32));
   await handle(post([
@@ -385,7 +397,7 @@ test("releases give each version's installs, calls, ok calls and call times, and
   assert.deepEqual(errs, ["13.0.0 real error 1", "13.1.0 real site 1"], "no class: the outcome stands in");
 });
 
-test("tool_weeks, error_weeks and arm_weeks count by week, real and ours", async () => {
+clocked("tool_weeks, error_weeks and arm_weeks count by week, real and ours", async () => {
   const { env } = store();
   const w = monday(2), [a, b, c] = ["a", "b", "c"].map((x) => x.repeat(32));
   await postAt(env, [
@@ -405,9 +417,9 @@ test("tool_weeks, error_weeks and arm_weeks count by week, real and ours", async
   ], "an internal tag is no arm");
 });
 
-test("period counts the last 7, 30 or 90 days against the days before, real and ours, and takes no other range", async () => {
+clocked("period counts the last 7, 30 or 90 days against the days before, real and ours, and takes no other range", async () => {
   const { env } = store();
-  const now = Math.floor(Date.now() / 1000 / H) * H, [a, b, c] = ["a", "b", "c"].map((x) => x.repeat(32));
+  const now = Math.floor(NOW_MS / 1000 / H) * H, [a, b, c] = ["a", "b", "c"].map((x) => x.repeat(32));
   await postAt(env, [
     ...at(a, now - 10 * D, [[0, START], [1, { tool: "unbrowse_do" }], [24 * 8, { tool: "unbrowse_search" }]]),
     ...at(b, now - 2 * D, [[0, START], [1, { tool: "unbrowse_search", outcome: "error", error_class: "unavailable" }]]),
@@ -434,7 +446,7 @@ test("the store starts on Cloudflare's SQLite: schema.sql and every named questi
 
 // PR #1002 review: `GROUP BY error_class` named the events column, not the COALESCE that stood in for it, so every
 // call with no class fell into one NULL bucket whatever its outcome.
-test("a call with no error class is counted under its own outcome: failed and error never share a row", async () => {
+clocked("a call with no error class is counted under its own outcome: failed and error never share a row", async () => {
   const { env } = store();
   const w = monday(1), a = "a".repeat(32);
   await postAt(env, at(a, w, [[1, { outcome: "failed" }], [2, { outcome: "error" }], [3, { outcome: "error" }], [4, { outcome: "failed", error_class: "site" }]]));
@@ -465,7 +477,7 @@ test("an offered version an admin removed stays removed when the store starts ag
 
 // PR #1002 review: a release branch publishes X.Y.P-rc.N to npm's public `next` tag and to canary
 // (.github/scripts/release-version.sh), so anyone can install one; only staging builds and device tests are ours.
-test("a public release candidate is a person's install, and its later stable calls count too", async () => {
+clocked("a public release candidate is a person's install, and its later stable calls count too", async () => {
   const { env } = store();
   const [rc, staging, device] = ["a", "b", "c"].map((x) => x.repeat(32));
   await handle(post([
@@ -484,7 +496,7 @@ test("a public release candidate is a person's install, and its later stable cal
 
 // PR #1002 review, round 2: week_1, week_2 and week_4 counted any call in that week, so an install whose first call
 // ever fell in week 2 was counted as coming back in week 2. Again means it had called before that week.
-test("cohorts count a call in week N as coming back only when the install had called before week N", async () => {
+clocked("cohorts count a call in week N as coming back only when the install had called before week N", async () => {
   const { env } = store();
   const w = monday(6), [back, late, first1] = ["a", "b", "c"].map((x) => x.repeat(32));
   await postAt(env, [
@@ -515,12 +527,12 @@ test("the later word on a version wins: offering one that was marked ours makes 
 
 // PR #1002 review, round 2: the current period's events had no upper bound, but its new installs and first good calls
 // had `< now`, so an install whose first hour was the hour `now` falls on (the first second of an hour) was active and
-// calling but not new. SQLite's clock can't be pinned here, so the event sits in the hour after `now`: the same bound.
-test("period counts an install as new and first good in the period its first hour falls in, by the rule that places its events", async () => {
+// calling but not new. The clock is pinned (round 4), so the question is asked at that first second exactly.
+clocked("period counts an install as new and first good in the period its first hour falls in, by the rule that places its events", async () => {
   const { env } = store();
-  const next = (Math.floor(Date.now() / 1000 / H) + 1) * H, a = "a".repeat(32);
-  await postAt(env, at(a, next, [[0, { tool: "unbrowse_do" }]]));
-  const rows = (await (await handle(get("period?days=7"), env)).json()).rows;
+  const top = Math.floor(NOW_MS / 1000 / H) * H, a = "a".repeat(32);
+  await postAt(env, at(a, top, [[0, { tool: "unbrowse_do" }]]));
+  const rows = (await (await handle(get("period?days=7"), env, top * 1000)).json()).rows;
   const by = Object.fromEntries(rows.map(({ period, who, ...n }) => [`${period}|${who}`, n]));
   assert.deepEqual(by["current|real"], { active: 1, new_installs: 1, calling: 1, first_good: 1, calls: 1, ok_calls: 1 });
 });
@@ -529,10 +541,10 @@ test("period counts an install as new and first good in the period its first hou
 // the whole install ours, so a person who tried staging and went back to stable vanished from every real count.
 // Real or ours is decided per event, by that event's version, unless the install itself is ours (the gate, the
 // install list, an internal source tag): then all of it is.
-test("real or ours is decided per event by its version: a person who tried a staging build still counts on stable", async () => {
+clocked("real or ours is decided per event by its version: a person who tried a staging build still counts on stable", async () => {
   const { env } = store();
   const x = "a".repeat(32), tagged = "b".repeat(32);
-  const t0 = Math.floor(Date.now() / 1000 / H) * H - 5 * H;
+  const t0 = Math.floor(NOW_MS / 1000 / H) * H - 5 * H;
   const STAGING = "13.23.0-staging.4", STABLE = "13.22.0";
   await postAt(env, [
     ...at(x, t0, [[0, { ...START, version: STAGING, from: "hn-e" }], [1, { version: STAGING }],
@@ -540,7 +552,13 @@ test("real or ours is decided per event by its version: a person who tried a sta
     ...at(tagged, t0, [[0, { ...START, version: STABLE, from: "internal" }], [1, { version: STABLE }]]),
   ]);
   const sum = (rows, k) => rows.reduce((n, r) => n + r[k], 0);
-  assert.equal(sum(await rowsOf(env, "installs"), "installs"), 1, "installs");
+  // A bucketed question gives one row per day or week and side: the fixture may cross midnight or a Monday (it does at
+  // 00:30 and 01:30), so counts that add up are summed per side, and a distinct count is read per row, never keyed by
+  // side alone (PR #1002 review, round 4: one day's row overwrote the other's).
+  const sumBy = (rows, k) => rows.reduce((m, r) => ({ ...m, [r.who]: (m[r.who] ?? 0) + r[k] }), {});
+  const maxBy = (rows, k) => rows.reduce((m, r) => ({ ...m, [r.who]: Math.max(m[r.who] ?? 0, r[k]) }), {});
+  const installs = await rowsOf(env, "installs");
+  assert.ok(installs.length >= 1 && installs.every((r) => r.installs === 1), "installs: the one person each day it was active");
   assert.equal(sum(await rowsOf(env, "calls"), "calls"), 2, "calls: the stable two");
   assert.equal(sum(await rowsOf(env, "breaks"), "calls"), 1, "breaks");
   assert.equal(sum(await rowsOf(env, "times"), "total"), 2, "times");
@@ -548,18 +566,17 @@ test("real or ours is decided per event by its version: a person who tried a sta
   assert.deepEqual((await rowsOf(env, "funnel")).map(({ week, ...c }) => c), [{ installs: 1, called: 1, good_call: 1, good_call_7d: 1, back_after_7d: 0 }], "funnel");
   assert.deepEqual((await rowsOf(env, "funnel_by_from")).map((r) => [r.from_tag, r.installs]), [["hn-e", 1]], "funnel_by_from");
   assert.deepEqual((await rowsOf(env, "arms")).map((r) => [r.arm, r.installs]), [["e", 1]], "arms");
-  const by = (rows, k) => Object.fromEntries(rows.map((r) => [r.who, r[k]]));
-  assert.deepEqual(by(await rowsOf(env, "weeks"), "calls"), { real: 2, ours: 2 }, "weeks: x's staging call and tagged's call are ours");
-  assert.deepEqual(by(await rowsOf(env, "weeks"), "active"), { real: 1, ours: 2 });
-  assert.deepEqual(by((await rowsOf(env, "days")).filter((r) => r.who === "real"), "calls"), { real: 2 }, "days");
+  assert.deepEqual(sumBy(await rowsOf(env, "weeks"), "calls"), { real: 2, ours: 2 }, "weeks: x's staging call and tagged's call are ours");
+  assert.deepEqual(maxBy(await rowsOf(env, "weeks"), "active"), { real: 1, ours: 2 });
+  assert.deepEqual(sumBy((await rowsOf(env, "days")).filter((r) => r.who === "real"), "calls"), { real: 2 }, "days");
   const rel = Object.fromEntries((await rowsOf(env, "releases")).map((r) => [`${r.version}|${r.who}`, [r.installs, r.calls]]));
   assert.deepEqual(rel, { [`${STABLE}|real`]: [1, 2], [`${STABLE}|ours`]: [1, 1], [`${STAGING}|ours`]: [1, 1] }, "releases");
   assert.deepEqual((await rowsOf(env, "release_errors")).map((r) => `${r.version} ${r.who} ${r.error_class}`), [`${STABLE} real site`]);
-  assert.deepEqual(by(await rowsOf(env, "tool_weeks"), "calls"), { real: 2, ours: 2 }, "tool_weeks");
-  assert.deepEqual(by(await rowsOf(env, "error_weeks"), "calls"), { real: 1 }, "error_weeks");
-  assert.deepEqual((await rowsOf(env, "arm_weeks")).map((r) => [r.who, r.arm, r.installs]), [["ours", "e", 1], ["real", "e", 1]],
+  assert.deepEqual(sumBy(await rowsOf(env, "tool_weeks"), "calls"), { real: 2, ours: 2 }, "tool_weeks");
+  assert.deepEqual(sumBy(await rowsOf(env, "error_weeks"), "calls"), { real: 1 }, "error_weeks");
+  assert.deepEqual((await rowsOf(env, "arm_weeks")).map((r) => [r.who, r.arm, r.installs]).sort(), [["ours", "e", 1], ["real", "e", 1]],
     "arm_weeks: tagged is no arm; x's staging start counts on our side, its stable start on the person's");
-  assert.deepEqual(by(await rowsOf(env, "cohorts"), "installs"), { real: 1, ours: 2 }, "cohorts");
+  assert.deepEqual(sumBy(await rowsOf(env, "cohorts"), "installs"), { real: 1, ours: 2 }, "cohorts");
   const period = Object.fromEntries((await (await handle(get("period?days=7"), env)).json()).rows.filter((r) => r.period === "current").map((r) => [r.who, [r.active, r.calls]]));
   assert.deepEqual(period, { real: [1, 2], ours: [2, 2] }, "period");
   assert.deepEqual(Object.fromEntries((await rowsOf(env, "ours")).map((r) => [r.why, [r.installs, r.calls]])), { "internal tag": [1, 1], "test build": [1, 1] }, "ours: by reason, per event");
@@ -568,25 +585,35 @@ test("real or ours is decided per event by its version: a person who tried a sta
 // PR #1002 review, round 3: days and weeks dropped events before `now - 189 days`, mid-bucket, but placed first good
 // calls and new installs in the whole bucket, so the oldest bucket could show a first good call and no call. Every
 // windowed question starts its window at the start of a whole bucket, the same one for every count in it.
-test("at the window's edge every count in the oldest bucket agrees: whole days and weeks, calls, first good calls and new installs alike", async () => {
+clocked("at the window's edge every count in the oldest bucket agrees: whole days and weeks, calls, first good calls and new installs alike", async () => {
   const { env } = store();
-  const now = Math.floor(Date.now() / 1000);
+  const now = Math.floor(NOW_MS / 1000);
   const dayOf = (t) => Math.floor(t / D) * D, weekOf = (t) => { const d = Math.floor(t / D); return (d - ((d + 3) % 7)) * D; };
   const edgeDay = dayOf(now - 189 * D), edgeWeek = weekOf(now - 189 * D), edge30 = dayOf(now - 30 * D);
   const [d, w, c] = ["a", "b", "c"].map((x) => x.repeat(32));
-  await postAt(env, [
+  const timed = [
     ...at(d, edgeDay, [[0, { tool: "unbrowse_do" }], [23, START]]),
     ...at(w, edgeWeek, [[0, { ...START, from: "hn-e" }], [1, { tool: "unbrowse_do" }], [2, { tool: "unbrowse_do", outcome: "failed", error_class: "site" }], [24 * 7 - 1, START]]),
     ...at(c, edge30, [[0, { tool: "unbrowse_do" }]]),
-  ].sort((a, b) => a[0] - b[0]));
+  ].sort((a, b) => a[0] - b[0]);
+  await postAt(env, timed);
+  // What a whole bucket [from, from + span) holds, counted from the fixture itself, so it holds at any clock.
+  const whole = (from, span) => {
+    const inside = timed.filter(([t]) => t >= from && t < from + span), ids = (f) => new Set(inside.filter(f).map(([, e]) => e.install_id)).size;
+    const firstOf = (id, f) => timed.find(([t, e]) => e.install_id === id && f(e))?.[0];
+    const call = (e) => e.event === "tool_call", good = (e) => call(e) && e.outcome === "ok";
+    const placed = (f) => ids(([, e]) => { const t = firstOf(e.install_id, f); return t >= from && t < from + span; });
+    return { active: ids(() => true), new_installs: placed(() => true), calling: ids(([, e]) => call(e)), first_good: placed(good),
+      calls: inside.filter(([, e]) => call(e)).length, ok_calls: inside.filter(([, e]) => good(e)).length };
+  };
   const iso = (t) => new Date(t * 1000).toISOString().slice(0, 10);
   const pick = ({ active, new_installs, calling, first_good, calls, ok_calls }) => ({ active, new_installs, calling, first_good, calls, ok_calls });
-  const sameDay = edgeDay === edgeWeek;
   const days = (await rowsOf(env, "days")).find((r) => r.day === iso(edgeDay) && r.who === "real");
-  assert.deepEqual(days && pick(days), sameDay ? { active: 2, new_installs: 2, calling: 2, first_good: 2, calls: 3, ok_calls: 2 }
-    : { active: 1, new_installs: 1, calling: 1, first_good: 1, calls: 1, ok_calls: 1 }, "days: the oldest day is whole");
+  assert.deepEqual(days && pick(days), whole(edgeDay, D), "days: the oldest day is whole");
+  assert.ok(days.calling >= days.first_good && days.calls >= days.first_good, "days: no first good call without its call");
   const weeks = (await rowsOf(env, "weeks")).find((r) => r.week === iso(edgeWeek) && r.who === "real");
-  assert.deepEqual(weeks && pick(weeks), { active: 2, new_installs: 2, calling: 2, first_good: 2, calls: 3, ok_calls: 2 }, "weeks: the oldest week is whole");
+  assert.deepEqual(weeks && pick(weeks), whole(edgeWeek, 7 * D), "weeks: the oldest week is whole");
+  assert.deepEqual(pick(weeks), { active: 2, new_installs: 2, calling: 2, first_good: 2, calls: 3, ok_calls: 2 }, "weeks: d and w both");
   const tools = (await rowsOf(env, "tool_weeks")).find((r) => r.week === iso(edgeWeek));
   assert.deepEqual(tools && [tools.calls, tools.ok_calls], [3, 2], "tool_weeks");
   const errs = (await rowsOf(env, "error_weeks")).find((r) => r.week === iso(edgeWeek));
@@ -597,4 +624,71 @@ test("at the window's edge every count in the oldest bucket agrees: whole days a
   assert.deepEqual(cohort && [cohort.installs, cohort.called, cohort.good_call_7d], [2, 2, 2], "cohorts");
   const calls = (await rowsOf(env, "calls")).filter((r) => r.day === iso(edge30));
   assert.equal(calls.reduce((n, r) => n + r.calls, 0), 1, "calls: the oldest of its 30 days is whole");
+});
+
+// PR #1002 review, round 4: funnel_by_from and arms read an install's first source tag after keeping only its real
+// events, so an install whose `hn-e` start ran a staging build and whose stable calls came with no start of their own
+// was `direct` and in no arm. What an install is (its source tag and arm, the list, the gate, a source build) is read
+// once over all of its events, in the view, before any event is split real or ours by its version.
+clocked("an install's source tag and arm are read over all its events: a tag sent on a staging start still attributes its stable calls", async () => {
+  const { env } = store();
+  const x = "a".repeat(32), t0 = Math.floor(NOW_MS / 1000 / H) * H - 5 * H;
+  await postAt(env, at(x, t0, [[0, { ...START, version: "13.23.0-staging.4", from: "hn-e" }], [1, { version: "13.22.0" }]]));
+  assert.deepEqual((await rowsOf(env, "funnel_by_from")).map((r) => [r.from_tag, r.installs, r.good_call]), [["hn-e", 1, 1]], "funnel_by_from");
+  assert.deepEqual((await rowsOf(env, "arms")).map((r) => [r.arm, r.installs, r.good_call_7d]), [["e", 1, 1]], "arms");
+  assert.deepEqual((await rowsOf(env, "arm_weeks")).map((r) => [r.who, r.arm, r.installs]), [["ours", "e", 1], ["real", "e", 1]], "arm_weeks");
+  assert.equal((await (await handle(install(x), env)).json()).rows[0].from_tag, "hn-e", "install");
+});
+
+// PR #1002 review, round 4, and UNB-303 (docs/REQUIREMENTS.md): a source build (0.x) is a node built from a checkout,
+// so all of that install is ours, as the install list, an internal tag and the gate are, whatever version it sends next.
+clocked("an install that ever ran a source build is ours whole: its stable calls stay out of every real count", async () => {
+  const { env } = store();
+  const dev = "a".repeat(32), person = "b".repeat(32), t0 = Math.floor(NOW_MS / 1000 / H) * H - 3 * H;
+  await postAt(env, [
+    ...at(dev, t0, [[0, { version: "0.1.0" }], [1, { version: "13.22.0" }], [2, { version: "13.22.0", outcome: "failed", error_class: "site" }]]),
+    ...at(person, t0, [[1, { version: "13.22.0" }]]),
+  ].sort((a, b) => a[0] - b[0]));
+  const sum = (rows, k) => rows.reduce((n, r) => n + r[k], 0);
+  assert.equal(sum(await rowsOf(env, "installs"), "installs"), 1, "installs: the person alone");
+  assert.equal(sum(await rowsOf(env, "calls"), "calls"), 1, "calls");
+  assert.equal(sum(await rowsOf(env, "breaks"), "calls"), 0, "breaks");
+  const rel = Object.fromEntries((await rowsOf(env, "releases")).map((r) => [`${r.version}|${r.who}`, r.calls]));
+  assert.deepEqual(rel, { "13.22.0|real": 1, "13.22.0|ours": 2, "0.1.0|ours": 1 });
+  assert.deepEqual((await rowsOf(env, "ours")).map((r) => [r.why, r.installs, r.calls]), [["source build", 1, 3]]);
+});
+
+// PR #1002 review, round 4: the questions read the clock the worker is asked at, bound as a value, so a test can pin it
+// and a deployed worker answers by its own clock. A question that read SQLite's 'now' could not be pinned.
+test("no question reads SQLite's own clock: every question that reads the time is asked at the worker's", () => {
+  const q = namedQueries(QUERIES);
+  for (const [name, sql] of Object.entries(q)) assert.ok(!/'now'/.test(sql), `${name} reads SQLite's 'now'`);
+});
+
+test("the time-sensitive questions answer alike at 00:30, 01:30 and 23:30 UTC, over a day's and a week's edge", async () => {
+  const saved = NOW_MS;
+  try {
+    // Monday 23 November 2026 at 00:30 and 01:30 (a fixture a few hours back crosses the day and the week), and
+    // Sunday 29 November at 23:30 (the last hour of a week).
+    for (const clock of [Date.UTC(2026, 10, 23, 0, 30), Date.UTC(2026, 10, 23, 1, 30), Date.UTC(2026, 10, 29, 23, 30)]) {
+      NOW_MS = clock;
+      for (const [name, fn] of CLOCKED) {
+        try {
+          await fn();
+        } catch (e) {
+          e.message = `at ${new Date(clock).toISOString()}, ${name}: ${e.message}`;
+          throw e;
+        }
+      }
+    }
+  } finally {
+    NOW_MS = saved;
+  }
+});
+
+test("every question reads the view `labelled`, never the events table, and takes an install's tag and arm from it", () => {
+  for (const [name, sql] of Object.entries(namedQueries(QUERIES))) {
+    assert.ok(!/\b(FROM|JOIN)\s+events\b/i.test(sql), `${name} reads the events table`);
+    assert.ok(!/\bfrom_tag\b/.test(sql.replace(/AS from_tag/g, "")), `${name} reads from_tag itself`);
+  }
 });

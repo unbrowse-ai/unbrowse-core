@@ -53,6 +53,16 @@ export function migrate(exec) {
     or one off its shape, is refused before the store is asked. */
 export const PARAMS = { install: [["id", /^[0-9a-f]{32}$/]], period: [["days", /^(7|30|90)$/]] };
 
+/** A question in queries.sql that reads the time starts with this: its first value is the clock it is asked at. */
+export const CLOCK = "WITH clock AS (SELECT CAST(? AS INTEGER) AS now)";
+
+/** The values to bind for `sql` asked at `now` (milliseconds): the worker's clock, in Unix seconds, first when the
+    question reads the time, then `values`. So every question answers by the worker's clock, never SQLite's own, and
+    the same question asked at the same clock gives the same answer (PR #1002 review: tests pin it). */
+export function clocked(sql, now, values) {
+  return sql.startsWith(CLOCK) ? [Math.floor(now / 1000), ...values] : values;
+}
+
 /** The values to bind for question `name` from `search` (a URLSearchParams), or { error } when one is missing or off
     its shape. A question that takes none binds none, whatever the query string says. */
 export function bindings(name, search) {
