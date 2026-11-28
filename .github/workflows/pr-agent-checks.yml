@@ -51,13 +51,43 @@ env:
   AGENT_AUTH: chatgpt
 
 jobs:
+  scope:
+    name: What this change reaches (agent checks)
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      qa: ${{ steps.scope.outputs.qa }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          sparse-checkout: .github/scripts/ci-scope.py
+          sparse-checkout-cone-mode: false
+      - id: scope
+        run: |
+          complete=true
+          : > changed.txt
+          if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            git diff --name-only --no-renames HEAD^1 HEAD > changed.txt || complete=false
+          else
+            complete=false
+          fi
+          python3 -I .github/scripts/ci-scope.py --event pull_request --complete "$complete" --qa < changed.txt 2> why.txt >> "$GITHUB_OUTPUT"
+          cat why.txt
+          { echo "### What this change reaches"; sed 's/^/- /' why.txt; } >> "$GITHUB_STEP_SUMMARY"
+
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
   # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
   # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
   place:
     name: Where the agent jobs run
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    needs: scope
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 5
     permissions:
       actions: read
@@ -91,7 +121,7 @@ jobs:
   security:
     name: Workflow security test
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 10
     permissions:
       contents: read
@@ -103,7 +133,8 @@ jobs:
 
   build:
     name: Build the node once
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    needs: scope
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 45
     permissions:
@@ -182,8 +213,8 @@ jobs:
   # In qa.yml's shards (test_merge_shards.py holds the two to the same rows).
   qa:
     name: Claude QA (${{ matrix.shard }})
-    needs: [place, security, build]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    needs: [scope, place, security, build]
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
     environment: pr-agent-checks
     strategy:
       fail-fast: false
@@ -260,7 +291,8 @@ jobs:
           mkdir -p "$kit/bin" qa-work
           cp unbrowse-node/target/debug/unbrowse-node unbrowse-node/target/debug/unb "$kit/bin/"
           cp unbrowse-node/window/zig-out/bin/unbrowse-window "$kit/bin/" 2>/dev/null || echo "::warning::the window didn't build: checks 25 to 27 are blocked"
-          cp .github/qa/qa_tools.py "$kit/"
+          cp .github/qa/qa_tools.py .github/qa/owner_watch.py "$kit/"
+          cp -R unbrowse-sdk/python/src/unbrowse "$kit/"
           cp -R .github/qa/fixtures "$kit/fixtures"
           jq --arg py "$(command -v python3)" --arg kit "$kit" --arg ws "$GITHUB_WORKSPACE" --arg home "$UNBROWSE_HOME" \
             --arg chrome "$QA_CHROME" --arg npm "$RUNNER_TEMP/npm/global/package/dist/cli.js" --arg display "${DISPLAY:-}" \
@@ -407,8 +439,8 @@ jobs:
 
   skills:
     name: Skill triggers
-    needs: [place, security]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    needs: [scope, place, security]
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
     environment: pr-agent-checks
     runs-on: ${{ fromJSON(needs.place.outputs.skills) }}
     timeout-minutes: 25
@@ -511,8 +543,8 @@ jobs:
   # own: a red slice is read site by site, with the same task on staging, before it is called this change's.
   slice:
     name: Gate bank (slice)
-    needs: [place, security, build]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    needs: [scope, place, security, build]
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
     environment: pr-agent-checks
     runs-on: ${{ fromJSON(needs.place.outputs.slice) }}
     timeout-minutes: 60
@@ -665,9 +697,9 @@ jobs:
   # qa.yml's report job: holds no secret, only reads what the agent left and pictures each check.
   report:
     name: QA report
-    needs: qa
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (always())
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    needs: [scope, qa]
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (always() && needs.qa.result != 'skipped')
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 15
     permissions:
       contents: read
@@ -735,10 +767,10 @@ jobs:
   # ready pull request from a branch of this repository. It holds no secret and no permission.
   verdict:
     name: PR agent checks
-    needs: [place, security, build, qa, skills, slice, report]
+    needs: [scope, place, security, build, qa, skills, slice, report]
     if: always()
     # It runs for a fork's pull request too (to be red), so it runs on a hosted machine, never one of Lewis's (UNB-166).
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 5
     permissions: {}
     steps:
@@ -746,9 +778,14 @@ jobs:
         env:
           DRAFT: ${{ github.event.pull_request.draft }}
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          QA_SCOPE: ${{ needs.scope.outputs.qa }}
           RESULTS: ${{ toJSON(needs) }}
         run: |
           if [ "$DRAFT" != false ]; then echo "::error::A draft: the agent checks run when it is marked ready for review"; exit 1; fi
           if [ "$SAME_REPO" != true ]; then echo "::error::From a fork: the agent checks run only on a branch of this repository; push its commits to one"; exit 1; fi
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$RESULTS" | jq -e 'length == 7 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
+          if [ "$QA_SCOPE" = false ]; then
+            echo "$RESULTS" | jq -e 'length == 8 and .scope.result == "success" and .security.result == "success" and (to_entries | all(.value.result == "success" or .value.result == "skipped"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
+          else
+            echo "$RESULTS" | jq -e 'length == 8 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
+          fi
