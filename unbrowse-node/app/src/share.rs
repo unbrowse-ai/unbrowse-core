@@ -514,12 +514,16 @@ pub fn listed_today(r: &store::Route) -> bool {
 }
 
 /// Why the node's own route would not be listed today, if it wouldn't: it fails the check every new listing crosses
-/// (`recipe::of_route`), or a body this node lists for it, any version it still holds, is one its callers would refuse
-/// ([`hands_on`]). The route compiled today is not the body already listed: a part a new body leaves out because a
-/// rule now refuses it (a sign-in, `setups::shared`) is still in the old one, which is what callers are served.
+/// (`recipe::of_route`), or the body it serves now (`listing::bodies_served_now`: its current entry's, else its latest
+/// version's), where this node holds it, is one its callers would refuse ([`hands_on`]). The route compiled today is
+/// not the body already listed: a part a new body leaves out because a rule now refuses it (a sign-in,
+/// `setups::shared`) is still in the old one, which is what callers are served. A version the route has superseded is
+/// judged by itself, never for the route: it is served and handed on no more ([`held`], [`hands_on`]), and never holds a
+/// corrected version back or brings its withdrawal.
 pub fn stands_today(r: &store::Route) -> Result<(), String> {
     recipe::of_route(r)?;
-    for content_id in listing::bodies_listed_for(&r.id) {
+    let entry = r.listing.as_ref().map(|l| l.entry_id.as_str()).unwrap_or_default();
+    for content_id in listing::bodies_served_now(&r.id, entry) {
         if recipe::load_body(&content_id).is_some() {
             hands_on(&content_id).map_err(|e| format!("the body it lists is one its callers would refuse: {e}"))?;
         }
@@ -563,6 +567,11 @@ pub async fn stop_serving_own(node: &Node, route_id: &str) {
 /// by its content id, and each entry is paid for as itself.
 fn held(chain: &chain::Chain, content_id: &str) -> Vec<(FixedBytes<32>, String, Whose)> {
     let mut out: Vec<(FixedBytes<32>, String, Whose)> = Vec::new();
+    // A body its callers would refuse is served under no entry, whoever's (`hands_on`): one listed or kept before a
+    // rule was added, a version superseded since among them.
+    if recipe::load_body(content_id).is_some() && hands_on(content_id).is_err() {
+        return out;
+    }
     let routes = store::load_routes();
     for k in listing::load_book(chain).listings.into_iter().filter(|k| k.listing.content_id == content_id && serves_own(&k.listing.route_id, &routes)) {
         let entry = k.listing.entry();
@@ -1918,25 +1927,45 @@ mod tests {
         fields.push(("_method".into(), Some("PUT".into())));
         last.body = Some(serde_json::to_string(&Body::Form { fields }).unwrap());
         last.fields.push(recipe::RecipeField { loc: unbrowse_learn::Loc::Form("_method".into()), from: recipe::Source::Constant { value: "PUT".into(), seen_in: None } });
-        let listed_with = |sign_in: &recipe::Recipe| {
-            let body = recipe::canonical(&recipe::Recipe { sign_in: Some(Box::new(sign_in.clone())), ..today.clone() });
-            let content_id = recipe::save_body(&body).unwrap();
-            let listing: listing::SignedListing = serde_json::from_value(serde_json::json!({
-                "route_id": "own", "site": site, "content_id": content_id, "agent_id": "7", "version": 1, "supersedes": null,
-                "terms": { "description": "the shop's items", "response": null, "price": listing::Price::default() }, "sig": ""
-            }))
-            .unwrap();
-            listing::keep_book(&n.chain, &listing::Book { listings: vec![listing::Kept { listing, leaf: FixedBytes::ZERO, root: None }], roots: vec![] });
-            (body, content_id)
+        // The route's versions as the book keeps them, one body each, the last the route's current entry
+        // (`store::Listing::entry_id`, what `list_route` sets and `delist_route` withdraws).
+        let listed_with = |versions: &[&recipe::Recipe]| -> (store::Route, Vec<(Vec<u8>, String)>) {
+            let bodies: Vec<(Vec<u8>, String)> = versions
+                .iter()
+                .map(|sign_in| {
+                    let body = recipe::canonical(&recipe::Recipe { sign_in: Some(Box::new((*sign_in).clone())), ..today.clone() });
+                    let content_id = recipe::save_body(&body).unwrap();
+                    (body, content_id)
+                })
+                .collect();
+            let kept = bodies
+                .iter()
+                .enumerate()
+                .map(|(i, (_, content_id))| {
+                    let listing: listing::SignedListing = serde_json::from_value(serde_json::json!({
+                        "route_id": "own", "site": site, "content_id": content_id, "agent_id": "7", "version": i + 1,
+                        "supersedes": i.checked_sub(1).map(|j| bodies[j].1.clone()),
+                        "terms": { "description": "the shop's items", "response": null, "price": listing::Price::default() }, "sig": ""
+                    }))
+                    .unwrap();
+                    listing::Kept { listing, leaf: FixedBytes::ZERO, root: None }
+                })
+                .collect();
+            listing::keep_book(&n.chain, &listing::Book { listings: kept, roots: vec![] });
+            let current = format!("{:#x}", chain::content_entry_id(&bodies.last().unwrap().1));
+            let r = store::update_route("own", |r| r.listing.as_mut().unwrap().entry_id = current).unwrap().unwrap();
+            (r, bodies)
         };
         // A body its callers run stands, and is served.
-        let (body, ok) = listed_with(&clean);
+        let (route, bodies) = listed_with(&[&clean]);
+        let (body, ok) = bodies[0].clone();
         recipe::recheck(&body, &ok, Egress::Foreign).expect("a caller runs it");
         assert!(listed_today(&route) && !held(&n.chain, &ok).is_empty());
         assert_eq!(hands_on(&ok).unwrap(), body, "and its bytes go out");
         assert!(crate::autolist::no_longer_listed(&[route.clone()]).is_empty());
         // One its callers refuse does not, whatever the route compiles to today.
-        let (body, refused) = listed_with(&overrides);
+        let (route, bodies) = listed_with(&[&overrides]);
+        let (body, refused) = bodies[0].clone();
         let e = recipe::recheck(&body, &refused, Egress::Foreign).unwrap_err().to_string();
         assert!(e.contains("overrides the request method"), "{e}");
         assert!(recipe::of_route(&route).is_ok(), "the route itself still lists");
@@ -1947,6 +1976,14 @@ mod tests {
         let due = crate::autolist::no_longer_listed(&[route.clone()]);
         assert_eq!(due.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["own"], "its withdrawal is due");
         assert!(due[0].1.contains("overrides the request method"), "and says why: {}", due[0].1);
+        // Corrected by a new version, the listing stands on the body it serves now: the refused one it supersedes is
+        // served and handed on no more, and never holds the corrected one back or brings its withdrawal.
+        let (route, bodies) = listed_with(&[&overrides, &clean]);
+        let (old, now) = (bodies[0].1.clone(), bodies[1].1.clone());
+        assert!(listed_today(&route), "the corrected version stands");
+        assert!(crate::autolist::no_longer_listed(&[route.clone()]).is_empty(), "and nothing withdraws it");
+        assert!(!held(&n.chain, &now).is_empty(), "the corrected body is served");
+        assert!(held(&n.chain, &old).is_empty() && hands_on(&old).is_err(), "the superseded refused body is not");
     }
 
     /// Bodies are kept one store per home, and books one per deployment: a body listed on a chain this node has moved off

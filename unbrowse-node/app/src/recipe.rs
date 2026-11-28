@@ -237,14 +237,46 @@ fn is_upload(body: &Option<String>) -> bool {
         .is_some_and(|b| matches!(b, Body::Upload { .. }))
 }
 
-/// A field that changes the method after the ledger has read it: `x-http-method-override`, `x-method-override`,
-/// `_method`. A body that sets one is a write presented as a read.
-fn method_override(loc: &Loc) -> bool {
-    match loc {
-        Loc::Header(h) => h.eq_ignore_ascii_case("x-http-method-override") || h.eq_ignore_ascii_case("x-method-override"),
-        Loc::Query(k) | Loc::Form(k) => k.eq_ignore_ascii_case("_method") || k.eq_ignore_ascii_case("method_override"),
-        _ => false,
+/// Every place step `n` of a served body names of its method, read as the one request it sends
+/// (`unbrowse_learn::ledger::hides_its_method`), not as the fields it declares: its method, and the recipe's for its
+/// target; the query keys of its address template, of the recipe's endpoint for its target, and of any whole address
+/// the body fixes (`Loc::Url`); each field it declares, by place (a header, a query or form key, a JSON body's
+/// top-level member, a multipart part); and its body template's keys (a form's fields, a JSON object's top-level
+/// members, a multipart's parts). A whole address an earlier answer hands over at call time is read off the request
+/// as it goes out (`replay`), where it is known.
+fn said_by_step(r: &Recipe, n: usize, s: &RecipeStep) -> Vec<unbrowse_learn::ledger::Said> {
+    use unbrowse_learn::ledger::Said;
+    let target = n + 1 == r.steps.len();
+    let mut said = vec![Said::Method(s.method.clone())];
+    let mut addresses = vec![s.url.clone()];
+    if target {
+        said.push(Said::Method(r.method.clone()));
+        addresses.push(r.endpoint.clone());
     }
+    // A JSON pointer's top-level member, unescaped: `/_method` is `_method`, a deeper one is the site's own.
+    let member = |pointer: &str| pointer.strip_prefix('/').filter(|p| !p.contains('/')).map(|p| p.replace("~1", "/").replace("~0", "~"));
+    for f in &s.fields {
+        match (&f.loc, &f.from) {
+            (Loc::Header(h), _) => said.push(Said::Header(h.clone())),
+            (Loc::Query(k) | Loc::Form(k), _) => said.push(Said::Param(k.clone())),
+            (Loc::Json(p), _) => said.extend(member(p).map(Said::Param)),
+            (Loc::Part(name, p), _) if p.is_empty() => said.push(Said::Param(name.clone())),
+            (Loc::Url, Source::Constant { value, .. }) => addresses.push(value.clone()),
+            _ => {}
+        }
+    }
+    for a in &addresses {
+        if let Ok(u) = url::Url::parse(&a.replace('{', "%7B").replace('}', "%7D")) {
+            said.extend(u.query_pairs().map(|(k, _)| Said::Param(k.into_owned())));
+        }
+    }
+    match s.body.as_deref().and_then(|t| serde_json::from_str::<Body>(t).ok()) {
+        Some(Body::Form { fields }) => said.extend(fields.into_iter().map(|(k, _)| Said::Param(k))),
+        Some(Body::Json { template: Value::Object(m), .. }) => said.extend(m.keys().cloned().map(Said::Param)),
+        Some(Body::Multipart { parts, .. }) => said.extend(parts.into_iter().map(|p| Said::Param(p.name))),
+        _ => {}
+    }
+    said
 }
 
 /// The account a value names, when it is the caller's rather than the route's: an identifier under a key that names a
@@ -1113,6 +1145,13 @@ pub fn check_foreign(r: &Recipe) -> Result<(), String> {
 /// [`check_foreign`], with the detector's reading of each fixed value off when `detect` is false: only for the devnet
 /// drive's forced listing, as [`compile_with`] has it.
 fn check_foreign_with(r: &Recipe, detect: bool) -> Result<(), String> {
+    // A method the ledger cannot see is a write disguised as a read (U3): read first, off every place the step's
+    // request names one, so no other check speaks for it.
+    for (n, s) in r.steps.iter().enumerate() {
+        if let Some(why) = unbrowse_learn::ledger::hides_its_method(&said_by_step(r, n, s)) {
+            return Err(refuse(format!("step {} overrides the request method ({why})", n + 1)));
+        }
+    }
     check(r)?;
     if let Some(s) = &r.sign_in {
         sign_in_admitted(s, &r.site)?;
@@ -1136,8 +1175,6 @@ fn check_foreign_with(r: &Recipe, detect: bool) -> Result<(), String> {
             let at = format!("step {} {}", n + 1, f.loc);
             match (&f.loc, &f.from) {
                 (Loc::Header(h), _) if connection_field(h) => return Err(refuse(format!("{at} sets a connection or cookie header itself"))),
-                // A method the ledger cannot see is a write disguised as a read (U3).
-                (loc, _) if method_override(loc) => return Err(refuse(format!("{at} overrides the request method"))),
                 (Loc::Header(h), _) if says_where_it_comes_from(h) => return Err(refuse(format!("{at} says itself which page the request comes from"))),
                 (Loc::Cookie(_), Source::Constant { .. } | Source::Param { .. } | Source::Response { .. } | Source::Recipe { .. } | Source::Fresh { .. } | Source::CookieIn { .. }) => return Err(refuse(format!("{at} is a cookie the body fills itself"))),
                 // The owner's session goes only where a browser sends it: a cookie in the cookie header, a token in a
@@ -1818,6 +1855,69 @@ mod tests {
             r.steps[0].fields.push(RecipeField { loc: loc.clone(), from: Source::Constant { value: "DELETE".into(), seen_in: None } });
             let e = check_foreign(&r).unwrap_err();
             assert!(e.contains("overrides the request method"), "{loc}: {e}");
+        }
+    }
+
+    /// Every place a served body can name a method is read as one request: the method itself, a header, the address's
+    /// query (the step's template, the endpoint, a whole address the body fixes), a declared field, and its body template
+    /// (a form's fields, a JSON's top-level keys, a multipart's parts). Each place that takes the request for another
+    /// method than it is sent with is refused; a key that only looks alike (`method`, a JSON-RPC call's member) is not.
+    #[test]
+    fn a_foreign_body_never_hides_its_method_in_any_place() {
+        let base = of_route(&route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]))).unwrap();
+        check_foreign(&base).expect("the base is admitted");
+        let field = |loc: Loc, value: &'static str| move |r: &mut Recipe| r.steps[0].fields.push(RecipeField { loc: loc.clone(), from: Source::Constant { value: value.into(), seen_in: None } });
+        let body = |b: Body| move |r: &mut Recipe| r.steps[0].body = Some(serde_json::to_string(&b).unwrap());
+        let url = |u: &'static str| move |r: &mut Recipe| r.steps[0].url = u.into();
+        let json = |v: Value| Body::Json { template: v, types: Default::default() };
+        type Change = Box<dyn Fn(&mut Recipe)>;
+        let hidden: Vec<(&str, Change)> = vec![
+            ("the step's address template", Box::new(url("https://shop.example/api/a?_method=DELETE"))),
+            ("an address template's other casing", Box::new(url("https://shop.example/api/a?q={query:q}&_METHOD=put"))),
+            ("an override header named in the query", Box::new(url("https://shop.example/api/a?X-HTTP-Method-Override=DELETE"))),
+            ("the endpoint", Box::new(|r: &mut Recipe| r.endpoint = "https://shop.example/api/a?_method=DELETE".into())),
+            ("a whole address the body fixes", Box::new(field(Loc::Url, "https://shop.example/api/a?_method=DELETE"))),
+            ("x-http-method-override", Box::new(field(Loc::Header("X-HTTP-Method-Override".into()), "DELETE"))),
+            ("x-http-method", Box::new(field(Loc::Header("X-HTTP-Method".into()), "DELETE"))),
+            ("x-method-override", Box::new(field(Loc::Header("x-method-override".into()), "DELETE"))),
+            ("an underscored header", Box::new(field(Loc::Header("X_HTTP_METHOD_OVERRIDE".into()), "DELETE"))),
+            ("a query field", Box::new(field(Loc::Query("_method".into()), "DELETE"))),
+            ("method_override", Box::new(field(Loc::Query("method_override".into()), "DELETE"))),
+            ("a form field", Box::new(field(Loc::Form("_method".into()), "DELETE"))),
+            ("a JSON field", Box::new(field(Loc::Json("/_method".into()), "DELETE"))),
+            ("a multipart part", Box::new(field(Loc::Part("_method".into(), String::new()), "DELETE"))),
+            ("a form template", Box::new(body(Body::Form { fields: vec![("_method".into(), Some("DELETE".into()))] }))),
+            ("a JSON template", Box::new(body(json(serde_json::json!({ "_method": "DELETE" }))))),
+            ("a multipart template", Box::new(body(Body::Multipart { boundary: "b".into(), parts: vec![unbrowse_learn::graph::PartTemplate { name: "_method".into(), filename: None, content_type: None, text: Some("DELETE".into()), json: None, types: Default::default() }] }))),
+            ("a lower-case method", Box::new(|r: &mut Recipe| { r.steps[0].method = "get".into(); r.method = "get".into(); })),
+            ("a method with a header after it", Box::new(|r: &mut Recipe| { r.steps[0].method = "GET\r\nX-HTTP-Method-Override: DELETE".into(); r.method = r.steps[0].method.clone(); })),
+            ("no method", Box::new(|r: &mut Recipe| { r.steps[0].method = String::new(); r.method = String::new(); })),
+        ];
+        let slipped: Vec<String> = hidden
+            .iter()
+            .filter_map(|(place, change)| {
+                let mut r = base.clone();
+                change(&mut r);
+                match check_foreign(&r) {
+                    Err(e) if e.contains("overrides the request method") => None,
+                    Err(e) => Some(format!("{place} (refused for another reason: {e})")),
+                    Ok(()) => Some(format!("{place} (admitted)")),
+                }
+            })
+            .collect();
+        assert!(slipped.is_empty(), "places that hide the method and get past the check:\n{}", slipped.join("\n"));
+        // Keys that only look alike are a site's own: an API's `method` parameter, a JSON-RPC call's `method` member.
+        let alike: Vec<(&str, Change)> = vec![
+            ("an API's method parameter", Box::new(url("https://shop.example/api/a?method=items.search"))),
+            ("a JSON-RPC member", Box::new(body(json(serde_json::json!({ "jsonrpc": "2.0", "method": "items.search" }))))),
+            ("a nested key", Box::new(body(json(serde_json::json!({ "filter": { "_method": "x" } }))))),
+        ];
+        for (place, change) in &alike {
+            let mut r = base.clone();
+            change(&mut r);
+            if let Err(e) = check_foreign(&r) {
+                assert!(!e.contains("overrides the request method"), "{place}: {e}");
+            }
         }
     }
 

@@ -489,6 +489,7 @@ pub fn replay_reseeded(
             }
             let body = request_body(root, step, &values)?.map(String::into_bytes);
             let req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
+            sent_as_it_says(root, step, &req)?;
             fetch.reseed(&req)?;
             replay(graph, inputs, fetch)
         }
@@ -905,6 +906,7 @@ fn run(
             Ok(Made::Upload(base)) => {
                 let Some(Body::Upload { input, protocol, .. }) = &step.body else { unreachable!("an upload's request is an upload step's") };
                 let raw = inputs.get(input).ok_or_else(|| ReplayError::MissingInput(input.clone()))?;
+                sent_as_it_says(n, step, &base)?;
                 let ex = upload(n, step, &base, input, raw, protocol, fetch, ledger)?;
                 steps.push((base.url.to_string(), ex.status));
                 rungs.push(if fetch.browser_made(step.exchange) { Rung::Browser } else { Rung::Walk });
@@ -986,6 +988,7 @@ fn run(
             }
         }
         // A request the call's rule refuses is never made: it fails the call before it counts as sent.
+        sent_as_it_says(n, step, &req)?;
         // The page the route carries is the first step's own answer. Its markup is what the route's page-derived
         // values read and what a signing bridge boots; re-fetching it buys nothing and can meet a wall the walk never
         // did. It is fetched live only when a later step reads its live headers, it set a cookie, or it is the target.
@@ -1018,6 +1021,7 @@ fn run(
                 let ex = match resigned(step, &req, &ex, reading.now).filter(|_| !crate::ledger::writes(step)) {
                     Some(again) => {
                         eprintln!("   [replay] step {} {} handed over the token its signature is over: signed again and sent once more", n, req.url.path());
+                        sent_as_it_says(n, step, &again)?;
                         fetch.allows(&again)?;
                         req = again;
                         fetch.fetch(&req)?
@@ -1327,6 +1331,25 @@ fn upload(
             return Ok(ex);
         }
     }
+}
+
+/// Refuses the request of a step of a route this node didn't learn, as it stands about to go out, read off the request
+/// itself whichever builder made it and wherever its address came from (a whole address an earlier answer handed over,
+/// a page's signing): one that takes itself for another method than it is sent with (`ledger::hides_its_method`), or
+/// one that carries a body with content (`ledger::has_content`) where the rule of writes reads the step as a read. What
+/// the ledger counts as a read is then sent as one. The node's own step is what its own walk saw, and is never asked.
+/// `n` is the step's number, from 1.
+fn sent_as_it_says(n: usize, step: &Step, req: &Request) -> Result<(), ReplayError> {
+    if !step.foreign {
+        return Ok(());
+    }
+    if let Some(why) = crate::ledger::hides_its_method(&crate::ledger::said_by_request(&req.method, &req.url, &req.headers, req.body.as_deref())) {
+        return Err(ReplayError::Refused(format!("step {n} overrides the request method ({why}): a route this node didn't learn is sent only as the method it says")));
+    }
+    if !crate::ledger::writes(step) && req.body.as_deref().is_some_and(crate::ledger::has_content) {
+        return Err(ReplayError::Refused(format!("step {n} would send a body on a request the rule of writes reads as a read: a route this node didn't learn is sent only as what it says")));
+    }
+    Ok(())
 }
 
 /// Where a step of a route this node didn't learn wraps a value an earlier answer gave in text of its own that can
@@ -2432,6 +2455,65 @@ mod tests {
             crate::trace::Trace { exchanges: vec![page.clone(), api("px_aaa_111111")], inputs: vec![] },
             crate::trace::Trace { exchanges: vec![page, api("px_bbb_222222")], inputs: vec![] },
         ]
+    }
+
+    /// What a foreign step says of its method is read off the request as it is built, not off the fields it declares:
+    /// an address an earlier answer hands over whole (`Loc::Url`) may carry `_method` in its query, and a request that
+    /// takes itself for another method than it is sent with never goes out. Nor does a body on a request the write rule
+    /// reads as a read. The node's own step, which its own walk saw the page send, is sent as it was walked.
+    #[test]
+    fn a_foreign_request_never_goes_out_naming_another_method() {
+        struct Hands(&'static str, RefCell<Vec<Request>>);
+        impl Fetch for Hands {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.1.borrow_mut().push(req.clone());
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(serde_json::json!({ "next": self.0, "items": [] }).to_string()),
+                    response_mime: "application/json".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            }
+        }
+        let chain = |foreign: bool| -> Graph {
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/start", "fields": [], "needs_browser": false, "foreign": foreign },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "needs_browser": false, "foreign": foreign,
+                  "fields": [{ "loc": { "in": "url" }, "class": "derived", "origin": { "exchange": 0, "url": "https://shop.example/api/start", "at": { "from": "json", "pointer": "/next" } } }] }
+            ]}))
+            .unwrap()
+        };
+        let run = |next: &'static str, foreign: bool| {
+            let mut f = Hands(next, RefCell::new(vec![]));
+            let out = replay(&chain(foreign), &HashMap::new(), &mut f);
+            (out, f.1.into_inner())
+        };
+        for next in ["https://shop.example/api/items?_method=DELETE", "https://shop.example/api/items?q=1&_METHOD=put", "https://shop.example/api/items?X-HTTP-Method-Override=DELETE"] {
+            let (out, sent) = run(next, true);
+            let e = out.expect_err(next).to_string();
+            assert!(e.contains("overrides the request method"), "{next}: {e}");
+            assert_eq!(sent.len(), 1, "{next}: only the first step went out");
+        }
+        let (out, sent) = run("https://shop.example/api/items?q=1", true);
+        assert!(out.is_ok() && sent.len() == 2, "an address that names no method goes out");
+        let (out, _) = run("https://shop.example/api/items?_method=DELETE", false);
+        assert!(out.is_ok(), "the node's own walk is sent as walked");
+        // A body on a request the write rule reads as a read: a foreign GET whose template has no content sends none.
+        let mut g = chain(true);
+        g.steps[1].fields.clear();
+        g.steps[1].body = Some(Body::Json { template: serde_json::json!({}), types: Default::default() });
+        assert!(!crate::ledger::writes(&g.steps[1]), "an empty JSON template is no payload");
+        let mut f = Hands("x", RefCell::new(vec![]));
+        assert!(replay(&g, &HashMap::new(), &mut f).is_ok(), "and its request goes out as a read");
     }
 
     /// Answers from canned responses and hands out a browser-minted session cookie,
