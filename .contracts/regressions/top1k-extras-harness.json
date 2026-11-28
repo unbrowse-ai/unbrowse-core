@@ -1,0 +1,28 @@
+{
+  "claim": "The harness makes a nonsense twin per search site, fails a reply carrying a jar:/vault: placeholder or a page read's link that is no full address, keeps each batch's routes, and rechecks floor sites later through the ratchet",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "test-banks/gate",
+    "-p",
+    "test_bench_contracts.py"
+  ],
+  "inputs": [
+    "test-banks/gate/bench_contracts.py",
+    "test-banks/gate/test_bench_contracts.py"
+  ],
+  "role": "source",
+  "against": "0da516cb",
+  "verifier_inputs": [
+    "test-banks/gate/test_bench_contracts.py"
+  ],
+  "qualified": {
+    "at": "2026-11-28T19:44:28.795285+00:00",
+    "by": "control",
+    "control": "sed -i '' 's/    if passed and audit:/    if False and audit:/' test-banks/gate/bench_contracts.py",
+    "exit": 1
+  }
+}

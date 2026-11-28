@@ -1,0 +1,29 @@
+{
+  "claim": "A live slice ran its nonsense twins, audited every record, and rechecked every floor site on a fresh node with only its kept routes, with the ratchet holding",
+  "test": [
+    "python3",
+    ".contracts/verify_bench_slice.py",
+    "--bench-dir",
+    "/Users/owner/.unbrowse-bench/extras-slice",
+    "extras"
+  ],
+  "requires": [
+    "top1k-extras-harness"
+  ],
+  "uses_evidence_from": [
+    "top1k-extras-harness"
+  ],
+  "inputs": [
+    ".contracts/verify_bench_slice.py"
+  ],
+  "role": "execution",
+  "against": "0da516cb",
+  "verifier_inputs": [
+    ".contracts/verify_bench_slice.py"
+  ],
+  "qualified": {
+    "at": "2026-11-28T19:45:09.711221+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

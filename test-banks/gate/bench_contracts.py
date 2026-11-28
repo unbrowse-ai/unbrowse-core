@@ -193,6 +193,26 @@ def _raise_nofile(target: int = 16_384) -> None:
         pass
 
 
+TWIN_SUFFIXES = ("#warm", "#none")
+# The value a nonsense twin searches for: a word no site has results for (the gate's own bank uses it too).
+NONSENSE_VALUE = "zzqxvkwj"
+
+
+def site_of_task(task_id: str) -> str:
+    """The site a bench task is on: its id without the bank's prefix or a twin's suffix."""
+    site = task_id.replace("top1k:", "")
+    for suffix in TWIN_SUFFIXES:
+        site = site.replace(suffix, "")
+    return site
+
+
+def twin_phase(task: dict) -> str:
+    """cold, warm (the second value) or none (the nonsense value): which contract of its site a task is."""
+    if not task.get("after"):
+        return "cold"
+    return "none" if task["id"].endswith("#none") else "warm"
+
+
 def site_slug(site: str, used: set[str]) -> str:
     """Turn a domain into a unique contract-graph-valid slug (`[a-z0-9][a-z0-9_-]*`)."""
     raw = re.sub(r"[^a-z0-9]+", "-", site.lower()).strip("-")
@@ -442,7 +462,28 @@ def domains_from_logins_json(path: Path) -> list[str]:
     return out
 
 
-def load_tasks_from_bank(bank_path: Path, first: int | None = None, sites: list[str] | None = None) -> list[dict]:
+def with_nonsense_twins(tasks: list[dict], bank_path: Path) -> list[dict]:
+    """Each search site's tasks and a third twin after its warm: the same search for a value the site has nothing for,
+    asked on the route the cold learned. The honest answer is that nothing was found; records served anyway are the
+    route answering whatever it is asked. Made here, beside the gate's own tasks, so the release gate's set is
+    untouched."""
+    cases = {c["site"]: c for c in json.loads(bank_path.read_text()).get("cases", [])}
+    url_for = run_gate._url_for() if cases else None
+    out = []
+    for t in tasks:
+        out.append(t)
+        case = cases.get(t.get("site") or "")
+        if t.get("after") and t.get("kind") == "search" and case and "{q}" in case.get("url", ""):
+            value = NONSENSE_VALUE
+            out.append({**t, "id": t["after"] + "#none", "value": value, "url": url_for(case, value),
+                        "task": f'On {case["site"]}, {case["goal"]} for "{value}" and list the first 5 results it shows '
+                                "(the name or title and the link of each, and its price or date where it shows one).",
+                        "check": f"none:{value}"})
+    return out
+
+
+def load_tasks_from_bank(bank_path: Path, first: int | None = None, sites: list[str] | None = None,
+                         nonsense: bool = True) -> list[dict]:
     """Use `run_gate.bank_tasks` so prompts, checks, and cold/warm pairing are identical to the official gate."""
     ns = types.SimpleNamespace(
         bank=str(bank_path),
@@ -452,12 +493,14 @@ def load_tasks_from_bank(bank_path: Path, first: int | None = None, sites: list[
         ids=None,
     )
     tasks = run_gate.bank_tasks(ns)
+    if nonsense:
+        tasks = with_nonsense_twins(tasks, bank_path)
     if sites:
         wanted = {s.strip().lower() for s in sites if s.strip()}
         tasks = [
             t for t in tasks
             if str(t.get("site") or "").lower() in wanted
-            or t["id"].replace("top1k:", "").replace("#warm", "").lower() in wanted
+            or site_of_task(t["id"]).lower() in wanted
         ]
     return tasks
 
@@ -484,12 +527,11 @@ def build_contracts(
         if t.get("phase") == "authed":
             standalone.append(t)
             continue
-        site = t["id"].replace("top1k:", "").replace("#warm", "")
+        site = site_of_task(t["id"])
         if site not in by_site:
             by_site[site] = {}
             site_order.append(site)
-        phase = "warm" if t.get("after") else "cold"
-        by_site[site][phase] = t
+        by_site[site][twin_phase(t)] = t
 
     used_slugs: set[str] = set()
     slug_by_site: dict[str, str] = {}
@@ -582,6 +624,20 @@ def build_contracts(
                 warm_def["inputs"] = ["bench-config.json"]
             contracts[warm_name] = warm_def
 
+        none = pair.get("none")
+        if none:
+            none_name = f"{slug}-none"
+            contracts[none_name] = {
+                "claim": f"Nonsense-value replay on {site} ({kind}) finds nothing, browserlessly, on the route its cold learned",
+                "test": ["python3", script, "exec", "--bench-dir", bench_str, "--task-id", none["id"],
+                         "--contract-name", none_name],
+                "requires": [cold_name],
+                "uses_evidence_from": [cold_name],
+                "on": ["bench.top1k", mode_tag, f"bench.kind.{kind}", "bench.none"],
+                "role": "behavioral",
+                "inputs": WARM_INPUTS if include_repo_inputs else ["bench-config.json"],
+            }
+
     return contracts, slug_by_site
 
 
@@ -616,7 +672,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         reg_bank = Path(getattr(args, "register_bank", None) or DEFAULT_REGISTER_BANK).resolve()
         tasks.extend(load_register_tasks(reg_bank))
     if not getattr(args, "register_only", False):
-        bank_selected = load_tasks_from_bank(bank_path, first=args.first, sites=site_list)
+        bank_selected = load_tasks_from_bank(bank_path, first=args.first, sites=site_list,
+                                             nonsense=not getattr(args, "no_nonsense", False))
         if auth_mode == "login":
             for t in bank_selected:
                 if not t.get("after"):
@@ -681,7 +738,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     if not floor_path.is_file():
         floor_path.write_text(json.dumps({"sites": {}}, indent=2) + "\n")
     cold_n = sum(1 for n in contracts if n.endswith("-cold"))
-    warm_n = sum(1 for n in contracts if n.endswith("-warm"))
+    warm_n = sum(1 for n in contracts if n.endswith("-warm") or n.endswith("-none"))
     authed_n = sum(1 for n in contracts if n.endswith("-authed"))
     print(f"Initialized {len(contracts)} contracts ({authed_n} register, {cold_n} cold, {warm_n} warm; auth_mode={auth_mode}) in {reg_dir}")
     return 0
@@ -711,6 +768,46 @@ def node_side_gate(res: dict) -> str | None:
         if marker in text:
             return marker
     return None
+
+
+PLACEHOLDER = re.compile(r"\b(?:jar|vault):[A-Za-z0-9_]")
+LINK_KEYS = ("url", "href", "link")
+
+
+def reply_audit(res: dict) -> list[str]:
+    """What a task's replies hand back that no caller can use: a `jar:` or `vault:` placeholder where a value belongs
+    (in the agent's answer, or in a link the node returned), and a page read's link that is not a full http(s) address.
+    A node reply listing the vault's own references (`unbrowse_logins`) is what that tool is for, and is not read."""
+    found: list[str] = []
+    answer = res.get("answer")
+    said = json.dumps(answer, ensure_ascii=False) if answer is not None else ""
+    for m in PLACEHOLDER.finditer(said):
+        found.append(f"the answer carries a placeholder: {said[max(0, m.start() - 30):m.end() + 30]}")
+
+    def walk(v, key: str = "") -> None:
+        if isinstance(v, dict):
+            for k, x in v.items():
+                if k == "links" and isinstance(x, list):
+                    for link in x:
+                        url = link.get("url") if isinstance(link, dict) else None
+                        if isinstance(url, str) and not url.startswith(("http://", "https://")):
+                            found.append(f"a page read's link is not a full address: {url[:120]}")
+                walk(x, k)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x, key)
+        elif isinstance(v, str) and key in LINK_KEYS and v.startswith(("jar:", "vault:")):
+            found.append(f"a link in the node's reply is a placeholder: {v[:120]}")
+
+    for step in res.get("trace") or []:
+        tool = str(step.get("tool") or "")
+        if step.get("is_error") or not run_gate.is_unbrowse_tool(tool) or tool.endswith("unbrowse_logins"):
+            continue
+        try:
+            walk(json.loads(step.get("result") or "null"))
+        except (TypeError, ValueError):
+            continue
+    return list(dict.fromkeys(found))
 
 
 def _gate_kind(res: dict) -> str:
@@ -749,6 +846,9 @@ def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bo
                 solver_state = "unsupported" if solver_unsupported(res) else "tried"
     key1_ok = (not browsed) if is_warm else True
     passed = (outcome == "right") and key1_ok
+    audit = reply_audit(res)
+    if passed and audit:
+        passed, outcome = False, "reply_audit"
     if passed and not is_warm and task.get("phase") != "authed" and not run_gate.saved_routes(res):
         # The cold's claim is that it answers *and* learns a reusable route: right with none kept leaves its warm
         # nothing to call, so the warm is blocked instead of spent finding that out.
@@ -783,6 +883,8 @@ def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bo
     elif outcome == "set_aside":
         solved = f" solver={solver_state}" if solver_state else ""
         summary = f"QUARANTINED_WALL {task['id']} kind={wall_kind}{solved} (blocking dependent warm contract)"
+    elif outcome == "reply_audit":
+        summary = f"FAIL_AUDIT {task['id']} {audit[0][:200]}" + (f" (+{len(audit) - 1} more)" if len(audit) > 1 else "")
     elif outcome == "no_route_learned":
         summary = f"FAIL_NO_ROUTE {task['id']} answered right but kept no route (blocking dependent warm contract)"
     elif outcome == "wall_no_solver":
@@ -796,14 +898,15 @@ def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bo
         summary = f"FAIL {task['id']} outcome={outcome} why={why[:240]}"
     evidence = {
         "task_id": task["id"],
-        "site": task["id"].replace("top1k:", "").replace("#warm", ""),
-        "phase": "warm" if is_warm else "cold",
+        "site": site_of_task(task["id"]),
+        "phase": twin_phase(task) if task.get("after") or not is_warm else "warm",
         "outcome": outcome,
         "key1_ok": key1_ok,
         "passed": passed,
         "browsed": browsed,
         "wall_kind": wall_kind,
         "solver": solver_state,
+        "audit": audit,
         "wall_s": res.get("wall_s"),
         "cold_wall_s": cold_s,
         "cost": cost_val,
@@ -835,9 +938,9 @@ def cmd_exec(args: argparse.Namespace) -> int:
         return 2
 
     is_authed = task.get("phase") == "authed"
-    site_key = task["id"] if is_authed else task["id"].replace("top1k:", "").replace("#warm", "")
+    site_key = task["id"] if is_authed else site_of_task(task["id"])
     slug = cfg["slug_by_site"][site_key]
-    default_suffix = "authed" if is_authed else ("warm" if task.get("after") else "cold")
+    default_suffix = "authed" if is_authed else twin_phase(task)
     contract_name = args.contract_name or f"{slug}-{default_suffix}"
     is_warm = bool(task.get("after"))
     out_jsonl = str(bench_dir / "results.jsonl")
@@ -1002,7 +1105,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             existing = {}
 
     # Pair each site's cold + warm contracts (or standalone authed/register contract) in bank order.
-    site_pairs: list[tuple[str, str, str | None]] = []
+    site_pairs: list[tuple[str, str, tuple[str, ...]]] = []
     for site, slug in cfg["slug_by_site"].items():
         authed_name = f"{slug}-authed"
         if authed_name in defs:
@@ -1010,23 +1113,21 @@ def cmd_run(args: argparse.Namespace) -> int:
                 continue
             if getattr(args, "resume", False) and existing.get(authed_name, {}).get("status"):
                 continue
-            site_pairs.append((site, authed_name, None))
+            site_pairs.append((site, authed_name, ()))
             continue
         cold_name = f"{slug}-cold"
-        warm_name = f"{slug}-warm" if f"{slug}-warm" in defs else None
+        twins = tuple(n for n in (f"{slug}-warm", f"{slug}-none") if n in defs)
         if cold_name not in defs:
             continue
         if args.only_failed:
-            cold_ok = existing.get(cold_name, {}).get("status") == "PASS"
-            warm_ok = (warm_name is None) or (existing.get(warm_name, {}).get("status") == "PASS")
-            if cold_ok and warm_ok:
+            if all(existing.get(n, {}).get("status") == "PASS" for n in (cold_name, *twins)):
                 continue
         if getattr(args, "resume", False):
-            # Settled: its cold has a result, and its warm has one too (or never runs: no twin, or a cold that failed).
+            # Settled: its cold has a result, and so has every twin (or none runs: a cold that failed blocks them).
             cold_st = existing.get(cold_name, {}).get("status")
-            if cold_st and (warm_name is None or cold_st != "PASS" or existing.get(warm_name, {}).get("status")):
+            if cold_st and (cold_st != "PASS" or all(existing.get(n, {}).get("status") for n in twins)):
                 continue
-        site_pairs.append((site, cold_name, warm_name))
+        site_pairs.append((site, cold_name, twins))
 
     authed_pairs = [p for p in site_pairs if p[1].endswith("-authed")]
     regular_pairs = [p for p in site_pairs if not p[1].endswith("-authed")]
@@ -1079,7 +1180,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 return True
         return False
 
-    def run_batch(batch_idx: int, batch: list[tuple[str, str, str | None]]) -> dict[str, str]:
+    def run_batch(batch_idx: int, batch: list[tuple[str, str, tuple[str, ...]]]) -> dict[str, str]:
         if stop_event.is_set() or (bench_dir / "STOP").exists():
             return {}
         node = None
@@ -1102,7 +1203,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             updates: dict[str, dict] = {}
 
             # Cold wave: sequential on the batch's scratch node.
-            for site, cold_name, warm_name in batch:
+            for site, cold_name, twins in batch:
                 if stop_event.is_set() or (bench_dir / "STOP").exists():
                     break
                 status, started = _run_contract_subprocess(bench_dir, cold_name, defs[cold_name], env)
@@ -1113,7 +1214,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "checked": _utc_now(),
                     "definition": definition_digest(defs[cold_name], cold_name),
                 }
-                if warm_name:
+                for warm_name in twins:
                     if status == "PASS":
                         ready_warms.append((site, warm_name))
                     else:
@@ -1160,6 +1261,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             return batch_statuses
         finally:
             if node is not None:
+                passed_sites = [site for site, cold_name, _ in batch if batch_statuses.get(cold_name) == "PASS"]
+                if passed_sites:
+                    with results_lock:
+                        _keep_routes(bench_dir, node, f"b{batch_idx}-{os.path.basename(node['scratch_dir'])}", passed_sites)
                 stop_scratch_node(node)
 
     with cf.ThreadPoolExecutor(max(1, min(len(batches) or 1, args.workers))) as ex:
@@ -1201,20 +1306,22 @@ def _read_floor(bench_dir: Path) -> dict:
     return floor
 
 
-def _site_contracts(bench_dir: Path) -> dict[str, tuple[str, str | None]]:
-    """Each bench site's cold contract and its warm one (None for a site with no warm twin)."""
+def _site_contracts(bench_dir: Path) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """Each bench site's cold contract and its twins (its warm and its nonsense twin, those it has)."""
     cfg = json.loads((bench_dir / "bench-config.json").read_text())
     reg = bench_dir / ".contracts" / "regressions"
-    pairs: dict[str, tuple[str, str | None]] = {}
+    pairs: dict[str, tuple[str, tuple[str, ...]]] = {}
     for site, slug in cfg["slug_by_site"].items():
         if (reg / f"{slug}-cold.json").is_file():
-            warm = f"{slug}-warm" if (reg / f"{slug}-warm.json").is_file() else None
-            pairs[site] = (f"{slug}-cold", warm)
+            twins = tuple(n for n in (f"{slug}-warm", f"{slug}-none") if (reg / f"{n}.json").is_file())
+            pairs[site] = (f"{slug}-cold", twins)
     return pairs
 
 
-def _passing(history: dict, cold: str, warm: str | None) -> bool:
-    return history.get(cold, {}).get("status") == "PASS" and (warm is None or history.get(warm, {}).get("status") == "PASS")
+def _passing(history: dict, cold: str, twins) -> bool:
+    if isinstance(twins, str) or twins is None:
+        twins = (twins,) if twins else ()
+    return all(history.get(n, {}).get("status") == "PASS" for n in (cold, *twins))
 
 
 def _raise_floor(bench_dir: Path) -> list[str]:
@@ -1223,15 +1330,99 @@ def _raise_floor(bench_dir: Path) -> list[str]:
     history = json.loads(cr_path.read_text()) if cr_path.is_file() else {}
     floor = _read_floor(bench_dir)
     raised = []
-    for site, (cold, warm) in _site_contracts(bench_dir).items():
-        if site not in floor["sites"] and _passing(history, cold, warm):
-            floor["sites"][site] = {"since": history[cold].get("checked") or _utc_now(), "cold": cold, "warm": warm}
+    for site, (cold, twins) in _site_contracts(bench_dir).items():
+        if site not in floor["sites"] and _passing(history, cold, twins):
+            floor["sites"][site] = {"since": history[cold].get("checked") or _utc_now(), "cold": cold, "twins": list(twins)}
             raised.append(site)
     if raised:
         tmp = bench_dir / f"{FLOOR_FILE}.tmp"
         tmp.write_text(json.dumps(floor, indent=2) + "\n")
         tmp.replace(bench_dir / FLOOR_FILE)
     return raised
+
+
+KEPT_DIR = "kept"
+
+
+def _node_home(node: dict) -> Path:
+    return Path(node["scratch_dir"]) / "home" / "node"
+
+
+def _keep_routes(bench_dir: Path, node: dict, tag: str, sites: list[str]) -> None:
+    """Keep what a batch's node learned (its routes and its jars) before the node goes, so a later recheck can ask the
+    same routes on a fresh node. Names the kept folder for each site whose cold passed."""
+    home = _node_home(node)
+    dest = bench_dir / KEPT_DIR / tag
+    for part in ("routes", "jars"):
+        if (home / part).is_dir():
+            shutil.copytree(home / part, dest / part, dirs_exist_ok=True)
+    index_path = bench_dir / KEPT_DIR / "index.json"
+    index = json.loads(index_path.read_text()) if index_path.is_file() else {}
+    index.update({site: tag for site in sites})
+    index_path.write_text(json.dumps(index, indent=2) + "\n")
+
+
+def _restore_routes(bench_dir: Path, node: dict, tag: str) -> None:
+    home = _node_home(node)
+    for part in ("routes", "jars"):
+        src = bench_dir / KEPT_DIR / tag / part
+        if src.is_dir():
+            shutil.copytree(src, home / part, dirs_exist_ok=True)
+
+
+def cmd_recheck(args: argparse.Namespace) -> int:
+    """Ask every floor site's twins again, later: on a fresh node given only the routes and jars its cold learned, with
+    no walk and no cold, once the site last passed more than `--older-than-hours` ago. Records the results as the twins'
+    own, marks the floor `rechecked`, and ends with the ratchet, which fails on any site that no longer passes (an
+    expired session not earned again, a route the site moved under)."""
+    bench_dir = Path(args.bench_dir).resolve()
+    cfg = json.loads((bench_dir / "bench-config.json").read_text())
+    defs = {p.stem: json.loads(p.read_text()) for p in sorted((bench_dir / ".contracts" / "regressions").glob("*.json"))}
+    floor = _read_floor(bench_dir)
+    pairs = _site_contracts(bench_dir)
+    index_path = bench_dir / KEPT_DIR / "index.json"
+    kept = json.loads(index_path.read_text()) if index_path.is_file() else {}
+    now = datetime.now(timezone.utc)
+    due = []
+    for site, held in floor["sites"].items():
+        last = held.get("rechecked") or held.get("since")
+        try:
+            age_h = (now - datetime.fromisoformat(last)).total_seconds() / 3600 if last else float("inf")
+        except ValueError:
+            age_h = float("inf")
+        if age_h >= args.older_than_hours and site in pairs:
+            due.append(site)
+    fake_mode = bool(os.environ.get("BENCH_FAKE_RUNNER"))
+    by_tag: dict[str, list[str]] = {}
+    for site in due:
+        by_tag.setdefault(kept.get(site, ""), []).append(site)
+    print(f"RECHECK {len(due)} floor site(s) due (older than {args.older_than_hours}h)", flush=True)
+    for tag, sites in by_tag.items():
+        node = None
+        env = dict(os.environ)
+        try:
+            if not fake_mode:
+                if not tag:
+                    print(f"RECHECK skipped {', '.join(sites)}: no kept routes to ask", flush=True)
+                    continue
+                node = start_scratch_node(cfg, alloc_port_pair(int(cfg.get("port_base", 18400))), f"r{tag[:6]}")
+                _restore_routes(bench_dir, node, tag)
+                env["BENCH_MCP_CONFIG"] = node["mcp_path"]
+                env["BENCH_NODE_PID_FILE"] = node["node_pid_file"]
+            updates = {}
+            for site in sites:
+                for name in pairs[site][1]:
+                    status, started = _run_contract_subprocess(bench_dir, name, defs[name], env)
+                    updates[name] = {"status": status, "started": started, "checked": _utc_now(),
+                                     "definition": definition_digest(defs[name], name)}
+                    print(f"RECHECK {status} {name}", flush=True)
+                floor["sites"][site]["rechecked"] = _utc_now()
+            _save_check_results(bench_dir, updates)
+            (bench_dir / FLOOR_FILE).write_text(json.dumps(floor, indent=2) + "\n")
+        finally:
+            if node is not None:
+                stop_scratch_node(node)
+    return cmd_ratchet(types.SimpleNamespace(bench_dir=str(bench_dir)))
 
 
 def cmd_ratchet(args: argparse.Namespace) -> int:
@@ -1245,10 +1436,11 @@ def cmd_ratchet(args: argparse.Namespace) -> int:
     pairs = _site_contracts(bench_dir)
     changed = []
     for site, held in sorted(floor.items()):
-        cold, warm = pairs.get(site, (held.get("cold"), held.get("warm")))
-        if not cold or not _passing(history, cold, warm):
-            now = f"cold={history.get(cold, {}).get('status', 'unrun')}" + (f" warm={history.get(warm, {}).get('status', 'unrun')}" if warm else "")
-            ev = bench_dir / "evidence" / f"{warm if warm and history.get(cold, {}).get('status') == 'PASS' else cold}.json"
+        cold, twins = pairs.get(site, (held.get("cold"), tuple(held.get("twins") or ([held["warm"]] if held.get("warm") else []))))
+        if not cold or not _passing(history, cold, twins):
+            now = " ".join(f"{n.rsplit('-', 1)[-1]}={history.get(n, {}).get('status', 'unrun')}" for n in (cold, *twins))
+            failing = next((n for n in (cold, *twins) if history.get(n, {}).get("status") != "PASS"), cold)
+            ev = bench_dir / "evidence" / f"{failing}.json"
             changed.append(site)
             print(f"CHANGED top1k:{site} passed since {held.get('since')}, now {now} (evidence {ev})", flush=True)
     passing = sum(1 for site in floor if site in pairs and _passing(history, *pairs[site]))
@@ -1347,6 +1539,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--signing-program", default=None)
     p_init.add_argument("--scratch-script", default=None)
     p_init.add_argument("--scratch-root", default="/tmp")
+    p_init.add_argument("--no-nonsense", action="store_true", help="No nonsense-value twin for search sites")
     p_init.add_argument("--solver", choices=("keychain", "env", "node", "none"), default="keychain",
                         help="Captcha solver for each node: the owner's key from the Keychain (default), the caller's "
                              "UNBROWSE_CAPTCHA_SOLVER, the live node's own config, or none")
@@ -1369,6 +1562,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--stop-on-wall", action="store_true", help="Also count quarantined walls toward --stop-on-fail")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.set_defaults(func=cmd_run)
+
+    p_recheck = sub.add_parser("recheck", help="Ask the floor sites' twins again later, on a fresh node with their kept routes")
+    p_recheck.add_argument("--bench-dir", required=True)
+    p_recheck.add_argument("--older-than-hours", type=float, default=24.0)
+    p_recheck.set_defaults(func=cmd_recheck)
 
     p_ratchet = sub.add_parser("ratchet", help="Fail when a site that passed cold and warm no longer does")
     p_ratchet.add_argument("--bench-dir", required=True)
