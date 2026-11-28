@@ -2500,6 +2500,27 @@ impl Fetch for Runner {
         self.walled.contains(&exchange)
     }
 
+    /// The step's page-made values, made again by the page's own functions on the site's page as it stands now: the
+    /// route's page fetched afresh (its address's holes left empty, since a function is handed the call's own fields
+    /// and reads only the page's markup), booted and kept apart from the carried one. Only a step whose every
+    /// page-made value has a function.
+    fn remade_on_a_fresh_page(&mut self, req: &Request) -> Option<Vec<(String, String)>> {
+        if !self.made_by_its_functions(req) || self.scripts.is_empty() {
+            return None;
+        }
+        let page = regex::Regex::new(r"\{[^}]*\}").ok()?.replace_all(self.page.as_deref()?, "").into_owned();
+        let html = self.the_sites_page(&page)?;
+        let now = crate::generated::Environment {
+            fingerprint: self.fingerprint.clone(),
+            storage: self.storage.clone(),
+            page_url: Some(page),
+            html: Some(html),
+            answers: self.answers.clone(),
+            scripts: self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect(),
+        };
+        self.made_by_the_pages_function(req, &now).map(|made| made.headers)
+    }
+
     /// The page's own scripts, run again: booted at the route's page with the caller's values in its address, the
     /// page's code builds and signs the call, and the headers it sets are the answer. A route with no scripts (or a
     /// machine with no signing runtime) says so, and the step goes to the browser.

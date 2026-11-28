@@ -269,6 +269,14 @@ pub trait Fetch {
     /// than the route says is never silent about it.
     fn fell_back(&mut self, _why: String) {}
 
+    /// The values `req`'s step's page makes, made again by its own functions on the site's page as it stands now,
+    /// fetched afresh: the rung between a refused recompute and the first learn's value, for a value the page's code
+    /// made from the page the route carries (`route.value-dag`: that page's markup is a node whose lifetime ends when
+    /// the site refuses what was made from it). None from a runner that holds no page, or where nothing was made.
+    fn remade_on_a_fresh_page(&mut self, _req: &Request) -> Option<Vec<(String, String)>> {
+        None
+    }
+
     /// The node's browser-minted session value for a cookie, if this runner holds one.
     /// A browser runner answers from its live cookie jar; plain HTTP holds none.
     fn minted(&self, _name: &str) -> Option<String> {
@@ -1068,6 +1076,27 @@ fn run(
                 };
                 // A value the call recomputed that the site refuses: the first learn's value goes in its place, and the
                 // read is sent once more (recompute, else recall, else the browser). A write is never sent twice.
+                // Before that, the values are made again on the site's page as it stands now: what the page's code made
+                // from the page the route carries may be stale where the page has changed since (`route.value-dag`).
+                let ex = if recomputed_at == Some(n) && (400..500).contains(&ex.status) && !crate::ledger::writes(step) {
+                    match fetch.remade_on_a_fresh_page(&req).filter(|made| !made.is_empty()) {
+                        Some(made) => {
+                            let mut again = req.clone();
+                            for (name, value) in &made {
+                                again.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                                again.headers.push((name.clone(), value.clone()));
+                            }
+                            eprintln!("   [replay] step {} {} answered {} to the value the page made: made again on the site's page as it stands now", n, req.url.path(), ex.status);
+                            fetch.fell_back(format!("the site refused the value the page's code made for step {n} ({}) from the page the route carries, so it was made again on the site's page as it stands now", req.url.path()));
+                            fetch.allows(&again)?;
+                            req = again;
+                            fetch.fetch(&req)?
+                        }
+                        None => ex,
+                    }
+                } else {
+                    ex
+                };
                 let ex = if recomputed_at == Some(n) && (400..500).contains(&ex.status) && !crate::ledger::writes(step) {
                     let mut again = req.clone();
                     let mut swapped: Vec<String> = Vec::new();
@@ -2179,6 +2208,53 @@ mod tests {
         assert!(crate::ledger::writes(&posting.steps[0]), "the write rule names it a write");
         let _ = replay(&posting, &HashMap::new(), &mut write);
         assert!(write.seen.borrow().len() <= 1, "a write is never sent twice: {:?}", write.seen.borrow());
+    }
+
+    /// A value the page's own code made from the page the route carries that the site refuses is made again from the
+    /// site's page as it stands now, before the first learn's value is recalled (`route.value-dag`: the page's markup is
+    /// a node whose lifetime ends when the site refuses what was made from it). The site takes the value made afresh:
+    /// three asks in order, recomputed, made again on a fresh page, answered. With no page to fetch afresh, the ladder
+    /// is as it was: recomputed, recalled, then the browser.
+    #[test]
+    fn a_refused_recompute_is_made_again_on_a_fresh_page_before_the_recall() {
+        struct Site { accepts: &'static str, fresh: bool, seen: RefCell<Vec<Option<String>>> }
+        impl Fetch for Site {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let sent = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-request-sig")).map(|(_, v)| v.clone());
+                let ok = sent.as_deref() == Some(self.accepts);
+                self.seen.borrow_mut().push(sent);
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: if ok { 200 } else { 404 },
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(if ok { r#"{"items":[{"id":1}]}"# } else { "" }.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+            fn sign_request(&mut self, req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                Some(crate::sandbox::Signed { method: req.method.clone(), url: req.url.to_string(), headers: vec![("x-request-sig".into(), "made-on-the-carried-page".into())], body: None, modules: vec![], values: vec![], by: crate::rung::Rung::Function })
+            }
+            fn remade_on_a_fresh_page(&mut self, _req: &Request) -> Option<Vec<(String, String)>> {
+                self.fresh.then(|| vec![("x-request-sig".to_string(), "made-on-the-page-now".to_string())])
+            }
+        }
+        let graph: Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "url": "https://app.example/api/search", "needs_browser": true, "page_signed": true,
+            "page_producers": [{ "loc": { "in": "header", "key": "x-request-sig" }, "producer": { "script": "https://app.example/app.js", "at": 12 }, "recalled": "sig-from-the-first-learn" }],
+            "fields": []
+        }]}))
+        .unwrap();
+        let mut fresh = Site { accepts: "made-on-the-page-now", fresh: true, seen: RefCell::new(vec![]) };
+        assert_eq!(replay(&graph, &HashMap::new(), &mut fresh).expect("the value made on the page as it stands answers").target.status, 200);
+        assert_eq!(&*fresh.seen.borrow(), &[Some("made-on-the-carried-page".to_string()), Some("made-on-the-page-now".to_string())], "recomputed, refused, made again on a fresh page");
+        let mut stale = Site { accepts: "sig-from-the-first-learn", fresh: true, seen: RefCell::new(vec![]) };
+        assert_eq!(replay(&graph, &HashMap::new(), &mut stale).expect("then the recall answers").target.status, 200);
+        assert_eq!(stale.seen.borrow().len(), 3, "recomputed, made again, recalled: {:?}", stale.seen.borrow());
+        let mut no_page = Site { accepts: "sig-from-the-first-learn", fresh: false, seen: RefCell::new(vec![]) };
+        assert_eq!(replay(&graph, &HashMap::new(), &mut no_page).expect("the recall answers").target.status, 200);
+        assert_eq!(no_page.seen.borrow().len(), 2, "with no fresh page, recomputed then recalled");
     }
 
     /// A plain step that sends a value as the first learn carried it (a header seen with no source, `Unconfirmed`: the
