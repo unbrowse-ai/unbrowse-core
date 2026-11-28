@@ -816,6 +816,24 @@ impl<'a> Lab<'a> {
         })
     }
 
+    /// The value moved between the walks and a script the first walk's page loaded spells it out: the site handed it
+    /// over in that script, written for the visit, and the route asks the script again for each call, as the
+    /// classifier reads it (`graph::classify_value`: one that moved and a loaded script spells out is `Derived`). Never
+    /// from one sighting: one walk cannot tell a script written for the visit from a bundle's own text. Whether each
+    /// walk's script holds its own walk's value is for [`Lab::rebuilds`] to say.
+    fn read_from_script(&self, seen: &[Seen<'a>], values: &[&str]) -> Option<Expr> {
+        if seen.len() < 2 {
+            return None;
+        }
+        let first = &seen[0];
+        let origin = crate::provenance::find_in_static(self.walks[first.walk].trace, first.at, values[0])?;
+        let read = Expr::Read { step: crate::body::step_id(origin.exchange), at: crate::body::at_of(&origin.at) };
+        Some(match origin.wrap {
+            Some((before, after)) => Expr::Join { parts: vec![Expr::text(before), read, Expr::text(after)], with: String::new() },
+            None => read,
+        })
+    }
+
     /// The value is, or holds, a reading of the clock.
     fn clock(&self, seen: &[Seen<'a>], values: &[&str]) -> Option<Expr> {
         let form = stamp_form(values[0], said_at(seen[0].exchange)?)?;
@@ -1247,6 +1265,10 @@ impl<'a> Lab<'a> {
                     ways.push(way(Expr::text(values[0])));
                 }
                 out.push(hole(Kind::Read, ways, None));
+            } else if let Some(expr) = kept(self.read_from_script(&seen, &values).into_iter().collect()) {
+                // Handed over by a script the page loaded, written for the visit: a token with a reading of the clock
+                // in it is the site's, signed with that reading, and a reading made up in its place is refused.
+                out.push(hole(Kind::Read, vec![way(expr)], None));
             } else if let Some(expr) = kept(self.clock(&seen, &values).into_iter().collect()) {
                 out.push(hole(Kind::Clock, vec![way(expr)], None));
             } else if seen.len() == 1 {
@@ -1501,6 +1523,33 @@ pub(crate) mod tests {
         let form = trace(vec![call("POST", "https://shop.example/rest/upload", &[("content-type", "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxk")], Some("------WebKitFormBoundary7MA4YWxk--"), "{}")]);
         let walks = [walk(&form, &[])];
         assert_ne!(at(&Lab::new(&walks).holes(0), &Loc::Header("content-type".into())).kind, Kind::Fixed, "a boundary is no fixed text");
+    }
+
+    /// The walk that exposed it: wordpress.org's search, answered by an embedded search box whose script hands the page
+    /// a token on each visit (`"cse_token": "AHbId…:1795898995531"`), sent on as the search call's `cse_tok`. Its tail is
+    /// thirteen digits taken on the visit, so with no earlier answer holding it, it was written as a reading of the clock
+    /// (`AHbId…:{ms}`): the route made up the tail, and the site refused every call. A value a script the page loaded
+    /// spells out, moved between the walks, was handed over: it is read from that script, as the classifier reads it.
+    #[test]
+    fn a_token_a_loaded_script_hands_over_is_read_from_it_not_made_from_the_clock() {
+        let walked = |word: &str, token: &str| {
+            let mut script = call("GET", "https://search.widget.example/box.js?cx=0123456789:abcdef", &[], None,
+                &format!(r#"(function(opts_){{var c={{"cse_token": "{token}","exp":["cc"]}};opts_(c);}})(window.__box);"#));
+            script.resource_type = Some("Script".into());
+            script.response_mime = "text/javascript".into();
+            let search = call("GET", &format!("https://search.widget.example/element/v1?q={word}&cx=0123456789%3Aabcdef&cse_tok={}", token.replace(':', "%3A")), &[], None,
+                r#"{"results":[{"title":"Plugin A","url":"https://site.example/a"}]}"#);
+            trace(vec![script, search])
+        };
+        // The replies are dated Wed, 11 Nov 2026 12:00:00 GMT: 1794398400 seconds; each tail is a reading just before.
+        // The head is the same on both visits and only the tail moves, so a clock's stamp would rebuild both: the
+        // reason it won, and the reason the site refused it (the head is a signature over the tail).
+        let (first, second) = (walked("plugins", "AHbIdThfkJUAKFgQbTDPmUXGwG1V:1794398399120"), walked("themes", "AHbIdThfkJUAKFgQbTDPmUXGwG1V:1794398401877"));
+        let walks = [walk(&first, &[("q", "plugins")]), walk(&second, &[("q", "themes")])];
+        let holes = Lab::new(&walks).holes(1);
+        let tok = at(&holes, &query("cse_tok"));
+        assert_ne!(tok.kind, Kind::Clock, "a token the site's script handed over is not the clock's: {:?}", the_way(tok));
+        assert!(matches!(the_way(tok), Expr::Read { .. }), "read from the script that hands it over: {:?}", the_way(tok));
     }
 
     #[test]
