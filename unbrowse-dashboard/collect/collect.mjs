@@ -97,7 +97,8 @@ function artifactFiles(runId, workflow) {
 }
 
 export function recordFromRun(run, files, opts = {}) {
-  const { metrics, sites } = metricsFrom(run.name, files);
+  // created_at, not run_started_at: a re-run attempt is the same run, and what its first attempt spent is still its own.
+  const { metrics, sites } = metricsFrom(run.name, files, { since: run.created_at });
   return {
     run_id: run.id,
     attempt: run.run_attempt,
