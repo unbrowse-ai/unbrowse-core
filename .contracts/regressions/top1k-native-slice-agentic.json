@@ -1,0 +1,29 @@
+{
+  "claim": "In the live slice every passing warm answered with no browser and only the node's tools, and every bot wall went to the node's captcha solver before it was set aside",
+  "test": [
+    "python3",
+    ".contracts/verify_bench_slice.py",
+    "--bench-dir",
+    "/Users/lewistham/.unbrowse-bench/native-slice",
+    "agentic"
+  ],
+  "requires": [
+    "top1k-native-slice-execution"
+  ],
+  "uses_evidence_from": [
+    "top1k-native-slice-execution"
+  ],
+  "inputs": [
+    ".contracts/verify_bench_slice.py"
+  ],
+  "role": "agentic",
+  "against": "b981b003",
+  "verifier_inputs": [
+    ".contracts/verify_bench_slice.py"
+  ],
+  "qualified": {
+    "at": "2026-11-28T17:53:51.324838+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

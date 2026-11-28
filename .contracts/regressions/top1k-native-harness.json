@@ -1,0 +1,29 @@
+{
+  "claim": "The bench harness judges natively: warm must beat cold, a passed site joins a floor that only rises and the ratchet fails on any floor site that stops passing, records carry contract-graph's own digest, every cold runs before any warm, and bot walls count only after the solver (Keychain to node env) was asked",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "test-banks/gate",
+    "-p",
+    "test_bench_contracts.py"
+  ],
+  "inputs": [
+    "test-banks/gate/bench_contracts.py",
+    "test-banks/gate/test_bench_contracts.py",
+    "test-banks/popular-sites/scratch-node.sh"
+  ],
+  "role": "source",
+  "against": "b981b003",
+  "verifier_inputs": [
+    "test-banks/gate/test_bench_contracts.py"
+  ],
+  "qualified": {
+    "at": "2026-11-28T17:53:42.616381+00:00",
+    "by": "control",
+    "control": "sed -i '' 's/elif wall_s >= cold_s:/elif False:/' test-banks/gate/bench_contracts.py",
+    "exit": 1
+  }
+}

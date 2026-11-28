@@ -65,6 +65,86 @@ import run_gate  # noqa: E402
 _PORT_LOCK = threading.Lock()
 _NEXT_PORT: dict[int, int] = {}
 
+# The contract that holds every pass: a site whose cold and warm both passed joins `pass-floor.json` and never leaves it.
+RATCHET = "top1k-pass-ratchet"
+FLOOR_FILE = "pass-floor.json"
+
+# The gate kinds a captcha solver answers: a bot check. A sign-in, paywall or geo wall is not the solver's.
+SOLVER_WALL_KINDS = frozenset({"bot", "captcha"})
+
+# The owner's captcha-solver account (createTask/getTaskResult protocol, `unbrowse-node/app/src/solver.rs`), read from
+# the macOS Keychain at run time and handed to each node in its environment, never written into the bench.
+SOLVER_KEYCHAIN_SERVICE = "unbrowse-2captcha"
+SOLVER_KEYCHAIN_ACCOUNT = "api"
+SOLVER_URL = "https://api.2captcha.com"
+
+
+def solver_env(cfg: dict) -> dict[str, str]:
+    """The environment that gives a node its captcha solver (`UNBROWSE_CAPTCHA_SOLVER`, "<url>|<key>"), by the bench's
+    `solver` setting: `keychain` reads the owner's key from the Keychain, `env` passes the caller's own on, `node`
+    leaves it to the live node's own configuration, `none` gives none. Empty when the source holds no key."""
+    mode = cfg.get("solver") or "none"
+    if mode == "env":
+        value = os.environ.get("UNBROWSE_CAPTCHA_SOLVER", "").strip()
+        return {"UNBROWSE_CAPTCHA_SOLVER": value} if "|" in value else {}
+    if mode != "keychain":
+        return {}
+    try:
+        out = subprocess.run(
+            ["security", "find-generic-password", "-s", cfg.get("solver_service") or SOLVER_KEYCHAIN_SERVICE,
+             "-a", cfg.get("solver_account") or SOLVER_KEYCHAIN_ACCOUNT, "-w"],
+            capture_output=True, text=True, timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    key = out.stdout.strip() if out.returncode == 0 else ""
+    if not key:
+        return {}
+    return {"UNBROWSE_CAPTCHA_SOLVER": f"{cfg.get('solver_url') or SOLVER_URL}|{key}"}
+
+
+def solver_ready(cfg: dict) -> bool:
+    """Whether the node a task runs on has a captcha solver: one the bench hands it, or the live node's own."""
+    return (cfg.get("solver") == "node") or bool(solver_env(cfg))
+
+
+def solve_tried(res: dict) -> bool:
+    """Whether the agent asked the node's solver (`unbrowse_challenge` `solve`), read from the task's own trace."""
+    for step in res.get("trace") or []:
+        tool = str(step.get("tool") or "")
+        if tool.endswith("unbrowse_challenge") and (step.get("input") or {}).get("action") == "solve":
+            return True
+    return False
+
+
+def contract_graph_script() -> Path | None:
+    """The drive-contract plugin's `contract.py`: `DRIVE_CONTRACT_SCRIPTS`, else where the plugin is installed."""
+    candidates = [os.environ.get("DRIVE_CONTRACT_SCRIPTS", "")]
+    candidates += [str(Path.home() / p) for p in (
+        "work/contract-graph/plugins/drive-contract/scripts",
+        ".gemini/config/plugins/drive-contract/scripts",
+    )]
+    for directory in candidates:
+        if directory and (Path(directory) / "contract.py").is_file():
+            return Path(directory) / "contract.py"
+    return None
+
+
+def contract_graph_module(name: str):
+    """One of contract-graph's own modules (`regressions`, `gates`), so the bench records what `contract.py check`
+    records, read and written the same way. `None` when the plugin is not installed."""
+    script = contract_graph_script()
+    if script is None:
+        return None
+    directory = str(script.parent)
+    if directory not in sys.path:
+        sys.path.append(directory)
+    import importlib
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+
 READ_COLD_INPUTS = [
     "unbrowse-node/crates/learn/src/page.rs",
     "unbrowse-node/app/src/browse.rs",
@@ -119,8 +199,12 @@ def site_slug(site: str, used: set[str]) -> str:
     return cand
 
 
-def definition_digest(defn: dict) -> str:
-    """Match contract-graph `regressions.definition_digest` so check-results stay compatible."""
+def definition_digest(defn: dict, name: str = "bench") -> str:
+    """contract-graph's own digest of a definition (`regressions.definition_digest` on what `regressions` parses), so the
+    runner's check-results are the ones `contract.py check` writes; a copy of it only when the plugin is absent."""
+    regressions = contract_graph_module("regressions")
+    if regressions is not None:
+        return regressions.definition_digest(regressions.parse_contract(name, defn))
     payload: list = [defn["claim"], defn["test"], defn.get("requires", [])]
     uses = defn.get("uses_evidence_from", [])
     inputs = defn.get("inputs", [])
@@ -222,6 +306,8 @@ def start_scratch_node(cfg: dict, port: int, tag: str) -> dict:
         PORT=str(port),
         SIGNING_PROGRAM=find_node25(cfg.get("signing_program")),
     )
+    # The captcha solver goes in the node's environment (scratch-node.sh carries it through its clean `env -i`).
+    env.update(solver_env(cfg))
     res = subprocess.run(
         ["sh", str(scratch_script), str(scratch_dir)],
         cwd=str(repo_root),
@@ -540,6 +626,14 @@ def cmd_init(args: argparse.Namespace) -> int:
         include_repo_inputs=args.include_repo_inputs,
         auth_mode=auth_mode,
     )
+    contracts[RATCHET] = {
+        "claim": "No site whose cold and warm contracts both passed stops passing, and the bench passes at least "
+                 "as many sites as its floor (pass-floor.json, which only rises)",
+        "test": ["python3", str(Path(__file__).resolve()), "ratchet", "--bench-dir", str(bench_dir)],
+        "inputs": ["bench-config.json"],
+        "on": ["bench.top1k", "bench.ratchet"],
+        "role": "behavioral",
+    }
     if args.clean:
         for old in reg_dir.glob("top1k-*.json"):
             old.unlink()
@@ -568,10 +662,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         "signing_program": args.signing_program,
         "scratch_script": str(Path(args.scratch_script).resolve()) if args.scratch_script else None,
         "scratch_root": args.scratch_root,
+        # Where the captcha solver's key comes from at run time (`solver_env`); the key itself is never written here.
+        "solver": getattr(args, "solver", "keychain") or "keychain",
         "slug_by_site": slug_by_site,
         "tasks_by_id": {t["id"]: t for t in tasks},
     }
     (bench_dir / "bench-config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    floor_path = bench_dir / FLOOR_FILE
+    if not floor_path.is_file():
+        floor_path.write_text(json.dumps({"sites": {}}, indent=2) + "\n")
     cold_n = sum(1 for n in contracts if n.endswith("-cold"))
     warm_n = sum(1 for n in contracts if n.endswith("-warm"))
     authed_n = sum(1 for n in contracts if n.endswith("-authed"))
@@ -605,21 +704,50 @@ def node_side_gate(res: dict) -> str | None:
     return None
 
 
-def _evaluate_result(task: dict, res: dict) -> tuple[bool, str, dict]:
-    """Apply Key 1 (deterministic) + Key 2 (judged) contract gate on a single task result."""
+def _gate_kind(res: dict) -> str:
+    """The wall the task stopped at: the judge's word, else what the agent's own answer named."""
+    judged = (res.get("judge") or {}).get("wall_kind")
+    answer = res.get("answer")
+    said = ((answer.get("gate") or {}).get("kind") if isinstance(answer, dict) else None)
+    return str(judged or said or res.get("fail_reason") or "wall")
+
+
+def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bool | None = None) -> tuple[bool, str, dict]:
+    """Apply Key 1 (deterministic) + Key 2 (judged) contract gate on a single task result.
+
+    `cold`: a warm task's cold evidence; a warm passes only when it answered faster than its cold did.
+    `solver`: whether the task's node had a captcha solver; a bot wall counts as the site's only once the agent asked
+    that solver (`unbrowse_challenge` `solve`), and on a node with none it is the bench's own failure. `None` (unknown,
+    an old bench) keeps a bot wall quarantined."""
     is_warm = bool(task.get("after"))
     outcome = res.get("outcome") or "error"
     browsed = bool(res.get("browsed"))
     wall_kind = None
+    solver_state = None
     node_gate = node_side_gate(res) if outcome == "set_aside" else None
     if node_gate:
         # The judge set it aside as a wall, but the node refused its own vault: count it as the engine's failure so
         # early stop breaks out on it instead of quarantining every logged-in site behind the same cause.
         outcome = "node_vault_unreadable"
     elif outcome == "set_aside":
-        wall_kind = (res.get("judge") or {}).get("wall_kind") or res.get("fail_reason") or "wall"
+        wall_kind = _gate_kind(res)
+        if wall_kind in SOLVER_WALL_KINDS and solver is not None:
+            if not solver:
+                outcome, wall_kind, solver_state = "wall_no_solver", None, "absent"
+            elif not solve_tried(res):
+                outcome, wall_kind, solver_state = "wall_unsolved", None, "not_tried"
+            else:
+                solver_state = "tried"
     key1_ok = (not browsed) if is_warm else True
     passed = (outcome == "right") and key1_ok
+    wall_s = float(res.get("wall_s") or 0.0)
+    cold_s = float(cold["wall_s"]) if cold and cold.get("passed") and isinstance(cold.get("wall_s"), (int, float)) else None
+    slower = None
+    if is_warm and passed:
+        if cold_s is None:
+            passed, slower = False, "no cold timing"
+        elif wall_s >= cold_s:
+            passed, slower = False, "slower"
     raw_cost = res.get("cost")
     if isinstance(raw_cost, dict):
         cost_val = sum(
@@ -633,9 +761,19 @@ def _evaluate_result(task: dict, res: dict) -> tuple[bool, str, dict]:
     else:
         cost_val = 0.0
     if passed:
-        summary = f"PASS {task['id']} outcome=right browserless={not browsed} wall_s={res.get('wall_s', 0):.1f} cost=${cost_val:.3f}"
+        faster = f" cold_s={cold_s:.1f} faster={cold_s / wall_s:.1f}x" if is_warm and cold_s and wall_s > 0 else ""
+        summary = f"PASS {task['id']} outcome=right browserless={not browsed} wall_s={wall_s:.1f}{faster} cost=${cost_val:.3f}"
+    elif slower == "slower":
+        summary = f"FAIL_SLOWER {task['id']} warm took {wall_s:.1f}s, no faster than its cold {cold_s:.1f}s"
+    elif slower:
+        summary = f"FAIL_SLOWER {task['id']} warm answered but has no cold timing to beat (cold evidence missing or failed)"
     elif outcome == "set_aside":
-        summary = f"QUARANTINED_WALL {task['id']} kind={wall_kind} (blocking dependent warm contract)"
+        solved = f" solver={solver_state}" if solver_state else ""
+        summary = f"QUARANTINED_WALL {task['id']} kind={wall_kind}{solved} (blocking dependent warm contract)"
+    elif outcome == "wall_no_solver":
+        summary = f"FAIL {task['id']} outcome=wall_no_solver why=a bot wall on a node with no captcha solver configured"
+    elif outcome == "wall_unsolved":
+        summary = f"FAIL {task['id']} outcome=wall_unsolved why=a bot wall the agent never asked the solver about (unbrowse_challenge solve)"
     elif is_warm and browsed:
         summary = f"FAIL_KEY1 {task['id']} warm task opened browser (warm_browsed=true)"
     else:
@@ -650,13 +788,27 @@ def _evaluate_result(task: dict, res: dict) -> tuple[bool, str, dict]:
         "passed": passed,
         "browsed": browsed,
         "wall_kind": wall_kind,
+        "solver": solver_state,
         "wall_s": res.get("wall_s"),
+        "cold_wall_s": cold_s,
         "cost": cost_val,
         "saved_routes": run_gate.saved_routes(res) if not is_warm else None,
         "judge": res.get("judge"),
         "recorded_at": _utc_now(),
     }
     return passed, summary, evidence
+
+
+def _judge_inputs(bench_dir: Path, cfg: dict, slug: str, task: dict, res: dict) -> dict:
+    """What a result is judged against beyond itself: a warm task's cold evidence (to beat its time), and, only for a
+    task that stopped at a wall, whether its node had a captcha solver (read from the Keychain only then)."""
+    inputs: dict = {}
+    if task.get("after"):
+        cold_path = bench_dir / "evidence" / f"{slug}-cold.json"
+        inputs["cold"] = json.loads(cold_path.read_text()) if cold_path.is_file() else None
+    if res.get("outcome") == "set_aside" and "solver" in cfg:
+        inputs["solver"] = solver_ready(cfg)
+    return inputs
 
 
 def cmd_exec(args: argparse.Namespace) -> int:
@@ -688,7 +840,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
             return proc.returncode
         res = json.loads(proc.stdout.strip())
         run_gate.write_result(res, out_jsonl)
-        passed, summary, evidence = _evaluate_result(task, res)
+        passed, summary, evidence = _evaluate_result(task, res, **_judge_inputs(bench_dir, cfg, slug, task, res))
         evidence["contract"] = contract_name
         ev_dir = bench_dir / "evidence"
         ev_dir.mkdir(parents=True, exist_ok=True)
@@ -761,7 +913,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
         res = run_gate.run_one(task, rg_args, watch)
         if watch:
             watch.done.set()
-        passed, summary, evidence = _evaluate_result(task, res)
+        passed, summary, evidence = _evaluate_result(task, res, **_judge_inputs(bench_dir, cfg, slug, task, res))
         evidence["contract"] = contract_name
         ev_dir = bench_dir / "evidence"
         ev_dir.mkdir(parents=True, exist_ok=True)
@@ -825,6 +977,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     cfg = json.loads((bench_dir / "bench-config.json").read_text())
     reg_dir = bench_dir / ".contracts" / "regressions"
     defs = {p.stem: json.loads(p.read_text()) for p in sorted(reg_dir.glob("*.json"))}
+    floor_sites = set(_read_floor(bench_dir)["sites"])
     existing = {}
     cr_path = bench_dir / ".contract-runs" / "check-results.json"
     if cr_path.is_file():
@@ -874,7 +1027,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             return None
         ev_path = bench_dir / "evidence" / f"{name}.json"
         ev = json.loads(ev_path.read_text()) if ev_path.is_file() else {}
-        if ev.get("wall_kind") and not stop_on_wall:
+        if ev.get("wall_kind") and not stop_on_wall and ev.get("site") not in floor_sites:
             return None
         return {
             "contract": name,
@@ -936,7 +1089,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "status": status,
                     "started": started,
                     "checked": _utc_now(),
-                    "definition": definition_digest(defs[cold_name]),
+                    "definition": definition_digest(defs[cold_name], cold_name),
                 }
                 if warm_name:
                     if status == "PASS":
@@ -953,7 +1106,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                             "status": "BLOCKED",
                             "started": now,
                             "checked": now,
-                            "definition": definition_digest(defs[warm_name]),
+                            "definition": definition_digest(defs[warm_name], warm_name),
                         }
                 if _record_maybe_breakout(cold_name, status):
                     break
@@ -975,7 +1128,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                             "status": status,
                             "started": started,
                             "checked": _utc_now(),
-                            "definition": definition_digest(defs[wname]),
+                            "definition": definition_digest(defs[wname], wname),
                         }
                         _record_maybe_breakout(wname, status)
 
@@ -992,6 +1145,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         for fut in cf.as_completed(futs):
             fut.result()
 
+    raised = _raise_floor(bench_dir)
+    if raised:
+        print(f"FLOOR_RAISED {len(raised)} site(s) joined {FLOOR_FILE}: {', '.join(sorted(raised)[:20])}", flush=True)
+    if RATCHET in defs and not args.dry_run:
+        status, _ = _run_contract_subprocess(bench_dir, RATCHET, defs[RATCHET], dict(os.environ))
+        with results_lock:
+            _save_check_results(bench_dir, {RATCHET: {"status": status, "started": _utc_now(), "checked": _utc_now(),
+                                                       "definition": definition_digest(defs[RATCHET], RATCHET)}})
+        print(f"{status} {RATCHET}", flush=True)
     cmd_score(types.SimpleNamespace(bench_dir=str(bench_dir)))
     if stop_on_fail > 0 and len(breakouts) >= stop_on_fail:
         breakout_path = bench_dir / "breakout.json"
@@ -1005,6 +1167,71 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         return 3
     return 0
+
+
+def _read_floor(bench_dir: Path) -> dict:
+    path = bench_dir / FLOOR_FILE
+    try:
+        floor = json.loads(path.read_text())
+    except (OSError, ValueError):
+        floor = {}
+    floor.setdefault("sites", {})
+    return floor
+
+
+def _site_contracts(bench_dir: Path) -> dict[str, tuple[str, str | None]]:
+    """Each bench site's cold contract and its warm one (None for a site with no warm twin)."""
+    cfg = json.loads((bench_dir / "bench-config.json").read_text())
+    reg = bench_dir / ".contracts" / "regressions"
+    pairs: dict[str, tuple[str, str | None]] = {}
+    for site, slug in cfg["slug_by_site"].items():
+        if (reg / f"{slug}-cold.json").is_file():
+            warm = f"{slug}-warm" if (reg / f"{slug}-warm.json").is_file() else None
+            pairs[site] = (f"{slug}-cold", warm)
+    return pairs
+
+
+def _passing(history: dict, cold: str, warm: str | None) -> bool:
+    return history.get(cold, {}).get("status") == "PASS" and (warm is None or history.get(warm, {}).get("status") == "PASS")
+
+
+def _raise_floor(bench_dir: Path) -> list[str]:
+    """Add every site whose cold and warm both pass now to the floor. The floor only rises: nothing is ever removed."""
+    cr_path = bench_dir / ".contract-runs" / "check-results.json"
+    history = json.loads(cr_path.read_text()) if cr_path.is_file() else {}
+    floor = _read_floor(bench_dir)
+    raised = []
+    for site, (cold, warm) in _site_contracts(bench_dir).items():
+        if site not in floor["sites"] and _passing(history, cold, warm):
+            floor["sites"][site] = {"since": history[cold].get("checked") or _utc_now(), "cold": cold, "warm": warm}
+            raised.append(site)
+    if raised:
+        tmp = bench_dir / f"{FLOOR_FILE}.tmp"
+        tmp.write_text(json.dumps(floor, indent=2) + "\n")
+        tmp.replace(bench_dir / FLOOR_FILE)
+    return raised
+
+
+def cmd_ratchet(args: argparse.Namespace) -> int:
+    """The pass ratchet: every site on the floor still passes cold and warm. A floor site that doesn't is CHANGED, to be
+    read by hand, one site at a time, before it is called a regression (the gate's rule); either way the ratchet fails."""
+    bench_dir = Path(args.bench_dir).resolve()
+    _raise_floor(bench_dir)
+    cr_path = bench_dir / ".contract-runs" / "check-results.json"
+    history = json.loads(cr_path.read_text()) if cr_path.is_file() else {}
+    floor = _read_floor(bench_dir)["sites"]
+    pairs = _site_contracts(bench_dir)
+    changed = []
+    for site, held in sorted(floor.items()):
+        cold, warm = pairs.get(site, (held.get("cold"), held.get("warm")))
+        if not cold or not _passing(history, cold, warm):
+            now = f"cold={history.get(cold, {}).get('status', 'unrun')}" + (f" warm={history.get(warm, {}).get('status', 'unrun')}" if warm else "")
+            ev = bench_dir / "evidence" / f"{warm if warm and history.get(cold, {}).get('status') == 'PASS' else cold}.json"
+            changed.append(site)
+            print(f"CHANGED top1k:{site} passed since {held.get('since')}, now {now} (evidence {ev})", flush=True)
+    passing = sum(1 for site in floor if site in pairs and _passing(history, *pairs[site]))
+    print(f"RATCHET passes {passing} of a floor of {len(floor)}; {len(changed)} changed", flush=True)
+    return 1 if changed else 0
 
 
 def cmd_score(args: argparse.Namespace) -> int:
@@ -1098,6 +1325,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--signing-program", default=None)
     p_init.add_argument("--scratch-script", default=None)
     p_init.add_argument("--scratch-root", default="/tmp")
+    p_init.add_argument("--solver", choices=("keychain", "env", "node", "none"), default="keychain",
+                        help="Captcha solver for each node: the owner's key from the Keychain (default), the caller's "
+                             "UNBROWSE_CAPTCHA_SOLVER, the live node's own config, or none")
     p_init.set_defaults(func=cmd_init)
 
     p_exec = sub.add_parser("exec", help="Execute a single cold or warm bench contract")
@@ -1116,6 +1346,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--stop-on-wall", action="store_true", help="Also count quarantined walls toward --stop-on-fail")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.set_defaults(func=cmd_run)
+
+    p_ratchet = sub.add_parser("ratchet", help="Fail when a site that passed cold and warm no longer does")
+    p_ratchet.add_argument("--bench-dir", required=True)
+    p_ratchet.set_defaults(func=cmd_ratchet)
 
     p_score = sub.add_parser("score", help="Summarize contract DAG results")
     p_score.add_argument("--bench-dir", required=True)
