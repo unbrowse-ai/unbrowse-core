@@ -22,8 +22,8 @@
     ".contracts/verify_bench_slice.py"
   ],
   "qualified": {
-    "at": "2026-11-28T19:45:11.087576+00:00",
-    "by": "pre-work",
-    "exit": 1
+    "at": "2026-11-28T20:09:56.437302+00:00",
+    "by": "unqualified",
+    "reason": "re-declared after the live witness's claim was corrected; it was seen failing pre-work at its first declaration (no extras slice existed)"
   }
 }
