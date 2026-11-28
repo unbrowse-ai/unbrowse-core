@@ -34,8 +34,9 @@ jobs:
     name: Report into the pull request
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+      (github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.conclusion != 'cancelled')
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 15
     permissions:
       actions: read
