@@ -89,7 +89,7 @@ function inRealm(e) {
   return e;
 }
 const guard = (f) => function () { try { return f.apply(undefined, arguments); } catch (e) { throw inRealm(e); } };
-const handlers = { uncaughtException: null, unhandledRejection: null };
+const handlers = { uncaughtException: null, unhandledRejection: null, call: null };
 process.on('uncaughtException', (e) => { const f = handlers.uncaughtException; if (typeof f === 'function') { try { f(inRealm(e)); } catch (x) {} } });
 process.on('unhandledRejection', (e) => { const f = handlers.unhandledRejection; if (typeof f === 'function') { try { f(inRealm(e)); } catch (x) {} } });
 let out = '';
@@ -112,7 +112,10 @@ process.stdin.on('data', (d) => {
     const text = inbuf.slice(0, i);
     inbuf = inbuf.slice(i + 1);
     let id = 0;
-    try { id = Number(JSON.parse(text).id); } catch (e) {}
+    let msg = null;
+    try { msg = JSON.parse(text); id = Number(msg.id); } catch (e) {}
+    // A page kept booted is called again: the node's `call` line, answered with a `value` line (`H.answer`).
+    if (msg && msg.t === 'call') { const f = handlers.call; if (typeof f === 'function') { try { f(String(msg.id), String(msg.ctx == null ? 'null' : msg.ctx)); } catch (e) {} } continue; }
     const cb = pending.get(id);
     if (cb) { pending.delete(id); try { cb(text); } catch (e) { const f = handlers.uncaughtException; if (typeof f === 'function') { try { f(inRealm(e)); } catch (x) {} } } }
   }
@@ -154,6 +157,9 @@ Object.assign(H, {
   log: guard((s) => { if (debug) { try { process.stderr.write(String(s)); } catch (e) {} } }),
   out: guard((s) => { if (out.length < OUT_MAX) out += String(s); }),
   exit: guard(() => { line({ t: 'done', out }); process.exit(0); }),
+  // A page kept booted says it is done with its first answer and stays, to be called again.
+  served: guard(() => { line({ t: 'done', out }); out = ''; }),
+  answer: guard((id, v) => { line({ t: 'value', id: Number(id), v: String(v) }); }),
   on: guard((ev, f) => { if (ev in handlers) handlers[ev] = f; }),
   timer: guard((cb, ms) => {
     const id = ++timerIds;
@@ -249,6 +255,8 @@ const process = {
   stderr: { write: (s) => { H.log(String(s)); return true; } },
   stdout: { write: (s) => { H.out(String(s)); return true; } },
   exit: () => H.exit(),
+  served: () => H.served(),
+  answer: (id, v) => H.answer(String(id), String(v)),
   on: (ev, f) => { H.on(String(ev), f); },
 };
 const setTimeout = (f, ms, ...args) => H.timer(() => { if (typeof f === 'function') f(...args); }, ms);
@@ -720,7 +728,11 @@ let settleTimer = null;
 // loader asked for. A route can keep only what the call touched, and a generator can see the module list it is in.
 const used = [];
 const noteUsed = (url) => { try { if (used.indexOf(url) < 0) used.push(url); } catch (e) {} };
-const done = () => { let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} let global; try { if (spec.readGlobal) { const v = g[spec.readGlobal]; global = v == null ? '' : String(v); } } catch (e) { global = ''; } let cookies = []; try { cookies = Array.from(jar.entries()); } catch (e) {} if (process.env.UNBROWSE_SIGN_DEBUG) { try { const uniq = Array.from(new Set(typeof descMissing !== 'undefined' ? descMissing : [])); process.stderr.write('[desc] ' + uniq.join(' ') + '\n'); } catch (e) {} } process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values, global, cookies, targets: spec.targets || [], seen: Array.from(targetSeen) })); process.exit(0); };
+let doneOnce = false;
+const done = () => { if (doneOnce) return; doneOnce = true; let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} let global; try { if (spec.readGlobal) { const v = g[spec.readGlobal]; global = v == null ? '' : String(v); } } catch (e) { global = ''; } let cookies = []; try { cookies = Array.from(jar.entries()); } catch (e) {} if (process.env.UNBROWSE_SIGN_DEBUG) { try { const uniq = Array.from(new Set(typeof descMissing !== 'undefined' ? descMissing : [])); process.stderr.write('[desc] ' + uniq.join(' ') + '\n'); } catch (e) {} } process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values, global, cookies, targets: spec.targets || [], seen: Array.from(targetSeen) })); if (spec.serve) process.served(); else process.exit(0); };
+// A page kept booted for a function of its own (`spec.serve`): each call of the node's runs the function again on this
+// page, with the call's own fields, and answers its value; the page is not booted again.
+if (spec.serve) process.on('call', (id, ctxText) => { (async () => { let v = ''; try { const f = g.__ub_call; if (typeof f === 'function') { const ctx = JSON.parse(ctxText); v = await f(ctx); } } catch (e) {} process.answer(id, v == null ? '' : String(v)); })(); });
 // The call(s) the route asks about: once the page has made them all, a short grace is enough. A call after that is
 // not the signature this boot was for, and waiting the whole quiet window for it is time the caller pays. The window
 // is armed in many places (a fetch in flight, a chunk, the page's own answer); every arm reads this, so no later
@@ -1132,15 +1144,30 @@ const tags = [];
 // made at run time (`createElement('div'); id='root'; appendChild`), so it is in no markup the walk carried, and a
 // lookup by id must still find it. These are the shim's own realm-isolated nodes, not a real DOM's.
 const created = [];
+// The document as a tree, as a browser's parser builds it: each tag knows its parent (an index into `tags`, -1 for the
+// top) and its child nodes in order (`{ t: index }` for an element, `{ text }` for the text between tags). A void
+// element and a self-closed one hold nothing; a closing tag closes the nearest open element of its name.
+const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+const top = { kids: [] };
 const parseTags = (src) => {
   let i = 0;
   const lower = src.toLowerCase();
+  const open = [];
+  const holder = () => (open.length ? tags[open[open.length - 1]] : top);
   while (i < src.length) {
     const at = src.indexOf('<', i);
+    if (at > i || at < 0) { const t = src.slice(i, at < 0 ? src.length : at); if (t) holder().kids.push({ text: t }); }
     if (at < 0) break;
     if (src.startsWith('<!--', at)) { const e = src.indexOf('-->', at); i = e < 0 ? src.length : e + 3; continue; }
     const c = src[at + 1] || '';
-    if (c === '!' || c === '?' || c === '/') { const e = src.indexOf('>', at); i = e < 0 ? src.length : e + 1; continue; }
+    if (c === '/') {
+      const e = src.indexOf('>', at);
+      const name = (src.slice(at + 2, e < 0 ? src.length : e).match(/^([a-zA-Z][-a-zA-Z0-9]*)/) || [])[1];
+      if (name) { const k = open.map((n) => tags[n].tag).lastIndexOf(name.toLowerCase()); if (k >= 0) open.length = k; }
+      i = e < 0 ? src.length : e + 1;
+      continue;
+    }
+    if (c === '!' || c === '?') { const e = src.indexOf('>', at); i = e < 0 ? src.length : e + 1; continue; }
     const e = src.indexOf('>', at);
     if (e < 0) break;
     const inner = src.slice(at + 1, e);
@@ -1151,29 +1178,59 @@ const parseTags = (src) => {
     const re = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*("([^"]*)"|'([^']*)'|([^\s"'>]+))/g;
     let a;
     while ((a = re.exec(inner))) attrs[a[1].toLowerCase()] = a[3] !== undefined ? a[3] : a[4] !== undefined ? a[4] : a[5];
+    const parent = open.length ? open[open.length - 1] : -1;
     if (tag === 'script' || tag === 'style') {
       const close = lower.indexOf('</' + tag, e + 1);
-      tags.push({ tag, attrs, start: at, end: e + 1, close: close < 0 ? src.length : close });
+      const body = src.slice(e + 1, close < 0 ? src.length : close);
+      tags.push({ tag, attrs, start: at, end: e + 1, close: close < 0 ? src.length : close, parent, kids: body ? [{ text: body }] : [] });
+      holder().kids.push({ t: tags.length - 1 });
       i = close < 0 ? src.length : close;
+      const shut = src.indexOf('>', i);
+      i = shut < 0 ? src.length : shut + 1;
       continue;
     }
-    tags.push({ tag, attrs, start: at, end: e + 1, close: -1 });
+    tags.push({ tag, attrs, start: at, end: e + 1, close: -1, parent, kids: [] });
+    holder().kids.push({ t: tags.length - 1 });
+    if (!VOID.has(tag) && !/\/\s*$/.test(inner)) open.push(tags.length - 1);
     i = e + 1;
   }
 };
 parseTags(spec.html || '');
-const matches = (el, sel) => {
-  sel = String(sel || '').trim();
-  let m = sel.match(/^([a-zA-Z][-a-zA-Z0-9]*)$/);
-  if (m) return el.tag === m[1].toLowerCase();
-  m = sel.match(/^#([\w-]+)$/);
-  if (m) return el.attrs.id === m[1];
-  m = sel.match(/^(?:([a-zA-Z][-a-zA-Z0-9]*))?\[([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]*))\]$/);
+// A selector as a browser reads one, for the shapes a page's own code asks with: a comma list of compound selectors,
+// each a tag (or `*`), an `#id`, `.class`es and `[attr]`s with any of the attribute operators. A selector with a
+// combinator (a descendant, a child) matches nothing here, as before. `tagOf` and `attrOf` read the node at hand.
+const selects = (sel, tagOf, attrOf) => String(sel || '').split(',').some((one) => {
+  const part = one.trim();
+  if (!part || /[\s>+~](?![^\[]*\])/.test(part)) return false;
+  const re = /^(\*|[a-zA-Z][-a-zA-Z0-9]*)?((?:#[\w-]+|\.[\w-]+|\[[^\]]+\])*)$/;
+  const m = part.match(re);
   if (!m) return false;
-  const want = m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : m[5];
-  return (!m[1] || el.tag === m[1].toLowerCase()) && el.attrs[m[2].toLowerCase()] === want;
-};
+  if (m[1] && m[1] !== '*' && String(tagOf() || '').toLowerCase() !== m[1].toLowerCase()) return false;
+  const bits = m[2].match(/#[\w-]+|\.[\w-]+|\[[^\]]+\]/g) || [];
+  return bits.every((b) => {
+    if (b[0] === '#') return attrOf('id') === b.slice(1);
+    if (b[0] === '.') return String(attrOf('class') || '').split(/\s+/).includes(b.slice(1));
+    const a = b.slice(1, -1).match(/^\s*([\w:-]+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\s]*)))?\s*$/);
+    if (!a) return false;
+    const have = attrOf(a[1].toLowerCase());
+    if (!a[2]) return have !== null && have !== undefined;
+    if (have === null || have === undefined) return false;
+    const want = a[3] !== undefined ? a[3] : a[4] !== undefined ? a[4] : a[5];
+    const v = String(have);
+    switch (a[2]) {
+      case '=': return v === want;
+      case '~=': return v.split(/\s+/).includes(want);
+      case '|=': return v === want || v.startsWith(want + '-');
+      case '^=': return want !== '' && v.startsWith(want);
+      case '$=': return want !== '' && v.endsWith(want);
+      case '*=': return want !== '' && v.includes(want);
+    }
+    return false;
+  });
+});
+const matches = (el, sel) => selects(sel, () => el.tag, (k) => (k in el.attrs ? el.attrs[k] : null));
 const elementOf = (el) => {
+  if (el._node) return el._node;
   const src = spec.html || '';
   // A parsed element is an element to a page's own framework too: React's `createRoot` refuses anything whose
   // `nodeType` is not 1 (error #299), and the mount node is one of these.
@@ -1189,55 +1246,44 @@ const elementOf = (el) => {
   // element has a parent that can take it, as a browser's document does. The inserted script is the page's own; the
   // harness's loader runs it when it is a harness node, and a third-party tag's no-op keeps the boot going.
   out.parentNode = out.parentNode || { insertBefore: (n) => n, appendChild: (n) => n, removeChild: (n) => n, replaceChild: (n) => n, childNodes: [], removeChildNode: noop };
-  const merged = Object.assign({}, dom(), out);
+  const baseDom = dom();
+  const merged = Object.assign({}, baseDom, out);
   // `dom()` holds ownerDocument as a non-enumerable getter, so the copy above drops it; a framework's `createRoot`
   // reads `node.ownerDocument` on the mount node it looked up by id, and the read of undefined stops the render.
   // Re-hold it here as a getter (not evaluated now: the document is still being built when the first tags are parsed).
   Object.defineProperty(merged, 'ownerDocument', { configurable: true, get: () => (typeof g !== 'undefined' ? g.document : null) });
-  // Sibling navigation on parsed tags: inline scripts frequently inspect `document.currentScript.previousElementSibling`
-  // or call `document.currentScript.remove()` during hydration. Skip container ancestors (`html`, `head`, `body`).
+  // Its place in the tree: its children and child nodes (text too), its parent, its siblings, and the descendants a
+  // scoped query reads. Read when asked, so a node is built once and the tree is walked only where the page walks it.
+  el._node = merged;
+  // The served attributes answer first, then what the page set on the node since (`setAttribute`).
+  const later = { get: baseDom.getAttribute, has: baseDom.hasAttribute };
+  merged.getAttribute = (k) => { const n = String(k).toLowerCase(); if (n in el.attrs) return el.attrs[n]; const v = later.get ? later.get.call(merged, k) : null; return v === undefined ? null : v; };
+  merged.hasAttribute = (k) => String(k).toLowerCase() in el.attrs || !!(later.has && later.has.call(merged, k));
+  const kids = () => (el.kids || []).map((k) => (k.t !== undefined ? elementOf(tags[k.t]) : { nodeType: 3, nodeName: '#text', textContent: k.text, nodeValue: k.text, data: k.text, parentNode: merged }));
+  const elements = () => (el.kids || []).filter((k) => k.t !== undefined).map((k) => elementOf(tags[k.t]));
+  const below = () => { const out = []; const walk = (t) => { for (const k of t.kids || []) if (k.t !== undefined) { out.push(tags[k.t]); walk(tags[k.t]); } }; walk(el); return out; };
   const tagIdx = tags.indexOf(el);
-  if (tagIdx >= 0) {
-    const prevTag = () => {
-      for (let j = tagIdx - 1; j >= 0; j--) {
-        const p = tags[j];
-        if (p.tag === 'html' || p.tag === 'head' || p.tag === 'body') continue;
-        if (p.close >= 0 && el.start != null && p.close > el.start) continue;
-        return elementOf(p);
-      }
-      return null;
-    };
-    const nextTag = () => {
-      const after = el.close >= 0 ? el.close : el.end;
-      for (let j = tagIdx + 1; j < tags.length; j++) {
-        const n = tags[j];
-        if (n.start != null && after != null && n.start < after) continue;
-        return elementOf(n);
-      }
-      return null;
-    };
-    Object.defineProperty(merged, 'previousElementSibling', { configurable: true, get: prevTag });
-    Object.defineProperty(merged, 'previousSibling', { configurable: true, get: prevTag });
-    Object.defineProperty(merged, 'nextElementSibling', { configurable: true, get: nextTag });
-    Object.defineProperty(merged, 'nextSibling', { configurable: true, get: nextTag });
-  }
+  const siblings = () => ((el.parent >= 0 ? tags[el.parent] : top).kids || []).filter((k) => k.t !== undefined).map((k) => k.t);
+  const prevEl = () => { const s = siblings(); const p = s.indexOf(tagIdx); return p > 0 ? elementOf(tags[s[p - 1]]) : null; };
+  const nextEl = () => { const s = siblings(); const p = s.indexOf(tagIdx); return p >= 0 && p + 1 < s.length ? elementOf(tags[s[p + 1]]) : null; };
+  const fake = merged.parentNode;
+  const tree = {
+    children: () => elements(), childNodes: () => kids(), firstChild: () => kids()[0] || null, lastChild: () => kids().slice(-1)[0] || null,
+    firstElementChild: () => elements()[0] || null, lastElementChild: () => elements().slice(-1)[0] || null, childElementCount: () => elements().length,
+    parentElement: () => (el.parent >= 0 ? elementOf(tags[el.parent]) : null), parentNode: () => (el.parent >= 0 ? elementOf(tags[el.parent]) : fake),
+    previousElementSibling: prevEl, previousSibling: prevEl, nextElementSibling: nextEl, nextSibling: nextEl,
+    className: () => el.attrs.class || '', classList: () => { const c = String(el.attrs.class || '').split(/\s+/).filter(Boolean); return Object.assign(c, { contains: (x) => c.includes(x) }); },
+  };
+  for (const [k, f] of Object.entries(tree)) Object.defineProperty(merged, k, { configurable: true, enumerable: false, get: f });
+  merged.querySelector = (sel) => { const t = below().find((x) => matches(x, sel)); return t ? elementOf(t) : null; };
+  merged.querySelectorAll = (sel) => below().filter((x) => matches(x, sel)).map(elementOf);
+  merged.getElementsByTagName = (t) => merged.querySelectorAll(t);
+  if (fake && typeof merged.insertBefore !== 'function') merged.insertBefore = fake.insertBefore;
   return merged;
 };
 // A selector read on a live node the page created (its id and attributes are its own, set after it was made), the
 // same shapes `matches` reads on a parsed tag.
-const matchesNode = (n, sel) => {
-  sel = String(sel || '').trim();
-  let m = sel.match(/^([a-zA-Z][-a-zA-Z0-9]*)$/);
-  if (m) return String(n.tagName || '').toLowerCase() === m[1].toLowerCase();
-  m = sel.match(/^#([\w-]+)$/);
-  if (m) return n.id === m[1];
-  m = sel.match(/^(?:([a-zA-Z][-a-zA-Z0-9]*))?\[([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]*))\]$/);
-  if (!m) return false;
-  const want = m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : m[5];
-  const key = m[2].toLowerCase();
-  const val = key === 'id' ? n.id : (n.getAttribute ? n.getAttribute(m[2]) : null);
-  return (!m[1] || String(n.tagName || '').toLowerCase() === m[1].toLowerCase()) && val === want;
-};
+const matchesNode = (n, sel) => selects(sel, () => n.tagName, (k) => (k === 'id' ? (n.id || null) : k === 'class' ? (n.className || (n.getAttribute ? n.getAttribute('class') : null)) : (n.getAttribute ? n.getAttribute(k) : null)));
 const q = (sel) => { const el = tags.find((t) => matches(t, sel)); if (el) return elementOf(el); return created.find((n) => matchesNode(n, sel)) || null; };
 const qa = (sel) => tags.filter((t) => matches(t, sel)).map(elementOf).concat(created.filter((n) => matchesNode(n, sel)));
 // What any node a page touches can do: a script it inserts, a node it removes, a listener it adds. A page's boot code
@@ -1308,10 +1354,86 @@ const withText = (o) => {
   // would overwrite the block's own text (a JSON state block read by id came back empty).
   return o;
 };
+// An animation the page runs on an element (Web Animations), held as the page sets it: its keyframes, duration and
+// easing, and the moment it stands at. What the element shows at that moment is what `getComputedStyle` answers for
+// the animated properties, as a browser's style engine does: a page that hashes what its own animation shows signs
+// with what a browser would show (a colour between the keyframes' as the easing has it, a turn as its matrix).
+const easingOf = (s) => {
+  const named = { linear: [0, 0, 1, 1], ease: [0.25, 0.1, 0.25, 1], 'ease-in': [0.42, 0, 1, 1], 'ease-out': [0, 0, 0.58, 1], 'ease-in-out': [0.42, 0, 0.58, 1] };
+  const m = /cubic-bezier\(([^)]+)\)/.exec(String(s || ''));
+  const [x1, y1, x2, y2] = m ? m[1].split(',').map(Number) : (named[String(s || 'linear').trim()] || named.linear);
+  const at = (t, a, b) => 3 * a * (1 - t) * (1 - t) * t + 3 * b * (1 - t) * t * t + t * t * t;
+  return (x) => {
+    if (x <= 0 || x >= 1) return x;
+    let lo = 0, hi = 1, mid = 0;
+    for (let i = 0; i < 60; i++) { mid = (lo + hi) / 2; const v = at(mid, x1, x2); if (Math.abs(v - x) < 1e-7) break; if (v < x) lo = mid; else hi = mid; }
+    return at(mid, y1, y2);
+  };
+};
+// Keyframes as a list of frames, whichever way the page wrote them: a list of frames, or one frame of lists.
+const keyframesOf = (frames) => {
+  let list = Array.isArray(frames) ? frames.slice() : [frames || {}];
+  if (list.length === 1 && Object.values(list[0] || {}).some(Array.isArray)) {
+    const one = list[0];
+    const n = Math.max(...Object.values(one).filter(Array.isArray).map((v) => v.length));
+    list = Array.from({ length: n }, (_, i) => { const f = {}; for (const [k, v] of Object.entries(one)) f[k] = Array.isArray(v) ? v[Math.min(i, v.length - 1)] : v; return f; });
+  }
+  return list;
+};
+const animationOn = (el, frames, opts) => {
+  const o = typeof opts === 'number' ? { duration: opts } : (opts || {});
+  const a = {
+    currentTime: 0, playState: 'running', duration: Number(o.duration) || 0, frames: keyframesOf(frames), ease: easingOf(o.easing),
+    pause() { this.playState = 'paused'; }, play() { this.playState = 'running'; }, reverse: noop,
+    cancel() { this.playState = 'idle'; if (el.__ub_anim === this) el.__ub_anim = null; }, finish() { this.currentTime = this.duration; this.playState = 'finished'; },
+    addEventListener: noop, removeEventListener: noop, onfinish: null, oncancel: null, finished: Promise.resolve(), ready: Promise.resolve(),
+  };
+  a.effect = { getComputedTiming: () => ({ duration: a.duration, progress: a.duration ? Math.min(Math.max(a.currentTime / a.duration, 0), 1) : 0 }), getKeyframes: () => a.frames };
+  el.__ub_anim = a;
+  return a;
+};
+const rgbOf = (c) => {
+  const t = String(c).trim();
+  let m = /^#([0-9a-f]{3,8})$/i.exec(t);
+  if (m) { let h = m[1]; if (h.length <= 4) h = h.split('').map((x) => x + x).join(''); return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)); }
+  m = /^rgba?\(([^)]+)\)$/i.exec(t);
+  return m ? m[1].split(/[\s,\/]+/).filter(Boolean).slice(0, 3).map(Number) : null;
+};
+const degOf = (t) => { const m = /rotate\(\s*(-?[\d.]+)(deg|rad|turn)?\s*\)/.exec(String(t)); if (!m) return String(t).trim() === 'none' ? 0 : null; const v = parseFloat(m[1]); return m[2] === 'rad' ? v * 180 / Math.PI : m[2] === 'turn' ? v * 360 : v; };
+const sig6 = (v) => String(+(+v).toPrecision(6));
+const shownBy = (a) => {
+  const out = {};
+  const n = a.frames.length;
+  if (!n) return out;
+  const x = a.ease(a.duration ? Math.min(Math.max(a.currentTime / a.duration, 0), 1) : 0);
+  const seg = n === 1 ? 0 : Math.min(Math.floor(x * (n - 1)), n - 2);
+  const from = a.frames[seg], to = a.frames[Math.min(seg + 1, n - 1)];
+  const p = easingOf(from.easing)(n === 1 ? 0 : x * (n - 1) - seg);
+  for (const k of Object.keys(from)) {
+    if (k === 'easing' || k === 'offset' || k === 'composite') continue;
+    const v = from[k], w = to[k] === undefined ? v : to[k];
+    let shown;
+    const [cv, cw] = [rgbOf(v), rgbOf(w)];
+    const [dv, dw] = [degOf(v), degOf(w)];
+    if (cv && cw) shown = 'rgb(' + cv.map((c, i) => Math.round(c + (cw[i] - c) * p)).join(', ') + ')';
+    else if (k === 'transform' && dv !== null && dw !== null) { const r = (dv + (dw - dv) * p) * Math.PI / 180; shown = 'matrix(' + [Math.cos(r), Math.sin(r), -Math.sin(r), Math.cos(r), 0, 0].map(sig6).join(', ') + ')'; }
+    else if (/^-?[\d.]+[a-z%]*$/i.test(String(v).trim()) && /^-?[\d.]+[a-z%]*$/i.test(String(w).trim())) { const unit = String(v).trim().replace(/^-?[\d.]+/, ''); shown = sig6(parseFloat(v) + (parseFloat(w) - parseFloat(v)) * p) + unit; }
+    else shown = String(p < 0.5 ? v : w);
+    out[k] = shown;
+    out[k.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase())] = shown;
+  }
+  return out;
+};
+const computedStyle = (el) => {
+  const out = { getPropertyValue: (prop) => (out[prop] !== undefined && typeof out[prop] === 'string' ? out[prop] : '') };
+  if (el && el.__ub_anim) Object.assign(out, shownBy(el.__ub_anim));
+  return out;
+};
 const dom = () => withText({
   style: {}, dataset: {}, setAttribute: noop, getAttribute: () => null, removeAttribute: noop, hasAttribute: () => false,
   appendChild: (c) => inserted(c), insertBefore: (c) => inserted(c), append: (c) => void inserted(c), prepend: noop, removeChild: (c) => c, remove: noop,
   addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true,
+  animate(frames, opts) { return animationOn(this, frames, opts); }, getAnimations() { return this.__ub_anim ? [this.__ub_anim] : []; },
   querySelector: (s) => q(s), querySelectorAll: (s) => qa(s), getElementsByTagName: (t) => qa(t),
   contains: () => false, cloneNode: () => el(), getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }),
   children: [], childNodes: [], parentNode: null, previousElementSibling: null, nextElementSibling: null, previousSibling: null, nextSibling: null, focus: noop, click: noop, offsetWidth: 0, offsetHeight: 0,
@@ -1424,9 +1546,10 @@ let g = {
   dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; },
   requestAnimationFrame: (f) => setTimeout(() => f(Date.now()), 16), cancelAnimationFrame: noop,
   requestIdleCallback: (f) => setTimeout(() => f({ timeRemaining: () => 50, didTimeout: false }), 1), cancelIdleCallback: noop,
-  // What a page's code measures and watches: a computed style, an observer it starts. A stub that answers '' keeps the
-  // code running; the values that matter are the ones the page records in its own state, which the sandbox carries.
-  getComputedStyle: () => ({ getPropertyValue: () => '', ...{} }),
+  // What a page's code measures and watches: a computed style, an observer it starts. A property an animation of the
+  // page's own moves is answered as a browser shows it at the animation's moment (`computedStyle`); any other answers
+  // '', which keeps the code running, and the values that matter are the ones the page records in its own state.
+  getComputedStyle: (el) => computedStyle(el),
   // The platform's own data types come from the runtime: a bundle builds a Blob, a FormData, a Request, and reads
   // them the way a browser would.
   Blob, File: typeof File === 'function' ? File : undefined, FormData, Headers, Request, Response, AbortController,
@@ -1539,6 +1662,9 @@ try {
 try { g.ReadableStream = ReadableStream; g.TextDecoder = TextDecoder; g.TextEncoder = TextEncoder; } catch (e) {}
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 g.Worker = UbWorker; g.SharedWorker = UbWorker;
+// A program's answer still to come is the page still working: the quiet time stops while it is pending and starts
+// again when it comes (`run_program_on_page_many` waits on each answer through this).
+Object.defineProperty(g, '__ub_working', { configurable: false, enumerable: false, value: (p) => { if (settleTimer) clearTimeout(settleTimer); return Promise.resolve(p).finally(() => arm()); } });
 nudge(g.document);
 // A bundle keeps its module graph behind a closure, but a chunk's push hands it out: webpack replaces the chunk
 // array's `push` with a callback, and every factory it copies is called with `(module, exports, require)`. Watching
@@ -3075,6 +3201,204 @@ fn answer_with(v: &serde_json::Value, net: &mut Net<'_>, page: Option<&url::Url>
     }
 }
 
+/// A page booted once in the sandbox and kept, for a function of its own script called again on each call
+/// (`route.value-dag`): the booted page is a node whose value depends only on the route's page, markup and scripts, so
+/// it is cached for as long as those stand, and each call runs only the function. The child is the same confined run
+/// as any other; it is killed when it is dropped, past its memory, or when it stops answering.
+struct Warm {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    rx: std::sync::mpsc::Receiver<Option<String>>,
+    _dir: RunDir,
+    calls: u64,
+    used: std::time::Instant,
+}
+
+impl Drop for Warm {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// How long a page kept booted is kept unused, and how many are kept at once.
+const WARM_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+const WARM_HELD: usize = 4;
+/// The most a call of a page kept booted may take.
+const WARM_CALL: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl Warm {
+    /// Boots `shim` with `spec` and `input` as a run that stays (`spec.serve`), and waits for its first answer: the
+    /// child kept, and what it said when done.
+    fn boot(program: &str, shim: &str, spec: &serde_json::Value, input: &str, limits: Limits) -> Option<(Warm, String)> {
+        use std::io::{BufRead, Read};
+        let c = confined(program)?;
+        let dir = RunDir::new("warm")?;
+        let boot = dir.write("boot.js", BOOT.as_bytes())?;
+        let shim = dir.write("shim.js", format!("((H) => {{\n{PRELUDE}\n{shim}\n}})").as_bytes())?;
+        let spec_path = dir.write("spec.json", spec.to_string().as_bytes())?;
+        let input_path = dir.write("input", input.as_bytes())?;
+        // The CPU a kept page may spend over its whole life: many calls, each a function's run.
+        let mut cmd = c.command(&dir, limits.ready + limits.wall + WARM_IDLE);
+        let debug = std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some();
+        cmd.arg(&boot).arg(&shim).arg(&spec_path).arg(&input_path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if debug { Stdio::piped() } else { Stdio::null() });
+        let mut child = cmd.spawn().ok()?;
+        if let Some(said) = child.stderr.take() {
+            relay_console(said);
+        }
+        let stdout = child.stdout.take()?;
+        let stdin = child.stdin.take()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(64);
+        std::thread::spawn(move || {
+            let mut r = std::io::BufReader::new(stdout);
+            loop {
+                let mut buf = Vec::new();
+                match (&mut r).take(LINE_MAX as u64 + 1).read_until(b'\n', &mut buf) {
+                    Ok(n) if n > 0 && buf.len() <= LINE_MAX && buf.ends_with(b"\n") => {
+                        if tx.send(Some(String::from_utf8_lossy(&buf).into_owned())).is_err() {
+                            return;
+                        }
+                    }
+                    _ => {
+                        let _ = tx.send(None);
+                        return;
+                    }
+                }
+            }
+        });
+        let mut warm = Warm { child, stdin, rx, _dir: dir, calls: 0, used: std::time::Instant::now() };
+        let deadline = std::time::Instant::now() + limits.ready + limits.wall;
+        let out = warm.until(deadline, |said| (said.get("t").and_then(|t| t.as_str()) == Some("done")).then(|| said.get("out").and_then(|o| o.as_str()).unwrap_or_default().to_string()))?;
+        Some((warm, out))
+    }
+
+    /// Reads the run's lines until `wanted` takes one, refusing every request the page makes (a function's page has
+    /// no line to the network), and watching the run's memory. None at the deadline or when the run ends.
+    fn until<T>(&mut self, deadline: std::time::Instant, mut wanted: impl FnMut(&serde_json::Value) -> Option<T>) -> Option<T> {
+        use std::io::Write;
+        loop {
+            let left = deadline.checked_duration_since(std::time::Instant::now())?;
+            if resident_mb(self.child.id()).is_some_and(|mb| mb > memory_mb()) {
+                eprintln!("   [sign] a page kept booted held more than {} MiB and was closed", memory_mb());
+                return None;
+            }
+            let line = match self.rx.recv_timeout(left.min(std::time::Duration::from_millis(20))) {
+                Ok(Some(line)) => line,
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            };
+            let said: serde_json::Value = serde_json::from_str(&line).ok()?;
+            if said.get("t").and_then(|t| t.as_str()) == Some("net") {
+                let mut reply = refused("a page kept for its function has no line to the network");
+                reply["id"] = said.get("id").cloned().unwrap_or_default();
+                let mut text = reply.to_string();
+                text.push('\n');
+                self.stdin.write_all(text.as_bytes()).ok()?;
+                self.stdin.flush().ok()?;
+                continue;
+            }
+            if let Some(found) = wanted(&said) {
+                return Some(found);
+            }
+        }
+    }
+
+    /// The function's value for one call's fields, from the page as it stands booted.
+    fn call(&mut self, ctx: &serde_json::Value) -> Option<String> {
+        use std::io::Write;
+        self.calls += 1;
+        self.used = std::time::Instant::now();
+        let id = 1_000_000_000 + self.calls;
+        let mut line = serde_json::json!({ "t": "call", "id": id, "ctx": ctx.to_string() }).to_string();
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).ok()?;
+        self.stdin.flush().ok()?;
+        let deadline = std::time::Instant::now() + WARM_CALL;
+        self.until(deadline, |said| (said.get("t").and_then(|t| t.as_str()) == Some("value") && said.get("id").and_then(|i| i.as_u64()) == Some(id)).then(|| said.get("v").and_then(|v| v.as_str()).unwrap_or_default().to_string()))
+    }
+}
+
+/// The pages kept booted, by what they were booted from.
+static WARM_PAGES: std::sync::Mutex<Vec<(u64, Warm)>> = std::sync::Mutex::new(Vec::new());
+
+/// A program's value for one call's fields (`ctx`) on the page-shaped runtime, as [`run_program_on_page`] makes it,
+/// from a page booted once and kept: the first call boots the page and keeps it; each later call with the same
+/// program, page, markup, scripts, browser and storage runs only the program in it. A page that stops answering is
+/// dropped and booted again. Answers the value, or why there is none.
+#[allow(clippy::too_many_arguments)]
+pub fn run_program_on_page_warm(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer], scripts: &[(String, String)]) -> Result<String, String> {
+    warm_value(program, ctx, fingerprint, storage, page_url, html, answers, scripts).map(|(v, _)| v)
+}
+
+/// [`run_program_on_page_warm`], and whether this call booted the page.
+#[allow(clippy::too_many_arguments)]
+fn warm_value(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer], scripts: &[(String, String)]) -> Result<(String, bool), String> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (program, page_url, html, scripts, fingerprint.to_string(), serde_json::to_string(&storage.local).unwrap_or_default(), serde_json::to_string(&storage.session).unwrap_or_default()).hash(&mut h);
+    let key = h.finish();
+    {
+        let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|(_, w)| w.used.elapsed() < WARM_IDLE);
+        if let Some(i) = held.iter().position(|(k, _)| *k == key) {
+            let (_, mut warm) = held.remove(i);
+            if let Some(v) = warm.call(ctx).filter(|v| !v.is_empty()) {
+                if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                    eprintln!("   [sign] the page kept booted answered its function's call {}", warm.calls);
+                }
+                held.push((key, warm));
+                return Ok((v, false));
+            }
+            // A page that stopped answering, or answered nothing: dropped (killed), and booted afresh below.
+        }
+    }
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        // What the page kept booted is keyed on, part by part: a page booted again names the part that moved.
+        let part = |v: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            v(&mut h);
+            h.finish() % 100_000
+        };
+        eprintln!(
+            "   [sign] booting a page to keep: program {} page {} markup {} scripts {} browser {} storage {}/{}",
+            part(&|h| program.hash(h)),
+            part(&|h| page_url.hash(h)),
+            part(&|h| html.hash(h)),
+            part(&|h| scripts.hash(h)),
+            part(&|h| fingerprint.to_string().hash(h)),
+            part(&|h| serde_json::to_string(&storage.local).unwrap_or_default().hash(h)),
+            part(&|h| serde_json::to_string(&storage.session).unwrap_or_default().hash(h)),
+        );
+    }
+    let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
+    let page = url::Url::parse(page_url).map_err(|e| e.to_string())?;
+    let origin = page.origin().ascii_serialization();
+    let path = "/__unbrowse_generated";
+    let samples_json = serde_json::to_string(std::slice::from_ref(ctx)).map_err(|e| e.to_string())?;
+    let mut bundle: Bundle = scripts.to_vec();
+    bundle.push((format!("{origin}{path}"), program_on_page(program, &samples_json, path)));
+    let settle = settle_ms();
+    let spec = serde_json::json!({
+        "pageUrl": page_url, "cookies": "", "localStorage": storage.local, "sessionStorage": storage.session, "html": html,
+        "fingerprint": fingerprint, "net": false, "answers": answers, "bootAll": true,
+        "targets": [{ "method": "POST", "path": path }], "readGlobal": null, "settleMs": settle, "scriptMs": script_ms().min(settle),
+        "debug": std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some(), "serve": true,
+    });
+    let input: Vec<serde_json::Value> = bundle.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect();
+    let (warm, out) = Warm::boot(&runtime, HARNESS, &spec, &serde_json::Value::Array(input).to_string(), Limits::new(std::time::Duration::from_millis(settle + 70_000))).ok_or_else(|| "the page sandbox made no generated call".to_string())?;
+    let said: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    let value = said.get("values").and_then(|v| v.get(0)).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    if value.is_empty() {
+        return Err("the program answered no value".to_string());
+    }
+    let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    while held.len() >= WARM_HELD {
+        held.remove(0);
+    }
+    held.push((key, warm));
+    Ok((value, true))
+}
+
 /// One confined run of `shim` (the prelude and a harness): its spec and its input (the page's scripts, or a program)
 /// beside it in a fresh private folder, the line to the node answered by `net`. The text the shim wrote when it was
 /// done, or None.
@@ -3250,6 +3574,15 @@ pub fn run_program_on_page(program: &str, ctx: &serde_json::Value, fingerprint: 
 /// The same, for every sample at once: the page's scripts boot **once**, and the program is called for each context in
 /// that one runtime. This is the shape the verifier uses — a page boot per sighting was the cost that made a pick take
 /// minutes. Answers one value per sample; a sample the program threw on is an empty string.
+/// The program a page-shaped run evaluates after the page's own scripts: `program` in a CommonJS shim with the
+/// primitives in its own scope, called for each of `samples_json`, its values written into the synthetic request at
+/// `path`. It leaves `__ub_call` behind, so a page kept booted (`run_program_on_page_warm`) can call it again.
+fn program_on_page(program: &str, samples_json: &str, path: &str) -> String {
+    format!(
+    ";(function(){{var module={{exports:{{}}}},exports=module.exports;var md5=function(v){{return crypto.createHash('md5').update(String(v)).digest('hex')}},sha1=function(v){{return crypto.createHash('sha1').update(String(v)).digest('hex')}},sha256=function(v){{return crypto.createHash('sha256').update(String(v)).digest('hex')}},sha512=function(v){{return crypto.createHash('sha512').update(String(v)).digest('hex')}},hmacSha256=function(k,v){{return crypto.createHmac('sha256',String(k)).update(String(v)).digest('hex')}},base64=function(v){{return Buffer.from(String(v),'utf8').toString('base64')}},base64url=function(v){{return Buffer.from(String(v),'utf8').toString('base64url')}},hex=function(v){{return Buffer.from(String(v),'utf8').toString('hex')}};{program}\n;if(window.__ub_ran)return;Object.defineProperty(window,'__ub_ran',{{value:true}});window.__ub_call=function(c){{var v=(typeof sign==='function')?sign(c):((typeof module.exports==='function')?module.exports(c):undefined);return Promise.resolve(v).then(function(x){{return x==null?'':String(x)}})}};window.__ub_values=[];var __ub_samples={samples_json};\n(async function(){{for(var __ub_i=0;__ub_i<__ub_samples.length;__ub_i++){{try{{var __ub_v=(typeof sign==='function')?sign(__ub_samples[__ub_i]):((typeof module.exports==='function')?module.exports(__ub_samples[__ub_i]):undefined);if(__ub_v&&typeof __ub_v.then==='function')__ub_v=await (typeof window.__ub_working==='function'?window.__ub_working(__ub_v):__ub_v);window.__ub_values.push(String(__ub_v));}}catch(e){{window.__ub_values.push('');}}}}\nfetch('{path}',{{method:'POST',headers:{{'x-generated':String(window.__ub_values[0]||'')}}}});}})();}})();"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_program_on_page_many(program: &str, samples: &[serde_json::Value], fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer], scripts: &[(String, String)]) -> Result<Vec<String>, String> {
     let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
@@ -3259,9 +3592,7 @@ pub fn run_program_on_page_many(program: &str, samples: &[serde_json::Value], fi
     let samples_json = serde_json::to_string(samples).map_err(|e| e.to_string())?;
     // A CommonJS shim and the primitives only inside the program's own scope: the page-shaped runtime stays a browser,
     // and a program that answers through `module.exports` still works.
-    let body = format!(
-        ";(function(){{var module={{exports:{{}}}},exports=module.exports;var md5=function(v){{return crypto.createHash('md5').update(String(v)).digest('hex')}},sha1=function(v){{return crypto.createHash('sha1').update(String(v)).digest('hex')}},sha256=function(v){{return crypto.createHash('sha256').update(String(v)).digest('hex')}},sha512=function(v){{return crypto.createHash('sha512').update(String(v)).digest('hex')}},hmacSha256=function(k,v){{return crypto.createHmac('sha256',String(k)).update(String(v)).digest('hex')}},base64=function(v){{return Buffer.from(String(v),'utf8').toString('base64')}},base64url=function(v){{return Buffer.from(String(v),'utf8').toString('base64url')}},hex=function(v){{return Buffer.from(String(v),'utf8').toString('hex')}};{program}\n;window.__ub_values=[];var __ub_samples={samples_json};\nfor(var __ub_i=0;__ub_i<__ub_samples.length;__ub_i++){{try{{var __ub_v=(typeof sign==='function')?sign(__ub_samples[__ub_i]):((typeof module.exports==='function')?module.exports(__ub_samples[__ub_i]):undefined);window.__ub_values.push(String(__ub_v));}}catch(e){{window.__ub_values.push('');}}}}\nfetch('{path}',{{method:'POST',headers:{{'x-generated':String(window.__ub_values[0]||'')}}}});}})();"
-    );
+    let body = program_on_page(program, &samples_json, path);
     // The page's own scripts first, in load order, then the program: a global the page defines (a class, its own
     // encoder) exists for a program that calls it. This is the page's runtime as an opaque leaf; the verifier decides.
     let mut bundle: Bundle = scripts.to_vec();
@@ -3269,6 +3600,9 @@ pub fn run_program_on_page_many(program: &str, samples: &[serde_json::Value], fi
     let asked = Request { method: "POST".into(), url: format!("{origin}{path}").parse().map_err(|e: url::ParseError| e.to_string())?, exchange: 0, headers: vec![], body: None };
     let signed = sign_in(Some(&runtime), settle_ms(), &bundle, page_url, &asked, "", storage, html, fingerprint, answers, None, true)
         .ok_or_else(|| "the page sandbox made no generated call".to_string())?;
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [sign] program on the page: {} value(s) for {} call(s), {} empty", signed.values.len(), samples.len(), signed.values.iter().filter(|v| v.is_empty()).count());
+    }
     if !signed.values.is_empty() {
         return Ok(signed.values);
     }
@@ -3949,6 +4283,134 @@ mod tests {
         let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
         assert_eq!(sig, Some("sig-w-ready"), "{:?}", signed.headers);
+    }
+
+    /// A program whose value comes after a wait of its own (a chunk it loads, a timer) is waited for, for every call
+    /// it is asked, however long the whole takes: a page is still working while a program's answer is pending, and
+    /// the sandbox's quiet time starts again when it comes. Read as quiet, the run ended after the first answers and
+    /// the verifier saw fewer values than it asked for (a timeline site's own function, 27 November 2026).
+    #[test]
+    fn a_program_that_waits_is_waited_for_on_every_call() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let program = "function sign(ctx){ return new Promise(function (done) { setTimeout(function () { done('v' + ctx.path); }, 1500); }); }";
+        let ctx = |p: &str| crate::generated::context_of("GET", &format!("https://shop.example.com{p}"), None, &[], &[]);
+        let made = run_program_on_page_many(program, &[ctx("/a"), ctx("/b"), ctx("/c")], &serde_json::Value::Null, &Storage::default(), "https://shop.example.com/", "<html><head></head><body></body></html>", &[], &[]).expect("values");
+        assert_eq!(made, vec!["v/a".to_string(), "v/b".to_string(), "v/c".to_string()]);
+    }
+
+    /// A page whose code reads its own markup as a tree (elements found by an id's prefix, then walked by their
+    /// children to a path's `d`, a meta's content found by name) signs with what that markup holds: the page's
+    /// document is a tree of the elements it was served, each knowing its parent and its children, as a browser's
+    /// parser builds it. A timeline site's transaction id is made from such a walk, and on a flat list of tags its
+    /// own code threw reading `childNodes` of an element it never found (27 November 2026).
+    #[test]
+    fn a_page_that_walks_its_own_markup_as_a_tree_signs_with_what_it_holds() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let html = r#"<html><head><meta name="site-key" content="k-123" /><link rel="manifest" href="/m.json"></head><body><div id="root"></div><svg viewBox="0 0 24 24" id="anim-0" class="a b"><g><path d="M1 2L3 4"></path></g></svg><svg id="anim-1" class="b"><g><path d="M0 0"/><path d="M5 6L7 8"/></g></svg><p>one <b>two</b> three</p></body></html>"#;
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            (function () {
+                var anims = document.querySelectorAll("[id^='anim-']");
+                var d = anims[1].children[0].children[1].getAttribute('d');
+                var key = document.querySelector("meta[name='site-key']").getAttribute('content');
+                var g = anims[0].childNodes[0];
+                var shape = [anims.length, g.nodeName, g.parentElement.id, g.firstElementChild.getAttribute('d'), document.querySelectorAll('.b').length,
+                             document.querySelector('p').childNodes.length, document.querySelector('p').childNodes[0].nodeType, anims[1].querySelectorAll('path').length].join('|');
+                fetch('/api/search?q=kettle', { headers: { 'x-sig': key + ':' + d + ':' + shape } });
+            })();
+        "#.into())];
+        let asked = request("GET", "https://shop.example.com/api/search?q=kettle", None);
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), html, &serde_json::Value::Null, None).expect("the page's signed call");
+        let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
+        assert_eq!(sig, Some("k-123:M5 6L7 8:2|G|anim-0|M1 2L3 4|2|3|3|2"), "{:?}", signed.headers);
+    }
+
+    /// A page booted for a function of its own script is kept, and each later call runs only the function in it
+    /// (`route.value-dag`: the booted page is a node whose lifetime is its page and scripts, cached for that lifetime):
+    /// the second call answers for its own fields without booting the page again, and another page is booted apart.
+    #[test]
+    fn a_page_kept_booted_answers_its_function_again_without_booting_again() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        use crate::slice::module_call_tests::{CHUNK, MAIN, RUNTIME};
+        let scripts: Vec<(String, String)> = [("https://cdn.app.example/runtime.js", RUNTIME), ("https://cdn.app.example/main.js", MAIN), ("https://cdn.app.example/chunk7.js", CHUNK)].iter().map(|(u, b)| (u.to_string(), b.to_string())).collect();
+        let f = crate::graph::PageFunction { module: "100".into(), export: "kc".into(), args: vec![crate::graph::Arg::Call { field: crate::graph::CallField::Origin }, crate::graph::Arg::Call { field: crate::graph::CallField::Path }, crate::graph::Arg::Call { field: crate::graph::CallField::Method }] };
+        let program = crate::slice::render(&f);
+        let html = "<html><head></head><body></body></html>";
+        let ctx = |method: &str, url: &str| crate::generated::context_of(method, url, None, &[], &[]);
+        let page = "https://app.example/search-kept";
+        let first = warm_value(&program, &ctx("GET", "https://app.example/api/search?q=a"), &serde_json::Value::Null, &Storage::default(), page, html, &[], &scripts).expect("the first call");
+        let second = warm_value(&program, &ctx("POST", "https://app.example/api/list"), &serde_json::Value::Null, &Storage::default(), page, html, &[], &scripts).expect("the second call");
+        assert_eq!(first, ("sig:/api/search:GET".to_string(), true), "the first call boots the page");
+        assert_eq!(second, ("sig:/api/list:POST".to_string(), false), "the second runs the function in the page kept, for its own fields");
+        let other = warm_value(&program, &ctx("GET", "https://app.example/api/search"), &serde_json::Value::Null, &Storage::default(), "https://app.example/other-kept", html, &[], &scripts).expect("another page");
+        assert!(other.1, "another page is booted apart");
+
+        // A page kept booted refuses any network message sent to the host.
+        let rt = runtime().expect("runtime");
+        let net_spec = serde_json::json!({
+            "pageUrl": "https://app.example/warm-net", "cookies": "", "localStorage": {}, "sessionStorage": {},
+            "html": html, "fingerprint": null, "net": true, "answers": [], "bootAll": true,
+            "targets": [], "readGlobal": null, "settleMs": 200, "scriptMs": 200, "debug": false, "serve": true,
+        });
+        let net_input = serde_json::json!([{ "url": "https://app.example/net.js", "body": "fetch('https://app.example/blocked').catch(function(){});" }]).to_string();
+        let (warm_net, _) = Warm::boot(&rt, HARNESS, &net_spec, &net_input, Limits::new(std::time::Duration::from_secs(10))).expect("warm boot with refused net");
+        drop(warm_net);
+
+        // Empty answer is rejected and drops the warm child cleanly.
+        let ping_ctx = ctx("GET", "https://app.example/api/ping");
+        let err = warm_value("function sign(){ return ''; }", &ping_ctx, &serde_json::Value::Null, &Storage::default(), "https://app.example/warm-empty", html, &[], &[]).unwrap_err();
+        assert!(err.contains("no value"), "{err}");
+
+        // Booting past WARM_HELD distinct pages evicts the oldest warm page and runs Warm::drop.
+        let fast_prog = "function sign(ctx){ return 'ok:' + ctx.path; }";
+        for i in 0..=WARM_HELD {
+            let extra = format!("https://app.example/warm-evict-{i}");
+            let (out, fresh) = warm_value(fast_prog, &ping_ctx, &serde_json::Value::Null, &Storage::default(), &extra, html, &[], &[]).expect("warm page");
+            assert!(fresh && out == "ok:/api/ping");
+        }
+    }
+
+    /// A page that runs an animation of its own, holds it at a moment and reads what its element shows then (its computed
+    /// colour and transform) signs with what a browser shows at that moment: the colour between the keyframes' as the
+    /// easing has it, written `rgb(r, g, b)`, and the turn written as the matrix it is. A page that hashes what its own
+    /// animation shows into a call's signature was refused on every call while the sandbox answered nothing for a style
+    /// (a timeline site's transaction id, 28 November 2026). Before the animation moves, the first keyframe's.
+    #[test]
+    fn a_page_that_reads_its_own_animation_signs_with_what_a_browser_shows() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            (function () {
+                function shown(at) {
+                    var div = document.createElement('div');
+                    document.body.append(div);
+                    var a = div.animate([{ color: ['#dca095', '#87f623'], transform: ['rotate(0deg)', 'rotate(89deg)'], easing: 'cubic-bezier(0.54,0.38,0.65,0.82)' }], 4096);
+                    a.pause();
+                    a.currentTime = at;
+                    var s = getComputedStyle(div);
+                    var out = s.color + '|' + s.transform + '|' + s.getPropertyValue('color');
+                    div.remove();
+                    return out;
+                }
+                fetch('/api/search?q=kettle', { headers: { 'x-mid': shown(2048), 'x-early': shown(460), 'x-start': shown(0) } });
+            })();
+        "#.into())];
+        let asked = request("GET", "https://shop.example.com/api/search?q=kettle", None);
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's signed call");
+        let header = |name: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+        assert_eq!(header("x-mid").as_deref(), Some("rgb(179, 202, 94)|matrix(0.730745, 0.68265, -0.68265, 0.730745, 0, 0)|rgb(179, 202, 94)"), "{:?}", signed.headers);
+        assert_eq!(header("x-early").as_deref(), Some("rgb(213, 167, 139)|matrix(0.991381, 0.131012, -0.131012, 0.991381, 0, 0)|rgb(213, 167, 139)"));
+        assert_eq!(header("x-start").as_deref(), Some("rgb(220, 160, 149)|matrix(1, 0, 0, 1, 0, 0)|rgb(220, 160, 149)"));
     }
 
     /// A page that asks whether it has the focus, as a visible page does before it reports itself, still signs: the
