@@ -88,8 +88,8 @@ fn any_short_at(v: &Value, steps: &[Step]) -> bool {
         None => v.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= LONG_TEXT),
         Some((Step::Key(k), rest)) => v.get(k).is_some_and(|x| any_short_at(x, rest)),
         Some((Step::Each, rest)) => match v {
-            Value::Array(items) => items.iter().take(RECORDS_READ).any(|x| any_short_at(x, rest)),
-            Value::Object(map) => rows(map).any(|x| any_short_at(x, rest)),
+            Value::Array(items) => rows(items.iter()).any(|x| any_short_at(x, rest)),
+            Value::Object(map) => rows(map.values()).any(|x| any_short_at(x, rest)),
             _ => false,
         },
     }
@@ -109,8 +109,8 @@ impl Read {
         v as *const Value as usize
     }
 
-    /// How many fields reading `v` would give, as `walk` reads it, up to [`MOST_PATHS`]: a list's records are alike,
-    /// so a list needs what its biggest record needs. Noted for `v` and every object and list inside it.
+    /// How many fields reading `v` would give, as `walk` reads it, up to [`MOST_PATHS`]: a list needs what its records
+    /// hold between them (`records`). Noted for `v` and every object and list inside it.
     fn measure(&mut self, v: &Value, depth: usize) -> usize {
         if depth > MAX_FIELD_DEPTH {
             return 1;
@@ -121,19 +121,24 @@ impl Read {
                 let keyed = keyed_records(map);
                 self.keyed.insert(Self::at(v), keyed);
                 if keyed {
-                    // As many fields as the rows read hold between them: records with optional fields hold more together
-                    // than the biggest one does, and a share sized for that one left the others' fields unread.
-                    let together: std::collections::BTreeSet<String> = rows(map).filter_map(Value::as_object).flat_map(held_paths).collect();
-                    rows(map).map(|r| self.measure(r, depth + 1)).max().unwrap_or(1).max(together.len()).min(MOST_PATHS)
+                    self.records(map.values(), depth)
                 } else {
                     map.values().fold(0usize, |n, x| (n + self.measure(x, depth + 1)).min(MOST_PATHS))
                 }
             }
-            Value::Array(items) if items.iter().any(|i| i.is_object() || i.is_array()) => items.iter().take(RECORDS_READ).map(|i| self.measure(i, depth + 1)).max().unwrap_or(1),
+            Value::Array(items) if items.iter().any(|i| i.is_object() || i.is_array()) => self.records(items.iter(), depth),
             _ => return 1,
         };
         self.needs.insert(Self::at(v), n);
         n
+    }
+
+    /// What reading records needs, a list's or records keyed by value: as many fields as the rows read (`rows`) hold
+    /// between them, and no fewer than the biggest one needs. Records whose optional fields differ hold more together
+    /// than the biggest one does, and a share sized for that one left the others' fields unread.
+    fn records<'v>(&mut self, members: impl Iterator<Item = &'v Value> + Clone, depth: usize) -> usize {
+        let together: std::collections::BTreeSet<String> = rows(members.clone()).filter_map(Value::as_object).flat_map(held_paths).collect();
+        rows(members).map(|r| self.measure(r, depth + 1)).max().unwrap_or(1).max(together.len()).min(MOST_PATHS)
     }
 
     fn need(&self, v: &Value) -> usize {
@@ -190,7 +195,7 @@ fn keyed_records(map: &Map<String, Value>) -> bool {
     if objects < 5 || objects * 5 < map.len() * 4 {
         return false;
     }
-    let held: Vec<std::collections::BTreeSet<String>> = rows(map).map(|r| r.as_object().map(held_paths).unwrap_or_default()).collect();
+    let held: Vec<std::collections::BTreeSet<String>> = rows(map.values()).map(|r| r.as_object().map(held_paths).unwrap_or_default()).collect();
     if held.len() < 5 {
         return false;
     }
@@ -211,17 +216,18 @@ fn keyed_records(map: &Map<String, Value>) -> bool {
     held.iter().filter(|h| a_record(h)).count() * 5 >= held.len() * 4
 }
 
-/// The members of records keyed by value that are read, for their fields and for whether they are records: the first
-/// [`RECORDS_READ`] that hold something. A member that holds nothing (`{}`, `null`, `[]`) holds no field and says nothing
-/// of the records' shape; read in their place, placeholders ahead of the records left their fields unread.
-fn rows(map: &Map<String, Value>) -> impl Iterator<Item = &Value> {
+/// The records of a list, or of records keyed by value, that are read, for their fields and for whether they are
+/// records: the first [`RECORDS_READ`] that hold something. A member that holds nothing (`{}`, `null`, `[]`) holds no
+/// field and says nothing of the records' shape; read in their place, placeholders ahead of the records left their
+/// fields unread.
+fn rows<'v>(members: impl Iterator<Item = &'v Value>) -> impl Iterator<Item = &'v Value> {
     let holds_nothing = |v: &&Value| match v {
         Value::Null => true,
         Value::Object(m) => m.is_empty(),
         Value::Array(a) => a.is_empty(),
         _ => false,
     };
-    map.values().filter(move |v| !holds_nothing(v)).take(RECORDS_READ)
+    members.filter(move |v| !holds_nothing(v)).take(RECORDS_READ)
 }
 
 /// The most fields of one member read to tell whether members are alike: enough to see a record's shape.
@@ -272,7 +278,7 @@ fn walk(v: &Value, prefix: &str, depth: usize, held: usize, out: &mut Vec<Field>
     match v {
         Value::Object(map) if read.keyed(v) => {
             let each = format!("{prefix}{{}}");
-            for r in rows(map) {
+            for r in rows(map.values()) {
                 walk(r, &each, depth + 1, map.len(), out, limit, read);
             }
         }
@@ -291,7 +297,7 @@ fn walk(v: &Value, prefix: &str, depth: usize, held: usize, out: &mut Vec<Field>
             let each = format!("{prefix}[]");
             // What the list holds of records: a `null` beside one object is still one record.
             let records = items.iter().filter(|i| i.is_object() || i.is_array()).count();
-            for i in items.iter().take(RECORDS_READ) {
+            for i in rows(items.iter()) {
                 walk(i, &each, depth + 1, records, out, limit, read);
             }
         }
@@ -1507,6 +1513,24 @@ mod tests {
         assert!(all.iter().any(|p| p == "components{}.price"), "each record's price: {all:?}");
         assert!(all.iter().any(|p| p == "components{}.warehouse"), "each optional field once: {all:?}");
         assert!(!all.iter().any(|p| p.starts_with("components.") && !p.starts_with("components{}")), "{all:?}");
+    }
+
+    /// A list is read for the fields its records hold between them, as records keyed by value are: records whose
+    /// optional fields differ (a colour and size, a warehouse and aisle, a width and height) hold more together than the
+    /// biggest one does. A share sized for the biggest one read the first records' fields and left the rest unread;
+    /// a placeholder ahead of the records holds none and is not read in their place.
+    #[test]
+    fn a_list_is_read_for_the_fields_its_records_hold_between_them() {
+        let pairs = [("color", "size"), ("warehouse", "aisle"), ("width", "height")];
+        let mut items: Vec<Value> = vec![serde_json::json!({}); RECORDS_READ];
+        items.extend((0..9).map(|i| {
+            let (a, b) = pairs[i % 3];
+            serde_json::json!({"name": format!("ITEM {i}"), "price": 10 + i, (a): "x", (b): "y"})
+        }));
+        let all: Vec<String> = paths(&serde_json::json!({ "items": items })).into_iter().map(|f| f.path).collect();
+        for want in ["items[].name", "items[].price", "items[].color", "items[].warehouse", "items[].height"] {
+            assert!(all.iter().any(|p| p == want), "{want} in {all:?}");
+        }
     }
 
     /// A field the goal names by a word with a kind of its own (a price is a figure) names a list only when it holds
