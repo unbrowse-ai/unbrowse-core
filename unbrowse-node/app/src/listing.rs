@@ -739,18 +739,35 @@ pub fn listed_bodies() -> std::collections::HashSet<String> {
     kept_in_every_book().map(|k| k.listing.content_id).collect()
 }
 
-/// The bodies this node lists for `route_id`, every version, under any deployment it keeps a book for.
-pub fn bodies_listed_for(route_id: &str) -> std::collections::BTreeSet<String> {
-    kept_in_every_book().filter(|k| k.listing.route_id == route_id).map(|k| k.listing.content_id).collect()
+/// The bodies this node serves `route_id` by now, under any deployment it keeps a book for: the version whose entry is
+/// the route's current one (`entry_id`, the `store::Listing` the node's listing set), or, where no book names that
+/// entry, each book's latest version of the route. A version it supersedes is not among them: its body is a body of
+/// the past, which never holds the route's current listing to account.
+pub fn bodies_served_now(route_id: &str, entry_id: &str) -> std::collections::BTreeSet<String> {
+    let books: Vec<Book> = every_book().collect();
+    let named: std::collections::BTreeSet<String> = books
+        .iter()
+        .flat_map(|b| b.listings.iter())
+        .filter(|k| k.listing.route_id == route_id && format!("{:#x}", k.listing.entry()).eq_ignore_ascii_case(entry_id))
+        .map(|k| k.listing.content_id.clone())
+        .collect();
+    if !named.is_empty() {
+        return named;
+    }
+    books.iter().filter_map(|b| b.latest(route_id)).map(|k| k.listing.content_id.clone()).collect()
 }
 
 fn kept_in_every_book() -> impl Iterator<Item = Kept> {
+    every_book().flat_map(|b| b.listings)
+}
+
+fn every_book() -> impl Iterator<Item = Book> {
     std::fs::read_dir(store::home())
         .into_iter()
         .flatten()
         .flatten()
         .filter(|f| f.file_name().to_string_lossy().starts_with("listings-"))
-        .flat_map(|f| store::read_json::<Book>(&f.path(), &unbrowse_files::LISTINGS).listings)
+        .map(|f| store::read_json::<Book>(&f.path(), &unbrowse_files::LISTINGS))
 }
 
 pub fn load_book(chain: &chain::Chain) -> Book {

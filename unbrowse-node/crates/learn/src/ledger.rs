@@ -38,11 +38,81 @@ pub fn writes_as(step: &Step, foreign: bool) -> bool {
     (foreign && sends_a_payload(step)) || Call::of(step, foreign).writes()
 }
 
-/// Whether a step's request goes out with a body. `Body::Other` keeps no bytes of the body it stands for, so nothing
-/// can send it (`replay::request_body` refuses it, and a browser sends no body on a GET): it is no payload. An upload
-/// sends the caller's file, so it is one.
+/// Whether a step's request goes out with a body that has content ([`has_content`]). `Body::Other` keeps no bytes of
+/// the body it stands for, so nothing can send it (`replay::request_body` refuses it, and a browser sends no body on a
+/// GET). An empty form serializes to no bytes, and an empty JSON template to `{}`, `[]`, `null` or `""`: none says
+/// anything a bare GET doesn't. A form with a field or a JSON with a member has content, and so does any multipart (its
+/// boundary goes out) and an upload (the caller's file).
 fn sends_a_payload(step: &Step) -> bool {
-    step.body.as_ref().is_some_and(|b| !matches!(b, crate::graph::Body::Other))
+    use crate::graph::Body;
+    match &step.body {
+        None | Some(Body::Other) => false,
+        Some(Body::Form { fields }) => !fields.is_empty(),
+        Some(Body::Json { template, .. }) => has_content(template.to_string().as_bytes()),
+        Some(Body::Multipart { .. }) | Some(Body::Upload { .. }) => true,
+    }
+}
+
+/// Whether bytes a request sends as its body say anything: not nothing, and not an empty JSON (`{}`, `[]`, `null`,
+/// `""`). The one reading of a payload, for the rule of writes and for the request about to go out (`replay`).
+pub fn has_content(body: &[u8]) -> bool {
+    let t = body.trim_ascii();
+    !t.is_empty() && !matches!(t, b"{}" | b"[]" | b"null" | b"\"\"")
+}
+
+/// A place a request names the method it is to be taken as: the method it is sent with, a header by name, or a
+/// parameter by name (a key of its address's query, a form field, a JSON body's top-level member, a multipart part).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Said {
+    Method(String),
+    Header(String),
+    Param(String),
+}
+
+/// A name with only its letters and digits, lower-cased: `X-HTTP-Method-Override`, `x_http_method_override` and
+/// `XHttpMethodOverride` are one name to a server that reads it.
+fn squeezed(name: &str) -> String {
+    name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// The names servers take as an override of the method, squeezed: as a header, or as a parameter.
+const OVERRIDES: [&str; 5] = ["xhttpmethodoverride", "xhttpmethod", "xmethodoverride", "httpmethodoverride", "methodoverride"];
+
+/// Where a request, read as every place it names (`said`, one request whichever builder made it), takes itself for
+/// another method than it is sent with, said as the place and never a value:
+/// - a method that is no plain HTTP method, upper-case letters and nothing else, as a browser sends one and the rule of
+///   writes reads it (`get`, a method with a header after it, none);
+/// - a header that overrides the method ([`OVERRIDES`], however written);
+/// - a parameter that does: one of those names, or `_method` and `_http_method` in any casing.
+///
+/// A parameter that only looks alike is the site's own: an API's `method`, a JSON-RPC call's `method` member. One rule
+/// for the body a node admits from another (`recipe::check_foreign` in the node) and for the request a route this node
+/// didn't learn is about to send (`replay`), so what the ledger reads as a read is sent as one.
+pub fn hides_its_method(said: &[Said]) -> Option<String> {
+    said.iter().find_map(|s| match s {
+        Said::Method(m) if m.is_empty() || !m.bytes().all(|b| b.is_ascii_uppercase()) => Some(format!("its method {m:?} is no plain HTTP method")),
+        Said::Header(h) if OVERRIDES.contains(&squeezed(h).as_str()) => Some(format!("header {h}")),
+        Said::Param(k) if OVERRIDES.contains(&squeezed(k).as_str()) || (k.starts_with('_') && matches!(squeezed(k).as_str(), "method" | "httpmethod")) => Some(format!("parameter {k}")),
+        _ => None,
+    })
+}
+
+/// Every place a request about to go out names of its method ([`hides_its_method`]): its method, its headers, its
+/// address's query keys, and its body's keys read every way it could be read (a JSON object's top-level members, a
+/// form's fields, a multipart's part names), so a body can't name a method in one shape while saying it is another.
+pub fn said_by_request(method: &str, url: &url::Url, headers: &[(String, String)], body: Option<&[u8]>) -> Vec<Said> {
+    let mut said = vec![Said::Method(method.to_string())];
+    said.extend(headers.iter().map(|(h, _)| Said::Header(h.clone())));
+    said.extend(url.query_pairs().map(|(k, _)| Said::Param(k.into_owned())));
+    if let Some(b) = body.filter(|b| !b.is_empty()) {
+        if let Ok(serde_json::Value::Object(m)) = serde_json::from_slice::<serde_json::Value>(b) {
+            said.extend(m.keys().cloned().map(Said::Param));
+        }
+        said.extend(url::form_urlencoded::parse(b).map(|(k, _)| Said::Param(k.into_owned())));
+        let text = String::from_utf8_lossy(b);
+        said.extend(text.split("name=\"").skip(1).filter_map(|piece| piece.find('"').map(|end| Said::Param(piece[..end].to_string()))));
+    }
+    said
 }
 
 /// A step as the rule of writes reads it: what a graph's step holds and a step learned by example holds too, so
@@ -430,6 +500,20 @@ mod tests {
             assert!(!writes_as(&with(method, None), true), "{method} with no body");
             assert!(!writes_as(&with(method, json()), false), "the node's own {method} reads by its method");
         }
+        // A body with no content sends nothing a bare GET doesn't: an empty form serializes to no bytes, and an empty JSON
+        // template to `{}`, `[]`, `null` or `""`. A form with a field, a JSON with a key, any multipart or upload has some.
+        for (what, body) in [
+            ("an empty form", Body::Form { fields: vec![] }),
+            ("an empty JSON object", Body::Json { template: serde_json::json!({}), types: Default::default() }),
+            ("an empty JSON list", Body::Json { template: serde_json::json!([]), types: Default::default() }),
+            ("a JSON null", Body::Json { template: serde_json::Value::Null, types: Default::default() }),
+            ("an empty JSON text", Body::Json { template: serde_json::json!(""), types: Default::default() }),
+        ] {
+            assert!(!writes_as(&with("GET", Some(body)), true), "{what}");
+        }
+        assert!(writes_as(&with("GET", Some(Body::Form { fields: vec![("q".into(), None)] })), true), "a form with a field");
+        assert!(writes_as(&with("GET", Some(Body::Json { template: serde_json::json!({ "q": null }), types: Default::default() })), true), "a JSON with a key");
+        assert!(writes_as(&with("GET", Some(Body::Multipart { boundary: "b".into(), parts: vec![] })), true), "multipart sends its boundary");
         // Any other foreign method is a write, a body it can send or not.
         assert!(writes_as(&with("POST", Some(Body::Other)), true));
         assert!(writes_as(&with("DELETE", None), true));
