@@ -46,6 +46,25 @@ FAKE_RUNNER_CODE = textwrap.dedent(
 
 
 class BenchContractsTests(unittest.TestCase):
+    def test_a_gate_the_node_raised_on_its_own_vault_is_an_engine_failure_not_a_wall(self) -> None:
+        task = {"id": "top1k:facebook.com"}
+        site_wall = {"outcome": "set_aside", "browsed": True, "judge": {"wall_kind": "auth"},
+                     "answer": {"status": "gate", "gate": {"kind": "auth", "evidence": "a password form; SMS code asked"}}}
+        passed, summary, ev = bench_contracts._evaluate_result(task, site_wall)
+        self.assertFalse(passed)
+        self.assertEqual(ev["wall_kind"], "auth")
+        self.assertTrue(summary.startswith("QUARANTINED_WALL"), summary)
+
+        node_gate = {"outcome": "set_aside", "browsed": True, "judge": {},
+                     "answer": {"status": "gate", "gate": {"kind": "auth", "evidence":
+                         "each fill returned 'the vault holds no password for <account> on facebook.com: one an older "
+                         "build kept in the system's keystore isn't read, so import the login again'"}}}
+        passed, summary, ev = bench_contracts._evaluate_result(task, node_gate)
+        self.assertFalse(passed)
+        self.assertIsNone(ev["wall_kind"], "a node-side vault refusal must not be quarantined as the site's wall")
+        self.assertEqual(ev["outcome"], "node_vault_unreadable")
+        self.assertIn("the vault holds no password", summary)
+
     def _write_mini_bank(self, root: Path) -> Path:
         bank = root / "mini-bank.json"
         bank.write_text(
