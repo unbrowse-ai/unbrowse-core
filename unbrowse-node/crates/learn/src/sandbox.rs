@@ -874,7 +874,7 @@ const chunk = async (what) => {
   noteUsed(abs);
   let src = carried.get(abs);
   if (src == null) {
-    const r = await bridge({ method: 'GET', url: abs, headers: {}, body: null });
+    const r = await bridge({ method: 'GET', url: abs, headers: {}, body: null, script: true });
     if (!r || !r.status) {
       try { console.error('unbrowse: chunk ' + abs + ' failed: ' + ((r && r.error) || 'no answer')); } catch (e) {}
       throw new Error('import failed: ' + what);
@@ -932,7 +932,7 @@ const loadModule = async (abs, src) => {
         process.stderr.write('[module] ' + String(specifier) + ' from ' + String(base) + (pb != null ? ' [carried]' : ' [asked]') + ' -> ' + dep + (held != null ? ' (carried)' : ' (asked)') + '\n');
       } catch (e) {}
     }
-    const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null });
+    const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null, script: true });
     if (!r || !r.status) throw new Error('import: ' + dep);
     return loadModule(dep, r.body);
   };
@@ -1137,11 +1137,11 @@ const parseTags = (src) => {
     while ((a = re.exec(inner))) attrs[a[1].toLowerCase()] = a[3] !== undefined ? a[3] : a[4] !== undefined ? a[4] : a[5];
     if (tag === 'script' || tag === 'style') {
       const close = lower.indexOf('</' + tag, e + 1);
-      tags.push({ tag, attrs, end: e + 1, close: close < 0 ? src.length : close });
+      tags.push({ tag, attrs, start: at, end: e + 1, close: close < 0 ? src.length : close });
       i = close < 0 ? src.length : close;
       continue;
     }
-    tags.push({ tag, attrs, end: e + 1, close: -1 });
+    tags.push({ tag, attrs, start: at, end: e + 1, close: -1 });
     i = e + 1;
   }
 };
@@ -1173,11 +1173,38 @@ const elementOf = (el) => {
   // element has a parent that can take it, as a browser's document does. The inserted script is the page's own; the
   // harness's loader runs it when it is a harness node, and a third-party tag's no-op keeps the boot going.
   out.parentNode = out.parentNode || { insertBefore: (n) => n, appendChild: (n) => n, removeChild: (n) => n, replaceChild: (n) => n, childNodes: [], removeChildNode: noop };
-  const merged = Object.assign(out, dom(), out);
+  const merged = Object.assign({}, dom(), out);
   // `dom()` holds ownerDocument as a non-enumerable getter, so the copy above drops it; a framework's `createRoot`
   // reads `node.ownerDocument` on the mount node it looked up by id, and the read of undefined stops the render.
   // Re-hold it here as a getter (not evaluated now: the document is still being built when the first tags are parsed).
   Object.defineProperty(merged, 'ownerDocument', { configurable: true, get: () => (typeof g !== 'undefined' ? g.document : null) });
+  // Sibling navigation on parsed tags: inline scripts frequently inspect `document.currentScript.previousElementSibling`
+  // or call `document.currentScript.remove()` during hydration. Skip container ancestors (`html`, `head`, `body`).
+  const tagIdx = tags.indexOf(el);
+  if (tagIdx >= 0) {
+    const prevTag = () => {
+      for (let j = tagIdx - 1; j >= 0; j--) {
+        const p = tags[j];
+        if (p.tag === 'html' || p.tag === 'head' || p.tag === 'body') continue;
+        if (p.close >= 0 && el.start != null && p.close > el.start) continue;
+        return elementOf(p);
+      }
+      return null;
+    };
+    const nextTag = () => {
+      const after = el.close >= 0 ? el.close : el.end;
+      for (let j = tagIdx + 1; j < tags.length; j++) {
+        const n = tags[j];
+        if (n.start != null && after != null && n.start < after) continue;
+        return elementOf(n);
+      }
+      return null;
+    };
+    Object.defineProperty(merged, 'previousElementSibling', { configurable: true, get: prevTag });
+    Object.defineProperty(merged, 'previousSibling', { configurable: true, get: prevTag });
+    Object.defineProperty(merged, 'nextElementSibling', { configurable: true, get: nextTag });
+    Object.defineProperty(merged, 'nextSibling', { configurable: true, get: nextTag });
+  }
   return merged;
 };
 // A selector read on a live node the page created (its id and attributes are its own, set after it was made), the
@@ -1211,7 +1238,13 @@ const runScript = async (node) => {
     } else {
       // A script the page's code writes itself (a JSONP-style boot, a module it builds): its text is the program.
       const body = text.replace(/\bimport\s*\(/g, '__ubImport(').replace(/\bimport\.meta\b/g, '__ubMeta');
-      vm.runInContext(body, g, { filename: String(node.id || 'inline:script'), timeout: spec.scriptMs });
+      const prevCurrent = g.document.currentScript;
+      g.document.currentScript = node || el();
+      try {
+        vm.runInContext(body, g, { filename: String(node.id || 'inline:script'), timeout: spec.scriptMs });
+      } finally {
+        g.document.currentScript = prevCurrent;
+      }
     }
     try { node.readyState = 'complete'; } catch (_) {}
     const load = { type: 'load', target: node };
@@ -1265,7 +1298,7 @@ const dom = () => withText({
   addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true,
   querySelector: (s) => q(s), querySelectorAll: (s) => qa(s), getElementsByTagName: (t) => qa(t),
   contains: () => false, cloneNode: () => el(), getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }),
-  children: [], childNodes: [], parentNode: null, focus: noop, click: noop, offsetWidth: 0, offsetHeight: 0,
+  children: [], childNodes: [], parentNode: null, previousElementSibling: null, nextElementSibling: null, previousSibling: null, nextSibling: null, focus: noop, click: noop, offsetWidth: 0, offsetHeight: 0,
 });
 const el = () => dom();
 // A canvas is what the page's own code saw it draw: its output is the strings the walk's probe recorded, and a WebGL
@@ -1314,7 +1347,7 @@ let g = {
   // createHash/createHmac, and the page's own code never does. The capability is the runtime's, not a site's.
   crypto: webCrypto,
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
-  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; }, createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa,       getElementById: (id) => { const e = q('#' + id); if (lookups.length < 24) lookups.push([String(id), !!e, e ? String(e.textContent || '').length : -1]); return e; }, getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [],
+  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', currentScript: null, location: loc(spec.pageUrl), dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; }, createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa,       getElementById: (id) => { const e = q('#' + id); if (lookups.length < 24) lookups.push([String(id), !!e, e ? String(e.textContent || '').length : -1]); return e; }, getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [],
     // The implementation a page's code asks the document for (`new DOMImplementation().createHTMLDocument`): a
     // document of its own, so a script that builds one to parse or to measure finds something that behaves.
     implementation: { createHTMLDocument: (t) => ({ title: t || '', body: el(), documentElement: el(), querySelector: q, querySelectorAll: qa, createElement: create }) } },
@@ -1609,10 +1642,10 @@ const bootOrder = () => {
     if (t.attrs.src) {
       let abs = String(t.attrs.src);
       try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
-      if (byUrl.has(abs) && !seen.has(abs)) { seen.add(abs); named = true; list.push({ url: abs, body: byUrl.get(abs), module: asModule }); }
+      if (byUrl.has(abs) && !seen.has(abs)) { seen.add(abs); named = true; list.push({ url: abs, body: byUrl.get(abs), module: asModule, el: elementOf(t) }); }
     } else if (t.close < spec.html.length && spec.html.slice(t.end, t.close).trim()) {
       const url = asModule ? spec.pageUrl + '#inline-' + list.length : 'inline:' + list.length;
-      list.push({ url, body: spec.html.slice(t.end, t.close), module: asModule });
+      list.push({ url, body: spec.html.slice(t.end, t.close), module: asModule, el: elementOf(t) });
     }
   }
   // A script the document does not name is a lazy chunk, and a browser runs it only when the page asks for it. Run it
@@ -1676,6 +1709,7 @@ const backstop = setTimeout(done, spec.settleMs + 64000);
       if (settleTimer) clearTimeout(settleTimer);
       if (s.module) {
         // A module's scope is its own; its imports link through the same line as the page's fetches.
+        g.document.currentScript = null;
         await loadModule(String(s.url), String(s.body));
         watchChunks();
         continue;
@@ -1683,7 +1717,12 @@ const backstop = setTimeout(done, spec.settleMs + 64000);
       // `import()` is a keyword a script cannot be parsed with, and `import.meta` a module's. Both become calls this
       // harness answers: the chunk comes over the same line as a fetch, and runs here.
       const body = String(s.body).replace(/\bimport\s*\(/g, '__ubImport(').replace(/\bimport\.meta\b/g, '__ubMeta');
-      vm.runInContext(body, g, { filename: s.url, timeout: spec.scriptMs });
+      g.document.currentScript = s.el || el();
+      try {
+        vm.runInContext(body, g, { filename: s.url, timeout: spec.scriptMs });
+      } finally {
+        g.document.currentScript = null;
+      }
       watchChunks();
     } catch (e) {
       try {
@@ -2614,7 +2653,12 @@ const PAGE_BODY_MAX: usize = 1 << 20;
 /// Runs the confined child to its answer: the line it writes when it is done. Each request it makes on the way is
 /// answered by `net` when the node allows it ([`answer`]), else refused. The child is killed at its deadline, past
 /// its memory, or when it says something that isn't a line; what it said by then is not an answer.
-fn converse(child: &mut std::process::Child, mut net: Option<&mut Net<'_>>, page: Option<&url::Url>, limits: Limits) -> Option<String> {
+#[cfg(test)]
+fn converse(child: &mut std::process::Child, net: Option<&mut Net<'_>>, page: Option<&url::Url>, limits: Limits) -> Option<String> {
+    converse_with(child, net, page, &std::collections::HashSet::new(), limits)
+}
+
+fn converse_with(child: &mut std::process::Child, mut net: Option<&mut Net<'_>>, page: Option<&url::Url>, script_hosts: &std::collections::HashSet<String>, limits: Limits) -> Option<String> {
     use std::io::{Read, Write};
     let stdout = child.stdout.take()?;
     let mut stdin = child.stdin.take();
@@ -2673,7 +2717,7 @@ fn converse(child: &mut std::process::Child, mut net: Option<&mut Net<'_>>, page
                 let req = said.get("req").cloned().unwrap_or_default();
                 let mut reply = match net.as_deref_mut() {
                     Some(_) if calls > PAGE_CALLS_MAX => refused(&format!("the page made more than {PAGE_CALLS_MAX} calls in one run")),
-                    Some(n) => answer(&req, n, page, deadline),
+                    Some(n) => answer_with(&req, n, page, script_hosts, deadline),
                     None => refused("this run has no line to the node"),
                 };
                 reply["id"] = serde_json::Value::from(id);
@@ -2711,11 +2755,19 @@ fn refused(why: &str) -> serde_json::Value {
 /// machine, its network and another site are never the page's to reach, whoever's route it is. This is the loosest
 /// bound: the node's bridge holds a route that came from another node to the exact origins its graph names
 /// (`client::Runner::page_asks`).
+#[cfg(test)]
 fn page_may_ask(page: Option<&url::Url>, url: &url::Url) -> Result<(), String> {
+    page_may_ask_with(page, &std::collections::HashSet::new(), url, false)
+}
+
+/// [`page_may_ask`], also permitting credential-free plain `GET` lazy chunk fetches (`is_script_get`) to exact HTTPS
+/// script hosts already observed in the route's carried bundle (e.g. a site's static CDN like `abs.twimg.com`).
+fn page_may_ask_with(page: Option<&url::Url>, script_hosts: &std::collections::HashSet<String>, url: &url::Url, is_script_get: bool) -> Result<(), String> {
     crate::egress::Egress::Foreign.request(url)?;
     let page = page.ok_or("the run has no page")?;
     match (page.host_str(), url.host_str()) {
         (Some(p), Some(h)) if crate::identity::same_site(p, h) => Ok(()),
+        (_, Some(h)) if is_script_get && script_hosts.contains(&h.to_ascii_lowercase()) => Ok(()),
         (_, Some(h)) => Err(format!("{h} is not the page's own site")),
         _ => Err("the request names no host".into()),
     }
@@ -2739,18 +2791,17 @@ pub fn forbidden_header(name: &str) -> bool {
 /// input: the method is a word, a header is a token with a value on one line, the body is bounded, and a header the
 /// browser keeps for itself is dropped. The answer never carries the cookies the site set: a page's script never reads
 /// them in a browser either.
+#[cfg(test)]
 fn answer(v: &serde_json::Value, net: &mut Net<'_>, page: Option<&url::Url>, deadline: std::time::Instant) -> serde_json::Value {
+    answer_with(v, net, page, &std::collections::HashSet::new(), deadline)
+}
+
+fn answer_with(v: &serde_json::Value, net: &mut Net<'_>, page: Option<&url::Url>, script_hosts: &std::collections::HashSet<String>, deadline: std::time::Instant) -> serde_json::Value {
     if std::time::Instant::now() >= deadline {
         return refused("the run's time is up");
     }
     let debug = std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some();
     let Some(url) = v.get("url").and_then(|u| u.as_str()).and_then(|u| url::Url::parse(u).ok()) else { return refused("not a web address") };
-    if let Err(why) = page_may_ask(page, &url) {
-        if debug {
-            eprintln!("   [sign] the page asked {url}: refused ({why})");
-        }
-        return refused(&why);
-    }
     let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("GET").to_ascii_uppercase();
     if method.is_empty() || method.len() > 16 || !method.bytes().all(|b| b.is_ascii_alphabetic()) {
         return refused("not a method");
@@ -2769,6 +2820,13 @@ fn answer(v: &serde_json::Value, net: &mut Net<'_>, page: Option<&url::Url>, dea
     let body = v.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec());
     if body.as_ref().is_some_and(|b| b.len() > PAGE_BODY_MAX) {
         return refused("the page's request body is larger than the node sends for it");
+    }
+    let is_script_get = v.get("script").and_then(|s| s.as_bool()) == Some(true) && method == "GET" && body.is_none() && headers.is_empty();
+    if let Err(why) = page_may_ask_with(page, script_hosts, &url, is_script_get) {
+        if debug {
+            eprintln!("   [sign] the page asked {url}: refused ({why})");
+        }
+        return refused(&why);
     }
     let req = Request { method, url, exchange: usize::MAX, headers, body };
     let asked_at = std::time::Instant::now();
@@ -2799,7 +2857,7 @@ fn answer(v: &serde_json::Value, net: &mut Net<'_>, page: Option<&url::Url>, dea
 /// One confined run of `shim` (the prelude and a harness): its spec and its input (the page's scripts, or a program)
 /// beside it in a fresh private folder, the line to the node answered by `net`. The text the shim wrote when it was
 /// done, or None.
-fn run_confined(program: &str, kind: &str, shim: &str, spec: &serde_json::Value, input: &str, net: Option<&mut Net<'_>>, page: Option<&url::Url>, limits: Limits) -> Option<String> {
+fn run_confined(program: &str, kind: &str, shim: &str, spec: &serde_json::Value, input: &str, net: Option<&mut Net<'_>>, page: Option<&url::Url>, script_hosts: &std::collections::HashSet<String>, limits: Limits) -> Option<String> {
     let c = confined(program)?;
     let dir = RunDir::new(kind)?;
     let boot = dir.write("boot.js", BOOT.as_bytes())?;
@@ -2817,7 +2875,7 @@ fn run_confined(program: &str, kind: &str, shim: &str, spec: &serde_json::Value,
         .stdout(Stdio::piped())
         .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() });
     let mut child = cmd.spawn().ok()?;
-    converse(&mut child, net, page, limits)
+    converse_with(&mut child, net, page, script_hosts, limits)
 }
 
 /// Runs one of the node's own helper scripts (the slicer's parser) on adversarial input, in the same confined runtime
@@ -3095,7 +3153,8 @@ fn run_program_in(program: &str, ctx: &serde_json::Value, fingerprint: &serde_js
     // A program that never answers is killed, not waited on: a call can fall back to the browser, but it can't hang on
     // a generated leaf.
     let limits = Limits::new(std::time::Duration::from_millis(program_budget_ms()));
-    let said = run_confined(&runtime, "program", PROGRAM_HARNESS, &spec, program, None, None, limits)
+    let no_hosts = std::collections::HashSet::new();
+    let said = run_confined(&runtime, "program", PROGRAM_HARNESS, &spec, program, None, None, &no_hosts, limits)
         .ok_or_else(|| "the program gave no answer: it ran past its time or its memory, or this machine can't confine its runtime".to_string())?;
     let said: serde_json::Value = serde_json::from_str(&said).map_err(|e| e.to_string())?;
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
@@ -3215,9 +3274,15 @@ fn run_all_held(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url
         "debug": std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some(),
     });
     let scripts: Vec<serde_json::Value> = bundle.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect();
+    let script_hosts: std::collections::HashSet<String> = bundle
+        .iter()
+        .filter_map(|(u, _)| url::Url::parse(u).ok())
+        .filter(|u| u.scheme() == "https")
+        .filter_map(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .collect();
     let page = url::Url::parse(page_url).ok();
     let boot_started = std::time::Instant::now();
-    let said_out = run_confined(program, "sign", HARNESS, &spec, &serde_json::Value::Array(scripts).to_string(), net, page.as_ref(), limits);
+    let said_out = run_confined(program, "sign", HARNESS, &spec, &serde_json::Value::Array(scripts).to_string(), net, page.as_ref(), &script_hosts, limits);
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         eprintln!("   [sign] boot {} ms (settle {} ms)", boot_started.elapsed().as_millis(), settle_ms);
         eprintln!("   [sign] sandbox child output: {:?}", said_out.as_ref().map(String::len));
@@ -3343,6 +3408,76 @@ mod tests {
         assert_eq!(found, Some(win.join("node.exe").to_string_lossy().into_owned()), "a folder with spaces, node.exe");
         assert_eq!(later, Some(unix.join("node").to_string_lossy().into_owned()));
         assert_eq!(none, None);
+    }
+
+    /// A lazy chunk loaded from a static CDN host already present in the route's carried bundle (like `abs.twimg.com`
+    /// on `x.com`) is allowed for credential-free plain `GET` script loads, while non-script fetches, `POST`s, and
+    /// hosts not in the carried bundle remain refused.
+    #[test]
+    fn a_lazy_chunk_on_a_carried_script_host_is_allowed_for_plain_get_only() {
+        let page: url::Url = "https://x.com/search?q=ai".parse().unwrap();
+        let cdn_chunk: url::Url = "https://abs.twimg.com/x-web/assets/chunk.js".parse().unwrap();
+        let other_host: url::Url = "https://evil.example/a.js".parse().unwrap();
+        let mut hosts = std::collections::HashSet::new();
+        hosts.insert("abs.twimg.com".to_string());
+
+        assert!(super::page_may_ask_with(Some(&page), &hosts, &cdn_chunk, true).is_ok(), "carried CDN host script GET allowed");
+        assert!(super::page_may_ask_with(Some(&page), &hosts, &cdn_chunk, false).is_err(), "non-script fetch to CDN host still refused");
+        assert!(super::page_may_ask_with(Some(&page), &hosts, &other_host, true).is_err(), "unlisted third-party host still refused");
+        assert!(super::page_may_ask(Some(&page), &cdn_chunk).is_err(), "default page_may_ask stays strictly same-site");
+
+        // End-to-end through `answer()`: script GET with empty headers/body succeeds, POST or custom header is refused.
+        let mut called = 0usize;
+        let mut net = |req: &Request, _| -> Result<crate::trace::Exchange, String> {
+            called += 1;
+            Ok(crate::trace::Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: vec![],
+                request_body: None,
+                status: 200,
+                response_headers: vec![],
+                response_body: Some("window.__chunk = 1;".into()),
+                response_mime: "application/javascript".into(),
+                resource_type: None,
+                main_frame: None,
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let ok = super::answer_with(&serde_json::json!({ "method": "GET", "url": cdn_chunk.as_str(), "headers": {}, "body": null, "script": true }), &mut net, Some(&page), &hosts, deadline);
+        assert_eq!(ok["status"], 200);
+
+        let post = super::answer_with(&serde_json::json!({ "method": "POST", "url": cdn_chunk.as_str(), "headers": {}, "body": "x", "script": true }), &mut net, Some(&page), &hosts, deadline);
+        assert_eq!(post["status"], 0, "POST to CDN host must be refused: {post}");
+        let hdr = super::answer_with(&serde_json::json!({ "method": "GET", "url": cdn_chunk.as_str(), "headers": { "x-leak": "1" }, "body": null, "script": true }), &mut net, Some(&page), &hosts, deadline);
+        assert_eq!(hdr["status"], 0, "custom header to CDN host must be refused: {hdr}");
+        drop(net);
+        assert_eq!(called, 1);
+    }
+
+    /// Inline scripts on modern SSR pages (e.g. x.com) call `document.currentScript.remove()` and read
+    /// `document.currentScript.previousElementSibling`. Classic inline scripts must see their `<script>` element on
+    /// `document.currentScript` with sibling navigation, while module scripts see `null`.
+    #[test]
+    fn an_inline_script_sees_document_current_script_and_its_previous_sibling() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let html = r#"<!doctype html><html><body><div id="seed" data-tok="sig-ok"></div><script>
+            var prev = document.currentScript.previousElementSibling;
+            var tok = prev && prev.getAttribute('data-tok');
+            document.currentScript.remove();
+            fetch('/api/check', { method: 'GET', headers: { 'x-from-inline': String(tok) } });
+        </script><script type="module">
+            if (document.currentScript !== null) throw new Error('module saw currentScript');
+        </script></body></html>"#;
+        let bundle: Bundle = vec![];
+        let asked = request("GET", "https://shop.example.com/api/check", None);
+        let signed = sign_in(runtime().as_deref(), 500, &bundle, "https://shop.example.com/", &asked, "", &Storage::default(), html, &serde_json::Value::Null, &[], None, false)
+            .expect("inline script should boot and emit signed call");
+        let hdr = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-from-inline")).map(|(_, v)| v.as_str());
+        assert_eq!(hdr, Some("sig-ok"), "inline script must read previousElementSibling and call remove() without throwing");
     }
     use super::*;
 
