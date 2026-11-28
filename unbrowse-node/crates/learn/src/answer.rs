@@ -450,6 +450,21 @@ pub fn search_unready(object: &serde_json::Map<String, Value>) -> bool {
         || object.get("error").is_some_and(|e| !e.is_null() && e.as_bool() != Some(false))
 }
 
+/// Whether any object of an answer declares its search unsettled (`search_unready`: still pending or loading, or
+/// failed). Such an answer has not said what the site holds for the value, whatever its lists hold: an empty list in
+/// it is no "nothing" ([`lists_nothing`]).
+pub fn says_unsettled(data: &Value) -> bool {
+    fn walk(v: &Value, depth: usize) -> bool {
+        match v {
+            _ if depth > 32 => false,
+            Value::Object(o) => search_unready(o) || o.values().any(|x| walk(x, depth + 1)),
+            Value::Array(items) => items.iter().any(|x| walk(x, depth + 1)),
+            _ => false,
+        }
+    }
+    walk(data, 0)
+}
+
 /// The fields that show a page's search settled with zero results for this query. A page can carry menus, filters
 /// and other state beside its search. Require a matching query, a completed search, a zero count and an empty
 /// result list in the same state object. When the cold page identified a list, its state must supply the evidence.
@@ -587,7 +602,8 @@ pub fn lists_nothing_walked(data: &Value, asked: &[&str], beside: Option<&Value>
         let says_only_the_ask = || walked.and_then(|w| w.document).is_some_and(|d| crate::page::says_only_the_ask(d, asked));
         return (links_nowhere || says_only_the_ask()) && (data["state"].is_null() || lists_nothing_walked(&data["state"], asked, None, walked.map(|w| Walked { document: None, ..w.clone() }).as_ref()));
     }
-    lists_nothing_json(data, asked) || walked.is_some_and(|w| holds_nothing_of_its_own(data, asked, w))
+    // An answer that says its search is still running, or failed, has not said there is nothing.
+    !says_unsettled(data) && (lists_nothing_json(data, asked) || walked.is_some_and(|w| holds_nothing_of_its_own(data, asked, w)))
 }
 
 /// How many values of its own an object outside the request's account holds to be one record

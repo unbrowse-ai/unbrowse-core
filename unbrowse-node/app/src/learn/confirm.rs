@@ -70,11 +70,11 @@ pub fn stands_on_one_sighting(route: &Route) -> bool {
     route.heard.said_back.is_none()
 }
 
-/// Whether an ask with `given`, the values its agent gave, asks `route` for the values it was learned on, so the walk
-/// that taught it made this very ask: every route input supplied in `given` matches the value the walk sent (including
-/// 1-character values, empty strings, or inputs the walk had no default for). Only the agent's own values: what the
-/// walked address says is what the walk asked, however the address writes it (a key given twice is one value to the
-/// page, the one its call sent).
+/// Whether an ask with `given` (the values `api::goal::inputs_for` reads from the address, and the agent's own) asks
+/// `route` for the values it was learned on, so the walk that taught it made this very ask: every route input supplied
+/// in `given` matches the value the walk sent (including 1-character values, empty strings, or inputs the walk had no
+/// default for). A key the address gives twice is the value the walked request sent where the walk shows its place,
+/// and the caller's new value where it cannot: then the ask is not the walk's.
 pub fn asks_as_walked(route: &Route, given: &HashMap<String, String>) -> bool {
     route.inputs.iter().all(|i| match given.get(&i.name) {
         Some(now) => i.default.as_deref() == Some(now.as_str()),
@@ -301,8 +301,12 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
 
 /// Whether `answer`, `route`'s answer for `given` whole, lists nothing for the value: nothing beside what was asked
 /// (`answer::lists_nothing_beside`, the one reader of an empty answer), or nothing where the route's records were seen
-/// (`nothing_at_its_records`). The site found nothing for it; that says nothing against the call.
+/// (`nothing_at_its_records`). The site found nothing for it; that says nothing against the call. Never an answer that
+/// says its search is still pending or loading, or failed (`answer::says_unsettled`): the site has not answered yet.
 pub(crate) fn lists_nothing_for(route: &Route, given: &HashMap<String, String>, answer: &serde_json::Value) -> bool {
+    if unbrowse_learn::answer::says_unsettled(answer) {
+        return false;
+    }
     let read = as_records(answer);
     let asked = asked_of(route, given);
     let asked: Vec<&str> = asked.iter().map(String::as_str).collect();

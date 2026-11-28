@@ -5103,8 +5103,16 @@ fn a_register_that_filters_its_search() -> (u16, Arc<std::sync::Mutex<Vec<String
 const REGISTER_PAGE: &str = "<html><body><form><select name=\"after\"></select></form>a register of records</body></html>";
 
 /// What the register lists after a date: by priority date two records, by publication date ten (from 2022 another
-/// ten), and after 2099 none. A record says nothing of the filter that let it through, as a site's records do not.
+/// ten), and after 2099 none. After 2098 its search is still running (an empty list it says is pending), and after
+/// 2097 it failed (an empty list beside its error). A record says nothing of the filter that let it through, as a
+/// site's records do not.
 fn register_records(after: &str) -> String {
+    if after.contains("2098") {
+        return json!({ "results": [], "pending": true }).to_string();
+    }
+    if after.contains("2097") {
+        return json!({ "results": [], "error": { "code": 503 } }).to_string();
+    }
     let kinds = ["brass", "walnut", "linen", "copper", "ceramic", "oak", "velvet", "cedar", "marble", "bamboo"];
     let (from, count) = match after {
         a if a.starts_with("priority") => (0, 2),
@@ -5233,6 +5241,91 @@ fn a_corrected_first_ask_keeps_the_walks_answer_as_the_routes_first_sighting() {
     let r = r.unwrap_or_else(|f| panic!("a third value is served warm, no browser: {f:?}"));
     assert_eq!(listed_ids(&r).first().map(String::as_str), Some("R200"), "{r}");
     assert_eq!(r["result"]["browser"], json!(false), "{r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An empty list is the site's "nothing" only when the answer says its search is done: one that says it is still
+/// pending or loading, or that failed (`answer::search_unready`), has not answered yet, whatever its list holds.
+#[test]
+fn an_empty_list_lists_nothing_only_when_its_answer_says_the_search_settled() {
+    let lists_nothing = unbrowse_learn::answer::lists_nothing;
+    assert!(lists_nothing(&json!({ "results": [] }), &[]), "a settled empty list");
+    assert!(lists_nothing(&json!({ "results": [], "pending": false, "error": null }), &[]), "said settled, and no error");
+    assert!(!lists_nothing(&json!({ "results": [], "pending": true }), &[]), "still pending");
+    assert!(!lists_nothing(&json!({ "search": { "results": [], "loading": true } }), &[]), "still loading, deeper down");
+    assert!(!lists_nothing(&json!({ "results": [], "error": { "code": 503 } }), &[]), "failed");
+}
+
+/// A first ask whose inputs put the walk's filter right, answered with an empty list the site says is still pending,
+/// or beside the site's error, is not "nothing for this value": the site has not answered it. It is never said empty,
+/// and the route the walk just saw answer the page is never judged wrong for it.
+#[test]
+fn an_override_whose_answer_is_pending_or_failed_is_never_said_empty() {
+    for (n, after) in ["publication:20980101", "publication:20970101"].into_iter().enumerate() {
+        let (home, rt, node, a, _) = node_and_site(&format!("override-unsettled-{n}"), vec![(200, "{}")]);
+        let (port, _) = a_register_that_filters_its_search();
+        let (page, walk) = the_registers_walk(port, "priority:20200101");
+        crate::learn::walks_in_test(&page, walk);
+        let ask = a_register_ask(&page, &[("after", after)], "");
+        let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, ask)).await.expect("answered") });
+        let r = r.unwrap_or_else(|f| panic!("the override is answered: {f:?}"));
+        assert_ne!(r["outcome"].as_str(), Some("answered_empty"), "{after}: an answer the site has not finished is not empty: {r}");
+        assert!(listed_ids(&r).is_empty(), "{after}: {r}");
+        for route in store::load_routes() {
+            assert!(route.wrong_for(&page).is_none(), "{after}: judged wrong for its page: {:?}", route.judged.wrong);
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+/// A key an address gives more than once is the value the walked request sent, read from where the walked address
+/// held it, only where the walk shows that place. Where it cannot (the walked address gave the key once, or held the
+/// learned value at no one place), which of the values the page reads is unknown: the ask is the caller's, its value
+/// one the route was not learned on (the last such), and the route is called with it, as for any other value.
+#[test]
+fn a_repeated_key_the_walk_cannot_place_is_the_callers_value_not_the_learned_one() {
+    let route_on = |root: &str, default: &str| {
+        let graph = json!({ "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/search?tag={tag}",
+            "fields": [{ "loc": { "in": "query", "key": "tag" }, "class": "input", "name": "tag", "secret": false, "default": default }], "needs_browser": false }], "provisional": false });
+        store::Route::from_graph("t".into(), "list the fittings with this tag".into(), root.into(), serde_json::from_value(graph).unwrap()).unwrap()
+    };
+    let tag = |route: &store::Route, url: &str| goal::inputs_for(route, url, HashMap::new()).get("tag").cloned();
+    // The walk shows the place: the walked address repeated the key, and the page sent the one at its second place.
+    let placed = route_on("https://shop.example/search?tag=brass&tag=oak", "oak");
+    assert_eq!(tag(&placed, "https://shop.example/search?tag=steel&tag=pine").as_deref(), Some("pine"), "the place the walk's request took it from");
+    assert!(goal::answers_with_the_walk(&placed, &goal::inputs_for(&placed, "https://shop.example/search?tag=brass&tag=oak", HashMap::new())), "the walk's own ask");
+    // Learned on one value: a page that reads the last sends oak, one that reads the first brass. Not known: the
+    // caller's new value, oak, and an override.
+    let once = route_on("https://shop.example/search?tag=brass", "brass");
+    let both = "https://shop.example/search?tag=brass&tag=oak";
+    assert_eq!(tag(&once, both).as_deref(), Some("oak"), "never the learned value silently reused");
+    assert_eq!(tag(&once, "https://shop.example/search?tag=oak&tag=brass").as_deref(), Some("oak"), "whatever its place");
+    assert!(!goal::answers_with_the_walk(&once, &goal::inputs_for(&once, both, HashMap::new())), "an ask the walk never made");
+    // The walked address held the learned value at two places: no one place, so the caller's value too.
+    let twice = route_on("https://shop.example/search?tag=brass&tag=brass", "brass");
+    assert_eq!(tag(&twice, both).as_deref(), Some("oak"));
+}
+
+/// A route learned on one value of a key, asked a page whose address gives that key twice (the learned value and a new
+/// one), is called with the new value: which one the page reads, the walk cannot say, so the caller's value is asked
+/// of the route as any new value is, never the old filter served again in its place.
+#[test]
+fn a_saved_route_asked_an_address_that_repeats_its_key_calls_the_new_value() {
+    let (home, rt, node, a, _) = node_and_site("repeated-key-on-a-saved-route", vec![(200, "{}")]);
+    let (port, asked) = a_site_that_searches(|query| tagged_records(&first_value(query, "tag")));
+    let (page, walk) = a_search_walk(port, "tag=brass", "tag=brass", tagged_records("brass"));
+    crate::learn::walks_in_test(&page, walk);
+    let (n, ag) = (node.clone(), a.clone());
+    let first = DoBody { goal: "list the fittings with this tag".into(), url: page.clone(), inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&n, &ag, first)).await.expect("answered") });
+    let r = r.unwrap_or_else(|f| panic!("learned: {f:?}"));
+    assert_eq!(listed_ids(&r).first().map(String::as_str), Some("brass-0"), "{r}");
+    let both = format!("http://127.0.0.1:{port}/search?tag=brass&tag=oak");
+    let again = DoBody { goal: "list the fittings with this tag".into(), url: both, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, again)).await.expect("answered") });
+    let r = r.unwrap_or_else(|f| panic!("the saved route answers: {f:?}"));
+    assert_eq!(listed_ids(&r), ["oak-0", "oak-1", "oak-2", "oak-3"], "the new value, never the old filter again: {r}");
+    assert!(asked.lock().unwrap().iter().any(|t| t.starts_with("/api/search?tag=oak")), "the site was asked oak: {:?}", asked.lock().unwrap());
     let _ = std::fs::remove_dir_all(&home);
 }
 
