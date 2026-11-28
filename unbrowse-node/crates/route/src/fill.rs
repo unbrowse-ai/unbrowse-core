@@ -242,8 +242,21 @@ fn address(step: &Step, values: &[(Place, String)]) -> Result<url::Url, Stuck> {
     }
     let mut url = url::Url::parse(&path).map_err(|e| bad(format!("{}: {e}", step.url)))?;
     let query: Vec<(&str, &str)> = values.iter().filter_map(|(place, v)| if let Place::Query(k) = place { Some((k.as_str(), v.as_str())) } else { None }).collect();
-    if !query.is_empty() {
-        url.query_pairs_mut().extend_pairs(query);
+    // A value of the step's own address no hole speaks for goes as the address has it, as replay sends it
+    // (`replay::request_url`): a hole's place is its value's, a placeholder is never its own text, and a hole given no
+    // value stays out.
+    let holed: std::collections::HashSet<&str> = step.holes.iter().filter_map(|h| if let Place::Query(k) = &h.at { Some(k.as_str()) } else { None }).collect();
+    let as_written: Vec<(String, String)> = step
+        .url
+        .split_once('?')
+        .map(|(_, q)| q)
+        .into_iter()
+        .flat_map(|q| url::form_urlencoded::parse(q.as_bytes()))
+        .filter(|(k, v)| !holed.contains(k.as_ref()) && !query.iter().any(|(given, _)| *given == k.as_ref()) && !k.contains('{') && !v.contains('{'))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if !query.is_empty() || !as_written.is_empty() {
+        url.query_pairs_mut().extend_pairs(query).extend_pairs(as_written);
     }
     Ok(url)
 }
