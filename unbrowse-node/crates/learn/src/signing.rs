@@ -1531,7 +1531,7 @@ mod tests {
     }
 
     fn step_with(class: Class, name: &str) -> Step {
-        Step {
+        Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange: 0,

@@ -5469,7 +5469,7 @@ mod tests {
                 })
             }
         }
-        let step = |exchange: usize, url: &str, foreign: bool| crate::graph::Step {
+        let step = |exchange: usize, url: &str, foreign: bool| crate::graph::Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange,
@@ -5585,7 +5585,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_page_signed_post_that_only_asks_opens_no_browser() {
-        let step = |on_load: bool, sets_cookie: bool| crate::graph::Step {
+        let step = |on_load: bool, sets_cookie: bool| crate::graph::Step { lifetime: None,
             page_signed: true,
             page_producers: vec![crate::graph::PageProducer {
                 loc: Loc::Header("x-canva-analytics".into()),
@@ -5680,7 +5680,7 @@ mod tests {
 
 
     fn session_step_route(step: impl FnOnce(&mut crate::graph::Step)) -> Graph {
-        let plain = |exchange: usize, method: &str, url: &str| crate::graph::Step {
+        let plain = |exchange: usize, method: &str, url: &str| crate::graph::Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange,
@@ -6296,7 +6296,7 @@ mod strangers_tests {
     }
 
     fn step(exchange: usize, path: &str, foreign: bool) -> crate::graph::Step {
-        crate::graph::Step {
+        crate::graph::Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange,
@@ -7142,7 +7142,7 @@ mod session_refresh_tests {
     }
 
     fn step(exchange: usize, path: &str) -> crate::graph::Step {
-        crate::graph::Step {
+        crate::graph::Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange,
@@ -7498,7 +7498,7 @@ mod client_state_tests {
     }
 
     fn step(exchange: usize, path: &str) -> crate::graph::Step {
-        crate::graph::Step {
+        crate::graph::Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange,

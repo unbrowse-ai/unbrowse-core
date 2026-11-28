@@ -428,7 +428,7 @@ pub fn step_of(graph: &Graph, step: &Step) -> route::Step {
         writes: crate::ledger::writes(step),
         on_load: step.on_load,
         sets_cookie: step.sets_cookie,
-        lifetime: None,
+        lifetime: step.lifetime,
         shape: step.response_shape.clone(),
     }
 }
@@ -834,9 +834,6 @@ fn graph_step(body: &route::Route, step: &route::Step) -> Result<(Step, Vec<bool
     if step.page {
         return Err(here(None, "the page's own code makes this step, and a graph made from a body carries no page", String::new()));
     }
-    if step.lifetime.is_some() {
-        return Err(here(None, "a graph keeps no reply for a time", String::new()));
-    }
     let mut fields: Vec<Field> = Vec::new();
     let mut held: Vec<Held> = Vec::new();
     let mut by_its_ways: Vec<bool> = Vec::new();
@@ -928,6 +925,7 @@ fn graph_step(body: &route::Route, step: &route::Step) -> Result<(Step, Vec<bool
         held,
         reads_page: is_answer && body.answer.page,
         fallbacks,
+        lifetime: step.lifetime,
     };
     Ok((graph_step, by_its_ways))
 }
@@ -1313,6 +1311,7 @@ pub fn skeleton(body: &route::Route) -> Graph {
             held: Vec::new(),
             reads_page: step.id == body.answer.step && body.answer.page,
             fallbacks: Vec::new(),
+            lifetime: step.lifetime,
         };
         // Whether it writes, as the body says. A step the body says writes, which the ledger's rule would read as one
         // that only asks, is held to its method, as the rule holds a step that is someone else's.
@@ -2959,10 +2958,10 @@ pub(crate) mod tests {
         let mut page = step("x0");
         page.page = true;
         assert_eq!(unsaid_why(&body_of(vec![page])), "the page's own code makes this step, and a graph made from a body carries no page");
+        // A step whose reply stays good for a time is a graph's too: its step keeps the lifetime (`Step::lifetime`).
         let mut kept = step("x0");
         kept.lifetime = Some(600);
-        let refused = to_graph(&body_of(vec![kept])).map(|_| ()).unwrap_err();
-        assert_eq!((refused.why, refused.step.as_deref()), ("a graph keeps no reply for a time", Some("x0")));
+        assert_eq!(to_graph(&body_of(vec![kept])).expect("a graph keeps a reply for a time").steps[0].lifetime, Some(600));
         assert_eq!(unsaid_why(&body_of(vec![])), "the body is refused", "an answer that names no step");
         let mut stale = body_of(vec![step("x0")]);
         stale.v = route::VERSION + 1;
