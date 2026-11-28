@@ -83,6 +83,9 @@ jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a GitHub-hosted
   # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
   # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
+  # Except the gate bank's slice (`mac-only`; Lewis, 28 Nov 2026: "run slices only on my Mac"): it runs on Lewis's Mac
+  # and nowhere else, and waits for it when it is busy or asleep. On a hosted Mac (a data centre's address)
+  # Ticketmaster and Carousell refuse its tasks and its gate says PROMOTION_REFUSED (PR #945, run 46116646462).
   place:
     name: Where the agent jobs run
     needs: scope
@@ -111,10 +114,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
+          OWN_MAC: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-        # One Mac takes one job, the slice (as before sharding); the Claude QA shards go to a hosted Mac
-        # at once, side by side, rather than queueing behind each other on it.
-        run: python3 -I .github/scripts/place_jobs.py slice=mac qa4=mac qa1=mac qa2=mac qa3=mac skills=linux
+        # One Mac takes one job, the slice, always (it takes the free slot first, else waits for the Mac); the Claude
+        # QA shards go to a hosted Mac at once, side by side, rather than queueing behind each other on it.
+        run: python3 -I .github/scripts/place_jobs.py slice=mac-only qa4=mac qa1=mac qa2=mac qa3=mac skills=linux
 
   # The credential's rules, checked on this pull request's own workflows before any job that holds it starts: a pull
   # request that breaks them never reaches the credential here (its change to the test is in the diff for review).
@@ -541,6 +545,7 @@ jobs:
   # gate-bank.yml's slice, on the build above. Red on a confident wrong answer, or on a slice task right on the
   # reference that is not right now ("changed" until a person re-reads that site by hand). Live sites change on their
   # own: a red slice is read site by site, with the same task on staging, before it is called this change's.
+  # On Lewis's Mac only (the place job's `mac-only`), queued for it while it is busy: its timeout counts from the start.
   slice:
     name: Gate bank (slice)
     needs: [scope, place, security, build]

@@ -706,7 +706,7 @@ triggers, the gate bank and its slice, Bank, Code review, PR Steward, SDK polish
 | `release.yml` (Release) | CI passing on a push to `staging` or `release/**`, a pushed `vX.Y.Z` tag, by hand | §2 |
 | `main-source-guard.yml` | pull requests into `main` or `release/**` | fails one into `main` from anything but `release/*`, and one into a release branch not titled `fix:` |
 | `coverage.yml` (Coverage) | pull requests into `staging`, `release/**` or `main`; pushes to `staging` and `release/**`; by hand | line coverage per part: `rust-node` on `sengi-premium-8-ubuntu-2404`, `rust-browser` on `sengi-premium-4-ubuntu-2404`, the SDKs and the contracts (reported apart) on `sengi-premium-2-ubuntu-2404` and `sengi-basic-2-ubuntu-2404`; posts one comment on a pull request and never blocks it; keeps `coverage-summary-<tree>` for the promotion gate |
-| `gate-bank.yml` (Gate bank) | called by QA (qa.yml) on every push to `staging` and `main` (the six-task slice, in QA's report; not again for a push to staging whose tree already passed it on its pull request), nightly on staging and every push to `release/**` (the whole bank), by hand (also `top1k`: the top 1,000 sites, cold and warm, in shards, UNB-307; `gate-1k.yml` calls it so on every push to `release/**`) | the task gate's bank through a scratch node's MCP, a model as client and judge, on `macos-15`; no pull request starts it (it holds a model credential); keeps `gate-bank-<scope>-<tree>` (`top1k`: one per shard, `-<i>of<n>`, each with its tasks run again; then the release gate on every shard together, `gate-1k-<tree>`) |
+| `gate-bank.yml` (Gate bank) | called by QA (qa.yml) on every push to `staging` and `main` (the six-task slice, in QA's report; not again for a push to staging whose tree already passed it on its pull request), nightly on staging and every push to `release/**` (the whole bank), by hand (also `top1k`: the top 1,000 sites, cold and warm, in shards, UNB-307; `gate-1k.yml` calls it so on every push to `release/**`) | the task gate's bank through a scratch node's MCP, a model as client and judge, on `macos-15` (the slice on Lewis's Mac only, below); no pull request starts it (it holds a model credential); keeps `gate-bank-<scope>-<tree>` (`top1k`: one per shard, `-<i>of<n>`, each with its tasks run again; then the release gate on every shard together, `gate-1k-<tree>`) |
 | `gate-1k.yml` (Gate 1k) | every push to `release/**`; by hand once on main | the release gate on the top 1,000 sites (UNB-307, §2): calls gate-bank.yml with scope `top1k`, 25 shards on `macos-15` (`vars.GATE_1K_RUNNER`); keeps `gate-1k-<tree>`, which promotion-gate.sh reads; no pull request starts it |
 | `promotion-gate.yml` (Promotion gate) | pull requests, pushes to `staging` and `release/**` | the gate's own tests and its refusal of staging as measured on 17 Nov 2026; on a pull request into `main`, the gate's verdict on the release branch's tree |
 | `qa.yml` | nightly on staging, by hand | an agent runs `.github/qa/checklist.md` against a built node on `macos-15`; skips without a Claude secret |
@@ -730,6 +730,20 @@ placement reads whether each runner is online and idle. Without it, a runner cou
 2 minutes for it while nothing runs on it. Pull request workflows never get that token, because in them only the
 model's jobs hold a secret.
 
+**The gate bank's slice runs only on Lewis's Mac.** Lewis, 28 Nov 2026: "run slices only on my Mac". On a hosted Mac (a
+data centre's address) Ticketmaster and Carousell refuse the slice's tasks and its gate says `PROMOTION_REFUSED`, so a
+pull request's agent checks went red for reasons not in its code (PR #945, run 46116646462); on lewis-mbp, from a home
+connection, the same slice passes (run 46117099629). So the place job asks for the slice as `slice=mac-only` (in
+pr-agent-checks.yml and qa.yml; gate-bank.yml asks `bank=mac-only` for scope slice and ignores the `runs_on` a caller
+hands it), and `place_jobs.py` gives it `OWN_MAC` (`vars.MAC_RUNNER`) every time: free, busy, asleep or unreadable.
+There is no hosted fallback, and no probe that sends it elsewhere. When the Mac is busy the job waits in GitHub's queue
+for it (up to GitHub's 24 hours for a queued job; `timeout-minutes` counts only once it starts). A slice that waits holds
+its pull request's `PR agent checks` open. That is the trade-off: slices queue for one machine, and slicing is slower
+and stays strict. The slice takes the Mac's free slot before the Claude QA shards, so they go to hosted Macs at once
+rather than queue beside it. With no self-hosted `MAC_RUNNER` (the public repository), or on a fork's pull request, the
+place step fails and says why. It does not fall back. The whole bank, top1k and every other agent job are placed as
+above.
+
 What each CI job tests is in [TESTING.md](TESTING.md).
 
 **Blacksmith.** CI moved to Blacksmith on 28 October 2026 (`c30bea4a`). On 30 October the Windows builds and Claude
@@ -742,7 +756,8 @@ runners only.
 every Linux x64 job moved to Sengi (#1020). Blacksmith had stopped starting jobs at all that day (110 runs queued in
 core, none running, while its status page said it was up). On 28 November ("remove blacksmith") what Sengi has no
 machine for moved to GitHub's own: macOS to `macos-15`, Windows to `windows-2025`, Linux arm64 to `ubuntu-22.04-arm`.
-An agent job goes to Lewis's Mac first (`MAC_RUNNER`) and to `macos-15` when it is busy or asleep. Release builds, the
+An agent job goes to Lewis's Mac first (`MAC_RUNNER`) and to `macos-15` when it is busy or asleep, except the gate
+bank's slice, which runs on the Mac only and waits for it (above). Release builds, the
 installer tests and the credential-free PR check never run on the Mac (UNB-166), so they are always on `macos-15`. In
 the private unbrowse-core a hosted macOS minute counts ten times against the free plan's included minutes.
 
