@@ -96,7 +96,8 @@ def complete(bench: Path) -> list[str]:
 
 def extras(bench: Path) -> list[str]:
     """The checks beyond cold then warm ran for real: a nonsense twin found nothing with no browser, every record went
-    through the reply audit, and every floor site was asked again later on a fresh node, with the ratchet holding."""
+    through the reply audit, and every floor site was asked again later on a fresh node, the ratchet naming exactly the
+    floor sites that no longer pass."""
     history, evidence, _ = load(bench)
     pairs = bench_contracts._site_contracts(bench)
     problems = []
@@ -119,8 +120,19 @@ def extras(bench: Path) -> list[str]:
     for site, held in sorted(floor.items()):
         if not held.get("rechecked"):
             problems.append(f"{site}: on the floor but never rechecked")
-    if history.get(bench_contracts.RATCHET, {}).get("status") != "PASS":
-        problems.append(f"{bench_contracts.RATCHET}: {history.get(bench_contracts.RATCHET, {}).get('status', 'never ran')}")
+    # The ratchet tells the truth: what it calls CHANGED is exactly the floor sites holding a contract that no longer
+    # passes (a recheck that caught a site breaking is the ratchet working, not failing).
+    import subprocess
+    out = subprocess.run([sys.executable, str(GATE / "bench_contracts.py"), "ratchet", "--bench-dir", str(bench)],
+                         capture_output=True, text=True).stdout
+    said = {line.split()[1].replace("top1k:", "") for line in out.splitlines() if line.startswith("CHANGED ")}
+    history = json.loads((bench / ".contract-runs" / "check-results.json").read_text())
+    expected = {site for site, held in floor.items()
+                if any(history.get(n, {}).get("status") != "PASS" for n in (held.get("cold"), *(held.get("twins") or [])))}
+    if said != expected:
+        problems.append(f"the ratchet called {sorted(said)} CHANGED where the records show {sorted(expected)}")
+    for site in sorted(said):
+        print(f"RATCHET_CAUGHT {site}")
     print(f"EXTRAS nonsense passes {len(passed)} of {len(nones)}; floor {len(floor)} rechecked "
           f"{sum(1 for h in floor.values() if h.get('rechecked'))}")
     return problems

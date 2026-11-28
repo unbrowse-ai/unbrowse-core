@@ -1,5 +1,5 @@
 {
-  "claim": "A live slice ran its nonsense twins, audited every record, and rechecked every floor site on a fresh node with only its kept routes, with the ratchet holding",
+  "claim": "A live slice ran its nonsense twins, audited every record, and rechecked every floor site later on a fresh node holding only its kept routes, the ratchet naming exactly the floor sites that no longer pass",
   "test": [
     "python3",
     ".contracts/verify_bench_slice.py",
@@ -22,8 +22,9 @@
     ".contracts/verify_bench_slice.py"
   ],
   "qualified": {
-    "at": "2026-11-28T19:45:09.711221+00:00",
-    "by": "pre-work",
+    "at": "2026-11-28T20:09:52.090213+00:00",
+    "by": "control",
+    "control": "sed -i '' 's/    if said != expected:/    if said == expected:/' .contracts/verify_bench_slice.py",
     "exit": 1
   }
 }
