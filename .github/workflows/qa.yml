@@ -47,7 +47,7 @@
 #   choice, skill triggers and the gate bank's slice, on the merge commit, before it merges. A draft, a fork's pull
 #   request and a pull request into main never reach that credential; pr-check.yml is what they get.
 #   A push to staging or main (this workflow): the build, MCP check, Claude QA, skill triggers, the gate bank's slice,
-#   journey coverage and the report, on the pushed commit, all on Blacksmith machines. The MCP check, Claude QA and the
+#   journey coverage and the report, on the pushed commit, all on hosted machines (Sengi, Blacksmith's Macs). The MCP check, Claude QA and the
 #   slice are not run again for a tree that already passed them on its pull request (`passed`, passed_on_pr.py).
 #   Nightly and by hand only: this workflow whatever passed before (nightly, one job may take Lewis's Mac when it is
 #   free), the full gate bank (gate-bank.yml) and the hard-site and writes banks (bank.yml).
@@ -88,7 +88,7 @@ jobs:
   # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
   place:
     name: Where the agent jobs run
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 5
     permissions:
       actions: read
@@ -129,7 +129,7 @@ jobs:
   # never look. A plain job, on Blacksmith (#787).
   passed:
     name: Look up the pull request's run
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 5
     permissions:
       actions: read
@@ -320,7 +320,7 @@ jobs:
           # Claude on the web, whose Not now ends on You're set, and Open Unbrowse opens the node. A node with an app
           # connected already skips all of it.
           clicked=fail
-          for script in "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Vault;live:2"; do
+          for script in "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Vault;live:2"; do
             python3 -I .github/qa/qa_tools.py --picture "$shots/window-vault.png" "$script" >> "$RUNNER_TEMP/check/window.log" 2>&1 && { clicked=pass; break; }
           done
           size=$(wc -c < "$shots/window.png" 2>/dev/null || echo 0)
@@ -461,7 +461,8 @@ jobs:
           mkdir -p "$kit/bin" qa-work
           cp unbrowse-node/target/debug/unbrowse-node unbrowse-node/target/debug/unb "$kit/bin/"
           cp unbrowse-node/window/zig-out/bin/unbrowse-window "$kit/bin/" 2>/dev/null || echo "::warning::the window didn't build: checks 25 to 27 are blocked"
-          cp .github/qa/qa_tools.py "$kit/"
+          cp .github/qa/qa_tools.py .github/qa/owner_watch.py "$kit/"
+          cp -R unbrowse-sdk/python/src/unbrowse "$kit/"
           cp -R .github/qa/fixtures "$kit/fixtures"
           jq --arg py "$(command -v python3)" --arg kit "$kit" --arg ws "$GITHUB_WORKSPACE" --arg home "$UNBROWSE_HOME" \
             --arg chrome "$QA_CHROME" --arg npm "$RUNNER_TEMP/npm/global/package/dist/cli.js" --arg display "${DISPLAY:-}" \
@@ -744,7 +745,7 @@ jobs:
     name: Skill triggers, remembered
     needs: skills
     if: needs.skills.outputs.pass == 'true' && needs.skills.outputs.key != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 5
     permissions: {}
     steps:
@@ -760,7 +761,7 @@ jobs:
   # model, no build, no secret.
   coverage:
     name: Journey coverage
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
@@ -807,7 +808,7 @@ jobs:
     name: QA report
     needs: [check, qa, skills, coverage, bank]
     if: always() && needs.qa.result != 'skipped'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     permissions:
       contents: read
     steps:
