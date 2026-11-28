@@ -1962,7 +1962,7 @@ mod tests {
         recipe::recheck(&body, &ok, Egress::Foreign).expect("a caller runs it");
         assert!(listed_today(&route) && !held(&n.chain, &ok).is_empty());
         assert_eq!(hands_on(&ok).unwrap(), body, "and its bytes go out");
-        assert!(crate::autolist::no_longer_listed(&[route.clone()]).is_empty());
+        assert!(crate::autolist::no_longer_listed(std::slice::from_ref(&route)).is_empty());
         // One its callers refuse does not, whatever the route compiles to today.
         let (route, bodies) = listed_with(&[&overrides]);
         let (body, refused) = bodies[0].clone();
@@ -1973,7 +1973,7 @@ mod tests {
         assert!(held(&n.chain, &refused).is_empty(), "no entry serves it");
         // Nor does a release or an announcement hand it on, whoever's the entry it is asked under (a kept body too).
         assert!(hands_on(&refused).unwrap_err().contains("overrides the request method"));
-        let due = crate::autolist::no_longer_listed(&[route.clone()]);
+        let due = crate::autolist::no_longer_listed(std::slice::from_ref(&route));
         assert_eq!(due.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["own"], "its withdrawal is due");
         assert!(due[0].1.contains("overrides the request method"), "and says why: {}", due[0].1);
         // Corrected by a new version, the listing stands on the body it serves now: the refused one it supersedes is
@@ -1981,7 +1981,7 @@ mod tests {
         let (route, bodies) = listed_with(&[&overrides, &clean]);
         let (old, now) = (bodies[0].1.clone(), bodies[1].1.clone());
         assert!(listed_today(&route), "the corrected version stands");
-        assert!(crate::autolist::no_longer_listed(&[route.clone()]).is_empty(), "and nothing withdraws it");
+        assert!(crate::autolist::no_longer_listed(std::slice::from_ref(&route)).is_empty(), "and nothing withdraws it");
         assert!(!held(&n.chain, &now).is_empty(), "the corrected body is served");
         assert!(held(&n.chain, &old).is_empty() && hands_on(&old).is_err(), "the superseded refused body is not");
     }
