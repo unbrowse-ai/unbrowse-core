@@ -2036,12 +2036,15 @@ impl Named {
 
 /// A part of an answer as measured once, before it is cut: its size as JSON, the least a cut can bring it to (a short
 /// text is never cut, a long one keeps its first `SHORT_TEXT / 5` characters, a list its first record, a wide map its
-/// named members, an object every member), with `kept_least` the least of an object that keeps every member, and its
-/// parts the same, in order. Measured once, an answer is cut in one pass: no part is measured, or cut, twice.
+/// named members, an object every member), with `kept_least` the least of an object that keeps every member, `want`
+/// what the fields named in it want beyond its least (all of a part named whole, the named members' wants of one a
+/// path runs through, nothing of one nobody named), and its parts the same, in order. Measured once, an answer is
+/// cut in one pass: no part is measured, or cut, twice.
 struct Measured {
     size: usize,
     least: usize,
     kept_least: usize,
+    want: usize,
     parts: Vec<Measured>,
 }
 
@@ -2076,24 +2079,28 @@ fn measure(v: &serde_json::Value, named: &Named) -> Measured {
         Value::String(s) => {
             let size = text_bytes(s);
             let least = if s.chars().count() > SHORT_TEXT { text_bytes(&s.chars().take(SHORT_TEXT / 5).collect::<String>()) } else { size };
-            Measured { size, least, kept_least: least, parts: Vec::new() }
+            let want = if named.is_whole() { size - least } else { 0 };
+            Measured { size, least, kept_least: least, want, parts: Vec::new() }
         }
         Value::Array(a) => {
             let items = named.items();
             let parts: Vec<Measured> = a.iter().map(|x| measure(x, &items)).collect();
             let size = 2 + parts.iter().map(|p| p.size).sum::<usize>() + parts.len().saturating_sub(1);
             let least = 2 + parts.first().map_or(0, |p| p.least);
-            Measured { size, least, kept_least: least, parts }
+            // A list keeps its records from the front, whole: a field named in them wants all of it.
+            let want = if named.any() { size - least } else { 0 };
+            Measured { size, least, kept_least: least, want, parts }
         }
         Value::Object(o) => {
             let mut parts = Vec::with_capacity(o.len());
-            let (mut keys, mut named_least) = (0, 2);
+            let (mut keys, mut named_least, mut named_want) = (0, 2, 0);
             for (k, x) in o {
                 let these = named.member(k);
                 let p = measure(x, &these);
                 keys += text_bytes(k) + 1;
                 if named.puts_first(&these) {
                     named_least += text_bytes(k) + 1 + p.least + 1;
+                    named_want += p.want;
                 }
                 parts.push(p);
             }
@@ -2101,11 +2108,12 @@ fn measure(v: &serde_json::Value, named: &Named) -> Measured {
             let size = 2 + keys + commas + parts.iter().map(|p| p.size).sum::<usize>();
             let kept_least = 2 + keys + commas + parts.iter().map(|p| p.least).sum::<usize>();
             let least = if parts.len() > MANY_MEMBERS { named_least.min(kept_least) } else { kept_least };
-            Measured { size, least, kept_least, parts }
+            let want = if named.is_whole() { size - least } else { named_want };
+            Measured { size, least, kept_least, want, parts }
         }
         other => {
             let size = size(other);
-            Measured { size, least: size, kept_least: size, parts: Vec::new() }
+            Measured { size, least: size, kept_least: size, want: 0, parts: Vec::new() }
         }
     }
 }
@@ -2122,6 +2130,20 @@ fn fair_shares(wants: &[usize], room: usize) -> (Vec<usize>, usize) {
         left -= share[i];
     }
     (share, left)
+}
+
+/// `room` given out over the parts `named` (positions in `parts`), on top of the least each already has, in `extra`:
+/// first what the fields named in each want (`Measured::want`), then the rest of each, max-min fair at each step.
+/// What is left over is returned.
+fn named_first(parts: &[&Measured], extra: &mut [usize], room: usize) -> usize {
+    let wants: Vec<usize> = parts.iter().map(|p| p.want.min(p.size - p.least)).collect();
+    let (given, left) = fair_shares(&wants, room);
+    let rest: Vec<usize> = parts.iter().zip(&given).map(|(p, g)| p.size - p.least - g).collect();
+    let (more, left) = fair_shares(&rest, left);
+    for (n, e) in extra.iter_mut().enumerate() {
+        *e += given[n] + more[n];
+    }
+    left
 }
 
 /// `v` cut to about `budget` bytes: a list keeps its first items that fit, an object gives each member a fair share
@@ -2204,8 +2226,8 @@ fn fit_measured(v: serde_json::Value, m: &Measured, budget: usize, at: &str, nam
                         kept.push(i);
                     }
                 }
-                let wants: Vec<usize> = kept.iter().map(|&i| m.parts[i].size - m.parts[i].least).collect();
-                let (extra, _) = fair_shares(&wants, budget.saturating_sub(used));
+                let mut extra = vec![0; kept.len()];
+                named_first(&kept.iter().map(|&i| &m.parts[i]).collect::<Vec<_>>(), &mut extra, budget.saturating_sub(used));
                 let mut members: Vec<Option<(String, Value)>> = members.into_iter().map(Some).collect();
                 let mut out = serde_json::Map::new();
                 let mut used = 2;
@@ -2230,18 +2252,19 @@ fn fit_measured(v: serde_json::Value, m: &Measured, budget: usize, at: &str, nam
                 let size = if out.is_empty() { 2 } else { used - 1 };
                 return (Value::Object(out), size);
             }
-            // Max-min fair shares over what each member wants beyond its least: the named ones among themselves
-            // first, then the rest.
+            // Max-min fair shares over what each member wants beyond its least: what the fields named in the named
+            // ones want, then the rest of the named ones, then the others.
             let least: usize = m.parts.iter().map(|p| p.least).sum();
-            let mut left = room.saturating_sub(least);
+            let mut extra = vec![0; firsts.len()];
+            let left = named_first(&firsts.iter().map(|&i| &m.parts[i]).collect::<Vec<_>>(), &mut extra, room.saturating_sub(least));
             let mut share: Vec<usize> = m.parts.iter().map(|p| p.least).collect();
-            for group in [firsts.clone(), (0..members.len()).filter(|i| !firsts.contains(i)).collect::<Vec<usize>>()] {
-                let wants: Vec<usize> = group.iter().map(|&i| m.parts[i].size - m.parts[i].least).collect();
-                let (extra, rest) = fair_shares(&wants, left);
-                for (n, &i) in group.iter().enumerate() {
-                    share[i] += extra[n];
-                }
-                left = rest;
+            for (n, &i) in firsts.iter().enumerate() {
+                share[i] += extra[n];
+            }
+            let others: Vec<usize> = (0..members.len()).filter(|i| !firsts.contains(i)).collect();
+            let (more, _) = fair_shares(&others.iter().map(|&i| m.parts[i].size - m.parts[i].least).collect::<Vec<_>>(), left);
+            for (n, &i) in others.iter().enumerate() {
+                share[i] += more[n];
             }
             let mut out = serde_json::Map::new();
             let mut size = overhead;
@@ -3743,6 +3766,29 @@ mod tests {
         let (twenty_four, n24) = visits(24);
         assert!(twelve <= 3 * n12 && twenty_four <= 3 * n24, "{twelve} visits of {n12} parts, {twenty_four} of {n24}");
         assert!(twenty_four * n12 <= 2 * twelve * n24, "the visits grow as the parts do: {twelve} then {twenty_four}");
+    }
+
+    /// What a field names is given what it wants before the unnamed bulk around it: sixteen versions of a package
+    /// named, fifteen by their tarball and one by its dependencies, each version holding a readme nobody named. The
+    /// dependencies are kept whole and every tarball exactly. Shared out by each named version's whole bulk, the room
+    /// went to the readmes and the reply kept 20 of 27 dependencies (the npm registry, 28 Nov 2026).
+    #[test]
+    fn a_named_field_is_given_what_it_wants_before_the_bulk_around_it() {
+        let version = |v: String| serde_json::json!({ "name": "pkg", "version": v, "description": "d".repeat(300), "license": "MIT",
+            "homepage": "h".repeat(200), "readme": "r".repeat(4000), "dist": { "tarball": format!("https://registry.example/pkg/-/pkg-{v}.tgz"),
+            "shasum": "s".repeat(40), "integrity": "i".repeat(100), "signatures": [{ "keyid": "k".repeat(50), "sig": "g".repeat(400) }] } });
+        let mut versions: serde_json::Map<String, serde_json::Value> = (0..40).map(|i| (format!("1.{i}.0"), version(format!("1.{i}.0")))).collect();
+        let mut last = version("5.1.0".into());
+        last["dependencies"] = (0..27).map(|i| (format!("dep-{i:02}"), serde_json::json!(format!("^{i}.0.0 || ~{i}.1.0")))).collect::<serde_json::Map<_, _>>().into();
+        versions.insert("5.1.0".into(), last);
+        let mut fields: Vec<String> = (0..15).map(|i| format!("versions.1.{i}.0.dist.tarball")).collect();
+        fields.push("versions.5.1.0.dependencies".into());
+        let (kept, _) = fit_reply(serde_json::json!({ "name": "pkg", "versions": versions }), REPLY_BUDGET, &fields);
+        assert!(size(&kept) <= REPLY_BUDGET, "{} bytes", size(&kept));
+        for i in 0..15 {
+            assert_eq!(kept["versions"][format!("1.{i}.0")]["dist"]["tarball"], format!("https://registry.example/pkg/-/pkg-1.{i}.0.tgz"));
+        }
+        assert_eq!(kept["versions"]["5.1.0"]["dependencies"].as_object().map_or(0, |d| d.len()), 27, "{}", kept["versions"]["5.1.0"]["dependencies"]);
     }
 
     /// A map named whole is kept first, as a whole, and cut as any wide map is: its first members while they fit.
