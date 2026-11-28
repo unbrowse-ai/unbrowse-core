@@ -1,4 +1,4 @@
-"""place_jobs.py: an agent job goes to a free local runner, and to Blacksmith whenever none is free (UNB-166)."""
+"""place_jobs.py: an agent job goes to a free local runner, and to a hosted machine whenever none is free (UNB-166)."""
 
 import importlib.util
 import io
@@ -109,7 +109,7 @@ class PoolState(unittest.TestCase):
 
 
 class Place(unittest.TestCase):
-    def test_one_free_mac_takes_the_first_job_asked_and_the_rest_go_to_blacksmith(self):
+    def test_one_free_mac_takes_the_first_job_asked_and_the_rest_go_to_a_hosted_mac(self):
         placed, _ = pj.place([("qa", "mac"), ("check", "mac"), ("slice", "mac")], {"mac": MAC}, {"mac": (1, "")}, False)
         self.assertEqual(placed, {"qa": MAC, "check": pj.FALLBACK["mac"], "slice": pj.FALLBACK["mac"]})
 
@@ -118,7 +118,7 @@ class Place(unittest.TestCase):
         self.assertEqual(placed, {"qa": pj.FALLBACK["mac"], "skills": pj.FALLBACK["linux"]})
         self.assertIn("fork", why["qa"])
 
-    def test_no_pool_set_means_blacksmith(self):
+    def test_no_pool_set_means_a_hosted_machine(self):
         placed, _ = pj.place([("qa", "mac")], {"mac": None}, {"mac": (0, "")}, False)
         self.assertEqual(placed["qa"], pj.FALLBACK["mac"])
 
@@ -136,7 +136,7 @@ class Main(unittest.TestCase):
                 placed = pj.main(argv, env)
             return placed, Path(out).read_text(), Path(summary).read_text()
 
-    def test_anything_unreadable_sends_every_job_to_blacksmith(self):
+    def test_anything_unreadable_sends_every_job_to_a_hosted_machine(self):
         # No GH_TOKEN: the read fails, and the jobs still get a machine that starts.
         placed, out, summary = self.run_main(["qa=mac", "skills=linux"], {"GITHUB_REPOSITORY": REPO, "MAC_POOL": json.dumps(MAC)})
         self.assertEqual(placed, {"qa": pj.FALLBACK["mac"], "skills": pj.FALLBACK["linux"]})
