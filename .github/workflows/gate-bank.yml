@@ -6,9 +6,7 @@
 #                         confident wrong answer, or on a slice task right on the reference that is not right now
 #                         ("changed" until a person re-reads that site by hand). QA (qa.yml) calls it on those pushes,
 #                         so its verdict sits in the same report as every journey (UNB-235)
-#                         and it runs the node QA's run built once (`build_digest`), not a build of its own.
-#                         Only on Lewis's Mac (lewis-mbp), waiting for it when busy, never a hosted one (Lewis, 28 Nov
-#                         2026: "run slices only on my Mac"; a data centre's address is refused, run 46116646462)
+#                         and it runs the node QA's run built once (`build_digest`), not a build of its own
 #   nightly, on staging   the whole bank: the floor's early warning, red when the promotion gate would refuse it
 #   push to release/**    the whole bank on the candidate: the run the promotion gate (release.yml, promotion-gate.yml)
 #                         reads, kept as the artifact `gate-bank-full-<tree>`
@@ -58,11 +56,10 @@ on:
         description: SHA-256 of the calling run's qa-node-build archive (empty = build here)
         type: string
         default: ""
-      # Where the calling run's place job put this bank (qa.yml's `slice` output), so one place job hands out the Mac
+      # Where the calling run's place job put this slice (qa.yml's `slice` output), so one place job hands out the Mac
       # once for the whole run. Without it this workflow's own place job asks, and it cannot see the calling run's own
       # jobs (place_jobs.py skips its run): QA dispatch 44948600956 put Claude QA's shard 4 and the slice both on the
-      # one Mac, and the slice waited 6.6 min behind it (UNB-235). Empty: placed here. A slice never reads it: it runs
-      # on Lewis's Mac whatever it is handed (Lewis, 28 Nov 2026), and the caller's place job gave the Mac to it first.
+      # one Mac, and the slice waited 6.6 min behind it (UNB-235). Empty: placed here.
       runs_on:
         description: runs-on JSON from the calling run's place job (empty = place here)
         type: string
@@ -121,9 +118,6 @@ jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a GitHub-hosted
   # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
   # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
-  # The slice is the exception (Lewis, 28 Nov 2026: "run slices only on my Mac"): it runs on Lewis's Mac
-  # (`mac-only`, vars.MAC_RUNNER) and nowhere else, and waits for it when it is busy or asleep. The whole bank and
-  # top1k are placed as before.
   place:
     name: Where the agent jobs run
     runs-on: sengi-basic-2-ubuntu-2404
@@ -142,6 +136,27 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts/place_jobs.py
           sparse-checkout-cone-mode: false
+      - id: place
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
+          MAC_POOL: ${{ vars.MAC_RUNNER }}
+          LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
+          PLACED: ${{ inputs.runs_on }}
+          # top1k: one pinned kind of runner, never placed, so the run is held to a floor taken on the same kind: a
+          # data centre's address is walled where a home one is not (bank.yml's 16 of 30 hard sites, on Blacksmith's Macs).
+          PINNED: ${{ inputs.scope == 'top1k' && (vars.GATE_1K_RUNNER || 'macos-15') || '' }}
+        run: |
+          if [ -n "$PINNED" ]; then
+            python3 -I -c 'import json, sys; print("bank=" + json.dumps(sys.argv[1])); print("runner=" + sys.argv[1])' "$PINNED" | tee -a "$GITHUB_OUTPUT"
+          elif [ -n "$PLACED" ]; then
+            # A runs-on label or label list, nothing else.
+            python3 -I -c 'import json, sys; v = json.loads(sys.argv[1]); assert isinstance(v, str) or (isinstance(v, list) and v and all(isinstance(x, str) for x in v))' "$PLACED"
+            echo "bank=$PLACED" >> "$GITHUB_OUTPUT"
+            echo "bank=$PLACED (placed by the calling run)"
+          else
+            python3 -I .github/scripts/place_jobs.py bank=mac
+          fi
       # The scope, and the jobs the bank runs as: one for the slice or the whole bank, one per shard for top1k.
       - id: shards
         env:
@@ -163,33 +178,7 @@ jobs:
           print("shards=" + json.dumps([{"i": i, "n": n, "label": label(i)} for i in only]))
           ')
           echo "$said" | tee -a "$GITHUB_OUTPUT"
-      - id: place
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
-          MAC_POOL: ${{ vars.MAC_RUNNER }}
-          LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-          PLACED: ${{ inputs.runs_on }}
-          # The slice runs on Lewis's Mac and nowhere else, whatever a caller hands it (Lewis, 28 Nov 2026: "run slices
-          # only on my Mac"): a hosted Mac's data-centre address is refused by sites the slice asks (run 46116646462).
-          SCOPE: ${{ steps.shards.outputs.scope }}
-          OWN_MAC: ${{ vars.MAC_RUNNER }}
-          # top1k: one pinned kind of runner, never placed, so the run is held to a floor taken on the same kind: a
-          # data centre's address is walled where a home one is not (bank.yml's 16 of 30 hard sites, on Blacksmith's Macs).
-          PINNED: ${{ inputs.scope == 'top1k' && (vars.GATE_1K_RUNNER || 'macos-15') || '' }}
-        run: |
-          if [ -n "$PINNED" ]; then
-            python3 -I -c 'import json, sys; print("bank=" + json.dumps(sys.argv[1])); print("runner=" + sys.argv[1])' "$PINNED" | tee -a "$GITHUB_OUTPUT"
-          elif [ "$SCOPE" = slice ]; then
-            python3 -I .github/scripts/place_jobs.py bank=mac-only
-          elif [ -n "$PLACED" ]; then
-            # A runs-on label or label list, nothing else.
-            python3 -I -c 'import json, sys; v = json.loads(sys.argv[1]); assert isinstance(v, str) or (isinstance(v, list) and v and all(isinstance(x, str) for x in v))' "$PLACED"
-            echo "bank=$PLACED" >> "$GITHUB_OUTPUT"
-            echo "bank=$PLACED (placed by the calling run)"
-          else
-            python3 -I .github/scripts/place_jobs.py bank=mac
-          fi
+
   bank:
     needs: place
     if: github.event_name != 'schedule' || github.ref == 'refs/heads/staging'
