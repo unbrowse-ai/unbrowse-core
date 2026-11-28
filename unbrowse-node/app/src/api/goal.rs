@@ -506,10 +506,11 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 // A read the walk answered: the walk's own answer for this value is the reply, read as the route reads
                 // it, and the route's own first call confirms it behind the reply (`first_call_behind`), as a route of
                 // one sighting is confirmed by use. The reply says the browser answered, for this value.
-                // An ask whose agent gave another value than the walk sent (`answers_with_the_walk`) is the route's own
+                // An ask of another value than the walk sent (`answers_with_the_walk`: the agent's own, or a key the
+                // address repeats where the walk cannot place the page's choice, `repeated_value`) is the route's own
                 // call's to answer; the walk's answer for the values it walked is still the route's first sighting
                 // (`take_the_walks_answer` writes it), the answer a later value's call is held against.
-                let as_walked = answers_with_the_walk(&route, &body.inputs);
+                let as_walked = answers_with_the_walk(&route, &inputs);
                 let walked_inputs = if as_walked { inputs.clone() } else { inputs_for(&route, &url, HashMap::new()) };
                 let walked_ask = Asked { url: &url, goal: &goal, subject: &subject, reworded: false, sibling: false, given: &walked_inputs };
                 let from_the_walk = walked
@@ -1731,18 +1732,27 @@ pub(super) fn inputs_for(route: &store::Route, url: &str, given: HashMap<String,
 }
 
 /// The value an address that gives the input `name` the `values` it does, in order, asks of it. One value is itself. A
-/// key given more than once (`?tag=brass&tag=oak`) reaches the page's call as one of them, the one the page reads: on
-/// the walk that was the one the route was learned on (`default`), so it is the value at the place the walked address
-/// (`route.root`) held that one, or the learned value itself where the address still gives it; else the last, as before.
+/// key given more than once (`?tag=brass&tag=oak`) reaches the page's call as the one the page reads, and the walk
+/// shows which only where the walked address (`route.root`) gave the key as often and held the value its request sent
+/// (`default`, what the route was learned on) at one place: the value at that place. Anywhere else the page's choice
+/// is not known (a site may read the first or the last), and the ask is the caller's: the last value the route was not
+/// learned on, asked of the route as any new value is (`confirm::asks_as_walked` then sees an ask the walk never made).
 fn repeated_value<'a>(route: &store::Route, name: &str, default: Option<&str>, values: &[&'a str]) -> Option<&'a str> {
     if values.len() < 2 {
         return values.last().copied();
     }
     let place = url::Url::parse(&route.root).ok().and_then(|root| {
         let walked: Vec<String> = unbrowse_learn::trace::asked_pairs(&root).into_iter().filter(|(k, _)| k == name).map(|(_, v)| v).collect();
-        (walked.len() == values.len()).then(|| walked.iter().position(|v| Some(v.as_str()) == default)).flatten()
+        let mut held = walked.iter().enumerate().filter(|(_, v)| Some(v.as_str()) == default).map(|(n, _)| n);
+        match (walked.len() == values.len(), held.next(), held.next()) {
+            (true, Some(n), None) => Some(n),
+            _ => None,
+        }
     });
-    place.and_then(|n| values.get(n)).or_else(|| values.iter().find(|v| Some(**v) == default)).or(values.last()).copied()
+    match place {
+        Some(n) => values.get(n).copied(),
+        None => values.iter().rev().find(|v| Some(**v) != default).or(values.last()).copied(),
+    }
 }
 
 /// Whether `route` does `url`'s page: the page it was learned on, or the address of one of the route's own calls,
