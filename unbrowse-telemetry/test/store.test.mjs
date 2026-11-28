@@ -431,3 +431,53 @@ test("the store starts on Cloudflare's SQLite: schema.sql and every named questi
     assert.equal((await handle(get(q), env)).status, 200, name);
   }
 });
+
+// PR #1002 review: `GROUP BY error_class` named the events column, not the COALESCE that stood in for it, so every
+// call with no class fell into one NULL bucket whatever its outcome.
+test("a call with no error class is counted under its own outcome: failed and error never share a row", async () => {
+  const { env } = store();
+  const w = monday(1), a = "a".repeat(32);
+  await postAt(env, at(a, w, [[1, { outcome: "failed" }], [2, { outcome: "error" }], [3, { outcome: "error" }], [4, { outcome: "failed", error_class: "site" }]]));
+  const rel = (await rowsOf(env, "release_errors")).map((r) => `${r.version} ${r.who} ${r.error_class} ${r.calls}`).sort();
+  assert.deepEqual(rel, ["1.4.2 real error 2", "1.4.2 real failed 1", "1.4.2 real site 1"]);
+  const weeks = (await rowsOf(env, "error_weeks")).map((r) => `${r.who} ${r.error_class} ${r.calls}`).sort();
+  assert.deepEqual(weeks, ["real error 2", "real failed 1", "real site 1"]);
+});
+
+// PR #1002 review: schema.sql runs on every start of the store, and its INSERT OR IGNORE put back any seeded offered
+// version an admin had removed, so a revoked prerelease's installs counted as people's again after a restart.
+test("an offered version an admin removed stays removed when the store starts again", async () => {
+  const { db, env } = store();
+  const person = "a".repeat(32);
+  await handle(post([event({ install_id: person, version: "13.21.0-installers.4" })]), env);
+  const count = async () => (await rowsOf(env, "installs")).reduce((n, r) => n + r.installs, 0);
+  assert.equal(await count(), 1, "seeded: offered");
+  assert.equal((await handle(ours({ kind: "offered", value: "13.21.0-installers.4" }, "DELETE"), env)).status, 204);
+  assert.equal(await count(), 0, "removed: ours");
+  // As the Durable Object starts again: schema.sql, then the migration.
+  db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  migrate(sqlExec(db));
+  assert.equal(await count(), 0, "still removed after the restart");
+  assert.equal((await handle(ours({ kind: "offered", value: "13.21.0-installers.4", why: "offered again" }), env)).status, 204);
+  db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  assert.equal(await count(), 1, "an admin can offer it again, and it stays offered");
+});
+
+// PR #1002 review: a release branch publishes X.Y.P-rc.N to npm's public `next` tag and to canary
+// (.github/scripts/release-version.sh), so anyone can install one; only staging builds and device tests are ours.
+test("a public release candidate is a person's install, and its later stable calls count too", async () => {
+  const { env } = store();
+  const [rc, staging, device] = ["a", "b", "c"].map((x) => x.repeat(32));
+  await handle(post([
+    event({ install_id: rc, version: "13.22.0-rc.3" }),
+    event({ install_id: rc, version: "13.22.0" }),
+    event({ install_id: staging, version: "13.23.0-staging.4" }),
+    event({ install_id: device, version: "13.22.0-installers.6" }),
+    event({ install_id: device, version: "13.22.0-rc.3x" }),
+  ]), env);
+  assert.equal((await rowsOf(env, "installs")).reduce((n, r) => n + r.installs, 0), 1, "the rc install alone");
+  const rel = Object.fromEntries((await rowsOf(env, "releases")).map((r) => [`${r.version}|${r.who}`, r.calls]));
+  assert.equal(rel["13.22.0-rc.3|real"], 1);
+  assert.equal(rel["13.22.0|real"], 1, "its stable calls stay real");
+  assert.deepEqual((await rowsOf(env, "ours")).map((r) => [r.why, r.installs]), [["test build", 2]]);
+});
