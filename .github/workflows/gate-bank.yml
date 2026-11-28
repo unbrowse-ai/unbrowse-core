@@ -18,7 +18,7 @@
 #                         promoted build).
 #   top1k, the release    gate-1k.yml calls it on every push to a release branch: the release gate on the bench
 #   gate (UNB-307)        (Lewis, 25 Nov 2026: rates, not every task). Every shard runs on one pinned kind of runner
-#                         (vars.GATE_1K_RUNNER, else blacksmith-6vcpu-macos-latest), the kind the floor was taken on;
+#                         (vars.GATE_1K_RUNNER, else macos-15), the kind the floor was taken on;
 #                         each shard runs once more every task whose verdict measured nothing or is not the floor's
 #                         (test-banks/gate/promoted-1k.json), on fresh nodes; the last job reads every shard together
 #                         with promotion_gate.py and keeps `gate-1k-<tree>` (results, meta.json, rereads.json, verdict),
@@ -115,7 +115,7 @@ env:
   AGENT_AUTH: chatgpt
 
 jobs:
-  # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
+  # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a GitHub-hosted
   # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
   # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
   place:
@@ -144,8 +144,8 @@ jobs:
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
           PLACED: ${{ inputs.runs_on }}
           # top1k: one pinned kind of runner, never placed, so the run is held to a floor taken on the same kind: a
-          # data centre's address is walled where a home one is not (bank.yml's 16 of 30 hard sites, Blacksmith Macs).
-          PINNED: ${{ inputs.scope == 'top1k' && (vars.GATE_1K_RUNNER || 'blacksmith-6vcpu-macos-latest') || '' }}
+          # data centre's address is walled where a home one is not (bank.yml's 16 of 30 hard sites, on Blacksmith's Macs).
+          PINNED: ${{ inputs.scope == 'top1k' && (vars.GATE_1K_RUNNER || 'macos-15') || '' }}
         run: |
           if [ -n "$PINNED" ]; then
             python3 -I -c 'import json, sys; print("bank=" + json.dumps(sys.argv[1])); print("runner=" + sys.argv[1])' "$PINNED" | tee -a "$GITHUB_OUTPUT"
@@ -274,7 +274,7 @@ jobs:
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
           # A debug node looks for its browser where it was built (browse.rs binary()); this build may come from another
-          # runner (Blacksmith's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
+          # runner (a hosted Mac's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
           # checks come back "blocked: browser_missing" and its verdict still passes (staging QA 44917313753).
           browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
           test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
