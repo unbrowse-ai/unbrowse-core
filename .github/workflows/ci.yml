@@ -798,6 +798,21 @@ jobs:
         with:
           node-version: 22
       - run: npm i -g @informalsystems/quint@0.33.1
+      # quint fetches its Rust evaluator from GitHub's API on the first `quint test`, with no token. On Sengi's
+      # runners the shared address had spent that allowance, and every scenario of part 4 read "0 passing" (staging
+      # 46079780614 and 46100454793). The job's own token fetches it here, into the place quint looks first. The
+      # version is the one the installed quint asks for.
+      - name: Install quint's evaluator with the job's token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # What quint would have had on its own: this address's untokened allowance at GitHub's API.
+          curl -fsS --max-time 10 https://api.github.com/rate_limit | jq -c '{untokened: .rate}' || true
+          v=$(node -p "require('$(npm root -g)/@informalsystems/quint/dist/src/rust/binaryManager.js').QUINT_EVALUATOR_VERSION")
+          d="$HOME/.quint/rust-evaluator-$v"
+          mkdir -p "$d"
+          gh release download "evaluator/$v" --repo quint-co/quint --pattern quint_evaluator-x86_64-unknown-linux-gnu.tar.gz --output - | tar -xz -C "$d"
+          test -x "$d/quint_evaluator"
       - run: SECTIONS=${{ matrix.part }} SHARD=${{ matrix.shard }} SAMPLES=2000 STEPS=20 spec/coins/check.sh
       - if: matrix.part == 4
         run: spec/coins/traces.sh && git diff --exit-code -- test/coins/fixtures/quint
