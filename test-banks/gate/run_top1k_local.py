@@ -26,6 +26,7 @@ import json
 import os
 import platform
 import re
+import resource
 import shutil
 import signal
 import socket
@@ -833,7 +834,19 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def raise_nofile_limit(target: int = 16384) -> None:
+    """Raise RLIMIT_NOFILE so scratch nodes + parallel warm MCP clients never hit macOS's 256 FD default."""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = target if hard == resource.RLIM_INFINITY else min(target, hard)
+        if want > soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (OSError, ValueError):
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    raise_nofile_limit()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(raw_argv)
     if args.workers < 1:
