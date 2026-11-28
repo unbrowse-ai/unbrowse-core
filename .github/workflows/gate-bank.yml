@@ -343,7 +343,7 @@ jobs:
 
       # The credential is here and in the judges' step alone. Each run is the locked CLI on its argument file, three at
       # a time, under an alarm (20 minutes a task, as the unbrowse6 harness gives); a round's node stops when it ends.
-      - name: The clients
+      - name: The clients, cold
         env:
           RUNS: ${{ env.GATE }}/runs
           NODES: n
@@ -386,6 +386,57 @@ jobs:
                 one "$f"
                 if [ "$scope" = slice ]; then record_launches "$before" "${f%.args}.chrome-launches.txt"; fi
               done
+              echo "round $round cold done"
+            ) &
+            round=$((round + 1))
+          done
+          wait
+
+      # No credential here: the cold asks have run, and each warm run is written naming the routes its cold
+      # ask saved, read from that ask's own replies (run_gate.py warm-args). The nodes stay up for the warm wave.
+      - name: Write the warm runs
+        run: |
+          n=$(python3 -I test-banks/gate/run_gate.py warm-args --dir "$GATE/runs")
+          echo "$n warm run(s) written with their cold asks' saved routes"
+
+      - name: The clients, warm
+        env:
+          RUNS: ${{ env.GATE }}/runs
+          NODES: n
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
+          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+        run: |
+          runs="$RUNS"
+          nodes="$NODES"
+          scope="$SCOPE"
+
+          one() {
+            # Keep the round going when a client times out or its provider refuses it.
+            perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
+              1200 "$CLAUDE_BIN" "$1" < /dev/null > "${1%.args}.out" 2> "${1%.args}.err" \
+              || echo "::warning::the client on $1 exited $?: its result reads what it left"
+          }
+
+          chrome_count() {
+            local count
+            [ -f "$1" ] || return 0
+            count=$(awk '/^chrome_(headless|headed)_launch([[:space:]]|$)/ { n++ } END { print n+0 }' "$1") || return 0
+            echo "$count"
+          }
+
+          record_launches() {
+            local after count=missing
+            after=$(chrome_count "$guard")
+            if [[ "$1" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then count=$((after - $1)); fi
+            echo "$count" > "$2"
+          }
+
+          round=0
+          while [ -d "$runs/round-$round" ]; do
+            (
+              folder="$runs/round-$round"
+              guard="$RUNNER_TEMP/$nodes$round/guard.log"
               if [ -d "$folder/warm" ]; then
                 if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
                 for f in "$folder"/warm/*.args; do one "$f" & done
@@ -441,7 +492,7 @@ jobs:
         if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
         run: sh test-banks/gate/start-rounds.sh "$GATE/again" a 18810 --again "$GATE/again.ids"
 
-      - name: The clients, again
+      - name: The clients, cold, again
         if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
         env:
           RUNS: ${{ env.GATE }}/again
@@ -485,6 +536,59 @@ jobs:
                 one "$f"
                 if [ "$scope" = slice ]; then record_launches "$before" "${f%.args}.chrome-launches.txt"; fi
               done
+              echo "round $round cold done"
+            ) &
+            round=$((round + 1))
+          done
+          wait
+
+      # No credential here: the cold asks have run, and each warm run is written naming the routes its cold
+      # ask saved, read from that ask's own replies (run_gate.py warm-args). The nodes stay up for the warm wave.
+      - name: Write the warm runs, again
+        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
+        run: |
+          n=$(python3 -I test-banks/gate/run_gate.py warm-args --dir "$GATE/again")
+          echo "$n warm run(s) written with their cold asks' saved routes"
+
+      - name: The clients, warm, again
+        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
+        env:
+          RUNS: ${{ env.GATE }}/again
+          NODES: a
+          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
+          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+        run: |
+          runs="$RUNS"
+          nodes="$NODES"
+          scope="$SCOPE"
+
+          one() {
+            # Keep the round going when a client times out or its provider refuses it.
+            perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
+              1200 "$CLAUDE_BIN" "$1" < /dev/null > "${1%.args}.out" 2> "${1%.args}.err" \
+              || echo "::warning::the client on $1 exited $?: its result reads what it left"
+          }
+
+          chrome_count() {
+            local count
+            [ -f "$1" ] || return 0
+            count=$(awk '/^chrome_(headless|headed)_launch([[:space:]]|$)/ { n++ } END { print n+0 }' "$1") || return 0
+            echo "$count"
+          }
+
+          record_launches() {
+            local after count=missing
+            after=$(chrome_count "$guard")
+            if [[ "$1" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then count=$((after - $1)); fi
+            echo "$count" > "$2"
+          }
+
+          round=0
+          while [ -d "$runs/round-$round" ]; do
+            (
+              folder="$runs/round-$round"
+              guard="$RUNNER_TEMP/$nodes$round/guard.log"
               if [ -d "$folder/warm" ]; then
                 if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
                 for f in "$folder"/warm/*.args; do one "$f" & done
