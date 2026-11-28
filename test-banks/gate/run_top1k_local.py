@@ -255,6 +255,12 @@ def _kill_pid(pid: int) -> None:
         pass
 
 
+def default_scratch_root() -> str:
+    if os.name == "posix" and os.path.isdir("/tmp"):
+        return "/tmp"
+    return tempfile.gettempdir()
+
+
 def stop_scratch_processes(scratch_dir: Path, port: int) -> None:
     """Stop the scratch node, its devnet anvil (port+1), and any Chrome using this scratch dir."""
     pid_file = scratch_dir / "node.pid"
@@ -262,8 +268,9 @@ def stop_scratch_processes(scratch_dir: Path, port: int) -> None:
         raw = pid_file.read_text(errors="replace").strip()
         if raw.isdigit():
             _kill_pid(int(raw))
-    # Devnet anvil listens on port + 1; Chrome profiles live inside scratch_dir.
-    for pattern in (f"anvil.*--port {port + 1}\\b", f"--user-data-dir={scratch_dir}/"):
+    # Match the unique scratch dir (covers anvil state/bin, Chrome user-data-dir, and mcp.json)
+    # plus anvil's port flag without GNU-only \b (BSD/macOS pkill treats \b literally).
+    for pattern in (str(scratch_dir), f"anvil.*--port {port + 1} "):
         try:
             subprocess.run(["pkill", "-f", pattern], capture_output=True, timeout=5)
         except (OSError, subprocess.SubprocessError):
@@ -446,6 +453,7 @@ class LocalBenchDriver:
                 capture_output=True,
                 text=True,
                 timeout=180,
+                start_new_session=True,
             )
             if res.returncode == 0:
                 token_path = scratch_dir / "token"
@@ -535,6 +543,7 @@ class LocalBenchDriver:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                start_new_session=True,
             )
             with self.lock:
                 self.active_procs.add(proc)
@@ -567,6 +576,12 @@ class LocalBenchDriver:
                 (r for r in rows if str(r.get("fail_reason") or "").startswith("credential:")),
                 None,
             )
+            non_rl_infra = sum(
+                1
+                for r in rows
+                if r.get("outcome") == "infra" and not str(r.get("fail_reason") or "").startswith("rate_limited:")
+            )
+            measured = sum(1 for r in rows if r.get("outcome") not in ("infra", "error"))
             if cred_fail is not None:
                 self.stop_reason = f"credential refused ({cred_fail['fail_reason']})"
                 self.stop_event.set()
@@ -577,11 +592,8 @@ class LocalBenchDriver:
                 self.stop_event.set()
                 failed = True
                 self.log(f"STOP {self.stop_reason}")
-            elif rows and all(
-                r.get("outcome") == "infra" and not str(r.get("fail_reason") or "").startswith("rate_limited:")
-                for r in rows
-            ):
-                self.stop_reason = f"{batch_label} returned all infra (MCP/model connectivity)"
+            elif rows and measured == 0 and non_rl_infra >= max(1, len(rows) // 2):
+                self.stop_reason = f"{batch_label} had 0 measured outcomes ({_format_counts(rows)})"
                 self.stop_event.set()
                 failed = True
                 self.log(f"STOP {self.stop_reason}")
@@ -634,9 +646,12 @@ class LocalBenchDriver:
             scratches = list(self.active_scratches.items())
         for p in procs:
             try:
-                p.terminate()
+                os.killpg(p.pid, signal.SIGTERM)
             except OSError:
-                pass
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
         for scratch_dir, port in scratches:
             stop_scratch_processes(scratch_dir, port)
 
@@ -807,19 +822,37 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--browser", help="path to debug agent-browser binary")
     ap.add_argument("--signing-program", help="path to Node 25+ binary for scratch-node.sh")
     ap.add_argument("--scratch-script", default=str(DEFAULT_SCRATCH), help="path to scratch-node.sh")
-    ap.add_argument("--scratch-root", default=tempfile.gettempdir(), help="short temp dir for scratch nodes")
+    ap.add_argument("--scratch-root", default=default_scratch_root(), help="short temp dir for scratch nodes")
     ap.add_argument("--keep-scratch", action="store_true", help="keep scratch dir when a batch fails")
     ap.add_argument("--min-free-gb", type=float, default=2.0, help="stop starting batches below this free disk GB")
+    ap.add_argument("--daemon", action="store_true", help="detach into a new session writing to <out-dir>/nohup.log")
     ap.add_argument("--dry-run", action="store_true", help="print plan and resolved tools without running")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(raw_argv)
     if args.workers < 1:
         raise SystemExit("--workers must be >= 1")
     if args.per < 1:
         raise SystemExit("--per must be >= 1")
+    if args.daemon:
+        out_dir = Path(args.out_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        child_argv = [sys.executable, str(Path(__file__).resolve()), *[a for a in raw_argv if a != "--daemon"]]
+        log_path = out_dir / "nohup.log"
+        with open(log_path, "a") as log_f:
+            proc = subprocess.Popen(
+                child_argv,
+                stdin=subprocess.DEVNULL,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+        print(f"detached pid={proc.pid} out_dir={out_dir} log={out_dir / 'driver.log'}", flush=True)
+        return 0
     driver = LocalBenchDriver(args)
     return driver.run()
 

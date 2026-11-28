@@ -49,6 +49,14 @@ FAKE_CLAUDE = textwrap.dedent(r'''
         if mode == "all_infra":
             print(json.dumps({"type": "result", "result": "The unbrowse tools are not available (failed to connect).", "total_cost_usd": 0.0, "num_turns": 1}))
             sys.exit(0)
+        if mode == "one_error_rest_infra":
+            n = int(open(count_file).read()) if os.path.exists(count_file) else 0
+            open(count_file, "w").write(str(n + 1))
+            if n == 0:
+                print(json.dumps({"type": "result", "result": "Connection closed", "total_cost_usd": 0.0, "num_turns": 1}))
+            else:
+                print(json.dumps({"type": "result", "result": "The unbrowse tools are not available (failed to connect).", "total_cost_usd": 0.0, "num_turns": 1}))
+            sys.exit(0)
         if mode == "error_first":
             n = int(open(count_file).read()) if os.path.exists(count_file) else 0
             open(count_file, "w").write(str(n + 1))
@@ -202,6 +210,13 @@ class LocalRunnerTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         dirs = [d for d in self.dirs_log.read_text().splitlines() if d.strip()]
         self.assertEqual(len(dirs), 1, "all-infra batch must stop scheduling further batches")
+
+    def test_dead_node_batch_with_error_and_infra_stops_remaining_batches(self):
+        os.environ["FAKE_MODE"] = "one_error_rest_infra"
+        rc = local_bench.main(self._base_argv("--workers", "1", "--per", "2"))
+        self.assertEqual(rc, 2)
+        dirs = [d for d in self.dirs_log.read_text().splitlines() if d.strip()]
+        self.assertEqual(len(dirs), 1, "batch with 0 measured outcomes and mostly infra must stop further batches")
 
     def test_stop_file_prevents_starting_batches(self):
         self.out_dir.mkdir(parents=True, exist_ok=True)
