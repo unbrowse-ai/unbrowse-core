@@ -6346,6 +6346,33 @@ fn a_goal_opening_with_a_command_its_read_route_never_says_is_not_answered_by_it
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A goal that opens with a word and then the thing it acts on (the page's own thing, a piece of its address, or an id)
+/// is a command, a change, whatever a read route's goal says: "refund booking 1042" on the booking's page is never
+/// answered by the route for "get the refund amount and status of the booking", though that goal says "refund". The
+/// same word followed by what is read of the thing ("refund status", "the refund amount") is a read the route answers.
+#[test]
+fn a_command_on_the_pages_thing_is_a_change_whatever_the_read_routes_goal_says() {
+    let _old = crate::learn::own_asks::as_the_old_node();
+    let booking: &'static str = r#"{"booking":{"id":1042,"amount":"$120.00","refund":{"amount":"$0.00","status":"none"}}}"#;
+    let (home, rt, node, a, port) = node_and_site("command-on-the-thing", vec![(200, booking)]);
+    let site = format!("http://127.0.0.1:{port}");
+    store::save_route(&a_read_of_the_page(&site, "refund", "get the refund amount and status of the booking", "/bookings/1042", "/api/bookings/1042")).unwrap();
+    let ask = |goal: &str| {
+        let body = DoBody { goal: goal.into(), url: format!("{site}/bookings/1042"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+        let (node, a) = (node.clone(), a.clone());
+        rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") })
+    };
+    for read in ["the refund amount", "refund status"] {
+        let r = ask(read).unwrap();
+        assert_eq!((r["how"].as_str(), r["route"]["id"].as_str()), (Some("called"), Some("refund")), "{read}: a read of the refund is the route's: {r}");
+    }
+    for change in ["refund booking 1042", "refund bookings", "refund 1042"] {
+        let r = ask(change);
+        assert!(r.as_ref().ok().is_none_or(|r| r["how"] != "called"), "{change}: a command on the page's thing is a change, never a read route's: {r:?}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A word naming the page's thing is not a field two goals share: on the Godfather's page every goal names the
 /// Godfather, so "Godfather rating" is not answered by the route for "get the Godfather cast", whose answer names the
 /// film and its cast and no rating. Where the page's address names the thing by an id, the shared word must be a field
