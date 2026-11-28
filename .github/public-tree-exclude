@@ -17,5 +17,6 @@ docs/CI-AGENTS.md
 docs/HARNESS.md
 docs/PERFORMANCE.md
 
-# The sync itself runs only here.
+# The sync itself runs only here, and the names it keeps out are private too.
 .github/workflows/public-sync.yml
+.github/public-tree-forbidden
