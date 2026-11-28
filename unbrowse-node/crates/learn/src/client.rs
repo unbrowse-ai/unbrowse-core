@@ -4545,6 +4545,62 @@ mod tests {
         assert!(signed.headers.iter().any(|(k, v)| k == "x-sig" && v == "sig:/api/search:GET"), "{:?}", signed.headers);
     }
 
+    /// When the site refuses a value made from carried markup, `remade_on_a_fresh_page` fetches the site's current
+    /// page and recomputes the step's page functions against the fresh DOM; without scripts or when a function makes
+    /// nothing, it returns None.
+    #[test]
+    fn remade_on_a_fresh_page_fetches_current_markup_and_recomputes() {
+        if !crate::sandbox::available() {
+            return;
+        }
+        struct FreshMarkup;
+        impl Fetch for FreshMarkup {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"<!doctype html><html><head><meta name="site-key" content="fresh-k"></head><body></body></html>"#.into()),
+                    response_mime: "text/html".into(),
+                    resource_type: Some("Document".into()),
+                    main_frame: Some(true),
+                })
+            }
+        }
+        use crate::slice::module_call_tests::RUNTIME;
+        let mod_src = r#"(self.webpackChunk_app=self.webpackChunk_app||[]).push([[4],{400(e,t,r){r.d(t,{mk:()=>function(p){var m=document.querySelector('meta[name="site-key"]');return m?m.getAttribute('content')+':'+p:''},empty:()=>function(){return ''}})}}]);"#;
+        let mut r = runner("https://app.example/");
+        r.transport.fetch = Box::new(FreshMarkup);
+        r.page = Some("https://app.example/search?q={q}".into());
+        r.page_html = Some(r#"<!doctype html><html><head><meta name="site-key" content="stale-k"></head><body></body></html>"#.into());
+        let step: crate::graph::Step = serde_json::from_value(serde_json::json!({
+            "exchange": 1, "method": "GET", "status": 200, "url": "https://app.example/api/search", "fields": [], "needs_browser": true, "page_signed": true,
+            "page_producers": [{ "loc": { "in": "header", "key": "x-sig" }, "producer": { "script": "https://cdn.app.example/mod4.js", "at": 0 },
+                "function": { "module": "400", "export": "mk", "args": [{ "from": "call", "field": "path" }] } }],
+        }))
+        .unwrap();
+        r.steps = HashMap::from([(1, step)]);
+        let asked = Request { method: "GET".into(), url: "https://app.example/api/search".parse().unwrap(), exchange: 1, headers: vec![], body: None };
+        assert_eq!(r.remade_on_a_fresh_page(&asked), None, "no scripts returns None");
+
+        r.scripts = vec![
+            crate::signing::Script { url: "https://cdn.app.example/runtime.js".into(), body: RUNTIME.into() },
+            crate::signing::Script { url: "https://cdn.app.example/mod4.js".into(), body: mod_src.into() },
+        ];
+        let remade = r.remade_on_a_fresh_page(&asked).expect("remade on fresh page");
+        assert_eq!(remade, vec![("x-sig".to_string(), "fresh-k:/api/search".to_string())]);
+
+        // A function returning empty produces no headers.
+        r.steps.get_mut(&1).unwrap().page_producers[0].function.as_mut().unwrap().export = "empty".into();
+        assert_eq!(r.remade_on_a_fresh_page(&asked), None);
+    }
+
     /// The walk's page holds the walked search in its document. Opened for another value, the sandbox boots the
     /// site's own document for that address, so the page signs the call the caller asked for and not the walk's.
     #[test]

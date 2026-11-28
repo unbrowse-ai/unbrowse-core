@@ -1437,4 +1437,32 @@ pub(crate) mod tests {
         assert!(serde_json::from_value::<Expr>(json!({ "op": "text", "is": "a", "run": "rm -rf" })).is_err());
         assert!(serde_json::from_value::<Fits>(json!({ "when": "matches", "at": "/a", "is": { "op": "text", "is": "a" } })).is_err());
     }
+
+    /// A world that runs no page functions answers None by default, and absent or unset function arguments pass as empty.
+    #[test]
+    fn a_function_expr_passes_empty_for_absent_args_and_default_world_declines() {
+        struct Bare;
+        impl World for Bare {
+            fn slot(&self, _: &str) -> Option<String> { None }
+            fn cookie(&self, _: &str) -> Option<String> { None }
+            fn read(&self, _: &str, _: &At) -> Option<String> { None }
+            fn answered(&self, _: &str) -> bool { false }
+            fn fresh(&mut self, _: &str, _: Clock) -> String { String::new() }
+            fn now_ms(&self) -> u64 { 0 }
+            fn digits(&mut self, _: usize) -> String { String::new() }
+            fn file(&self, _: &str, _: FileFact) -> Result<String, String> { Err(String::new()) }
+            fn same_site(&self, _: &str, _: &str) -> bool { true }
+        }
+        let sent = Built { method: "GET".into(), url: "https://shop.example/a".parse().unwrap(), headers: vec![], body: None, made: vec![], ways: vec![] };
+        let f = Expr::Function {
+            module: "100".into(),
+            export: "mk".into(),
+            args: vec![Expr::text("ok"), Expr::Slot { name: "opt".into(), or: None, optional: true }, expr(json!({ "op": "cookie", "name": "missing" }))],
+        };
+        let mut bare = Bare;
+        assert_eq!(f.eval(&mut Cx { world: &mut bare, host: None, sent: Some(&sent) }), Err(Why::Needs(2)));
+
+        let mut desk = Desk::default().running_page_code();
+        assert_eq!(f.eval(&mut Cx { world: &mut desk, host: None, sent: Some(&sent) }), Ok(Outcome::Is("100.mk(ok,,)".into())));
+    }
 }

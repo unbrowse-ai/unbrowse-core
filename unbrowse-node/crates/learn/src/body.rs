@@ -1989,6 +1989,55 @@ pub(crate) mod tests {
         let leaves: Vec<(String, &str)> = opaque_leaves(&graph, &trace).into_iter().map(|(_, place, why)| (place, why)).collect();
         assert_eq!(leaves, vec![("header:x-req".to_string(), "made anew on every call, only ever recalled"), ("header:x-boot".to_string(), "only the page's own code makes it")]);
         assert_eq!(crate::graph::opaque_leaves(&graph, &trace).len(), 2, "the graph's reading is this one");
+
+        // Every Source variant renders its reading label, empty holes and rung-0 Nothing classify cleanly,
+        // function_way maps every text call field and literal while declining Headers, and opaque_leaves formats
+        // query/json/other places too.
+        for src in [
+            Source::Constant,
+            Source::Input,
+            Source::Session,
+            Source::Answer,
+            Source::Clock,
+            Source::Expression,
+            Source::Recalled,
+            Source::Function,
+            Source::Program,
+            Source::PageCode,
+        ] {
+            assert!(!src.said().is_empty());
+        }
+        assert_eq!(Source::of_hole(&route::Hole { at: Place::Header("x".into()), ways: vec![], over: false, open: false }), Source::PageCode);
+        assert_eq!(Source::of_hole(&route::Hole { at: Place::Header("x".into()), ways: vec![Way { rung: 0, expr: Expr::Nothing { after: Some("s0".into()) } }], over: false, open: false }), Source::Constant);
+        assert_eq!(Source::of_hole(&route::Hole { at: Place::Header("x".into()), ways: vec![Way { rung: 0, expr: Expr::Recalled { was: "v".into() } }], over: false, open: false }), Source::Recalled);
+
+        use crate::graph::{Arg, CallField, PageFunction};
+        let all = PageFunction {
+            module: "1".into(),
+            export: "e".into(),
+            args: vec![
+                Arg::Literal { value: "lit".into() },
+                Arg::Call { field: CallField::Origin },
+                Arg::Call { field: CallField::Host },
+                Arg::Call { field: CallField::Path },
+                Arg::Call { field: CallField::Method },
+                Arg::Call { field: CallField::Url },
+                Arg::Call { field: CallField::Search },
+                Arg::Call { field: CallField::Body },
+            ],
+        };
+        assert!(matches!(function_way(&all), Some(Expr::Function { args, .. }) if args.len() == 8));
+        let with_headers = PageFunction { module: "1".into(), export: "e".into(), args: vec![Arg::Call { field: CallField::Headers }] };
+        assert_eq!(function_way(&with_headers), None);
+
+        let mut places_step = graph_step_at(0, "/api/search?q=1", serde_json::json!([]), &items);
+        places_step["page_producers"] = serde_json::json!([
+            { "loc": { "in": "query", "key": "sig" }, "producer": { "script": "https://shop.example/app.js", "at": 0 } },
+            { "loc": { "in": "json", "key": "/sig" }, "producer": { "script": "https://shop.example/app.js", "at": 1 } },
+            { "loc": { "in": "cookie", "key": "sig" }, "producer": { "script": "https://shop.example/app.js", "at": 2 } },
+        ]);
+        let places_leaves: Vec<String> = opaque_leaves(&the_graph(vec![places_step]), &crate::trace::Trace { exchanges: vec![], inputs: vec![] }).into_iter().map(|(_, p, _)| p).collect();
+        assert!(places_leaves.iter().any(|p| p == "query:sig") && places_leaves.iter().any(|p| p == "body:/sig") && places_leaves.len() == 3, "{places_leaves:?}");
     }
 
     /// A read the site refuses is made again one way down for each value the page makes anew on every call (a hole with

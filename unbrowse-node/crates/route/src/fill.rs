@@ -553,4 +553,18 @@ mod tests {
         let built = request(&step, &mut said(&[("n", "12"), ("b", "true"), ("s", "12"), ("k", "9")])).unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(built.body.as_deref().unwrap()).unwrap(), json!({ "n": 12, "b": true, "s": "12", "keep": 5 }), "a fixed leaf keeps its value and its kind");
     }
+
+    /// A built request exposes its origin, host, pathname, full address, and search (with or without query) to expressions.
+    #[test]
+    fn a_built_request_exposes_its_url_parts() {
+        let built = Built { method: "GET".into(), url: "https://api.shop.example/v1/items?q=lamp&p=2".parse().unwrap(), headers: vec![], body: None, made: vec![], ways: vec![] };
+        assert_eq!(built.part(&Sent::Origin).as_deref(), Some("https://api.shop.example"));
+        assert_eq!(built.part(&Sent::Host).as_deref(), Some("api.shop.example"));
+        assert_eq!(built.part(&Sent::Pathname).as_deref(), Some("/v1/items"));
+        assert_eq!(built.part(&Sent::Address).as_deref(), Some("https://api.shop.example/v1/items?q=lamp&p=2"));
+        assert_eq!(built.part(&Sent::Search).as_deref(), Some("?q=lamp&p=2"));
+
+        let plain = Built { url: "https://api.shop.example/v1/items".parse().unwrap(), ..built };
+        assert_eq!(plain.part(&Sent::Search).as_deref(), Some(""));
+    }
 }
