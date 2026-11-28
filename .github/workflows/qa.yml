@@ -47,8 +47,7 @@
 #   choice, skill triggers and the gate bank's slice, on the merge commit, before it merges. A draft, a fork's pull
 #   request and a pull request into main never reach that credential; pr-check.yml is what they get.
 #   A push to staging or main (this workflow): the build, MCP check, Claude QA, skill triggers, the gate bank's slice,
-#   journey coverage and the report, on the pushed commit, on hosted machines (Sengi, GitHub's Macs) but the slice,
-#   which runs on Lewis's Mac and only there, waiting for it (Lewis, 28 Nov 2026). The MCP check, Claude QA and the
+#   journey coverage and the report, on the pushed commit, all on hosted machines (Sengi, GitHub's Macs). The MCP check, Claude QA and the
 #   slice are not run again for a tree that already passed them on its pull request (`passed`, passed_on_pr.py).
 #   Nightly and by hand only: this workflow whatever passed before (nightly, one job may take Lewis's Mac when it is
 #   free), the full gate bank (gate-bank.yml) and the hard-site and writes banks (bank.yml).
@@ -116,15 +115,11 @@ jobs:
           # on dispatch 44948600956 it took 9 min 36 s to download the build (42 to 54 s before, 7 to 11 s on
           # Blacksmith) and ran shard 4 in 430 s against Blacksmith's 295 to 335 s. So only the nightly run uses it.
           MAC_POOL: ${{ github.event_name == 'schedule' && vars.MAC_RUNNER || '' }}
-          # The gate bank's slice runs on Lewis's Mac on every event, and only there (Lewis, 28 Nov 2026: "run slices
-          # only on my Mac"): a hosted Mac's data-centre address is refused by sites the slice asks (run 46116646462).
-          OWN_MAC: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-        # One Mac takes one job, the gate bank's slice (`mac-only`: always the Mac, waiting for it when busy); the Claude
-        # QA shards and the MCP check go to hosted Macs at once, side by side, rather than queueing behind each other on
-        # it. The slice's place is handed to gate-bank.yml (runs_on), whose own place job can't see this run's jobs
-        # (UNB-235), and which puts a slice on the Mac whatever it is handed.
-        run: python3 -I .github/scripts/place_jobs.py slice=mac-only qa4=mac qa1=mac qa2=mac qa3=mac check=mac skills=linux
+        # One Mac takes one job, the gate bank's slice (as before sharding); the Claude QA shards and the MCP check go
+        # to hosted Macs at once, side by side, rather than queueing behind each other on it. The slice's place is
+        # handed to gate-bank.yml (runs_on), whose own place job can't see this run's jobs (UNB-235).
+        run: python3 -I .github/scripts/place_jobs.py slice=mac qa4=mac qa1=mac qa2=mac qa3=mac check=mac skills=linux
 
   # A push to staging whose tree already passed these checks on its pull request does not run them again (UNB-166,
   # Lewis, 21 Nov 2026): pr-agent-checks.yml ran the MCP check, Claude QA and the slice on the pull request's merge
