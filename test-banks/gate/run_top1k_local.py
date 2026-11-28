@@ -527,6 +527,8 @@ class LocalBenchDriver:
                 self.args.judge_model,
                 "--timeout",
                 str(self.args.timeout),
+                "--jobs",
+                str(self.args.warm_jobs),
                 "--max-turns",
                 str(self.args.max_turns),
                 "--max-steps",
@@ -802,6 +804,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--shard", default="0/1", help="optional shard filter i/n")
     ap.add_argument("--workers", type=int, default=4, help="concurrent scratch-node batches (default: 4)")
     ap.add_argument("--per", type=int, default=12, help="sites per fresh scratch node (default: 12)")
+    ap.add_argument("--warm-jobs", type=int, default=3, help="concurrent warm tasks per scratch node (default: 3)")
     ap.add_argument("--claude", default="claude", help="Claude CLI or agent_cli.py wrapper (default: claude)")
     ap.add_argument("--model", default="sonnet", help="client model (default: sonnet)")
     ap.add_argument("--judge-model", default="sonnet", help="judge model (default: sonnet)")
