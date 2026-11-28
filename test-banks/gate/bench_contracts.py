@@ -289,6 +289,52 @@ def stop_scratch_node(node: dict, keep_scratch: bool = False) -> None:
         shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
+def match_domains_to_bank(domains: list[str], bank_path: Path) -> list[str]:
+    """Match a list of domains/subdomains (never usernames/secrets) to sites in `bank_path` in bank order."""
+    data = json.loads(bank_path.read_text())
+    cases = data["cases"] if "cases" in data else data.get("tasks", [])
+    bank_order: list[str] = []
+    bank_set: set[str] = set()
+    for c in cases:
+        s = str(c.get("site") or c.get("id", "").replace("top1k:", "").replace("#warm", "")).strip().lower()
+        if s and s not in bank_set:
+            bank_set.add(s)
+            bank_order.append(s)
+
+    matched: set[str] = set()
+    for raw in domains:
+        d = str(raw or "").strip().lower()
+        if d.startswith("www."):
+            d = d[4:]
+        if not d or " " in d:
+            continue
+        if d in bank_set:
+            matched.add(d)
+            continue
+        parts = d.split(".")
+        for i in range(1, len(parts) - 1):
+            cand = ".".join(parts[i:])
+            if cand in bank_set:
+                matched.add(cand)
+                break
+    return [s for s in bank_order if s in matched]
+
+
+def domains_from_logins_json(path: Path) -> list[str]:
+    """Extract only site domain names from an `unbrowse_logins` / `/v1/logins` JSON dump."""
+    data = json.loads(path.read_text())
+    if isinstance(data, str):
+        data = json.loads(data)
+    logins = data.get("logins", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    out: list[str] = []
+    for item in logins:
+        if isinstance(item, dict) and item.get("site"):
+            out.append(str(item["site"]))
+        elif isinstance(item, str):
+            out.append(item)
+    return out
+
+
 def load_tasks_from_bank(bank_path: Path, first: int | None = None, sites: list[str] | None = None) -> list[dict]:
     """Use `run_gate.bank_tasks` so prompts, checks, and cold/warm pairing are identical to the official gate."""
     ns = types.SimpleNamespace(
@@ -402,7 +448,18 @@ def cmd_init(args: argparse.Namespace) -> int:
     (bench_dir / "evidence").mkdir(parents=True, exist_ok=True)
 
     bank_path = Path(args.bank).resolve()
-    site_list = [s.strip() for s in args.sites.split(",") if s.strip()] if args.sites else None
+    site_list: list[str] | None = None
+    if args.sites:
+        site_list = [s.strip() for s in args.sites.split(",") if s.strip()]
+    elif args.sites_file:
+        raw_lines = [
+            ln.strip() for ln in Path(args.sites_file).read_text().splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        site_list = match_domains_to_bank(raw_lines, bank_path)
+    elif args.from_logins_json:
+        raw_domains = domains_from_logins_json(Path(args.from_logins_json))
+        site_list = match_domains_to_bank(raw_domains, bank_path)
     tasks = load_tasks_from_bank(bank_path, first=args.first, sites=site_list)
     if not tasks:
         print("No tasks matched the selection.", file=sys.stderr)
@@ -685,9 +742,50 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     batches = [site_pairs[i : i + args.per] for i in range(0, len(site_pairs), args.per)]
     results_lock = threading.Lock()
+    stop_event = threading.Event()
+    breakouts: list[dict] = []
+    stop_on_fail = int(getattr(args, "stop_on_fail", 0) or 0)
+    stop_on_wall = bool(getattr(args, "stop_on_wall", False))
     fake_mode = bool(os.environ.get("BENCH_FAKE_RUNNER"))
 
+    def _is_breakout_failure(name: str, status: str) -> dict | None:
+        if status == "PASS":
+            return None
+        ev_path = bench_dir / "evidence" / f"{name}.json"
+        ev = json.loads(ev_path.read_text()) if ev_path.is_file() else {}
+        if ev.get("wall_kind") and not stop_on_wall:
+            return None
+        return {
+            "contract": name,
+            "site": ev.get("site"),
+            "phase": ev.get("phase"),
+            "task_id": ev.get("task_id"),
+            "outcome": ev.get("outcome") or "error",
+            "key1_ok": ev.get("key1_ok"),
+            "browsed": ev.get("browsed"),
+            "saved_routes": ev.get("saved_routes"),
+            "judge": ev.get("judge"),
+            "evidence_path": str(ev_path),
+            "log_path": str(bench_dir / ".contract-runs" / "logs" / f"{name}.log"),
+            "detected_at": _utc_now(),
+        }
+
+    def _record_maybe_breakout(name: str, status: str) -> bool:
+        if stop_on_fail <= 0:
+            return False
+        info = _is_breakout_failure(name, status)
+        if not info:
+            return False
+        with results_lock:
+            breakouts.append(info)
+            if len(breakouts) >= stop_on_fail:
+                stop_event.set()
+                return True
+        return False
+
     def run_batch(batch_idx: int, batch: list[tuple[str, str, str | None]]) -> dict[str, str]:
+        if stop_event.is_set() or (bench_dir / "STOP").exists():
+            return {}
         node = None
         env = dict(os.environ)
         batch_statuses: dict[str, str] = {}
@@ -703,7 +801,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
             # Cold wave: sequential on the batch's scratch node.
             for site, cold_name, warm_name in batch:
-                if (bench_dir / "STOP").exists():
+                if stop_event.is_set() or (bench_dir / "STOP").exists():
                     break
                 status, started = _run_contract_subprocess(bench_dir, cold_name, defs[cold_name], env)
                 batch_statuses[cold_name] = status
@@ -730,15 +828,18 @@ def cmd_run(args: argparse.Namespace) -> int:
                             "checked": now,
                             "definition": definition_digest(defs[warm_name]),
                         }
+                if _record_maybe_breakout(cold_name, status):
+                    break
 
             # Warm wave: parallel (capped by --warm-jobs) ONLY for sites whose cold passed.
-            if ready_warms and not (bench_dir / "STOP").exists():
+            if ready_warms and not stop_event.is_set() and not (bench_dir / "STOP").exists():
                 w_jobs = max(1, min(len(ready_warms), args.warm_jobs))
                 with cf.ThreadPoolExecutor(w_jobs) as wex:
-                    futs = {
-                        wex.submit(_run_contract_subprocess, bench_dir, wname, defs[wname], env): wname
-                        for _, wname in ready_warms
-                    }
+                    futs = {}
+                    for _, wname in ready_warms:
+                        if stop_event.is_set() or (bench_dir / "STOP").exists():
+                            break
+                        futs[wex.submit(_run_contract_subprocess, bench_dir, wname, defs[wname], env)] = wname
                     for fut in cf.as_completed(futs):
                         wname = futs[fut]
                         status, started = fut.result()
@@ -749,9 +850,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                             "checked": _utc_now(),
                             "definition": definition_digest(defs[wname]),
                         }
+                        _record_maybe_breakout(wname, status)
 
-            with results_lock:
-                _save_check_results(bench_dir, updates)
+            if updates:
+                with results_lock:
+                    _save_check_results(bench_dir, updates)
             return batch_statuses
         finally:
             if node is not None:
@@ -762,7 +865,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         for fut in cf.as_completed(futs):
             fut.result()
 
-    return cmd_score(types.SimpleNamespace(bench_dir=str(bench_dir)))
+    cmd_score(types.SimpleNamespace(bench_dir=str(bench_dir)))
+    if stop_on_fail > 0 and len(breakouts) >= stop_on_fail:
+        breakout_path = bench_dir / "breakout.json"
+        payload = {"reason": "engine_failure", "threshold": stop_on_fail, "failures": breakouts}
+        breakout_path.write_text(json.dumps(payload, indent=2) + "\n")
+        first = breakouts[0]
+        print(
+            f"EARLY_STOP_BREAKOUT contract={first['contract']} site={first['site']} "
+            f"phase={first['phase']} outcome={first['outcome']} breakout={breakout_path}",
+            flush=True,
+        )
+        return 3
+    return 0
 
 
 def cmd_score(args: argparse.Namespace) -> int:
@@ -831,6 +946,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--bank", default=str(DEFAULT_BANK), help="Site list JSON (default: top-1000.json)")
     p_init.add_argument("--first", type=int, default=None, help="Only include first N sites")
     p_init.add_argument("--sites", default=None, help="Comma-separated list of site domains")
+    p_init.add_argument("--sites-file", default=None, help="Newline-separated file of site domains to intersect with bank")
+    p_init.add_argument("--from-logins-json", default=None, help="JSON output from unbrowse_logins / /v1/logins (domains only)")
     p_init.add_argument("--include-repo-inputs", action="store_true", help="Declare repo-relative engine inputs (when bench-dir is repo root)")
     p_init.add_argument("--clean", action="store_true", help="Remove existing top1k-*.json definitions before generating")
     p_init.add_argument("--claude", default="claude")
@@ -861,6 +978,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--per", type=int, default=12)
     p_run.add_argument("--warm-jobs", type=int, default=3)
     p_run.add_argument("--only-failed", action="store_true", help="Only re-run sites whose cold or warm did not pass")
+    p_run.add_argument("--stop-on-fail", type=int, default=0, help="Early-stop and exit 3 after N non-wall engine failures (writes breakout.json)")
+    p_run.add_argument("--stop-on-wall", action="store_true", help="Also count quarantined walls toward --stop-on-fail")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.set_defaults(func=cmd_run)
 
