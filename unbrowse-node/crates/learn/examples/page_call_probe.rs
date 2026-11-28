@@ -19,7 +19,9 @@ fn main() {
         let method = step["method"].as_str().unwrap_or("GET");
         for p in step["page_producers"].as_array().into_iter().flatten() {
             let (Some(header), Ok(producer)) = (p["loc"]["key"].as_str(), serde_json::from_value::<unbrowse_learn::signing::Producer>(p["producer"].clone())) else { continue };
-            let Some(program) = unbrowse_learn::slice::module_call(&borrowed, &producer, header) else {
+            // The function the route keeps for the value, where it keeps one; else the one read off the write site.
+            let kept = serde_json::from_value::<unbrowse_learn::graph::PageFunction>(p["function"].clone()).ok().map(|f| unbrowse_learn::slice::render(&f));
+            let Some(program) = kept.or_else(|| unbrowse_learn::slice::module_call(&borrowed, &producer, header)) else {
                 println!("{header}: no module call at the write site");
                 continue;
             };
