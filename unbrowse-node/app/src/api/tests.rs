@@ -6309,6 +6309,93 @@ fn a_goal_naming_no_read_verb_reads_and_the_route_its_page_was_learned_on_answer
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A stored read of a page, its goal learned in other words, for the tests below: one GET of the page's own call, no
+/// inputs, kept as `what` on the page at `root`.
+fn a_read_of_the_page(site: &str, id: &str, what: &str, root: &str, call: &str) -> store::Route {
+    serde_json::from_value(json!({
+        "id": id, "site": "127.0.0.1", "what": what, "method": "GET", "path": call, "root": format!("{site}{root}"),
+        "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
+        "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("{site}{call}"), "needs_browser": false, "fields": [] }] }
+    }))
+    .unwrap()
+}
+
+/// A goal that names no read verb reads a page's route only when it opens as the route's own goal does: one that opens
+/// with a word the route never says, or with a command and its object ("refund the booking amount"), asks for a change
+/// the engine may have no word for, and a read route that answers with the amount has not done it. Its words read the
+/// same in a goal that is a read ("booking amount"), which the route answers.
+#[test]
+fn a_goal_opening_with_a_command_its_read_route_never_says_is_not_answered_by_it() {
+    let _old = crate::learn::own_asks::as_the_old_node();
+    let booking: &'static str = r#"{"booking":{"id":1042,"amount":"$120.00","refund":{"amount":"$0.00","status":"none"}}}"#;
+    let (home, rt, node, a, port) = node_and_site("command-no-verb", vec![(200, booking)]);
+    let site = format!("http://127.0.0.1:{port}");
+    store::save_route(&a_read_of_the_page(&site, "amount", "get the booking amount", "/bookings/1042", "/api/bookings/1042")).unwrap();
+    store::save_route(&a_read_of_the_page(&site, "refund", "get the refund amount of the booking", "/bookings/1042", "/api/bookings/1042")).unwrap();
+    let ask = |goal: &str| {
+        let body = DoBody { goal: goal.into(), url: format!("{site}/bookings/1042"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+        let (node, a) = (node.clone(), a.clone());
+        rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") })
+    };
+    let read = ask("booking amount").unwrap();
+    assert_eq!(read["how"].as_str(), Some("called"), "a read in other words is answered: {read}");
+    for change in ["Refund the booking amount", "refund my booking"] {
+        let r = ask(change);
+        assert!(r.as_ref().ok().is_none_or(|r| r["how"] != "called"), "{change}: a read route never answers a change: {r:?}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A word naming the page's thing is not a field two goals share: on the Godfather's page every goal names the
+/// Godfather, so "Godfather rating" is not answered by the route for "get the Godfather cast", whose answer names the
+/// film and its cast and no rating. Where the page's address names the thing by an id, the shared word must be a field
+/// of the route's answer (a key of its own), and the film's name is only a value. "Godfather cast" is answered.
+#[test]
+fn a_word_naming_the_pages_thing_is_not_a_field_two_goals_share() {
+    let _old = crate::learn::own_asks::as_the_old_node();
+    let cast: &'static str = r#"{"film":{"id":"tt0068646","title":"The Godfather","year":1972,"cast":[{"name":"Marlon Brando"},{"name":"Al Pacino"},{"name":"James Caan"}]}}"#;
+    let (home, rt, node, a, port) = node_and_site("thing-not-field", vec![(200, cast)]);
+    let site = format!("http://127.0.0.1:{port}");
+    store::save_route(&a_read_of_the_page(&site, "by-name", "get the Godfather cast", "/films/godfather", "/api/films/godfather")).unwrap();
+    store::save_route(&a_read_of_the_page(&site, "by-id", "get the Godfather cast", "/title/tt0068646/", "/api/title/tt0068646")).unwrap();
+    let ask = |goal: &str, page: &str| {
+        let body = DoBody { goal: goal.into(), url: format!("{site}{page}"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+        let (node, a) = (node.clone(), a.clone());
+        rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") })
+    };
+    for page in ["/films/godfather", "/title/tt0068646/"] {
+        let cast = ask("Godfather cast", page).unwrap();
+        assert_eq!(cast["how"].as_str(), Some("called"), "{page}: the cast is the route's: {cast}");
+        let rating = ask("Godfather rating", page);
+        assert!(rating.as_ref().ok().is_none_or(|r| r["how"] != "called"), "{page}: a cast is not a rating: {rating:?}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A route found by its page, not its words, hands back the fields of the goal asked, not those of the goal it was
+/// learned for: "lamp price and color" answered by the route for "get the lamp color and name", whose saved defaults
+/// are the name and the color, comes back with the price its answer was taken for, though the answer is long enough to
+/// be cut to defaults.
+#[test]
+fn a_goal_read_in_other_words_gets_back_the_fields_it_asks_for() {
+    let _old = crate::learn::own_asks::as_the_old_node();
+    let lamp: &'static str = Box::leak(
+        json!({ "lamp": { "name": "Desk lamp", "color": "brass", "price": "$49.00", "about": "A desk lamp with an adjustable brass shade. ".repeat(100) } }).to_string().into_boxed_str(),
+    );
+    let (home, rt, node, a, port) = node_and_site("reworded-fields", vec![(200, lamp)]);
+    let site = format!("http://127.0.0.1:{port}");
+    let mut route = a_read_of_the_page(&site, "lamp", "get the lamp color and name", "/item/42", "/api/item/42");
+    route.fields = vec!["lamp.name".into(), "lamp.color".into()];
+    route.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+    store::save_route(&route).unwrap();
+    let body = DoBody { goal: "lamp price and color".into(), url: format!("{site}/item/42"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
+    assert_eq!((r["how"].as_str(), r["route"]["id"].as_str()), (Some("called"), Some("lamp")), "{r}");
+    assert_eq!(r["result"]["data"]["lamp"]["price"], "$49.00", "the price the answer was taken for: {r}");
+    assert_eq!(r["result"]["data"]["lamp"]["color"], "brass", "{r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A goal that names no page, done by routes of two sites, asks the agent which site it means (a 409 that names both);
 /// the names of the inputs it gives say which route it means when only one site's takes every one of them.
 #[test]
