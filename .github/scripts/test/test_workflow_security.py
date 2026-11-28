@@ -1,5 +1,9 @@
 from pathlib import Path
+import json
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -152,6 +156,45 @@ def _credential_free_problems(doc, text):
             if uses.startswith("actions/checkout@") and (step.get("with") or {}).get("persist-credentials") is not False:
                 problems.append(f"{name}: keeps the token on disk")
     return problems
+
+
+# Lewis, 28 Nov 2026: "run slices only on my Mac". The gate bank's slice runs on Lewis's Mac (the self-hosted runner
+# lewis-mbp, vars.MAC_RUNNER) and never on a hosted one: from a data centre's address Ticketmaster and Carousell refuse
+# its tasks and the slice's gate says PROMOTION_REFUSED (PR #945, run 46116646462; on lewis-mbp it passes, run
+# 46117099629). Every other agent job keeps its hosted fallback.
+OWN_MAC = ["self-hosted", "macOS", "ARM64", "lewis-mbp"]
+
+
+def _run_place_step(doc, given):
+    """Run a workflow's `place` step as GitHub would, from the repository's root, with `vars.MAC_RUNNER` set to Lewis's
+    Mac, `given` for the env keys it names (only those the step itself maps), and every other expression empty: no
+    token, so nothing about the runners can be read. Returns the step's outputs."""
+    step = next(s for s in doc["jobs"]["place"]["steps"] if s.get("id") == "place")
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1"}
+    for key, value in (step.get("env") or {}).items():
+        value = str(value)
+        if key in given:
+            value = given[key]
+        elif value == "${{ vars.MAC_RUNNER }}":
+            value = json.dumps(OWN_MAC)
+        elif "${{" in value:
+            value = ""
+        if value:
+            env[key] = value
+    with tempfile.TemporaryDirectory() as tmp:
+        env["GITHUB_OUTPUT"] = os.path.join(tmp, "out")
+        env["GITHUB_STEP_SUMMARY"] = os.path.join(tmp, "summary")
+        done = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=ROOT, env=env, capture_output=True, text=True)
+        assert done.returncode == 0, done.stdout + done.stderr
+        lines = Path(env["GITHUB_OUTPUT"]).read_text().splitlines()
+    return dict(line.split("=", 1) for line in lines if "=" in line)
+
+
+def _place_output(doc, name):
+    """The step output a `place` job output reads: `slice: ${{ steps.place.outputs.slice }}` -> `slice`."""
+    m = re.fullmatch(r"\$\{\{ steps\.place\.outputs\.(\w+) \}\}", str(doc["jobs"]["place"]["outputs"][name]))
+    assert m, f"place output {name!r} does not read the place step"
+    return m.group(1)
 
 
 BY_HAND = re.compile(r"^\s*github\.event_name\s*==\s*'workflow_dispatch'\s*(&&|$)")
@@ -825,7 +868,9 @@ class WorkflowSecurityTest(unittest.TestCase):
     def test_no_job_waits_on_a_local_runner_without_a_fallback(self):
         # A job named for a local runner waits for ever when that runner is asleep, offline or busy, and the run never
         # ends: 0 of 43 pull requests into staging went green on the pool (20 to 21 Nov 2026, UNB-166). Every job runs
-        # on a hosted machine, or is placed by its workflow's `place` job, which falls back to Blacksmith.
+        # on a hosted machine, or is placed by its workflow's `place` job, which falls back to a hosted machine. The
+        # gate bank's slice is placed too, but on Lewis's Mac with no fallback (`mac-only`; Lewis, 28 Nov 2026: "run
+        # slices only on my Mac"): test_the_gate_slice_runs_only_on_lewiss_mac_never_a_hosted_runner holds that.
         # One exception: a job only a person starts by hand (its `if` opens with the workflow_dispatch guard) may
         # name the pool's own labels. No pull request, push or deploy waits on it, so it holds nothing up, and a
         # benchmark that must read from a home connection is what it is for (UNB-260, Lewis, 22 Nov 2026: the top
@@ -858,6 +903,37 @@ class WorkflowSecurityTest(unittest.TestCase):
                 self.assertRegex(str(place.get("runs-on")), HOSTED, f"{path.name}: the place job runs on a hosted machine")
                 self.assertEqual(place.get("permissions"), {"actions": "read", "contents": "read"}, f"{path.name}: place reads only")
         self.assertGreaterEqual(placed, 11, "the placed agent jobs were found")
+
+
+    def test_the_gate_slice_runs_only_on_lewiss_mac_never_a_hosted_runner(self):
+        # Each place step that hands out the slice, run as GitHub runs it with nothing about the runners readable (a
+        # Mac asleep, busy or unknown reads the same: the old placement sent the slice to macos-15 on all three).
+        wf = ROOT / ".github/workflows"
+        checked = 0
+        # pr-agent-checks.yml: its own slice job.
+        doc = yaml.safe_load((wf / "pr-agent-checks.yml").read_text())
+        names = _placed_outputs(doc["jobs"]["slice"])
+        self.assertEqual(names, ["slice"], "the slice job reads its place job's slice output")
+        out = _run_place_step(doc, {})
+        self.assertEqual(json.loads(out[_place_output(doc, "slice")]), OWN_MAC, "pr-agent-checks.yml")
+        checked += 1
+        # qa.yml hands its slice to gate-bank.yml, which must put it on the Mac whatever a caller hands it.
+        qa = yaml.safe_load((wf / "qa.yml").read_text())
+        handed = _run_place_step(qa, {})[_place_output(qa, "slice")]
+        self.assertEqual(json.loads(handed), OWN_MAC, "qa.yml's place job")
+        gate = yaml.safe_load((wf / "gate-bank.yml").read_text())
+        self.assertEqual(_placed_outputs(gate["jobs"]["bank"]), ["bank"])
+        steps = [s.get("id") for s in gate["jobs"]["place"]["steps"]]
+        self.assertLess(steps.index("shards"), steps.index("place"), "the scope is known before the bank is placed")
+        for placed in [handed, json.dumps("macos-15"), json.dumps(["macos-15"]), ""]:
+            with self.subTest(runs_on=placed):
+                out = _run_place_step(gate, {"PLACED": placed, "SCOPE": "slice"})
+                self.assertEqual(json.loads(out[_place_output(gate, "bank")]), OWN_MAC, "gate-bank.yml, scope slice")
+                checked += 1
+        self.assertEqual(checked, 5)
+        # The whole bank (nightly, a release branch) still falls back to a hosted Mac when Lewis's is not free.
+        out = _run_place_step(gate, {"PLACED": "", "SCOPE": "full"})
+        self.assertEqual(json.loads(out[_place_output(gate, "bank")]), "macos-15")
 
     def test_only_a_job_started_by_hand_names_the_pool_without_a_fallback(self):
         for cond in ("always()", "github.ref == 'refs/heads/staging'", "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'",
