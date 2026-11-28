@@ -363,7 +363,8 @@ function admin(request, env) {
 // An install of ours (a team member's node, a test box) or a version never offered to anyone (a device test build):
 // the counts leave it out from then on, and `ours` shows what was left out. "offered" is the other way round: a
 // prerelease build the site's Download buttons serve, so its installs are people's (every other prerelease is ours,
-// UNB-315). 404 without the token, as the stats door.
+// UNB-315). "version" and "offered" say opposite things of one version, so adding either takes the other off, in one
+// batch: the later word wins. 404 without the token, as the stats door.
 
 const OURS_SHAPE = { install: (v) => /^[0-9a-f]{32}$/.test(v), version: (v) => isVersion(v), offered: (v) => isVersion(v) && v.includes("-") };
 /** A reason in plain words: no address, path or markup can be one. */
@@ -392,10 +393,15 @@ async function oursList(request, env, now) {
   if (add && (typeof why !== "string" || !WHY.test(why.trim()))) return answer(400, { error: "why: up to 80 letters, digits, spaces and . , ' ( ) -" });
   try {
     const db = env.TELEMETRY_DB;
-    const stmt = kind === "offered"
-      ? (add ? db.prepare(OFFERED_ADD).bind(value, why.trim(), hourOf(now)) : db.prepare(OFFERED_REMOVE).bind(value))
-      : (add ? db.prepare(OURS_ADD).bind(kind, value, why.trim(), hourOf(now)) : db.prepare(OURS_REMOVE).bind(kind, value));
-    await stmt.run();
+    if (!add) {
+      await (kind === "offered" ? db.prepare(OFFERED_REMOVE).bind(value) : db.prepare(OURS_REMOVE).bind(kind, value)).run();
+    } else if (kind === "offered") {
+      await db.batch([db.prepare(OFFERED_ADD).bind(value, why.trim(), hourOf(now)), db.prepare(OURS_REMOVE).bind("version", value)]);
+    } else if (kind === "version") {
+      await db.batch([db.prepare(OURS_ADD).bind(kind, value, why.trim(), hourOf(now)), db.prepare(OFFERED_REMOVE).bind(value)]);
+    } else {
+      await db.prepare(OURS_ADD).bind(kind, value, why.trim(), hourOf(now)).run();
+    }
   } catch {
     return answer(503, { error: "the store didn't answer" });
   }
