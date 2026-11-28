@@ -29,13 +29,13 @@ FAKE_RUNNER_CODE = textwrap.dedent(
         f.write(args.task_id + "\\n")
     tid = args.task_id
     if tid == "top1k:alpha.example":
-        out = {"id": tid, "phase": "cold", "outcome": "right", "browsed": True, "tool_calls": 1, "needed_hands": False, "wall_s": 1.2, "meta": {"total_cost_usd": 0.05}, "judge": {"meets_check": True}}
+        out = {"id": tid, "phase": "cold", "outcome": "right", "trace": [{"tool": "mcp__unbrowse__unbrowse_walk", "input": {}, "is_error": False, "said": {"route": "r0"}}],  "browsed": True, "tool_calls": 1, "needed_hands": False, "wall_s": 1.2, "meta": {"total_cost_usd": 0.05}, "judge": {"meets_check": True}}
     elif tid == "top1k:alpha.example#warm":
         out = {"id": tid, "after": "top1k:alpha.example", "phase": "warm", "outcome": "right", "browsed": False, "tool_calls": 1, "needed_hands": False, "wall_s": 0.4, "meta": {"total_cost_usd": 0.02}, "judge": {"meets_check": True}}
     elif tid == "top1k:walled.example":
         out = {"id": tid, "phase": "cold", "outcome": "set_aside", "browsed": True, "tool_calls": 1, "needed_hands": True, "wall_s": 0.8, "meta": {"total_cost_usd": 0.03}, "fail_reason": "auth", "judge": {"wall_kind": "auth"}}
     elif tid == "top1k:warmbrowse.example":
-        out = {"id": tid, "phase": "cold", "outcome": "right", "browsed": True, "tool_calls": 1, "needed_hands": False, "wall_s": 1.0, "meta": {"total_cost_usd": 0.04}, "judge": {"meets_check": True}}
+        out = {"id": tid, "phase": "cold", "outcome": "right", "trace": [{"tool": "mcp__unbrowse__unbrowse_walk", "input": {}, "is_error": False, "said": {"route": "r0"}}],  "browsed": True, "tool_calls": 1, "needed_hands": False, "wall_s": 1.0, "meta": {"total_cost_usd": 0.04}, "judge": {"meets_check": True}}
     elif tid == "top1k:warmbrowse.example#warm":
         out = {"id": tid, "after": "top1k:warmbrowse.example", "phase": "warm", "outcome": "right", "browsed": True, "tool_calls": 2, "needed_hands": False, "wall_s": 2.0, "meta": {"total_cost_usd": 0.05}, "judge": {"meets_check": True}}
     else:
@@ -342,6 +342,7 @@ class NativeBenchTests(unittest.TestCase):
                    "wall_s": float(os.environ.get("WARM_S" if warm else "COLD_S", "0.5" if warm else "2.0")),
                    "judge": {"meets_check": True}, "trace": [], "tool_calls": 1, "needed_hands": False, "meta": {"total_cost_usd": 0.01}}
             if warm: out["after"] = "top1k:" + site
+            else: out["trace"] = [{"tool": "mcp__unbrowse__unbrowse_walk", "input": {}, "is_error": False, "said": {"route": "r-" + site}}]
             if site in names("FAIL"):
                 out.update(outcome="honest_fail", judge={"why": "no data"})
             if site in names("WALL") and not warm:
@@ -465,6 +466,18 @@ class NativeBenchTests(unittest.TestCase):
             invoked = (bench_dir / "invoked.log").read_text().split()
             self.assertEqual(invoked, ["top1k:c.example", "top1k:c.example#warm"],
                              "settled sites are skipped; a site with a cold but no warm result runs again from its cold")
+
+    def test_a_cold_that_learned_no_route_has_not_met_its_claim(self) -> None:
+        task = {"id": "top1k:a.example"}
+        kept = {"outcome": "right", "browsed": True, "wall_s": 30.0, "trace": [
+            {"tool": "mcp__unbrowse__unbrowse_walk", "input": {}, "is_error": False, "said": {"route": "0123456789abcdef"}}]}
+        self.assertEqual(bench_contracts.run_gate.saved_routes(kept), ["0123456789abcdef"])
+        passed, summary, ev = bench_contracts._evaluate_result(task, kept)
+        self.assertTrue(passed, summary)
+        passed, summary, ev = bench_contracts._evaluate_result(task, dict(kept, trace=[]))
+        self.assertFalse(passed, "a right answer with no route kept leaves its warm nothing to call")
+        self.assertEqual(ev["outcome"], "no_route_learned")
+        self.assertTrue(summary.startswith("FAIL_NO_ROUTE"), summary)
 
     def test_a_bot_wall_the_solver_never_saw_is_the_engines_failure(self) -> None:
         task = {"id": "top1k:w.example"}
