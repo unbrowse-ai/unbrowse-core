@@ -1284,6 +1284,17 @@ pub fn recheck(bytes: &[u8], content_id_wanted: &str, egress: unbrowse_learn::eg
     Ok(recipe)
 }
 
+/// Whether a body already listed or kept still passes what a listing of it crosses today, read from its own bytes, not
+/// from the route it was made from: the rules for someone else's code ([`check_foreign`]), its sign-in's included, and
+/// the detector ([`leaks`]). A body listed before a rule was added fails it though its route, compiled again, may not:
+/// a part a new body leaves out (a sign-in that breaks a rule, `setups::shared`) is still in the old one. Where its
+/// calls go is the caller's rule ([`goes_where_it_may`]), as it is for a new listing.
+pub fn still_shareable(bytes: &[u8]) -> Result<(), String> {
+    let recipe: Recipe = serde_json::from_slice(bytes).map_err(|e| format!("the body isn't a recipe: {e}"))?;
+    check_foreign(&recipe)?;
+    leaks(bytes)
+}
+
 /// A body served for `listing`, as a route this node can run, once it passes [`recheck`]: the only way someone else's
 /// body becomes a route.
 pub fn admit(bytes: &[u8], listing: &crate::listing::SignedListing, egress: unbrowse_learn::egress::Egress) -> Result<store::Route, Refusal> {

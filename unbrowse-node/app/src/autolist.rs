@@ -520,12 +520,12 @@ pub async fn share_route(node: &std::sync::Arc<Node>, id: String, on: bool) -> R
 
 /// The node's own live listings whose route would not be listed today (`share::listed_today`), each with why: one made
 /// under an older reader of its walk, or by a build from before a guard existed, fails the check every new listing
-/// crosses (`recipe::of_route`).
+/// crosses, or lists a body its callers would now refuse (`share::stands_today`).
 pub fn no_longer_listed(routes: &[Route]) -> Vec<(String, String)> {
     routes
         .iter()
         .filter(|r| r.listing.as_ref().is_some_and(|l| l.live) && r.fetched.is_none())
-        .filter_map(|r| recipe::of_route(r).err().map(|why| (r.id.clone(), why)))
+        .filter_map(|r| crate::share::stands_today(r).err().map(|why| (r.id.clone(), why)))
         .collect()
 }
 

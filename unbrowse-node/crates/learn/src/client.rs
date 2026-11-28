@@ -3805,6 +3805,21 @@ mod tests {
         assert!(!target_may_run_alone(&search, false), "a search the session keeps is sent, not stood in for");
     }
 
+    /// A fetched route's setup GET whose body has no bytes to send (`Body::Other`) changes nothing, so a read target
+    /// that leans on nothing of it still runs alone; one whose body can go out is a write, and the target never skips it.
+    #[test]
+    fn a_foreign_setup_whose_body_cannot_go_out_never_blocks_a_read() {
+        let mut g = write_chain("GET", "GET", false, serde_json::json!([]));
+        g.steps[0].sets_cookie = false;
+        g.steps.iter_mut().for_each(|s| s.foreign = true);
+        g.steps[0].body = Some(crate::graph::Body::Other);
+        assert!(!crate::ledger::writes(&g.steps[0]), "a body with no bytes is never sent");
+        assert!(target_may_run_alone(&g, false), "the read runs without the step that can't be sent");
+        g.steps[0].body = Some(crate::graph::Body::Json { template: serde_json::json!({ "q": "x" }), types: Default::default() });
+        assert!(crate::ledger::writes(&g.steps[0]), "a GET whose body goes out is a write");
+        assert!(!target_may_run_alone(&g, false), "and a write before the target is never skipped");
+    }
+
     /// The page that signs a call is opened on the caller's search, whether its address was kept as a template or as
     /// the address it was walked on.
     #[test]
