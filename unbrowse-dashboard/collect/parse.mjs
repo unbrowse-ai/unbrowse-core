@@ -165,13 +165,15 @@ function onAnotherNode(artifact, files) {
 
 // files: { "<artifact name>/<path inside>": text }, oldest artifact first (the collector reads them as
 // "<name>/<id>/<path>"): where one file is read for a score, the newest is. `since` and `run`: when the run was created and
-// its id (see ownCostLines). Returns { metrics, sites }.
-export function metricsFrom(workflow, files, { since, run } = {}) {
+// its id (see ownCostLines). `scored(path)`: whether a file may be read for a score (the collector's: it is the newest
+// attempt's); spend is read from every file. Returns { metrics, sites }.
+export function metricsFrom(workflow, files, { since, run, scored = () => true } = {}) {
   const metrics = {};
   let sites = [];
   const find = (re) => Object.keys(files).filter((p) => re.test(p));
+  const findScored = (re) => find(re).filter(scored);
   if (workflow === "Gate bank" || workflow === "Gate 1k") {
-    for (const p of find(/^(?:gate-bank-(?:slice|full)|gate-1k)-[^/]+\/(?:.*\/)?verdict\.md$/)) {
+    for (const p of findScored(/^(?:gate-bank-(?:slice|full)|gate-1k)-[^/]+\/(?:.*\/)?verdict\.md$/)) {
       const scope = p.startsWith("gate-1k-") ? "top1k" : p.startsWith("gate-bank-full-") ? "full" : "slice";
       // Another build's verdict is not this run's branch or commit's score; its spend below is still this run's.
       if (scope === "top1k" && onAnotherNode(p.slice(0, p.indexOf("/")), files)) continue;
@@ -183,11 +185,11 @@ export function metricsFrom(workflow, files, { since, run } = {}) {
     const cost = runCost(find(/^(?:gate-bank-(?:slice|full|top1k)|gate-1k)-[^/]+\/(?:.*\/)?results\.jsonl$/).map((p) => files[p]), { since, run });
     if (cost !== undefined) metrics.cost_usd = Math.round(cost * 10000) / 10000;
   } else if (workflow === "QA") {
-    const v = find(/^qa-report\/(?:.*\/)?qa-verdict\.json$/).at(-1);
-    const c = find(/^qa-report\/(?:.*\/)?qa-cost\.json$/).at(-1);
+    const v = findScored(/^qa-report\/(?:.*\/)?qa-verdict\.json$/).at(-1);
+    const c = findScored(/^qa-report\/(?:.*\/)?qa-cost\.json$/).at(-1);
     if (v) Object.assign(metrics, parseQa(files[v], c ? files[c] : ""));
   } else if (workflow === "Coverage") {
-    const s = find(/^coverage-summary-[^/]+\/(?:.*\/)?coverage-summary\.json$/).at(-1);
+    const s = findScored(/^coverage-summary-[^/]+\/(?:.*\/)?coverage-summary\.json$/).at(-1);
     if (s) Object.assign(metrics, parseCoverage(files[s]));
   }
   return { metrics, sites };
