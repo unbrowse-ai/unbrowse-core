@@ -521,11 +521,13 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 // (`take_the_walks_answer` writes it), the answer a later value's call is held against.
                 let walked_inputs = if as_walked { inputs.clone() } else { inputs_for(&route, &url, HashMap::new()) };
                 let walked_ask = Asked { url: &url, goal: &goal, subject: &subject, reworded: false, sibling: false, given: &walked_inputs };
-                let from_the_walk = walked
-                    .as_deref()
-                    .filter(|_| takes_the_walks_answer(&route))
-                    .and_then(|w| learn::walks_answer(&node.walks, w, &route, &walked_inputs))
-                    .and_then(|whole| take_the_walks_answer(&route, &walked_inputs, &body.fields, &whole, &walked_ask, ask_began.elapsed().as_millis() as u64));
+                let walks_whole = walked.as_deref().filter(|_| takes_the_walks_answer(&route)).and_then(|w| learn::walks_answer(&node.walks, w, &route, &walked_inputs));
+                // Where the walk's own answer held its records (`confirm::list_place`): the records path an override's
+                // "nothing" is read at, where the route has none of its own yet.
+                let walk_place = walks_whole.as_ref().and_then(|w| learn::confirm::list_place(&w.data));
+                let from_the_walk = walks_whole
+                    .as_ref()
+                    .and_then(|whole| take_the_walks_answer(&route, &walked_inputs, &body.fields, whole, &walked_ask, ask_began.elapsed().as_millis() as u64));
                 // The walk saw the route answer this page, for the values it walked.
                 let walk_answered = from_the_walk.is_some();
                 if let Some(r) = from_the_walk.filter(|_| as_walked) {
@@ -544,7 +546,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                         // The site listed nothing for the agent's value, from the call the walk just saw answer this
                         // page for its own: nothing is there for it, and the route stands for the page.
                         Some(_) if walk_answered && r["ok"].as_bool() == Some(true)
-                            && nothing_for_the_ask(&route, &inputs, whole.as_deref().map_or(&r["data"], |w| &w.data)) => {
+                            && nothing_for_the_ask(&route, &inputs, whole.as_deref().map_or(&r["data"], |w| &w.data), walk_place.as_deref()) => {
                             eprintln!("   [goal] {} {} listed nothing for the value asked, and answered the page for the value its walk asked: nothing for this value", route.method, route.site);
                             empty_for_the_value = true;
                             Ok((route, by, r))
@@ -1720,8 +1722,8 @@ pub(super) fn reads_only<'a>(found: Vec<&'a store::Route>, goal: &str) -> Vec<&'
 /// as a query, `#q=rust`, counts the same), the url's path
 /// segments where a step of the route takes an input from its own path (`/c/shoes/` gives the input that step reads
 /// there), the values a url that is one of the route's own calls sets where that call takes inputs, then the agent's
-/// own, which win. A key the url gives more than once is one value to the page: the one at the place the walked
-/// address held the value the route was learned on (`repeated_value`).
+/// own, which win. Every path resolves an ask's values here, once, before anything uses them: the caller's value, else
+/// the address's own (a key it gives more than once, `repeated_value`), else the learned default the call fills in.
 pub(super) fn inputs_for(route: &store::Route, url: &str, given: HashMap<String, String>) -> HashMap<String, String> {
     let Ok(u) = url::Url::parse(url) else { return given };
     let pairs = unbrowse_learn::trace::asked_pairs(&u);
@@ -1730,7 +1732,7 @@ pub(super) fn inputs_for(route: &store::Route, url: &str, given: HashMap<String,
         .iter()
         .filter_map(|i| {
             let values: Vec<&str> = pairs.iter().filter(|(k, _)| *k == i.name).map(|(_, v)| v.as_str()).collect();
-            repeated_value(route, &i.name, i.default.as_deref(), &values).map(|v| (i.name.clone(), v.to_string()))
+            repeated_value(route, url, i.default.as_deref(), &values).map(|v| (i.name.clone(), v.to_string()))
         })
         .collect();
     inputs.extend(path_inputs(route, &u));
@@ -1741,50 +1743,59 @@ pub(super) fn inputs_for(route: &store::Route, url: &str, given: HashMap<String,
     inputs
 }
 
-/// The value an address that gives the input `name` the `values` it does, in order, asks of it. One value is itself. A
-/// key given more than once (`?tag=brass&tag=oak`) reaches the page's call as the one the page reads, and only the
-/// walk's own request shows which: on the walked address itself (`route.root`, the key's values the same, in the same
-/// order), the value that request sent (`default`, what the route was learned on). On any other address the page's
-/// choice is not known (it may read the first, the last, or skip a blank one), and no place recorded on the walk says
-/// it: the ask is the caller's, the last non-blank value the route was not learned on, asked of the route as any new
-/// value is (`confirm::asks_as_walked` then sees an ask the walk never made).
-fn repeated_value<'a>(route: &store::Route, name: &str, default: Option<&str>, values: &[&'a str]) -> Option<&'a str> {
+/// The value an address (`url`) that gives an input the `values` it does, in order, asks of it. One value is itself. A
+/// key given more than once is the address's last non-blank value (none, and the learned default stands), the one
+/// rule for every address but one: the walked address itself, byte for byte (`route.root`), where the walk's own
+/// request shows which of them the page sent (`default`, what the route was learned on). Never a value picked by its
+/// place on the walk: an address that differs anywhere is another ask, and its value the caller's, an override where
+/// it is not the learned one (`confirm::asks_as_walked`).
+fn repeated_value<'a>(route: &store::Route, url: &str, default: Option<&str>, values: &[&'a str]) -> Option<&'a str> {
     if values.len() < 2 {
         return values.last().copied();
     }
-    let walked = url::Url::parse(&route.root).ok().is_some_and(|root| {
-        let walked: Vec<String> = unbrowse_learn::trace::asked_pairs(&root).into_iter().filter(|(k, _)| k == name).map(|(_, v)| v).collect();
-        walked.len() == values.len() && walked.iter().zip(values).all(|(w, v)| w == v)
-    });
-    if let Some(sent) = default.filter(|d| walked && values.contains(d)) {
+    if let Some(sent) = default.filter(|d| url == route.root && values.contains(d)) {
         return values.iter().find(|v| **v == sent).copied();
     }
-    let given = |v: &&&str| !v.trim().is_empty();
-    values.iter().rev().filter(given).find(|v| Some(**v) != default).or_else(|| values.iter().rev().find(given)).or(values.last()).copied()
+    values.iter().rev().find(|v| !v.trim().is_empty()).copied()
 }
 
-/// The address an ask of `route` with `inputs` asks for: `url`, the walked page, with each value the route was learned
-/// on that `inputs` changes written as the new one, wherever the address holds it (a query's value, a piece of its
-/// path). What an override is judged against, its page and its subject (`learn::subject_of`), never the walked
-/// address's. The address itself where nothing changes.
+/// The address an ask of `route` with `inputs` asks for, as far as what it is about goes: `url`, the walked page, with
+/// each of its path's inputs (`path_inputs`: the pieces a step of the route takes from the page's path) written as its
+/// resolved value where the walked address held it. Only the path's inputs: a query value changed (a sort, a filter,
+/// a thing to compare with) never moves the item the page is about, and the subject an override's answer is judged by
+/// (`learn::subject_of`) is read from this. The address itself where no path input changes.
 pub(super) fn asked_address(route: &store::Route, url: &str, inputs: &HashMap<String, String>) -> String {
-    let moved: Vec<(&str, &str)> = route
-        .inputs
-        .iter()
-        .filter_map(|i| {
-            let (was, now) = (i.default.as_deref()?, inputs.get(&i.name)?);
-            (was != now && !was.is_empty()).then_some((was, now.as_str()))
+    let Ok(mut u) = url::Url::parse(url) else { return url.to_string() };
+    // The path's inputs: those `path_inputs` reads off this address, and any other the route's steps take from a piece
+    // of a path (a field there, or a value a step writes into one), at the piece where the walked address held the
+    // value it was learned on. Never an input the route takes from a query.
+    let mut keys = path_inputs(route, &u);
+    for i in &route.inputs {
+        if let Some(was) = i.default.as_ref().filter(|_| !keys.contains_key(&i.name) && takes_from_a_path(route, &i.name)) {
+            keys.insert(i.name.clone(), was.clone());
+        }
+    }
+    let moved: Vec<(String, String)> = keys
+        .into_iter()
+        .filter_map(|(name, was)| {
+            let now = inputs.get(&name)?;
+            (*now != was && !was.is_empty()).then(|| (was, now.clone()))
         })
         .collect();
-    let Ok(mut u) = url::Url::parse(url) else { return url.to_string() };
     if moved.is_empty() {
         return url.to_string();
     }
-    let swap = |v: &str| moved.iter().find(|(was, _)| *was == v).map_or_else(|| v.to_string(), |(_, now)| now.to_string());
-    let pairs: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), swap(&v))).collect();
-    if !pairs.is_empty() {
-        u.query_pairs_mut().clear().extend_pairs(pairs);
-    }
+    // A piece written with dashes for its spaces (`brass-lamp` for "brass lamp") is written back the same way.
+    let swap = |piece: &str| {
+        moved.iter().find_map(|(was, now)| {
+            if piece == was {
+                Some(now.clone())
+            } else {
+                (piece.replace('-', " ") == *was).then(|| now.replace(' ', "-"))
+            }
+        })
+        .unwrap_or_else(|| piece.to_string())
+    };
     let pieces: Option<Vec<String>> = u.path_segments().map(|s| s.map(|p| swap(&percent_encoding::percent_decode_str(p).decode_utf8_lossy())).collect());
     if let (Some(pieces), Ok(mut path)) = (pieces, u.path_segments_mut()) {
         path.clear().extend(pieces);
@@ -1792,12 +1803,26 @@ pub(super) fn asked_address(route: &store::Route, url: &str, inputs: &HashMap<St
     u.to_string()
 }
 
+/// Whether a step of `route` takes its input `name` from a piece of a path: a field there, or a value it writes into
+/// one (`held`).
+fn takes_from_a_path(route: &store::Route, name: &str) -> bool {
+    use unbrowse_learn::{slots::Loc, Class};
+    route.graph.steps.iter().any(|s| {
+        s.fields.iter().any(|f| matches!((&f.loc, &f.class), (Loc::Path(_), Class::Input { name: n, .. }) if n == name))
+            || s.held.iter().any(|h| matches!(h.loc, Loc::Path(_)) && h.input == name)
+    })
+}
+
 /// Whether `data`, the route's own call's answer for the ask's values (`inputs`), is the site's settled "nothing" for
-/// them (`confirm::lists_nothing_for`: no record, no search still running or failed, the records' list there where it
-/// was seen, for this ask's query), and the answer to this call, not the walk's state again
-/// (`replay_answers_the_walk`: an empty list beside the walked query is the walk's, and says nothing of the value).
-fn nothing_for_the_ask(route: &store::Route, inputs: &HashMap<String, String>, data: &Value) -> bool {
-    learn::confirm::lists_nothing_for(route, inputs, data) && !replay_answers_the_walk(route, inputs, data, data)
+/// them, read only at the records path (`confirm::lists_nothing_for`): the route's own (`Heard::records_at`), else
+/// where the walk's own answer held its records (`walk_place`); and the answer to this call, not the walk's state
+/// again (`replay_answers_the_walk`: an empty list beside the walked query is the walk's, and says nothing of the value).
+fn nothing_for_the_ask(route: &store::Route, inputs: &HashMap<String, String>, data: &Value, walk_place: Option<&str>) -> bool {
+    let mut at = route.clone();
+    if at.heard.records_at.is_none() {
+        at.heard.records_at = walk_place.map(str::to_string);
+    }
+    learn::confirm::lists_nothing_for(&at, inputs, data) && !replay_answers_the_walk(&at, inputs, data, data)
 }
 
 /// Whether `route` does `url`'s page: the page it was learned on, or the address of one of the route's own calls,

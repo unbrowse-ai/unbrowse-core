@@ -299,27 +299,47 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     Confirmed::Agreed
 }
 
-/// Whether `answer`, `route`'s answer for `given` whole, is the site's settled "nothing" for those values, read from
-/// what the answer says of itself. Never one that says its search is still pending or loading, or failed
-/// (`answer::says_unsettled`). Then nothing beside what was asked (`answer::lists_nothing_beside`, the one reader of
-/// an empty answer); or, where the route's records were seen, the list there present and settled empty
-/// (`settled_empty_list`) and for this ask: a list that names its query (`stable_list_with_query`) names one of the
-/// values asked. An answer without that list says nothing of the records, and an empty list beside another query (the
-/// walk's, kept by a stale page) is that query's, not this ask's.
+/// Whether `answer`, `route`'s answer for `given` whole, is the site's settled "nothing" for those values. Read only
+/// at the route's records path (`Heard::records_at`): the list there present and empty, and every flag on the way to
+/// it settled, its own object's and its ancestors' (`settled_empty_list`, `answer::search_unready`), and where one of
+/// them names its query (`stable_list_with_query`), the query one of the values asked. Nothing else counts: an empty
+/// list elsewhere (facets, filters, suggestions) never proves zero, a flag on another object never unsettles it, an
+/// empty list beside another query (the walk's, kept by a stale page) is that query's, and with no records path known
+/// nothing is never read.
 pub(crate) fn lists_nothing_for(route: &Route, given: &HashMap<String, String>, answer: &serde_json::Value) -> bool {
-    if unbrowse_learn::answer::says_unsettled(answer) {
-        return false;
-    }
-    let read = as_records(answer);
+    let Some(place) = route.heard.records_at.as_deref() else { return false };
     let asked = asked_of(route, given);
-    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
-    if unbrowse_learn::answer::lists_nothing_beside(&read, &asked, None) {
-        return true;
-    }
     let for_this_ask = |query: Option<&str>| query.is_none_or(|q| asked.iter().any(|a| a.trim().eq_ignore_ascii_case(q.trim())));
-    route.heard.records_at.as_deref().is_some_and(|place| {
-        settled_empty_list(answer, place) && stable_list_with_query(answer, place).is_some_and(|(_, query)| for_this_ask(query))
-    })
+    settled_empty_list(answer, place) && stable_list_with_query(answer, place).is_some_and(|(_, query)| for_this_ask(query))
+}
+
+/// Where `data` holds its list of records, as `stable_list` reads a place: the keys that lead to it through objects,
+/// by name (`key_name`), joined by `/` (empty for a list that is the answer whole). The list of objects with the most
+/// of them; None where the answer holds no list of objects. Where a walk's own answer held its records, for a route
+/// that has no records path of its own yet.
+pub(crate) fn list_place(data: &serde_json::Value) -> Option<String> {
+    fn walk(v: &serde_json::Value, at: &mut Vec<String>, best: &mut Option<(usize, String)>, depth: usize) {
+        match v {
+            _ if depth > 32 => {}
+            serde_json::Value::Array(items) => {
+                let n = items.iter().filter(|x| x.is_object()).count();
+                if n > 0 && best.as_ref().is_none_or(|(most, _)| n > *most) {
+                    *best = Some((n, at.join("/")));
+                }
+            }
+            serde_json::Value::Object(o) => {
+                for (k, x) in o {
+                    at.push(key_name(k).to_string());
+                    walk(x, at, best, depth + 1);
+                    at.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut best = None;
+    walk(data, &mut Vec::new(), &mut best, 0);
+    best.map(|(_, place)| place)
 }
 
 /// Whether `route`'s own call for a new value (`given`), answered `answer` whole, stands as the value's answer by the

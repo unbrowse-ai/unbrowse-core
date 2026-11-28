@@ -5119,6 +5119,14 @@ fn register_records(after: &str) -> String {
     if after.contains("2097") {
         return json!({ "results": [], "error": { "code": 503 } }).to_string();
     }
+    // After 2096: the answer leaves its results out and lists empty facets beside the query.
+    if after.contains("2096") {
+        return json!({ "query": after, "facets": [] }).to_string();
+    }
+    // After 2095: a finished search with nothing, beside a strip of recommendations still loading.
+    if after.contains("2095") {
+        return json!({ "results": [], "pending": false, "recommendations": { "loading": true } }).to_string();
+    }
     let kinds = ["brass", "walnut", "linen", "copper", "ceramic", "oak", "velvet", "cedar", "marble", "bamboo"];
     let (from, count) = match after {
         a if a.starts_with("priority") => (0, 2),
@@ -5315,7 +5323,7 @@ fn a_repeated_key_the_walk_cannot_place_is_the_callers_value_not_the_learned_one
     let once = route_on("https://shop.example/search?tag=brass", "brass");
     let both = "https://shop.example/search?tag=brass&tag=oak";
     assert_eq!(tag(&once, both).as_deref(), Some("oak"), "never the learned value silently reused");
-    assert_eq!(tag(&once, "https://shop.example/search?tag=oak&tag=brass").as_deref(), Some("oak"), "whatever its place");
+    assert_eq!(tag(&once, "https://shop.example/search?tag=oak&tag=brass").as_deref(), Some("brass"), "the address's own last value, never a guess by place");
     assert!(!goal::answers_with_the_walk(&once, &goal::inputs_for(&once, both, HashMap::new())), "an ask the walk never made");
     // The walked address held the learned value at two places: no one place, so the caller's value too.
     let twice = route_on("https://shop.example/search?tag=brass&tag=brass", "brass");
@@ -5343,6 +5351,93 @@ fn a_saved_route_asked_an_address_that_repeats_its_key_calls_the_new_value() {
     assert_eq!(listed_ids(&r), ["oak-0", "oak-1", "oak-2", "oak-3"], "the new value, never the old filter again: {r}");
     assert!(asked.lock().unwrap().iter().any(|t| t.starts_with("/api/search?tag=oak")), "the site was asked oak: {:?}", asked.lock().unwrap());
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Each ask resolves one value per input, in one place (`inputs_for`): the caller's, else the asked address's own (for
+/// a key given more than once, its last non-blank value), else the learned one. What the walked request sent is used
+/// only on the walked address itself, byte for byte: an address that differs anywhere (another sort) is another ask,
+/// however its repeated key's values line up with the walk's.
+#[test]
+fn a_repeated_key_on_another_address_is_its_last_value_however_it_lines_up_with_the_walk() {
+    let graph = json!({ "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/search?tag={tag}&sort={sort}",
+        "fields": [{ "loc": { "in": "query", "key": "tag" }, "class": "input", "name": "tag", "secret": false, "default": "brass" },
+                   { "loc": { "in": "query", "key": "sort" }, "class": "input", "name": "sort", "secret": false, "default": "price" }], "needs_browser": false }], "provisional": false });
+    let walked = "https://shop.example/search?tag=brass&tag=oak&sort=price";
+    let route = store::Route::from_graph("t".into(), "list the fittings with this tag".into(), walked.into(), serde_json::from_value(graph).unwrap()).unwrap();
+    let asked = |url: &str| goal::inputs_for(&route, url, HashMap::new());
+    assert_eq!(asked(walked).get("tag").map(String::as_str), Some("brass"), "the walked address: what its request sent");
+    let newest = asked("https://shop.example/search?tag=brass&tag=oak&sort=newest");
+    assert_eq!((newest.get("tag").map(String::as_str), newest.get("sort").map(String::as_str)), (Some("oak"), Some("newest")), "another address: its own values");
+    assert!(!goal::answers_with_the_walk(&route, &newest));
+    let given = goal::inputs_for(&route, walked, HashMap::from([("tag".to_string(), "pine".to_string())]));
+    assert_eq!(given.get("tag").map(String::as_str), Some("pine"), "the caller's value first");
+}
+
+/// An override of a query input never moves the item a reply is judged by: on `/items/brass-lamp?compare=brass-lamp`,
+/// a route that takes the item from the path and `compare` from the query, asking `compare` another value leaves the
+/// item as it was. The address an override is judged by (`asked_address`) and its subject are rewritten from the
+/// resolved values of the path's inputs only; asking the item another value moves both.
+#[test]
+fn a_query_override_never_moves_the_item_the_reply_is_judged_by() {
+    let graph = json!({ "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/items/{item}?compare={compare}",
+        "fields": [{ "loc": { "in": "path", "key": 1 }, "class": "input", "name": "item", "secret": false, "default": "brass-lamp" },
+                   { "loc": { "in": "query", "key": "compare" }, "class": "input", "name": "compare", "secret": false, "default": "brass-lamp" }], "needs_browser": false }], "provisional": false });
+    let walked = "https://shop.example/items/brass-lamp?compare=brass-lamp";
+    let route = store::Route::from_graph("i".into(), "the price of this item".into(), walked.into(), serde_json::from_value(graph).unwrap()).unwrap();
+    let mut wrong = Vec::new();
+    let compare = goal::inputs_for(&route, walked, HashMap::from([("compare".to_string(), "oak-chair".to_string())]));
+    let asked = goal::asked_address(&route, walked, &compare);
+    if url::Url::parse(&asked).map(|u| u.path().to_string()).ok().as_deref() != Some("/items/brass-lamp") {
+        wrong.push(format!("a query override moved the item: {asked}"));
+    }
+    let (now, was) = (crate::learn::subject_of(&asked, "the price of this item"), crate::learn::subject_of(walked, "the price of this item"));
+    if now != was {
+        wrong.push(format!("a query override changed the subject: {now:?}, the walked page's {was:?}"));
+    }
+    let item = goal::inputs_for(&route, walked, HashMap::from([("item".to_string(), "oak-chair".to_string())]));
+    let moved = goal::asked_address(&route, walked, &item);
+    if url::Url::parse(&moved).map(|u| u.path().to_string()).ok().as_deref() != Some("/items/oak-chair") {
+        wrong.push(format!("an item override did not move the item: {moved}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// "Nothing" for an ask is read only at the route's records path: the list there empty, and every flag on the way to
+/// it (its own object, its ancestors) settled. An empty list elsewhere (facets) never proves zero, a flag on another
+/// object (recommendations still loading) never unsettles it, and with no records path known nothing is never read.
+/// Every case is read, and every one that fails is said.
+#[test]
+fn nothing_is_read_only_at_the_records_path_its_own_flags_settled() {
+    let graph = json!({ "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/search?q={q}",
+        "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "brass" }], "needs_browser": false }], "provisional": false });
+    let unplaced = store::Route::from_graph("s".into(), "search the fittings".into(), "https://shop.example/search?q=brass".into(), serde_json::from_value(graph).unwrap()).unwrap();
+    let mut route = unplaced.clone();
+    route.heard.records_at = Some("search/results".into());
+    let oak = HashMap::from([("q".to_string(), "oak".to_string())]);
+    let cases = [
+        (&route, json!({ "search": { "query": "oak", "facets": [] } }), false, "empty facets, the results left out"),
+        (&route, json!({ "search": { "query": "oak", "results": [], "pending": true } }), false, "its own object still pending"),
+        (&route, json!({ "search": { "query": "oak", "results": [] }, "loading": true }), false, "an ancestor still loading"),
+        (&route, json!({ "search": { "query": "oak", "results": [], "pending": false }, "recommendations": { "loading": true } }), true, "another object's flag"),
+        (&route, json!({ "search": { "query": "oak", "results": [] } }), true, "settled and empty, for oak"),
+        (&unplaced, json!({ "results": [] }), false, "no records path known: nothing is never read"),
+    ];
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter(|(r, data, want, _)| crate::learn::confirm::lists_nothing_for(r, &oak, data) != *want)
+        .map(|(_, data, want, why)| format!("{why}: {data} should {}be nothing", if *want { "" } else { "not " }))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The one reader of an empty answer counts only a flag on an object that holds a list (the list's own, or one of its
+/// ancestors): a search that finished with nothing is empty beside a strip of recommendations still loading.
+#[test]
+fn only_a_flag_on_the_way_to_a_list_unsettles_it() {
+    let lists_nothing = unbrowse_learn::answer::lists_nothing;
+    assert!(lists_nothing(&json!({ "search": { "query": "oak", "results": [], "pending": false }, "recommendations": { "loading": true } }), &["oak"]), "another object's flag");
+    assert!(!lists_nothing(&json!({ "search": { "query": "oak", "results": [], "pending": true } }), &["oak"]), "the list's own object pending");
+    assert!(!lists_nothing(&json!({ "search": { "query": "oak", "results": [] }, "loading": true }), &["oak"]), "an ancestor loading");
 }
 
 /// What a shop lists for a tag: four things made of it, each saying so.
@@ -5449,12 +5544,13 @@ fn a_repeated_key_is_the_walks_only_on_the_walked_address() {
     let blank_first = "https://shop.example/search?tag=&tag=brass";
     assert_eq!(tag(blank_first).as_deref(), Some("brass"), "never the blank at the walk's place");
     assert!(!goal::answers_with_the_walk(&route, &goal::inputs_for(&route, blank_first, HashMap::new())), "an override");
-    assert_eq!(tag("https://shop.example/search?tag=brass&tag=oak").as_deref(), Some("brass"), "the value not learned on, wherever it stands");
+    assert_eq!(tag("https://shop.example/search?tag=brass&tag=oak").as_deref(), Some("oak"), "another address: its own last non-blank value");
 }
 
 /// The override path, every way an ask comes: with no inputs or with an override; the site's answer for the value
-/// asked a list of records, an empty list, or one it says is still pending; the key the value goes in given once or
-/// twice in the address. An ask's answer is only ever the answer to its own values. With no override, the walk's: its
+/// asked a list of records, an empty list, one it says is still pending, one that leaves its records out beside empty
+/// facets, or a settled empty list beside another object still loading; the key the value goes in given once or twice
+/// in the address. "Nothing" is read only at the records' place, its own flags settled. An ask's answer is only ever the answer to its own values. With no override, the walk's: its
 /// records, the browser's; its empty list nothing, or the page handed over (a walk whose one call holds none of the
 /// goal teaches no route); its pending list never nothing. With an override, the route's own call for the override:
 /// its records with no browser, the site asked the override; its empty list, nothing; its pending list, never
@@ -5463,7 +5559,15 @@ fn a_repeated_key_is_the_walks_only_on_the_walked_address() {
 #[test]
 fn every_ask_is_answered_for_its_own_values_override_or_not_whatever_the_site_says_however_the_key_is_given() {
     let walked_records = "priority:20200101";
-    let states = [("records", "publication:20200101"), ("empty", "publication:20990101"), ("pending", "publication:20980101")];
+    let states = [
+        ("records", "publication:20200101"),
+        ("empty", "publication:20990101"),
+        ("pending", "publication:20980101"),
+        // No list where the records were: an empty list elsewhere (facets) never proves zero.
+        ("facets", "publication:20960101"),
+        // A settled empty list at the records' place: a flag on another object (recommendations loading) never unsettles it.
+        ("settled-beside-loading", "publication:20950101"),
+    ];
     let mut wrong: Vec<String> = Vec::new();
     for overriding in [false, true] {
         for (state, value) in states {
@@ -5503,9 +5607,13 @@ fn every_ask_is_answered_for_its_own_values_override_or_not_whatever_the_site_sa
                             said(asked.lock().unwrap().iter().any(|t| t.starts_with("/api/search?after=publication")), "the site asked the override");
                         }
                     }
-                    "empty" => {
+                    "empty" | "settled-beside-loading" => {
                         said(ids.is_empty(), "no records");
                         said(outcome == "answered_empty" || (!overriding && outcome == "needs_hands"), "nothing for the value, said so");
+                    }
+                    "facets" => {
+                        said(ids.is_empty(), "no records");
+                        said(outcome != "answered_empty", "an empty list elsewhere is not nothing");
                     }
                     _ => {
                         said(ids.is_empty(), "no records");
@@ -5522,7 +5630,7 @@ fn every_ask_is_answered_for_its_own_values_override_or_not_whatever_the_site_sa
         }
     }
     let cells: std::collections::BTreeSet<&str> = wrong.iter().filter_map(|w| w.split(':').next()).collect();
-    assert!(wrong.is_empty(), "{} of 12 cells answered for other values than their own ({} checks):\n{}", cells.len(), wrong.len(), wrong.join("\n"));
+    assert!(wrong.is_empty(), "{} of 20 cells answered for other values than their own ({} checks):\n{}", cells.len(), wrong.len(), wrong.join("\n"));
 }
 
 /// A learn whose first reply came from the walk writes the route's first answer as its first sighting, as a call's
