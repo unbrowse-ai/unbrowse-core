@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Where each agent job of this run goes: one of Lewis's own runners when one is free, else a hosted machine (UNB-166):
-Sengi for Linux, Blacksmith for macOS.
+Sengi for Linux, GitHub's macos-15 for macOS.
 
     place_jobs.py qa=mac check=mac slice=mac skills=linux
 
@@ -34,7 +34,7 @@ import sys
 import urllib.request
 from datetime import datetime, timezone
 
-FALLBACK = {"mac": "blacksmith-6vcpu-macos-latest", "linux": "sengi-premium-2-ubuntu-2404"}
+FALLBACK = {"mac": "macos-15", "linux": "sengi-premium-2-ubuntu-2404"}
 DEFAULT_SLOTS = {"mac": 1, "linux": 4}
 MAX_RUNS_READ = 40
 # Workflows that only ever run on hosted runners: skipping their `/jobs` queries cuts API calls per placement.
