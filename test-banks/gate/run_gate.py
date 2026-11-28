@@ -710,12 +710,14 @@ class NodeWatch:
         self.pid, self.cap, self.every = pid, cap_mb, every
         self.running, self.killed, self.dead = {}, set(), False
         self.lock, self.done = threading.Lock(), threading.Event()
+        # The first sample is taken here, before any task can start: a node already over its cap is killed with no
+        # task on it, every time, not charged to the first task or to none by whichever thread ran first.
+        self.sample()
         threading.Thread(target=self._watch, daemon=True).start()
 
     def _watch(self):
-        while not self.done.is_set():
+        while not self.done.wait(self.every):
             self.sample()
-            self.done.wait(self.every)
 
     def sample(self):
         mb = rss_mb(self.pid)
