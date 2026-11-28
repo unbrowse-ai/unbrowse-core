@@ -135,6 +135,33 @@ def a_schedule_cancels_a_push(doc: dict) -> bool:
     return "github.event_name" not in str(c.get("group", ""))
 
 
+def quint_fetches_its_evaluator_untokened(doc: dict) -> list[str]:
+    """Jobs that install quint and run it with no evaluator installed first by the job's own token.
+
+    quint fetches its Rust evaluator from GitHub's API on its first `quint test`, with no token: on runners that share
+    an address the hourly allowance is spent, and every scenario of Route-coin spec, part 4 read "0 passing" (staging
+    46079780614 and 46100454793, after #1020 moved it to Sengi). A step that downloads it with GH_TOKEN, after quint is
+    installed and before quint runs, is what passes.
+    """
+    found = []
+    for name, job in (doc.get("jobs") or {}).items():
+        steps = job.get("steps") or []
+        installed = None
+        for i, step in enumerate(steps):
+            run = str(step.get("run") or "")
+            if installed is None:
+                if "@informalsystems/quint" in run:
+                    installed = i
+                continue
+            env = step.get("env") or {}
+            if "gh release download" in run and "quint_evaluator" in run and "GH_TOKEN" in env:
+                break
+            if run.strip():
+                found.append(f"{name}: step {i} runs before quint's evaluator is installed with the job's token")
+                break
+    return found
+
+
 class TheSliceRunsEveryClient(unittest.TestCase):
     """The slice's clients step, run as GitHub runs it (`bash -e`) on two rounds: one cold client that fails must not
     stop its round. Fresh verifiers of #935 ran it and found it did: the rest of the round's cold asks and all of its
@@ -207,6 +234,19 @@ class WhatAJobIsHandedIsWhatItUses(unittest.TestCase):
                 self.assertFalse(a_schedule_cancels_a_push(doc), "the schedule's run would cancel the push's")
         shared = {"on": {"push": {}, "schedule": [{}]}, "concurrency": {"group": "qa-${{ github.ref }}", "cancel-in-progress": True}}
         self.assertTrue(a_schedule_cancels_a_push(shared), "the reader sees the shape that broke")
+
+
+    def test_quint_runs_with_its_evaluator_installed_by_the_jobs_token(self):
+        docs = self.docs()
+        self.assertTrue(any("@informalsystems/quint" in str(d) for d in docs.values()), "a job still installs quint")
+        for file, doc in docs.items():
+            with self.subTest(workflow=file):
+                self.assertEqual(quint_fetches_its_evaluator_untokened(doc), [])
+        before = {"jobs": {"coins-spec": {"steps": [
+            {"run": "npm i -g @informalsystems/quint@0.33.1"},
+            {"run": "SECTIONS=4 spec/coins/check.sh"},
+        ]}}}
+        self.assertEqual(len(quint_fetches_its_evaluator_untokened(before)), 1, "the reader sees the shape that broke")
 
     def test_the_readers_catch_what_broke(self):
         """Both readers, on the two workflows as they were when each failed."""
