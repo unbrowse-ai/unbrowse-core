@@ -2785,11 +2785,17 @@ fn send_now(site: &str, cmd: serde_json::Value, wait: std::time::Duration) -> Re
 
 /// [`send_now`] to the browser answering at the door file `door`.
 fn send_at(door: &Path, mut cmd: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, ErrorKind, Write};
     cmd["noLaunch"] = serde_json::json!(true);
-    let not_running = || "open the login page first: the site's browser isn't running".to_string();
+    let not_running = || NOT_RUNNING.to_string();
     #[cfg(unix)]
-    let mut stream = std::os::unix::net::UnixStream::connect(door).map_err(|_| not_running())?;
+    let mut stream = std::os::unix::net::UnixStream::connect(door).map_err(|e| {
+        if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) {
+            not_running()
+        } else {
+            format!("couldn't connect to the site's browser: {e}")
+        }
+    })?;
     #[cfg(windows)]
     let mut stream = {
         let port: u16 = std::fs::read_to_string(door).ok().and_then(|p| p.trim().parse().ok()).ok_or_else(not_running)?;
@@ -2797,7 +2803,13 @@ fn send_at(door: &Path, mut cmd: serde_json::Value, wait: std::time::Duration) -
         if let Ok(key) = std::fs::read_to_string(door.with_extension("key")) {
             cmd["doorKey"] = serde_json::json!(key.trim());
         }
-        std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|_| not_running())?
+        std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| {
+            if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) {
+                not_running()
+            } else {
+                format!("couldn't connect to the site's browser: {e}")
+            }
+        })?
     };
     let _ = stream.set_read_timeout(Some(wait));
     stream.write_all(format!("{cmd}\n").as_bytes()).map_err(|e| format!("the node's browser didn't take it: {e}"))?;
@@ -3304,9 +3316,10 @@ pub(crate) fn session_cookies() -> Result<Vec<String>, String> {
         let tx = tx.clone();
         std::thread::spawn(move || {
             let read = match send_at(&door, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), ASK_WAIT) {
-                // A browser's daemon whose browser never started, or went (a cancelled ask can leave one, core #643),
-                // holds no session to keep out: it is passed over, where it used to fail every answer.
-                Err(e) if e == NOT_LAUNCHED => Ok(Vec::new()),
+                // A browser's daemon whose browser never started, or exited between `answers()` and `send_at()`
+                // (a cancelled ask or idle exit can leave or close one, core #643), holds no session to keep out:
+                // it is passed over, where it used to fail every answer.
+                Err(e) if e == NOT_LAUNCHED || e == NOT_RUNNING => Ok(Vec::new()),
                 read => read.and_then(|data| {
                     let ws = data.get("cdpUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("ws")).ok_or_else(|| "no DevTools address".to_string())?.to_string();
                     // A daemon whose browser is gone (it crashed or was killed, and its daemon lived on) gives a
@@ -3337,6 +3350,9 @@ pub(crate) fn session_cookies() -> Result<Vec<String>, String> {
 
 /// What a browser's daemon says when it has no browser (`unbrowse-browser`'s `native/actions.rs`).
 const NOT_LAUNCHED: &str = "Browser not launched";
+
+/// What `send_at` says when a site's browser socket is gone or refuses connections.
+const NOT_RUNNING: &str = "open the login page first: the site's browser isn't running";
 
 /// Whether the browser at the DevTools address `ws` is gone: the address is this machine's own and refuses a
 /// connection, so no browser listens there. Anything less certain (another host, no answer in time, a connection
@@ -4124,6 +4140,29 @@ mod tests {
         assert_eq!(read, Ok(Vec::new()), "a browser that is gone holds no session, and the answer goes out");
         assert!(unread.unwrap_err().contains("can't keep it out of this answer"), "a live browser that can't be read still fails closed");
         assert!(!gone_at("ws://10.0.0.1:1/x") && !gone_at("not a url"), "only this machine's own address is judged");
+    }
+
+    /// A site browser daemon that answers the `answers()` probe and exits immediately before `send_at()` connects
+    /// (idle shutdown or close race) holds no session and must not fail unrelated replies.
+    #[cfg(unix)]
+    #[test]
+    fn a_site_browser_that_exits_before_its_door_is_asked_fails_no_answer() {
+        let home = short_home("exiting");
+        std::fs::create_dir_all(sockets()).unwrap();
+        let sock = door("exiting.example");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let sock_clone = sock.clone();
+        let t = std::thread::spawn(move || {
+            // Accept the single `answers()` connect probe and immediately shut down the listener.
+            if let Ok((_s, _)) = l.accept() {
+                drop(l);
+                let _ = std::fs::remove_file(&sock_clone);
+            }
+        });
+        let read = session_cookies();
+        let _ = t.join();
+        let _ = std::fs::remove_dir_all(home);
+        assert_eq!(read, Ok(Vec::new()), "a daemon that closed before send_at holds no session");
     }
 
     /// A close that failed on a browser still running changes nothing the node holds of it; a browser that isn't there

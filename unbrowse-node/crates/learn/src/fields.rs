@@ -82,11 +82,30 @@ pub fn paths(answer: &Value) -> Vec<Field> {
     out
 }
 
+/// If object key `held` contains `.` and its dot-separated segments match a leading prefix of
+/// `Step::Key` elements in `path`, return the remaining tail of `path`.
+fn dotted_key_tail<'a>(held: &str, path: &'a [Step]) -> Option<&'a [Step]> {
+    if !held.contains('.') {
+        return None;
+    }
+    let mut rest = path;
+    for seg in held.split('.') {
+        match rest.split_first() {
+            Some((Step::Key(k), tail)) if k == seg => rest = tail,
+            _ => return None,
+        }
+    }
+    Some(rest)
+}
+
 /// Whether some value at `steps` (each list's first `RECORDS_READ` records) is a text no longer than `LONG_TEXT`.
 fn any_short_at(v: &Value, steps: &[Step]) -> bool {
     match steps.split_first() {
         None => v.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= LONG_TEXT),
-        Some((Step::Key(k), rest)) => v.get(k).is_some_and(|x| any_short_at(x, rest)),
+        Some((Step::Key(k), rest)) => v.get(k).is_some_and(|x| any_short_at(x, rest))
+            || v.as_object().is_some_and(|m| {
+                m.iter().any(|(held, x)| dotted_key_tail(held, steps).is_some_and(|tail| any_short_at(x, tail)))
+            }),
         Some((Step::Each, rest)) => match v {
             Value::Array(items) => items.iter().take(RECORDS_READ).any(|x| any_short_at(x, rest)),
             Value::Object(map) => map.values().take(RECORDS_READ).any(|x| any_short_at(x, rest)),
@@ -1087,7 +1106,10 @@ pub fn frame_without_records(answer: &Value, fields: &[String]) -> bool {
             None => true,
             // A field named with its arguments left out (`search()`) is every key of that name, as `Tree::keep` reads it.
             Some((Step::Key(k), rest)) if k.ends_with("()") => v.as_object().is_some_and(|m| m.iter().any(|(held, x)| field_key(held) == *k && there(x, rest))),
-            Some((Step::Key(k), rest)) => v.get(k).is_some_and(|x| there(x, rest)),
+            Some((Step::Key(k), rest)) => v.get(k).is_some_and(|x| there(x, rest))
+                || v.as_object().is_some_and(|m| {
+                    m.iter().any(|(held, x)| dotted_key_tail(held, path).is_some_and(|tail| there(x, tail)))
+                }),
             Some((Step::Each, rest)) => match v {
                 Value::Array(items) => items.is_empty() || items.iter().any(|x| there(x, rest)),
                 Value::Object(members) => members.is_empty() || members.values().any(|x| there(x, rest)),
@@ -1128,6 +1150,20 @@ impl Tree {
         }
     }
 
+    /// If `held` contains `.` and walking its dot-separated segments from `self` matches a descendant
+    /// subtree, return that subtree so dotted object keys (e.g. `homepage.page.data.json`) round-trip
+    /// when a caller copies paths verbatim from `fields.more`.
+    fn dotted_subtree(&self, held: &str) -> Option<&Tree> {
+        if !held.contains('.') {
+            return None;
+        }
+        let mut cur = self;
+        for seg in held.split('.') {
+            cur = cur.keys.iter().find(|(n, _)| n == seg).map(|(_, t)| t)?;
+        }
+        Some(cur)
+    }
+
     fn keep(&self, v: &Value) -> Option<Value> {
         if self.whole {
             return Some(v.clone());
@@ -1152,6 +1188,15 @@ impl Tree {
                         }
                     } else if let Some(x) = map.get(k).and_then(|x| t.keep(x)) {
                         out.insert(k.clone(), x);
+                    }
+                }
+                for (held, x) in map {
+                    if !out.contains_key(held) {
+                        if let Some(sub) = self.dotted_subtree(held) {
+                            if let Some(kept) = sub.keep(x) {
+                                out.insert(held.clone(), kept);
+                            }
+                        }
                     }
                 }
                 (!out.is_empty()).then_some(Value::Object(out))
@@ -1786,6 +1831,45 @@ mod tests {
         assert!(!chosen.iter().any(|p| p.contains("32f73a0b5eb00a55")), "no request's id in a path: {chosen:?}");
         let later = project(&state("9c1d4e77aa015b02", "Osaka"), &chosen);
         assert!(later.to_string().contains("Hotel Osaka 3"), "{later}");
+    }
+
+    /// An object key that contains dots (like a CMS component file path `homepage.page.data.json` in Next.js state)
+    /// must round-trip when a caller copies its path from `fields.more` back into `fields`.
+    #[test]
+    fn dotted_object_keys_project_and_report_presence() {
+        let key = "master/com/data/pages/promo/homepage.page.data.json";
+        let answer = serde_json::json!({
+            "props": {
+                "pageProps": {
+                    "fontMap": [{ "path": "/a.woff2" }],
+                    "inputData": {
+                        "components": {
+                            (key): {
+                                "hero": { "title": "Protect your devices" },
+                                "cards": [
+                                    { "title": "Home Security", "url": "https://site.example/home" },
+                                    { "title": "Business", "url": "https://site.example/biz" }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let all = paths(&answer);
+        let hero_path = format!("props.pageProps.inputData.components.{key}.hero.title");
+        let card_path = format!("props.pageProps.inputData.components.{key}.cards[].title");
+        let comp_path = format!("props.pageProps.inputData.components.{key}");
+        assert!(all.iter().any(|f| f.path == hero_path), "{all:?}");
+        assert!(all.iter().any(|f| f.path == card_path), "{all:?}");
+
+        let proj_whole = project(&answer, std::slice::from_ref(&comp_path));
+        assert_eq!(proj_whole["props"]["pageProps"]["inputData"]["components"][key]["hero"]["title"], "Protect your devices", "{proj_whole}");
+
+        let proj_leaf = project(&answer, &[hero_path.clone(), card_path.clone()]);
+        assert_eq!(proj_leaf["props"]["pageProps"]["inputData"]["components"][key]["hero"]["title"], "Protect your devices", "{proj_leaf}");
+        assert_eq!(proj_leaf["props"]["pageProps"]["inputData"]["components"][key]["cards"][0]["title"], "Home Security", "{proj_leaf}");
+        assert!(!frame_without_records(&answer, std::slice::from_ref(&card_path)));
     }
 
     /// A record is the outermost thing that repeats, and what its parts hold is the record's: a flight whose fields

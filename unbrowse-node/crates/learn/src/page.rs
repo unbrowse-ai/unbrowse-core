@@ -131,8 +131,25 @@ fn read_once(body: &str, base: &url::Url) -> Value {
             continue;
         }
         // What the link says, never what styles or scripts it: a card drawn as a component carries its stylesheet
-        // inside the anchor, and that is no part of its name.
-        let label = squash(&a.descendants().filter(|n| !skipped.contains(&n.id())).filter_map(|n| n.value().as_text().map(|t| t.to_string())).collect::<Vec<_>>().join(" "));
+        // inside the anchor, and that is no part of its name. When the anchor holds only an icon or image (no visible
+        // text node), fall back to its accessible label (`aria-label`, `title`, or a descendant `<img alt>`).
+        let mut label = squash(&a.descendants().filter(|n| !skipped.contains(&n.id())).filter_map(|n| n.value().as_text().map(|t| t.to_string())).collect::<Vec<_>>().join(" "));
+        if label.is_empty() {
+            label = a
+                .value()
+                .attr("aria-label")
+                .or_else(|| a.value().attr("title"))
+                .map(squash)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    a.descendants()
+                        .filter(|n| !skipped.contains(&n.id()))
+                        .filter_map(|n| n.value().as_element().filter(|e| e.name() == "img").and_then(|e| e.attr("alt")))
+                        .map(squash)
+                        .find(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
+        }
         let Some(href) = a.value().attr("href").and_then(|h| base.join(h).ok()) else { continue };
         if label.is_empty() || !matches!(href.scheme(), "http" | "https") || !seen.insert(href.as_str().to_owned()) {
             continue;
@@ -147,9 +164,9 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     json!({ "title": title, "state": state, "text": text, "links": links })
 }
 
-/// What frames a page rather than says it: its scripts and styles, and the navigation, header, footer and asides
-/// every page of the site repeats.
-const CHROME: &str = "script, style, noscript, template, svg, nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo]";
+/// What frames a page rather than says it: its scripts and styles, the navigation, header, footer and asides
+/// every page of the site repeats, and elements marked hidden or closed dialogs not shown on the page.
+const CHROME: &str = "script, style, noscript, template, svg, nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo], [hidden], [aria-hidden=true], dialog:not([open])";
 
 /// The page's controls: what a reader works rather than reads (a form's fields, their labels, its buttons).
 const CONTROLS: &str = "label, option, select, button, textarea, input";
@@ -1089,6 +1106,52 @@ mod tests {
         let text = read["links"][0]["text"].as_str().unwrap();
         assert!(text.contains("Wool scarf, hand knitted") && text.contains("$12.00"), "{text}");
         assert!(!text.contains("box-sizing") && !text.contains("color:red"), "{text}");
+    }
+
+    #[test]
+    fn hidden_elements_and_closed_dialogs_are_not_page_content() {
+        let base: url::Url = "https://app.example/".parse().unwrap();
+        let html = r#"<html><body>
+            <div hidden><p>Hidden fallback text</p><a href="/hidden-link">Hidden link</a></div>
+            <div aria-hidden="true"><p>Screen-reader hidden overlay</p><a href="/aria-hidden">Overlay link</a></div>
+            <dialog><p>Log in or sign up modal</p><a href="/auth/login">Continue with Google</a></dialog>
+            <dialog open><p>Open notice</p></dialog>
+            <main><h1>Visible headline</h1><a href="/article/1">Visible article</a></main>
+        </body></html>"#;
+        let out = read(html, &base);
+        let text = out["text"].as_str().unwrap();
+        let links = out["links"].as_array().unwrap();
+        assert!(text.contains("Visible headline"), "{text}");
+        assert!(!text.contains("Hidden fallback text"), "hidden text leaked: {text}");
+        assert!(!text.contains("Screen-reader hidden overlay"), "aria-hidden text leaked: {text}");
+        assert!(!text.contains("Log in or sign up modal"), "closed dialog text leaked: {text}");
+        assert!(links.iter().any(|l| l["url"] == "https://app.example/article/1"), "{links:?}");
+        assert!(!links.iter().any(|l| l["url"] == "https://app.example/hidden-link"), "{links:?}");
+        assert!(!links.iter().any(|l| l["url"] == "https://app.example/aria-hidden"), "{links:?}");
+        assert!(!links.iter().any(|l| l["url"] == "https://app.example/auth/login"), "{links:?}");
+    }
+
+    #[test]
+    fn icon_and_image_only_links_use_accessible_labels() {
+        let base: url::Url = "https://cards.example/".parse().unwrap();
+        let html = r#"<html><body><main>
+            <a aria-label="Try Tool A" href="/trial-a"><svg><path d="M0 0"/></svg></a>
+            <a title="Read Report B" href="/report-b"><svg><path d="M0 0"/></svg></a>
+            <a href="/product-c"><img src="/c.png" alt="Explore Product C"/></a>
+            <a aria-label="Ignored aria" href="/visible-d">Visible Text D</a>
+            <a href="/empty-e"><svg></svg></a>
+        </main></body></html>"#;
+        let out = read(html, &base);
+        let links = out["links"].as_array().unwrap();
+        assert_eq!(
+            links,
+            &vec![
+                json!({ "text": "Try Tool A", "url": "https://cards.example/trial-a" }),
+                json!({ "text": "Read Report B", "url": "https://cards.example/report-b" }),
+                json!({ "text": "Explore Product C", "url": "https://cards.example/product-c" }),
+                json!({ "text": "Visible Text D", "url": "https://cards.example/visible-d" }),
+            ]
+        );
     }
 
 }

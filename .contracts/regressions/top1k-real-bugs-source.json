@@ -1,0 +1,24 @@
+{
+  "claim": "Source unit tests pass for dotted field projection, hidden/closed dialog exclusion, agent-browser AutomationControlled default, and warm-wave --jobs cap",
+  "test": [
+    "sh",
+    "-c",
+    "python3 -m unittest test-banks/gate/test_run_gate.py -k test_warm_wave_honors_jobs_limit && cargo test --locked --manifest-path unbrowse-node/Cargo.toml -p unbrowse-learn dotted_object_keys_project_and_report_presence && cargo test --locked --manifest-path unbrowse-node/Cargo.toml -p unbrowse-learn hidden_elements_and_closed_dialogs_are_not_page_content && cargo test --locked --manifest-path unbrowse-browser/cli/Cargo.toml build_chrome_args_disables_automation_controlled_and_merges_user_blink_features"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/fields.rs",
+    "unbrowse-node/crates/learn/src/page.rs",
+    "unbrowse-browser/cli/src/native/cdp/chrome.rs",
+    "test-banks/gate/run_gate.py"
+  ],
+  "role": "source",
+  "against": "c5b4ef67",
+  "verifier_inputs": [
+    "test-banks/gate/test_run_gate.py"
+  ],
+  "qualified": {
+    "at": "2026-11-28T14:58:56.341134+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

@@ -4244,6 +4244,30 @@ fn few_heaps() {
     }
 }
 
+/// Raises the soft open-file limit when the OS starts the node with a low default (macOS defaults to 256, which
+/// concurrent HTTP/CDP connections exhaust with `EMFILE` / `Too many open files`). Called once at startup before any
+/// threads spawn; never lowers a higher limit or exceeds `rlim_max`.
+fn raise_nofile() {
+    #[cfg(unix)]
+    {
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `lim` is a valid `rlimit` struct; called single-threaded at process startup.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
+            for want in [16_384 as libc::rlim_t, 10_240, 4_096] {
+                let target = if lim.rlim_max == libc::RLIM_INFINITY { want } else { want.min(lim.rlim_max) };
+                if lim.rlim_cur >= target {
+                    break;
+                }
+                let next = libc::rlimit { rlim_cur: target, rlim_max: lim.rlim_max };
+                // SAFETY: `next` comes from `getrlimit` with `rlim_cur <= rlim_max`.
+                if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) } == 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Whether the agent skill and the commands still have to be put in place: the terms are accepted (the owner's yes to
 /// Unbrowse running on this computer), and the skill this build carries isn't the one last installed here.
 fn install_due() -> bool {
@@ -4287,6 +4311,7 @@ fn main() {
     #[cfg(feature = "antithesis")]
     antithesis_sdk::antithesis_init();
     few_heaps();
+    raise_nofile();
     let args: Vec<String> = std::env::args().collect();
     // `--from <tag>` alone runs the node, as no words do (`unbrowse start --from <tag>`): it is a start, not a command.
     let start = start_words(&args[1..]);
