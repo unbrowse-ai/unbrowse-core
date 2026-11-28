@@ -276,7 +276,8 @@ class BenchContractsTests(unittest.TestCase):
             argv = bench_contracts.run_gate.claude_cmd(ns, "hi", "sys", "sonnet", mcp=bench_contracts.run_gate.EXISTING_MCP)
             self.assertNotIn("--strict-mcp-config", argv)
             self.assertIn("--allowedTools", argv)
-            self.assertIn("mcp__unbrowse", argv)
+            self.assertIn("mcp__unbrowse,mcp__plugin_unbrowse_unbrowse", argv)
+            self.assertTrue(bench_contracts.run_gate.is_unbrowse_tool("mcp__plugin_unbrowse_unbrowse__unbrowse_logins"))
 
 
 if __name__ == "__main__":
