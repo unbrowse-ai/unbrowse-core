@@ -9,11 +9,23 @@ use super::*;
 /// The browser made ready for `need` as `how` allows (`browsers::ensure`), else the failure saying what it lacks.
 pub(super) async fn ready(node: &Arc<Node>, need: crate::browsers::Need, how: crate::browsers::Use) -> Result<(), Fail> {
     // A public peer never opens a browser, for anyone (`gateway.calls-only`): what needs one needs the caller's own node.
-    if crate::remote::public_home() || crate::remote::arrived_public() {
+    if calls_only() {
         return Err((StatusCode::FORBIDDEN, crate::remote::NEEDS_OWN_NODE.into()));
     }
     let n = node.clone();
     tokio::task::spawn_blocking(move || crate::browsers::ensure(&n, need, how)).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(browser_missing)
+}
+
+/// Whether this ask is answered by a public peer, which only calls routes and never opens a browser.
+fn calls_only() -> bool {
+    crate::remote::public_home() || crate::remote::arrived_public()
+}
+
+/// Whether the caller of this ask can be sent to the node's browser for `need`: never on a public peer, and only as
+/// the ask's `browser` and the node's own browser allow (`browsers::may_have`). What `ready` would refuse, this says
+/// no to, so a reply never points a caller at a browser it can't have. Nothing is fetched or opened.
+pub(super) fn can_browse(need: crate::browsers::Need, how: crate::browsers::Use) -> bool {
+    !calls_only() && crate::browsers::may_have(need, how)
 }
 
 /// The page as actions, not text: each interactive element the browser's own snapshot names, with its stable ref, role,

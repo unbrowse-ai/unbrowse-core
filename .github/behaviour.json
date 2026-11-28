@@ -15,7 +15,7 @@
   "api::tests::a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there",
   "api::tests::a_route_that_needs_a_value_the_ask_lacks_gives_way_to_the_page",
   "api::tests::a_route_just_learned_answers_to_the_same_checks_as_a_stored_one",
-  "api::tests::a_route_that_disappears_after_learning_is_reported_through_the_goal",
+  "api::tests::a_lost_route_is_never_sent_to_the_browser_for_a_caller_that_cannot_browse",
   "api::tests::a_read_that_errors_goes_on_wherever_it_stood_in_the_order",
   "api::tests::each_search_gets_its_own_listings_not_an_empty_strip_beside_them",
   "api::tests::every_reply_carries_its_ask_id",
