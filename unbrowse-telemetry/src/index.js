@@ -12,7 +12,7 @@
 
 import { checkBatch, isVersion, MAX_BODY_BYTES } from "./schema.js";
 import * as report from "./report.js";
-import { bindings, namedQueries } from "./sql.js";
+import { bindings, clocked, namedQueries } from "./sql.js";
 
 // Each event field and the column it is kept in: `from` is a word SQL keeps for itself, so its column is from_tag.
 const COLUMNS = { event: "event", version: "version", os: "os", install_id: "install_id", tool: "tool", outcome: "outcome", duration_ms: "duration_ms", error_class: "error_class", from: "from_tag" };
@@ -71,7 +71,7 @@ export async function handle(request, env, now = Date.now(), fetcher = (url, ini
   if (pathname === "/healthz") return answer(200, { status: "ok" });
   if (pathname === "/v1/reports") return relay(request, env, now, fetcher);
   if (pathname === "/v1/ours") return oursList(request, env, now);
-  if (pathname.startsWith("/v1/stats/")) return stats(request, env, pathname.slice("/v1/stats/".length), new URL(request.url).searchParams);
+  if (pathname.startsWith("/v1/stats/")) return stats(request, env, pathname.slice("/v1/stats/".length), new URL(request.url).searchParams, now);
   if (pathname !== "/v1/events") return answer(404, { error: "not found" });
   if (request.method !== "POST") return answer(405, { error: "POST a batch of events" });
   if (!isJson(request)) return answer(415, { error: "send JSON" });
@@ -332,7 +332,7 @@ function same(a, b) {
   return diff === 0;
 }
 
-async function stats(request, env, name, search = new URLSearchParams()) {
+async function stats(request, env, name, search, now) {
   if (!admin(request, env)) return answer(404, { error: "not found" });
   if (request.method !== "GET") return answer(405, { error: "GET a named question" });
   const queries = namedQueries(env.QUERIES || "");
@@ -341,7 +341,7 @@ async function stats(request, env, name, search = new URLSearchParams()) {
   const bound = bindings(name, search);
   if (bound.error) return answer(400, { error: bound.error });
   try {
-    const { results } = await env.TELEMETRY_DB.prepare(queries[name]).bind(...bound.values).all();
+    const { results } = await env.TELEMETRY_DB.prepare(queries[name]).bind(...clocked(queries[name], now, bound.values)).all();
     return answer(200, { name, rows: results });
   } catch {
     return answer(503, { error: "the store didn't answer" });

@@ -1,6 +1,9 @@
 -- Aggregate questions the events answer. Each `-- name:` line names one; the worker answers only these, at
 --   GET https://telemetry.unbrowse.ai/v1/stats/<name>   with   Authorization: Bearer <ADMIN_TOKEN>
 -- (`node stats.mjs <name>` in this folder does that). GET /v1/stats/ lists the names.
+-- A question that reads the time starts `WITH clock AS (SELECT CAST(? AS INTEGER) AS now)`: the worker binds the Unix
+-- second it is asked at as that question's first value (src/sql.js `clocked`), so every question answers by the
+-- worker's clock, never SQLite's own, and a test can pin it.
 -- Every question reads the view `labelled` in schema.sql, which says of each event whether it is a person's ('real') or
 -- ours, per event: all of an install that is ours (the release train's gate, the admin's install list at /v1/ours, an
 -- internal source tag), and otherwise the events whose own version is ours (the admin's version list, source builds,
@@ -18,29 +21,32 @@ GROUP BY day ORDER BY day DESC LIMIT 30;
 
 -- name: calls
 -- Tool calls a day, by tool and outcome, for the last 30 days.
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now)
 SELECT date(received_hour, 'unixepoch') AS day, tool, outcome, COUNT(*) AS calls
 FROM labelled
 WHERE event = 'tool_call' AND who = 'real'
-  AND received_hour >= CAST(strftime('%s', 'now', '-30 days', 'start of day') AS INTEGER)
+  AND received_hour >= CAST(strftime('%s', (SELECT now FROM clock), 'unixepoch', '-30 days', 'start of day') AS INTEGER)
 GROUP BY day, tool, outcome ORDER BY day DESC, calls DESC;
 
 -- name: breaks
 -- What breaks: failed and refused calls in the last week, by tool and class.
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now)
 SELECT tool, outcome, error_class, COUNT(*) AS calls
 FROM labelled
 WHERE event = 'tool_call' AND outcome != 'ok' AND who = 'real'
-  AND received_hour >= strftime('%s', 'now', '-7 days')
+  AND received_hour >= strftime('%s', (SELECT now FROM clock), 'unixepoch', '-7 days')
 GROUP BY tool, outcome, error_class ORDER BY calls DESC;
 
 -- name: times
 -- Typical and slow call times, by tool, in the last week (the median and the 95th percentile by rank).
-WITH c AS (
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now),
+c AS (
   SELECT tool, duration_ms,
          ROW_NUMBER() OVER (PARTITION BY tool ORDER BY duration_ms) AS n,
          COUNT(*) OVER (PARTITION BY tool) AS total
   FROM labelled
   WHERE event = 'tool_call' AND duration_ms IS NOT NULL AND who = 'real'
-    AND received_hour >= strftime('%s', 'now', '-7 days')
+    AND received_hour >= strftime('%s', (SELECT now FROM clock), 'unixepoch', '-7 days')
 )
 SELECT tool, total,
        MIN(CASE WHEN n >= total * 0.5 THEN duration_ms END) AS p50_ms,
@@ -49,14 +55,16 @@ FROM c GROUP BY tool, total ORDER BY total DESC;
 
 -- name: versions
 -- Versions and systems in use in the last week, by install.
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now)
 SELECT version, os, COUNT(DISTINCT install_id) AS installs
-FROM labelled WHERE received_hour >= strftime('%s', 'now', '-7 days') AND who = 'real'
+FROM labelled WHERE received_hour >= strftime('%s', (SELECT now FROM clock), 'unixepoch', '-7 days') AND who = 'real'
 GROUP BY version, os ORDER BY installs DESC;
 
 -- name: gate
 -- The release train's own events this hour: how a gate sees that what it sent was kept.
-SELECT COUNT(*) AS events FROM events
-WHERE install_id = 'ffffffffffffffffffffffffffffffff' AND received_hour >= strftime('%s', 'now', '-1 hour');
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now)
+SELECT COUNT(*) AS events FROM labelled
+WHERE install_id = 'ffffffffffffffffffffffffffffffff' AND received_hour >= strftime('%s', (SELECT now FROM clock), 'unixepoch', '-1 hour');
 
 -- name: funnel
 -- The node's half of the funnel, by the week an install was first seen (weeks start Monday, UTC): how many installs
@@ -85,7 +93,8 @@ FROM firsts GROUP BY week ORDER BY week DESC LIMIT 12;
 -- name: funnel_by_from
 -- The funnel question, split by where each install came from: its source tag (`from`, sent on node_start), or
 -- 'direct' for an install that never sent one. An install's tag is the first one it sent (a node keeps one tag).
-WITH firsts AS (
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now),
+firsts AS (
   SELECT install_id,
          MIN(received_hour) AS first_hour,
          MIN(CASE WHEN event = 'tool_call' THEN received_hour END) AS called_hour,
@@ -93,44 +102,41 @@ WITH firsts AS (
                    AND tool IN ('unbrowse_do', 'unbrowse_call', '/v1/do', '/v1/routes/{id}/call', '/v1/remote/call/{id}')
                   THEN received_hour END) AS good_hour,
          MAX(received_hour) AS last_hour,
-         MIN(CASE WHEN from_tag IS NOT NULL THEN printf('%012d|%s', received_hour, from_tag) END) AS first_from
+         MIN(install_from) AS tag
   FROM labelled WHERE who = 'real'
   GROUP BY install_id
 )
 SELECT date(first_hour - ((first_hour / 86400 + 3) % 7) * 86400, 'unixepoch') AS week,
-       COALESCE(substr(first_from, 14), 'direct') AS from_tag,
+       COALESCE(tag, 'direct') AS from_tag,
        COUNT(*) AS installs,
        SUM(called_hour IS NOT NULL) AS called,
        SUM(good_hour IS NOT NULL) AS good_call,
        SUM(good_hour IS NOT NULL AND good_hour - first_hour <= 7 * 86400) AS good_call_7d,
        SUM(last_hour - first_hour >= 7 * 86400) AS back_after_7d
 FROM firsts
-WHERE first_hour >= CAST(strftime('%s', 'now', '-84 days', 'start of day', '-6 days', 'weekday 1') AS INTEGER)
-GROUP BY week, from_tag ORDER BY week DESC, installs DESC;
+WHERE first_hour >= CAST(strftime('%s', (SELECT now FROM clock), 'unixepoch', '-84 days', 'start of day', '-6 days', 'weekday 1') AS INTEGER)
+GROUP BY week, COALESCE(tag, 'direct') ORDER BY week DESC, installs DESC;
 
 -- name: arms
 -- The hero test judged on the first good call: for each arm, the installs whose source tag ends in -<arm> (one
 -- letter, as the site's arms are: `hn-e` is source hn, arm e), and how many got a first good call within 7 days of
 -- being first seen. `settled` counts only installs first seen 7 days ago or more, whose 7 days are over: judge on those.
-WITH firsts AS (
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now),
+firsts AS (
   SELECT install_id,
          MIN(received_hour) AS first_hour,
          MIN(CASE WHEN event = 'tool_call' AND outcome = 'ok'
                    AND tool IN ('unbrowse_do', 'unbrowse_call', '/v1/do', '/v1/routes/{id}/call', '/v1/remote/call/{id}')
                   THEN received_hour END) AS good_hour,
-         MIN(CASE WHEN from_tag IS NOT NULL THEN printf('%012d|%s', received_hour, from_tag) END) AS first_from
+         MIN(install_arm) AS arm
   FROM labelled WHERE who = 'real'
   GROUP BY install_id
 ),
-tagged AS (
-  SELECT substr(first_from, 14) AS tag, first_hour, good_hour FROM firsts WHERE first_from IS NOT NULL
-),
 armed AS (
-  SELECT substr(tag, -1) AS arm, first_hour,
+  SELECT arm, first_hour,
          good_hour IS NOT NULL AND good_hour - first_hour <= 7 * 86400 AS good_7d,
-         first_hour <= CAST(strftime('%s', 'now', '-7 days') AS INTEGER) AS settled
-  FROM tagged
-  WHERE length(tag) >= 3 AND substr(tag, -2, 1) = '-' AND substr(tag, -1) BETWEEN 'a' AND 'z'
+         first_hour <= CAST(strftime('%s', (SELECT now FROM clock), 'unixepoch', '-7 days') AS INTEGER) AS settled
+  FROM firsts WHERE arm IS NOT NULL
 )
 SELECT arm,
        COUNT(*) AS installs,
@@ -143,9 +149,10 @@ FROM armed GROUP BY arm ORDER BY arm;
 -- What the other questions leave out, in the last 30 days: our own events, by the reason each is ours (src: the view
 -- `labelled` in schema.sql), with the installs that sent them and their calls. Real or ours is per event, so an install
 -- that ran a test build and a release is counted under the test build for those events only.
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now)
 SELECT why, COUNT(DISTINCT install_id) AS installs, SUM(event = 'tool_call') AS calls
 FROM labelled
-WHERE who = 'ours' AND received_hour >= strftime('%s', 'now', '-30 days')
+WHERE who = 'ours' AND received_hour >= strftime('%s', (SELECT now FROM clock), 'unixepoch', '-30 days')
 GROUP BY why ORDER BY installs DESC, why;
 
 -- The questions below label every row `who`: 'real' for a person's events, 'ours' for our own testing (the view
@@ -156,14 +163,15 @@ GROUP BY why ORDER BY installs DESC, why;
 -- name: days
 -- Each day, real and ours: installs active, installs first seen, installs that called a tool, installs whose first good
 -- call was that day, tool calls, and the calls that answered ok.
-WITH f AS (
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now),
+f AS (
   SELECT install_id, who, MIN(received_hour) AS first_hour,
          MIN(CASE WHEN event = 'tool_call' AND outcome = 'ok' AND tool IN ('unbrowse_do', 'unbrowse_call', '/v1/do', '/v1/routes/{id}/call', '/v1/remote/call/{id}') THEN received_hour END) AS good_hour
   FROM labelled GROUP BY install_id, who
 ),
 e AS (
   SELECT install_id, event, outcome, received_hour / 86400 * 86400 AS d, who
-  FROM labelled WHERE received_hour >= CAST(strftime('%s', 'now', '-189 days', 'start of day') AS INTEGER)
+  FROM labelled WHERE received_hour >= CAST(strftime('%s', (SELECT now FROM clock), 'unixepoch', '-189 days', 'start of day') AS INTEGER)
 )
 SELECT date(e.d, 'unixepoch') AS day, e.who,
        COUNT(DISTINCT e.install_id) AS active,
@@ -177,14 +185,15 @@ GROUP BY e.d, e.who ORDER BY e.d DESC, e.who;
 
 -- name: weeks
 -- The same by week: an install active on three days of a week is one active install that week.
-WITH f AS (
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now),
+f AS (
   SELECT install_id, who, MIN(received_hour) AS first_hour,
          MIN(CASE WHEN event = 'tool_call' AND outcome = 'ok' AND tool IN ('unbrowse_do', 'unbrowse_call', '/v1/do', '/v1/routes/{id}/call', '/v1/remote/call/{id}') THEN received_hour END) AS good_hour
   FROM labelled GROUP BY install_id, who
 ),
 e AS (
   SELECT install_id, event, outcome, (received_hour / 86400 - (received_hour / 86400 + 3) % 7) * 86400 AS w, who
-  FROM labelled WHERE received_hour >= CAST(strftime('%s', 'now', '-189 days', 'start of day', '-6 days', 'weekday 1') AS INTEGER)
+  FROM labelled WHERE received_hour >= CAST(strftime('%s', (SELECT now FROM clock), 'unixepoch', '-189 days', 'start of day', '-6 days', 'weekday 1') AS INTEGER)
 )
 SELECT date(e.w, 'unixepoch') AS week, e.who,
        COUNT(DISTINCT e.install_id) AS active,
@@ -201,7 +210,8 @@ GROUP BY e.w, e.who ORDER BY e.w DESC, e.who;
 -- and called a tool again in the 1st, 2nd and 4th week after that week: again means a call in that week by an install
 -- that had called one before it, so a first call ever is never a return. `weeks_old` is how many whole weeks have
 -- passed since the cohort's week began: week N after it is over once weeks_old is N + 1 or more.
-WITH f AS (
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now),
+f AS (
   SELECT install_id, who, MIN(received_hour) AS first_hour,
          MIN(CASE WHEN event = 'tool_call' THEN received_hour END) AS call_hour,
          MIN(CASE WHEN event = 'tool_call' AND outcome = 'ok' AND tool IN ('unbrowse_do', 'unbrowse_call', '/v1/do', '/v1/routes/{id}/call', '/v1/remote/call/{id}') THEN received_hour END) AS good_hour
@@ -218,21 +228,22 @@ b AS (
          MAX(e.event = 'tool_call' AND e.received_hour >= c.w + 2 * 604800 AND e.received_hour < c.w + 3 * 604800 AND c.call_hour < c.w + 2 * 604800) AS w2,
          MAX(e.event = 'tool_call' AND e.received_hour >= c.w + 4 * 604800 AND e.received_hour < c.w + 5 * 604800 AND c.call_hour < c.w + 4 * 604800) AS w4
   FROM c JOIN labelled e ON e.install_id = c.install_id AND e.who = c.who
-  WHERE c.w >= CAST(strftime('%s', 'now', '-189 days', 'start of day', '-6 days', 'weekday 1') AS INTEGER)
+  WHERE c.w >= CAST(strftime('%s', (SELECT now FROM clock), 'unixepoch', '-189 days', 'start of day', '-6 days', 'weekday 1') AS INTEGER)
   GROUP BY c.install_id, c.who
 )
 SELECT date(w, 'unixepoch') AS week, who, COUNT(*) AS installs, SUM(called) AS called,
        SUM(good_hour IS NOT NULL AND good_hour - first_hour <= 7 * 86400) AS good_call_7d,
        SUM(w1) AS week_1, SUM(w2) AS week_2, SUM(w4) AS week_4,
-       (CAST(strftime('%s', 'now') AS INTEGER) - w) / 604800 AS weeks_old
+       ((SELECT now FROM clock) - w) / 604800 AS weeks_old
 FROM b GROUP BY w, who ORDER BY w DESC, who;
 
 -- name: releases
 -- Release against release, over the last 189 days: per version, real and ours, the hour it was first seen, installs
 -- that ran it, tool calls, the ones that answered ok, and the median and 95th percentile call time (by rank).
-WITH e AS (
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now),
+e AS (
   SELECT version, install_id, event, outcome, duration_ms, received_hour, who
-  FROM labelled WHERE received_hour >= CAST(strftime('%s', 'now', '-189 days') AS INTEGER)
+  FROM labelled WHERE received_hour >= CAST(strftime('%s', (SELECT now FROM clock), 'unixepoch', '-189 days') AS INTEGER)
 ),
 t AS (
   SELECT version, who, duration_ms,
@@ -256,42 +267,44 @@ GROUP BY e.version, e.who ORDER BY first_hour DESC, e.who;
 -- What broke in each version over the last 189 days: calls that did not answer ok, by class (the outcome when a call
 -- carried no class), real and ours. Grouped by the expression itself: `GROUP BY error_class` would name the column,
 -- and every call with no class would share one row whatever its outcome.
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now)
 SELECT version, who, COALESCE(error_class, outcome) AS error_class, COUNT(*) AS calls
 FROM labelled
-WHERE event = 'tool_call' AND outcome != 'ok' AND received_hour >= CAST(strftime('%s', 'now', '-189 days') AS INTEGER)
+WHERE event = 'tool_call' AND outcome != 'ok' AND received_hour >= CAST(strftime('%s', (SELECT now FROM clock), 'unixepoch', '-189 days') AS INTEGER)
 GROUP BY version, who, COALESCE(error_class, outcome) ORDER BY version, who, calls DESC;
 
 -- name: tool_weeks
 -- Each tool by week: its calls and the ones that answered ok, real and ours.
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now)
 SELECT date((received_hour / 86400 - (received_hour / 86400 + 3) % 7) * 86400, 'unixepoch') AS week, who, tool, COUNT(*) AS calls, SUM(outcome = 'ok') AS ok_calls
 FROM labelled
-WHERE event = 'tool_call' AND received_hour >= CAST(strftime('%s', 'now', '-189 days', 'start of day', '-6 days', 'weekday 1') AS INTEGER)
+WHERE event = 'tool_call' AND received_hour >= CAST(strftime('%s', (SELECT now FROM clock), 'unixepoch', '-189 days', 'start of day', '-6 days', 'weekday 1') AS INTEGER)
 GROUP BY week, who, tool ORDER BY week DESC, who, calls DESC;
 
 -- name: error_weeks
 -- Error classes by week: calls that did not answer ok, by class (the outcome when a call carried none), real and ours.
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now)
 SELECT date((received_hour / 86400 - (received_hour / 86400 + 3) % 7) * 86400, 'unixepoch') AS week, who, COALESCE(error_class, outcome) AS error_class, COUNT(*) AS calls
 FROM labelled
-WHERE event = 'tool_call' AND outcome != 'ok' AND received_hour >= CAST(strftime('%s', 'now', '-189 days', 'start of day', '-6 days', 'weekday 1') AS INTEGER)
+WHERE event = 'tool_call' AND outcome != 'ok' AND received_hour >= CAST(strftime('%s', (SELECT now FROM clock), 'unixepoch', '-189 days', 'start of day', '-6 days', 'weekday 1') AS INTEGER)
 GROUP BY week, who, COALESCE(error_class, outcome) ORDER BY week DESC, who, calls DESC;
 
 -- name: arm_weeks
 -- The hero test by week: per arm (as `arms`), installs by the week they were first seen, real and ours, how many got a
 -- first good call within 7 days, and how many are settled (first seen 7 days ago or more).
-WITH firsts AS (
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now),
+firsts AS (
   SELECT install_id, who, MIN(received_hour) AS first_hour,
          MIN(CASE WHEN event = 'tool_call' AND outcome = 'ok' AND tool IN ('unbrowse_do', 'unbrowse_call', '/v1/do', '/v1/routes/{id}/call', '/v1/remote/call/{id}') THEN received_hour END) AS good_hour,
-         MIN(CASE WHEN from_tag IS NOT NULL THEN printf('%012d|%s', received_hour, from_tag) END) AS first_from
+         MIN(install_arm) AS arm
   FROM labelled GROUP BY install_id, who
 ),
 armed AS (
-  SELECT install_id, who, substr(substr(first_from, 14), -1) AS arm, first_hour,
+  SELECT install_id, who, arm, first_hour,
          good_hour IS NOT NULL AND good_hour - first_hour <= 7 * 86400 AS good_7d,
-         first_hour <= CAST(strftime('%s', 'now', '-7 days') AS INTEGER) AS settled
+         first_hour <= CAST(strftime('%s', (SELECT now FROM clock), 'unixepoch', '-7 days') AS INTEGER) AS settled
   FROM firsts
-  WHERE first_from IS NOT NULL AND length(substr(first_from, 14)) >= 3 AND substr(substr(first_from, 14), -2, 1) = '-'
-    AND substr(substr(first_from, 14), -1) BETWEEN 'a' AND 'z'
-    AND first_hour >= CAST(strftime('%s', 'now', '-189 days', 'start of day', '-6 days', 'weekday 1') AS INTEGER)
+  WHERE arm IS NOT NULL AND first_hour >= CAST(strftime('%s', (SELECT now FROM clock), 'unixepoch', '-189 days', 'start of day', '-6 days', 'weekday 1') AS INTEGER)
 )
 SELECT date((first_hour / 86400 - (first_hour / 86400 + 3) % 7) * 86400, 'unixepoch') AS week, who, arm,
        COUNT(*) AS installs, SUM(good_7d) AS good_call_7d, SUM(settled) AS settled, SUM(settled AND good_7d) AS settled_good_call_7d
@@ -303,7 +316,8 @@ FROM armed GROUP BY week, who, arm ORDER BY week DESC, who, arm;
 -- over a period can't be added up from days, so the site's /admin asks this for its range. An install's first hour and
 -- first good call are placed in a period by the same rule that places its events (`since`), so one in the hour `now`
 -- falls on is new in the current period, not left between the two.
-WITH p AS (SELECT CAST(? AS INTEGER) * 86400 AS span, CAST(strftime('%s', 'now') AS INTEGER) AS now),
+WITH clock AS (SELECT CAST(? AS INTEGER) AS now),
+p AS (SELECT CAST(? AS INTEGER) * 86400 AS span, (SELECT now FROM clock) AS now),
 f AS (
   SELECT install_id, who, MIN(received_hour) AS first_hour,
          MIN(CASE WHEN event = 'tool_call' AND outcome = 'ok' AND tool IN ('unbrowse_do', 'unbrowse_call', '/v1/do', '/v1/routes/{id}/call', '/v1/remote/call/{id}') THEN received_hour END) AS good_hour
@@ -331,7 +345,7 @@ GROUP BY e.since, e.who ORDER BY period, e.who;
 -- made. No row for an install with no events. The site's /admin Journey reads it for a signed-in node (UNB-179).
 SELECT install_id,
        MIN(received_hour) AS first_seen,
-       substr(MIN(CASE WHEN from_tag IS NOT NULL THEN printf('%012d|%s', received_hour, from_tag) END), 14) AS from_tag,
+       MIN(install_from) AS from_tag,
        MIN(CASE WHEN event = 'tool_call' THEN received_hour END) AS first_call,
        MIN(CASE WHEN event = 'tool_call' AND outcome = 'ok'
                  AND tool IN ('unbrowse_do', 'unbrowse_call', '/v1/do', '/v1/routes/{id}/call', '/v1/remote/call/{id}')

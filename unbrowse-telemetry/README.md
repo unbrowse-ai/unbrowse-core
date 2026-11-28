@@ -150,11 +150,14 @@ all), and came back a week on.
 weeks. `arms` judges the site's hero test on the first good call: per arm (a tag ending in `-<one letter>`, so `hn-e`
 is arm `e`), installs, how many got a first good call within 7 days, and the same for `settled` installs, first seen 7
 or more days ago, whose window is over.
-**Our own use is left out** of every question but `gate`, `ours` and `install`, and it is decided per event (the view
-`labelled` in [schema.sql](schema.sql)). All of an install is ours when it is the release train's gate, a node started
-with source tag `internal`, `dev`, `ci` or `test`, or an install an admin listed. Otherwise only the events whose own
-version is ours are: a source build (`0.x`; no release carries it), a prerelease the site never offered (below), or a
-version an admin listed. So a person who tried a staging build and went back to stable counts as a person on stable. To list an install (for example a developer's node: `unbrowse-node telemetry`
+**Our own use is left out** of every question but `gate`, `ours` and `install`. Every question reads one view,
+`labelled` in [schema.sql](schema.sql), and never the events table, so none can split events before it knows what their
+install is. The view first reads, over all of an install's events, what the install is: its first source tag and the
+arm that tag names, and whether all of it is ours (the release train's gate, an install an admin listed, a node ever
+started with source tag `internal`, `dev`, `ci` or `test`, or one that ever ran a source build, `0.x`, which no release
+carries). Only then is each event of an install that isn't ours split by its own version: a prerelease the site never
+offered (below) or a version an admin listed is ours. So a person who tried a staging build and went back to stable
+counts as a person on stable, still under the tag their staging start sent. To list an install (for example a developer's node: `unbrowse-node telemetry`
 prints its id) or a version never offered to anyone (a device test build):
 
 ```bash
@@ -164,7 +167,9 @@ curl -X POST https://telemetry.unbrowse.ai/v1/ours -H "authorization: Bearer $TO
 
 `ours` answers what was left out in the last 30 days: by reason, the installs that sent those events and their calls.
 A question over days or weeks starts at the start of a whole day or week (the Monday on or before), the same start
-for every count it gives, so its oldest bucket is whole.
+for every count it gives, so its oldest bucket is whole. Every question that reads the time reads the worker's clock,
+bound as its first value (`clocked` in [src/sql.js](src/sql.js)), never SQLite's own, so its tests pin the clock and run
+at 00:30, 01:30 and 23:30 UTC.
 
 A **prerelease build** (a version with a `-`, such as `13.21.0-installers.6` or `13.21.0-staging.2`) is ours unless the
 site's Download buttons offered it to people: `offered_list` in [schema.sql](schema.sql) holds those
