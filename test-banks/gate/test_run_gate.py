@@ -836,6 +836,18 @@ class Phases(unittest.TestCase):
         cold = {"phase": "cold", "warm_browser": "", "needed_hands": False}
         self.assertEqual(run_gate.judged_outcome(cold, {"meets_check": True, "finished": True}, {}), "right")
 
+    def test_a_failed_answer_serving_no_records_is_never_confidently_wrong(self):
+        # tumblr.com's nonsense twin, 29 Nov 2026: its call got a 401, it said "failed" and listed nothing; the judge
+        # found the none: check unmet, and the gate filed it confidently wrong though it handed back no data at all.
+        miss = {"meets_check": False, "finished": True, "why": "it never says nothing was found"}
+        failed = {"phase": "warm", "needed_hands": False, "check": "none:zzqxvkwj",
+                  "answer": {"status": "failed", "answer": "the call was refused (401)", "items": []}}
+        self.assertEqual(run_gate.judged_outcome(failed, miss, {}), "honest_fail")
+        served = dict(failed, answer={"status": "failed", "items": ["Galaxy Z Flip8 - /sg/galaxy-z-flip8/"]})
+        self.assertEqual(run_gate.judged_outcome(served, miss, {}), "confidently_wrong", "records served are data handed back")
+        answered = dict(failed, answer={"status": "answered", "answer": "nothing", "items": []})
+        self.assertEqual(run_gate.judged_outcome(answered, miss, {}), "confidently_wrong", "an answer it stood behind")
+
     def test_a_batch_page_that_needs_hands_cannot_pass_unfinished(self):
         reply = {"how": "pages", "pages": [
             {"how": "called", "ok": True, "data": {"how": "browse"}},
