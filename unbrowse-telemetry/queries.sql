@@ -246,11 +246,12 @@ GROUP BY e.version, e.who ORDER BY first_hour DESC, e.who;
 
 -- name: release_errors
 -- What broke in each version over the last 189 days: calls that did not answer ok, by class (the outcome when a call
--- carried no class), real and ours.
+-- carried no class), real and ours. Grouped by the expression itself: `GROUP BY error_class` would name the column,
+-- and every call with no class would share one row whatever its outcome.
 SELECT version, CASE WHEN install_id IN (SELECT install_id FROM ours) THEN 'ours' ELSE 'real' END AS who, COALESCE(error_class, outcome) AS error_class, COUNT(*) AS calls
 FROM events
 WHERE event = 'tool_call' AND outcome != 'ok' AND received_hour >= CAST(strftime('%s', 'now', '-189 days') AS INTEGER)
-GROUP BY version, who, error_class ORDER BY version, who, calls DESC;
+GROUP BY version, who, COALESCE(error_class, outcome) ORDER BY version, who, calls DESC;
 
 -- name: tool_weeks
 -- Each tool by week: its calls and the ones that answered ok, real and ours.
@@ -264,7 +265,7 @@ GROUP BY week, who, tool ORDER BY week DESC, who, calls DESC;
 SELECT date((received_hour / 86400 - (received_hour / 86400 + 3) % 7) * 86400, 'unixepoch') AS week, CASE WHEN install_id IN (SELECT install_id FROM ours) THEN 'ours' ELSE 'real' END AS who, COALESCE(error_class, outcome) AS error_class, COUNT(*) AS calls
 FROM events
 WHERE event = 'tool_call' AND outcome != 'ok' AND received_hour >= CAST(strftime('%s', 'now', '-189 days') AS INTEGER)
-GROUP BY week, who, error_class ORDER BY week DESC, who, calls DESC;
+GROUP BY week, who, COALESCE(error_class, outcome) ORDER BY week DESC, who, calls DESC;
 
 -- name: arm_weeks
 -- The hero test by week: per arm (as `arms`), installs by the week they were first seen, real and ours, how many got a

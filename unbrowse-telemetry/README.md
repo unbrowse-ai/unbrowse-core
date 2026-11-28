@@ -164,7 +164,9 @@ curl -X POST https://telemetry.unbrowse.ai/v1/ours -H "authorization: Bearer $TO
 
 A **prerelease build** (a version with a `-`, such as `13.21.0-installers.6` or `13.21.0-staging.2`) is ours unless the
 site's Download buttons offered it to people: `offered_list` in [schema.sql](schema.sql) holds those
-(`13.21.0-installers.3` and `13.21.0-installers.4`). When the buttons move to a new prerelease, offer it (`DELETE` takes
+(`13.21.0-installers.3` and `13.21.0-installers.4`, seeded once per store, so a seed an admin removes stays removed
+across restarts). A release candidate (`X.Y.P-rc.N`, which a release branch publishes to npm's public `next` tag and to
+canary) is people's by its shape and needs no entry. When the buttons move to a new prerelease, offer it (`DELETE` takes
 it back):
 
 ```bash

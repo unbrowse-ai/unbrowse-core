@@ -35,19 +35,26 @@ CREATE TABLE IF NOT EXISTS ours_list (
 -- The prerelease builds the site's Download buttons offered to people (unbrowse-landing src/downloads.ts): every other
 -- prerelease (13.21.0-installers.6, 13.21.0-staging.2) was only ever a device test or a staging build, so its installs
 -- are ours. Added by an admin at /v1/ours with kind "offered" when the buttons move to a new prerelease (UNB-315).
+-- A release candidate (X.Y.P-rc.N) needs no entry: the ours view below counts it as people's by its shape.
 CREATE TABLE IF NOT EXISTS offered_list (
   version TEXT PRIMARY KEY,
   why TEXT NOT NULL,
   added_hour INTEGER NOT NULL
 );
-INSERT OR IGNORE INTO offered_list (version, why, added_hour) VALUES
-  ('13.21.0-installers.3', 'site Download buttons 21-22 Nov 2026', 1795219200),
-  ('13.21.0-installers.4', 'site Download buttons from 22 Nov 2026', 1795305600);
+-- The seeds go in once per store, not on every start: this file runs each time the store starts, and an entry an admin
+-- removed must stay removed. `seeded` names each seed that has gone in.
+CREATE TABLE IF NOT EXISTS seeded (name TEXT PRIMARY KEY);
+INSERT OR IGNORE INTO offered_list (version, why, added_hour)
+  SELECT '13.21.0-installers.3', 'site Download buttons 21-22 Nov 2026', 1795219200 WHERE NOT EXISTS (SELECT 1 FROM seeded WHERE name = 'offered_list');
+INSERT OR IGNORE INTO offered_list (version, why, added_hour)
+  SELECT '13.21.0-installers.4', 'site Download buttons from 22 Nov 2026', 1795305600 WHERE NOT EXISTS (SELECT 1 FROM seeded WHERE name = 'offered_list');
+INSERT OR IGNORE INTO seeded (name) VALUES ('offered_list');
 
 -- Every install that is ours, with the reason that makes it so: the release train's gate, an install on the list, one
 -- that sent a version on the list, a source build (0.x: no release carries it), a prerelease build the site never
--- offered (a version with a "-", not on offered_list), or a node started with an internal source tag. Made again on
--- every start, so a change here reaches a store that already has the view.
+-- offered (a version with a "-", not on offered_list, and not a release candidate: a release branch publishes
+-- X.Y.P-rc.N to npm's public `next` tag and to canary, .github/scripts/release-version.sh), or a node started with an
+-- internal source tag. Made again on every start, so a change here reaches a store that already has the view.
 DROP VIEW IF EXISTS ours;
 CREATE VIEW ours AS
   SELECT 'ffffffffffffffffffffffffffffffff' AS install_id, 'gate' AS why
@@ -55,7 +62,8 @@ CREATE VIEW ours AS
   UNION SELECT DISTINCT e.install_id, 'listed version' FROM events e JOIN ours_list l ON l.kind = 'version' AND l.value = e.version
   -- one term for both builds: Cloudflare's SQLite takes at most 5 terms in a compound SELECT (test/d1.mjs)
   UNION SELECT DISTINCT install_id, CASE WHEN version LIKE '0.%' THEN 'source build' ELSE 'test build' END FROM events
-    WHERE version LIKE '0.%' OR (instr(version, '-') > 0 AND version NOT IN (SELECT version FROM offered_list))
+    WHERE version LIKE '0.%' OR (instr(version, '-') > 0 AND version NOT IN (SELECT version FROM offered_list)
+      AND NOT (substr(version, instr(version, '-') + 1) GLOB 'rc.[0-9]*' AND substr(version, instr(version, '-') + 4) NOT GLOB '*[^0-9]*'))
   UNION SELECT DISTINCT install_id, 'internal tag' FROM events WHERE from_tag IN ('internal', 'dev', 'ci', 'test');
 
 -- Bug reports (POST /v1/reports). A report's text is never kept here: it goes into the public GitHub issue. What is
