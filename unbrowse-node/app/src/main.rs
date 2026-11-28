@@ -3349,6 +3349,8 @@ fn listening_here(port: u16) -> bool {
 ///   unbrowse-node vault code <site> <account>           the one-time code key read from stdin (otpauth:// or secret)
 ///   unbrowse-node vault import <export | ->             a browser's or password manager's export: passwords from a
 ///                                                       CSV or JSON, and passkeys from a JSON that holds them
+///   unbrowse-node vault reseal-from-dev                 a release build: the secrets a dev build sealed in this folder
+///                                                       under its key (`devnet/root.key`), sealed under this build's
 ///
 /// A site's cookies are `unbrowse-node session …`.
 fn vault_cli(args: &[String]) -> i32 {
@@ -3394,6 +3396,7 @@ fn vault_cli(args: &[String]) -> i32 {
             }
         }
         ("import", 2) => read_input(a(1)).and_then(|text| vault_import_cli(&text, a(1))),
+        ("reseal-from-dev", 1) => vault_reseal_from_dev_cli(),
         ("keychain", 1) => {
             let kept = vault::list();
             for s in keychain_logins::listed() {
@@ -3406,7 +3409,7 @@ fn vault_cli(args: &[String]) -> i32 {
             .and_then(|k| vault::take_from_login_keychain(&k, a(2), a(3)))
             .map(|l| println!("kept vault:{}:{} from the login keychain (sealed in the vault)", l.site, l.account)),
         _ => {
-            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | keychain [take <site> <account>] (web logins saved in the macOS login keychain: listed, or kept in the vault now; any is kept on its first use anyway) | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> | card codes [on | off] (keep cards' security codes, which card rules (PCI DSS) forbid keeping after a payment is authorised; off by default) | card approver [sdk | dialog] (who approves a card payment: the dialog, or also the owner SDK, such as the daemon hub's Telegram bot; dialog by default) (a site's cookies: `unbrowse-node session import`)");
+            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | keychain [take <site> <account>] (web logins saved in the macOS login keychain: listed, or kept in the vault now; any is kept on its first use anyway) | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | reseal-from-dev (a release build: a dev build's sealed secrets in this folder, sealed under this build's key) | card add <label> | card remove <label> | card codes [on | off] (keep cards' security codes, which card rules (PCI DSS) forbid keeping after a payment is authorised; off by default) | card approver [sdk | dialog] (who approves a card payment: the dialog, or also the owner SDK, such as the daemon hub's Telegram bot; dialog by default) (a site's cookies: `unbrowse-node session import`)");
             return 2;
         }
     };
@@ -3526,6 +3529,25 @@ fn read_input(path: &str) -> Result<zeroize::Zeroizing<String>, String> {
         std::io::Read::read_to_string(&mut f, &mut t).map_err(|e| format!("couldn't read {path}: {e}"))?;
     }
     Ok(t)
+}
+
+/// `vault reseal-from-dev`: a release build reads only what is sealed under its own key, so a vault a dev build filled
+/// in this folder (its secrets in `vault.sealed.json`, under `devnet/root.key`) opens nothing for it. This seals those
+/// secrets again under the release build's key, once, on the owner's word; the dev build's file is left as it was.
+/// Prints counts, never a secret.
+fn vault_reseal_from_dev_cli() -> Result<(), String> {
+    if DEV || root_in_file() {
+        return Err("this build keeps its root key in a file and reads the secrets sealed under it already: run this with the release build".into());
+    }
+    let dev_key = store::home().join("devnet").join("root.key");
+    if !dev_key.exists() {
+        return Err(format!("no dev build's key at {}: nothing a dev build sealed here can be opened", dev_key.display()));
+    }
+    let to = cli_vault_keep()?;
+    let from = vault::Keep::sealed(&FileStore::new(dev_key, None), &store::home())?;
+    let done = to.reseal_from(&from)?;
+    println!("resealed {} secret(s) a dev build kept under this build's key; {} already here, kept as they were; {} the dev build's key didn't open, left", done.moved, done.kept, done.unreadable);
+    Ok(())
 }
 
 /// `vault import`: the logins in an export, and the passkeys a JSON export holds beside them. Says what it kept as
