@@ -537,6 +537,12 @@ class NativeBenchTests(unittest.TestCase):
         passed, summary, ev = bench_contracts._evaluate_result(task, dict(clean, trace=[walk, relative]))
         self.assertFalse(passed, "a page read's link must be a full address")
         self.assertIn("/docs", " ".join(ev["audit"]))
+        templated = {"tool": "mcp__unbrowse__unbrowse_call", "input": {}, "is_error": False,
+                     "result": json.dumps({"ok": True, "data": {"searchResults": [
+                         {"name": "Galaxy Z Fold8 Case", "pdpURL": "/sg/mobile-accessories/{search}-z-fold8-case/"}]}})}
+        passed, summary, ev = bench_contracts._evaluate_result(task, dict(clean, trace=[walk, templated]))
+        self.assertFalse(passed, "a route input's placeholder written into the site's own link is no address")
+        self.assertIn("{search}", " ".join(ev["audit"]))
         logins = {"tool": "mcp__unbrowse__unbrowse_logins", "input": {}, "is_error": False,
                   "result": json.dumps({"logins": [{"ref": "vault:a.example:me"}]})}
         self.assertTrue(bench_contracts._evaluate_result(task, dict(clean, trace=[walk, logins]))[0],
@@ -553,8 +559,9 @@ class NativeBenchTests(unittest.TestCase):
             saved = os.environ.get("BENCH_FAKE_RUNNER")
             os.environ["BENCH_FAKE_RUNNER"] = str(runner)
             try:
+                before = len((bench_dir / "invoked.log").read_text().split())
                 self.assertEqual(bench_contracts.main(["recheck", "--bench-dir", str(bench_dir), "--older-than-hours", "24"]), 0)
-                self.assertNotIn("top1k:a.example#warm", (bench_dir / "invoked.log").read_text().split()[2:],
+                self.assertEqual(len((bench_dir / "invoked.log").read_text().split()), before,
                                  "a site that passed under a day ago is not due")
                 os.environ["WARM_S"] = "9.0"  # the warm is now slower than its cold: it no longer passes
                 rc = bench_contracts.main(["recheck", "--bench-dir", str(bench_dir), "--older-than-hours", "0"])

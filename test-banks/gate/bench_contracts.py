@@ -771,7 +771,14 @@ def node_side_gate(res: dict) -> str | None:
 
 
 PLACEHOLDER = re.compile(r"\b(?:jar|vault):[A-Za-z0-9_]")
-LINK_KEYS = ("url", "href", "link")
+# A route input's own placeholder (`{search}`), written where the site's value belongs.
+TEMPLATE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_ ]{0,40}\}")
+
+
+def _links_to(key: str) -> bool:
+    """Whether a field holds an address, by its name: `url`, `href`, `link`, and names ending so (`pdpURL`)."""
+    k = key.lower()
+    return k.endswith(("url", "href", "link")) or k in ("uri", "permalink")
 
 
 def reply_audit(res: dict) -> list[str]:
@@ -796,8 +803,8 @@ def reply_audit(res: dict) -> list[str]:
         elif isinstance(v, list):
             for x in v:
                 walk(x, key)
-        elif isinstance(v, str) and key in LINK_KEYS and v.startswith(("jar:", "vault:")):
-            found.append(f"a link in the node's reply is a placeholder: {v[:120]}")
+        elif isinstance(v, str) and _links_to(key) and (v.startswith(("jar:", "vault:")) or TEMPLATE.search(v)):
+            found.append(f"a link in the node's reply holds a placeholder, not the site's value: {v[:120]}")
 
     for step in res.get("trace") or []:
         tool = str(step.get("tool") or "")
