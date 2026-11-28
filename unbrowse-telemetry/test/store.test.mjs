@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 import { handle as handleAt, KEEP_DAYS } from "../src/index.js";
-import { client, migrate, namedQueries } from "../src/sql.js";
+import { client, CLOCK, migrate, namedQueries } from "../src/sql.js";
 import { cloudflareSqlite, fakeStore, sqlExec } from "./d1.mjs";
 
 const QUERIES = readFileSync(new URL("../queries.sql", import.meta.url), "utf8");
@@ -527,12 +527,14 @@ test("the later word on a version wins: offering one that was marked ours makes 
 
 // PR #1002 review, round 2: the current period's events had no upper bound, but its new installs and first good calls
 // had `< now`, so an install whose first hour was the hour `now` falls on (the first second of an hour) was active and
-// calling but not new. The clock is pinned (round 4), so the question is asked at that first second exactly.
+// calling but not new. The clock is pinned (round 4), so the question is asked a moment into that hour; asked at its
+// very first instant, the hour has not begun before the clock and is in no period (round 5: `< now`).
 clocked("period counts an install as new and first good in the period its first hour falls in, by the rule that places its events", async () => {
   const { env } = store();
   const top = Math.floor(NOW_MS / 1000 / H) * H, a = "a".repeat(32);
   await postAt(env, at(a, top, [[0, { tool: "unbrowse_do" }]]));
-  const rows = (await (await handle(get("period?days=7"), env, top * 1000)).json()).rows;
+  assert.deepEqual((await (await handle(get("period?days=7"), env, top * 1000)).json()).rows, [], "at the hour's first instant: not yet");
+  const rows = (await (await handle(get("period?days=7"), env, top * 1000 + 500)).json()).rows;
   const by = Object.fromEntries(rows.map(({ period, who, ...n }) => [`${period}|${who}`, n]));
   assert.deepEqual(by["current|real"], { active: 1, new_installs: 1, calling: 1, first_good: 1, calls: 1, ok_calls: 1 });
 });
@@ -589,7 +591,7 @@ clocked("at the window's edge every count in the oldest bucket agrees: whole day
   const { env } = store();
   const now = Math.floor(NOW_MS / 1000);
   const dayOf = (t) => Math.floor(t / D) * D, weekOf = (t) => { const d = Math.floor(t / D); return (d - ((d + 3) % 7)) * D; };
-  const edgeDay = dayOf(now - 189 * D), edgeWeek = weekOf(now - 189 * D), edge30 = dayOf(now - 30 * D);
+  const edgeDay = dayOf(now - 189 * D), edgeWeek = weekOf(now - 189 * D), edge30 = dayOf(now) - 29 * D;
   const [d, w, c] = ["a", "b", "c"].map((x) => x.repeat(32));
   const timed = [
     ...at(d, edgeDay, [[0, { tool: "unbrowse_do" }], [23, START]]),
@@ -658,6 +660,68 @@ clocked("an install that ever ran a source build is ours whole: its stable calls
   assert.deepEqual((await rowsOf(env, "ours")).map((r) => [r.why, r.installs, r.calls]), [["source build", 1, 3]]);
 });
 
+// PR #1002 review, round 5: funnel kept 12 weeks by LIMIT while funnel_by_from rounded 84 days back to a Monday and
+// kept 13, and questions bounded only the start of their window, so an event in an hour after the clock was counted.
+// Every question reads its window from one clock helper (queries.sql `-- helper: clock`): questions over one span read
+// the same start, and every one counts only events before the clock.
+clocked("questions over one span agree on its weeks: the funnel and its source split, and the weekly questions", async () => {
+  const { env } = store();
+  const now = Math.floor(NOW_MS / 1000), d0 = Math.floor(now / D), week0 = (d0 - ((d0 + 3) % 7)) * D;
+  const id = (k) => (k + 1).toString(16).padStart(32, "a");
+  const timed = [];
+  for (let k = 0; k < 30; k++) timed.push(...at(id(k), week0 - k * 7 * D, [[0, { ...START, from: "hn-e" }], [0, { tool: "unbrowse_do" }]]));
+  await postAt(env, timed.sort((a, b) => a[0] - b[0]));
+  const weeksOf = async (name, f = () => true) => [...new Set((await rowsOf(env, name)).filter(f).map((r) => r.week))].sort();
+  const funnel = await weeksOf("funnel");
+  assert.equal(funnel.length, 12, "funnel: 12 weeks, this one and the 11 before");
+  assert.deepEqual(await weeksOf("funnel_by_from"), funnel, "funnel_by_from: the funnel's weeks");
+  const weeks = await weeksOf("weeks", (r) => r.who === "real");
+  assert.equal(weeks.length, 28, "weeks: this one and the 27 before");
+  for (const name of ["cohorts", "tool_weeks", "arm_weeks"]) assert.deepEqual(await weeksOf(name, (r) => r.who === "real"), weeks, `${name}: the weeks' weeks`);
+});
+
+clocked("no question counts an event after the clock it is asked at", async () => {
+  const { env } = store();
+  const now = Math.floor(NOW_MS / 1000), d0 = Math.floor(now / D), week0 = (d0 - ((d0 + 3) % 7)) * D;
+  const id = (k) => (k + 1).toString(16).padStart(32, "a");
+  const timed = [];
+  for (let k = 0; k < 30; k++) timed.push(...at(id(k), week0 - k * 7 * D, [[0, { ...START, from: "hn-e" }], [0, { tool: "unbrowse_do" }]]));
+  await postAt(env, timed.sort((a, b) => a[0] - b[0]));
+  const ask = (name) => (name === "install" ? `install?id=${id(0)}` : name === "period" ? "period?days=7" : name);
+  const answers = async () => {
+    const out = {};
+    for (const name of Object.keys(namedQueries(QUERIES))) out[name] = (await (await handle(get(ask(name)), env)).json()).rows;
+    return out;
+  };
+  const before = await answers();
+  // Events in the hour after the clock and a day on: a new tagged install, more calls of an old one, one of ours.
+  const next = (Math.floor(now / H) + 1) * H;
+  for (const t of [next, next + D]) {
+    const r = await handleAt(post([event({ install_id: "b".repeat(32), event: "node_start", tool: undefined, from: "hn-e" }),
+      event({ install_id: "b".repeat(32) }), event({ install_id: id(0) }), event({ install_id: id(0), outcome: "failed", error_class: "site" }),
+      event({ install_id: GATE }), event({ install_id: "c".repeat(32), version: "13.23.0-staging.1" })]), env, t * 1000);
+    assert.equal(r.status, 204);
+  }
+  const after = await answers();
+  for (const name of Object.keys(before)) assert.deepEqual(after[name], before[name], `${name} counted an event after the clock`);
+});
+
+// PR #1002 review, round 5: an install first seen in the 12:00 bucket was settled at 12:30 seven days on, while a good
+// call stored in that day's 12:00 bucket could still arrive until 13:00 and count. Settled means the follow-up window
+// is over by the clock: the first hour, 7 days, and the hour bucket the last qualifying call is kept in.
+clocked("an arm's install is settled only once its whole 7 days of follow-up have passed by the clock", async () => {
+  const { env } = store();
+  const f = Math.floor(NOW_MS / 1000 / H) * H - 8 * D, x = "a".repeat(32);
+  await postAt(env, at(x, f, [[0, { ...START, from: "hn-e" }], [24 * 7, { tool: "unbrowse_do" }]]));
+  const armsAt = async (t) => (await (await handle(get("arms"), env, t * 1000)).json()).rows.map((r) => [r.installs, r.good_call_7d, r.settled, r.settled_good_call_7d]);
+  const weeksAt = async (t) => (await (await handle(get("arm_weeks"), env, t * 1000)).json()).rows.map((r) => [r.installs, r.good_call_7d, r.settled, r.settled_good_call_7d]);
+  const open = f + 7 * D + 30 * 60, over = f + 7 * D + H;
+  assert.deepEqual(await armsAt(open), [[1, 1, 0, 0]], "arms: its last qualifying hour is still open");
+  assert.deepEqual(await weeksAt(open), [[1, 1, 0, 0]], "arm_weeks: likewise");
+  assert.deepEqual(await armsAt(over), [[1, 1, 1, 1]], "arms: settled once that hour is over");
+  assert.deepEqual(await weeksAt(over), [[1, 1, 1, 1]], "arm_weeks: likewise");
+});
+
 // PR #1002 review, round 4: the questions read the clock the worker is asked at, bound as a value, so a test can pin it
 // and a deployed worker answers by its own clock. A question that read SQLite's 'now' could not be pinned.
 test("no question reads SQLite's own clock: every question that reads the time is asked at the worker's", () => {
@@ -688,6 +752,10 @@ test("the time-sensitive questions answer alike at 00:30, 01:30 and 23:30 UTC, o
 
 test("every question reads the view `labelled`, never the events table, and takes an install's tag and arm from it", () => {
   for (const [name, sql] of Object.entries(namedQueries(QUERIES))) {
+    // Round 5: through the clock helper alone, so every window starts at a `clock` column and ends at the clock.
+    assert.ok(sql.startsWith(CLOCK), `${name} doesn't start with the clock helper`);
+    const own = sql.slice(sql.indexOf("\nseen AS (") + 1).replace(/^seen AS \(.*\)/, "");
+    assert.ok(!/\blabelled\b/.test(own), `${name} reads labelled past seen, so it can count events after the clock`);
     assert.ok(!/\b(FROM|JOIN)\s+events\b/i.test(sql), `${name} reads the events table`);
     assert.ok(!/\bfrom_tag\b/.test(sql.replace(/AS from_tag/g, "")), `${name} reads from_tag itself`);
   }
