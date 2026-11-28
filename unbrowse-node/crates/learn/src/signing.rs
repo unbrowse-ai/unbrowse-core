@@ -239,28 +239,13 @@ fn evidence_code(scripts: &[(&str, &str)], producer: &Producer) -> String {
     out
 }
 
-/// The scripts a walk fetched that could hold a producer: site code, not a stylesheet or an image. Each address once,
-/// as one page boots it: in the order the walk first fetched it, from its longest copy (a walk that loaded its page
-/// again fetched each bundle again, and a copy the capture cut short is a prefix of the whole).
-fn scripts(trace: &Trace) -> Vec<(&str, &str)> {
-    let mut out: Vec<(&str, &str)> = Vec::new();
-    let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for e in &trace.exchanges {
-        let Some(body) = e.response_body.as_deref().filter(|b| !b.is_empty()) else { continue };
+/// The scripts a walk fetched that could hold a producer: site code, not a stylesheet or an image.
+fn scripts(trace: &Trace) -> impl Iterator<Item = (&str, &str)> {
+    trace.exchanges.iter().filter_map(|e| {
+        let body = e.response_body.as_deref().filter(|b| !b.is_empty())?;
         let script = e.resource_type.as_deref() == Some("Script") || e.response_mime.contains("javascript") || e.response_mime.contains("ecmascript");
-        if !script {
-            continue;
-        }
-        match at.get(e.url.as_str()) {
-            Some(&i) if body.len() > out[i].1.len() => out[i].1 = body,
-            Some(_) => {}
-            None => {
-                at.insert(e.url.as_str(), out.len());
-                out.push((e.url.as_str(), body));
-            }
-        }
-    }
-    out
+        script.then(|| (e.url.as_str(), body))
+    })
 }
 
 /// The name a computed field writes: a header's own name, or a query/body key. Only a header is a producer a script
@@ -301,7 +286,7 @@ fn names(html: &str, url: &str) -> bool {
 /// name. The step becomes `page_signed` — the page's own request is its request — and the values the page writes are
 /// evidence (`page_producers`), not fields the route sends.
 pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate::generated::Environment, history: &[(Trace, Vec<Probe>)]) -> usize {
-    let scripts: Vec<(&str, &str)> = scripts(trace);
+    let scripts: Vec<(&str, &str)> = scripts(trace).collect();
     if scripts.is_empty() {
         return 0;
     }
@@ -508,26 +493,7 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
             // What the first learn's request carried there is kept beside the producer: the call recalls it when the page's
             // code makes nothing (`replay`), and the site's answer says whether it still holds.
             let recalled = walked_value(&field.class).or_else(|| loc_value(call, &field.loc));
-            // The page's own function for the value, called with the call's own fields, where the write site is a
-            // module export's awaited answer: kept when it ran on the walk's page (its values are per call, so it
-            // differs from the walk's: the site judges each).
-            let function = crate::slice::page_function(&scripts, &producer, name).filter(|f| {
-                let program = &crate::slice::render(f);
-                let samples = call.map(|ex| samples_for(name, ex, trace, probes, history)).unwrap_or_default();
-                // The page booted with every script the walk loaded, as a call boots it with the route's: a function that
-                // loads its module on first use finds the chunk the page loaded, with no network to fetch it from here.
-                let with_the_walks = crate::generated::Environment { scripts: scripts.iter().map(|(u, b)| (u.to_string(), b.to_string())).collect(), ..env.clone() };
-                let verdict = if samples.is_empty() { crate::generated::Verdict::Failed("no sighting".into()) } else { crate::generated::verify(program, &samples, &with_the_walks) };
-                let ran = !matches!(verdict, crate::generated::Verdict::Failed(_));
-                if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                    match &verdict {
-                        crate::generated::Verdict::Failed(why) => eprintln!("   [sign] {name}: the page's own function, called with the call's fields, did not run on the walk's page: {why} ({program})"),
-                        _ => eprintln!("   [sign] {name}: the page's own function, called with the call's fields, ran on the walk's page"),
-                    }
-                }
-                ran
-            });
-            page_producers.push(crate::graph::PageProducer { loc: field.loc.clone(), producer: producer.clone(), recalled, function });
+            page_producers.push(crate::graph::PageProducer { loc: field.loc.clone(), producer: producer.clone(), recalled });
             field.class = Class::Computed;
             found += 1;
         }
@@ -535,7 +501,7 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
         for f in step.fields.iter() {
             if let Class::Script { producer } = &f.class {
                 if !page_producers.iter().any(|p| p.loc == f.loc) {
-                    page_producers.push(crate::graph::PageProducer { loc: f.loc.clone(), producer: producer.clone(), recalled: None, function: None });
+                    page_producers.push(crate::graph::PageProducer { loc: f.loc.clone(), producer: producer.clone(), recalled: None });
                 }
             }
         }
@@ -1500,21 +1466,6 @@ mod tests {
         Exchange { url: url.parse().unwrap(), ..script(body) }
     }
 
-    /// A walk that loaded its page more than once fetched each bundle each time; the page booted offline is one page,
-    /// which boots each script once, from its whole copy, in the order the walk first fetched it. A walk of ten loads
-    /// once handed the sandbox ten copies of every bundle, and its run died past its memory (28 November 2026).
-    #[test]
-    fn a_script_the_walk_fetched_again_and_again_boots_once_from_its_whole_copy() {
-        let whole = "function sign(t){return 'v1.'+t}window.signer=sign;";
-        let cut = &whole[..12];
-        let trace = Trace {
-            exchanges: vec![served("https://cdn.example/app.js", cut), served("https://cdn.example/vendor.js", "var v=1;"), served("https://cdn.example/app.js", whole), served("https://cdn.example/app.js", whole), served("https://cdn.example/vendor.js", "var v=1;")],
-            inputs: vec![],
-        };
-        let booted = scripts(&trace);
-        assert_eq!(booted, vec![("https://cdn.example/app.js", whole), ("https://cdn.example/vendor.js", "var v=1;")]);
-    }
-
     fn document(url: &str, html: &str) -> Exchange {
         Exchange {
             method: "GET".into(),
@@ -1531,7 +1482,7 @@ mod tests {
     }
 
     fn step_with(class: Class, name: &str) -> Step {
-        Step { lifetime: None,
+        Step {
             page_signed: false,
             page_producers: Vec::new(),
             exchange: 0,
