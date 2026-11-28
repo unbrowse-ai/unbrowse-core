@@ -749,6 +749,10 @@ def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bo
                 solver_state = "unsupported" if solver_unsupported(res) else "tried"
     key1_ok = (not browsed) if is_warm else True
     passed = (outcome == "right") and key1_ok
+    if passed and not is_warm and task.get("phase") != "authed" and not run_gate.saved_routes(res):
+        # The cold's claim is that it answers *and* learns a reusable route: right with none kept leaves its warm
+        # nothing to call, so the warm is blocked instead of spent finding that out.
+        passed, outcome = False, "no_route_learned"
     wall_s = float(res.get("wall_s") or 0.0)
     cold_s = float(cold["wall_s"]) if cold and cold.get("passed") and isinstance(cold.get("wall_s"), (int, float)) else None
     slower = None
@@ -779,6 +783,8 @@ def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bo
     elif outcome == "set_aside":
         solved = f" solver={solver_state}" if solver_state else ""
         summary = f"QUARANTINED_WALL {task['id']} kind={wall_kind}{solved} (blocking dependent warm contract)"
+    elif outcome == "no_route_learned":
+        summary = f"FAIL_NO_ROUTE {task['id']} answered right but kept no route (blocking dependent warm contract)"
     elif outcome == "wall_no_solver":
         summary = f"FAIL {task['id']} outcome=wall_no_solver why=a bot wall on a node with no captcha solver configured"
     elif outcome == "wall_unsolved":
