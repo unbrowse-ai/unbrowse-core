@@ -1,0 +1,8 @@
+# What must not reach the public tree (.github/scripts/public_tree.py): one pattern, a tab, and why, a line. This file
+# is itself left out of the public tree (.github/public-tree-exclude). Patterns are case-insensitive regular expressions.
+chronos	a client's name
+hoy ?san	a client's name
+/Users/lewis	a person's home folder
+/home/deck	a person's home folder
+lewis-6d8	the owner's Cloudflare account subdomain
+garan2314	a person's private email
