@@ -285,12 +285,16 @@ def warm_browser(calls):
     return "; ".join(dict.fromkeys(why))
 
 
+def is_unbrowse_tool(tool):
+    return tool.startswith("mcp__unbrowse") or tool.startswith("mcp__plugin_unbrowse_unbrowse")
+
+
 def route_evidence(trace, *, cold):
     """Saved cold route IDs or successful warm replay route IDs, from complete node metadata."""
     seen = set()
     for call in trace:
         tool = call.get("tool", "")
-        if call.get("is_error") or not tool.startswith("mcp__unbrowse"):
+        if call.get("is_error") or not is_unbrowse_tool(tool):
             continue
         said = call.get("said") or reply_says(call.get("result") or "")
         if cold and tool.endswith("unbrowse_browse"):
@@ -345,7 +349,7 @@ def claude_cmd(args, prompt, system, model, mcp=None):
     cmd = [args.claude, "-p", prompt, "--model", model, "--output-format", "stream-json", "--verbose",
            "--disallowedTools", BLOCKED, "--no-session-persistence", "--system-prompt", system]
     if use_existing:
-        cmd += ["--setting-sources", "user,project", "--allowedTools", "mcp__unbrowse", "--max-turns", str(args.max_turns)]
+        cmd += ["--setting-sources", "user,project", "--allowedTools", "mcp__unbrowse,mcp__plugin_unbrowse_unbrowse", "--max-turns", str(args.max_turns)]
     else:
         cmd += ["--strict-mcp-config", "--setting-sources", "project"]
         if mcp:
@@ -552,7 +556,7 @@ def credential_refusal(res):
 def first_outcome(res):
     """The outcome the client's run alone settles, or None when the answer goes to the judge."""
     ans, calls = res.get("answer"), res.get("trace") or []
-    unb = [c for c in calls if c["tool"].startswith("mcp__unbrowse")]
+    unb = [c for c in calls if is_unbrowse_tool(c["tool"])]
     res["needed_hands"] = res.get("phase") == "authed" or any(
         c["tool"].endswith("unbrowse_do") and (c.get("said") or reply_says(c.get("result") or ""))["hands"]
         for c in unb
@@ -570,7 +574,7 @@ def first_outcome(res):
     # "right" from Bash and WebFetch alone.
     # ToolSearch only loads the node's own tools' schemas (the CLI defers an MCP server's tools behind it): it reads no
     # site, so it is not answering from elsewhere.
-    other = sorted({c["tool"] for c in calls if not c["tool"].startswith("mcp__unbrowse") and c["tool"] not in LOADS_TOOLS})
+    other = sorted({c["tool"] for c in calls if not is_unbrowse_tool(c["tool"]) and c["tool"] not in LOADS_TOOLS})
     if other or (not unb and isinstance(ans, dict) and ans.get("status") in ("answered", "gate", "failed")):
         res["fail_reason"] = "off_node: " + (", ".join(other) if other else "an answer with no call to the node")
         return "infra"
