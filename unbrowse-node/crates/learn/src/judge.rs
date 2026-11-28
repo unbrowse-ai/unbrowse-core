@@ -448,7 +448,8 @@ impl TypesafeJudge {
             return None;
         }
         // The pieces are the path's, and they are what is asked about; the query's values are not, and stay here.
-        let url = names_only(url);
+        // An address that doesn't read as one is no question: nothing of it is sent.
+        let url = names_only(url)?;
         let url = url.as_str();
         let mut qmap = serde_json::Map::new();
         for (i, p) in pieces.iter().enumerate() {
@@ -475,32 +476,37 @@ impl TypesafeJudge {
 /// a judgment needs. The fragment goes whole, query or none: it is the page's own, never sent to the site, and a sign-in
 /// hands its token back there (`#access_token=…`, `trace::fragment_credential`). So do the credentials an address may
 /// carry before its host (`https://user:secret@host/`).
-pub fn names_only(path: &str) -> String {
-    let (path, _) = path.split_once('#').unwrap_or((path, ""));
-    let path = without_userinfo(path);
-    let Some((head, query)) = path.split_once('?') else { return path };
-    let names: Vec<String> = url::form_urlencoded::parse(query.as_bytes()).map(|(k, _)| k.into_owned()).collect();
-    if names.is_empty() {
-        return head.to_string();
-    }
-    format!("{head}?{}", names.join("&"))
-}
-
-/// `address` without the credentials before its host (`scheme://user:secret@host…`): the authority is what stands
-/// between `//` and the first `/`, `?` or `#`, so a path's own `@` (`/@scope/name`) is the route's and stays.
-fn without_userinfo(address: &str) -> String {
-    let Some((scheme, rest)) = address.split_once("://") else { return address.to_string() };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(end);
-    match authority.rsplit_once('@') {
-        Some((_, host)) => format!("{scheme}://{host}{tail}"),
-        None => address.to_string(),
+pub fn names_only(path: &str) -> Option<String> {
+    let names = |u: &url::Url| -> String {
+        let names: Vec<String> = u.query_pairs().map(|(k, _)| k.into_owned()).collect();
+        if names.is_empty() { String::new() } else { format!("?{}", names.join("&")) }
+    };
+    match url::Url::parse(path) {
+        // A web address, as the parser reads it (the reading the call is made from): its scheme, host and port, its
+        // path, and its query's names. Whatever the parser read as credentials, and the fragment, are not in that.
+        Ok(mut u) if matches!(u.scheme(), "http" | "https") && u.host().is_some() => {
+            u.set_fragment(None);
+            u.set_username("").ok()?;
+            u.set_password(None).ok()?;
+            let names = names(&u);
+            u.set_query(None);
+            Some(format!("{u}{names}"))
+        }
+        // A call's path alone (`/api/items?q=…`): its path and its query's names, read against a stand-in origin so
+        // the same parser reads it. Nothing before the path is the route's, so none of it is kept.
+        Err(url::ParseError::RelativeUrlWithoutBase) => {
+            let origin = url::Url::parse("http://path.invalid/").ok()?;
+            let u = origin.join(path).ok()?;
+            Some(format!("{}{}", u.path(), names(&u)))
+        }
+        // Not a web address, or not an address at all: nothing of it is sent.
+        _ => None,
     }
 }
 
 /// The rows as the model sees them: each path with its query's names only.
 fn without_values(rows: &[ExchangeRow]) -> Vec<ExchangeRow> {
-    rows.iter().map(|r| ExchangeRow { path: names_only(&r.path), ..r.clone() }).collect()
+    rows.iter().map(|r| ExchangeRow { path: names_only(&r.path).unwrap_or_default(), ..r.clone() }).collect()
 }
 
 impl Judge for TypesafeJudge {
@@ -761,9 +767,9 @@ mod tests {
     /// The model sees what a call carries by name, never the values the page sent.
     #[test]
     fn a_query_reaches_the_model_by_its_names_only() {
-        assert_eq!(names_only("/api/items?q=dummy&sig=DUMMYSIG123"), "/api/items?q&sig");
-        assert_eq!(names_only("https://shop.example/search?q=lamp#top"), "https://shop.example/search?q");
-        assert_eq!(names_only("/api/items"), "/api/items");
+        assert_eq!(names_only("/api/items?q=dummy&sig=DUMMYSIG123").as_deref(), Some("/api/items?q&sig"));
+        assert_eq!(names_only("https://shop.example/search?q=lamp#top").as_deref(), Some("https://shop.example/search?q"));
+        assert_eq!(names_only("/api/items").as_deref(), Some("/api/items"));
         let rows = without_values(&[ExchangeRow { path: "/api/p/list?token=SECRET123".into(), ..rows()[1].clone() }]);
         assert!(!serde_json::to_string(&rows).unwrap().contains("SECRET123"));
     }
@@ -783,7 +789,7 @@ mod tests {
             ("https://shop.example/search?q=lamp", "https://shop.example/search?q"),
             ("/api/items", "/api/items"),
         ] {
-            assert_eq!(names_only(url), seen, "{url}");
+            assert_eq!(names_only(url).as_deref(), Some(seen), "{url}");
         }
         let (judge, heard) = heard_gateway(200, r#"{"answers":{"p0":{"type":"noul","noul":0.9}}}"#.to_string());
         let pieces = ["inbox".to_string(), "all".to_string()];
@@ -793,6 +799,49 @@ mod tests {
         let sent = serde_json::to_string(&*heard.lock().unwrap()).unwrap();
         assert_eq!(heard.lock().unwrap().len(), 2);
         assert!(!sent.contains("SECRET"), "{sent}");
+    }
+
+    /// An address reaches the model as a URL parser reads it, whatever its spelling: the same parser that reads it for
+    /// the call, so a credential it reads before the host is dropped however the address dresses it (extra slashes,
+    /// backslashes, no slashes, `%40`, IPv6, mixed case, tabs, spaces), and so is the fragment. An address the parser
+    /// doesn't read, or one that isn't a web address, is not sent at all.
+    #[test]
+    fn an_address_reaches_the_model_as_the_parser_reads_it_however_it_is_spelled() {
+        let read = [
+            ("https:////alice:secret@site.example/api/items", "https://site.example/api/items"),
+            ("https:\\\\alice:secret@site.example\\api\\items", "https://site.example/api/items"),
+            ("https:alice:secret@site.example/a", "https://site.example/a"),
+            ("https://alice%40corp:secret@site.example/a", "https://site.example/a"),
+            ("https://alice:secret%40x@site.example/a", "https://site.example/a"),
+            ("https://a:secret@c:d@site.example/x", "https://site.example/x"),
+            ("https://alice:secret@[::1]:8443/x?y=1", "https://[::1]:8443/x?y"),
+            ("HTTPS://Alice:Secret@Site.EXAMPLE/API?Q=1", "https://site.example/API?Q"),
+            ("  \t https://alice:secret@site.example/a", "https://site.example/a"),
+            ("https://al\tice:sec\nret@site.example/a", "https://site.example/a"),
+            ("http://alice:secret@site.example:8080/a/../b?k=v", "http://site.example:8080/b?k"),
+            ("https://site.example/a%40b/c", "https://site.example/a%40b/c"),
+            ("https://site.example/@scope/pkg?v=1", "https://site.example/@scope/pkg?v"),
+            ("//alice:secret@site.example/api?x=1", "/api?x"),
+            ("/oauth/done", "/oauth/done"),
+            ("/api/p/list?token=x", "/api/p/list?token"),
+        ];
+        for (address, seen) in read {
+            for fragment in ["", "#access_token=secret", "#/cb?code=secret", "#"] {
+                let sent = names_only(&format!("{address}{fragment}"));
+                assert_eq!(sent.as_deref(), Some(seen), "{address}{fragment}");
+                let sent = sent.unwrap();
+                assert!(!sent.to_lowercase().contains("secret") && !sent.to_lowercase().contains("alice"), "{sent}");
+            }
+        }
+        for unread in ["https://[::1/x", "http://exa mple.com/a", "https://alice:secret@/x", "https://", "javascript:alert('secret')", "data:text/plain,secret", "ftp://alice:secret@site.example/x", "mailto:alice@site.example"] {
+            assert_eq!(names_only(unread), None, "{unread}");
+        }
+        let (judge, heard) = heard_gateway(200, r#"{"answers":{"p0":{"type":"noul","noul":0.9}}}"#.to_string());
+        assert_eq!(judge.ask_inputs("x", "https://[::1/x?secret=1", &["x".to_string()]), None);
+        assert!(heard.lock().unwrap().is_empty(), "an address the parser can't read is never asked about");
+        judge.ask_inputs("list items", "https:////alice:secret@site.example/api/items", &["items".to_string()]);
+        let sent = serde_json::to_string(&*heard.lock().unwrap()).unwrap();
+        assert!(sent.contains("https://site.example/api/items") && !sent.contains("secret"), "{sent}");
     }
 
     /// A model answer naming an option it was not offered is no answer. A loopback stands in for the gateway.

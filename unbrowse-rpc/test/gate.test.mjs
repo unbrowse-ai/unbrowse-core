@@ -191,3 +191,39 @@ test("every body the Worker reads is read within its cap", async () => {
     assert.match(body, /readBounded\(request, MAX_[A-Z_]+\)/, `${handler} reads its body within a cap`);
   }
 });
+
+// Names every plain object answers to without holding them.
+const INHERITED = ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf", "isPrototypeOf"];
+
+test("a name every object inherits is no model and no network", () => {
+  const ask = { state: "s", questions: { q: { type: "noul", instructions: "Is it?" } } };
+  for (const name of INHERITED) {
+    assert.match(String(gate.clefInput({ ...ask, model: name }).why), /no model/, `a request naming ${name}`);
+    assert.equal(gate.clefInput({ ...ask, model: "clef" }, name).model, "@cf/cloudflare/clef-flash", `a config naming ${name} serves the fast one`);
+    assert.equal(gate.clefInput(ask, name).model, "@cf/cloudflare/clef-flash", `and to a request naming no model too (${name})`);
+    assert.equal(gate.NETWORKS.get?.(name), undefined, `no network ${name}`);
+  }
+  assert.equal(gate.NETWORKS.get("arc-testnet").chainId, 5042002);
+  assert.deepEqual([...gate.NETWORKS.keys()], ["arc-mainnet", "arc-testnet"]);
+});
+
+// The gateway's own source, its comments and its strings left out: what it runs.
+async function sourceCode() {
+  const { readFileSync, readdirSync } = await import("node:fs");
+  const dir = new URL("../src/", import.meta.url);
+  const token = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`/g;
+  return readdirSync(dir).filter((f) => f.endsWith(".js")).map((f) => [f, readFileSync(new URL(f, dir), "utf8").replace(token, (t) => (t.startsWith("/") ? " " : '""'))]);
+}
+
+test("every allowlist and lookup the gateway makes is a Map, a Set or its own keys", async () => {
+  for (const [file, code] of await sourceCode()) {
+    for (const [what, pattern] of [
+      ["an `in` test, which finds what an object inherits", /\bin\b/],
+      ["a table kept as a plain object: keep it as a Map or a Set", /\b(?:const|let|var)\s+[A-Z][A-Z0-9_]*\s*=\s*(?:Object\.freeze\(\s*)?\{/],
+      ["a table looked up by a name in brackets: use .get or .has", /\b[A-Z][A-Z0-9_]*\s*\[/],
+    ]) {
+      const at = code.search(pattern);
+      assert.equal(at, -1, `${file}: ${what}: …${code.slice(Math.max(0, at - 40), at + 40)}…`);
+    }
+  }
+});

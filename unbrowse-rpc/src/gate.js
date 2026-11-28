@@ -7,11 +7,13 @@
 import { secp256k1 } from "@noble/curves/secp256k1";
 import { keccak_256 } from "@noble/hashes/sha3";
 
-/** The Arc networks the gateway relays to, and the upstream each one goes to (the key is appended from a secret). */
-export const NETWORKS = {
-  "arc-mainnet": { chainId: 5042, upstream: "https://arc-mainnet.g.alchemy.com/v2/" },
-  "arc-testnet": { chainId: 5042002, upstream: "https://arc-testnet.g.alchemy.com/v2/" },
-};
+/** The Arc networks the gateway relays to, and the upstream each one goes to (the key is appended from a secret). A Map,
+ *  as every table here is: a name from a request is looked up among the names put in, never among what a plain object
+ *  inherits (`constructor`, `__proto__`). */
+export const NETWORKS = new Map([
+  ["arc-mainnet", { chainId: 5042, upstream: "https://arc-mainnet.g.alchemy.com/v2/" }],
+  ["arc-testnet", { chainId: 5042002, upstream: "https://arc-testnet.g.alchemy.com/v2/" }],
+]);
 
 /** The methods a node calls (`unbrowse-node/app/src/rpc.rs`, `proof.rs`, `chain/`), and nothing else: no filters,
  *  traces or debug methods, which a node never needs and which cost the most upstream. */
@@ -192,7 +194,10 @@ export async function readBounded(request, max) {
 /** The pass scope a node signs for Clef (`passMessage(CLEF_SCOPE, expiry)`): a pass for a chain is not one for Clef. */
 export const CLEF_SCOPE = "clef";
 /** The models a node may name (`TYPESAFE_MODEL`), and the Workers AI model each one is. */
-export const CLEF_MODELS = { clef: "@cf/cloudflare/clef", "clef-flash": "@cf/cloudflare/clef-flash" };
+export const CLEF_MODELS = new Map([
+  ["clef", "@cf/cloudflare/clef"],
+  ["clef-flash", "@cf/cloudflare/clef-flash"],
+]);
 /** The question types Clef answers. */
 export const CLEF_QUESTION_TYPES = new Set(["noul", "choice", "score"]);
 /** The most questions one request asks: Clef's own limit. The node asks at most fifty at a time. */
@@ -208,10 +213,10 @@ export const CLEF_SERVED = "clef-flash";
  *  request names, and the answer says which one answered (its `model`). */
 export function clefInput(body, served = CLEF_SERVED) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return { why: "a System One request is {model, state, questions}" };
-  const asked = String(body.model ?? served).trim();
-  if (!CLEF_MODELS[asked]) return { why: `no model ${asked}: ${Object.keys(CLEF_MODELS).join(" or ")}` };
-  const name = CLEF_MODELS[served] ? served : CLEF_SERVED;
-  const model = CLEF_MODELS[name];
+  const name = CLEF_MODELS.has(served) ? served : CLEF_SERVED;
+  const asked = String(body.model ?? name).trim();
+  if (!CLEF_MODELS.has(asked)) return { why: `no model ${asked}: ${[...CLEF_MODELS.keys()].join(" or ")}` };
+  const model = CLEF_MODELS.get(name);
   if (body.state === undefined || body.state === null) return { why: "the request names no state" };
   const questions = body.questions;
   if (!questions || typeof questions !== "object" || Array.isArray(questions)) return { why: "questions is a map of id to question" };

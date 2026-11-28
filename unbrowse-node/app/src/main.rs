@@ -3876,54 +3876,62 @@ fn backoff(wait: &mut std::time::Duration) -> std::time::Duration {
 const GATEWAY_KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Signs and holds the running node's pass for Unbrowse's RPC gateway on the network it runs on (`gateway`), before its
-/// chain starts, and again every `gateway::RENEW`: the chain reads through the gateway while it takes the node, and the
-/// network's public RPC otherwise. Nothing on the devnet, and nothing while `UNBROWSE_RPC` names an RPC by hand.
+/// chain starts when the key opens in time, and whenever it opens after that, however late (`gateway::pass_due`); then
+/// again every `gateway::RENEW`. The chain reads through the gateway while it takes the node, and the network's public
+/// RPC otherwise. Nothing on the devnet, and nothing while `UNBROWSE_RPC` names an RPC by hand.
 async fn hold_gateway_pass(n: &Arc<Node>) {
     let Ok(chain::Mode::Live(l)) = chain::chosen() else { return };
     if std::env::var("UNBROWSE_RPC").is_ok_and(|v| !v.trim().is_empty()) || crate::gateway::base().is_none() {
         return;
     }
+    let network = l.net.name;
     // The key opens beside the chain's start (the identity is read in parallel): wait for it a little, so a node whose
-    // key opens a moment later still reads through the gateway, and say so when it never opens.
+    // key opens a moment later starts its chain through the gateway. One that opens later still is used when it does.
     let waited = std::time::Instant::now();
-    let keys = loop {
+    let signed = loop {
         match n.key() {
-            Ok(k) => break k,
+            Ok(k) => match crate::gateway::hold(k, network) {
+                Ok(()) => break true,
+                Err(e) => {
+                    eprintln!("rpc: no pass for Unbrowse's RPC yet ({e}): the node reads the network's public RPC meanwhile");
+                    break false;
+                }
+            },
             Err(e) if waited.elapsed() >= GATEWAY_KEY_WAIT => {
-                eprintln!("rpc: no pass for Unbrowse's RPC, the node's key isn't open ({e}): the node reads the network's public RPC until it starts again");
-                return;
+                eprintln!("rpc: no pass for Unbrowse's RPC yet, the node's key isn't open ({e}): the node reads the network's public RPC until it opens");
+                break false;
             }
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
         }
     };
-    if let Err(e) = crate::gateway::hold(keys, l.net.name) {
-        eprintln!("rpc: no pass for Unbrowse's RPC ({e}): the node reads the network's public RPC");
-        return;
-    }
     let node = n.clone();
-    let network = l.net.name;
     tokio::spawn(async move {
-        // Every RETAKE: a node off the gateway (refused before its owner signed in, or the gateway didn't answer) asks
-        // it again and moves back when it answers; every RENEW the pass is renewed, and a node on the gateway reads
-        // with the new one.
-        let mut renewed_at = std::time::Instant::now();
+        // A pass is signed once the key opens and every RENEW after; every RETAKE a node off the gateway (refused before
+        // its owner signed in, the gateway didn't answer, or it had no pass yet) asks it again and moves back when it
+        // answers; a node on the gateway reads with the newest pass.
+        let mut signed_at = signed.then(std::time::Instant::now);
+        let mut asked_at = std::time::Instant::now();
         loop {
-            tokio::time::sleep(crate::gateway::RETAKE).await;
-            if renewed_at.elapsed() >= crate::gateway::RENEW {
-                renewed_at = std::time::Instant::now();
+            tokio::time::sleep(crate::gateway::keeper_wait(signed_at.is_some())).await;
+            let first = signed_at.is_none();
+            if crate::gateway::pass_due(signed_at, std::time::Instant::now()) {
                 match node.key().and_then(|k| crate::gateway::hold(k, network)) {
-                    Ok(()) if chain::on_gateway() => {
-                        if let Some(url) = crate::gateway::url_for(network) {
-                            chain::use_rpc(&url);
+                    Ok(()) => {
+                        signed_at = Some(std::time::Instant::now());
+                        if chain::on_gateway() {
+                            if let Some(url) = crate::gateway::url_for(network) {
+                                chain::use_rpc(&url);
+                            }
                         }
                     }
-                    Ok(()) => {}
-                    Err(e) => eprintln!("rpc: couldn't renew the pass for Unbrowse's RPC: {e}"),
+                    Err(e) if !first => eprintln!("rpc: couldn't renew the pass for Unbrowse's RPC: {e}"),
+                    Err(_) => continue,
                 }
             }
-            if chain::on_gateway() {
+            if chain::on_gateway() || !(first || asked_at.elapsed() >= crate::gateway::RETAKE) {
                 continue;
             }
+            asked_at = std::time::Instant::now();
             if let Some(url) = crate::gateway::url_held(network) {
                 if chain::retake(&url).await {
                     crate::gateway::unrefuse();
@@ -3934,23 +3942,17 @@ async fn hold_gateway_pass(n: &Arc<Node>) {
     });
 }
 
-/// Holds the running node's pass for the gateway's Clef (`gateway::keep_clef_pass`), once its key opens, renewed every
-/// `gateway::RENEW`: the decision model a node with no model key of its own asks (`learn::ask_clef`). Whatever the chain runs
-/// on, or none; nothing while the gateway is off or a model key is named by hand.
-async fn hold_clef_pass(n: Arc<Node>) {
-    if !crate::gateway::clef_wanted() {
-        return;
-    }
-    let hold = || n.key().and_then(|k| crate::gateway::hold_clef(k));
-    if let Err(e) = crate::gateway::keep_clef_pass(hold, GATEWAY_KEY_WAIT, crate::gateway::RENEW, None).await {
-        eprintln!("judge: no pass for the gateway's Clef, the node's key isn't open ({e}): the rule decides until the node starts again");
-    }
+/// Says how the running node signs its pass for the gateway's Clef (`gateway::sign_clef_with`): with its key as it is
+/// when Clef is asked (`learn::ask_clef`), so a key that opens after the start is used from then, with no restart.
+fn sign_clef_passes(n: &Arc<Node>) {
+    let node = n.clone();
+    crate::gateway::sign_clef_with(Box::new(move || node.key().and_then(|k| crate::gateway::sign_clef(k))));
 }
 
 /// Starts the chain, trying again until it starts: an RPC that doesn't answer yet, or a devnet that can't start yet,
 /// is said in the chain's status meanwhile.
 async fn start_chain(n: &Arc<Node>) {
-    tokio::spawn(hold_clef_pass(n.clone()));
+    sign_clef_passes(n);
     hold_gateway_pass(n).await;
     let mut wait = BOOT_RETRY;
     loop {
