@@ -355,7 +355,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 if text_arg(&args, "goal").is_empty() && pages_arg(&args).is_empty() {
                     return Err(Failed::from((StatusCode::BAD_REQUEST, "unbrowse_do needs goal".to_string())));
                 }
-                let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")), session: text_arg(&args, "session"), browser: text_arg(&args, "browser"), fields: list_arg(&args, "fields"), many: false, budget_usdc: args.get("budget_usdc").and_then(Value::as_f64) };
+                let body = DoBody::from_args(&args);
                 match pages_arg(&args) {
                     // One ask for the batch, collected whole by it, and one for each page (`pages::do_pages_asked`).
                     pages if !pages.is_empty() => do_pages_asked(node, a, body, pages, &args).await,
@@ -367,11 +367,11 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                     // the browser for answers with the same call, letting it.
                     _ => {
                         let (n, a2, key) = (node.clone(), a.clone(), in_flight(&body));
+                        let mut again = body.args();
+                        again["browser"] = json!("auto");
                         asks::answer_within(&a.name, key, asks::wait_of(&args), move || async move {
                             do_goal_said(&n, &a2, body).await.map_err(|mut f| {
                                 if f.status == BROWSER_DECLINED {
-                                    let mut again = args.clone();
-                                    again["browser"] = json!("auto");
                                     f.said = Some(crate::outcome::Said::new(crate::outcome::Outcome::BrowserDeclined, "browser.declined").then("unbrowse_do", again));
                                 }
                                 f
@@ -683,7 +683,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
             plainly(async move {
                 let browser = tokio::task::spawn_blocking(crate::browsers::state).await.unwrap_or("missing");
                 let owner = crate::hands::owner_reach(node.events.watchers(), crate::browsers::headless_only());
-                Ok(json!({ "agent": a.name, "address": a.address, "node": node.info.name, "browser": browser, "browser_fetch": crate::browsers::fetch_allowed(), "call_browser": true, "owner": owner }))
+                Ok(json!({ "agent": a.name, "address": a.address, "node": node.info.name, "browser": browser, "browser_fetch": crate::browsers::fetch_runs(), "call_browser": true, "owner": owner }))
             })
         },
     },
@@ -955,7 +955,7 @@ pub(crate) fn manifest() -> Value {
     })
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub(crate) struct DoBody {
     goal: String,
     /// A page that does it, learned from when no route does yet.
@@ -979,8 +979,52 @@ pub(crate) struct DoBody {
     /// as one over the owner's per-fetch maximum is. It only lowers the owner's maximum, never raises it.
     #[serde(default)]
     budget_usdc: Option<f64>,
+    /// How long the caller waits for the reply, in ms (`asks::wait_of`); unsaid is the default wait.
+    #[serde(default)]
+    wait_ms: Option<u64>,
     // An older agent's `pays_usd` and `pays` are read past: the node pays a route's fee itself, up to the owner's
     // per-fetch maximum, whatever the agent says.
+}
+
+impl DoBody {
+    /// One page's ask as `unbrowse_do`'s arguments say it: the one reading of them.
+    pub(crate) fn from_args(args: &Value) -> DoBody {
+        DoBody {
+            goal: text_arg(args, "goal"),
+            url: text_arg(args, "url"),
+            inputs: strings(args.get("inputs")),
+            session: text_arg(args, "session"),
+            browser: text_arg(args, "browser"),
+            fields: list_arg(args, "fields"),
+            many: false,
+            budget_usdc: args.get("budget_usdc").and_then(Value::as_f64),
+            wait_ms: args.get("wait_ms").and_then(Value::as_u64),
+        }
+    }
+
+    /// The arguments that ask this page again as it was asked, every field the caller gave as given (`from_args`
+    /// reads them back the same): what a `next` repeating the ask carries. A field left unsaid stays unsaid.
+    pub(crate) fn args(&self) -> Value {
+        let mut a = json!({ "goal": self.goal });
+        let o = a.as_object_mut().expect("an object");
+        let texts = [("url", &self.url), ("session", &self.session), ("browser", &self.browser)];
+        for (k, v) in texts.into_iter().filter(|(_, v)| !v.is_empty()) {
+            o.insert(k.into(), json!(v));
+        }
+        if !self.inputs.is_empty() {
+            o.insert("inputs".into(), json!(self.inputs));
+        }
+        if !self.fields.is_empty() {
+            o.insert("fields".into(), json!(self.fields));
+        }
+        if let Some(b) = self.budget_usdc {
+            o.insert("budget_usdc".into(), json!(b));
+        }
+        if let Some(w) = self.wait_ms {
+            o.insert("wait_ms".into(), json!(w));
+        }
+        a
+    }
 }
 
 /// What every logins reply says of making a login, so an agent shown none (or none for the site it is on) knows its

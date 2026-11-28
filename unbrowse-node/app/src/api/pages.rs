@@ -104,6 +104,7 @@ fn bodies(body: &DoBody, pages: &[Page]) -> Vec<DoBody> {
             fields: body.fields.clone(),
             many: true,
             budget_usdc: body.budget_usdc,
+            wait_ms: body.wait_ms,
         })
         .collect()
 }
@@ -667,7 +668,7 @@ mod fit_tests {
     #[tokio::test]
     async fn a_batch_hands_back_what_finished_when_its_limit_runs_out() {
         static WALKS: std::sync::LazyLock<std::sync::Mutex<Walks>> = std::sync::LazyLock::new(Default::default);
-        let body = |url: &str| DoBody { goal: "list the items".into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
+        let body = |url: &str| DoBody { goal: "list the items".into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
         let sites = vec![vec![(0, body("https://slow.example/a"))], vec![(1, body("https://quick.example/b"))]];
         let run = |(i, page): (usize, DoBody)| async move {
             if page.url.contains("slow") {

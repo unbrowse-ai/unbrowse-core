@@ -1512,7 +1512,8 @@ pub(crate) fn binary() -> Result<PathBuf, String> {
         .chain(built)
         .flatten()
         .find(|p| p.is_file())
-        .ok_or_else(|| "the node's browser program isn't installed: its owner downloads it in the Unbrowse app (Settings, Browser, Download Chrome for Testing)".to_string())
+        // The program isn't here, so what stops a fetch of it is this build's (`browsers::fetch_blocked_on`).
+        .ok_or_else(|| format!("the node's browser program isn't installed: {}", crate::browsers::how_to_get(crate::update::browser_unfetchable())))
 }
 
 /// A command the node's browser doesn't take, ending with the door that does what it was for (UNB-148). The site's

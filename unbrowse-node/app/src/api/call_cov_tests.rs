@@ -308,7 +308,7 @@ fn a_batch_of_more_pages_than_one_call_takes_is_refused_before_any_is_walked() {
     let args = json!({ "pages": many() });
     let batch = pages::pages_arg(&args);
     assert_eq!(batch.len(), pages::MOST_PAGES + 1);
-    let body = || DoBody { goal: "list them".into(), url: String::new(), inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
+    let body = || DoBody { goal: "list them".into(), url: String::new(), inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let asked = rt.block_on(pages::do_pages_asked(&node, &agent, body(), pages::pages_arg(&args), &args)).expect_err("refused");
     assert_eq!(asked.status, StatusCode::BAD_REQUEST);
     assert!(asked.error.contains("101 pages: one call takes at most 100"), "{}", asked.error);

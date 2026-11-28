@@ -37,7 +37,13 @@ pub(super) fn strings(v: Option<&Value>) -> HashMap<String, String> {
 pub(super) fn in_mcp_session(headers: &HeaderMap, mut args: Value) -> Value {
     let Some(mcp) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) else { return args };
     let named = text_arg(&args, "session");
-    let session = if named.trim().is_empty() { format!("mcp:{mcp}") } else { format!("mcp:{mcp}/{}", named.trim()) };
+    let own = format!("mcp:{mcp}");
+    // A session this client's own already (said back in a `next` that asks again) is the same one, never one inside it.
+    let session = match named.trim() {
+        "" => own,
+        n if n == own || n.starts_with(&format!("{own}/")) => n.to_string(),
+        n => format!("{own}/{n}"),
+    };
     if let Some(o) = args.as_object_mut() {
         o.insert("session".into(), json!(session));
     }

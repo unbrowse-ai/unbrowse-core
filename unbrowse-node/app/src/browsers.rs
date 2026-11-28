@@ -638,6 +638,40 @@ pub fn fetch_allowed() -> bool {
     store::load_settings().fetch_browser
 }
 
+/// What stops a fetch from bringing what the browser lacks, when something does. The program fetches its own Chromium,
+/// so a fetch fails only where the program is missing and no release holds one for this node
+/// (`update::browser_unfetchable`): `install` asks `update::browser_package` for it, which refuses then.
+pub fn fetch_blocked_on(program_here: bool, unfetchable: Option<crate::update::Unfetchable>) -> Option<crate::update::Unfetchable> {
+    if program_here {
+        None
+    } else {
+        unfetchable
+    }
+}
+
+/// The same, on this node as it is: the one reading `may_have`, `ensure` and what `Missing` says share.
+fn fetch_blocked() -> Option<crate::update::Unfetchable> {
+    fetch_blocked_on(crate::browse::binary().is_ok(), crate::update::browser_unfetchable())
+}
+
+/// Whether a fetch of what the browser lacks would run and can bring it: the owner lets the node fetch, and nothing
+/// on this build stops it (`fetch_blocked`).
+pub fn fetch_runs() -> bool {
+    fetch_allowed() && fetch_blocked().is_none()
+}
+
+/// How the owner gets the browser, in an agent's words (never a command, `said_to_agents`): in the app, where a fetch
+/// can bring it, else what this build needs instead.
+pub fn how_to_get(blocked: Option<crate::update::Unfetchable>) -> &'static str {
+    match blocked {
+        None => "its owner downloads it in the Unbrowse app (Settings, Browser, Download Chrome for Testing)",
+        Some(crate::update::Unfetchable::Source) => {
+            "this node was built from source, so no release holds a browser program to download: its owner builds the browser program from the same source and gives it to the node"
+        }
+        Some(crate::update::Unfetchable::NoRelease) => "no release has a browser program for this machine to download: its owner gives the node one built for this machine",
+    }
+}
+
 /// How a call may use the browser: `unbrowse_do`'s `browser`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Use {
@@ -686,25 +720,33 @@ pub const CODE: &str = "browser_missing";
 impl Missing {
     /// What `need` lacks now, said with what to do.
     pub fn now(need: Need) -> Missing {
-        let lacking = lacking(need);
         let (running, error) = {
             let d = DOWNLOAD.locked();
             (d.running, d.error.clone())
         };
+        let mut m = Missing::of(lacking(need), running, error, fetch_blocked());
+        m.state = if running { "installing" } else { state() };
+        m
+    }
+
+    /// What lacking `lacking` says, with a fetch `running` or failed (`error`), and what stops one (`blocked`).
+    pub fn of(lacking: Vec<&'static str>, running: bool, error: Option<String>, blocked: Option<crate::update::Unfetchable>) -> Missing {
         let what = match (lacking.contains(&"program"), lacking.contains(&"chromium")) {
             (true, true) => "the node's browser isn't installed (neither its browser program nor a Chromium)",
             (true, false) => "the node's browser program isn't installed",
             _ => "the node has no Chromium browser to walk the page in",
         };
         // Said in the app's words, never as a command (`said_to_agents`): the agent's person may have no terminal. The
-        // `install` field beside it still names the command, for a script that runs it itself.
-        let how = "its owner downloads it in the Unbrowse app (Settings, Browser, Download Chrome for Testing)";
+        // `install` field beside it still names the command, for a script that runs it itself. Where this build
+        // can't fetch it, the app's download would fail: what it needs instead is said.
+        let how = how_to_get(blocked);
         let message = match (running, error) {
             (true, _) => format!("this needs the node's browser, which it is fetching now: try again in a minute ({what})"),
             (false, Some(e)) => format!("this needs the node's browser: {what}, and fetching it failed ({e}). To get it, {how}"),
+            (false, None) if blocked.is_some() => format!("this needs the node's browser: {what}, and {how}"),
             (false, None) => format!("this needs the node's browser: {what}. To get it, {how}"),
         };
-        Missing { message, lacking, state: if running { "installing" } else { state() }, declined: false }
+        Missing { message, lacking, state: if running { "installing" } else { "missing" }, declined: false }
     }
 
     /// The call said `browser: never`, and the goal needs the browser: what was declined, and how to let this one call
@@ -729,7 +771,7 @@ impl Missing {
         if self.declined {
             return serde_json::json!({ "error": self.message, "code": CODE, "browser": self.state, "declined": true });
         }
-        serde_json::json!({ "error": self.message, "code": CODE, "browser": self.state, "missing": self.lacking, "install": INSTALL, "fetch": fetch_allowed() })
+        serde_json::json!({ "error": self.message, "code": CODE, "browser": self.state, "missing": self.lacking, "install": INSTALL, "fetch": fetch_runs() })
     }
 }
 
@@ -757,7 +799,7 @@ fn step(how: Use, lacking: &[&str], fetch: bool) -> Step {
 /// Whether a call may have the browser for `need`, as `how` allows: here already, or fetched for it (`ensure` would
 /// make it ready). Nothing is fetched or opened.
 pub fn may_have(need: Need, how: Use) -> bool {
-    matches!(step(how, &lacking(need), fetch_allowed()), Step::Ready | Step::Fetch)
+    matches!(step(how, &lacking(need), fetch_runs()), Step::Ready | Step::Fetch)
 }
 
 /// How long a call waits for the browser the node is fetching for it before answering `browser_missing` with
@@ -768,7 +810,7 @@ const FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
 /// owner lets the node fetch it (`fetch_browser`). Blocking: run it off the async threads.
 pub fn ensure(node: &Arc<crate::Node>, need: Need, how: Use) -> Result<(), Missing> {
     apply();
-    match step(how, &lacking(need), fetch_allowed()) {
+    match step(how, &lacking(need), fetch_runs()) {
         Step::Ready => return Ok(()),
         Step::Declined => return Err(Missing::declined(need)),
         Step::Missing => return Err(Missing::now(need)),
@@ -888,6 +930,76 @@ mod addon_tests {
         assert_eq!(Use::parse("if_present").unwrap(), Use::IfPresent);
         assert_eq!(Use::parse("never").unwrap(), Use::Never);
         assert!(Use::parse("sometimes").unwrap_err().contains("auto, if_present or never"));
+    }
+
+    /// This test build is a node built from source, and no release holds its browser program (`update::browser_package`
+    /// refuses it): where the program is missing, nothing says the browser can be had, a fetch that would fail is never
+    /// offered, and no one is told to download it in the app, whatever the owner's fetch setting.
+    #[test]
+    fn a_source_build_never_promises_a_browser_program_it_cannot_fetch() {
+        let home = store::scratch_home("source-build-browser");
+        store::use_home(&home);
+        if crate::update::released() || crate::browse::binary().is_ok() {
+            // A released build, or a program found anyway (UNBROWSE_BROWSER, a build beside the engine).
+            return;
+        }
+        store::save_settings(&store::Settings { fetch_browser: true, ..store::Settings::default() }).unwrap();
+        // What each need lacks here (a walk needs no program, only a Chromium, which may be here).
+        for need in [Need::Hands, Need::Walk].into_iter().filter(|n| !lacking(*n).is_empty()) {
+            assert!(!may_have(need, Use::Auto), "{need:?}: a fetch here fails");
+            let m = Missing::now(need);
+            assert!(!m.message.contains("Download Chrome for Testing"), "{need:?}: {}", m.message);
+            assert!(m.message.contains("built from source"), "{need:?}: {}", m.message);
+            assert!(crate::said_to_agents::commands_in(&m.message).is_empty(), "{need:?}: {}", m.message);
+            assert_eq!(m.body()["fetch"], false, "{need:?}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// What a call is told it may have, and what the node then does (`may_have` and `ensure` take the same `step`), for
+    /// a build that is `released` or not, on `machine`, with or without its program, the owner letting it fetch: the
+    /// step, the words an agent hears, and whether its `fetch` says a fetch runs.
+    fn on_build(released: bool, machine: Option<&str>, program_here: bool) -> (Step, String, bool) {
+        let blocked = fetch_blocked_on(program_here, crate::update::browser_unfetchable_on(released, machine));
+        let lacks: Vec<&'static str> = if program_here { vec!["chromium"] } else { vec!["program", "chromium"] };
+        let fetch = blocked.is_none();
+        let m = Missing::of(lacks.clone(), false, None, blocked);
+        assert!(crate::said_to_agents::commands_in(&m.message).is_empty(), "never a command: {}", m.message);
+        (step(Use::Auto, &lacks, fetch), m.message, fetch)
+    }
+
+    /// A released build on a machine a release builds a browser for fetches whatever its browser lacks, the program
+    /// included, and says to get it in the app.
+    #[test]
+    fn a_release_build_fetches_whatever_its_browser_lacks() {
+        for program_here in [false, true] {
+            let (step, said, fetch) = on_build(true, Some("darwin-arm64"), program_here);
+            assert_eq!((step, fetch), (Step::Fetch, true), "program here: {program_here}");
+            assert!(said.contains("Download Chrome for Testing"), "{said}");
+        }
+    }
+
+    /// A node built from source has no release to fetch its program from: without the program, a call is never told
+    /// it may have the browser, nor sent to the app's download; with it, the program still fetches its own Chromium.
+    #[test]
+    fn a_source_build_fetches_only_what_its_own_program_can() {
+        let (step, said, fetch) = on_build(false, Some("darwin-arm64"), false);
+        assert_eq!((step, fetch), (Step::Missing, false));
+        assert!(said.contains("built from source") && !said.contains("Download Chrome for Testing"), "{said}");
+        let (step, said, fetch) = on_build(false, Some("darwin-arm64"), true);
+        assert_eq!((step, fetch), (Step::Fetch, true), "its program fetches Chromium");
+        assert!(said.contains("Download Chrome for Testing"), "{said}");
+    }
+
+    /// A released build on a machine no release builds a browser for has none to fetch: without the program it is
+    /// never promised, and the words say a program built for this machine is what it needs.
+    #[test]
+    fn a_machine_no_release_has_a_browser_for_is_never_promised_one() {
+        let (step, said, fetch) = on_build(true, None, false);
+        assert_eq!((step, fetch), (Step::Missing, false));
+        assert!(said.contains("for this machine") && !said.contains("Download Chrome for Testing"), "{said}");
+        let (step, _, fetch) = on_build(true, None, true);
+        assert_eq!((step, fetch), (Step::Fetch, true), "its program fetches Chromium");
     }
 
     /// The answer an agent gets says what's missing and how to get it, under its own code.

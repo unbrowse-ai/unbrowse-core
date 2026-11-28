@@ -1637,10 +1637,36 @@ fn carry_browser(reg: &str, targets: &Targets, version: &str, machine: &str, dir
     }
 }
 
+/// Why no release holds a browser program for this node to fetch, when none does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unfetchable {
+    /// The node was built from source: no release is this node, so none holds its browser.
+    Source,
+    /// A released node on a machine no release builds a browser for.
+    NoRelease,
+}
+
+/// Why no browser program can be fetched for this node, when none can: the one reading `browser_package` and the
+/// browser's own guidance (`browsers::fetch_blocked`) share.
+pub fn browser_unfetchable() -> Option<Unfetchable> {
+    browser_unfetchable_on(released(), platform())
+}
+
+/// The same, for a build that is `released` or not, on `machine` (`platform`).
+pub fn browser_unfetchable_on(released: bool, machine: Option<&str>) -> Option<Unfetchable> {
+    match (released, machine) {
+        (false, _) => Some(Unfetchable::Source),
+        (true, None) => Some(Unfetchable::NoRelease),
+        (true, Some(_)) => None,
+    }
+}
+
 /// The browser add-on's package for this machine, of the release this node is.
 pub fn browser_package() -> Result<Vec<u8>, String> {
-    if !released() {
-        return Err("this node was built from source, so no release holds its browser: build it (cargo build --release in unbrowse-browser/cli) and run `unbrowse browser install --from <the program it built>`".into());
+    match browser_unfetchable() {
+        Some(Unfetchable::Source) => return Err("this node was built from source, so no release holds its browser: build it (cargo build --release in unbrowse-browser/cli) and run `unbrowse browser install --from <the program it built>`".into()),
+        Some(Unfetchable::NoRelease) => return Err("there is no released browser for this machine".into()),
+        None => {}
     }
     let machine = platform().ok_or("there is no released browser for this machine")?;
     browser_tarball(

@@ -533,7 +533,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                         // Asking the page again learns the route again; a caller with no browser to drive is told
                         // only that, never handed a page it can't open.
                         if lost && !browse {
-                            return Err(lost_route(e, &goal, &url, &body));
+                            return Err(lost_route(e, &body));
                         }
                         failed = failed.or(Some(json!({ "route_id": route.id, "error": e })));
                         Err(Unlearned::Hands(format!("{} doesn't answer on its own: {e}", found_by(walked.is_some()))))
@@ -723,20 +723,10 @@ fn walk_call_failed(status: StatusCode, e: String, route: &store::Route, walked:
     format!("{by} kept a {} route for {}, but the node could not find it when it tried to answer. {then}", route.method, route.site)
 }
 
-/// A route lost before it answered, for a caller that can't be sent to the browser: why, and the same ask again
-/// (its goal, page, values and browser), which learns the route anew.
-pub(super) fn lost_route(why: String, goal: &str, url: &str, body: &DoBody) -> Failed {
-    let mut again = json!({ "goal": goal, "url": url });
-    if !body.inputs.is_empty() {
-        again["inputs"] = json!(body.inputs);
-    }
-    if !body.fields.is_empty() {
-        again["fields"] = json!(body.fields);
-    }
-    if !body.browser.trim().is_empty() {
-        again["browser"] = json!(body.browser.trim());
-    }
-    Failed::new(StatusCode::INTERNAL_SERVER_ERROR, why, Said::new(Outcome::CallFailed, "goal.route_lost").then("unbrowse_do", again))
+/// A route lost before it answered, for a caller that can't be sent to the browser: why, and the same ask again, every
+/// field as the caller gave it (`DoBody::args`), which learns the route anew.
+pub(super) fn lost_route(why: String, body: &DoBody) -> Failed {
+    Failed::new(StatusCode::INTERNAL_SERVER_ERROR, why, Said::new(Outcome::CallFailed, "goal.route_lost").then("unbrowse_do", body.args()))
 }
 
 /// Whether a read is worth one more call before anything else is tried: a page's own state sometimes ships without its

@@ -123,6 +123,10 @@ pub(crate) const TOOLS: &[&str] = &["unbrowse_do", "unbrowse_call", "unbrowse_br
 /// The tools a `next` may name: those, and the search for a page or a route when no page was given.
 pub(crate) const NEXT_TOOLS: &[&str] = &["unbrowse_do", "unbrowse_call", "unbrowse_browse", "unbrowse_challenge", "unbrowse_search", "unbrowse_setup"];
 
+/// The most a `next`'s arguments carry, as compact JSON: a quarter of what a reply carries (`run::REPLY_BUDGET`), so
+/// the reply has room for what it says beside its next. A `next` is never cut to fit (`run::held_to_ceiling`).
+pub(crate) const NEXT_MOST: usize = crate::run::REPLY_BUDGET / 4;
+
 /// An outcome, the reader that decided it, and the call to make next.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Said {
@@ -138,9 +142,11 @@ impl Said {
         Said { outcome, from, next: None }
     }
 
-    /// The same, with the call to make next.
+    /// The same, with the call to make next: every `next` is made here. A call whose arguments are over `NEXT_MOST` is
+    /// left out, never shortened: cut to fit a reply, it would be another call (an input the caller never sent).
     pub(crate) fn then(mut self, tool: &str, args: Value) -> Said {
-        self.next = Some(json!({ "tool": tool, "args": args }));
+        let fits = serde_json::to_vec(&args).is_ok_and(|b| b.len() <= NEXT_MOST);
+        self.next = fits.then(|| json!({ "tool": tool, "args": args }));
         self
     }
 

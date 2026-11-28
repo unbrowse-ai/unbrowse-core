@@ -200,8 +200,15 @@ pub(crate) fn held_to_ceiling(reply: &mut serde_json::Value) {
             break;
         }
     }
+    // A next bigger than every text is left out before a text is cut for it; the rest only once the texts are cut.
+    if size(reply) > REPLY_BUDGET {
+        nexts_to_ceiling(reply, true);
+    }
     if size(reply) > REPLY_BUDGET {
         texts_to_ceiling(reply, SAYING);
+    }
+    if size(reply) > REPLY_BUDGET {
+        nexts_to_ceiling(reply, false);
     }
     if answers && size(reply) > REPLY_BUDGET {
         eprintln!("reply: {} bytes over the ceiling, none of them an answer's data", size(reply) - REPLY_BUDGET);
@@ -239,7 +246,53 @@ fn texts_to_ceiling(reply: &mut serde_json::Value, saying: usize) {
     }
 }
 
-/// The JSON pointer and length in characters of the longest text in `v`.
+/// What is over the ceiling, taken from the reply's `next`s, each left out whole and the biggest first: a `next` is a
+/// call made as given, so one is never cut (`outcome::Said::then`). `bigger_than_texts`: only those bigger than the
+/// reply's longest text, before any text is cut. Said in `nexts_left_out`, the places each was at.
+fn nexts_to_ceiling(reply: &mut serde_json::Value, bigger_than_texts: bool) {
+    let mut left_out: Vec<String> = reply["nexts_left_out"]["at"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
+    // The record is part of the reply it is measured with, so saying what was left out never takes it over again.
+    while size(reply) > REPLY_BUDGET {
+        let mut at = Vec::new();
+        nexts_in(reply, String::new(), &mut at);
+        let Some((biggest, bytes)) = at.into_iter().map(|p| (p.clone(), reply.pointer(&p).map_or(0, size))).max_by_key(|(_, b)| *b) else { break };
+        if bigger_than_texts {
+            let mut longest = (String::new(), 0usize);
+            longest_text(reply, String::new(), &mut longest);
+            if bytes <= longest.1 {
+                break;
+            }
+        }
+        let (parent, key) = biggest.rsplit_once('/').unwrap_or(("", "next"));
+        let Some(o) = reply.pointer_mut(parent).and_then(serde_json::Value::as_object_mut) else { break };
+        o.remove(key);
+        left_out.push(biggest);
+        let note = format!("The reply was over the {} KB a reply carries: the call to make next at each place here was left out whole, never cut; make the same call again as you made it.", REPLY_BUDGET / 1024);
+        if let Some(o) = reply.as_object_mut() {
+            o.insert("nexts_left_out".into(), serde_json::json!({ "at": left_out, "note": note }));
+        }
+    }
+}
+
+/// The JSON pointers of the `next`s in `v` (a call: an object with `tool` and `args`).
+fn nexts_in(v: &serde_json::Value, at: String, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(o) => {
+            for (k, x) in o {
+                let here = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
+                if k == "next" && x.get("tool").is_some() {
+                    out.push(here);
+                } else {
+                    nexts_in(x, here, out);
+                }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| nexts_in(x, format!("{at}/{i}"), out)),
+        _ => {}
+    }
+}
+
+/// The JSON pointer and length in characters of the longest text in `v`, a `next`'s left out: it is never cut.
 fn longest_text(v: &serde_json::Value, at: String, best: &mut (String, usize)) {
     match v {
         serde_json::Value::String(s) => {
@@ -249,7 +302,7 @@ fn longest_text(v: &serde_json::Value, at: String, best: &mut (String, usize)) {
             }
         }
         serde_json::Value::Object(o) => {
-            for (k, x) in o {
+            for (k, x) in o.iter().filter(|(k, x)| !(k.as_str() == "next" && x.get("tool").is_some())) {
                 longest_text(x, format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")), best);
             }
         }
@@ -3338,6 +3391,35 @@ mod tests {
         let before = small.clone();
         held_to_ceiling(&mut small);
         assert_eq!(small, before, "a reply under the ceiling is untouched");
+    }
+
+    /// A `next` is a call made as given, so the ceiling never cuts one: a text beside it is cut first, even one shorter
+    /// than the text inside the next, and where the nexts themselves are what is over, each is left out whole, the
+    /// biggest first, and said in `nexts_left_out`. Every next left is the call it was.
+    #[test]
+    fn the_ceiling_keeps_each_next_whole_or_leaves_it_out() {
+        let ask = |n: usize| serde_json::json!({ "tool": "unbrowse_do", "args": { "goal": "list the items", "inputs": { "q": format!("{n} {}", "lamp ".repeat(1500)) } } });
+        // One next whose value is the reply's longest text, beside a shorter text that is what goes over.
+        let mut one = serde_json::json!({ "how": "error", "error": "x".repeat(REPLY_BUDGET), "next": ask(0) });
+        held_to_ceiling(&mut one);
+        assert!(size(&one) <= REPLY_BUDGET, "{} bytes", size(&one));
+        assert_eq!(one["next"], ask(0), "the next is whole");
+        // Forty pages, each with a next: together over the ceiling, each one under it.
+        let pages: Vec<serde_json::Value> = (0..40).map(|i| serde_json::json!({ "url": format!("https://shop.example/p/{i}"), "how": "error", "next": ask(i) })).collect();
+        let mut batch = serde_json::json!({ "how": "pages", "pages": pages });
+        held_to_ceiling(&mut batch);
+        assert!(size(&batch) <= REPLY_BUDGET, "{} bytes", size(&batch));
+        let left: Vec<&serde_json::Value> = batch["pages"].as_array().unwrap().iter().filter_map(|p| p.get("next")).collect();
+        assert!(!left.is_empty() && left.len() < 40, "some kept, some left out: {}", left.len());
+        for (i, p) in batch["pages"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(p["url"], format!("https://shop.example/p/{i}"), "no text is cut for a next: {p}");
+            if let Some(next) = p.get("next") {
+                assert_eq!(next, &ask(i), "page {i}: a next is whole or not there");
+            }
+        }
+        let said = &batch["nexts_left_out"];
+        assert_eq!(said["at"].as_array().map(Vec::len), Some(40 - left.len()), "{said}");
+        assert!(said["note"].as_str().is_some_and(|n| n.contains("never cut")), "{said}");
     }
 
     /// A reply over the ceiling with no text in it is left as it is, said in the log: there is nothing a cut could keep
