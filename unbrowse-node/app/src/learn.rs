@@ -1880,13 +1880,6 @@ fn mint_trial_as_walked(
         route.plain_trial = Some(false);
         return route;
     }
-    // One a trial answered once is not one the page keeps: a value the walk shows made anew on each call answers a
-    // moment later and is refused later on, so its producer stays and the walk's value is never the session's.
-    if headers.iter().any(|(_, loc, _)| matches!(loc, Loc::Header(name) if unbrowse_learn::graph::made_per_call(walked, name))) {
-        eprintln!("   [route] keeps what the page makes: a value it writes anew on every call is never kept from one trial");
-        route.plain_trial = Some(false);
-        return route;
-    }
     let mut minted = route.graph.clone();
     for (n, loc, value) in &headers {
         let step = &mut minted.steps[*n];
@@ -3121,13 +3114,6 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     if let Some(again) = repeat_of(trace, &target) {
         settle_repeats(&mut graph, &again);
     }
-    // A value the walk shows made anew on each call is never kept, however it read above (the session's, a cookie
-    // of its name, a constant): it goes back to the signer, which finds what makes it, and the jar keeps none of it.
-    let per_call = unbrowse_learn::graph::keep_per_call_values_for_a_producer(&mut graph, walked);
-    if !per_call.is_empty() {
-        held.retain(|(k, _)| !per_call.iter().any(|n| n.eq_ignore_ascii_case(k)));
-        eprintln!("   [route] made anew on every call the walk made, kept for what makes it and never the session's: {}", per_call.join(", "));
-    }
     graph.page_origin = unbrowse_learn::graph::origin_of(root);
     let jar = unbrowse_learn::client::jar_name(&graph);
     // One address can answer many operations (a GraphQL endpoint): the body's values that name the operation are part
@@ -3290,11 +3276,6 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     }
     // Both judged now, by this build's rules: a route judged by others is read as unjudged.
     route.read_by = Some(store::ReadBy::current());
-    // The contract this build holds every route to: nothing the walk shows made anew per call is recalled. A route
-    // that still would says so once, for the x-ray (`kept-per-call`), naming the header and never its value.
-    for (step, header, class) in unbrowse_learn::graph::kept_though_made_per_call(&route.graph, walked) {
-        eprintln!("   [route] keeps a value its page made anew on every call: step {} sends {header} as {class}", step + 1);
-    }
     Ok(route)
 }
 

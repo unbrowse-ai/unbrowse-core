@@ -410,15 +410,6 @@ impl RouteClient {
         self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
         self.made.reach(crate::rung::Rung::Browser);
         said(&self.fell_back, why.to_string());
-        #[cfg(test)]
-        let sighting = match SIGHTED_IN_TEST.with(|t| t.borrow_mut().take()) {
-            Some(trace) => {
-                SIGHTED_AT_IN_TEST.with(|a| a.borrow_mut().push(root.to_string()));
-                Ok(crate::mint::Sighting { trace, session: Default::default() })
-            }
-            None => mint.sight(root),
-        };
-        #[cfg(not(test))]
         let sighting = mint.sight(root);
         let _ = std::fs::remove_dir_all(&mint.capture_dir);
         let sighting = match sighting {
@@ -1378,15 +1369,10 @@ impl RouteClient {
                 return cleared;
             }
         }
-        // Held, nothing of the node's own mends the call: it fails as it failed (`holding_the_heal`). One failure passes
-        // the hold: a value only the page can make now (recomputed nothing, recalled refused), for which the browser
-        // walking the page again is the call itself, not a mend of the node's own.
-        if self.heal_held && !the_held_heal_lets_through(first.as_ref().err()) {
+        // Held, nothing of the node's own mends the call: it fails as it failed (`holding_the_heal`).
+        if self.heal_held {
             eprintln!("   [own-ask] held: heal at RouteClient::call_with_ledger");
             return (first, first_ledger);
-        }
-        if self.heal_held {
-            eprintln!("   [heal] a value only the page can make now: the browser walks the page again, the held heal excepted");
         }
         // The call failed. If the site has drifted — a step now answers 422, a
         // field the site renamed — the recorded chain is no longer the site's
@@ -1455,31 +1441,9 @@ impl RouteClient {
             }
         }
         let why = first.as_ref().err().map(|e| e.to_string().chars().take(160).collect::<String>()).unwrap_or_default();
-        // A value only the page can make now (`NeedsBrowser`) is the browser's to make for this call: the route's page
-        // is walked with the caller's values, so the page's own call there is this call, with a value the page made.
-        let page_makes = matches!(first, Err(ReplayError::NeedsBrowser { .. }));
-        let walk = self
-            .graph
-            .page
-            .as_deref()
-            .filter(|_| page_makes)
-            .map(|page| page_with(page, inputs))
-            .filter(|page| !page.contains('{') && self.on_the_routes_site(page))
-            .unwrap_or_else(|| root.clone());
-        let Some(trace) = self.sight_the_root(&walk, &format!("the call failed ({why}), so the node's browser walked the page again")) else {
+        let Some(trace) = self.sight_the_root(&root, &format!("the call failed ({why}), so the node's browser walked the page again")) else {
             return (first, first_ledger);
         };
-        // The page's own call answered on that walk: its answer is the call's. The value it carried was spent on that
-        // answer, so neither the old chain nor one rebuilt from the walk is sent it again.
-        if page_makes {
-            let origin = self.graph.steps.last().map(|s| origin_of(&s.url));
-            if let Some((v, own_json)) = the_browsers_own_answer(&self.graph, &trace, &method, &frag, origin.as_deref(), inputs) {
-                said(&self.fell_back, "a value only the page makes: the browser's own call on the route's page answered, and its answer is the call's".into());
-                self.answered_with_data = own_json;
-                self.save_jar();
-                return (Ok(v), first_ledger);
-            }
-        }
         // What the sighting changed may be only the session (a door's credential): the same chain, called again with
         // it, is the cheapest answer. Only a chain that still fails is rebuilt from the sighting. Nothing was sent by
         // the failed call (the heal is reached only then), so this sends nothing twice.
@@ -2970,27 +2934,11 @@ fn said_source(source: crate::refusal::Source) -> &'static str {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// The walk a test's browser makes, in place of a browser: the next sighting's trace.
-    static SIGHTED_IN_TEST: std::cell::RefCell<Option<crate::trace::Trace>> = const { std::cell::RefCell::new(None) };
-    /// The pages a test's browser was sent to walk.
-    static SIGHTED_AT_IN_TEST: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// Whether an answer says the session is gone, rather than that the site moved: a refusal, a value only a session
 /// holds, or a page that isn't the answer (a sign-in the site sent the call to). A challenge is the site checking the
 /// caller, not the session: signing in again answers nothing, and it spends the owner's login.
 fn session_gone(e: &ReplayError) -> bool {
     matches!(e, ReplayError::Failed { status: 401 | 403, .. } | ReplayError::MissingMinted(_) | ReplayError::NotAnAnswer { challenge: false, .. })
-}
-
-/// The one failure a held heal still sends to the browser: a step whose value only the page can make now
-/// (`NeedsBrowser`: the page's code made nothing this run, and the first learn's value was refused or there was none).
-/// Nothing but the page answers it, so the browser walking the page is the agent's own call; every other failure
-/// stays held and fails as it failed.
-fn the_held_heal_lets_through(e: Option<&ReplayError>) -> bool {
-    matches!(e, Some(ReplayError::NeedsBrowser { .. }))
 }
 
 /// Whether a fresh walk of the route's page could mend this failure. A value the caller didn't give, a file it named
@@ -3016,7 +2964,7 @@ fn a_walk_can_mend(e: &ReplayError) -> bool {
 /// transport that failed, a site out of asks or down, nor anything the caller or the call's rule got wrong.
 fn a_drift(e: &ReplayError) -> bool {
     match e {
-        ReplayError::Failed { status, .. } => crate::replay::refuses_what_was_sent(*status),
+        ReplayError::Failed { status, .. } => (400..500).contains(status) && !matches!(status, 401 | 403 | 429),
         ReplayError::NotAnAnswer { challenge, .. } => !challenge,
         ReplayError::ShapeMismatch { .. } | ReplayError::SourceMissing { .. } => true,
         _ => false,
@@ -3406,10 +3354,10 @@ fn heals_onto(ex: &Exchange, method: &str, frag: &str, origin: &str) -> bool {
 
 /// The chain a heal's fresh walk gives the route, or why it can't have one: the walk shows no target on the route's
 /// `origin`, it has no place for the route's inputs, or it reaches a host the owner excluded.
-/// Whether `ex` is the same operation as the route's call, where that call names one: a value its query fixes that
-/// reads as a name (letters, no digits: `operationName=SearchQuery`) is the same in `ex`. Another operation at the
-/// address (a ticker beside the search) is not the route's call, and a chain rebuilt on it answers something else.
-fn same_operation(old: &Graph, ex: &Exchange) -> bool {
+fn rebuilt(old: &Graph, trace: crate::trace::Trace, method: &str, frag: &str, origin: Option<&str>, excluded: &[String]) -> Result<Graph, String> {
+    // The same operation, where the route's call names one: a value its query fixes that reads as a name (letters, no
+    // digits: `operationName=SearchQuery`) is the same in the call the repair takes. Another operation at the address
+    // (a ticker beside the search) is not the route's call, and a chain rebuilt on it answers something else.
     let names: Vec<(String, String)> = old
         .steps
         .last()
@@ -3421,31 +3369,7 @@ fn same_operation(old: &Graph, ex: &Exchange) -> bool {
         })
         .filter(|(_, v)| v.chars().count() >= 3 && v.chars().all(|c| c.is_alphabetic() || c == '_' || c == '.'))
         .collect();
-    names.iter().all(|(k, v)| ex.url.query_pairs().find(|(q, _)| q == k).is_none_or(|(_, sent)| sent == v.as_str()))
-}
-
-/// The answer the browser's own call gave on a walk of the route's page, when that call is this one: the route's
-/// target (its method, its address, its origin, the same operation), a read, carrying every value the caller asked
-/// (`replay::values_it_lacks`), and answered (`answer::not_an_answer`, then read as the call's answer is,
-/// `answer::data_with_source`). The latest such call on the walk, with whether its answer was the call's own JSON.
-fn the_browsers_own_answer(graph: &Graph, trace: &crate::trace::Trace, method: &str, frag: &str, origin: Option<&str>, inputs: &HashMap<String, String>) -> Option<(Value, bool)> {
-    let target = graph.steps.last()?;
-    let origin = origin?;
-    if crate::ledger::writes(target) {
-        return None;
-    }
-    trace
-        .exchanges
-        .iter()
-        .rev()
-        .filter(|e| heals_onto(e, method, frag, origin) && same_operation(graph, e))
-        .filter(|e| crate::replay::values_it_lacks(&crate::replay::what_it_says(e.url.as_str(), e.request_body.as_deref().map(str::as_bytes)), inputs).is_empty())
-        .filter(|e| crate::answer::not_an_answer(e, false).is_none())
-        .find_map(|e| crate::answer::data_with_source(e, target.response_shape.as_ref()))
-}
-
-fn rebuilt(old: &Graph, trace: crate::trace::Trace, method: &str, frag: &str, origin: Option<&str>, excluded: &[String]) -> Result<Graph, String> {
-    let same_operation = |ex: &Exchange| same_operation(old, ex);
+    let same_operation = |ex: &Exchange| names.iter().all(|(k, v)| ex.url.query_pairs().find(|(q, _)| q == k).is_none_or(|(_, sent)| sent == v.as_str()));
     let mut g = crate::graph::build(std::slice::from_ref(&trace), |ex| origin.is_some_and(|o| heals_onto(ex, method, frag, o)) && same_operation(ex)).map_err(|e| format!("rebuild failed: {e}"))?;
     if !carry_inputs(old, &mut g) {
         return Err("the fresh sighting has no place for the route's inputs; keeping the old chain".into());
@@ -5468,7 +5392,6 @@ mod tests {
             page_producers: vec![crate::graph::PageProducer {
                 loc: Loc::Header("x-canva-analytics".into()),
                 producer: crate::signing::Producer { script: "https://shop.example/app.js".into(), at: 12, frame: false },
-                recalled: None,
             }],
             exchange: 2,
             method: "POST".into(),
@@ -6089,18 +6012,6 @@ mod tests {
         assert!(feed["text"].as_str().unwrap().contains("Seed round"));
         let text = call("/llms.txt").expect("a text file is an answer");
         assert!(text["text"].as_str().unwrap().contains("for agents"));
-    }
-
-    /// A held heal lets one failure through to the browser: a value only the page can make now. Every other failure,
-    /// a refusal and a site that is down among them, stays held.
-    #[test]
-    fn a_held_heal_lets_through_only_a_value_the_page_must_make() {
-        let failed = |status: u16| ReplayError::Failed { step: 1, url: "https://app.example/api".into(), status, body: String::new() };
-        assert!(the_held_heal_lets_through(Some(&ReplayError::NeedsBrowser { step: 2, url: "https://app.example/api/search".into(), loc: crate::slots::Loc::Header("x-request-sig".into()) })));
-        for e in [failed(403), failed(404), failed(503), ReplayError::Transport("EOF".into()), ReplayError::MissingInput("q".into())] {
-            assert!(!the_held_heal_lets_through(Some(&e)), "{e:?} stays held");
-        }
-        assert!(!the_held_heal_lets_through(None));
     }
 
     /// Held (`holding_the_heal`), a failed call fails as it failed: the site is asked the call once, and nothing of
@@ -7275,61 +7186,6 @@ mod session_refresh_tests {
         assert!(c.used_browser(), "the page was walked");
         assert!(c.fell_back().iter().any(|f| f.contains("browser walked the page again")), "{:?}", c.fell_back());
         assert!(c.healed().is_none());
-    }
-
-    /// A call whose value only the page can make now (`NeedsBrowser`: the site refused the value the route recalled)
-    /// is the browser's to make: the browser walks the route's page with the caller's values, and the page's own call
-    /// there, when it carries those values and the site answered it, is the call's answer. Its value was spent on that
-    /// answer, so the chain is not run again on it. A walk whose call asked another value (the page the route was
-    /// learned on) answers another question, and the call fails as it failed.
-    #[test]
-    fn a_value_only_the_page_makes_is_answered_by_the_browsers_own_call() {
-        struct Refuses;
-        impl Answer for Refuses {
-            fn answer(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-                Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 404, response_headers: vec![], response_body: Some(String::new()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
-            }
-        }
-        let route = |tag: &str| {
-            let mut search = step(0, "/api/search?q=kettle");
-            search.fields.push(crate::graph::Field { loc: Loc::Query("q".into()), class: Class::Input { name: "q".into(), secret: false, default: Some("kettle".into()), optional: false } });
-            search.fields.push(crate::graph::Field { loc: Loc::Header("x-request-id".into()), class: Class::Unconfirmed { value: "rid-from-the-first-learn".into() } });
-            let graph = Graph { steps: vec![search], provisional: false, page_origin: None, page: Some(format!("https://shop.example.com/search{tag}&q={{q}}")), ..Graph::default() };
-            let mut c = RouteClient::new(graph);
-            c.root = Some(format!("https://shop.example.com/search{tag}&q=kettle"));
-            c.target = Some(("GET".into(), "/api/search".into()));
-            c.wire = Some(|| Box::new(Refuses));
-            c.with_browser("/bin/true")
-        };
-        let walk = |q: &str| crate::trace::Trace {
-            exchanges: vec![Exchange {
-                method: "GET".into(),
-                url: format!("https://shop.example.com/api/search?q={q}").parse().unwrap(),
-                request_headers: vec![("x-request-id".into(), "rid-the-page-made-now".into())],
-                request_body: None,
-                status: 200,
-                response_headers: vec![("content-type".into(), "application/json".into())],
-                response_body: Some(format!(r#"{{"items":[{{"name":"{q}"}}]}}"#)),
-                response_mime: "application/json".into(),
-                resource_type: Some("Fetch".into()),
-                main_frame: None,
-            }],
-            inputs: vec![],
-        };
-        let inputs = HashMap::from([("q".to_string(), "lamps".to_string())]);
-        let mut c = route("?walk=page-makes");
-        SIGHTED_IN_TEST.with(|t| *t.borrow_mut() = Some(walk("lamps")));
-        SIGHTED_AT_IN_TEST.with(|a| a.borrow_mut().clear());
-        let answer = c.call(&inputs).expect("the browser's own call answered");
-        assert_eq!(answer["items"][0]["name"], "lamps", "{answer}");
-        assert!(c.used_browser());
-        let walked = SIGHTED_AT_IN_TEST.with(|a| a.borrow().clone());
-        assert!(walked.iter().all(|p| p.contains("q=lamps")), "the browser walked the page with the caller's values: {walked:?}");
-        assert!(c.fell_back().iter().any(|f| f.contains("the browser's own call")), "the call says the browser answered it: {:?}", c.fell_back());
-        let mut other = route("?walk=page-asked-another");
-        SIGHTED_IN_TEST.with(|t| *t.borrow_mut() = Some(walk("kettle")));
-        assert!(other.call(&inputs).is_err(), "a call that asked another value is not this call's answer");
-        SIGHTED_IN_TEST.with(|t| *t.borrow_mut() = None);
     }
 
     /// One walk per page at a time: a call that fails while another walks the same page does not open a second
