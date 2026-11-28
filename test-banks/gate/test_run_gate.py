@@ -1818,5 +1818,27 @@ class WhoWroteALine(unittest.TestCase):
         self.assertNotIn("written_by", self.write({}))
 
 
+class TheNewestAttempt(unittest.TestCase):
+    """A rerun shard leaves one artifact per attempt under one name (GitHub keeps both: run 45429231057's two
+    gate-bank-slice-b5b1546... artifacts). gate-bank.yml's joining job and its resume step download shards by `pattern`,
+    and download-artifact (pinned 9000827, v8.0.2) lists by pattern with `latest: true`: @actions/artifact's
+    filterLatest keeps the newest artifact of each name. So each shard is read once, from its newest attempt, and one
+    attempt never overwrites another. That holds only while both downloads stay by pattern, each artifact in a folder of
+    its own name: `merge-multiple` unpacks every shard into one folder, and `artifact-ids` or `name` skip the filter."""
+
+    def test_the_shard_downloads_take_each_shards_newest_attempt_once(self):
+        import yaml
+        wf = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())
+        downloads = [s for job in ("bank", "top1k") for s in wf["jobs"][job]["steps"]
+                     if "download-artifact" in str(s.get("uses")) and "gate-bank-top1k-" in str((s.get("with") or {}).get("pattern"))]
+        self.assertEqual(len(downloads), 2, "the joining job's download and the resume's")
+        for s in downloads:
+            w = s["with"]
+            self.assertEqual(s["uses"].split("@")[1].split()[0], "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+                             "another download-artifact: check that it still lists by pattern with latest: true")
+            for key in ("merge-multiple", "artifact-ids", "name"):
+                self.assertNotIn(key, w, w)
+
+
 if __name__ == "__main__":
     unittest.main()
