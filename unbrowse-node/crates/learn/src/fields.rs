@@ -89,7 +89,7 @@ fn any_short_at(v: &Value, steps: &[Step]) -> bool {
         Some((Step::Key(k), rest)) => v.get(k).is_some_and(|x| any_short_at(x, rest)),
         Some((Step::Each, rest)) => match v {
             Value::Array(items) => items.iter().take(RECORDS_READ).any(|x| any_short_at(x, rest)),
-            Value::Object(map) => map.values().take(RECORDS_READ).any(|x| any_short_at(x, rest)),
+            Value::Object(map) => rows(map).any(|x| any_short_at(x, rest)),
             _ => false,
         },
     }
@@ -121,7 +121,10 @@ impl Read {
                 let keyed = keyed_records(map);
                 self.keyed.insert(Self::at(v), keyed);
                 if keyed {
-                    map.values().take(RECORDS_READ).map(|r| self.measure(r, depth + 1)).max().unwrap_or(1)
+                    // As many fields as the rows read hold between them: records with optional fields hold more together
+                    // than the biggest one does, and a share sized for that one left the others' fields unread.
+                    let together: std::collections::BTreeSet<String> = rows(map).filter_map(Value::as_object).flat_map(held_paths).collect();
+                    rows(map).map(|r| self.measure(r, depth + 1)).max().unwrap_or(1).max(together.len()).min(MOST_PATHS)
                 } else {
                     map.values().fold(0usize, |n, x| (n + self.measure(x, depth + 1)).min(MOST_PATHS))
                 }
@@ -172,31 +175,53 @@ fn field_key(key: &str) -> String {
 /// page's menus, its footer, its results): read as records, the cache stood as the answer's main list, credited with
 /// every field of every answer in it, and a search handed back the page's menu links in place of its results.
 ///
-/// A member that holds nothing (`{}`) says nothing of the members' shape: likeness is read among the members that hold
-/// something, five or more of them. Measured against an empty first member, every member read as alike, and a page's
-/// sections under one object (where to watch, its teams, its menus, its scoreboard) stood as records.
+/// Whether they are records is read from the rows their fields are read from (`rows`): the first members that hold
+/// something. Judged on other rows, a map was taken for records while its fields were read from rows that held none of
+/// them (placeholders ahead of the priced records), and no price was read.
+///
+/// Records share what they must hold (the fields four in five of the rows hold), and what one holds beyond that is
+/// another record's too: optional fields recur. A row is a record when it holds every one of those fields and nearly
+/// all it holds is held by another row as well. Measured against one whole row, records whose optional fields differ
+/// were unlike it and read as fields named by their ids; measured against an empty or an odd first row (an entry
+/// marked unavailable, holding only its `error`), every row was alike to it, or none. Parts of one thing share only a
+/// wrapping, and what each holds beyond it is its own.
 fn keyed_records(map: &Map<String, Value>) -> bool {
-    let records: Vec<&Map<String, Value>> = map.values().filter_map(Value::as_object).collect();
-    if records.len() < 5 || records.len() * 5 < map.len() * 4 {
+    let objects = map.values().filter(|v| v.is_object()).count();
+    if objects < 5 || objects * 5 < map.len() * 4 {
         return false;
     }
-    let held: Vec<std::collections::BTreeSet<String>> = records.iter().filter(|r| !r.is_empty()).take(RECORDS_READ).map(|r| held_paths(r)).collect();
+    let held: Vec<std::collections::BTreeSet<String>> = rows(map).map(|r| r.as_object().map(held_paths).unwrap_or_default()).collect();
     if held.len() < 5 {
         return false;
     }
-    // Alike when more than half of what the two hold between them is held by both, or when one holds nothing the other
-    // doesn't (a record with its optional fields left out).
-    type Held = std::collections::BTreeSet<String>;
-    let shared = |a: &Held, b: &Held| a.intersection(b).count();
-    let close = |a: &Held, b: &Held| shared(a, b) * 2 > a.union(b).count();
-    let alike = |a: &Held, b: &Held| close(a, b) || shared(a, b) == a.len().min(b.len());
-    // Measured against the shape most members hold, not the first member's: one odd member (an entry marked
-    // unavailable, holding only its `error`) ahead of six alike products made every product unlike it, and the products
-    // were read as fields named by their ids. The shape is the member most others are close to (more than half shared,
-    // so a member holding one field all share is no shape), the first of those that tie.
-    let reference = (0..held.len()).rev().max_by_key(|&i| held.iter().filter(|h| close(h, &held[i])).count()).unwrap_or(0);
-    let shape = &held[reference];
-    held.iter().filter(|h| alike(h, shape)).count() * 5 >= held.len() * 4
+    let mut holding: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for h in &held {
+        for p in h {
+            *holding.entry(p.as_str()).or_default() += 1;
+        }
+    }
+    let required: Vec<&str> = holding.iter().filter(|(_, n)| **n * 5 >= held.len() * 4).map(|(p, _)| *p).collect();
+    if required.is_empty() {
+        return false;
+    }
+    let a_record = |h: &std::collections::BTreeSet<String>| {
+        let own = h.iter().filter(|p| holding.get(p.as_str()) == Some(&1)).count();
+        required.iter().all(|p| h.contains(*p)) && own * 5 <= h.len()
+    };
+    held.iter().filter(|h| a_record(h)).count() * 5 >= held.len() * 4
+}
+
+/// The members of records keyed by value that are read, for their fields and for whether they are records: the first
+/// [`RECORDS_READ`] that hold something. A member that holds nothing (`{}`, `null`, `[]`) holds no field and says nothing
+/// of the records' shape; read in their place, placeholders ahead of the records left their fields unread.
+fn rows(map: &Map<String, Value>) -> impl Iterator<Item = &Value> {
+    let holds_nothing = |v: &&Value| match v {
+        Value::Null => true,
+        Value::Object(m) => m.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    };
+    map.values().filter(move |v| !holds_nothing(v)).take(RECORDS_READ)
 }
 
 /// The most fields of one member read to tell whether members are alike: enough to see a record's shape.
@@ -215,7 +240,7 @@ fn held_paths(record: &Map<String, Value>) -> std::collections::BTreeSet<String>
                 }
             }
             Value::Array(items) if depth < 8 && items.iter().any(|i| i.is_object() || i.is_array()) => {
-                for i in items.iter().take(3) {
+                for i in items.iter().take(RECORDS_READ) {
                     go(i, &format!("{prefix}[]"), depth + 1, out);
                 }
             }
@@ -247,7 +272,7 @@ fn walk(v: &Value, prefix: &str, depth: usize, held: usize, out: &mut Vec<Field>
     match v {
         Value::Object(map) if read.keyed(v) => {
             let each = format!("{prefix}{{}}");
-            for r in map.values().take(RECORDS_READ) {
+            for r in rows(map) {
                 walk(r, &each, depth + 1, map.len(), out, limit, read);
             }
         }
@@ -480,8 +505,8 @@ fn keys(path: &str) -> Vec<&str> {
 /// 8: a goal for one thing hands back the thing's own record, not the richest list beside it (2026-11-25).
 /// 9: release reads keep fields whose names and values carry a release version (2026-11-26).
 /// 10: deep record fields include requested text and handles.
-/// 11: a member that holds nothing makes no object records keyed by value, nor one odd member unmakes them, and a list
-/// the goal names, by a field that holds something, answers first (UNB-300).
+/// 11: records keyed by value are judged on the rows their fields are read from, by the fields they must hold, and a
+/// list the goal names, by a field of the kind the goal asks for, answers first (UNB-300).
 pub const DEFAULTS_RULE: u32 = 11;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
@@ -751,6 +776,16 @@ fn original(c: &MarkedCopy, path: &str, fields: &[Field]) -> Option<String> {
     fields.iter().any(|f| f.path == p && f.kind != "empty").then_some(p)
 }
 
+/// Whether a field holds the kind of value a goal's word with that look asks for: an amount for a price (a number, as
+/// an API hands one over, or money), a link for a link, a day for a day. A word with no look of its own asks no kind.
+fn of_the_kind(field: &Field, shape: Shape) -> bool {
+    match shape {
+        Shape::Money => field.kind == "money" || field.kind == "number" || field.example.as_deref().is_some_and(|e| e.replace(',', "").trim().parse::<f64>().is_ok()),
+        Shape::Plain => true,
+        _ => looks_like(field, shape),
+    }
+}
+
 fn looks_like(field: &Field, shape: Shape) -> bool {
     match shape {
         Shape::Money => field.kind == "money",
@@ -839,11 +874,12 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     // Of those, a list whose records hold a field the goal names, by a key anywhere inside them (a game's `gameOdds`, for
     // "game scores"), before a richer one that holds none: a scoreboard's 26 seasons said the league back as well as its
     // three games did, and outweighed them.
-    // A field that holds nothing (`price: null`) names nothing: read from the usable fields only, or a small list
-    // whose records leave the goal's field empty stood ahead of the one that holds it under another name (`fare`).
+    // A field names the goal's word only when it holds the kind of value the word asks for (`of_the_kind`): a price is a
+    // figure. Named by its key alone, a small list whose records say `price: null` or "not available" stood ahead of the
+    // one that holds its prices under another name (`fare`), and those went unread.
     let named_in: std::collections::HashSet<&str> = usable
         .iter()
-        .filter(|f| wanted.iter().any(|w| names(&f.path, &w.word)))
+        .filter(|f| wanted.iter().any(|w| names(&f.path, &w.word) && of_the_kind(f, w.shape)))
         .flat_map(|f| lists_on_the_way(&f.path))
         .filter(|l| saying.contains(l))
         .collect();
@@ -1425,6 +1461,69 @@ mod tests {
         let all = paths(&serde_json::json!({ "components": grid }));
         assert!(all.iter().any(|f| f.path == "components{}.name"), "{:?}", all.iter().map(|f| &f.path).collect::<Vec<_>>());
         assert!(!all.iter().any(|f| f.path.starts_with("components.58471080")), "{:?}", all.iter().map(|f| &f.path).collect::<Vec<_>>());
+    }
+
+    /// Whether records keyed by value are records is read from the rows their fields are read from: the first members
+    /// that hold something. An odd row, eighteen empty placeholders and five rows with no price ahead of eighteen
+    /// priced ones were judged records from the rows that held something, while their fields were read from the first
+    /// rows as they came, placeholders and all: no price was ever read, and a reply handed back none.
+    #[test]
+    fn records_keyed_by_value_are_judged_on_the_rows_their_fields_are_read_from() {
+        let mut grid = serde_json::Map::new();
+        grid.insert("unavailable".into(), serde_json::json!({"error": "not available"}));
+        for i in 0..18 {
+            grid.insert(format!("slot{i}"), serde_json::json!({}));
+        }
+        for i in 0..5 {
+            grid.insert(format!("10{i:02}"), serde_json::json!({"name": format!("SOON {i}")}));
+        }
+        for i in 0..18 {
+            grid.insert(format!("20{i:02}"), serde_json::json!({"name": format!("HAT {i}"), "price": 10 + i}));
+        }
+        let all: Vec<String> = paths(&serde_json::json!({ "components": grid })).into_iter().map(|f| f.path).collect();
+        assert!(all.iter().any(|p| p == "components{}.price"), "each record's price: {all:?}");
+        assert!(!all.iter().any(|p| p.starts_with("components.") && !p.starts_with("components{}")), "{all:?}");
+    }
+
+    /// Records keyed by value are judged by the fields they all hold, not by the whole of one record: a first record
+    /// that holds every optional pair (a colour and size, a warehouse and aisle, a width and height) and the rest one
+    /// pair each are records alike, each a name and a price. Measured against a whole record, each held half of it and
+    /// was unlike, and the map was read as fields named by each record's id.
+    #[test]
+    fn records_whose_optional_fields_differ_are_records_still() {
+        let pairs = [("color", "size"), ("warehouse", "aisle"), ("width", "height")];
+        let mut grid = serde_json::Map::new();
+        let mut full = serde_json::json!({"name": "FULL", "price": 9});
+        for (a, b) in pairs {
+            full[a] = serde_json::json!("x");
+            full[b] = serde_json::json!("y");
+        }
+        grid.insert("3000".into(), full);
+        for i in 0..21 {
+            let (a, b) = pairs[i % 3];
+            grid.insert(format!("31{i:02}"), serde_json::json!({"name": format!("ITEM {i}"), "price": 10 + i, (a): "x", (b): "y"}));
+        }
+        let all: Vec<String> = paths(&serde_json::json!({ "components": grid })).into_iter().map(|f| f.path).collect();
+        assert!(all.iter().any(|p| p == "components{}.price"), "each record's price: {all:?}");
+        assert!(all.iter().any(|p| p == "components{}.warehouse"), "each optional field once: {all:?}");
+        assert!(!all.iter().any(|p| p.starts_with("components.") && !p.starts_with("components{}")), "{all:?}");
+    }
+
+    /// A field the goal names by a word with a kind of its own (a price is a figure) names a list only when it holds
+    /// that kind: alerts whose `price` says "not available" are no list of prices. Taken for one, they stood ahead of the
+    /// flights, and each flight's fare went unread.
+    #[test]
+    fn a_label_whose_value_is_not_the_kind_the_goal_names_never_names_the_answers_list() {
+        let flights: Vec<Value> = (0..8)
+            .map(|i| serde_json::json!({"origin": "SIN", "destination": "Paris", "airline": format!("Air {i}"), "stops": i % 2, "departs": format!("2026-12-0{}T08:00:00", i + 1), "fare": 700 + i * 10}))
+            .collect();
+        let alerts: Vec<Value> = (0..3)
+            .map(|i| serde_json::json!({"city": "Paris", "message": format!("alert {i}"), "severity": "low", "issued": format!("2026-11-2{i}T09:00:00"), "price": "not available"}))
+            .collect();
+        let all = paths(&serde_json::json!({ "flights": flights, "alerts": alerts }));
+        let chosen = defaults(&all, "flights to Paris with price", &["paris".into()]);
+        assert!(chosen.first().is_some_and(|p| p.starts_with("flights[].")), "the flights first: {chosen:?}");
+        assert!(chosen.iter().any(|p| p == "flights[].fare"), "each flight's fare: {chosen:?}");
     }
 
     /// A field that holds nothing names nothing: a list whose records leave the goal's field empty (`price: null`) is
