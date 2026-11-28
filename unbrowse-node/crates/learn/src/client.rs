@@ -3182,6 +3182,18 @@ impl Runner {
         // so neither the site's page for this value is asked for nor the page booted first to see whether its code makes
         // the whole call (a timeline site's search: both, every call, 16 s). The page booted for the functions is kept
         // between calls (`sandbox::run_program_on_page_warm`). Where they make nothing, the page is booted as before.
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!(
+                "   [sign] {} {}: by its functions {} (step {} of {:?}), {} scripts, sandbox {}",
+                req.method,
+                req.url.path(),
+                self.made_by_its_functions(req),
+                req.exchange,
+                self.steps.keys().collect::<Vec<_>>(),
+                self.scripts.len(),
+                if self.sandbox_off.get() { "off" } else { "on" }
+            );
+        }
         if self.made_by_its_functions(req) && !self.scripts.is_empty() && !self.sandbox_off.get() {
             let carried = crate::generated::Environment {
                 fingerprint: self.fingerprint.clone(),

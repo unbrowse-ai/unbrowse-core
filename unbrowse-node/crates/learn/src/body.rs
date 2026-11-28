@@ -1340,6 +1340,16 @@ pub fn skeleton_beside(body: &route::Route, graph: &Graph) -> Graph {
     skeleton.page_origin = graph.page_origin.clone().or(skeleton.page_origin);
     // Read without them (a listing's graph), they are taken back from the same route file when the graph runs.
     skeleton.apart = graph.apart.clone();
+    // What the page's code makes on each step, as the route's graph has it: the values it writes and the functions of
+    // its own script that make them (`route.value-dag`). A body says a value by its ways; the caller that runs the
+    // page reads the page's own producers, and without them boots the whole page to watch for its call.
+    for step in skeleton.steps.iter_mut() {
+        if let Some(theirs) = graph.steps.iter().find(|g| g.exchange == step.exchange) {
+            if step.page_producers.is_empty() {
+                step.page_producers = theirs.page_producers.clone();
+            }
+        }
+    }
     skeleton
 }
 
@@ -2095,6 +2105,29 @@ pub(crate) mod tests {
         let mut sent_once = Refuses { takes: Some("walked-sig"), sent: Vec::new() };
         assert!(crate::replay::replay_body(&write, &asked("lamp"), &mut sent_once).is_err(), "a refused write is the caller's to see");
         assert_eq!(sent_once.sent.len(), 1, "a step that may change the site is sent once");
+    }
+
+    /// The graph a call runs beside a body (`skeleton_beside`) keeps what the page's code makes on each step, as the
+    /// route's graph has it: the values the page writes and the functions of its own script that make them. Without
+    /// them the caller cannot call a page's function for its value, and boots the whole page to watch for its call
+    /// instead (a timeline site's search, on a route that carried a body: 28 November 2026).
+    #[test]
+    fn the_graph_a_call_runs_beside_a_body_keeps_what_the_page_makes() {
+        let items = serde_json::json!({ "items": [] });
+        let mut step = graph_step_at(50, "/api/search?q={q}", serde_json::json!([query_input("q", "q", "lamp")]), &items);
+        step["page_signed"] = serde_json::json!(true);
+        step["needs_browser"] = serde_json::json!(true);
+        step["page_producers"] = serde_json::json!([{
+            "loc": { "in": "header", "key": "x-sig" },
+            "producer": { "script": "https://cdn.app.example/main.js", "at": 0 },
+            "recalled": "walked-sig",
+            "function": { "module": "100", "export": "kc", "args": [{ "from": "call", "field": "path" }] },
+        }]);
+        let graph = the_graph(vec![step]);
+        let body = overlay(&graph, None).body;
+        let runs = skeleton_beside(&body, &graph);
+        let beside = runs.steps.iter().find(|s| s.exchange == 50).expect("the same step");
+        assert_eq!(beside.page_producers, graph.steps[0].page_producers, "the page's values and their functions, as the route has them");
     }
 
     /// A value the page makes anew on every call, written by an export of the page's own module, is a hole of its step

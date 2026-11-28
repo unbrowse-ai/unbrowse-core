@@ -239,6 +239,15 @@ fn evidence_code(scripts: &[(&str, &str)], producer: &Producer) -> String {
     out
 }
 
+/// Whether the page's own code writes the header `name` as a function of the call it goes out on: a call of its own
+/// function handed the call's own fields (`["h"] = await fn(t.path, t.method)`), at the spelling that writes the key.
+/// Such a value is made anew for each call, whatever one walk shows of it (`route.value-dag`): never the session's.
+pub(crate) fn made_from_the_call(trace: &Trace, name: &str) -> bool {
+    let scripts = scripts(trace);
+    let Some(producer) = written_at(&scripts, name, &[]) else { return false };
+    crate::slice::written_as_a_call(&scripts, &producer, name).is_some_and(|(_, args)| args.iter().any(|a| matches!(a, crate::graph::Arg::Call { .. })))
+}
+
 /// The scripts a walk fetched that could hold a producer: site code, not a stylesheet or an image. Each address once,
 /// as one page boots it: in the order the walk first fetched it, from its longest copy (a walk that loaded its page
 /// again fetched each bundle again, and a copy the capture cut short is a prefix of the whole).
@@ -321,12 +330,28 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
     let mut kept: Vec<Script> = Vec::new();
     for step in &mut graph.steps {
         let mut page_producers: Vec<crate::graph::PageProducer> = Vec::new();
+        // The browser's own headers no walk shows a value of: the browser writes them, and the route sends none.
+        let mut dropped: Vec<crate::slots::Loc> = Vec::new();
         let (step_method, step_url) = (step.method.clone(), step.url.clone());
         for field in &mut step.fields {
             // A value the page's code makes is either what the graph knows is computed, or one it saw once with no
             // source of its own (`Unconfirmed`): a signature is exactly that — a value that changed every walk.
             if !matches!(field.class, Class::Computed | Class::Unconfirmed { .. }) {
                 continue;
+            }
+            // A header the browser writes by itself (a name a page's script may not set) is never the page's code,
+            // whatever place in it sent the call: it goes as the walk's browser sent it on this call, or not at all.
+            if let crate::slots::Loc::Header(name) = &field.loc {
+                if crate::sandbox::forbidden_header(name) {
+                    let path = url::Url::parse(&step_url).map(|u| u.path().to_string()).unwrap_or_default();
+                    let walked = walked_value(&field.class).or_else(|| loc_value(trace.exchanges.iter().find(|e| e.method == step_method && e.url.path() == path), &field.loc));
+                    if let Some(value) = walked {
+                        field.class = Class::Constant { value, origin: None };
+                    } else {
+                        dropped.push(field.loc.clone());
+                    }
+                    continue;
+                }
             }
             // A header that says what the body is or what answer is wanted, written as a plain media type, coding or
             // language list, is the same on every call: the page's code writes it, but no code makes it up. It is no
@@ -539,6 +564,7 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
                 }
             }
         }
+        step.fields.retain(|f| !dropped.contains(&f.loc));
         if !page_producers.is_empty() || step.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed)) {
             // The page's code is needed only for a value it makes with no source the walk shows (a script or a computed
             // value). A producer whose header, body or query value is already a text/meta/JSON read from the page is
@@ -1636,6 +1662,22 @@ mod tests {
         assert_eq!(graph.scripts.len(), 1);
         assert_eq!(graph.scripts[0].url, "https://cdn.example/app.js");
         assert!(graph.scripts[0].body.contains("x-sig"));
+    }
+
+    /// A header the browser writes by itself (`sec-fetch-site`, any of the names a page's script may not set) is never a
+    /// value of the page's code, whatever place in the page's code sent the call: it goes as the walk's browser sent it,
+    /// and it makes no step the page's. A browser-written header taken for page code made a timeline site's search the
+    /// page's to make, on a fresh learn (28 November 2026).
+    #[test]
+    fn a_header_the_browser_writes_is_never_the_pages_code() {
+        let body = r#"function send(t){return fetch(t.url,{headers:t.headers})}"#;
+        let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
+        let mut graph = Graph { steps: vec![Step { needs_browser: false, ..step_with(Class::Computed, "sec-fetch-site") }], provisional: false, page_origin: None, ..Graph::default() };
+        discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]);
+        let step = &graph.steps[0];
+        assert!(step.page_producers.is_empty(), "no producer for a header the browser writes: {:?}", step.page_producers);
+        assert!(!step.is_page_signed(), "the step is no page's for it");
+        assert!(!step.fields.iter().any(|f| matches!(f.class, Class::Computed | Class::Script { .. })), "{:?}", step.fields);
     }
 
     /// A header that only says what the body is (`content-type: application/x-www-form-urlencoded`), seen once, is no
