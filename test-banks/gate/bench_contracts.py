@@ -117,6 +117,15 @@ def solve_tried(res: dict) -> bool:
     return False
 
 
+def solver_unsupported(res: dict) -> bool:
+    """Whether the node's solver said the page holds no check it answers (a wall of a kind the solver doesn't speak yet,
+    such as a slider with no widget key): an engine gap to count apart, not a solver the bench failed to use."""
+    for step in res.get("trace") or []:
+        if str(step.get("tool") or "").endswith("unbrowse_challenge") and "no check the solver answers" in str(step.get("result") or ""):
+            return True
+    return False
+
+
 def contract_graph_script() -> Path | None:
     """The drive-contract plugin's `contract.py`: `DRIVE_CONTRACT_SCRIPTS`, else where the plugin is installed."""
     candidates = [os.environ.get("DRIVE_CONTRACT_SCRIPTS", "")]
@@ -737,7 +746,7 @@ def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bo
             elif not solve_tried(res):
                 outcome, wall_kind, solver_state = "wall_unsolved", None, "not_tried"
             else:
-                solver_state = "tried"
+                solver_state = "unsupported" if solver_unsupported(res) else "tried"
     key1_ok = (not browsed) if is_warm else True
     passed = (outcome == "right") and key1_ok
     wall_s = float(res.get("wall_s") or 0.0)

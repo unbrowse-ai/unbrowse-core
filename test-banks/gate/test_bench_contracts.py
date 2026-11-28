@@ -456,6 +456,12 @@ class NativeBenchTests(unittest.TestCase):
         self.assertTrue(summary.startswith("QUARANTINED_WALL"), summary)
         self.assertEqual(ev["solver"], "tried")
 
+        slider = dict(_solve_step(), result='{"asks":true,"said":["solved with the captcha solver failed: no check the '
+                      'solver answers is on this page: no widget\'s public key beside a response field it fills"]}')
+        passed, summary, ev = bench_contracts._evaluate_result(task, dict(wall, trace=[slider]), solver=True)
+        self.assertTrue(summary.startswith("QUARANTINED_WALL"), summary)
+        self.assertEqual(ev["solver"], "unsupported", "a wall the solver can't answer yet is counted apart")
+
         passed, summary, ev = bench_contracts._evaluate_result(task, dict(wall, trace=[_solve_step()]), solver=False)
         self.assertEqual(ev["outcome"], "wall_no_solver", "a node with no solver configured can't have met the wall")
         self.assertIn("no captcha solver", summary)
