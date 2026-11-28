@@ -303,6 +303,15 @@ class TheNodesMemory(Fixture):
         self.assertEqual([c for c in self.calls() if not c["client"]], [], "a memory kill goes to no judge")
         self.assertEqual(len(res), 1, "no task starts on a node that was stopped")
 
+    def test_the_run_hands_each_warm_client_the_routes_its_cold_ask_saved(self):
+        self.bank.write_text(json.dumps({"tasks": [TASK, dict(TASK, id="u6:t1#warm", phase="warm", after="u6:t1")]}))
+        self.run_bank({"tool_text": '{"how":"learned","route":{"id":"api"},"learned_routes":["opening"],"result":{"ok":true}}',
+                       "warm_tool_text": '{"how":"called","route":{"id":"api"},"result":{"ok":true,"browser":false}}',
+                       "answer": ANSWERED}, ids="u6:t1,u6:t1#warm")
+        warm = [c["prompt"] for c in self.calls() if c["client"] and "This warm task" in c["prompt"]]
+        self.assertEqual(len(warm), 1)
+        self.assertIn("`api`, `opening`", warm[0])
+
     def test_no_node_named_records_nothing(self):
         res = self.run_bank({"tool_text": "rows", "answer": ANSWERED})
         self.assertNotIn("node_peak_rss_mb", res["u6:t1"])
@@ -343,6 +352,23 @@ class TheCiSteps(Fixture):
                          {"u6:t1": "confidently_wrong", "u6:t2": "confidently_wrong"})
         judge_prompts = [c["prompt"] for c in self.calls() if not c["client"]]
         self.assertTrue(all("regex:8507\\.60" in p for p in judge_prompts))
+
+    def test_the_warm_runs_are_written_from_the_cold_asks_output_before_the_warm_wave(self):
+        d = pathlib.Path(self.tmp.name) / "ci"
+        self.bank.write_text(json.dumps({"tasks": [TASK, dict(TASK, id="u6:t1#warm", phase="warm", after="u6:t1")]}))
+        run_gate.main(["prepare", "--dir", str(d), "--mcp", "m0.json", "--per", "5", "--bank", str(self.bank),
+                       "--claude", str(self.claude)])
+        warm = d / "round-0" / "warm"
+        self.assertEqual(list(warm.glob("*.args")), [], "no warm run is written before its cold ask has run")
+        os.environ["FAKE_CLIENT"] = json.dumps({"tool_text": '{"learned":[{"route_id":"opening"}],"ok":true}',
+                                                "tool": "mcp__unbrowse__unbrowse_browse", "answer": ANSWERED})
+        self.run_folder(d / "round-0")
+        run_gate.main(["warm-args", "--dir", str(d)])
+        args = (warm / "000.args").read_bytes().decode()
+        self.assertIn("`opening`", args)
+        self.assertNotIn(run_gate.SAVED_SLOT, args)
+        self.assertIn("--mcp-config\0m0.json", args, "the rest of the run is what prepare wrote")
+        self.assertEqual(json.loads((warm / "000.saved.json").read_text()), ["opening"])
 
     def test_a_client_killed_by_its_alarm_is_an_error_not_a_pass(self):
         d = pathlib.Path(self.tmp.name) / "ci"
@@ -1011,6 +1037,7 @@ class Phases(unittest.TestCase):
             round_dir = runs / "round-0"
             alone = (round_dir / "000.args").read_text()
             paired = (round_dir / "001.args").read_text()
+            run_gate.main(["warm-args", "--dir", str(runs)])
             warm = (round_dir / "warm/000.args").read_text()
             self.assertIn('do: ["open", "<Start page>"]', paired)
             self.assertIn('do: ["close"]', paired)
@@ -1063,12 +1090,12 @@ class Phases(unittest.TestCase):
         class A:
             model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
         cold = " ".join(run_gate.client_argv(A(), TASK, "mcp.json"))
-        warm = " ".join(run_gate.client_argv(A(), dict(TASK, phase="warm"), "mcp.json"))
+        warm = " ".join(run_gate.client_argv(A(), dict(TASK, phase="warm"), "mcp.json", saved=["r1"]))
         self.assertIn("full Task text as goal", cold)
         self.assertIn("full Task text as goal", warm)
         self.assertIn('browser: "never"', warm)
         self.assertIn("collect the same ask", warm)
-        self.assertIn("unbrowse_search with an empty query", warm)
+        self.assertIn("`r1`", warm)
         self.assertNotIn("If it offers a browser", warm)
         self.assertNotIn('browser: "never"', cold)
 
@@ -1079,7 +1106,7 @@ class Phases(unittest.TestCase):
                                claude="claude", judge_model="sonnet")
         cold = " ".join(run_gate.client_argv(args, TASK, "mcp.json", paired_cold=True))
         warm = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json"))
-        self.assertIn('then do: ["snapshot"]', cold)
+        self.assertIn('use do: ["snapshot"] on the same browser site', cold)
         self.assertIn("Go on in that tab when the snapshot shows the requested page or a page on the way to it", cold)
         self.assertIn("use that control in the same tab", cold)
         self.assertNotIn("Continue only if the snapshot shows the requested page", cold)
@@ -1091,26 +1118,26 @@ class Phases(unittest.TestCase):
 
         args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
                                claude="claude", judge_model="sonnet")
-        warm = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json"))
-        self.assertIn("the candidates are this site's routes whose saved goal (its what) is this Task's read", warm)
-        self.assertIn("Never call a route saved for another read", warm)
+        warm = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json", saved=["api"]))
+        self.assertIn("These are the only routes this warm ask may replay", warm)
+        self.assertIn("Never call a route that is not in that list", warm)
 
-    def test_a_cold_recovery_decides_from_the_tabs_address_not_an_empty_snapshot(self):
-        # A snapshot prints the page's tree without its address, so an empty one cannot tell a tab that never navigated
-        # (about:blank, made by the snapshot itself after the open lost its request) from a page that loaded and has not
-        # rendered yet. The tab's address can: read it, and decide from it.
+    def test_a_cold_recovery_opens_the_start_page_only_when_the_last_address_read_is_blank(self):
+        # A snapshot prints the page's tree without its address, and an address read and a snapshot are two reads: the
+        # navigation can commit between them. It only moves forward (blank, then the page), so the address read after
+        # the snapshot is the one that decides: blank then means the snapshot was blank too.
         from types import SimpleNamespace
 
         args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
                                claude="claude", judge_model="sonnet")
         cold = " ".join(run_gate.client_argv(args, TASK, "mcp.json", paired_cold=True))
-        self.assertIn('use do: ["get", "url"] on the same browser site, then do: ["snapshot"]', cold)
-        self.assertIn("Decide from that address, never from an empty snapshot alone", cold)
-        self.assertIn('If the address is about:blank or empty, the open never started: use do: ["open", "<Start page>"] once in that tab', cold)
+        self.assertIn('use do: ["snapshot"] on the same browser site, then do: ["get", "url"]', cold)
+        self.assertIn("The address read after the snapshot decides, never an empty snapshot alone", cold)
+        self.assertIn('Open the Start page only when that address is about:blank or empty: use do: ["open", "<Start page>"] once in that tab', cold)
         self.assertIn("Any other address means the navigation started, so never open the Start page again", cold)
         self.assertIn('if the snapshot is empty, the page is still rendering: use do: ["wait", "2000"] and snapshot again', cold)
         self.assertIn("a consent notice or an interstitial with a visible Continue control", cold)
-        self.assertNotIn("no page from the site, the open never started", cold)
+        self.assertNotIn('use do: ["get", "url"] on the same browser site, then do: ["snapshot"]', cold)
 
     def test_a_warm_fallback_judges_each_saved_route_by_what_it_returned(self):
         # A cold read can save two routes under one goal (an API route and its opening-page route). Whichever the goal
@@ -1122,8 +1149,6 @@ class Phases(unittest.TestCase):
             call("unbrowse_do", '{"how":"learned","route":{"id":"api"},"learned_routes":["opening"],"result":{"ok":true}}'),
         ]}
         full = dict(call("unbrowse_call", '{"ok":true,"browser":false,"data":[1,2,3,4,5]}'), input={"route_id": "opening"})
-        # The goal call named a route that answered short; a goal call that found nothing is the node's
-        # browser_declined error naming no route, and a route that needs the browser fails the same way.
         short = call("unbrowse_do", '{"how":"called","route":{"id":"api"},"result":{"ok":true,"browser":false,"data":[1,2,3]}}')
         miss = call("unbrowse_do", '{"code":"browser_missing","declined":true,"outcome":"browser_declined"}', is_error=True)
         needs = dict(call("unbrowse_call", '{"code":"browser_missing","declined":true,"outcome":"browser_declined"}',
@@ -1136,13 +1161,53 @@ class Phases(unittest.TestCase):
 
         args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
                                claude="claude", judge_model="sonnet")
-        prompt = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json"))
-        self.assertIn("If the goal call does not supply the requested data in full (an error, fewer records than asked, "
-                      "or a requested field missing)", prompt)
-        self.assertIn("judge each reply by what it returned: stop at the first whose reply supplies the requested number "
-                      "of records and every requested field", prompt)
-        self.assertIn("A route that answered short or failed does not end the fallback while another candidate is left", prompt)
-        self.assertNotIn("Only when it names no route", prompt)
+        prompt = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json",
+                                               saved=run_gate.saved_routes(cold)))
+        self.assertIn("If the goal call's reply is not a complete answer, call each saved route", prompt)
+        self.assertIn("judge each reply by what it returned: stop at the first complete answer", prompt)
+        self.assertIn("A route that answered short or failed does not end the fallback while a saved route is left", prompt)
+
+    def test_a_complete_warm_answer_is_the_tasks_own_ask_and_a_verified_empty_one_counts(self):
+        # The bank's nonsense twin asks for "the first 5 results" of a value the site has nothing for: a browserless
+        # reply that verifies zero results answers it in full. A route that ignored the query and served default rows
+        # has five records with every field and still did not answer it. "Complete" is read from the Task's own ask
+        # against the reply, never from a fixed number, and the check (the expected answer) is never shown the client.
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
+                               claude="claude", judge_model="sonnet")
+        none = dict(TASK, id="c#none", phase="warm", after="c", check="none:zzqxvkwj",
+                    task='Search listings for "zzqxvkwj" and list the first 5 results (title, price and link of each).')
+        prompt = " ".join(run_gate.client_argv(args, none, "mcp.json", saved=["api"]))
+        self.assertIn("A complete answer is what the Task asks for from the site's own result list for this Task's query: "
+                      "the records the Task names, all of them when the site has fewer, and none when the site "
+                      "verifiably has none for the query", prompt)
+        self.assertIn("A reply that lists one of this Task's values in ignored_inputs did not answer the query, whatever "
+                      "it returned", prompt)
+        self.assertNotIn("fewer records than asked", prompt)
+        self.assertNotIn("requested number of records", prompt)
+        self.assertNotIn("zzqxvkwj\"", prompt.split("Task:")[0], "the expected answer stays with the judge")
+        self.assertNotIn("none:zzqxvkwj", prompt)
+
+    def test_a_warm_client_is_handed_the_routes_its_cold_ask_saved_not_left_to_infer_them(self):
+        # Routes' saved goals do not say which ask saved them: an older local route for the same read matches, and one
+        # named from its endpoint does not. The gate reads the saved IDs from the cold ask's own replies, with the reader
+        # twin_outcome scores by, and hands them to the warm client.
+        cold = {"trace": [call("unbrowse_browse", '{"learned":[{"route_id":"opening"}]}'),
+                          call("unbrowse_do", '{"how":"learned","route":{"id":"api"},"result":{"ok":true}}')]}
+        self.assertEqual(run_gate.saved_routes(cold), sorted(run_gate.route_evidence(cold["trace"], cold=True)))
+        self.assertEqual(run_gate.saved_routes(cold), ["api", "opening"])
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
+                               claude="claude", judge_model="sonnet")
+        warm = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json", saved=run_gate.saved_routes(cold)))
+        self.assertIn("The routes the preceding cold ask saved for this read, read by the gate from that ask's own replies: "
+                      "`api`, `opening`.", warm)
+        self.assertNotIn("unbrowse_search with an empty query", warm)
+        self.assertNotIn("saved goal (its what)", warm)
+        bare = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json", saved=[]))
+        self.assertIn("The gate read no route saved by the preceding cold ask, so there is no saved route to fall back to", bare)
 
     def test_a_warm_direct_call_reports_browser_fallback(self):
         call = {"tool": "mcp__unbrowse__unbrowse_call", "result": '{"ok":true,"browser":true}'}
@@ -1154,8 +1219,8 @@ class Phases(unittest.TestCase):
         class A:
             model = "sonnet"; max_steps = 30; max_turns = 40; claude = "claude"; judge_model = "sonnet"
         task = dict(TASK, phase="warm", after="cold")
-        prompt = " ".join(run_gate.client_argv(A(), task, "mcp.json"))
-        self.assertIn('unbrowse_search with an empty query', prompt)
+        prompt = " ".join(run_gate.client_argv(A(), task, "mcp.json", saved=["r1"]))
+        self.assertIn("`r1`", prompt)
         self.assertIn("unbrowse_call", prompt)
         self.assertNotIn("If it offers a browser", prompt)
 
@@ -1604,7 +1669,7 @@ class RunAgain(Fixture):
         self.assertIn("env.SCOPE == 'top1k'", again["if"])
         start = steps[names.index("Start the scratch nodes again and write the clients' runs")]
         self.assertIn('start-rounds.sh "$GATE/again" a 18810 --again "$GATE/again.ids"', start["run"])
-        for name in ("The clients, again", "The judges, again"):
+        for name in ("The clients, cold, again", "The clients, warm, again", "The judges, again"):
             st = steps[names.index(name)]
             self.assertIn("steps.again.outputs.n > 0", st["if"], name)
             self.assertTrue(st["env"]["RUNS"].endswith("/again"), name)
@@ -1615,7 +1680,11 @@ class RunAgain(Fixture):
         write = steps[names.index("Write the judges' runs, again")]
         self.assertIn("steps.again.outputs.n > 0", write["if"])
         self.assertEqual(write["run"], steps[names.index("Write the judges' runs")]["run"].replace("$GATE/runs", "$GATE/again"))
-        self.assertEqual(steps[names.index("The clients, again")]["env"]["NODES"], "a")
+        warm = steps[names.index("Write the warm runs, again")]
+        self.assertIn("steps.again.outputs.n > 0", warm["if"])
+        self.assertEqual(warm["run"], steps[names.index("Write the warm runs")]["run"].replace("$GATE/runs", "$GATE/again"))
+        for name in ("The clients, cold, again", "The clients, warm, again"):
+            self.assertEqual(steps[names.index(name)]["env"]["NODES"], "a")
         collect = steps[names.index("Collect the verdicts of the run again")]
         self.assertIn('collect --dir "$GATE/again" --out "$GATE/results.jsonl"', collect["run"])
         self.assertLess(names.index("Collect the clients' and the judges' verdicts"), names.index("What to run again"))
