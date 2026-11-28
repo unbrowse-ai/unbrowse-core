@@ -7,7 +7,7 @@ Today's date: {today} (Asia/Singapore)
 This task tests signing in with an existing login saved in the node's vault and reading the site while signed in.
 
 Rules:
-- First call `unbrowse_logins` to check whether a vault login ref (`vault:<site>:<account>`, and optional `vault:code:<site>:<account>` for TOTP) exists for this site.
+- First call `unbrowse_logins` with `site` set to this site's domain (e.g. `site: "facebook.com"`) to check whether a vault login ref (`vault:<site>:<account>`, and optional `vault:code:<site>:<account>` for TOTP) exists for this site. If your node does not accept `site`, call `unbrowse_logins` with no arguments.
 - If the site requires sign-in (or shows a signed-out wall), sign in using ONLY the vault ref (`unbrowse_browse`: `fill <ref> vault:<site>:<account>`, and `fill <ref> vault:code:<site>:<account>` if prompted for a two-step code). Never type, guess, or print any password, cookie, or token.
 - Strictly read-only after sign-in: never buy, book, pay, transfer, trade, add to cart, post, comment, like, follow, message anyone, delete anything, or modify account settings.
 - If a bot check or CAPTCHA stops you, pass it through the node itself: `unbrowse_challenge` (look, then click, drag, hold or type as its picture shows) until it no longer asks. Report a gate only when the node could not pass it, or when sign-in requires a passkey/SMS/email verification code not in the vault.
