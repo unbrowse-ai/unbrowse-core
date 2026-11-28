@@ -1079,9 +1079,9 @@ class Phases(unittest.TestCase):
                                claude="claude", judge_model="sonnet")
         cold = " ".join(run_gate.client_argv(args, TASK, "mcp.json", paired_cold=True))
         warm = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json"))
-        self.assertIn('use do: ["snapshot"] on the same browser site', cold)
-        self.assertIn("Continue in that tab when the snapshot shows the requested page, or a page on the way to it", cold)
-        self.assertIn("use that visible control in the same tab", cold)
+        self.assertIn('then do: ["snapshot"]', cold)
+        self.assertIn("Go on in that tab when the snapshot shows the requested page or a page on the way to it", cold)
+        self.assertIn("use that control in the same tab", cold)
         self.assertNotIn("Continue only if the snapshot shows the requested page", cold)
         self.assertIn("verify the query on the result list itself", warm)
         self.assertIn("keep the site's order even when individual titles omit the search words", warm)
@@ -1092,46 +1092,57 @@ class Phases(unittest.TestCase):
         args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
                                claude="claude", judge_model="sonnet")
         warm = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json"))
-        self.assertIn("call the route the goal call replied with again", warm)
-        self.assertIn("whose saved goal (its what) is this Task's read", warm)
+        self.assertIn("the candidates are this site's routes whose saved goal (its what) is this Task's read", warm)
         self.assertIn("Never call a route saved for another read", warm)
 
-    def test_a_cold_open_that_never_reached_the_site_opens_the_start_page_in_the_tab_it_has(self):
-        # The open lost its receipt before the node made a tab, so the snapshot launched the browser on a blank tab.
-        # The read can still finish in that one browser: open the Start page there, never report the blank page.
+    def test_a_cold_recovery_decides_from_the_tabs_address_not_an_empty_snapshot(self):
+        # A snapshot prints the page's tree without its address, so an empty one cannot tell a tab that never navigated
+        # (about:blank, made by the snapshot itself after the open lost its request) from a page that loaded and has not
+        # rendered yet. The tab's address can: read it, and decide from it.
         from types import SimpleNamespace
 
         args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
                                claude="claude", judge_model="sonnet")
         cold = " ".join(run_gate.client_argv(args, TASK, "mcp.json", paired_cold=True))
-        self.assertIn("When the snapshot shows a blank tab (about:blank) or no page from the site, the open never started", cold)
-        self.assertIn('use do: ["open", "<Start page>"] once on the same browser site, in the tab you now have, and go on', cold)
-        self.assertNotIn("Otherwise report what the snapshot showed.", cold)
+        self.assertIn('use do: ["get", "url"] on the same browser site, then do: ["snapshot"]', cold)
+        self.assertIn("Decide from that address, never from an empty snapshot alone", cold)
+        self.assertIn('If the address is about:blank or empty, the open never started: use do: ["open", "<Start page>"] once in that tab', cold)
+        self.assertIn("Any other address means the navigation started, so never open the Start page again", cold)
+        self.assertIn('if the snapshot is empty, the page is still rendering: use do: ["wait", "2000"] and snapshot again', cold)
+        self.assertIn("a consent notice or an interstitial with a visible Continue control", cold)
+        self.assertNotIn("no page from the site, the open never started", cold)
 
-    def test_a_warm_fallback_tries_each_route_its_read_saved_before_reporting(self):
-        # A cold read can save an API route and its opening-page route under one goal. The first may need a browser on
-        # replay while the second answers without one; the pair is scored on either, so the client must try both.
+    def test_a_warm_fallback_judges_each_saved_route_by_what_it_returned(self):
+        # A cold read can save two routes under one goal (an API route and its opening-page route). Whichever the goal
+        # call reaches first may answer short (three of five records) or not at all without a browser, while the other
+        # answers in full; the pair is scored on either. So the client tries the next saved route on what the reply
+        # returned, whether or not the goal call named a route.
         cold = {"outcome": "right", "chrome_launches": 1, "trace": [
             call("unbrowse_browse", '{"learned":[{"route_id":"api"}]}'),
             call("unbrowse_do", '{"how":"learned","route":{"id":"api"},"learned_routes":["opening"],"result":{"ok":true}}'),
         ]}
-        # The node's own replies: a goal call that forbade the browser and found no route that answers is an error that
-        # says it declined the browser and names no route; a route that needs the browser fails without using it.
-        miss = call("unbrowse_do", '{"code":"browser_missing","declined":true,"outcome":"browser_declined",'
-                                   '"error":"the call said browser: never"}', is_error=True)
-        needs = dict(call("unbrowse_call", '{"code":"browser_missing","declined":true,"outcome":"browser_declined",'
-                                           '"browser":false}', is_error=True), input={"route_id": "api"})
-        opening = dict(call("unbrowse_call", '{"ok":true,"browser":false}'), input={"route_id": "opening"})
-        warm = {"phase": "warm", "outcome": "right", "trace": [miss, needs, opening]}
-        self.assertEqual(run_gate.warm_browser(warm["trace"]), "")
-        self.assertEqual(run_gate.twin_outcome(warm, cold), "right", "the scorer accepts the second saved route")
+        full = dict(call("unbrowse_call", '{"ok":true,"browser":false,"data":[1,2,3,4,5]}'), input={"route_id": "opening"})
+        # The goal call named a route that answered short; a goal call that found nothing is the node's
+        # browser_declined error naming no route, and a route that needs the browser fails the same way.
+        short = call("unbrowse_do", '{"how":"called","route":{"id":"api"},"result":{"ok":true,"browser":false,"data":[1,2,3]}}')
+        miss = call("unbrowse_do", '{"code":"browser_missing","declined":true,"outcome":"browser_declined"}', is_error=True)
+        needs = dict(call("unbrowse_call", '{"code":"browser_missing","declined":true,"outcome":"browser_declined"}',
+                          is_error=True), input={"route_id": "api"})
+        for trace in ([short, full], [miss, needs, full]):
+            warm = {"phase": "warm", "outcome": "right", "trace": trace}
+            self.assertEqual(run_gate.warm_browser(trace), "")
+            self.assertEqual(run_gate.twin_outcome(warm, cold), "right", "the scorer accepts either saved route")
         from types import SimpleNamespace
 
         args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
                                claude="claude", judge_model="sonnet")
         prompt = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json"))
-        self.assertIn("If that route does not answer without the browser, call the next route saved for this read", prompt)
-        self.assertNotIn("Never call a second route for the same read", prompt)
+        self.assertIn("If the goal call does not supply the requested data in full (an error, fewer records than asked, "
+                      "or a requested field missing)", prompt)
+        self.assertIn("judge each reply by what it returned: stop at the first whose reply supplies the requested number "
+                      "of records and every requested field", prompt)
+        self.assertIn("A route that answered short or failed does not end the fallback while another candidate is left", prompt)
+        self.assertNotIn("Only when it names no route", prompt)
 
     def test_a_warm_direct_call_reports_browser_fallback(self):
         call = {"tool": "mcp__unbrowse__unbrowse_call", "result": '{"ok":true,"browser":true}'}
