@@ -1,0 +1,166 @@
+"""Unit tests for the Contract-Graph bench generator and DAG runner (`bench_contracts.py`)."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+GATE_DIR = Path(__file__).resolve().parent
+if str(GATE_DIR) not in sys.path:
+    sys.path.insert(0, str(GATE_DIR))
+
+import bench_contracts  # noqa: E402
+
+
+FAKE_RUNNER_CODE = textwrap.dedent(
+    """\
+    import argparse, json, pathlib, sys
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bench-dir", required=True)
+    ap.add_argument("--task-id", required=True)
+    args = ap.parse_args()
+    log = pathlib.Path(args.bench_dir) / "invoked.log"
+    with log.open("a") as f:
+        f.write(args.task_id + "\\n")
+    tid = args.task_id
+    if tid == "top1k:alpha.example":
+        out = {"id": tid, "phase": "cold", "outcome": "right", "browsed": True, "tool_calls": 1, "needed_hands": False, "wall_s": 1.2, "meta": {"total_cost_usd": 0.05}, "judge": {"meets_check": True}}
+    elif tid == "top1k:alpha.example#warm":
+        out = {"id": tid, "after": "top1k:alpha.example", "phase": "warm", "outcome": "right", "browsed": False, "tool_calls": 1, "needed_hands": False, "wall_s": 0.4, "meta": {"total_cost_usd": 0.02}, "judge": {"meets_check": True}}
+    elif tid == "top1k:walled.example":
+        out = {"id": tid, "phase": "cold", "outcome": "set_aside", "browsed": True, "tool_calls": 1, "needed_hands": True, "wall_s": 0.8, "meta": {"total_cost_usd": 0.03}, "fail_reason": "auth", "judge": {"wall_kind": "auth"}}
+    elif tid == "top1k:warmbrowse.example":
+        out = {"id": tid, "phase": "cold", "outcome": "right", "browsed": True, "tool_calls": 1, "needed_hands": False, "wall_s": 1.0, "meta": {"total_cost_usd": 0.04}, "judge": {"meets_check": True}}
+    elif tid == "top1k:warmbrowse.example#warm":
+        out = {"id": tid, "after": "top1k:warmbrowse.example", "phase": "warm", "outcome": "right", "browsed": True, "tool_calls": 2, "needed_hands": False, "wall_s": 2.0, "meta": {"total_cost_usd": 0.05}, "judge": {"meets_check": True}}
+    else:
+        out = {"id": tid, "phase": "cold", "outcome": "honest_fail", "browsed": True, "tool_calls": 1, "needed_hands": False, "wall_s": 0.5, "meta": {"total_cost_usd": 0.02}}
+    print(json.dumps(out))
+    """
+)
+
+
+class BenchContractsTests(unittest.TestCase):
+    def _write_mini_bank(self, root: Path) -> Path:
+        bank = root / "mini-bank.json"
+        bank.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "cases": [
+                        {"site": "alpha.example", "kind": "read", "url": "https://alpha.example/", "goal": "read alpha"},
+                        {"site": "walled.example", "kind": "read", "url": "https://walled.example/", "goal": "read walled"},
+                        {"site": "warmbrowse.example", "kind": "search", "url": "https://warmbrowse.example/s?q={q}", "goal": "search warmbrowse", "values": ["one", "two"]},
+                    ],
+                }
+            )
+        )
+        return bank
+
+    def test_site_slug_uniqueness_and_contract_name_format(self) -> None:
+        used: set[str] = set()
+        s1 = bench_contracts.site_slug("bbc.co.uk", used)
+        s2 = bench_contracts.site_slug("bbc-co.uk", used)
+        self.assertEqual(s1, "top1k-bbc-co-uk")
+        self.assertNotEqual(s1, s2)
+        self.assertRegex(s1, r"^[a-z0-9][a-z0-9_-]*$")
+        self.assertRegex(s2, r"^[a-z0-9][a-z0-9_-]*$")
+
+    def test_init_and_pooled_dag_run_blocks_warm_on_cold_wall_and_enforces_key1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bank = self._write_mini_bank(root)
+            bench_dir = root / "bench"
+            fake = root / "fake_runner.py"
+            fake.write_text(FAKE_RUNNER_CODE)
+
+            rc = bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(bank)])
+            self.assertEqual(rc, 0)
+
+            reg = bench_dir / ".contracts" / "regressions"
+            names = sorted(p.stem for p in reg.glob("*.json"))
+            self.assertEqual(
+                names,
+                [
+                    "top1k-alpha-example-cold",
+                    "top1k-alpha-example-warm",
+                    "top1k-walled-example-cold",
+                    "top1k-walled-example-warm",
+                    "top1k-warmbrowse-example-cold",
+                    "top1k-warmbrowse-example-warm",
+                ],
+            )
+            warm_def = json.loads((reg / "top1k-alpha-example-warm.json").read_text())
+            self.assertEqual(warm_def["requires"], ["top1k-alpha-example-cold"])
+            self.assertEqual(warm_def["uses_evidence_from"], ["top1k-alpha-example-cold"])
+
+            old_env = os.environ.get("BENCH_FAKE_RUNNER")
+            os.environ["BENCH_FAKE_RUNNER"] = str(fake)
+            try:
+                rc = bench_contracts.main(["run", "--bench-dir", str(bench_dir), "--workers", "2", "--per", "2", "--warm-jobs", "2"])
+            finally:
+                if old_env is None:
+                    os.environ.pop("BENCH_FAKE_RUNNER", None)
+                else:
+                    os.environ["BENCH_FAKE_RUNNER"] = old_env
+            self.assertEqual(rc, 0)
+
+            invoked = (bench_dir / "invoked.log").read_text().splitlines()
+            # Crucial DAG invariant: walled.example#warm was NEVER invoked!
+            self.assertNotIn("top1k:walled.example#warm", invoked)
+            self.assertIn("top1k:alpha.example#warm", invoked)
+
+            results = json.loads((bench_dir / ".contract-runs" / "check-results.json").read_text())
+            self.assertEqual(results["top1k-alpha-example-cold"]["status"], "PASS")
+            self.assertEqual(results["top1k-alpha-example-warm"]["status"], "PASS")
+            self.assertEqual(results["top1k-walled-example-cold"]["status"], "FAIL")
+            self.assertEqual(results["top1k-walled-example-warm"]["status"], "BLOCKED")
+            # Key 1 deterministic check: warm that opened the browser must FAIL even if judge said right!
+            self.assertEqual(results["top1k-warmbrowse-example-cold"]["status"], "PASS")
+            self.assertEqual(results["top1k-warmbrowse-example-warm"]["status"], "FAIL")
+
+            walled_ev = json.loads((bench_dir / "evidence" / "top1k-walled-example-cold.json").read_text())
+            self.assertEqual(walled_ev["wall_kind"], "auth")
+            score_md = (bench_dir / "score.md").read_text()
+            self.assertIn("Warm calls saved by DAG blocking:** 1", score_md)
+            self.assertIn("Recorded model cost:** $0.19", score_md)
+
+    def test_generated_contracts_are_accepted_by_contract_graph_cli(self) -> None:
+        contract_py = Path.home() / ".gemini/config/plugins/drive-contract/scripts/contract.py"
+        if not contract_py.is_file():
+            self.skipTest("contract.py not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bank = self._write_mini_bank(root)
+            bench_dir = root / "bench"
+            fake = root / "fake_runner.py"
+            fake.write_text(FAKE_RUNNER_CODE)
+            self.assertEqual(bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(bank)]), 0)
+
+            g = subprocess.run(
+                [sys.executable, str(contract_py), "--project", str(bench_dir), "graph"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(g.returncode, 0, g.stdout + g.stderr)
+            self.assertIn("top1k-alpha-example-warm <- top1k-alpha-example-cold [evidence: top1k-alpha-example-cold]", g.stdout)
+
+            env = dict(os.environ, BENCH_FAKE_RUNNER=str(fake))
+            c = subprocess.run(
+                [sys.executable, str(contract_py), "--project", str(bench_dir), "check", "top1k-alpha-example-warm"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+            self.assertIn("PASS top1k-alpha-example-cold", c.stdout)
+            self.assertIn("PASS top1k-alpha-example-warm", c.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

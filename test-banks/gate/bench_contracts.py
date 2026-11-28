@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""Contract-Graph bench generator and DAG runner for top-1000.json (UNB-307).
+
+Models every site in `test-banks/popular-sites/top-1000.json` as a 2-node Contract Graph DAG:
+
+    top1k-<slug>-cold  (execution: walks site on scratch node, learns route, writes evidence)
+         │
+         ├── requires + uses_evidence_from ──▶ top1k-<slug>-warm  (behavioral: browserless replay)
+
+Subcommands:
+  init     Generate `.contracts/regressions/top1k-<slug>-{cold,warm}.json` + `bench-config.json`.
+  exec     Execute one contract (invoked by `contract.py check`, `contract.py event`, or `run`).
+  run      Execute the contract DAG in parallel across a bounded pool of shared scratch nodes,
+           automatically blocking `<slug>-warm` whenever `<slug>-cold` fails or hits a wall
+           (spending zero warm model tokens) and writing `contract-graph` check-results + logs.
+  score    Summarize contract statuses, quarantined walls, warm calls saved, and costs.
+  cleanup  Terminate and remove any leftover ephemeral per-site scratch nodes.
+
+Standard library only (reuses `run_gate.py` for prompts, MCP wiring, and judging).
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+from datetime import datetime, timezone
+import glob
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import urllib.request
+
+GATE_DIR = Path(__file__).resolve().parent
+REPO_ROOT = GATE_DIR.parents[1]
+DEFAULT_BANK = REPO_ROOT / "test-banks" / "popular-sites" / "top-1000.json"
+
+if str(GATE_DIR) not in sys.path:
+    sys.path.insert(0, str(GATE_DIR))
+
+import run_gate  # noqa: E402
+
+_PORT_LOCK = threading.Lock()
+_NEXT_PORT: dict[int, int] = {}
+
+READ_COLD_INPUTS = [
+    "unbrowse-node/crates/learn/src/page.rs",
+    "unbrowse-node/app/src/browse.rs",
+    "unbrowse-node/app/src/learn.rs",
+]
+SEARCH_COLD_INPUTS = [
+    "unbrowse-node/crates/learn/src/fields.rs",
+    "unbrowse-node/crates/learn/src/page.rs",
+    "unbrowse-node/app/src/browse.rs",
+    "unbrowse-node/app/src/learn.rs",
+]
+WARM_INPUTS = [
+    "unbrowse-node/crates/learn/src/fields.rs",
+    "unbrowse-node/crates/learn/src/page.rs",
+    "unbrowse-node/app/src/run.rs",
+    "unbrowse-node/app/src/browse.rs",
+]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _raise_nofile(target: int = 16_384) -> None:
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        for want in (target, 10_240, 4_096):
+            goal = want if hard == resource.RLIM_INFINITY else min(want, hard)
+            if soft >= goal:
+                return
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (goal, hard))
+                return
+            except (OSError, ValueError):
+                continue
+    except (OSError, ValueError):
+        pass
+
+
+def site_slug(site: str, used: set[str]) -> str:
+    """Turn a domain into a unique contract-graph-valid slug (`[a-z0-9][a-z0-9_-]*`)."""
+    raw = re.sub(r"[^a-z0-9]+", "-", site.lower()).strip("-")
+    if not raw:
+        raw = "site"
+    base = f"top1k-{raw}"
+    if base not in used:
+        used.add(base)
+        return base
+    suffix = hashlib.sha256(site.encode("utf-8")).hexdigest()[:6]
+    cand = f"{base}-{suffix}"
+    used.add(cand)
+    return cand
+
+
+def definition_digest(defn: dict) -> str:
+    """Match contract-graph `regressions.definition_digest` so check-results stay compatible."""
+    payload: list = [defn["claim"], defn["test"], defn.get("requires", [])]
+    uses = defn.get("uses_evidence_from", [])
+    inputs = defn.get("inputs", [])
+    cache = defn.get("cache", False)
+    if uses or inputs or cache:
+        payload.extend((uses, inputs, cache))
+    if defn.get("on"):
+        payload.append({"on": defn["on"]})
+    if "verifier_inputs" in defn:
+        payload.append({"verifier_inputs": defn["verifier_inputs"]})
+    if "repair" in defn:
+        payload.append({"repair": defn["repair"]})
+    return hashlib.sha256(json.dumps(payload).encode("utf-8")).hexdigest()
+
+
+def find_node25(explicit: str | None = None) -> str:
+    probe = (
+        'if(!process.permission||process.permission.has("child")||'
+        'process.getBuiltinModule("node:sqlite"))process.exit(1);'
+        'var d=function(e){process.exit(e&&e.code==="ERR_ACCESS_DENIED"?0:1)};'
+        'try{require("net").connect(9,"127.0.0.1").on("error",d).on("connect",function(){process.exit(1)})}catch(e){d(e)}'
+    )
+    cands: list[str] = []
+    for c in (explicit, os.environ.get("SIGNING_PROGRAM"), shutil.which("node")):
+        if c:
+            cands.append(c)
+    cands.extend(sorted(glob.glob(str(Path.home() / ".nvm/versions/node/v*/bin/node")), reverse=True))
+    cands.extend(["/opt/homebrew/bin/node", "/usr/local/bin/node"])
+    seen: set[str] = set()
+    for c in cands:
+        if c in seen or not os.access(c, os.X_OK):
+            continue
+        seen.add(c)
+        r = subprocess.run([c, "--permission", "--no-experimental-sqlite", "-e", probe], capture_output=True)
+        if r.returncode == 0:
+            return c
+    raise RuntimeError("No Node 25+ runtime found for scratch-node.sh (pass --signing-program)")
+
+
+def alloc_port_pair(port_base: int = 18400) -> int:
+    """Reserve a free `(port, port+1)` pair clear of the owner's node (7787/7788)."""
+    with _PORT_LOCK:
+        start = _NEXT_PORT.get(port_base, port_base)
+        for p in range(start, port_base + 1200, 2):
+            if p in (7786, 7787, 7788) or (p + 1) in (7787, 7788):
+                continue
+            ok = True
+            for q in (p, p + 1):
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    s.bind(("127.0.0.1", q))
+                except OSError:
+                    ok = False
+                finally:
+                    s.close()
+            if ok:
+                _NEXT_PORT[port_base] = p + 2
+                return p
+        raise RuntimeError(f"No free port pair starting at {port_base}")
+
+
+def _parse_scratch_output(stdout: str) -> dict[str, str]:
+    info: dict[str, str] = {}
+    for line in stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k in ("NODE_URL", "NODE_TOKEN", "NODE_PID_FILE", "HOME", "ANVIL_PID"):
+                info[k] = v.strip()
+    return info
+
+
+def start_scratch_node(cfg: dict, port: int, tag: str) -> dict:
+    """Start a fresh scratch unbrowse-node via `scratch-node.sh` and write its MCP config."""
+    _raise_nofile()
+    scratch_root = Path(cfg.get("scratch_root") or "/tmp")
+    scratch_dir = Path(tempfile.mkdtemp(prefix=f"ubcg-{tag}-", dir=str(scratch_root)))
+    home_dir = scratch_dir / "home"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    foundry = Path.home() / ".foundry"
+    if foundry.exists():
+        link = home_dir / ".foundry"
+        if not link.exists():
+            try:
+                link.symlink_to(foundry)
+            except OSError:
+                pass
+
+    repo_root = Path(cfg["repo_root"])
+    scratch_script = Path(cfg.get("scratch_script") or (repo_root / "test-banks" / "popular-sites" / "scratch-node.sh"))
+    node_bin = cfg.get("node") or str(repo_root / "unbrowse-node" / "target" / "debug" / "unbrowse-node")
+    unb_bin = cfg.get("unb") or str(repo_root / "unbrowse-node" / "target" / "debug" / "unb")
+    browser_bin = cfg.get("browser") or str(repo_root / "unbrowse-browser" / "cli" / "target" / "debug" / "agent-browser")
+
+    env = dict(os.environ)
+    env.update(
+        NODE=str(node_bin),
+        BROWSER_PROGRAM=str(browser_bin),
+        PORT=str(port),
+        SIGNING_PROGRAM=find_node25(cfg.get("signing_program")),
+    )
+    res = subprocess.run(
+        ["sh", str(scratch_script), str(scratch_dir)],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        start_new_session=True,
+    )
+    if res.returncode != 0:
+        combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()[-800:]
+        stop_scratch_node({"scratch_dir": str(scratch_dir), "port": port})
+        raise RuntimeError(f"scratch-node.sh failed on port {port}: {combined}")
+
+    token_path = scratch_dir / "token"
+    token = token_path.read_text().strip()
+    token_path.unlink(missing_ok=True)
+    node_url = f"http://127.0.0.1:{port}"
+    mcp_path = scratch_dir / "mcp.json"
+    mcp_cfg = {
+        "mcpServers": {
+            "unbrowse": {
+                "command": str(unb_bin),
+                "args": ["mcp"],
+                "env": {
+                    "UNBROWSE_NODE": node_url,
+                    "UNBROWSE_AGENT_TOKEN": token,
+                },
+            }
+        }
+    }
+    mcp_path.write_text(json.dumps(mcp_cfg, indent=2) + "\n")
+    os.chmod(mcp_path, 0o600)
+    return {
+        "scratch_dir": str(scratch_dir),
+        "port": port,
+        "node_url": node_url,
+        "node_token": token,
+        "node_pid_file": str(scratch_dir / "node.pid"),
+        "mcp_path": str(mcp_path),
+    }
+
+
+def stop_scratch_node(node: dict, keep_scratch: bool = False) -> None:
+    """Terminate scratch node, its Anvil, and any child browsers; delete scratch dir."""
+    scratch_dir = node.get("scratch_dir")
+    port = node.get("port")
+    pid_file = node.get("node_pid_file")
+    pids: list[int] = []
+    if pid_file and Path(pid_file).is_file():
+        try:
+            pids.append(int(Path(pid_file).read_text().strip()))
+        except ValueError:
+            pass
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    pgid = node.get("pgid")
+    if pgid:
+        try:
+            os.killpg(int(pgid), signal.SIGTERM)
+        except OSError:
+            pass
+    if scratch_dir:
+        subprocess.run(["pkill", "-f", str(scratch_dir)], capture_output=True)
+    if port:
+        subprocess.run(["pkill", "-f", f"anvil.*--port {int(port) + 1} "], capture_output=True)
+    time.sleep(0.3)
+    if pgid:
+        try:
+            os.killpg(int(pgid), signal.SIGKILL)
+        except OSError:
+            pass
+    if scratch_dir and not keep_scratch:
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+
+
+def load_tasks_from_bank(bank_path: Path, first: int | None = None, sites: list[str] | None = None) -> list[dict]:
+    """Use `run_gate.bank_tasks` so prompts, checks, and cold/warm pairing are identical to the official gate."""
+    ns = types.SimpleNamespace(
+        bank=str(bank_path),
+        first=first,
+        shard="0/1",
+        slice=None,
+        ids=None,
+    )
+    tasks = run_gate.bank_tasks(ns)
+    if sites:
+        wanted = {s.strip().lower() for s in sites if s.strip()}
+        tasks = [
+            t for t in tasks
+            if str(t.get("site") or "").lower() in wanted
+            or t["id"].replace("top1k:", "").replace("#warm", "").lower() in wanted
+        ]
+    return tasks
+
+
+def build_contracts(
+    bench_dir: Path,
+    tasks: list[dict],
+    *,
+    include_repo_inputs: bool = False,
+) -> tuple[dict[str, dict], dict[str, str]]:
+    """Build contract-graph definitions (2 per site: cold -> warm) for `tasks`."""
+    by_site: dict[str, dict[str, dict]] = {}
+    site_order: list[str] = []
+    for t in tasks:
+        site = t["id"].replace("top1k:", "").replace("#warm", "")
+        if site not in by_site:
+            by_site[site] = {}
+            site_order.append(site)
+        phase = "warm" if t.get("after") else "cold"
+        by_site[site][phase] = t
+
+    used_slugs: set[str] = set()
+    slug_by_site: dict[str, str] = {}
+    contracts: dict[str, dict] = {}
+    script = str(Path(__file__).resolve())
+    bench_str = str(bench_dir.resolve())
+
+    for site in site_order:
+        pair = by_site[site]
+        slug = site_slug(site, used_slugs)
+        slug_by_site[site] = slug
+        cold = pair.get("cold")
+        warm = pair.get("warm")
+        if not cold:
+            continue
+        kind = cold.get("kind", "search")
+        cold_name = f"{slug}-cold"
+        cold_def: dict = {
+            "claim": f"Cold walk on {site} ({kind}) answers its task and learns a reusable route",
+            "test": [
+                "python3",
+                script,
+                "exec",
+                "--bench-dir",
+                bench_str,
+                "--task-id",
+                cold["id"],
+                "--contract-name",
+                cold_name,
+            ],
+            "on": ["bench.top1k", f"bench.kind.{kind}", "bench.cold"],
+            "role": "execution",
+        }
+        if include_repo_inputs:
+            cold_def["inputs"] = READ_COLD_INPUTS if kind == "read" else SEARCH_COLD_INPUTS
+        else:
+            cold_def["inputs"] = ["bench-config.json"]
+        contracts[cold_name] = cold_def
+
+        if warm:
+            warm_name = f"{slug}-warm"
+            warm_def: dict = {
+                "claim": f"Warm replay on {site} ({kind}) answers browserlessly and matches cold evidence",
+                "test": [
+                    "python3",
+                    script,
+                    "exec",
+                    "--bench-dir",
+                    bench_str,
+                    "--task-id",
+                    warm["id"],
+                    "--contract-name",
+                    warm_name,
+                ],
+                "requires": [cold_name],
+                "uses_evidence_from": [cold_name],
+                "on": ["bench.top1k", f"bench.kind.{kind}", "bench.warm"],
+                "role": "behavioral",
+            }
+            if include_repo_inputs:
+                warm_def["inputs"] = WARM_INPUTS
+            else:
+                warm_def["inputs"] = ["bench-config.json"]
+            contracts[warm_name] = warm_def
+
+    return contracts, slug_by_site
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    bench_dir = Path(args.bench_dir).resolve()
+    bench_dir.mkdir(parents=True, exist_ok=True)
+    reg_dir = bench_dir / ".contracts" / "regressions"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    (bench_dir / ".contract-runs" / "logs").mkdir(parents=True, exist_ok=True)
+    (bench_dir / "evidence").mkdir(parents=True, exist_ok=True)
+
+    bank_path = Path(args.bank).resolve()
+    site_list = [s.strip() for s in args.sites.split(",") if s.strip()] if args.sites else None
+    tasks = load_tasks_from_bank(bank_path, first=args.first, sites=site_list)
+    if not tasks:
+        print("No tasks matched the selection.", file=sys.stderr)
+        return 1
+
+    contracts, slug_by_site = build_contracts(
+        bench_dir,
+        tasks,
+        include_repo_inputs=args.include_repo_inputs,
+    )
+    if args.clean:
+        for old in reg_dir.glob("top1k-*.json"):
+            old.unlink()
+
+    for name, defn in contracts.items():
+        (reg_dir / f"{name}.json").write_text(json.dumps(defn, indent=2) + "\n")
+
+    cfg = {
+        "created_at": _utc_now(),
+        "repo_root": str(Path(args.repo_root).resolve()),
+        "bank": str(bank_path),
+        "claude": args.claude,
+        "model": args.model,
+        "judge_model": args.judge_model,
+        "timeout": args.timeout,
+        "max_turns": args.max_turns,
+        "max_steps": args.max_steps,
+        "rss_cap_mb": args.rss_cap_mb,
+        "port_base": args.port_base,
+        "node": str(Path(args.node).resolve()) if args.node else None,
+        "unb": str(Path(args.unb).resolve()) if args.unb else None,
+        "browser": str(Path(args.browser).resolve()) if args.browser else None,
+        "signing_program": args.signing_program,
+        "scratch_script": str(Path(args.scratch_script).resolve()) if args.scratch_script else None,
+        "scratch_root": args.scratch_root,
+        "slug_by_site": slug_by_site,
+        "tasks_by_id": {t["id"]: t for t in tasks},
+    }
+    (bench_dir / "bench-config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    cold_n = sum(1 for n in contracts if n.endswith("-cold"))
+    warm_n = sum(1 for n in contracts if n.endswith("-warm"))
+    print(f"Initialized {len(contracts)} contracts ({cold_n} cold, {warm_n} warm) in {reg_dir}")
+    return 0
+
+
+def _ephemeral_node_file(bench_dir: Path, slug: str) -> Path:
+    d = bench_dir / "ephemeral-nodes"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{slug}.json"
+
+
+def _evaluate_result(task: dict, res: dict) -> tuple[bool, str, dict]:
+    """Apply Key 1 (deterministic) + Key 2 (judged) contract gate on a single task result."""
+    is_warm = bool(task.get("after"))
+    outcome = res.get("outcome") or "error"
+    browsed = bool(res.get("browsed"))
+    wall_kind = None
+    if outcome == "set_aside":
+        wall_kind = (res.get("judge") or {}).get("wall_kind") or res.get("fail_reason") or "wall"
+    key1_ok = (not browsed) if is_warm else True
+    passed = (outcome == "right") and key1_ok
+    raw_cost = res.get("cost")
+    if isinstance(raw_cost, dict):
+        cost_val = sum(
+            float(v) for k, v in raw_cost.items()
+            if k.endswith("_usd") and isinstance(v, (int, float))
+        )
+    elif isinstance(raw_cost, (int, float)):
+        cost_val = float(raw_cost)
+    elif isinstance(res.get("meta"), dict) and isinstance(res["meta"].get("total_cost_usd"), (int, float)):
+        cost_val = float(res["meta"]["total_cost_usd"])
+    else:
+        cost_val = 0.0
+    if passed:
+        summary = f"PASS {task['id']} outcome=right browserless={not browsed} wall_s={res.get('wall_s', 0):.1f} cost=${cost_val:.3f}"
+    elif outcome == "set_aside":
+        summary = f"QUARANTINED_WALL {task['id']} kind={wall_kind} (blocking dependent warm contract)"
+    elif is_warm and browsed:
+        summary = f"FAIL_KEY1 {task['id']} warm task opened browser (warm_browsed=true)"
+    else:
+        why = (res.get("judge") or {}).get("why") or res.get("fail_reason") or ""
+        summary = f"FAIL {task['id']} outcome={outcome} why={why[:240]}"
+    evidence = {
+        "task_id": task["id"],
+        "site": task["id"].replace("top1k:", "").replace("#warm", ""),
+        "phase": "warm" if is_warm else "cold",
+        "outcome": outcome,
+        "key1_ok": key1_ok,
+        "passed": passed,
+        "browsed": browsed,
+        "wall_kind": wall_kind,
+        "wall_s": res.get("wall_s"),
+        "cost": cost_val,
+        "saved_routes": run_gate.saved_routes(res) if not is_warm else None,
+        "judge": res.get("judge"),
+        "recorded_at": _utc_now(),
+    }
+    return passed, summary, evidence
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    bench_dir = Path(args.bench_dir).resolve()
+    cfg = json.loads((bench_dir / "bench-config.json").read_text())
+    task = cfg["tasks_by_id"].get(args.task_id)
+    if not task:
+        print(f"Unknown task_id: {args.task_id}", file=sys.stderr)
+        return 2
+
+    site = task["id"].replace("top1k:", "").replace("#warm", "")
+    slug = cfg["slug_by_site"][site]
+    contract_name = args.contract_name or f"{slug}-{'warm' if task.get('after') else 'cold'}"
+    is_warm = bool(task.get("after"))
+    out_jsonl = str(bench_dir / "results.jsonl")
+
+    # Test hook for deterministic unit tests (no live Claude / Chrome).
+    fake_runner = os.environ.get("BENCH_FAKE_RUNNER")
+    if fake_runner:
+        proc = subprocess.run(
+            [sys.executable, fake_runner, "--bench-dir", str(bench_dir), "--task-id", task["id"]],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            print(proc.stdout + proc.stderr, file=sys.stderr)
+            return proc.returncode
+        res = json.loads(proc.stdout.strip())
+        run_gate.write_result(res, out_jsonl)
+        passed, summary, evidence = _evaluate_result(task, res)
+        evidence["contract"] = contract_name
+        ev_dir = bench_dir / "evidence"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        (ev_dir / f"{contract_name}.json").write_text(json.dumps(evidence, indent=2) + "\n")
+        print(summary, flush=True)
+        return 0 if passed else 1
+
+    # Pooled mode (invoked by `bench_contracts.py run`) vs standalone `contract.py check`.
+    pooled_mcp = os.environ.get("BENCH_MCP_CONFIG")
+    ephemeral_node: dict | None = None
+    eph_file = _ephemeral_node_file(bench_dir, slug)
+    cleanup_after = False
+    try:
+        if pooled_mcp:
+            mcp_path = pooled_mcp
+            pid_file = os.environ.get("BENCH_NODE_PID_FILE")
+        elif is_warm:
+            if not eph_file.is_file():
+                print(f"FAIL {task['id']} missing ephemeral cold node state at {eph_file}", flush=True)
+                return 1
+            ephemeral_node = json.loads(eph_file.read_text())
+            mcp_path = ephemeral_node["mcp_path"]
+            pid_file = ephemeral_node["node_pid_file"]
+            cleanup_after = True
+        else:
+            port = alloc_port_pair(int(cfg.get("port_base", 18400)))
+            ephemeral_node = start_scratch_node(cfg, port, slug[-12:])
+            eph_file.write_text(json.dumps(ephemeral_node, indent=2) + "\n")
+            mcp_path = ephemeral_node["mcp_path"]
+            pid_file = ephemeral_node["node_pid_file"]
+
+        watch = None
+        if pid_file and Path(pid_file).is_file():
+            try:
+                watch = run_gate.NodeWatch(
+                    int(Path(pid_file).read_text().strip()),
+                    int(cfg.get("rss_cap_mb", 2560)),
+                    10,
+                )
+            except ValueError:
+                watch = None
+
+        rg_args = types.SimpleNamespace(
+            out=out_jsonl,
+            mcp=mcp_path,
+            claude=cfg.get("claude", "claude"),
+            model=cfg.get("model", "sonnet"),
+            judge_model=cfg.get("judge_model", "sonnet"),
+            build=cfg.get("build", "local"),
+            timeout=int(cfg.get("timeout", 1200)),
+            max_turns=int(cfg.get("max_turns", 40)),
+            max_steps=int(cfg.get("max_steps", 25)),
+            node_pid_file=pid_file,
+            rss_cap_mb=int(cfg.get("rss_cap_mb", 2560)),
+            rss_every=10,
+            stop_file=str(bench_dir / "STOP"),
+            jobs=1,
+        )
+        res = run_gate.run_one(task, rg_args, watch)
+        if watch:
+            watch.done.set()
+        passed, summary, evidence = _evaluate_result(task, res)
+        evidence["contract"] = contract_name
+        ev_dir = bench_dir / "evidence"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        (ev_dir / f"{contract_name}.json").write_text(json.dumps(evidence, indent=2) + "\n")
+        print(summary, flush=True)
+        if not is_warm and not passed and ephemeral_node is not None:
+            # Cold failed -> dependent warm will be blocked, so free the scratch node immediately.
+            cleanup_after = True
+        return 0 if passed else 1
+    finally:
+        if cleanup_after and ephemeral_node is not None:
+            stop_scratch_node(ephemeral_node)
+            if eph_file.exists():
+                eph_file.unlink()
+
+
+def _write_contract_log(bench_dir: Path, name: str, text: str) -> None:
+    log_dir = bench_dir / ".contract-runs" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / f"{name}.log").write_text(text)
+
+
+def _save_check_results(bench_dir: Path, updates: dict[str, dict]) -> None:
+    runs_dir = bench_dir / ".contract-runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    path = runs_dir / "check-results.json"
+    current: dict = {}
+    if path.is_file():
+        try:
+            current = json.loads(path.read_text())
+        except ValueError:
+            current = {}
+    current.update(updates)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(current, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def _run_contract_subprocess(bench_dir: Path, name: str, defn: dict, env: dict[str, str]) -> tuple[str, str]:
+    started = _utc_now()
+    header = f"CHECK {name} {defn['claim']} [{' '.join(defn['test'])}]\n"
+    proc = subprocess.run(
+        defn["test"],
+        cwd=str(bench_dir),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    status = "PASS" if proc.returncode == 0 else "FAIL"
+    log_text = header + proc.stdout + f"{status} {name} exit {proc.returncode}\n"
+    _write_contract_log(bench_dir, name, log_text)
+    return status, started
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    _raise_nofile()
+    bench_dir = Path(args.bench_dir).resolve()
+    cfg = json.loads((bench_dir / "bench-config.json").read_text())
+    reg_dir = bench_dir / ".contracts" / "regressions"
+    defs = {p.stem: json.loads(p.read_text()) for p in sorted(reg_dir.glob("*.json"))}
+    existing = {}
+    cr_path = bench_dir / ".contract-runs" / "check-results.json"
+    if cr_path.is_file():
+        try:
+            existing = json.loads(cr_path.read_text())
+        except ValueError:
+            existing = {}
+
+    # Pair each site's cold + warm contracts in bank order.
+    site_pairs: list[tuple[str, str, str | None]] = []
+    for site, slug in cfg["slug_by_site"].items():
+        cold_name = f"{slug}-cold"
+        warm_name = f"{slug}-warm" if f"{slug}-warm" in defs else None
+        if cold_name not in defs:
+            continue
+        if args.only_failed:
+            cold_ok = existing.get(cold_name, {}).get("status") == "PASS"
+            warm_ok = (warm_name is None) or (existing.get(warm_name, {}).get("status") == "PASS")
+            if cold_ok and warm_ok:
+                continue
+        site_pairs.append((site, cold_name, warm_name))
+
+    if args.dry_run:
+        batches = [site_pairs[i : i + args.per] for i in range(0, len(site_pairs), args.per)]
+        print(f"DRY RUN: {len(site_pairs)} sites across {len(batches)} batch(es) (workers={args.workers}, per={args.per}, warm_jobs={args.warm_jobs})")
+        return 0
+
+    batches = [site_pairs[i : i + args.per] for i in range(0, len(site_pairs), args.per)]
+    results_lock = threading.Lock()
+    fake_mode = bool(os.environ.get("BENCH_FAKE_RUNNER"))
+
+    def run_batch(batch_idx: int, batch: list[tuple[str, str, str | None]]) -> dict[str, str]:
+        node = None
+        env = dict(os.environ)
+        batch_statuses: dict[str, str] = {}
+        try:
+            if not fake_mode:
+                port = alloc_port_pair(int(cfg.get("port_base", 18400)))
+                node = start_scratch_node(cfg, port, f"b{batch_idx}")
+                env["BENCH_MCP_CONFIG"] = node["mcp_path"]
+                env["BENCH_NODE_PID_FILE"] = node["node_pid_file"]
+
+            ready_warms: list[tuple[str, str]] = []
+            updates: dict[str, dict] = {}
+
+            # Cold wave: sequential on the batch's scratch node.
+            for site, cold_name, warm_name in batch:
+                if (bench_dir / "STOP").exists():
+                    break
+                status, started = _run_contract_subprocess(bench_dir, cold_name, defs[cold_name], env)
+                batch_statuses[cold_name] = status
+                updates[cold_name] = {
+                    "status": status,
+                    "started": started,
+                    "checked": _utc_now(),
+                    "definition": definition_digest(defs[cold_name]),
+                }
+                if warm_name:
+                    if status == "PASS":
+                        ready_warms.append((site, warm_name))
+                    else:
+                        batch_statuses[warm_name] = "BLOCKED"
+                        now = _utc_now()
+                        _write_contract_log(
+                            bench_dir,
+                            warm_name,
+                            f"BLOCKED {warm_name}: prerequisite {cold_name} did not pass (status={status}); warm call skipped.\n",
+                        )
+                        updates[warm_name] = {
+                            "status": "BLOCKED",
+                            "started": now,
+                            "checked": now,
+                            "definition": definition_digest(defs[warm_name]),
+                        }
+
+            # Warm wave: parallel (capped by --warm-jobs) ONLY for sites whose cold passed.
+            if ready_warms and not (bench_dir / "STOP").exists():
+                w_jobs = max(1, min(len(ready_warms), args.warm_jobs))
+                with cf.ThreadPoolExecutor(w_jobs) as wex:
+                    futs = {
+                        wex.submit(_run_contract_subprocess, bench_dir, wname, defs[wname], env): wname
+                        for _, wname in ready_warms
+                    }
+                    for fut in cf.as_completed(futs):
+                        wname = futs[fut]
+                        status, started = fut.result()
+                        batch_statuses[wname] = status
+                        updates[wname] = {
+                            "status": status,
+                            "started": started,
+                            "checked": _utc_now(),
+                            "definition": definition_digest(defs[wname]),
+                        }
+
+            with results_lock:
+                _save_check_results(bench_dir, updates)
+            return batch_statuses
+        finally:
+            if node is not None:
+                stop_scratch_node(node)
+
+    with cf.ThreadPoolExecutor(max(1, min(len(batches) or 1, args.workers))) as ex:
+        futs = [ex.submit(run_batch, i, b) for i, b in enumerate(batches)]
+        for fut in cf.as_completed(futs):
+            fut.result()
+
+    return cmd_score(types.SimpleNamespace(bench_dir=str(bench_dir)))
+
+
+def cmd_score(args: argparse.Namespace) -> int:
+    bench_dir = Path(args.bench_dir).resolve()
+    cr_path = bench_dir / ".contract-runs" / "check-results.json"
+    history = json.loads(cr_path.read_text()) if cr_path.is_file() else {}
+    ev_dir = bench_dir / "evidence"
+    ev_by_name = {}
+    if ev_dir.is_dir():
+        for p in ev_dir.glob("*.json"):
+            try:
+                ev_by_name[p.stem] = json.loads(p.read_text())
+            except ValueError:
+                pass
+
+    counts = {"PASS": 0, "FAIL": 0, "BLOCKED": 0}
+    walls = 0
+    total_cost = 0.0
+    for name, row in history.items():
+        if name.startswith("_"):
+            continue
+        st = row.get("status", "FAIL")
+        counts[st] = counts.get(st, 0) + 1
+        ev = ev_by_name.get(name) or {}
+        if ev.get("wall_kind"):
+            walls += 1
+        if isinstance(ev.get("cost"), (int, float)):
+            total_cost += float(ev["cost"])
+
+    lines = [
+        f"# Contract Bench Summary ({bench_dir.name})",
+        "",
+        f"- **Contracts:** PASS={counts.get('PASS', 0)}, FAIL={counts.get('FAIL', 0)} (quarantined walls={walls}), BLOCKED={counts.get('BLOCKED', 0)}",
+        f"- **Warm calls saved by DAG blocking:** {counts.get('BLOCKED', 0)}",
+        f"- **Recorded model cost:** ${total_cost:.2f}",
+    ]
+    md = "\n".join(lines) + "\n"
+    (bench_dir / "score.md").write_text(md)
+    print(md, end="")
+    return 0
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    bench_dir = Path(args.bench_dir).resolve()
+    eph_dir = bench_dir / "ephemeral-nodes"
+    cleaned = 0
+    if eph_dir.is_dir():
+        for p in sorted(eph_dir.glob("*.json")):
+            try:
+                node = json.loads(p.read_text())
+                stop_scratch_node(node)
+                cleaned += 1
+            finally:
+                p.unlink(missing_ok=True)
+    print(f"Cleaned {cleaned} ephemeral scratch node(s).")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Contract-Graph bench generator and runner for top-1000.json")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="Generate cold -> warm Contract Graph definitions")
+    p_init.add_argument("--bench-dir", required=True, help="Target contract project directory")
+    p_init.add_argument("--repo-root", default=str(REPO_ROOT), help="unbrowse-core checkout root")
+    p_init.add_argument("--bank", default=str(DEFAULT_BANK), help="Site list JSON (default: top-1000.json)")
+    p_init.add_argument("--first", type=int, default=None, help="Only include first N sites")
+    p_init.add_argument("--sites", default=None, help="Comma-separated list of site domains")
+    p_init.add_argument("--include-repo-inputs", action="store_true", help="Declare repo-relative engine inputs (when bench-dir is repo root)")
+    p_init.add_argument("--clean", action="store_true", help="Remove existing top1k-*.json definitions before generating")
+    p_init.add_argument("--claude", default="claude")
+    p_init.add_argument("--model", default="sonnet")
+    p_init.add_argument("--judge-model", default="sonnet")
+    p_init.add_argument("--timeout", type=int, default=1200)
+    p_init.add_argument("--max-turns", type=int, default=40)
+    p_init.add_argument("--max-steps", type=int, default=25)
+    p_init.add_argument("--rss-cap-mb", type=int, default=2560)
+    p_init.add_argument("--port-base", type=int, default=18400)
+    p_init.add_argument("--node", default=None)
+    p_init.add_argument("--unb", default=None)
+    p_init.add_argument("--browser", default=None)
+    p_init.add_argument("--signing-program", default=None)
+    p_init.add_argument("--scratch-script", default=None)
+    p_init.add_argument("--scratch-root", default="/tmp")
+    p_init.set_defaults(func=cmd_init)
+
+    p_exec = sub.add_parser("exec", help="Execute a single cold or warm bench contract")
+    p_exec.add_argument("--bench-dir", required=True)
+    p_exec.add_argument("--task-id", required=True)
+    p_exec.add_argument("--contract-name", default=None)
+    p_exec.set_defaults(func=cmd_exec)
+
+    p_run = sub.add_parser("run", help="Run the contract DAG over a bounded scratch-node pool")
+    p_run.add_argument("--bench-dir", required=True)
+    p_run.add_argument("--workers", type=int, default=4)
+    p_run.add_argument("--per", type=int, default=12)
+    p_run.add_argument("--warm-jobs", type=int, default=3)
+    p_run.add_argument("--only-failed", action="store_true", help="Only re-run sites whose cold or warm did not pass")
+    p_run.add_argument("--dry-run", action="store_true")
+    p_run.set_defaults(func=cmd_run)
+
+    p_score = sub.add_parser("score", help="Summarize contract DAG results")
+    p_score.add_argument("--bench-dir", required=True)
+    p_score.set_defaults(func=cmd_score)
+
+    p_clean = sub.add_parser("cleanup", help="Stop and remove any ephemeral per-site scratch nodes")
+    p_clean.add_argument("--bench-dir", required=True)
+    p_clean.set_defaults(func=cmd_cleanup)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
