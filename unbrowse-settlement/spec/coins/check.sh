@@ -57,11 +57,17 @@ run() { # main invariant seed samples steps expect(ok|violation)
   local tmp; tmp=$(mktemp)
   NO_COLOR=1 quint run --main="$1" --invariant="$2" --seed="$3" --max-samples="$4" --max-steps="$5" coins.qnt >"$tmp" 2>&1
   res=$(sed $'s/\x1b\\[[0-9;]*m//g' "$tmp" | grep -oE '^\[(ok|violation)\]' | head -1 | tr -d '[]')
-  rm -f "$tmp"
   [ -n "$res" ] || res="error"
   [ "$res" = "$6" ] || { mark="  UNEXPECTED"; bad=1; }
   printf '%-20s %-56s seed=%-6s %-9s %4ss%s\n' "$1" "$2" "$3" "$res" "$(( $(date +%s) - t0 ))" "$mark"
+  [ "$res" != "error" ] || said "$tmp"
+  rm -f "$tmp"
 }
+
+# A line with no verdict (a run that printed neither [ok] nor [violation], a test that passed fewer scenarios than it
+# has) prints the end of what quint said under it: without it, a quint that never started (its evaluator not fetched,
+# 27 Nov 2026) showed only "0 passing" on every line.
+said() { sed $'s/\x1b\\[[0-9;]*m//g' "$1" | tail -n 12 | sed 's/^/    | /'; }
 
 MODULES="coins_current coins_graduation coins_route_key coins_dev_buy coins_fraud_proofs coins_bounty_dev_buy"
 
@@ -71,9 +77,10 @@ tests() { # main match count
   local tmp; tmp=$(mktemp)
   NO_COLOR=1 quint test --main="$1" --match "$2" coins.qnt >"$tmp" 2>&1
   passing=$(sed $'s/\x1b\\[[0-9;]*m//g' "$tmp" | grep -oE '^ *[0-9]+ passing' | grep -oE '[0-9]+')
-  rm -f "$tmp"
   [ "${passing:-0}" = "$3" ] || { mark="  UNEXPECTED"; bad=1; }
   printf '%-20s %-56s %-16s %4ss%s\n' "$1" "quint test ($3 scenarios)" "${passing:-0} passing" "$(( $(date +%s) - t0 ))" "$mark"
+  [ -z "$mark" ] || said "$tmp"
+  rm -f "$tmp"
 }
 
 if want 1; then
