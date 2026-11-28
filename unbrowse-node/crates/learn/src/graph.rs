@@ -90,6 +90,30 @@ pub enum Class {
     CookieIn { template: String, name: String },
 }
 
+/// The most a kept reply is kept for, whatever the site says.
+pub const LIFETIME_MAX: u64 = 3600;
+
+/// How long a reply stays good, as the site said when it answered: `Cache-Control`'s `max-age` (or `s-maxage`),
+/// else `Expires` against the answer's `Date`; never for a reply the site says not to keep (`no-store`, `no-cache`), nor
+/// for a failed one, and never past [`LIFETIME_MAX`]. None: the site gave the reply no lifetime.
+pub fn reply_lifetime(ex: &Exchange) -> Option<u64> {
+    if !(200..300).contains(&ex.status) {
+        return None;
+    }
+    let cache = ex.response_header("cache-control").unwrap_or_default().to_ascii_lowercase();
+    let directives: Vec<&str> = cache.split(',').map(str::trim).collect();
+    if directives.iter().any(|d| *d == "no-store" || *d == "no-cache" || d.starts_with("max-age=0")) {
+        return None;
+    }
+    let max_age = directives.iter().filter_map(|d| d.strip_prefix("s-maxage=").or_else(|| d.strip_prefix("max-age="))).filter_map(|v| v.trim_matches('"').parse::<u64>().ok()).max();
+    let secs = max_age.or_else(|| {
+        let expires = crate::fresh::http_date(ex.response_header("expires")?)?;
+        let date = crate::fresh::http_date(ex.response_header("date")?)?;
+        u64::try_from(expires - date).ok()
+    })?;
+    (secs > 0).then_some(secs.min(LIFETIME_MAX))
+}
+
 /// Where a session cookie's value stands in a [`Class::CookieIn`] template.
 pub const COOKIE_IN: &str = "{cookie}";
 
@@ -231,6 +255,12 @@ pub struct Step {
     /// sent as the walk's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallbacks: Vec<(Loc, String)>,
+    /// Seconds the step's reply stays good for the same request, as the site said when the walk asked it (its
+    /// `Cache-Control` or `Expires`: `reply_lifetime`). A call that sends the same request within it is answered from
+    /// the reply it kept, for a step that only asks and is not the call's answer (`route.value-dag`: an earlier answer
+    /// is a node with a lifetime). None: asked on every call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<u64>,
 }
 
 impl Step {
@@ -985,6 +1015,7 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
                     let bound = |loc: &Loc| fields.iter().any(|f| f.loc == *loc && matches!(f.class, Class::Input { .. }));
                     slots(ex).iter().filter(|s| !bound(&s.loc)).flat_map(|s| held_in(s, &a.inputs)).collect()
                 },
+                lifetime: reply_lifetime(ex),
                 fields,
                 fallbacks: Vec::new(),
             }
@@ -2690,6 +2721,27 @@ impl Graph {
 mod tests {
     use super::*;
 
+    /// How long a reply stays good is what the site said when it answered: `max-age` (or `s-maxage`), else `Expires`
+    /// against its `Date`; nothing for a reply it says not to keep, a failed one, or one with no word on it; never more
+    /// than an hour (`route.value-dag`: a node's lifetime measured from the walk).
+    #[test]
+    fn a_replys_lifetime_is_what_the_site_said_when_it_answered() {
+        let reply = |status: u16, headers: &[(&str, &str)]| Exchange {
+            method: "GET".into(), url: "https://shop.example/api/config".parse().unwrap(), request_headers: vec![], request_body: None, status,
+            response_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), response_body: Some("{}".into()),
+            response_mime: "application/json".into(), resource_type: Some("Fetch".into()), main_frame: None,
+        };
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "public, max-age=600")])), Some(600));
+        assert_eq!(reply_lifetime(&reply(200, &[("Cache-Control", "max-age=60, s-maxage=300")])), Some(300));
+        assert_eq!(reply_lifetime(&reply(200, &[("date", "Sat, 28 Nov 2026 02:00:00 GMT"), ("expires", "Sat, 28 Nov 2026 02:02:00 GMT")])), Some(120));
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "max-age=86400")])), Some(LIFETIME_MAX), "never more than an hour");
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "no-store, max-age=600")])), None);
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "private, no-cache")])), None);
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "max-age=0")])), None);
+        assert_eq!(reply_lifetime(&reply(500, &[("cache-control", "max-age=600")])), None, "a failed reply is kept for nothing");
+        assert_eq!(reply_lifetime(&reply(200, &[])), None, "a reply the site said nothing of is asked every call");
+    }
+
     /// The door is kept as a step of the route: the address the wall stood at in the walk, which need not be the
     /// page the walk began on. It is what the node's engine runs again to earn the pass; the route's own wire never
     /// asks it, so it is no step of the chain.
@@ -3798,7 +3850,7 @@ mod held_tests {
     }
 
     fn step(exchange: usize, method: &str, fields: Vec<Field>) -> Step {
-        Step {
+        Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange,
