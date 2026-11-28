@@ -161,6 +161,70 @@ class BenchContractsTests(unittest.TestCase):
             self.assertIn("PASS top1k-alpha-example-cold", c.stdout)
             self.assertIn("PASS top1k-alpha-example-warm", c.stdout)
 
+    def test_early_stop_ignores_quarantined_walls_and_breaks_out_on_engine_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bank = root / "four-bank.json"
+            bank.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "cases": [
+                            {"site": "walled.example", "kind": "read", "url": "https://walled.example/", "goal": "read walled"},
+                            {"site": "warmbrowse.example", "kind": "search", "url": "https://warmbrowse.example/s?q={q}", "goal": "search warmbrowse", "values": ["one", "two"]},
+                            {"site": "alpha.example", "kind": "read", "url": "https://alpha.example/", "goal": "read alpha"},
+                        ],
+                    }
+                )
+            )
+            logins_file = root / "logins.json"
+            logins_file.write_text(
+                json.dumps(
+                    {
+                        "logins": [
+                            {"site": "www.walled.example", "ref": "vault:walled.example:u1"},
+                            {"site": "sub.warmbrowse.example", "ref": "vault:warmbrowse.example:u1"},
+                            {"site": "alpha.example", "ref": "vault:alpha.example:u1"},
+                            {"site": "not-in-bank.example", "ref": "vault:other:u1"},
+                        ]
+                    }
+                )
+            )
+            bench_dir = root / "bench"
+            fake = root / "fake_runner.py"
+            fake.write_text(FAKE_RUNNER_CODE)
+
+            rc = bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(bank), "--from-logins-json", str(logins_file)])
+            self.assertEqual(rc, 0)
+            cfg = json.loads((bench_dir / "bench-config.json").read_text())
+            self.assertEqual(list(cfg["slug_by_site"].keys()), ["walled.example", "warmbrowse.example", "alpha.example"])
+
+            old_env = os.environ.get("BENCH_FAKE_RUNNER")
+            os.environ["BENCH_FAKE_RUNNER"] = str(fake)
+            try:
+                # per=1, workers=1 -> runs walled.example (wall -> ignored!), then warmbrowse.example (warm Key1 FAIL -> breakout!), skips alpha.example!
+                rc = bench_contracts.main([
+                    "run", "--bench-dir", str(bench_dir),
+                    "--workers", "1", "--per", "1", "--warm-jobs", "1",
+                    "--stop-on-fail", "1",
+                ])
+            finally:
+                if old_env is None:
+                    os.environ.pop("BENCH_FAKE_RUNNER", None)
+                else:
+                    os.environ["BENCH_FAKE_RUNNER"] = old_env
+
+            self.assertEqual(rc, 3)
+            invoked = (bench_dir / "invoked.log").read_text().splitlines()
+            self.assertIn("top1k:walled.example", invoked)
+            self.assertNotIn("top1k:walled.example#warm", invoked)
+            self.assertIn("top1k:warmbrowse.example#warm", invoked)
+            self.assertNotIn("top1k:alpha.example", invoked)
+
+            breakout = json.loads((bench_dir / "breakout.json").read_text())
+            self.assertEqual(breakout["failures"][0]["contract"], "top1k-warmbrowse-example-warm")
+            self.assertEqual(breakout["failures"][0]["key1_ok"], False)
+
 
 if __name__ == "__main__":
     unittest.main()
