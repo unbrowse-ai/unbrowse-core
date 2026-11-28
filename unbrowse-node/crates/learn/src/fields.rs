@@ -180,27 +180,57 @@ fn field_key(key: &str) -> String {
 /// page's menus, its footer, its results): read as records, the cache stood as the answer's main list, credited with
 /// every field of every answer in it, and a search handed back the page's menu links in place of its results.
 ///
-/// Whether they are records is read from the rows their fields are read from (`rows`): the first members that hold
-/// something. Judged on other rows, a map was taken for records while its fields were read from rows that held none of
-/// them (placeholders ahead of the priced records), and no price was read.
-///
-/// Records share what they must hold (the fields four in five of the rows hold), and what one holds beyond that is
-/// another record's too: optional fields recur. A row is a record when it holds every one of those fields and nearly
-/// all it holds is held by another row as well. Measured against one whole row, records whose optional fields differ
-/// were unlike it and read as fields named by their ids; measured against an empty or an odd first row (an entry
-/// marked unavailable, holding only its `error`), every row was alike to it, or none. Parts of one thing share only a
-/// wrapping, and what each holds beyond it is its own.
+/// Whether they are records is read from the map's keys, not from how alike its members look (`an_id`). Keys that are
+/// ids (numbers, codes, tokens with digits in them), four in five of them, make records, whatever each holds: records
+/// whose optional fields differ, or that hold nothing in common but an id, are records still. Keys that are names
+/// (words, or a field asked with its arguments), four in five of them, make fields, however alike the members are: a
+/// page's sections, a form's parts and a client's cache are named, and two of each shape made a list of records of
+/// them. Read by likeness alone, every threshold was crossed by some map of either kind. Only where the keys are mixed
+/// does likeness say (`alike_rows`). The keys and members read are the rows the fields are read from (`rows`): the
+/// first members that hold something.
 fn keyed_records(map: &Map<String, Value>) -> bool {
     let objects = map.values().filter(|v| v.is_object()).count();
     if objects < 5 || objects * 5 < map.len() * 4 {
         return false;
     }
-    let held: Vec<std::collections::BTreeSet<String>> = rows(map.values()).map(|r| r.as_object().map(held_paths).unwrap_or_default()).collect();
-    if held.len() < 5 {
+    let read: Vec<(&String, &Value)> = map.iter().filter(|(_, v)| !holds_nothing(v)).take(RECORDS_READ).collect();
+    if read.len() < 5 {
         return false;
     }
+    // A key the members hold as a field of their own is a field's name, whatever it looks like.
+    let own_names: std::collections::HashSet<String> = read.iter().filter_map(|(_, v)| v.as_object()).flat_map(|r| r.keys().map(|k| field_key(k))).collect();
+    let ids = read.iter().filter(|(k, _)| an_id(k) && !own_names.contains(&field_key(k))).count();
+    if ids * 5 >= read.len() * 4 {
+        return true;
+    }
+    if (read.len() - ids) * 5 >= read.len() * 4 {
+        return false;
+    }
+    let held: Vec<std::collections::BTreeSet<String>> = read.iter().map(|(_, r)| r.as_object().map(held_paths).unwrap_or_default()).collect();
+    alike_rows(&held)
+}
+
+/// Whether a key reads as an id rather than a name: it holds a digit (`584710800`, `sku-a1b7`, a uuid), it is a code
+/// in capitals (`XBT`, `BRK.B`), or it holds what no name does (`Product:abc`, a path). A word, in any case style, is a
+/// name (`topSeller`, `wheretowatchmenu`, `mlb`), and so is a field asked with its arguments (`menu(undefined)`).
+fn an_id(key: &str) -> bool {
+    let key = field_key(key);
+    if key.ends_with("()") {
+        return false;
+    }
+    let code = key.chars().count() >= 2
+        && key.chars().count() <= 12
+        && key.chars().any(|c| c.is_ascii_uppercase())
+        && key.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'));
+    key.chars().any(|c| c.is_ascii_digit()) || code || key.chars().any(|c| matches!(c, ':' | '/' | '@' | '#' | '|' | '='))
+}
+
+/// For members whose keys don't say, whether the rows read hold what records do: the fields four in five of them hold
+/// (what each must hold), and, beyond those, little that no other row holds (optional fields recur). Four in five rows
+/// that do make records.
+fn alike_rows(held: &[std::collections::BTreeSet<String>]) -> bool {
     let mut holding: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for h in &held {
+    for h in held {
         for p in h {
             *holding.entry(p.as_str()).or_default() += 1;
         }
@@ -216,18 +246,22 @@ fn keyed_records(map: &Map<String, Value>) -> bool {
     held.iter().filter(|h| a_record(h)).count() * 5 >= held.len() * 4
 }
 
+/// Whether a member holds nothing: `{}`, `null`, `[]`.
+fn holds_nothing(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Object(m) => m.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    }
+}
+
 /// The records of a list, or of records keyed by value, that are read, for their fields and for whether they are
 /// records: the first [`RECORDS_READ`] that hold something. A member that holds nothing (`{}`, `null`, `[]`) holds no
 /// field and says nothing of the records' shape; read in their place, placeholders ahead of the records left their
 /// fields unread.
 fn rows<'v>(members: impl Iterator<Item = &'v Value>) -> impl Iterator<Item = &'v Value> {
-    let holds_nothing = |v: &&Value| match v {
-        Value::Null => true,
-        Value::Object(m) => m.is_empty(),
-        Value::Array(a) => a.is_empty(),
-        _ => false,
-    };
-    members.filter(move |v| !holds_nothing(v)).take(RECORDS_READ)
+    members.filter(|v| !holds_nothing(v)).take(RECORDS_READ)
 }
 
 /// The most fields of one member read to tell whether members are alike: enough to see a record's shape.
@@ -424,7 +458,7 @@ fn kind_of(v: &Value) -> (&'static str, Option<String>) {
         Value::Null => ("empty", None),
         Value::Bool(b) => ("true/false", Some(b.to_string())),
         Value::Number(n) => ("number", Some(n.to_string())),
-        Value::String(s) if s.trim().is_empty() => ("empty", None),
+        Value::String(s) if stands_for_none(s) => ("empty", None),
         // Named, so it can be asked for, and never shown as an example.
         Value::String(s) if !addresses(s).is_empty() => ("address", None),
         Value::String(s) => {
@@ -445,6 +479,20 @@ fn kind_of(v: &Value) -> (&'static str, Option<String>) {
         Value::Array(a) => ("list", Some(cut(&Value::Array(a.iter().take(3).cloned().collect()).to_string(), 24))),
         Value::Object(_) => ("object", None),
     }
+}
+
+/// Whether a text stands for no value: blank, or what a page writes where a value is missing (`NaN`, `Infinity`,
+/// `N/A`, `-`). It holds nothing, as `null` does: taken for a value, a price that said `NaN` named a list of prices.
+fn stands_for_none(s: &str) -> bool {
+    let s = s.trim().to_ascii_lowercase();
+    let s = s.trim_start_matches(['+', '-']);
+    matches!(s, "" | "nan" | "inf" | "infinity" | "n/a" | "–" | "—")
+}
+
+/// Whether a text is a figure: a finite number, its thousands' commas left out (`1,299.00`). `NaN` and `inf` parse as
+/// numbers and are none.
+pub(crate) fn a_figure(e: &str) -> bool {
+    e.replace(',', "").trim().parse::<f64>().is_ok_and(f64::is_finite)
 }
 
 fn cut(s: &str, n: usize) -> String {
@@ -511,8 +559,8 @@ fn keys(path: &str) -> Vec<&str> {
 /// 8: a goal for one thing hands back the thing's own record, not the richest list beside it (2026-11-25).
 /// 9: release reads keep fields whose names and values carry a release version (2026-11-26).
 /// 10: deep record fields include requested text and handles.
-/// 11: records keyed by value are judged on the rows their fields are read from, by the fields they must hold, and a
-/// list the goal names, by a field of the kind the goal asks for, answers first (UNB-300).
+/// 11: whether members are records keyed by value is read from their keys, a value that stands for none is empty, and
+/// a list the goal names, by a field of the kind the goal asks for, answers first (UNB-300).
 pub const DEFAULTS_RULE: u32 = 11;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
@@ -572,7 +620,7 @@ fn richest_list_of<'f>(fields: &[&'f Field], among: Option<&std::collections::Ha
 /// Whether a field is a price: text that shows an amount of money, or a number whose own key names one
 /// (`totalPrice`, `fare`, `amount`), as an API hands a price over without its currency sign.
 fn priced(f: &Field) -> bool {
-    let figure = f.kind == "number" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
+    let figure = f.kind == "number" || f.example.as_deref().is_some_and(a_figure);
     // By its own key: a discount or a tax kept under `price` is a part of the price, not the price.
     f.kind == "money" || (figure && name_words(leaf(&f.path)).iter().any(|w| crate::goal::names_a_cost(w)))
 }
@@ -786,7 +834,7 @@ fn original(c: &MarkedCopy, path: &str, fields: &[Field]) -> Option<String> {
 /// an API hands one over, or money), a link for a link, a day for a day. A word with no look of its own asks no kind.
 fn of_the_kind(field: &Field, shape: Shape) -> bool {
     match shape {
-        Shape::Money => field.kind == "money" || field.kind == "number" || field.example.as_deref().is_some_and(|e| e.replace(',', "").trim().parse::<f64>().is_ok()),
+        Shape::Money => field.kind == "money" || field.kind == "number" || field.example.as_deref().is_some_and(a_figure),
         Shape::Plain => true,
         _ => looks_like(field, shape),
     }
@@ -899,7 +947,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     let by_word = |f: &Field, word: &str| requested_text(f, word).unwrap_or_else(|| names(&f.path, word));
     let nearest_named = |word: &str, list: &str| usable.iter().filter(|f| f.path.starts_with(list) && by_word(f, word)).map(|f| steps_down(&f.path[list.len()..])).min();
     for f in &usable {
-        let figure = f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
+        let figure = f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(a_figure);
         // Outside the records, in an answer that has them, a key above the field names nothing: `request.search.root`
         // is no field of a search's.
         let beside = main_list.is_some() && records_of(&f.path).is_empty();
@@ -1010,7 +1058,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     // (`priceInfo.price`), then one named by the key above it (`priceHistoryInfo.price1MonthAgo`), then a value that
     // only looks like money (a banner's "from $10"), then the records' names, then the rest the goal names; each in
     // the answer's order. A page's state names the goal's words in hundreds of labels before it gets to the price.
-    let amount = |f: &Field| f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
+    let amount = |f: &Field| f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(a_figure);
     let own = |f: &Field, w: &str| name_words(leaf(&f.path)).iter().any(|x| singular(x) == singular(w));
     let rank = |f: &Field| -> usize {
         let money_word = wanted.iter().filter(|w| w.shape == Shape::Money);
@@ -1531,6 +1579,96 @@ mod tests {
         for want in ["items[].name", "items[].price", "items[].color", "items[].warehouse", "items[].height"] {
             assert!(all.iter().any(|p| p == want), "{want} in {all:?}");
         }
+    }
+
+    /// Whether an object's members are records or its fields is read from its keys, not from how alike its members
+    /// look. Keys that are ids (numbers, codes, tokens with digits in them) make records, whatever each holds: a field or
+    /// two more or fewer, or none in common but an id. Keys that are names (words, or a field asked with its arguments)
+    /// make fields, however alike the members are: a page's sections, a form's parts, a client's cache. Each key kind
+    /// against each shape; every cell that reads the wrong way is named.
+    #[test]
+    fn whether_members_are_records_is_read_from_their_keys() {
+        let kinds: [(&str, [&str; 6], bool); 5] = [
+            ("numbers", ["584710800", "584710801", "584710802", "584710803", "584710804", "584710805"], true),
+            ("tokens", ["sku-a1b7", "sku-c3d9", "sku-e5f2", "sku-g7h4", "sku-i9j6", "sku-k2l8"], true),
+            ("codes", ["XBT", "ETH", "SOL", "XRP", "ADA", "DOGE"], true),
+            ("words", ["featured", "related", "topSeller", "newSeller", "mainVenue", "nearbyVenue"], false),
+            ("asked", ["menu(undefined)", "layout(undefined)", "locale(undefined)", "header(undefined)", "footer(undefined)", "banner(undefined)"], false),
+        ];
+        let row = |fields: &[&str]| Value::Object(fields.iter().map(|f| (f.to_string(), serde_json::json!(format!("{f} value")))).collect());
+        let shapes: [(&str, Vec<Value>); 5] = [
+            ("alike", (0..6).map(|_| row(&["name", "price", "currency"])).collect()),
+            (
+                "independent optional fields",
+                (0..6).map(|i| row(&[&["name", "price", "currency"][..], if i == 0 { &["size"] } else if i == 1 { &["color"] } else { &["color", "size"] }].concat())).collect(),
+            ),
+            (
+                "common optional fields",
+                (0..6).map(|i| row(&[&["name", "price"][..], &["o0", "o1", "o2", "o3", "o4"].iter().enumerate().filter(|(j, _)| *j != i % 5).map(|(_, o)| *o).collect::<Vec<_>>()].concat())).collect(),
+            ),
+            (
+                "pairs of shapes",
+                (0..6).map(|i| row([["id", "title", "price"], ["id", "displayName", "rating"], ["id", "address", "hours"]][i / 2].as_slice())).collect(),
+            ),
+            ("each its own", (0..6).map(|i| row(&[["status", "a0", "b0"], ["status", "a1", "b1"], ["status", "a2", "b2"], ["status", "a3", "b3"], ["status", "a4", "b4"], ["status", "a5", "b5"]][i])).collect()),
+        ];
+        let mut wrong = Vec::new();
+        for (kind, keys, records) in &kinds {
+            for (shape, rows) in &shapes {
+                let map: Map<String, Value> = keys.iter().zip(rows).map(|(k, r)| (k.to_string(), r.clone())).collect();
+                let all: Vec<String> = paths(&serde_json::json!({ "m": map })).into_iter().map(|f| f.path).collect();
+                let read_as_records = all.iter().all(|p| p.starts_with("m{}."));
+                let read_as_fields = all.iter().all(|p| !p.contains("{}"));
+                if (*records && !read_as_records) || (!*records && !read_as_fields) {
+                    wrong.push(format!("{kind} x {shape}: {}", all.iter().take(4).cloned().collect::<Vec<_>>().join(", ")));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "read the wrong way:\n{}", wrong.join("\n"));
+    }
+
+    /// A client's cache whose entries come in pairs of one shape (two menus, two layouts, two locales), keyed by what
+    /// each entry was asked, is the page's fields, not a list of records: read as records, its fields outweighed the
+    /// flights beside it and a goal for flights with their price handed back the cache.
+    #[test]
+    fn a_cache_keyed_by_what_it_was_asked_is_no_list_beside_the_answers() {
+        let entry = |a: &str, b: &str| serde_json::json!({"status": "fulfilled", (a): format!("{a} text"), (b): format!("{b} text")});
+        let answer = serde_json::json!({
+            "cache": {
+                "menu(top)": entry("menuTitle", "menuLinks"), "menu(side)": entry("menuTitle", "menuLinks"),
+                "layout(wide)": entry("columns", "gutter"), "layout(narrow)": entry("columns", "gutter"),
+                "locale(en)": entry("language", "region"), "locale(fr)": entry("language", "region"),
+            },
+            "flights": (0..3).map(|i| serde_json::json!({"id": format!("f{i}"), "name": format!("Flight {i}"), "fare": 700 + i})).collect::<Vec<_>>(),
+        });
+        let all = paths(&answer);
+        assert!(!all.iter().any(|f| f.path.contains("{}")), "{:?}", all.iter().map(|f| &f.path).collect::<Vec<_>>());
+        let chosen = defaults(&all, "list flights with price", &[]);
+        assert!(chosen.first().is_some_and(|p| p.starts_with("flights[].")), "the flights first: {chosen:?}");
+        assert!(chosen.iter().any(|p| p == "flights[].fare"), "each flight's fare: {chosen:?}");
+    }
+
+    /// A value that stands for no value (`NaN`, `Infinity`, `N/A`, `-`, ``) holds nothing, and a figure is a finite
+    /// one: a price that says `NaN` names no list of prices. Taken for one, alerts whose price said so stood ahead of the
+    /// flights, and each flight's fare went unread.
+    #[test]
+    fn a_value_that_stands_for_none_is_no_figure_and_names_no_list() {
+        let flights: Vec<Value> = (0..8)
+            .map(|i| serde_json::json!({"origin": "SIN", "destination": "Paris", "airline": format!("Air {i}"), "stops": i % 2, "departs": format!("2026-12-0{}T08:00:00", i + 1), "fare": 700 + i * 10}))
+            .collect();
+        let mut wrong = Vec::new();
+        for none in ["NaN", "nan", "Infinity", "-Infinity", "inf", "N/A", "-", ""] {
+            let alerts: Vec<Value> = (0..3)
+                .map(|i| serde_json::json!({"city": "Paris", "message": format!("alert {i}"), "severity": "low", "issued": format!("2026-11-2{i}T09:00:00"), "price": none}))
+                .collect();
+            let all = paths(&serde_json::json!({ "flights": flights, "alerts": alerts }));
+            let chosen = defaults(&all, "flights to Paris with price", &["paris".into()]);
+            let price = all.iter().find(|f| f.path == "alerts[].price").map(|f| f.kind);
+            if !chosen.first().is_some_and(|p| p.starts_with("flights[].")) || !chosen.iter().any(|p| p == "flights[].fare") || price != Some("empty") {
+                wrong.push(format!("{none:?}: price is {price:?}, chosen {chosen:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// A field the goal names by a word with a kind of its own (a price is a figure) names a list only when it holds
