@@ -70,9 +70,11 @@ pub fn stands_on_one_sighting(route: &Route) -> bool {
     route.heard.said_back.is_none()
 }
 
-/// Whether an ask with `given` asks `route` for the values it was learned on, so the walk that taught it made this
-/// very ask: every route input supplied in `given` matches the value the walk sent (including 1-character values,
-/// empty strings, or inputs the walk had no default for).
+/// Whether an ask with `given`, the values its agent gave, asks `route` for the values it was learned on, so the walk
+/// that taught it made this very ask: every route input supplied in `given` matches the value the walk sent (including
+/// 1-character values, empty strings, or inputs the walk had no default for). Only the agent's own values: what the
+/// walked address says is what the walk asked, however the address writes it (a key given twice is one value to the
+/// page, the one its call sent).
 pub fn asks_as_walked(route: &Route, given: &HashMap<String, String>) -> bool {
     route.inputs.iter().all(|i| match given.get(&i.name) {
         Some(now) => i.default.as_deref() == Some(now.as_str()),
@@ -297,6 +299,16 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     Confirmed::Agreed
 }
 
+/// Whether `answer`, `route`'s answer for `given` whole, lists nothing for the value: nothing beside what was asked
+/// (`answer::lists_nothing_beside`, the one reader of an empty answer), or nothing where the route's records were seen
+/// (`nothing_at_its_records`). The site found nothing for it; that says nothing against the call.
+pub(crate) fn lists_nothing_for(route: &Route, given: &HashMap<String, String>, answer: &serde_json::Value) -> bool {
+    let read = as_records(answer);
+    let asked = asked_of(route, given);
+    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+    unbrowse_learn::answer::lists_nothing_beside(&read, &asked, None) || nothing_at_its_records(route, &read)
+}
+
 /// Whether `route`'s own call for a new value (`given`), answered `answer` whole, stands as the value's answer by the
 /// readers a confirming browse holds it to, with no page loaded: the call the agent asked for is the route's second
 /// sighting (`api::goal`, calls first). Ok, with where its records are (`records_place`, None for no list of them) and
@@ -321,9 +333,7 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
         return Err("the ask gives no value other than the one the route was learned on".into());
     }
     let read = as_records(answer);
-    let asked = asked_of(route, given);
-    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
-    if unbrowse_learn::answer::lists_nothing_beside(&read, &asked, None) || nothing_at_its_records(route, &read) {
+    if lists_nothing_for(route, given, answer) {
         return Err("its answer lists nothing for the value".into());
     }
     let kept = super::sighted::first_answer(route);

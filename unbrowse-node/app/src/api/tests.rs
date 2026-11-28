@@ -5060,9 +5060,9 @@ fn an_ask_that_gives_other_values_than_the_walk_is_not_the_walks_answer() {
     assert!(!goal::answers_with_the_walk(&no_default, &HashMap::from([("after".to_string(), "x".to_string())])), "no-default override");
 }
 
-/// A site on this machine for a register's search, filtered by date: its page (`/search?after=`, a document) and the
-/// call that lists the records the filter lets through (`/api/search?after=`); it keeps every request line it is asked.
-fn a_register_that_filters_its_search() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+/// A site on this machine for a search: its page (`/search?...`, a document) and the call that lists what the search
+/// finds (`/api/search?...`, answered by `records` from the call's query); it keeps every request line it is asked.
+fn a_site_that_searches(records: fn(&str) -> String) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, Write};
     let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = site.local_addr().unwrap().port();
@@ -5081,8 +5081,8 @@ fn a_register_that_filters_its_search() -> (u16, Arc<std::sync::Mutex<Vec<String
             }
             let target = first.split_whitespace().nth(1).unwrap_or("/").to_string();
             kept.lock().unwrap().push(target.clone());
-            let after = target.split("after=").nth(1).unwrap_or_default().split('&').next().unwrap_or_default().to_string();
-            let (mime, body) = if target.starts_with("/api/search") { ("application/json", register_records(&after)) } else { ("text/html", REGISTER_PAGE.to_string()) };
+            let query = target.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
+            let (mime, body) = if target.starts_with("/api/search") { ("application/json", records(&query)) } else { ("text/html", REGISTER_PAGE.to_string()) };
             let mut out = stream;
             let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
         }
@@ -5090,28 +5090,49 @@ fn a_register_that_filters_its_search() -> (u16, Arc<std::sync::Mutex<Vec<String
     (port, asked)
 }
 
+/// The first value `query` gives `key`.
+fn first_value(query: &str, key: &str) -> String {
+    url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == key).map(|(_, v)| v.into_owned()).unwrap_or_default()
+}
+
+/// A register's search, filtered by date (`after`).
+fn a_register_that_filters_its_search() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    a_site_that_searches(|query| register_records(&first_value(query, "after")))
+}
+
 const REGISTER_PAGE: &str = "<html><body><form><select name=\"after\"></select></form>a register of records</body></html>";
 
-/// What the register lists after a date: by priority date two records, by publication date ten. A record says nothing
-/// of the filter that let it through, as a site's records do not.
+/// What the register lists after a date: by priority date two records, by publication date ten (from 2022 another
+/// ten), and after 2099 none. A record says nothing of the filter that let it through, as a site's records do not.
 fn register_records(after: &str) -> String {
     let kinds = ["brass", "walnut", "linen", "copper", "ceramic", "oak", "velvet", "cedar", "marble", "bamboo"];
-    let (from, count) = if after.starts_with("priority") { (0, 2) } else { (100, 10) };
+    let (from, count) = match after {
+        a if a.starts_with("priority") => (0, 2),
+        a if a.contains("2099") => (0, 0),
+        a if a.contains("2022") => (200, 10),
+        _ => (100, 10),
+    };
     json!({ "results": (0..count).map(|n| json!({ "id": format!("R{}", from + n), "title": format!("A {} fitting, record {}", kinds[n % kinds.len()], from + n), "status": "GRANT" })).collect::<Vec<_>>() }).to_string()
 }
 
-/// The walk of the register's search page filtered `after`, as the browser saw it: the page, and the call that listed
-/// its records.
-fn the_registers_walk(port: u16, after: &str) -> (String, unbrowse_learn::Trace) {
-    let page = format!("http://127.0.0.1:{port}/search?after={after}");
+/// The walk of a search page (`/search?{page_query}`) as the browser saw it: the page, and the call it made
+/// (`/api/search?{call_query}`), answered `answer`.
+fn a_search_walk(port: u16, page_query: &str, call_query: &str, answer: String) -> (String, unbrowse_learn::Trace) {
+    let page = format!("http://127.0.0.1:{port}/search?{page_query}");
     let seen = |url: &str, body: String, doc: bool| unbrowse_learn::Exchange {
         method: "GET".into(), url: url.parse().unwrap(), request_headers: Vec::new(), request_body: None, status: 200, response_headers: Vec::new(),
         response_body: Some(body), response_mime: if doc { "text/html" } else { "application/json" }.into(),
         resource_type: Some(if doc { "Document" } else { "XHR" }.into()), main_frame: Some(true),
     };
-    let exchanges = vec![seen(&page, REGISTER_PAGE.into(), true), seen(&format!("http://127.0.0.1:{port}/api/search?after={after}"), register_records(after), false)];
+    let exchanges = vec![seen(&page, REGISTER_PAGE.into(), true), seen(&format!("http://127.0.0.1:{port}/api/search?{call_query}"), answer, false)];
     let trace = unbrowse_learn::Trace { inputs: crate::learn::walk_inputs(&page, &[], &[]), exchanges };
     (page, trace)
+}
+
+/// The walk of the register's search page filtered `after`, as the browser saw it: the page, and the call that listed
+/// its records.
+fn the_registers_walk(port: u16, after: &str) -> (String, unbrowse_learn::Trace) {
+    a_search_walk(port, &format!("after={after}"), &format!("after={after}"), register_records(after))
 }
 
 /// An agent's first ask of a page whose address filters one way and whose `inputs` put the filter right asks for the
@@ -5149,6 +5170,94 @@ fn a_first_ask_whose_inputs_say_another_value_than_its_address_is_answered_for_t
     assert_eq!(r["how"].as_str(), Some("learned"), "{r}");
     assert_eq!(records(&r), ["R0", "R1"], "{r}");
     assert_eq!(r["result"]["browser"], json!(true), "the walk's own answer: {r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An ask of the register (`DoBody`, many) for `page`, its inputs `inputs`, the browser as `browser` says.
+fn a_register_ask(page: &str, inputs: &[(&str, &str)], browser: &str) -> DoBody {
+    DoBody { goal: "list the granted records".into(), url: page.into(), inputs: inputs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), session: String::new(), browser: browser.into(), fields: Vec::new(), many: true, budget_usdc: None }
+}
+
+/// The ids of the records a reply lists.
+fn listed_ids(r: &Value) -> Vec<String> {
+    r["result"]["data"]["results"].as_array().map(|a| a.iter().map(|x| x["id"].as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default()
+}
+
+/// A first ask whose inputs put the walk's filter right, for which the site lists nothing (an empty list, 200), is the
+/// site's answer for that value: nothing is there. The walk has just seen the route answer its page for the value it
+/// walked, so the empty answer for another value says nothing against the route, and the route is never judged wrong
+/// for the page: the next ask of the page as walked is still answered by it, warm.
+#[test]
+fn an_override_the_site_lists_nothing_for_never_judges_the_route_wrong_for_its_page() {
+    let (home, rt, node, a, _) = node_and_site("override-lists-nothing", vec![(200, "{}")]);
+    let (port, _) = a_register_that_filters_its_search();
+    let (page, walk) = the_registers_walk(port, "priority:20200101");
+    crate::learn::walks_in_test(&page, walk);
+    let (n, ag) = (node.clone(), a.clone());
+    let ask = a_register_ask(&page, &[("after", "publication:20990101")], "");
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&n, &ag, ask)).await.expect("answered") });
+    let r = r.unwrap_or_else(|f| panic!("the override is answered: {f:?}"));
+    assert_eq!(r["how"].as_str(), Some("learned"), "the route's own call answered the override: {r}");
+    assert_eq!(r["outcome"].as_str(), Some("answered_empty"), "nothing for the value, said as such: {r}");
+    assert_eq!(r["result"]["data"]["results"], json!([]), "{r}");
+    for route in store::load_routes() {
+        assert!(route.wrong_for(&page).is_none(), "an empty answer for another value judged the route wrong for its page: {:?}", route.judged.wrong);
+    }
+    let again = a_register_ask(&page, &[], "never");
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, again)).await.expect("answered") });
+    let r = r.unwrap_or_else(|f| panic!("the page as walked is still the route's: {f:?}"));
+    assert_eq!((r["how"].as_str(), listed_ids(&r)), (Some("called"), vec!["R0".to_string(), "R1".to_string()]), "{r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A first ask whose inputs put the walk's filter right still leaves the walk's own answer, for the values it walked,
+/// as the route's first sighting: the answer a later value's own call is held against (`confirm::by_its_call`). A
+/// third value whose records never say the filter back is then served warm by the route's call, with no browser.
+#[test]
+fn a_corrected_first_ask_keeps_the_walks_answer_as_the_routes_first_sighting() {
+    let (home, rt, node, a, _) = node_and_site("corrected-keeps-first-sighting", vec![(200, "{}")]);
+    let (port, _) = a_register_that_filters_its_search();
+    let (page, walk) = the_registers_walk(port, "priority:20200101");
+    crate::learn::walks_in_test(&page, walk);
+    let (n, ag) = (node.clone(), a.clone());
+    let corrected = a_register_ask(&page, &[("after", "publication:20200101")], "");
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&n, &ag, corrected)).await.expect("answered") });
+    let r = r.unwrap_or_else(|f| panic!("the corrected ask is answered: {f:?}"));
+    assert_eq!(listed_ids(&r).len(), 10, "{r}");
+    let route = store::load_route(r["route"]["id"].as_str().unwrap_or_default()).expect("the route is kept");
+    let first = crate::learn::sighted::first_answer(&route).expect("the walk's answer for the values it walked is the route's first sighting");
+    let mark = crate::learn::sighted::mark;
+    assert!(first.said.contains(&mark("R0")) && !first.said.contains(&mark("R100")), "the first sighting is the walk's two records, not the override's ten: {first:?}");
+    let third = a_register_ask(&page, &[("after", "publication:20220101")], "never");
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, third)).await.expect("answered") });
+    let r = r.unwrap_or_else(|f| panic!("a third value is served warm, no browser: {f:?}"));
+    assert_eq!(listed_ids(&r).first().map(String::as_str), Some("R200"), "{r}");
+    assert_eq!(r["result"]["browser"], json!(false), "{r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// What a shop lists for a tag: four things made of it, each saying so.
+fn tagged_records(tag: &str) -> String {
+    json!({ "results": (0..4).map(|n| json!({ "id": format!("{tag}-{n}"), "title": format!("A {tag} fitting, number {n}"), "status": "GRANT" })).collect::<Vec<_>>() }).to_string()
+}
+
+/// An address that gives one key twice (`?tag=brass&tag=oak`) asks what the page made of it, and a page that reads
+/// the first sent `brass` to its call: the route is learned on `brass`. The address's other value is not an input the
+/// agent gave another value, and a first ask with no inputs is the walk's own answer, `brass`, never a call for `oak`.
+#[test]
+fn a_key_the_address_repeats_is_the_value_the_page_sent_not_an_override() {
+    let (home, rt, node, a, _) = node_and_site("repeated-key-as-walked", vec![(200, "{}")]);
+    let (port, _) = a_site_that_searches(|query| tagged_records(&first_value(query, "tag")));
+    let (page, walk) = a_search_walk(port, "tag=brass&tag=oak", "tag=brass", tagged_records("brass"));
+    crate::learn::walks_in_test(&page, walk);
+    let ask = DoBody { goal: "list the fittings with this tag".into(), url: page.clone(), inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, ask)).await.expect("answered") });
+    let r = r.unwrap_or_else(|f| panic!("the page is answered: {f:?}"));
+    let route = store::load_route(r["route"]["id"].as_str().unwrap_or_default()).expect("the route is kept");
+    assert_eq!(route.inputs.iter().find(|i| i.name == "tag").and_then(|i| i.default.as_deref()), Some("brass"), "learned on what the page sent: {:?}", route.inputs);
+    assert_eq!(listed_ids(&r), ["brass-0", "brass-1", "brass-2", "brass-3"], "the page's own answer, brass: {r}");
+    assert_eq!(r["result"]["browser"], json!(true), "the walk's own answer: {r}");
+    assert_eq!(goal::inputs_for(&route, &page, HashMap::new()).get("tag").map(String::as_str), Some("brass"), "the address asks the value the page sent");
     let _ = std::fs::remove_dir_all(&home);
 }
 
