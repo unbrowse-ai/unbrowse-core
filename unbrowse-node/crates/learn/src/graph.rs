@@ -1656,14 +1656,21 @@ fn immutable_public_script(e: &Exchange) -> bool {
 /// Whether the walk kept the header `name` at `value` across its requests: it sent the header once, or some request
 /// repeated a value (session state: a token the session keeps, rotated now and then). One different on every request
 /// is the page's to compute, per call (a signature), and stays for a producer or a recipe to be fitted to.
+///
+/// A service worker relaying a page's XHR records a second exchange for the exact same logical request (same method,
+/// URL, request body and header value); deduplicating by that tuple keeps a per-call signature from looking reused.
 fn held_across(trace: &Trace, name: &str, value: &str) -> bool {
-    let (mut sent, mut values) = (0usize, std::collections::HashSet::new());
-    for s in trace.exchanges.iter().flat_map(slots) {
-        if matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name)) {
-            sent += 1;
-            values.insert(s.value);
+    let mut distinct = std::collections::HashSet::new();
+    let mut values = std::collections::HashSet::new();
+    for ex in &trace.exchanges {
+        for s in slots(ex) {
+            if matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name)) {
+                distinct.insert((ex.method.as_str(), ex.url.as_str(), ex.request_body.as_deref(), s.value.clone()));
+                values.insert(s.value);
+            }
         }
     }
+    let sent = distinct.len();
     (sent == 1 || values.len() < sent) && values.contains(value)
 }
 
@@ -3060,6 +3067,48 @@ mod header_minted_tests {
         let g = build(&[Trace { exchanges: vec![api], inputs: vec![] }], |e| e.url.path() == "/api/p/list").unwrap();
         let field = g.steps[0].fields.iter().find(|f| f.loc == Loc::Header("csrf-token".into())).unwrap();
         assert_eq!(field.class, Class::Minted { name: "csrf-token".into() });
+    }
+
+    /// X's service worker relays each XHR as a second Fetch exchange with the exact same URL and per-call
+    /// `x-client-transaction-id`. Counting both exchanges made `values.len() < sent` hold even though every distinct
+    /// request carried a fresh signature, misfiling the header as `Minted`.
+    #[test]
+    fn a_per_call_header_relayed_by_a_service_worker_is_not_minted() {
+        let req = |path: &str, tid: &str| Exchange {
+            method: "GET".into(),
+            url: format!("https://x.com{path}").parse().unwrap(),
+            request_headers: vec![("x-client-transaction-id".into(), tid.into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"data":{}}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let trace = Trace {
+            exchanges: vec![
+                // Request 1 + its service-worker relay
+                req("/i/api/graphql/abc/HomeTimeline", "tx_aaaa_11111111"),
+                req("/i/api/graphql/abc/HomeTimeline", "tx_aaaa_11111111"),
+                // Request 2 + its service-worker relay
+                req("/i/api/graphql/abc/SearchTimeline?q=rust", "tx_bbbb_22222222"),
+                req("/i/api/graphql/abc/SearchTimeline?q=rust", "tx_bbbb_22222222"),
+            ],
+            inputs: vec![],
+        };
+        let mut g = build(std::slice::from_ref(&trace), |e| e.url.path().contains("SearchTimeline")).unwrap();
+        let moved = session_headers(&mut g, &trace);
+        assert!(
+            !moved.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-client-transaction-id")),
+            "per-call header relayed by a service worker must not be filed as a session header: {moved:?}"
+        );
+        let field = g.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Header("x-client-transaction-id".into())).unwrap();
+        assert!(
+            !matches!(field.class, Class::Minted { .. }),
+            "per-call header must not be Minted, got {:?}",
+            field.class
+        );
     }
 }
 
