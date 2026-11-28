@@ -1999,8 +1999,22 @@ fn request_url(step: &Step, values: &[(Loc, String)]) -> Result<url::Url, Replay
         .iter()
         .filter_map(|(loc, v)| if let Loc::Query(k) = loc { Some((k.as_str(), v.as_str())) } else { None })
         .collect();
-    if !query.is_empty() {
-        url.query_pairs_mut().extend_pairs(query);
+    // A value of the step's own address that no field speaks for (a callback's name the page's code wrote, a fixed
+    // parameter no pass gave a field) goes as the address has it: the address names what the step sends, as a pass
+    // that leaves a value out takes it from the address too (`lab::shrink::drop_field`). A field's place is its
+    // value's, a placeholder is never sent as its own text, and a field given no value stays out.
+    let fielded: std::collections::HashSet<&str> = step.fields.iter().filter_map(|f| if let Loc::Query(k) = &f.loc { Some(k.as_str()) } else { None }).collect();
+    let as_written: Vec<(String, String)> = step
+        .url
+        .split_once('?')
+        .map(|(_, q)| q)
+        .into_iter()
+        .flat_map(|q| url::form_urlencoded::parse(q.as_bytes()))
+        .filter(|(k, v)| !fielded.contains(k.as_ref()) && !query.iter().any(|(given, _)| *given == k.as_ref()) && !k.contains('{') && !v.contains('{'))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if !query.is_empty() || !as_written.is_empty() {
+        url.query_pairs_mut().extend_pairs(query).extend_pairs(as_written);
     }
     Ok(url)
 }
@@ -2528,6 +2542,33 @@ mod tests {
         assert_eq!(at("../../admin").unwrap().path(), "/api/items/..%2F..%2Fadmin/reviews");
         assert_eq!(at("%2e%2e").unwrap().path(), "/api/items/%252e%252e/reviews");
         assert_eq!(at("lamp-7").unwrap().path(), "/api/items/lamp-7/reviews");
+    }
+
+    /// The walk that exposed it: wordpress.org's search box sends `callback=google.search.cse.api14732`, a name its
+    /// page's code makes, so the step had no field for it. The request was written from the fields alone, the callback
+    /// went missing, and the site answered every call 400 ("malformed"); with it, the same request answers 200. A value
+    /// of the step's own address that no field speaks for goes as the address has it. A field's value still takes
+    /// its place, a placeholder is never sent as its own text, and a field left without a value stays out.
+    #[test]
+    fn a_value_of_the_address_no_field_speaks_for_goes_as_the_address_has_it() {
+        let step: crate::graph::Step = serde_json::from_value(serde_json::json!({
+            "exchange": 0, "method": "GET", "status": 200, "needs_browser": false,
+            "url": "https://search.widget.example/element/v1?num=10&q={q}&sort={sort}&callback=google.search.box.api14732&rurl=https%3A%2F%2Fsite.example%2F",
+            "fields": [
+                { "loc": { "in": "query", "key": "num" }, "class": "constant", "value": "10", "origin": null },
+                { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "plugins", "optional": false },
+                { "loc": { "in": "query", "key": "sort" }, "class": "input", "name": "sort", "secret": false, "default": null, "optional": true }
+            ]
+        }))
+        .unwrap();
+        let url = super::request_url(&step, &[(crate::slots::Loc::Query("num".into()), "10".into()), (crate::slots::Loc::Query("q".into()), "themes".into())]).unwrap();
+        let pairs: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("q"), Some("themes"), "{url}");
+        assert_eq!(get("callback"), Some("google.search.box.api14732"), "the page's own name, as the address has it: {url}");
+        assert_eq!(get("rurl"), Some("https://site.example/"), "{url}");
+        assert_eq!(get("sort"), None, "a field given no value stays out: {url}");
+        assert_eq!(pairs.iter().filter(|(k, _)| k == "num").count(), 1, "a field's place is said once: {url}");
     }
 
     use super::*;
