@@ -3111,6 +3111,31 @@ mod heal_tests {
 /// key is an input's name (a page kept as the address it was walked on, `?acity=kul`, still says what the page asks
 /// for in that key). Else a page whose code signs the call would sign the walk's search, not the caller's.
 impl Runner {
+    /// The values of `req`'s step the page's own functions make, each called with this call's own fields on the page
+    /// `on_this_page` holds (`slice::call`, the one runner of a page's function), as the request's page-made headers.
+    /// None when the step has no such function or none made a value.
+    fn made_by_the_pages_function(&self, req: &Request, on_this_page: &crate::generated::Environment) -> Option<crate::sandbox::Signed> {
+        let step = self.steps.get(&req.exchange)?;
+        let page_cookies = url::Url::parse(on_this_page.page_url.as_deref()?).map(|u| self.page_cookies(&u)).unwrap_or_default();
+        let jar: Vec<(String, String)> = page_cookies.split(';').filter_map(|c| c.trim().split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let ctx = crate::generated::context_of(&req.method, req.url.as_str(), req.text(), &jar, &req.headers);
+        let made: Vec<(String, String)> = step
+            .page_producers
+            .iter()
+            .filter_map(|p| {
+                let (Loc::Header(name), Some(function)) = (&p.loc, p.function.as_ref()) else { return None };
+                let value = crate::slice::call(function, &ctx, on_this_page)?;
+                eprintln!("   [sign] {} {}: the page's own function made {name}", req.method, req.url.path());
+                Some((name.clone(), value))
+            })
+            .collect();
+        if made.is_empty() {
+            return None;
+        }
+        self.reach(crate::rung::Rung::Function);
+        Some(crate::sandbox::Signed { method: req.method.clone(), url: req.url.to_string(), headers: made, body: req.body.clone(), modules: Vec::new(), values: Vec::new(), by: crate::rung::Rung::Function })
+    }
+
     /// The call the page's own code makes for `req`: in the sandbox, else in the browser the node runs.
     fn signed_by_the_page(&mut self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
         let Some(page) = self.page.as_deref() else { eprintln!("   [sign] no page on the route"); return None };
@@ -3180,6 +3205,26 @@ impl Runner {
             // every step of this call is held to ([`Runner::page_asks`]).
             let answers = if for_another_value { Vec::new() } else { self.answers.clone() };
             let targets = self.signing_targets.clone();
+            // The page as this call boots it, for a function of its own script: its address with the caller's values, its
+            // markup, the data it read, its scripts.
+            let on_this_page = crate::generated::Environment {
+                fingerprint: fingerprint.clone(),
+                storage: storage.clone(),
+                page_url: Some(page.clone()),
+                html: Some(html.clone()),
+                answers: answers.clone(),
+                scripts: bundle.iter().map(|(u, b)| (u.clone(), b.clone())).collect(),
+            };
+            // A step whose every page-made value a function of the page's own script makes is made by calling those
+            // functions (`route.value-dag`): the page is not booted first to see whether its code makes the whole call,
+            // which cost a boot of the whole page, twice, before the function ran (a timeline site's search, 16 s a call,
+            // 28 November 2026). Where the functions make nothing, the page is booted for its call as before.
+            let by_its_functions = self.steps.get(&req.exchange).is_some_and(|s| !s.page_producers.is_empty() && s.page_producers.iter().all(|p| p.function.is_some()));
+            if by_its_functions {
+                if let Some(made) = self.made_by_the_pages_function(req, &on_this_page) {
+                    return Some(made);
+                }
+            }
             let mut page_net = crate::http::ChromeFetch::held_to(crate::egress::Egress::Foreign).ok().map(|t| t.with_client_hints(crate::http::ClientHints::of(&fingerprint)));
             let mut bridge = |r: &Request, until: std::time::Instant| -> Result<Exchange, String> {
                 let Some(transport) = page_net.as_mut() else { return Err("no transport for the page's own calls".to_string()) };
@@ -3240,33 +3285,11 @@ impl Runner {
                 self.sandbox_pages.borrow_mut().insert(page.clone(), made);
             }
             // The page booted and made no call for this step: its own function for each value it writes, called with
-            // this call's own fields (`PageProducer::call`), is the recompute that remains, with no browser. A value it
-            // makes goes in that value's place; the site's answer judges it, and a refusal is the recall's, then the
-            // browser's (`replay`).
-            if let Some(step) = self.steps.get(&req.exchange) {
-                let jar: Vec<(String, String)> = page_cookies.split(';').filter_map(|c| c.trim().split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
-                let ctx = crate::generated::context_of(&req.method, req.url.as_str(), req.text(), &jar, &req.headers);
-                let on_this_page = crate::generated::Environment {
-                    fingerprint: fingerprint.clone(),
-                    storage: storage.clone(),
-                    page_url: Some(page.clone()),
-                    html: Some(html.clone()),
-                    answers: answers.clone(),
-                    scripts: bundle.iter().map(|(u, b)| (u.clone(), b.clone())).collect(),
-                };
-                let made: Vec<(String, String)> = step
-                    .page_producers
-                    .iter()
-                    .filter_map(|p| {
-                        let (Loc::Header(name), Some(function)) = (&p.loc, p.function.as_ref()) else { return None };
-                        let value = crate::slice::call(function, &ctx, &on_this_page)?;
-                        eprintln!("   [sign] {} {}: the page's own function made {name}", req.method, req.url.path());
-                        Some((name.clone(), value))
-                    })
-                    .collect();
-                if !made.is_empty() {
-                    self.reach(crate::rung::Rung::Function);
-                    return Some(crate::sandbox::Signed { method: req.method.clone(), url: req.url.to_string(), headers: made, body: req.body.clone(), modules: Vec::new(), values: Vec::new(), by: crate::rung::Rung::Function });
+            // this call's own fields, is the recompute that remains, with no browser. A value it makes goes in that
+            // value's place; the site's answer judges it, and a refusal is the recall's, then the browser's (`replay`).
+            if !by_its_functions {
+                if let Some(made) = self.made_by_the_pages_function(req, &on_this_page) {
+                    return Some(made);
                 }
             }
         }
@@ -4451,6 +4474,40 @@ mod tests {
                 main_frame: Some(true),
             })
         }
+    }
+
+    /// A step whose every page-made value a function of the page's own script makes is made by calling that function,
+    /// with no boot of the page first to see whether its code makes the whole call (`route.value-dag`): that boot,
+    /// twice over, was most of a timeline site's 16 s a call. Here the page's code would make the call itself, with a
+    /// value of its own; the function's value is the one sent, made at rung 2.
+    #[test]
+    fn a_step_the_pages_functions_make_is_made_by_them_without_booting_the_page() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        use crate::slice::module_call_tests::{CHUNK, MAIN, RUNTIME};
+        let mut r = runner("https://app.example/");
+        r.page = Some("https://app.example/search".to_string());
+        r.page_html = Some("<!doctype html><html><head></head><body></body></html>".to_string());
+        let script = |url: &str, body: &str| crate::signing::Script { url: url.into(), body: body.into() };
+        r.scripts = vec![
+            script("https://cdn.app.example/runtime.js", RUNTIME),
+            script("https://cdn.app.example/main.js", MAIN),
+            script("https://cdn.app.example/chunk7.js", CHUNK),
+            script("https://cdn.app.example/boot.js", "fetch('/api/search', { headers: { 'x-sig': 'booted' } });"),
+        ];
+        let step: crate::graph::Step = serde_json::from_value(serde_json::json!({
+            "exchange": 1, "method": "GET", "status": 200, "url": "https://app.example/api/search", "fields": [], "needs_browser": true, "page_signed": true,
+            "page_producers": [{ "loc": { "in": "header", "key": "x-sig" }, "producer": { "script": "https://cdn.app.example/main.js", "at": 0 },
+                "function": { "module": "100", "export": "kc", "args": [{ "from": "call", "field": "origin" }, { "from": "call", "field": "path" }, { "from": "call", "field": "method" }] } }],
+        }))
+        .unwrap();
+        r.steps = HashMap::from([(1, step)]);
+        let asked = Request { method: "GET".into(), url: "https://app.example/api/search".parse().unwrap(), exchange: 1, headers: vec![], body: None };
+        let signed = r.sign_request(&asked, &HashMap::new()).expect("the step's page-made value");
+        assert_eq!(signed.by, crate::rung::Rung::Function, "made by the page's function, not by booting the page for its call");
+        assert!(signed.headers.iter().any(|(k, v)| k == "x-sig" && v == "sig:/api/search:GET"), "{:?}", signed.headers);
     }
 
     /// The walk's page holds the walked search in its document. Opened for another value, the sandbox boots the
