@@ -172,14 +172,14 @@ fn what_sources_every_value_on_every_kept_route() {
     let total: usize = by_source.values().sum();
     println!("sources: {routes} routes, {total} values");
     let mut rows: Vec<_> = by_source.into_iter().collect();
-    rows.sort_by(|a, b| b.1.cmp(&a.1));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (source, n) in rows {
         println!("sources:   {n:>5}  {:>5.1}%  {source}", 100.0 * n as f64 / total.max(1) as f64);
     }
     let opaque: usize = leaves.values().sum();
     println!("sources: {opaque} opaque leaves on the routes, by place:");
     let mut places: Vec<_> = leaves.into_iter().collect();
-    places.sort_by(|a, b| b.1.cmp(&a.1));
+    places.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (place, n) in places.into_iter().take(25) {
         println!("sources:   {n:>5}  {place}");
     }
