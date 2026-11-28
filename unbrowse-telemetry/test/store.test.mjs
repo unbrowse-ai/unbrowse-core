@@ -524,3 +524,77 @@ test("period counts an install as new and first good in the period its first hou
   const by = Object.fromEntries(rows.map(({ period, who, ...n }) => [`${period}|${who}`, n]));
   assert.deepEqual(by["current|real"], { active: 1, new_installs: 1, calling: 1, first_good: 1, calls: 1, ok_calls: 1 });
 });
+
+// PR #1002 review, round 3: one prerelease event (a public `unbrowse@staging` build, published --access public) made
+// the whole install ours, so a person who tried staging and went back to stable vanished from every real count.
+// Real or ours is decided per event, by that event's version, unless the install itself is ours (the gate, the
+// install list, an internal source tag): then all of it is.
+test("real or ours is decided per event by its version: a person who tried a staging build still counts on stable", async () => {
+  const { env } = store();
+  const x = "a".repeat(32), tagged = "b".repeat(32);
+  const t0 = Math.floor(Date.now() / 1000 / H) * H - 5 * H;
+  const STAGING = "13.23.0-staging.4", STABLE = "13.22.0";
+  await postAt(env, [
+    ...at(x, t0, [[0, { ...START, version: STAGING, from: "hn-e" }], [1, { version: STAGING }],
+      [2, { ...START, version: STABLE, from: "hn-e" }], [3, { version: STABLE }], [4, { version: STABLE, outcome: "failed", error_class: "site" }]]),
+    ...at(tagged, t0, [[0, { ...START, version: STABLE, from: "internal" }], [1, { version: STABLE }]]),
+  ]);
+  const sum = (rows, k) => rows.reduce((n, r) => n + r[k], 0);
+  assert.equal(sum(await rowsOf(env, "installs"), "installs"), 1, "installs");
+  assert.equal(sum(await rowsOf(env, "calls"), "calls"), 2, "calls: the stable two");
+  assert.equal(sum(await rowsOf(env, "breaks"), "calls"), 1, "breaks");
+  assert.equal(sum(await rowsOf(env, "times"), "total"), 2, "times");
+  assert.deepEqual((await rowsOf(env, "versions")).map((r) => [r.version, r.installs]), [[STABLE, 1]], "versions");
+  assert.deepEqual((await rowsOf(env, "funnel")).map(({ week, ...c }) => c), [{ installs: 1, called: 1, good_call: 1, good_call_7d: 1, back_after_7d: 0 }], "funnel");
+  assert.deepEqual((await rowsOf(env, "funnel_by_from")).map((r) => [r.from_tag, r.installs]), [["hn-e", 1]], "funnel_by_from");
+  assert.deepEqual((await rowsOf(env, "arms")).map((r) => [r.arm, r.installs]), [["e", 1]], "arms");
+  const by = (rows, k) => Object.fromEntries(rows.map((r) => [r.who, r[k]]));
+  assert.deepEqual(by(await rowsOf(env, "weeks"), "calls"), { real: 2, ours: 2 }, "weeks: x's staging call and tagged's call are ours");
+  assert.deepEqual(by(await rowsOf(env, "weeks"), "active"), { real: 1, ours: 2 });
+  assert.deepEqual(by((await rowsOf(env, "days")).filter((r) => r.who === "real"), "calls"), { real: 2 }, "days");
+  const rel = Object.fromEntries((await rowsOf(env, "releases")).map((r) => [`${r.version}|${r.who}`, [r.installs, r.calls]]));
+  assert.deepEqual(rel, { [`${STABLE}|real`]: [1, 2], [`${STABLE}|ours`]: [1, 1], [`${STAGING}|ours`]: [1, 1] }, "releases");
+  assert.deepEqual((await rowsOf(env, "release_errors")).map((r) => `${r.version} ${r.who} ${r.error_class}`), [`${STABLE} real site`]);
+  assert.deepEqual(by(await rowsOf(env, "tool_weeks"), "calls"), { real: 2, ours: 2 }, "tool_weeks");
+  assert.deepEqual(by(await rowsOf(env, "error_weeks"), "calls"), { real: 1 }, "error_weeks");
+  assert.deepEqual((await rowsOf(env, "arm_weeks")).map((r) => [r.who, r.arm, r.installs]), [["ours", "e", 1], ["real", "e", 1]],
+    "arm_weeks: tagged is no arm; x's staging start counts on our side, its stable start on the person's");
+  assert.deepEqual(by(await rowsOf(env, "cohorts"), "installs"), { real: 1, ours: 2 }, "cohorts");
+  const period = Object.fromEntries((await (await handle(get("period?days=7"), env)).json()).rows.filter((r) => r.period === "current").map((r) => [r.who, [r.active, r.calls]]));
+  assert.deepEqual(period, { real: [1, 2], ours: [2, 2] }, "period");
+  assert.deepEqual(Object.fromEntries((await rowsOf(env, "ours")).map((r) => [r.why, [r.installs, r.calls]])), { "internal tag": [1, 1], "test build": [1, 1] }, "ours: by reason, per event");
+});
+
+// PR #1002 review, round 3: days and weeks dropped events before `now - 189 days`, mid-bucket, but placed first good
+// calls and new installs in the whole bucket, so the oldest bucket could show a first good call and no call. Every
+// windowed question starts its window at the start of a whole bucket, the same one for every count in it.
+test("at the window's edge every count in the oldest bucket agrees: whole days and weeks, calls, first good calls and new installs alike", async () => {
+  const { env } = store();
+  const now = Math.floor(Date.now() / 1000);
+  const dayOf = (t) => Math.floor(t / D) * D, weekOf = (t) => { const d = Math.floor(t / D); return (d - ((d + 3) % 7)) * D; };
+  const edgeDay = dayOf(now - 189 * D), edgeWeek = weekOf(now - 189 * D), edge30 = dayOf(now - 30 * D);
+  const [d, w, c] = ["a", "b", "c"].map((x) => x.repeat(32));
+  await postAt(env, [
+    ...at(d, edgeDay, [[0, { tool: "unbrowse_do" }], [23, START]]),
+    ...at(w, edgeWeek, [[0, { ...START, from: "hn-e" }], [1, { tool: "unbrowse_do" }], [2, { tool: "unbrowse_do", outcome: "failed", error_class: "site" }], [24 * 7 - 1, START]]),
+    ...at(c, edge30, [[0, { tool: "unbrowse_do" }]]),
+  ].sort((a, b) => a[0] - b[0]));
+  const iso = (t) => new Date(t * 1000).toISOString().slice(0, 10);
+  const pick = ({ active, new_installs, calling, first_good, calls, ok_calls }) => ({ active, new_installs, calling, first_good, calls, ok_calls });
+  const sameDay = edgeDay === edgeWeek;
+  const days = (await rowsOf(env, "days")).find((r) => r.day === iso(edgeDay) && r.who === "real");
+  assert.deepEqual(days && pick(days), sameDay ? { active: 2, new_installs: 2, calling: 2, first_good: 2, calls: 3, ok_calls: 2 }
+    : { active: 1, new_installs: 1, calling: 1, first_good: 1, calls: 1, ok_calls: 1 }, "days: the oldest day is whole");
+  const weeks = (await rowsOf(env, "weeks")).find((r) => r.week === iso(edgeWeek) && r.who === "real");
+  assert.deepEqual(weeks && pick(weeks), { active: 2, new_installs: 2, calling: 2, first_good: 2, calls: 3, ok_calls: 2 }, "weeks: the oldest week is whole");
+  const tools = (await rowsOf(env, "tool_weeks")).find((r) => r.week === iso(edgeWeek));
+  assert.deepEqual(tools && [tools.calls, tools.ok_calls], [3, 2], "tool_weeks");
+  const errs = (await rowsOf(env, "error_weeks")).find((r) => r.week === iso(edgeWeek));
+  assert.deepEqual(errs && [errs.error_class, errs.calls], ["site", 1], "error_weeks");
+  const arms = (await rowsOf(env, "arm_weeks")).find((r) => r.week === iso(edgeWeek));
+  assert.deepEqual(arms && [arms.arm, arms.installs, arms.good_call_7d], ["e", 1, 1], "arm_weeks");
+  const cohort = (await rowsOf(env, "cohorts")).find((r) => r.week === iso(edgeWeek));
+  assert.deepEqual(cohort && [cohort.installs, cohort.called, cohort.good_call_7d], [2, 2, 2], "cohorts");
+  const calls = (await rowsOf(env, "calls")).filter((r) => r.day === iso(edge30));
+  assert.equal(calls.reduce((n, r) => n + r.calls, 0), 1, "calls: the oldest of its 30 days is whole");
+});

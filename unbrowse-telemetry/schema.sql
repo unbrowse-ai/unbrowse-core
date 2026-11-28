@@ -21,9 +21,9 @@ CREATE INDEX IF NOT EXISTS events_by_hour ON events (received_hour, event);
 CREATE INDEX IF NOT EXISTS events_by_install ON events (install_id, received_hour);
 -- A store made before from_tag gets it from src/sql.js's `migrate` (CREATE TABLE IF NOT EXISTS leaves a table as it is).
 
--- Our own installs, kept out of every count but `gate` and `ours` (UNB-303). An entry is an install id, or a version
--- that was never offered to anyone (a device test build): every install that sent it is ours. Added and removed by an
--- admin at /v1/ours.
+-- Our own installs and versions, kept out of every real count (UNB-303). An entry is an install id (every event of that
+-- install is ours), or a version that was never offered to anyone (a device test build: every event that sent it is
+-- ours, and the same install's other versions still count). Added and removed by an admin at /v1/ours.
 CREATE TABLE IF NOT EXISTS ours_list (
   kind TEXT NOT NULL CHECK (kind IN ('install', 'version')),
   value TEXT NOT NULL,
@@ -50,21 +50,31 @@ INSERT OR IGNORE INTO offered_list (version, why, added_hour)
   SELECT '13.21.0-installers.4', 'site Download buttons from 22 Nov 2026', 1795305600 WHERE NOT EXISTS (SELECT 1 FROM seeded WHERE name = 'offered_list');
 INSERT OR IGNORE INTO seeded (name) VALUES ('offered_list');
 
--- Every install that is ours, with the reason that makes it so: the release train's gate, an install on the list, one
--- that sent a version on the list, a source build (0.x: no release carries it), a prerelease build the site never
--- offered (a version with a "-", not on offered_list, and not a release candidate: a release branch publishes
--- X.Y.P-rc.N to npm's public `next` tag and to canary, .github/scripts/release-version.sh), or a node started with an
--- internal source tag. Made again on every start, so a change here reaches a store that already has the view.
+-- Real or ours is decided per event (UNB-315; PR #1002 review): an event is ours when its install is ours whatever it
+-- ran (`ours_installs`: the release train's gate, an install on the list, a node started with an internal source tag),
+-- or else when its own version is (a version on the list, a source build: 0.x, which no release carries, or a
+-- prerelease build the site never offered: a version with a "-", not on offered_list, and not a release candidate,
+-- which a release branch publishes to npm's public `next` tag and to canary, .github/scripts/release-version.sh). So a
+-- person who tried a staging build counts as a person on stable. `labelled` is every event with its `why` (NULL for a
+-- person's) and `who` ('real' or 'ours'); every question in queries.sql reads it. Made again on every start, so a
+-- change here reaches a store that already has the views. `ours` was the install-wide view before this.
 DROP VIEW IF EXISTS ours;
-CREATE VIEW ours AS
+DROP VIEW IF EXISTS labelled;
+DROP VIEW IF EXISTS ours_installs;
+CREATE VIEW ours_installs AS
   SELECT 'ffffffffffffffffffffffffffffffff' AS install_id, 'gate' AS why
   UNION SELECT value, 'listed' FROM ours_list WHERE kind = 'install'
-  UNION SELECT DISTINCT e.install_id, 'listed version' FROM events e JOIN ours_list l ON l.kind = 'version' AND l.value = e.version
-  -- one term for both builds: Cloudflare's SQLite takes at most 5 terms in a compound SELECT (test/d1.mjs)
-  UNION SELECT DISTINCT install_id, CASE WHEN version LIKE '0.%' THEN 'source build' ELSE 'test build' END FROM events
-    WHERE version LIKE '0.%' OR (instr(version, '-') > 0 AND version NOT IN (SELECT version FROM offered_list)
-      AND NOT (substr(version, instr(version, '-') + 1) GLOB 'rc.[0-9]*' AND substr(version, instr(version, '-') + 4) NOT GLOB '*[^0-9]*'))
   UNION SELECT DISTINCT install_id, 'internal tag' FROM events WHERE from_tag IN ('internal', 'dev', 'ci', 'test');
+CREATE VIEW labelled AS
+  SELECT *, CASE WHEN why IS NULL THEN 'real' ELSE 'ours' END AS who FROM (
+    SELECT e.*, COALESCE(o.why, CASE
+        WHEN e.version IN (SELECT value FROM ours_list WHERE kind = 'version') THEN 'listed version'
+        WHEN e.version LIKE '0.%' THEN 'source build'
+        WHEN instr(e.version, '-') > 0 AND e.version NOT IN (SELECT version FROM offered_list)
+          AND NOT (substr(e.version, instr(e.version, '-') + 1) GLOB 'rc.[0-9]*' AND substr(e.version, instr(e.version, '-') + 4) NOT GLOB '*[^0-9]*')
+          THEN 'test build' END) AS why
+    FROM events e LEFT JOIN (SELECT install_id, MIN(why) AS why FROM ours_installs GROUP BY install_id) o ON o.install_id = e.install_id
+  );
 
 -- Bug reports (POST /v1/reports). A report's text is never kept here: it goes into the public GitHub issue. What is
 -- kept is which issue each problem (fingerprint) has and how often it was reported, and today's count of reports per
