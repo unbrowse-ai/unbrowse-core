@@ -60,7 +60,7 @@ env:
   AGENT_AUTH: chatgpt
 
 jobs:
-  # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
+  # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a GitHub-hosted
   # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
   # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
   place:
@@ -96,9 +96,9 @@ jobs:
     # For the writes job only, which runs on staging only.
     if: github.ref == 'refs/heads/staging' && inputs.scope != 'top1000'
     name: Build the node once
-    # A plain build, no agent: on Blacksmith (#787), so the one Mac slot stays for an agent job. Lewis's Mac and
-    # Blacksmith's are both Apple-silicon macOS, so the archive runs on whichever the place job picks.
-    runs-on: blacksmith-6vcpu-macos-latest
+    # A plain build, no agent: on a hosted Mac (#787), so the one Mac slot stays for an agent job. Lewis's Mac and
+    # GitHub's macos-15 are both Apple-silicon macOS, so the archive runs on whichever the place job picks.
+    runs-on: macos-15
     timeout-minutes: 45
     permissions:
       contents: read
@@ -364,7 +364,7 @@ jobs:
           if-no-files-found: ignore
 
   # The top web-facing sites (UNB-260), by hand only: `gh workflow run bank.yml --ref <branch> -f scope=top1000
-  # [-f limit=20]`. Every read runs on Lewis's own runners (the steam-machine labels, no Blacksmith fallback: a home
+  # [-f limit=20]`. Every read runs on Lewis's own runners (the steam-machine labels, no hosted fallback: a home
   # connection, and no paid minutes for hours of reads). The jobs hold no secret, run no agent and write nothing: the
   # node is a scratch one with no decision model, asked through the agent API by run_bank.py, one site a call. A site
   # that answers wrong is a finding; the run is red only when no site has a record at all.
@@ -555,7 +555,7 @@ jobs:
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
           # A debug node looks for its browser where it was built (browse.rs binary()); this build may come from another
-          # runner (Blacksmith's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
+          # runner (a hosted Mac's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
           # checks come back "blocked: browser_missing" and its verdict still passes (staging QA 44917313753).
           browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
           test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
