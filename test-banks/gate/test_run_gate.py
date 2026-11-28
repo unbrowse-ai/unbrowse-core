@@ -1094,7 +1094,44 @@ class Phases(unittest.TestCase):
         warm = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json"))
         self.assertIn("call the route the goal call replied with again", warm)
         self.assertIn("whose saved goal (its what) is this Task's read", warm)
-        self.assertIn("Never call a second route for the same read", warm)
+        self.assertIn("Never call a route saved for another read", warm)
+
+    def test_a_cold_open_that_never_reached_the_site_opens_the_start_page_in_the_tab_it_has(self):
+        # The open lost its receipt before the node made a tab, so the snapshot launched the browser on a blank tab.
+        # The read can still finish in that one browser: open the Start page there, never report the blank page.
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
+                               claude="claude", judge_model="sonnet")
+        cold = " ".join(run_gate.client_argv(args, TASK, "mcp.json", paired_cold=True))
+        self.assertIn("When the snapshot shows a blank tab (about:blank) or no page from the site, the open never started", cold)
+        self.assertIn('use do: ["open", "<Start page>"] once on the same browser site, in the tab you now have, and go on', cold)
+        self.assertNotIn("Otherwise report what the snapshot showed.", cold)
+
+    def test_a_warm_fallback_tries_each_route_its_read_saved_before_reporting(self):
+        # A cold read can save an API route and its opening-page route under one goal. The first may need a browser on
+        # replay while the second answers without one; the pair is scored on either, so the client must try both.
+        cold = {"outcome": "right", "chrome_launches": 1, "trace": [
+            call("unbrowse_browse", '{"learned":[{"route_id":"api"}]}'),
+            call("unbrowse_do", '{"how":"learned","route":{"id":"api"},"learned_routes":["opening"],"result":{"ok":true}}'),
+        ]}
+        # The node's own replies: a goal call that forbade the browser and found no route that answers is an error that
+        # says it declined the browser and names no route; a route that needs the browser fails without using it.
+        miss = call("unbrowse_do", '{"code":"browser_missing","declined":true,"outcome":"browser_declined",'
+                                   '"error":"the call said browser: never"}', is_error=True)
+        needs = dict(call("unbrowse_call", '{"code":"browser_missing","declined":true,"outcome":"browser_declined",'
+                                           '"browser":false}', is_error=True), input={"route_id": "api"})
+        opening = dict(call("unbrowse_call", '{"ok":true,"browser":false}'), input={"route_id": "opening"})
+        warm = {"phase": "warm", "outcome": "right", "trace": [miss, needs, opening]}
+        self.assertEqual(run_gate.warm_browser(warm["trace"]), "")
+        self.assertEqual(run_gate.twin_outcome(warm, cold), "right", "the scorer accepts the second saved route")
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
+                               claude="claude", judge_model="sonnet")
+        prompt = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json"))
+        self.assertIn("If that route does not answer without the browser, call the next route saved for this read", prompt)
+        self.assertNotIn("Never call a second route for the same read", prompt)
 
     def test_a_warm_direct_call_reports_browser_fallback(self):
         call = {"tool": "mcp__unbrowse__unbrowse_call", "result": '{"ok":true,"browser":true}'}
