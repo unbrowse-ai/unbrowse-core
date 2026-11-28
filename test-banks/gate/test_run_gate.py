@@ -52,6 +52,18 @@ FAKE = textwrap.dedent(r'''
         if sc.get("sleep"):
             import time
             time.sleep(sc["sleep"])
+        if sc.get("grow"):
+            # The stand-in node grows past its cap while this task runs on it; the task goes on until the runner has
+            # killed it (gone, or a zombie its parent has not reaped), or 30 s.
+            import subprocess, time
+            open(sc["grow"]["file"], "w").close()
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                stat = subprocess.run(["ps", "-o", "stat=", "-p", str(sc["grow"]["pid"])],
+                                      capture_output=True, text=True).stdout.strip()
+                if not stat or stat.startswith("Z"):
+                    break
+                time.sleep(0.05)
         say({"type": "result", "result": final, "total_cost_usd": 0.01, "num_turns": 2})
     else:
         say({"type": "result", "result": os.environ["FAKE_JUDGE"], "total_cost_usd": 0.001})
@@ -288,23 +300,27 @@ class Runner(Fixture):
             self.assertIn(tool, args[args.index("--disallowedTools") + 1].split(","))
 
 
-# A stand-in node: a process that holds `mb` MB, its pid in a file the way scratch-node.sh writes node.pid.
-NODE = "import sys, time\nheld = bytearray(int(sys.argv[1]) << 20)\nfor i in range(0, len(held), 4096):\n    held[i] = 1\ntime.sleep(120)\n"
+# A stand-in node: a process that holds `mb` MB, its pid in a file the way scratch-node.sh writes node.pid. Given a
+# second argument, it holds nothing until that file exists (a task running on it made it), and then `mb` MB.
+NODE = ("import os, sys, time\nwhile len(sys.argv) > 2 and not os.path.exists(sys.argv[2]):\n    time.sleep(0.02)\n"
+        "held = bytearray(int(sys.argv[1]) << 20)\nfor i in range(0, len(held), 4096):\n    held[i] = 1\n"
+        "time.sleep(120)\n")
 
 
 class TheNodesMemory(Fixture):
     """G09 (UNB-208): the bank records each task's peak node memory, and a node killed at the cap is a fail: memory."""
 
-    def node(self, mb):
+    def node(self, mb, grow=None):
+        """The stand-in node, holding `mb` MB before it is returned; with `grow`, only once that file exists."""
         import subprocess
-        p = subprocess.Popen([sys.executable, "-c", NODE, str(mb)])
+        import time
+        p = subprocess.Popen([sys.executable, "-c", NODE, str(mb), *([str(grow)] if grow else [])])
         self.addCleanup(lambda: (p.kill(), p.wait()))
         pid = pathlib.Path(self.tmp.name) / "node.pid"
         pid.write_text(f"{p.pid}\n")
-        for _ in range(100):
-            if (run_gate.rss_mb(p.pid) or 0) >= mb:
-                break
-            import time
+        deadline = time.time() + 30
+        while not grow and (run_gate.rss_mb(p.pid) or 0) < mb:
+            self.assertLess(time.time(), deadline, f"the stand-in node never held {mb} MB")
             time.sleep(0.05)
         return p, pid
 
@@ -317,8 +333,12 @@ class TheNodesMemory(Fixture):
         self.assertLess(res["u6:t1"]["node_peak_rss_mb"], run_gate.RSS_CAP_MB)
 
     def test_a_node_killed_at_the_cap_is_a_fail_for_memory_never_a_rerun(self):
-        p, pid = self.node(96)
-        res = self.run_bank({"tool_text": "rows", "answer": ANSWERED, "sleep": 2}, ids="u6:t1,u6:t2",
+        # The node grows past the cap while the first task runs on it, and that task runs until the node is killed: a
+        # node over the cap before any task started would be killed with no task on it, by whichever came first.
+        grow = pathlib.Path(self.tmp.name) / "grow"
+        p, pid = self.node(96, grow=grow)
+        res = self.run_bank({"tool_text": "rows", "answer": ANSWERED, "grow": {"file": str(grow), "pid": p.pid}},
+                            ids="u6:t1,u6:t2",
                             more=["--node-pid-file", str(pid), "--rss-every", "0.2", "--rss-cap-mb", "64"])
         self.assertIsNotNone(p.poll(), "the node over its cap was stopped")
         killed = [r for r in res.values() if r.get("fail_reason") == "memory"]
@@ -327,6 +347,14 @@ class TheNodesMemory(Fixture):
         self.assertGreaterEqual(killed[0]["node_peak_rss_mb"], 64)
         self.assertEqual([c for c in self.calls() if not c["client"]], [], "a memory kill goes to no judge")
         self.assertEqual(len(res), 1, "no task starts on a node that was stopped")
+
+    def test_a_node_over_its_cap_before_the_run_is_killed_with_no_task_on_it(self):
+        p, pid = self.node(96)
+        res = self.run_bank({"tool_text": "rows", "answer": ANSWERED}, ids="u6:t1,u6:t2",
+                            more=["--node-pid-file", str(pid), "--rss-every", "0.2", "--rss-cap-mb", "64"])
+        self.assertIsNotNone(p.wait(timeout=30), "the node over its cap was stopped")
+        self.assertEqual(res, {}, "no task started on it, and none was charged for memory it held before")
+        self.assertEqual(self.calls(), [])
 
     def test_the_run_hands_each_warm_client_the_routes_its_cold_ask_saved(self):
         self.bank.write_text(json.dumps({"tasks": [TASK, dict(TASK, id="u6:t1#warm", phase="warm", after="u6:t1")]}))

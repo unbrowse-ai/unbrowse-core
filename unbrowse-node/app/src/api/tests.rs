@@ -4602,7 +4602,7 @@ fn an_ask_answers_before_its_callers_wait_ends_and_finishes_in_its_scope() {
     crate::apischema::check(&(p.returns)(), &r, &crate::apischema::types()).unwrap_or_else(|e| panic!("{r}: {e}"));
     assert_eq!(ask_events(&home, &id), ["started", "reply", "behind"]);
     assert_eq!(super::asks::tests::events(&home, &id)[2]["work"], json!(["do"]));
-    std::thread::sleep(std::time::Duration::from_millis(900));
+    super::asks::tests::until(|| ask_events(&home, &id).len() >= 4);
     assert_eq!(ask_events(&home, &id), ["started", "reply", "behind", "ended"], "the work ended behind the reply");
     assert_eq!(super::asks::tests::events(&home, &id)[3]["stopped"], false, "the reply was given: nothing stopped the work");
     assert_eq!(*slow.asks.lock().unwrap(), std::slice::from_ref(&id), "it worked for the ask that replied");
@@ -4613,13 +4613,16 @@ fn an_ask_answers_before_its_callers_wait_ends_and_finishes_in_its_scope() {
     // Work that never ends on its own is ended at the wall behind its reply.
     let forever = "https://slow.example/items?case=wall";
     let endless = goal::slow::make(forever, None);
+    let asked = std::time::Instant::now();
     let (r, _) = do_over_mcp(&rt, &node, &headers, 3, json!({ "goal": "list the items", "url": forever, "wait_ms": 100 }));
     let id = r["ask"].as_str().expect("its ask").to_string();
     assert_eq!(r["outcome"], "still_working", "{r}");
-    std::thread::sleep(super::asks::WALL + std::time::Duration::from_millis(600));
-    assert!(endless.stopped.load(std::sync::atomic::Ordering::SeqCst), "its stop flag was set at the wall");
+    assert!(super::asks::tests::until(|| endless.stopped.load(std::sync::atomic::Ordering::SeqCst)), "its stop flag was set at the wall");
+    assert!(asked.elapsed() >= super::asks::WALL, "not before the wall: {:?}", asked.elapsed());
     let (got, _) = do_over_mcp(&rt, &node, &headers, 4, json!({ "ask": id }));
     assert_eq!((got["outcome"].as_str(), got["outcome_from"].as_str()), (Some("budget_spent"), Some("param.ask.wall")), "{got}");
+    // The answer is handed over before the work's end is written: wait for the line, not for a time.
+    super::asks::tests::until(|| ask_events(&home, &id).last().map(String::as_str) == Some("ended"));
     let ended = super::asks::tests::events(&home, &id);
     assert_eq!((ended.last().unwrap()["event"].as_str(), ended.last().unwrap()["walled"].as_bool()), (Some("ended"), Some(true)), "{ended:?}");
     assert_eq!(super::asks::LIVE_WALL, std::time::Duration::from_secs(120));
@@ -4696,7 +4699,9 @@ fn an_ask_id_collects_its_kept_answer() {
     let (unknown, _) = do_over_mcp(&rt, &node, &headers, 5, json!({ "ask": "ask_0000000000000000" }));
     assert_eq!((unknown["outcome"].as_str(), unknown["outcome_from"].as_str()), (Some("bad_request"), Some("ask")), "{unknown}");
     assert!(unknown["error"].as_str().unwrap().contains("5 minutes"), "{unknown}");
-    super::asks::forget_kept(std::time::Instant::now() + super::asks::KEPT);
+    // Its own answer only, made one whose work ended `KEPT` ago: the collect lets go of it. Moving the clock for every
+    // kept answer let go of the answers of other tests running beside this one, before they were collected.
+    super::asks::tests::ended_earlier(&id, super::asks::KEPT);
     let (gone, _) = do_over_mcp(&rt, &node, &headers, 6, json!({ "ask": id }));
     assert_eq!(gone["outcome"], "bad_request", "let go after KEPT: {gone}");
     assert_eq!(super::asks::KEPT, std::time::Duration::from_secs(300));

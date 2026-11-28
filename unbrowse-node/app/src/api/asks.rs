@@ -573,6 +573,29 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// Makes the kept answer of the ask `id` one whose work ended `ago` earlier than it did, and only that one: the
+    /// answers are kept in one list for the whole process, and a test that moved the clock for all of them (`forget_kept`
+    /// with a later `now`) let go of the answers other tests, running beside it, had yet to collect.
+    pub(crate) fn ended_earlier(id: &str, ago: std::time::Duration) {
+        let mut doing = DOING.locked();
+        let d = doing.iter_mut().find(|d| d.ask.id == id).expect("an answer kept for the ask");
+        let at = d.ended.expect("the ask's work has ended");
+        d.ended = Some(at.checked_sub(ago).expect("the clock reads further back than `ago`"));
+    }
+
+    /// Waits up to 30 s for `ready`, checked every 20 ms; whether it came. A test that waits for work to end decides
+    /// from the end itself, not from a sleep a slower machine outlasts.
+    pub(crate) fn until(mut ready: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ready() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
+    }
+
     /// The run that exposed it: a caller hung up on its ask at 5 s, the walk stopped, and the next caller with the same
     /// arguments was handed "stopped: whoever waited on this walk gave up on it" under the first one's ask, in 2 ms. An
     /// ask whose stop flag is set is never joined; the new caller's ask starts its own work.
