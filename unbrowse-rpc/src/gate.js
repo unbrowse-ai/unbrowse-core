@@ -142,6 +142,46 @@ export async function withinRate(limiter, node, calls) {
   return results.every((r) => r.success);
 }
 
+// ---- Request bodies ----
+
+/** The most a `/members` body is: `{"node": "0x…"}`, with room. */
+export const MAX_MEMBER_BODY = 4 * 1024;
+/** The most a JSON-RPC body is: a batch of `MAX_BATCH` calls, raw transactions among them, with room. */
+export const MAX_RPC_BODY = 1024 * 1024;
+
+/** The body of `request` as text, read no further than `max` bytes: `{text}`, or `{tooBig: true}` when it is over `max`
+ *  bytes, whether its length says so (refused before a byte is read) or its bytes do (the read stops at the cap and the
+ *  rest is never pulled). Every body the Worker reads is read here: one read whole before it is measured is held in
+ *  memory whatever its size, and one measured in characters lets multi-byte text through at up to three times its cap. */
+export async function readBounded(request, max) {
+  const said = Number(request.headers.get("content-length") || 0);
+  if (said > max) {
+    await request.body?.cancel().catch(() => {});
+    return { tooBig: true };
+  }
+  if (!request.body) return { text: "" };
+  const reader = request.body.getReader();
+  const parts = [];
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.byteLength;
+    if (bytes > max) {
+      await reader.cancel().catch(() => {});
+      return { tooBig: true };
+    }
+    parts.push(value);
+  }
+  const all = new Uint8Array(bytes);
+  let at = 0;
+  for (const p of parts) {
+    all.set(p, at);
+    at += p.byteLength;
+  }
+  return { text: new TextDecoder().decode(all) };
+}
+
 // ---- Clef, Cloudflare's decision model, for member nodes ----
 //
 // A node's learner asks a decision model typed questions about a walk (`unbrowse-node/crates/learn/src/judge.rs`,

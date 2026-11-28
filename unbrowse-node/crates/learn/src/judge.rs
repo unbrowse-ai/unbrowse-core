@@ -213,7 +213,15 @@ pub struct TypesafeJudge {
     /// Confidence bars: below these, the deterministic rule decides.
     pub probability_bar: f32,
     pub confidence_bar: f32,
+    /// Why the endpoint gave this judge no answer at all, once it hasn't: the status it refused a request with, or
+    /// `UNREACHED` when a request never reached it or its answer was cut short; 0 while it has answered every one
+    /// (`went_unanswered`, `refused`).
+    unanswered: std::sync::atomic::AtomicU16,
 }
+
+/// `TypesafeJudge::unanswered` for a request that got no status at all: the endpoint couldn't be reached, or its answer
+/// was cut short.
+const UNREACHED: u16 = 1;
 
 impl TypesafeJudge {
     pub fn new(api_key: &str) -> Self {
@@ -235,7 +243,20 @@ impl TypesafeJudge {
             client: crate::tls::blocking().build().expect("a client"),
             probability_bar: 0.7,
             confidence_bar: 0.5,
+            unanswered: Default::default(),
         }
+    }
+
+    /// Whether the endpoint gave a request of this judge's no answer at all: it couldn't be reached, refused it, or
+    /// answered with an error status. Not so for an answer the judge couldn't read or didn't trust, which the endpoint
+    /// gave. A caller with another model may ask that one instead (`learn::ask_clef`).
+    pub fn went_unanswered(&self) -> bool {
+        self.unanswered.load(std::sync::atomic::Ordering::SeqCst) != 0
+    }
+
+    /// Whether the endpoint refused this judge (401 or 403): it won't answer it, whatever it is asked.
+    pub fn refused(&self) -> bool {
+        matches!(self.unanswered.load(std::sync::atomic::Ordering::SeqCst), 401 | 403)
     }
 }
 
@@ -392,9 +413,11 @@ impl TypesafeJudge {
         REQUESTS.with(|n| n.set(n.get() + 1));
         // Said without the address it asked: through a gateway, the address carries the node's pass, and an error that
         // repeats it would hand the pass to whoever reads the log (UNB-223).
+        let unanswered = |status: u16| self.unanswered.store(status, std::sync::atomic::Ordering::SeqCst);
         let res = match builder.send().and_then(|r| r.error_for_status()) {
             Ok(r) => r,
             Err(e) => {
+                unanswered(e.status().map_or(UNREACHED, |s| s.as_u16()));
                 said(e.without_url().to_string());
                 return None;
             }
@@ -402,6 +425,7 @@ impl TypesafeJudge {
         let text = match res.text() {
             Ok(t) => t,
             Err(e) => {
+                unanswered(UNREACHED);
                 said(e.without_url().to_string());
                 return None;
             }
@@ -446,17 +470,32 @@ impl TypesafeJudge {
     }
 }
 
-/// A path or URL as the model may see it: its query's names, never their values. The values a page's calls send are
-/// the session's (ids, signatures, tokens the site issued); the names say what the call carries, which is all a
-/// judgment needs.
+/// A path or URL as the model may see it: its route and its query's names, nothing else. The values a page's calls
+/// send are the session's (ids, signatures, tokens the site issued); the names say what the call carries, which is all
+/// a judgment needs. The fragment goes whole, query or none: it is the page's own, never sent to the site, and a sign-in
+/// hands its token back there (`#access_token=…`, `trace::fragment_credential`). So do the credentials an address may
+/// carry before its host (`https://user:secret@host/`).
 pub fn names_only(path: &str) -> String {
-    let Some((head, query)) = path.split_once('?') else { return path.to_string() };
-    let (query, _) = query.split_once('#').unwrap_or((query, ""));
+    let (path, _) = path.split_once('#').unwrap_or((path, ""));
+    let path = without_userinfo(path);
+    let Some((head, query)) = path.split_once('?') else { return path };
     let names: Vec<String> = url::form_urlencoded::parse(query.as_bytes()).map(|(k, _)| k.into_owned()).collect();
     if names.is_empty() {
         return head.to_string();
     }
     format!("{head}?{}", names.join("&"))
+}
+
+/// `address` without the credentials before its host (`scheme://user:secret@host…`): the authority is what stands
+/// between `//` and the first `/`, `?` or `#`, so a path's own `@` (`/@scope/name`) is the route's and stays.
+fn without_userinfo(address: &str) -> String {
+    let Some((scheme, rest)) = address.split_once("://") else { return address.to_string() };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://{host}{tail}"),
+        None => address.to_string(),
+    }
 }
 
 /// The rows as the model sees them: each path with its query's names only.
@@ -729,6 +768,33 @@ mod tests {
         assert!(!serde_json::to_string(&rows).unwrap().contains("SECRET123"));
     }
 
+    /// Nothing of an address reaches the model but its route and its query's names: not the query's values, not its
+    /// fragment (a sign-in hands its token back there, `#access_token=…`, whether or not the address has a query), not
+    /// the credentials before its host. A path's own `@` (`/@scope/name`) is the route's and stays.
+    #[test]
+    fn an_address_reaches_the_model_without_its_fragment_or_credentials() {
+        for (url, seen) in [
+            ("https://app.example/callback#access_token=SECRET1&state=x", "https://app.example/callback"),
+            ("/oauth/done#id_token=SECRET2", "/oauth/done"),
+            ("https://app.example/cb?code=SECRET3#t=SECRET4", "https://app.example/cb?code"),
+            ("https://me:SECRET5@app.example/a/b", "https://app.example/a/b"),
+            ("https://SECRET6@app.example/a?x=1", "https://app.example/a?x"),
+            ("https://registry.example/@scope/pkg?v=1", "https://registry.example/@scope/pkg?v"),
+            ("https://shop.example/search?q=lamp", "https://shop.example/search?q"),
+            ("/api/items", "/api/items"),
+        ] {
+            assert_eq!(names_only(url), seen, "{url}");
+        }
+        let (judge, heard) = heard_gateway(200, r#"{"answers":{"p0":{"type":"noul","noul":0.9}}}"#.to_string());
+        let pieces = ["inbox".to_string(), "all".to_string()];
+        judge.ask_inputs("open my inbox", "https://me:SECRET7@mail.example/inbox/all#access_token=SECRET8", &pieces);
+        let rows = without_values(&[ExchangeRow { path: "/oauth/done#access_token=SECRET9".into(), ..rows()[1].clone() }]);
+        judge.ask(Judgment::Relevant { rows: &rows });
+        let sent = serde_json::to_string(&*heard.lock().unwrap()).unwrap();
+        assert_eq!(heard.lock().unwrap().len(), 2);
+        assert!(!sent.contains("SECRET"), "{sent}");
+    }
+
     /// A model answer naming an option it was not offered is no answer. A loopback stands in for the gateway.
     #[test]
     fn a_choice_outside_the_offered_options_picks_nothing() {
@@ -757,6 +823,7 @@ connection: close
             client: crate::tls::blocking().build().unwrap(),
             probability_bar: 0.7,
             confidence_bar: 0.5,
+            unanswered: Default::default(),
         };
         let outside = serve(r#"{"answers":{"goal":{"type":"choice","choice":"9999","probabilities":{"9999":0.99},"confidence":0.99}}}"#);
         assert!(judge(outside).ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() }).is_none());
@@ -787,6 +854,7 @@ connection: close
             client: crate::tls::blocking().build().unwrap(),
             probability_bar: 0.7,
             confidence_bar: 0.5,
+            unanswered: Default::default(),
         };
         (judge, asked)
     }
@@ -870,6 +938,7 @@ connection: close
             client: crate::tls::blocking().build().unwrap(),
             probability_bar: 0.7,
             confidence_bar: 0.5,
+            unanswered: Default::default(),
         };
         (judge, heard)
     }
@@ -984,9 +1053,20 @@ connection: close
         assert!(judge.ask(Judgment::Relevant { rows: &rows() }).is_none());
         assert!(judge.ask_inputs("x", "https://shop.example/a", &["a".to_string()]).is_none());
         assert_eq!(heard.lock().unwrap().len(), 2, "each was asked once");
+        assert!(judge.went_unanswered() && !judge.refused(), "a busy endpoint gave no answer, and refused no one");
         let (judge, _) = heard_gateway(200, "not json".to_string());
         assert!(judge.ask(Judgment::Origin { value: "v", candidates: &["a".to_string()] }).is_none());
+        assert!(!judge.went_unanswered(), "an answer the judge can't read was still an answer");
         let (judge, _) = heard_gateway(200, r#"{"answers":{"goal":{"type":"choice"}}}"#.to_string());
         assert!(judge.ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() }).is_none(), "a choice that names nothing");
+        assert!(!judge.went_unanswered());
+        for status in [401, 403] {
+            let (judge, _) = heard_gateway(status, r#"{"error":"this node isn't a member"}"#.to_string());
+            assert!(judge.ask_inputs("x", "https://shop.example/a", &["a".to_string()]).is_none());
+            assert!(judge.went_unanswered() && judge.refused(), "{status} refuses the asker");
+        }
+        let unreached = TypesafeJudge::through("http://127.0.0.1:9");
+        assert!(unreached.ask_inputs("x", "https://shop.example/a", &["a".to_string()]).is_none());
+        assert!(unreached.went_unanswered() && !unreached.refused(), "an endpoint never reached refused no one");
     }
 }

@@ -16,7 +16,7 @@
 // is logged.
 
 import { DurableObject } from "cloudflare:workers";
-import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, cachedMember, withinRate, CLEF_SCOPE, MAX_CLEF_BODY, clefInput } from "./gate.js";
+import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, cachedMember, withinRate, CLEF_SCOPE, MAX_CLEF_BODY, clefInput, readBounded, MAX_MEMBER_BODY, MAX_RPC_BODY } from "./gate.js";
 import { day, dripCost, feeCap, send, withheld } from "./drip.js";
 import { SOLVER, CALLS, MAX_BODY_BYTES, taskRefusal, taskIdOf, forSolver, overCap, solverError } from "./captcha.js";
 
@@ -150,13 +150,15 @@ async function join(request, env) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
   if (request.method !== "POST") return json({ error: "POST" }, 405, headers);
   const token = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+  const read = await readBounded(request, MAX_MEMBER_BODY);
+  if (read.tooBig) return json({ error: `a body of at most ${MAX_MEMBER_BODY} bytes` }, 413, headers);
   let body;
   try {
-    body = await request.json();
+    body = JSON.parse(read.text);
   } catch {
     return json({ error: "a JSON body with the node's address" }, 400, headers);
   }
-  const node = String(body.node || "").toLowerCase();
+  const node = String((body && body.node) || "").toLowerCase();
   if (!/^0x[0-9a-f]{40}$/.test(node)) return json({ error: "a node address" }, 400, headers);
   const who = await privyUser(token, await jwks(env), env.PRIVY_APP_ID, Math.floor(Date.now() / 1000));
   if (!who.user) return json({ error: who.why }, 401, headers);
@@ -180,9 +182,11 @@ async function relay(request, env, ctx, network, pass) {
   }
   // One unit before the body is read, so a request that never parses still costs one; the batch's other calls after.
   if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, [null]))) return rpcError(null, -32005, "rate limit exceeded", 429);
+  const read = await readBounded(request, MAX_RPC_BODY);
+  if (read.tooBig) return rpcError(null, -32600, `a request of at most ${MAX_RPC_BODY} bytes`, 413);
   let body;
   try {
-    body = await request.json();
+    body = JSON.parse(read.text);
   } catch {
     return rpcError(null, -32700, "parse error", 400);
   }
@@ -207,11 +211,11 @@ async function decide(request, env) {
   if (!p.node) return json({ error: `not a member's pass: ${p.why}` }, 401);
   if (!(await isMember(env, p.node))) return json({ error: "this node isn't a member: its owner signs in with Privy on unbrowse.ai first" }, 403);
   if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, [null]))) return json({ error: "rate limit exceeded" }, 429);
-  const text = await request.text();
-  if (text.length > MAX_CLEF_BODY) return json({ error: `a request of at most ${MAX_CLEF_BODY} bytes` }, 413);
+  const read = await readBounded(request, MAX_CLEF_BODY);
+  if (read.tooBig) return json({ error: `a request of at most ${MAX_CLEF_BODY} bytes` }, 413);
   let body;
   try {
-    body = JSON.parse(text);
+    body = JSON.parse(read.text);
   } catch {
     return json({ error: "a JSON body" }, 400);
   }
@@ -235,12 +239,11 @@ async function solve(request, env, network, pass, call) {
   if (!p.node) return no("ERROR_NOT_A_MEMBER", `not a member's pass: ${p.why}`, 401);
   if (!(await isMember(env, p.node))) return no("ERROR_NOT_A_MEMBER", "this node isn't a member: its owner signs in with Privy on unbrowse.ai first", 403);
   if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, [null]))) return no("ERROR_RATE", "rate limit exceeded", 429);
-  if (Number(request.headers.get("content-length") || 0) > MAX_BODY_BYTES) return no("ERROR_TOO_BIG", `a task is at most ${MAX_BODY_BYTES} bytes`, 413);
+  const read = await readBounded(request, MAX_BODY_BYTES);
+  if (read.tooBig) return no("ERROR_TOO_BIG", `a task is at most ${MAX_BODY_BYTES} bytes`, 413);
   let body;
   try {
-    const text = await request.text();
-    if (text.length > MAX_BODY_BYTES) return no("ERROR_TOO_BIG", `a task is at most ${MAX_BODY_BYTES} bytes`, 413);
-    body = JSON.parse(text);
+    body = JSON.parse(read.text);
   } catch {
     return no("ERROR_BAD_PARAMETERS", "a JSON body", 400);
   }

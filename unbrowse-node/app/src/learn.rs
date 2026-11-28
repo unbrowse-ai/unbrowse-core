@@ -1111,13 +1111,11 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
             })
             .collect()
     };
-    if let Some(judge) = clef() {
-        let texts: Vec<String> = pieces.iter().map(|(_, s)| s.to_string()).collect();
-        if let Some(scores) = judge.ask_inputs(goal, url, &texts) {
-            let mut at: std::collections::BTreeSet<usize> = pieces.iter().zip(scores).filter(|(_, p)| *p >= 0.7).map(|((i, _), _)| *i).collect();
-            at.extend(&said);
-            return (named(&at), "the decision model");
-        }
+    let texts: Vec<String> = pieces.iter().map(|(_, s)| s.to_string()).collect();
+    if let Some(scores) = ask_clef(|judge| judge.ask_inputs(goal, url, &texts)) {
+        let mut at: std::collections::BTreeSet<usize> = pieces.iter().zip(scores).filter(|(_, p)| *p >= 0.7).map(|((i, _), _)| *i).collect();
+        at.extend(&said);
+        return (named(&at), "the decision model");
     }
     let handed_on = |piece: &str| {
         answering.iter().any(|e| {
@@ -1251,7 +1249,7 @@ pub fn with_other_pages(url: &str, found: Vec<(String, String)>, others: &[Strin
     at.iter().map(|&i| (named(i), segs[i].clone())).collect()
 }
 
-/// Clef, the decision model, asked in this order:
+/// Asks Clef, the decision model, `ask`, from the first source that has one, in this order:
 /// - a key named by hand, `TYPESAFE_API_KEY` (with `TYPESAFE_API_BASE`): a stand-in model, a test's;
 /// - Unbrowse's gateway, for a node whose owner signed in: it runs Cloudflare's Clef for members and needs no key on the
 ///   node (`gateway::clef_base`);
@@ -1261,21 +1259,47 @@ pub fn with_other_pages(url: &str, found: Vec<(String, String)>, others: &[Strin
 /// A test reads only `TYPESAFE_API_KEY`, never the machine's Keychain nor a gateway pass: a Mac that holds the owner's
 /// key, or a pass another test held, would otherwise put a remote model behind every pick a test checks, the way
 /// `store::test_home` keeps a test out of `~/.unbrowse`.
-fn clef() -> Option<unbrowse_learn::judge::TypesafeJudge> {
-    clef_from(std::env::var("TYPESAFE_API_KEY").ok(), clef_from_gateway, clef_from_keychain)
+fn ask_clef<T>(ask: impl Fn(&unbrowse_learn::judge::TypesafeJudge) -> Option<T>) -> Option<T> {
+    use unbrowse_learn::judge::TypesafeJudge;
+    let keyed = |k: Option<String>| k.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).map(|k| TypesafeJudge::new(&k));
+    ask_clef_from(
+        keyed(std::env::var("TYPESAFE_API_KEY").ok()),
+        || clef_from_gateway().map(|base| TypesafeJudge::through(&base)),
+        || keyed(clef_from_keychain()),
+        crate::gateway::refuse_clef,
+        ask,
+    )
 }
 
-/// The decision model from the first source that gives one (`clef`'s order): a key named by hand, the gateway's Clef,
-/// the Keychain's key. A key that is only blanks is none. A later source is asked only when the earlier gave nothing.
-fn clef_from(named: Option<String>, gateway: impl FnOnce() -> Option<String>, keychain: impl FnOnce() -> Option<String>) -> Option<unbrowse_learn::judge::TypesafeJudge> {
-    let key = |k: Option<String>| k.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
-    if let Some(named) = key(named) {
-        return Some(unbrowse_learn::judge::TypesafeJudge::new(&named));
+/// `ask`, put to the first source that gives a model (`ask_clef`'s order): a key named by hand, the gateway's Clef, the
+/// Keychain's key. A later source is asked only when the earlier gave nothing, or, for the gateway, gave no answer at
+/// all (it refused the node, or was down or busy: `TypesafeJudge::went_unanswered`): then the same question goes to the
+/// Keychain's key, the model the node asked before it was on the gateway, and the log says so. A refusal is said to
+/// `refused`, so the node leaves the gateway's Clef alone for a while (`gateway::refuse_clef`). A gateway that answered,
+/// even with an answer the rule won't take, is the answer.
+fn ask_clef_from<T>(
+    named: Option<unbrowse_learn::judge::TypesafeJudge>,
+    gateway: impl FnOnce() -> Option<unbrowse_learn::judge::TypesafeJudge>,
+    keychain: impl FnOnce() -> Option<unbrowse_learn::judge::TypesafeJudge>,
+    refused: impl FnOnce(),
+    ask: impl Fn(&unbrowse_learn::judge::TypesafeJudge) -> Option<T>,
+) -> Option<T> {
+    if let Some(judge) = named {
+        return ask(&judge);
     }
-    if let Some(base) = gateway() {
-        return Some(unbrowse_learn::judge::TypesafeJudge::through(&base));
+    if let Some(judge) = gateway() {
+        let answer = ask(&judge);
+        if !judge.went_unanswered() {
+            return answer;
+        }
+        if judge.refused() {
+            refused();
+        }
+        let next = keychain()?;
+        eprintln!("judge: the gateway's Clef gave no answer{}, so the Keychain's key is asked", if judge.refused() { " (it refused this node)" } else { "" });
+        return ask(&next);
     }
-    key(keychain()).map(|k| unbrowse_learn::judge::TypesafeJudge::new(&k))
+    keychain().and_then(|judge| ask(&judge))
 }
 
 /// The gateway's Clef for this node (`gateway::clef_base`). A test asks no gateway: a pass another test held would put
@@ -5143,13 +5167,12 @@ fn model_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String
     if view.candidates.is_empty() {
         return None;
     }
-    let judge = clef()?;
     let rows = model_rows(trace, view, goal, query_values);
-    let a = judge.ask(Judgment::GoalRequest { goal, candidates: &rows })?;
-    let picked = a.picked?;
+    let a = ask_clef(|judge| judge.ask(Judgment::GoalRequest { goal, candidates: &rows }).map(|a| (a.picked, a.trusted(judge.probability_bar, judge.confidence_bar))))?;
+    let (picked, trusted) = (a.0?, a.1);
     // Only a candidate the model was shown can be its pick: any other index names no call of this walk's.
     let offered = view.candidates.iter().any(|c| c.index == picked && c.index < trace.exchanges.len());
-    (offered && a.trusted(judge.probability_bar, judge.confidence_bar)).then_some(picked)
+    (offered && trusted).then_some(picked)
 }
 
 /// The walk's candidates as the decision model sees them: each call's names (`judge::ExchangeRow`), and what the node
@@ -13032,24 +13055,86 @@ $(document).ready(function() {
         }
         assert!(clef_from_keychain().is_none());
         assert!(clef_from_gateway().is_none(), "a test asks no gateway");
-        assert!(clef().is_none(), "no TYPESAFE_API_KEY, so no decision model");
+        assert!(ask_clef(|_| Some(())).is_none(), "no TYPESAFE_API_KEY, so no decision model");
     }
 
     /// The decision model comes from the first source that gives one: a key named by hand, then the gateway's Clef (no
     /// key of the node's own), then the Keychain's key. A blank key is none, and a later source isn't asked once an
-    /// earlier one gave a model.
+    /// earlier one answered.
     #[test]
     fn the_decision_model_comes_from_the_first_source_that_gives_one() {
-        let gw = || Some("https://gw.example/clef/0xn.1.0xs".to_string());
-        let unasked = || -> Option<String> { panic!("a later source was asked") };
-        let named = clef_from(Some(" key-by-hand ".into()), unasked, unasked).expect("the named key");
-        assert_eq!(named.api_key.as_deref(), Some("key-by-hand"));
-        let through = clef_from(Some("  ".into()), gw, unasked).expect("the gateway");
-        assert_eq!((through.api_key, through.api_base.as_str()), (None, "https://gw.example/clef/0xn.1.0xs"));
-        let kept = clef_from(None, || None, || Some("keychain-key".into())).expect("the Keychain's key");
-        assert_eq!(kept.api_key.as_deref(), Some("keychain-key"));
-        assert!(clef_from(None, || None, || Some(" ".into())).is_none(), "a blank Keychain key is none");
-        assert!(clef_from(None, || None, || None).is_none());
+        use unbrowse_learn::judge::TypesafeJudge;
+        let at = |base: &str| Some(TypesafeJudge::through(base));
+        let unasked = || -> Option<TypesafeJudge> { panic!("a later source was asked") };
+        let base = |j: &TypesafeJudge| Some(j.api_base.clone());
+        assert_eq!(ask_clef_from(at("http://named"), unasked, unasked, || {}, base).as_deref(), Some("http://named"));
+        assert_eq!(ask_clef_from(None, || at("http://gw/clef/0xn.1.0xs"), unasked, || {}, base).as_deref(), Some("http://gw/clef/0xn.1.0xs"));
+        assert_eq!(ask_clef_from(None, || None, || at("http://keychain"), || {}, base).as_deref(), Some("http://keychain"));
+        assert_eq!(ask_clef_from(None, || None, || None, || {}, base), None);
+        // A blank key is none (`ask_clef`'s `keyed`): with no TYPESAFE_API_KEY in a test, nothing is asked at all.
+        if std::env::var("TYPESAFE_API_KEY").is_err() {
+            assert_eq!(ask_clef(|_| Some(())), None, "no model in a test that names none");
+        }
+    }
+
+    /// A loopback model endpoint answering every request with `status` and `body`, counting what it was asked.
+    fn clef_endpoint(status: u16, body: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let _ = r.read_exact(&mut vec![0u8; length]);
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut s = s;
+                let _ = write!(s, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (format!("http://{at}"), asked)
+    }
+
+    /// A gateway that gives this node no answer (it refused it: its owner hasn't signed in; or it is down or busy) gives
+    /// way to the next source, the Keychain's key, for that same question. A refusal is said once (`refused`) so the node
+    /// stops asking the gateway; a gateway that was only down is not one. A gateway that answered is the answer, and
+    /// the Keychain is never asked.
+    #[test]
+    fn a_gateway_that_gives_no_answer_gives_way_to_the_keychain_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use unbrowse_learn::judge::TypesafeJudge;
+        const ANSWER: &str = r#"{"answers":{"p0":{"type":"noul","noul":0.9},"p1":{"type":"noul","noul":0.1}}}"#;
+        let pieces = ["lamp".to_string(), "all".to_string()];
+        let ask = |j: &TypesafeJudge| j.ask_inputs("find lamps", "https://shop.example/search/lamp/all", &pieces);
+        let keychain = |base: &str| {
+            let mut j = TypesafeJudge::through(base);
+            j.api_key = Some("keychain-key".into());
+            Some(j)
+        };
+        for (status, body, a_refusal) in [(403, r#"{"error":"this node isn't a member"}"#, true), (401, r#"{"error":"not a member's pass"}"#, true), (503, r#"{"error":"busy"}"#, false)] {
+            let (gw, gw_asked) = clef_endpoint(status, body);
+            let (kc, kc_asked) = clef_endpoint(200, ANSWER);
+            let refusals = AtomicUsize::new(0);
+            let got = ask_clef_from(None, || Some(TypesafeJudge::through(&format!("{gw}/clef/0xn.1.0xs"))), || keychain(&kc), || { refusals.fetch_add(1, Ordering::SeqCst); }, ask);
+            assert_eq!(got, Some(vec![0.9, 0.1]), "{status}: the Keychain's key answered");
+            assert_eq!((gw_asked.load(Ordering::SeqCst), kc_asked.load(Ordering::SeqCst)), (1, 1), "{status}");
+            assert_eq!(refusals.load(Ordering::SeqCst), usize::from(a_refusal), "{status}: a refusal is said, an outage isn't");
+        }
+        let (gw, _) = clef_endpoint(200, ANSWER);
+        let unasked = || -> Option<TypesafeJudge> { panic!("the Keychain was asked though the gateway answered") };
+        let got = ask_clef_from(None, || Some(TypesafeJudge::through(&gw)), unasked, || panic!("no refusal"), ask);
+        assert_eq!(got, Some(vec![0.9, 0.1]));
     }
 
     #[test]

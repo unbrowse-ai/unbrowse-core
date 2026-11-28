@@ -25,7 +25,7 @@ gateway sends it 0.10 from the gas wallet (`GAS_KEY`) as a plain 21,000-gas tran
 (`src/drip.js`). The send runs beside the node's call, one at a time in the `Members` Durable Object, recorded before it
 goes out.
 
-**Clef.** A member node with no model key of its own asks its decision model here (`learn::clef`, `gateway::clef_base`). The Worker runs it on its AI binding: no model key anywhere, the account pays (`clef` $0.24 a million input tokens, `clef-flash` $0.038), each request counts against the node's rate limit, at most 64 questions and 512 KB a request, and nothing it carries is logged. A refusal or an error is `{error}`, which the node reads as no answer: its rule decides.
+**Clef.** A member node with no model key of its own asks its decision model here (`learn::ask_clef`, `gateway::clef_base`). The Worker runs it on its AI binding: no model key anywhere, the account pays (`clef` $0.24 a million input tokens, `clef-flash` $0.038), each request counts against the node's rate limit, at most 64 questions and 512 KiB a request, and nothing it carries is logged. A refusal or an error is `{error}`, which the node reads as no answer: it asks its Keychain key instead when it has one (`learn::ask_clef`), else its rule decides, and after a refusal (401, 403: its owner hasn't signed in) it leaves the gateway's Clef alone for five minutes (`gateway::RETAKE`). The node sends no value of the address it learned: the query's names only, no fragment, no credentials before the host (`judge::names_only`).
 
 **Captchas.** A member node meets a check with Unbrowse's solver account (2captcha, `api.2captcha.com`) through the
 same pass: the gateway takes the node's createTask or getTaskResult, drops any key the node sent, puts `SOLVER_KEY` in and
@@ -34,7 +34,7 @@ network (reCAPTCHA v2, v2 Enterprise and v3, Turnstile, GeeTest) and picture tas
 only the answers to tasks it started; one Privy account's nodes start at most 50 tasks a day, and all members together
 1,000. A refusal made here is said in the solver's own shape (`errorId`, `errorCode`).
 
-It relays only the methods a node calls (`METHODS`), `eth_getLogs` over at most 10,000 blocks, and each node at most 600
+Every body is read in bytes and no further than its cap, refused once over it (`readBounded`: 4 KiB `/members`, 1 MiB JSON-RPC, 512 KiB Clef, 1 MB a captcha task). It relays only the methods a node calls (`METHODS`), `eth_getLogs` over at most 10,000 blocks, and each node at most 600
 calls a minute, a batch costing one a call (the `PER_NODE` rate limit). It logs nothing: invocation logs would hold the passes in the URLs.
 
 ## Running it
