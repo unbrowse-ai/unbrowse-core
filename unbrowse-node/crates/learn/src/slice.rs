@@ -635,6 +635,17 @@ pub fn module_call(scripts: &[(&str, &str)], producer: &Producer, header: &str) 
 /// calls no export of its own module, or hands it something that is not the request's own.
 pub fn page_function(scripts: &[(&str, &str)], producer: &Producer, header: &str) -> Option<crate::graph::PageFunction> {
     let (_, body) = scripts.iter().find(|(u, _)| *u == producer.script)?;
+    let (func, args) = written_as_a_call(scripts, producer, header)?;
+    let (id, start, close) = enclosing_module(body, producer.at)?;
+    let export = exported_as(&body[start..close], &func)?;
+    Some(crate::graph::PageFunction { module: id.trim_matches('"').to_string(), export, args })
+}
+
+/// What the page's code writes the header `header` as, at the write site `producer` names, where it writes it as a
+/// call of a function of its own: that function's name, and its arguments, each one of the call's own fields or a
+/// literal (`["h"] = await fn(t.path, t.method)`). None where the site writes anything else.
+pub fn written_as_a_call(scripts: &[(&str, &str)], producer: &Producer, header: &str) -> Option<(String, Vec<crate::graph::Arg>)> {
+    let (_, body) = scripts.iter().find(|(u, _)| *u == producer.script)?;
     let at = producer.at;
     // `["header"] =`, then the called function and its arguments.
     let rest = body.get(at + header.len()..)?.get(1..)?.trim_start().strip_prefix(']')?.trim_start().strip_prefix('=')?;
@@ -651,9 +662,7 @@ pub fn page_function(scripts: &[(&str, &str)], producer: &Producer, header: &str
     let args_at = rest[end..].trim_start().strip_prefix('(')?;
     let args_src = &args_at[..closing_paren(args_at)?];
     let args: Vec<crate::graph::Arg> = top_level_args(args_src).iter().map(|a| request_field(a.trim())).collect::<Option<_>>()?;
-    let (id, start, close) = enclosing_module(body, at)?;
-    let export = exported_as(&body[start..close], func)?;
-    Some(crate::graph::PageFunction { module: id.trim_matches('"').to_string(), export, args })
+    Some((func.to_string(), args))
 }
 
 /// The program that calls a page function on the booted page with a call's own fields (`sign(ctx)`): the registry is

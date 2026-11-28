@@ -1853,7 +1853,7 @@ pub(crate) fn a_session_header(trace: &Trace, i: usize, name: &str, value: &str,
     }
     match classify_single(trace, i, value, host) {
         Class::Minted { name: minted } => minted.eq_ignore_ascii_case(name),
-        Class::Unconfirmed { .. } => !issued_this_visit(trace, value) && held_across(trace, name, value),
+        Class::Unconfirmed { .. } => !issued_this_visit(trace, value) && held_across(trace, name, value) && !crate::signing::made_from_the_call(trace, name),
         _ => false,
     }
 }
@@ -1894,8 +1894,9 @@ pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)
         .filter_map(|(k, v)| {
             let v = v?;
             // One request only, or a value the walk repeated: the session's. Every request a different value: the
-            // page's, kept for a producer or a recipe.
-            held_across(trace, &k, &v).then_some((k, v))
+            // page's, kept for a producer or a recipe. A value the page's code makes from the call it goes out on is
+            // the page's, however seldom the walk sent it.
+            (held_across(trace, &k, &v) && !crate::signing::made_from_the_call(trace, &k)).then_some((k, v))
         })
         .collect();
     for f in graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
@@ -2720,6 +2721,42 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A header the page's own code writes as a function of the call it goes out on (`h["x-sig"] = await sign(t.path,
+    /// t.method)`) is made anew for each call, so it is never the session's, however few times one walk sent it: the
+    /// page's code says so where sightings cannot (`route.value-dag`). A header sent once that the page's code writes from
+    /// what it holds (a token in storage) stays the session's. A once-sent signature taken as the session's was kept in a
+    /// node's jar and sent stale to a timeline site, which refused it (28 November 2026).
+    #[test]
+    fn a_header_the_page_writes_from_the_call_is_never_the_sessions_however_seldom_it_was_sent() {
+        let app = r#"async function send(t){t.headers["x-sig"]=await sign(t.path,t.method);t.headers["authorization"]=localStorage.getItem("token");return fetch(t.url,t)}"#;
+        let script = Exchange {
+            method: "GET".into(), url: "https://cdn.shop.example/app.js".parse().unwrap(), request_headers: vec![], request_body: None, status: 200,
+            response_headers: vec![("content-type".into(), "application/javascript".into())], response_body: Some(app.into()),
+            response_mime: "application/javascript".into(), resource_type: Some("Script".into()), main_frame: None,
+        };
+        let call = Exchange {
+            method: "GET".into(), url: "https://shop.example/api/search?q=lamp".parse().unwrap(),
+            request_headers: vec![("x-sig".into(), "s-8f3a9c1e77d04b21".into()), ("authorization".into(), "Bearer tk-91f0c2a7d3e8".into())],
+            request_body: None, status: 200, response_headers: vec![], response_body: Some("{}".into()), response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()), main_frame: None,
+        };
+        let trace = Trace { exchanges: vec![script, call], inputs: vec![] };
+        let mut graph: Graph = serde_json::from_value(serde_json::json!({ "provisional": true, "steps": [{
+            "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/search", "needs_browser": false,
+            "fields": [
+                { "loc": { "in": "header", "key": "x-sig" }, "class": "unconfirmed", "value": "s-8f3a9c1e77d04b21" },
+                { "loc": { "in": "header", "key": "authorization" }, "class": "unconfirmed", "value": "Bearer tk-91f0c2a7d3e8" },
+            ],
+        }]}))
+        .unwrap();
+        let moved = session_headers(&mut graph, &trace);
+        let class = |name: &str| graph.steps[0].fields.iter().find(|f| f.loc == Loc::Header(name.into())).map(|f| f.class.clone());
+        assert!(matches!(class("x-sig"), Some(Class::Unconfirmed { .. })), "made from the call: left for the page's code: {:?}", class("x-sig"));
+        assert!(matches!(class("authorization"), Some(Class::Minted { .. })), "a token the page holds is the session's: {:?}", class("authorization"));
+        assert!(!moved.iter().any(|(k, _)| k == "x-sig"), "the jar is never handed a value made from the call: {moved:?}");
+        assert!(!a_session_header(&trace, 1, "x-sig", "s-8f3a9c1e77d04b21", Some("shop.example")), "one reader of it");
+    }
 
     /// How long a reply stays good is what the site said when it answered: `max-age` (or `s-maxage`), else `Expires`
     /// against its `Date`; nothing for a reply it says not to keep, a failed one, or one with no word on it; never more
