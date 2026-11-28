@@ -1,9 +1,10 @@
 # Runners: Linux jobs run on Sengi (sengi-premium-* for builds and tests, sengi-basic-2 for the small jobs), a fresh
-# VM per job; Sengi runs Ubuntu 24.04 on x64 only. macOS jobs run on blacksmith-6vcpu-macos-latest and Windows on
-# blacksmith-4vcpu-windows-2025, which Sengi has no machine for. A step that has to know it is on the local pool (the
-# Steam Machine's [self-hosted, linux, x64] slots, runners named steam-machine-N) asks the runner's name: Sengi's names
-# are random, so `self-hosted` alone cannot tell the two apart. No fork's pull request reaches a pool slot: every
-# pool job opens its `if` with the same-repository guard (test_workflow_security.py).
+# VM per job; Sengi runs Ubuntu 24.04 on x64 only. macOS jobs run on GitHub's macos-15 and Windows on its
+# windows-2025, which Sengi has no machine for (no Blacksmith since Lewis, 28 Nov 2026: "remove blacksmith"). A step
+# that has to know it is on the local pool (the Steam Machine's [self-hosted, linux, x64] slots, runners named
+# steam-machine-N) asks the runner's name: Sengi's names are random, so `self-hosted` alone cannot tell the two apart.
+# No fork's pull request reaches a pool slot: every pool job opens its `if` with the same-repository guard
+# (test_workflow_security.py).
 # Every part of the repository, built and tested. The node and its window are tested on macOS,
 # and built on Linux and Windows too, where they are released as well; everything else runs on Linux.
 name: CI
@@ -398,7 +399,7 @@ jobs:
     name: Node
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: macos-15
     defaults:
       run:
         working-directory: unbrowse-node
@@ -473,7 +474,7 @@ jobs:
     name: Node lint (clippy)
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: macos-15
     timeout-minutes: 30
     defaults:
       run:
@@ -582,7 +583,7 @@ jobs:
       matrix:
         include:
           - { os: Linux, runner: sengi-premium-4-ubuntu-2404 }
-          - { os: Windows, runner: blacksmith-4vcpu-windows-2025 }
+          - { os: Windows, runner: windows-2025 }
     runs-on: ${{ matrix.runner }}
     env:
       AGENT_BROWSER_NO_SANDBOX: "1"
@@ -678,7 +679,7 @@ jobs:
     name: Window (nanoui)
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true')) }}
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: macos-15
     defaults:
       run:
         working-directory: unbrowse-node/window
