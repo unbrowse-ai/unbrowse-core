@@ -167,7 +167,8 @@ site's Download buttons offered it to people: `offered_list` in [schema.sql](sch
 (`13.21.0-installers.3` and `13.21.0-installers.4`, seeded once per store, so a seed an admin removes stays removed
 across restarts). A release candidate (`X.Y.P-rc.N`, which a release branch publishes to npm's public `next` tag and to
 canary) is people's by its shape and needs no entry. When the buttons move to a new prerelease, offer it (`DELETE` takes
-it back):
+it back). Offering a version takes it off the list of versions that are ours, and listing one as ours takes back its
+offer: the later word wins:
 
 ```bash
 curl -X POST https://telemetry.unbrowse.ai/v1/ours -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
@@ -177,7 +178,8 @@ curl -X POST https://telemetry.unbrowse.ai/v1/ours -H "authorization: Bearer $TO
 `days`, `weeks`, `cohorts`, `releases`, `release_errors`, `tool_weeks`, `error_weeks` and `arm_weeks` keep our own
 installs in, and label every row `who`: `real` or `ours`. The site's `/admin` reads them to show people by default
 and our testing beside them (UNB-315): installs active, new, calling and getting a first good call by day and week;
-weekly cohorts and who called again 1, 2 and 4 weeks on; each version's installs, calls, ok calls, call times and
+weekly cohorts and who called again 1, 2 and 4 weeks on (a call that week after an earlier one: a first call ever is
+not a return); each version's installs, calls, ok calls, call times and
 error classes; each tool and error class by week; and the hero test's arms by week.
 `period?days=7|30|90` is the range against the same number of days before it (`period` current or previous, with
 `who`): installs active, new, calling and getting a first good call, calls and ok calls.

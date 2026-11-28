@@ -364,8 +364,8 @@ test("cohorts count who called again in the 1st, 2nd and 4th week after the week
     ...at(ids[2], w, [[0, START], [24 * 30, START]]),
   ]);
   const [row] = (await rowsOf(env, "cohorts")).filter((r) => r.who === "real");
-  assert.deepEqual(row, { week: new Date(w * 1000).toISOString().slice(0, 10), who: "real", installs: 3, called: 2, good_call_7d: 1, week_1: 1, week_2: 1, week_4: 1, weeks_old: 6 },
-    "a start with no call is not coming back");
+  assert.deepEqual(row, { week: new Date(w * 1000).toISOString().slice(0, 10), who: "real", installs: 3, called: 2, good_call_7d: 1, week_1: 1, week_2: 0, week_4: 1, weeks_old: 6 },
+    "a start with no call is not coming back, and nor is a first call ever (the second install's, on day 15)");
 });
 
 test("releases give each version's installs, calls, ok calls and call times, and release_errors what broke, real and ours", async () => {
@@ -480,4 +480,47 @@ test("a public release candidate is a person's install, and its later stable cal
   assert.equal(rel["13.22.0-rc.3|real"], 1);
   assert.equal(rel["13.22.0|real"], 1, "its stable calls stay real");
   assert.deepEqual((await rowsOf(env, "ours")).map((r) => [r.why, r.installs]), [["test build", 2]]);
+});
+
+// PR #1002 review, round 2: week_1, week_2 and week_4 counted any call in that week, so an install whose first call
+// ever fell in week 2 was counted as coming back in week 2. Again means it had called before that week.
+test("cohorts count a call in week N as coming back only when the install had called before week N", async () => {
+  const { env } = store();
+  const w = monday(6), [back, late, first1] = ["a", "b", "c"].map((x) => x.repeat(32));
+  await postAt(env, [
+    ...at(back, w, [[0, START], [1, { tool: "unbrowse_do" }], [24 * 15, { tool: "unbrowse_search" }]]),
+    ...at(late, w, [[0, START], [24 * 15, { tool: "unbrowse_search" }], [24 * 29, { tool: "unbrowse_search" }]]),
+    ...at(first1, w, [[0, START], [24 * 8, { tool: "unbrowse_do" }], [24 * 16, { tool: "unbrowse_do" }]]),
+  ]);
+  const [row] = (await rowsOf(env, "cohorts")).filter((r) => r.who === "real");
+  assert.deepEqual({ called: row.called, week_1: row.week_1, week_2: row.week_2, week_4: row.week_4 }, { called: 3, week_1: 0, week_2: 2, week_4: 1 },
+    "week 1: first1's first call is not a return; week 2: back and first1 return, late's first call does not; week 4: late returns");
+});
+
+// PR #1002 review, round 2: a version an admin had marked ours (kind "version") and then offered (kind "offered")
+// stayed ours, as its "listed version" entry still stood. The two say opposite things of one version: the later wins.
+test("the later word on a version wins: offering one that was marked ours makes it people's, and marking it ours again takes it back", async () => {
+  const { env } = store();
+  const person = "a".repeat(32);
+  await handle(post([event({ install_id: person, version: "13.22.0-installers.1" })]), env);
+  const count = async () => (await rowsOf(env, "installs")).reduce((n, r) => n + r.installs, 0);
+  assert.equal((await handle(ours({ kind: "version", value: "13.22.0-installers.1", why: "device test" }), env)).status, 204);
+  assert.equal((await handle(ours({ kind: "offered", value: "13.22.0-installers.1", why: "site Download buttons" }), env)).status, 204);
+  assert.equal(await count(), 1, "offered after it was marked ours: people's");
+  assert.equal((await handle(ours({ kind: "version", value: "13.22.0-installers.1", why: "pulled from the site" }), env)).status, 204);
+  assert.equal(await count(), 0, "marked ours after it was offered: ours");
+  assert.equal((await handle(ours({ kind: "offered", value: "13.21.0-installers.4" }, "DELETE"), env)).status, 204);
+  assert.equal((await handle(ours({ kind: "version", value: "1.4.2", why: "a stable version can be ours" }), env)).status, 204);
+});
+
+// PR #1002 review, round 2: the current period's events had no upper bound, but its new installs and first good calls
+// had `< now`, so an install whose first hour was the hour `now` falls on (the first second of an hour) was active and
+// calling but not new. SQLite's clock can't be pinned here, so the event sits in the hour after `now`: the same bound.
+test("period counts an install as new and first good in the period its first hour falls in, by the rule that places its events", async () => {
+  const { env } = store();
+  const next = (Math.floor(Date.now() / 1000 / H) + 1) * H, a = "a".repeat(32);
+  await postAt(env, at(a, next, [[0, { tool: "unbrowse_do" }]]));
+  const rows = (await (await handle(get("period?days=7"), env)).json()).rows;
+  const by = Object.fromEntries(rows.map(({ period, who, ...n }) => [`${period}|${who}`, n]));
+  assert.deepEqual(by["current|real"], { active: 1, new_installs: 1, calling: 1, first_good: 1, calls: 1, ok_calls: 1 });
 });
