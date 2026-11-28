@@ -995,6 +995,84 @@ pub(crate) mod module_call_tests {
         let none = Producer { script: "https://cdn.app.example/plain.js".into(), at: plain.find("x-sig").unwrap(), frame: false };
         assert!(module_call(&[("https://cdn.app.example/plain.js", plain)], &none, "x-sig").is_none());
     }
+
+    /// Parsing a page function's write site handles string and numeric literals, quoted commas/escapes, every request
+    /// field, and rejects non-assignment operators, unclosed calls, and non-module blocks.
+    #[test]
+    fn page_function_parses_literals_and_all_fields_and_rejects_bad_sites() {
+        use crate::graph::{Arg, CallField};
+        let all_fields = r#"(self.webpackChunk_app=self.webpackChunk_app||[]).push([[1],{101(e,t,r){r.d(t,{mk:()=>a});function a(){return "ok"}function c(t){t.headers["x-sig"]=a("lit, \"q\"",42,t.hostname,t.url,t.search,t.body,t.headers)}}}]);"#;
+        let prod = Producer { script: "https://cdn.app.example/all.js".into(), at: all_fields.find("x-sig").unwrap(), frame: false };
+        let parsed = page_function(&[("https://cdn.app.example/all.js", all_fields)], &prod, "x-sig").expect("parsed");
+        assert_eq!((parsed.module.as_str(), parsed.export.as_str()), ("101", "mk"));
+        assert_eq!(
+            parsed.args,
+            vec![
+                Arg::Literal { value: r#"lit, \"q\""#.into() },
+                Arg::Literal { value: "42".into() },
+                Arg::Call { field: CallField::Host },
+                Arg::Call { field: CallField::Url },
+                Arg::Call { field: CallField::Search },
+                Arg::Call { field: CallField::Body },
+                Arg::Call { field: CallField::Headers },
+            ]
+        );
+        let js = render(&parsed);
+        for needle in ["ctx.host", "ctx.url", "ctx.search", "ctx.body", "ctx.headers", "\"42\""] {
+            assert!(js.contains(needle), "rendered program should include {needle}: {js}");
+        }
+
+        // Comparison `==` is not an assignment write site.
+        let cmp = r#"(self.webpackChunk_app=[]).push([[1],{101(e,t,r){r.d(t,{mk:()=>a});function c(t){return t.headers["x-sig"]==a(t.path)}}}]);"#;
+        let cmp_prod = Producer { script: "https://cdn.app.example/cmp.js".into(), at: cmp.find("x-sig").unwrap(), frame: false };
+        assert!(page_function(&[("https://cdn.app.example/cmp.js", cmp)], &cmp_prod, "x-sig").is_none());
+
+        // Unclosed paren and top-level block with no module header both return None.
+        assert_eq!(closing_paren("a, 'x, \\'y\\'"), None);
+        let bare = r#"{t.headers["x-sig"]=a(t.path)}"#;
+        assert_eq!(enclosing_module(bare, bare.find("x-sig").unwrap()), None);
+    }
+
+    /// Calling a page function passes literals, every call field, and header-object calls through the warm sandbox,
+    /// returning None when the environment carries no scripts.
+    #[test]
+    fn calling_a_page_function_handles_empty_scripts_all_fields_and_headers() {
+        use crate::graph::{Arg, CallField, PageFunction};
+        let empty_env = crate::generated::Environment { page_url: Some("https://app.example/search".into()), ..Default::default() };
+        let f_all = PageFunction {
+            module: "300".into(),
+            export: "join".into(),
+            args: vec![
+                Arg::Literal { value: "tag".into() },
+                Arg::Call { field: CallField::Origin },
+                Arg::Call { field: CallField::Host },
+                Arg::Call { field: CallField::Path },
+                Arg::Call { field: CallField::Method },
+                Arg::Call { field: CallField::Url },
+                Arg::Call { field: CallField::Search },
+                Arg::Call { field: CallField::Body },
+            ],
+        };
+        let ctx = crate::generated::context_of("POST", "https://app.example/api/go?q=1", Some("payload"), &[], &[("x-in".into(), "hv".into())]);
+        assert_eq!(call(&f_all, &ctx, &empty_env), None, "no scripts means no page function call");
+
+        if !crate::sandbox::available() {
+            return;
+        }
+        let mod_src = r#"(self.webpackChunk_app=self.webpackChunk_app||[]).push([[3],{300(e,t,r){r.d(t,{join:()=>function(){return Array.prototype.slice.call(arguments).join("|")},hdr:()=>function(h){return "h:"+(h&&h["x-in"]||"")}})}}]);"#;
+        let env = crate::generated::Environment {
+            page_url: Some("https://app.example/call-fields".into()),
+            html: Some("<html><head></head><body></body></html>".into()),
+            scripts: vec![("https://cdn.app.example/runtime.js".into(), RUNTIME.into()), ("https://cdn.app.example/mod3.js".into(), mod_src.into())],
+            ..Default::default()
+        };
+        let out = call(&f_all, &ctx, &env).expect("call with all text fields");
+        assert_eq!(out, "tag|https://app.example|app.example|/api/go|POST|https://app.example/api/go?q=1|?q=1|payload");
+
+        let f_hdr = PageFunction { module: "300".into(), export: "hdr".into(), args: vec![Arg::Call { field: CallField::Headers }] };
+        let hdr_out = call(&f_hdr, &ctx, &env).expect("call with headers object");
+        assert_eq!(hdr_out, "h:hv");
+    }
 }
 
 #[cfg(test)]

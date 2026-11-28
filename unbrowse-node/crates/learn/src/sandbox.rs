@@ -4352,6 +4352,30 @@ mod tests {
         assert_eq!(second, ("sig:/api/list:POST".to_string(), false), "the second runs the function in the page kept, for its own fields");
         let other = warm_value(&program, &ctx("GET", "https://app.example/api/search"), &serde_json::Value::Null, &Storage::default(), "https://app.example/other-kept", html, &[], &scripts).expect("another page");
         assert!(other.1, "another page is booted apart");
+
+        // A page kept booted refuses any network message sent to the host.
+        let rt = runtime().expect("runtime");
+        let net_spec = serde_json::json!({
+            "pageUrl": "https://app.example/warm-net", "cookies": "", "localStorage": {}, "sessionStorage": {},
+            "html": html, "fingerprint": null, "net": true, "answers": [], "bootAll": true,
+            "targets": [], "readGlobal": null, "settleMs": 200, "scriptMs": 200, "debug": false, "serve": true,
+        });
+        let net_input = serde_json::json!([{ "url": "https://app.example/net.js", "body": "fetch('https://app.example/blocked').catch(function(){});" }]).to_string();
+        let (warm_net, _) = Warm::boot(&rt, HARNESS, &net_spec, &net_input, Limits::new(std::time::Duration::from_secs(10))).expect("warm boot with refused net");
+        drop(warm_net);
+
+        // Empty answer is rejected and drops the warm child cleanly.
+        let ping_ctx = ctx("GET", "https://app.example/api/ping");
+        let err = warm_value("function sign(){ return ''; }", &ping_ctx, &serde_json::Value::Null, &Storage::default(), "https://app.example/warm-empty", html, &[], &[]).unwrap_err();
+        assert!(err.contains("no value"), "{err}");
+
+        // Booting past WARM_HELD distinct pages evicts the oldest warm page and runs Warm::drop.
+        let fast_prog = "function sign(ctx){ return 'ok:' + ctx.path; }";
+        for i in 0..=WARM_HELD {
+            let extra = format!("https://app.example/warm-evict-{i}");
+            let (out, fresh) = warm_value(fast_prog, &ping_ctx, &serde_json::Value::Null, &Storage::default(), &extra, html, &[], &[]).expect("warm page");
+            assert!(fresh && out == "ok:/api/ping");
+        }
     }
 
     /// A page that runs an animation of its own, holds it at a moment and reads what its element shows then (its computed

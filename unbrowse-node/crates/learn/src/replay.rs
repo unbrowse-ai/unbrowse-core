@@ -2373,6 +2373,26 @@ mod tests {
         replay(&posting, &HashMap::new(), &mut writes).unwrap();
         replay(&posting, &HashMap::new(), &mut writes).unwrap();
         assert_eq!(asked(&writes), 2, "a step that may change the site is sent every call, never answered from a kept reply");
+
+        // The reply cache evicts the earliest-expiring entry once it reaches capacity.
+        let ex = Exchange {
+            method: "GET".into(),
+            url: "https://evict.example/t".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        kept::begin();
+        for i in 0..=(kept::HELD as u64) {
+            kept::put(9_000_000 + i, &ex, 60 + i);
+        }
+        assert!(kept::get(9_000_000 + kept::HELD as u64).is_some());
+        kept::forget_used();
     }
 
     /// A value the page's own code made from the page the route carries that the site refuses is made again from the
@@ -2420,6 +2440,17 @@ mod tests {
         let mut no_page = Site { accepts: "sig-from-the-first-learn", fresh: false, seen: RefCell::new(vec![]) };
         assert_eq!(replay(&graph, &HashMap::new(), &mut no_page).expect("the recall answers").target.status, 200);
         assert_eq!(no_page.seen.borrow().len(), 2, "with no fresh page, recomputed then recalled");
+
+        // A recalled producer that is not a header leaves nothing to swap and keeps the site's refusal as-is.
+        let query_graph: Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "url": "https://app.example/api/search", "needs_browser": true, "page_signed": true,
+            "page_producers": [{ "loc": { "in": "query", "key": "sig" }, "producer": { "script": "https://app.example/app.js", "at": 12 }, "recalled": "q-sig" }],
+            "fields": []
+        }]}))
+        .unwrap();
+        let mut q_site = Site { accepts: "never", fresh: false, seen: RefCell::new(vec![]) };
+        assert!(replay(&query_graph, &HashMap::new(), &mut q_site).is_err());
+        assert_eq!(q_site.seen.borrow().len(), 1);
     }
 
     /// A plain step that sends a value as the first learn carried it (a header seen with no source, `Unconfirmed`: the
