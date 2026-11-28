@@ -6,9 +6,10 @@ import { BANK_COUNTS, TOP1K_COUNTS } from "../src/lib/record.mjs";
 // Which artifacts of which workflow hold numbers. Workflows not listed still get wall-clock and conclusion.
 export const ARTIFACTS = {
   // gate-1k-<tree>: the release gate on the top 1,000 sites (UNB-307): a Gate bank run of scope top1k by hand, or Gate 1k
-  // (gate-1k.yml) on a push to a release branch, which calls it.
-  "Gate bank": [/^gate-bank-(slice|full)-/, /^gate-1k-/],
-  "Gate 1k": [/^gate-1k-/],
+  // (gate-1k.yml) on a push to a release branch, which calls it. gate-bank-top1k-<tree>-<i>of<n>: each shard's results,
+  // read for what the shard spent (its verdict is one shard's, never the run's score).
+  "Gate bank": [/^gate-bank-(slice|full)-/, /^gate-1k-/, /^gate-bank-top1k-/],
+  "Gate 1k": [/^gate-1k-/, /^gate-bank-top1k-/],
   QA: [/^qa-report$/],
   Coverage: [/^coverage-summary-/],
 };
@@ -45,6 +46,7 @@ export function resultCostLine(line) {
   if (!costsOf(row).length) return null;
   const slim = {};
   if (typeof row.at === "string") slim.at = row.at;
+  if (row.copied_from_run != null) slim.copied_from_run = String(row.copied_from_run);
   for (const k of ["meta", "judge_meta"]) {
     const c = row?.[k]?.total_cost_usd;
     if (typeof c === "number" && Number.isFinite(c)) slim[k] = { total_cost_usd: c };
@@ -58,9 +60,10 @@ function writtenAt(row) {
   return Date.parse(row.at.replace(/([+-]\d\d)(\d\d)$/, "$1:$2"));
 }
 
-// Model spend of a bank run: the client's and the judge's cost per task. `since` (ms, or an ISO time) is when the run
-// was created: a line written before it is an earlier run's, copied in when this run resumed that one (`resume_run`),
-// and its spend is that run's, so it is not counted again. A line that says no time is counted.
+// Model spend of a bank run: the client's and the judge's cost per task. A line copied in from an earlier run when this
+// one resumed it (`resume_run`) is that run's spend, which it reports itself, so it is not counted again: the resume
+// step marks it (`copied_from_run`, run_gate.py keep), and a line written before this run was created (`since`, ms or
+// an ISO time) is one too, marked or not (a resume from before the mark). A line that says neither is counted.
 export function parseResultsCost(jsonl, since) {
   const from = typeof since === "string" ? Date.parse(since) : since;
   let total = 0;
@@ -73,6 +76,7 @@ export function parseResultsCost(jsonl, since) {
     } catch {
       continue;
     }
+    if (row?.copied_from_run != null) continue;
     if (Number.isFinite(from) && writtenAt(row) < from) continue;
     for (const c of costsOf(row)) {
       total += c;
@@ -138,8 +142,12 @@ export function metricsFrom(workflow, files, { since } = {}) {
       const v = parseVerdict(files[p], scope === "top1k" ? TOP1K_COUNTS : BANK_COUNTS);
       if (v) for (const [k, n] of Object.entries(v)) metrics[`${scope}_${k}`] = n;
     }
+    // A top1k run's spend is its shards' (gate-bank-top1k-*): gate-1k-<tree> joins the same lines, and is missing when
+    // the job joining them failed after the shards had paid. Each line is counted once: the shards' when any is here.
+    const shards = find(/^gate-bank-top1k-[^/]+\/(?:.*\/)?results\.jsonl$/);
+    const joined = shards.length ? shards : find(/^gate-1k-[^/]+\/(?:.*\/)?results\.jsonl$/);
     let cost;
-    for (const p of find(/^(?:gate-bank-(?:slice|full)|gate-1k)-[^/]+\/(?:.*\/)?results\.jsonl$/)) {
+    for (const p of [...find(/^gate-bank-(?:slice|full)-[^/]+\/(?:.*\/)?results\.jsonl$/), ...joined]) {
       const c = parseResultsCost(files[p], since);
       if (c !== undefined) cost = (cost ?? 0) + c;
     }

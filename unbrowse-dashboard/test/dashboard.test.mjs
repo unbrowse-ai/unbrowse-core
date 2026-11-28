@@ -55,7 +55,7 @@ test("the live-site bank is not collected, and the top 1,000 sites' gate is", ()
   assert.equal(rec.metrics.top1k_right, 1210);
   assert.equal(checkRecord(rec).error, undefined, "the Worker takes the top 1,000 sites' numbers");
   // On a release branch the bench runs as Gate 1k (gate-1k.yml calls gate-bank.yml), and its numbers are read the same.
-  assert.deepEqual(ARTIFACTS["Gate 1k"], [/^gate-1k-/]);
+  assert.deepEqual(ARTIFACTS["Gate 1k"], [/^gate-1k-/, /^gate-bank-top1k-/]);
   const release = recordFromRun({ ...run, id: 4, name: "Gate 1k", head_branch: "release/13.2" }, { "gate-1k-abc/verdict.md": fx("top1k-verdict.md") });
   assert.equal(release.metrics.top1k_right, 1210);
   assert.equal(checkRecord(release).error, undefined);
@@ -128,6 +128,45 @@ test("a resumed run's cost is only what it spent itself", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// A resume dispatched while its source run is queued or still working copies lines written after the resume was
+// created, so their time cannot say they were copied. The resume step marks each line it copies with the run that
+// wrote it (`copied_from_run`, run_gate.py keep); a marked line is that run's spend, never this one's.
+test("a line copied from an earlier run is never this run's spend, whenever it was written", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dash-test-"));
+  try {
+    const row = (id, at, c, from) => JSON.stringify({ id, at, meta: { total_cost_usd: c }, ...(from ? { copied_from_run: from } : {}) });
+    // Written by run 111 after run 222 was created (it was queued behind 111), then copied into 222.
+    const copied = [row("top1k:a.com", "2026-11-26T18:00:00+0000", 1, "111"), row("top1k:b.com", "2026-11-26T18:01:00+0000", 1, "111")];
+    const own = [row("top1k:c.com", "2026-11-26T18:30:00+0000", 0.5)];
+    writeFileSync(join(dir, "results.jsonl"), [...copied, ...own].join("\n") + "\n");
+    const files = readTree(dir, "gate-1k-abc");
+    const rec = recordFromRun({ ...run, id: 222, name: "Gate bank", created_at: "2026-11-26T17:55:00Z" }, files);
+    assert.equal(rec.metrics.cost_usd, 0.5, "only the line run 222 wrote");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A top1k run's spend happens in its shards, and each shard keeps its results as gate-bank-top1k-<tree>-<i>of<n>. The
+// job that joins them into gate-1k-<tree> can fail (a timeout downloading them) after every shard has paid; that spend
+// is still the run's. Each line is counted once: from the shards when they are there, from the joined file when not.
+test("a run whose every-shard job failed still reports what its shards spent, and each line once", () => {
+  for (const wf of ["Gate bank", "Gate 1k"]) assert.ok(ARTIFACTS[wf].some((re) => re.test("gate-bank-top1k-abc-3of25")), wf);
+  const shard = (c) => JSON.stringify({ id: "t", meta: { total_cost_usd: c } });
+  const shardsOnly = {
+    "gate-bank-top1k-abc-0of2/results.jsonl": shard(1),
+    "gate-bank-top1k-abc-0of2/verdict.md": fx("top1k-verdict.md"),
+    "gate-bank-top1k-abc-1of2-node-v13.18.1/results.jsonl": shard(2),
+  };
+  const failed = metricsFrom("Gate bank", shardsOnly);
+  assert.equal(failed.metrics.cost_usd, 3, "both shards' spend");
+  assert.deepEqual(Object.keys(failed.metrics), ["cost_usd"], "a shard's own verdict is not the run's score");
+  const joined = metricsFrom("Gate 1k", { ...shardsOnly, "gate-1k-abc/results.jsonl": [shard(1), shard(2)].join("\n"), "gate-1k-abc/verdict.md": fx("top1k-verdict.md") });
+  assert.equal(joined.metrics.cost_usd, 3, "the joined file repeats the shards' lines: counted once");
+  assert.equal(joined.metrics.top1k_right, 1210);
+  assert.equal(metricsFrom("Gate 1k", { "gate-1k-abc/results.jsonl": shard(4) }).metrics.cost_usd, 4, "the joined file alone still counts");
 });
 
 // The top 1,000 sites' verdict counts every task under one category, and its chart stacks every one: a bar is as tall

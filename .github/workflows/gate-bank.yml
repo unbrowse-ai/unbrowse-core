@@ -245,8 +245,8 @@ jobs:
           mkdir -p "$GATE"
           found=$(find "$RUNNER_TEMP/resume" -name results.jsonl 2>/dev/null | head -1)
           [ -n "$found" ] || { echo "::error::run $RESUME has no artifact for shard $SHARD of tree ${{ steps.tree.outputs.tree }}"; exit 1; }
-          cp "$found" "$GATE/results.jsonl"
-          echo "kept $(wc -l < "$GATE/results.jsonl") result line(s) from run $RESUME"
+          # Each copied line is marked with the run that wrote it: that run's spend, which the dashboard never counts again.
+          python3 -I test-banks/gate/run_gate.py keep --from "$found" --run "$RESUME" --out "$GATE/results.jsonl"
         env:
           RESUME: ${{ inputs.resume_run }}
       # Node before the CLI's npm ci: a self-hosted Mac's runner service has no npm on its PATH ("npm: command not

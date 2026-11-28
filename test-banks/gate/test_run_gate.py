@@ -1753,5 +1753,43 @@ class ATakenPort(unittest.TestCase):
         self.assertNotIn("none.jsonl", start)
 
 
+class TheResumeStep(unittest.TestCase):
+    """gate-bank.yml's step that starts a shard from an earlier run's results (`resume_run`), run as written. The copied
+    lines were paid for by the run that wrote them, which reports that spend itself; a resume dispatched while that run
+    was still queued or working copies lines written after the resume was created, so their time cannot tell them
+    apart (review of #945, 28 Nov 2026). Each copied line says whose it is instead."""
+
+    def run_step(self, lines):
+        import subprocess
+        import yaml
+        wf = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())
+        step = next(s for s in wf["jobs"]["bank"]["steps"] if s.get("name") == "Keep the earlier run's results")["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "resume" / "gate-bank-top1k-abc-0of1"
+            src.mkdir(parents=True)
+            (src / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+            gate = pathlib.Path(tmp) / "gate"
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "RUNNER_TEMP": tmp, "GATE": str(gate), "RESUME": "222",
+                   "SHARD": "0/1"}
+            p = subprocess.run(["bash", "-e", "-c", step], cwd=HERE.parents[1], env=env, capture_output=True, text=True,
+                               timeout=60)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            kept = [json.loads(l) for l in (gate / "results.jsonl").read_text().splitlines() if l.strip()]
+            return kept, p.stdout, run_gate.load_results(str(gate / "results.jsonl"))
+
+    def test_a_line_kept_from_an_earlier_run_says_whose_it_is(self):
+        rows = [{"id": "top1k:a.com", "outcome": "right", "at": "2026-11-26T18:12:08+0000", "meta": {"total_cost_usd": 1}},
+                {"id": "top1k:b.com", "outcome": "infra", "meta": {"total_cost_usd": 0.5}},
+                # Copied into run 222 from run 111 already: it stays run 111's.
+                {"id": "top1k:c.com", "outcome": "right", "meta": {"total_cost_usd": 2}, "copied_from_run": "111"}]
+        kept, said, done = self.run_step(rows)
+        self.assertEqual([r["copied_from_run"] for r in kept], ["222", "222", "111"])
+        self.assertEqual([{k: v for k, v in r.items() if k != "copied_from_run"} for r in kept],
+                         [{k: v for k, v in r.items() if k != "copied_from_run"} for r in rows], "nothing else changes")
+        self.assertEqual({k: v["outcome"] for k, v in done.items()},
+                         {"top1k:a.com": "right", "top1k:b.com": "infra", "top1k:c.com": "right"}, "the resume reads them as before")
+        self.assertIn("kept 3 result line(s) from run 222", said)
+
+
 if __name__ == "__main__":
     unittest.main()
