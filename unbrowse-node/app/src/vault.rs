@@ -135,8 +135,65 @@ impl Keep {
     /// The secret as the vault holds it: wiped from memory when dropped (as every secret `get`, `secret_for` and
     /// `reveal` hand out is), so a copy is plain only where it is about to leave the node.
     fn get(&self, slot: Slot, site: &str, account: &str) -> Result<Zeroizing<String>, String> {
-        self.find(slot, site, account)?
-            .ok_or_else(|| format!("the vault holds no {} for {account} on {site}: one an older build kept in the system's keystore isn't read, so import the login again", slot.label()))
+        self.find(slot, site, account)?.ok_or_else(|| self.missing(slot, site, account))
+    }
+
+    /// Why a secret isn't here: sealed by the other build in this folder, under that build's key (a dev build's file
+    /// key, a release build's keystore key: `sealed_file`), or kept by no build this node can see.
+    fn missing(&self, slot: Slot, site: &str, account: &str) -> String {
+        let label = slot.label();
+        let other: BTreeMap<String, String> = store::read_json(&self.other_file(), &unbrowse_files::VAULT_SEALED);
+        if !other.contains_key(&sealed_name(slot, site, account)) {
+            return format!("the vault holds no {label} for {account} on {site}: one an older build kept in the system's keystore isn't read, so import the login again");
+        }
+        if self.root_in_keystore() {
+            format!("the vault's {label} for {account} on {site} is sealed under a dev build's key ({}), which this build doesn't hold: run `unbrowse-node vault reseal-from-dev` once to seal the dev build's secrets under this build's key, or import the login again", self.other_file().display())
+        } else {
+            format!("the vault's {label} for {account} on {site} is sealed under a release build's key (in the system's keystore), which this dev build doesn't hold: use the release build, or import the login again here")
+        }
+    }
+
+    /// Whether this node keeps its root key in the system's keystore: its secrets sit in the keystore build's file.
+    fn root_in_keystore(&self) -> bool {
+        self.file.file_name().is_some_and(|n| n == "vault.sealed.keychain.json")
+    }
+
+    /// The file the other kind of build seals into, beside this one.
+    fn other_file(&self) -> PathBuf {
+        let dir = self.file.parent().map(Path::to_path_buf).unwrap_or_default();
+        sealed_file(&dir, !self.root_in_keystore())
+    }
+
+    /// Secrets another build sealed in this folder under its own root key (`from`: a dev build's, its key in
+    /// `devnet/root.key`), opened with that key and sealed again under this node's, so a vault a dev build filled opens
+    /// for this one: what `vault reseal-from-dev` runs, once, on the owner's word. A secret this node already holds is
+    /// kept as it is; one `from`'s key doesn't open is counted and left. `from`'s file is only read.
+    pub fn reseal_from(&self, from: &Keep) -> Result<Resealed, String> {
+        if from.file == self.file {
+            return Err("those secrets are already sealed under this build's key: there is nothing to reseal".into());
+        }
+        let theirs: BTreeMap<String, String> = store::read_json(&from.file, &unbrowse_files::VAULT_SEALED);
+        let _held = store::hold_file(&self.file)?;
+        let mut ours: BTreeMap<String, String> = store::read_json(&self.file, &unbrowse_files::VAULT_SEALED);
+        let mut done = Resealed::default();
+        for (name, b64) in &theirs {
+            let opened = base64::engine::general_purpose::STANDARD.decode(b64).ok().and_then(|sealed| from.sealer.open(sealed_about(name).as_bytes(), &sealed).ok());
+            let Some(plain) = opened else {
+                done.unreadable += 1;
+                continue;
+            };
+            if ours.contains_key(name) {
+                done.kept += 1;
+                continue;
+            }
+            let sealed = self.sealer.seal(sealed_about(name).as_bytes(), &plain).map_err(|e| e.to_string())?;
+            ours.insert(name.clone(), base64::engine::general_purpose::STANDARD.encode(sealed));
+            done.moved += 1;
+        }
+        if done.moved > 0 {
+            store::write_json(&self.file, &unbrowse_files::VAULT_SEALED, &ours)?;
+        }
+        Ok(done)
     }
 
     /// The secret, `None` when there is none: what `get` can't say, which is the difference between nothing kept and
@@ -168,6 +225,15 @@ impl Keep {
             }
         }
     }
+}
+
+/// What `Keep::reseal_from` did with the other build's secrets: sealed again under this node's key, kept because this
+/// node held one already, or left because the other build's key didn't open it.
+#[derive(Debug, Default, PartialEq)]
+pub struct Resealed {
+    pub moved: usize,
+    pub kept: usize,
+    pub unreadable: usize,
 }
 
 /// The file a node seals its secrets into: one per place its root key is kept, since a dev build (its root key in a
@@ -1928,6 +1994,64 @@ mod tests {
         assert_eq!(dev.get(Slot::Password, "shop.example", "me").unwrap().as_str(), "dev secret");
         assert_eq!(release.get(Slot::Password, "shop.example", "me").unwrap().as_str(), "release secret");
         assert!(dir.join("vault.sealed.json").exists() && dir.join("vault.sealed.keychain.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A secret only the other build sealed (a vault filled by a dev build, read by a release one) is said to be
+    /// there, under that build's key, and how to bring it over: not called lost to an older build's keystore.
+    #[test]
+    fn a_secret_only_the_other_build_sealed_says_where_it_is() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-vault-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (dev_keys, release_keys) = (unbrowse_core::MemoryStore::default(), unbrowse_core::MemoryStore::default());
+        unbrowse_core::load_or_create(&dev_keys).unwrap();
+        unbrowse_core::load_or_create(&release_keys).unwrap();
+        let dev = Keep::sealed(&dev_keys, &dir).unwrap();
+        let release = Keep::sealed_beside_keystore(&release_keys, &dir).unwrap();
+        dev.put(Slot::Password, "shop.example", "me", "dev secret").unwrap();
+
+        let why = release.get(Slot::Password, "shop.example", "me").unwrap_err();
+        assert!(why.contains("reseal-from-dev"), "{why}");
+        assert!(!why.contains("system's keystore isn't read"), "{why}");
+        let none = release.get(Slot::Password, "shop.example", "nobody").unwrap_err();
+        assert!(!none.contains("reseal-from-dev"), "a secret no build sealed is not sent to reseal: {none}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `vault reseal-from-dev`: what a dev build sealed opens for the release build once resealed under its key. A
+    /// secret the release build holds already is kept as it is, one the dev key doesn't open is counted and left, the
+    /// dev build's file is not touched, and a second run moves nothing.
+    #[test]
+    fn a_dev_builds_secrets_reseal_under_the_release_key() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-vault-reseal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (dev_keys, release_keys) = (unbrowse_core::MemoryStore::default(), unbrowse_core::MemoryStore::default());
+        unbrowse_core::load_or_create(&dev_keys).unwrap();
+        unbrowse_core::load_or_create(&release_keys).unwrap();
+        let dev = Keep::sealed(&dev_keys, &dir).unwrap();
+        let release = Keep::sealed_beside_keystore(&release_keys, &dir).unwrap();
+        dev.put(Slot::Password, "shop.example", "me", "dev secret").unwrap();
+        dev.put(Slot::Code, "shop.example", "me", "GEZDGNBV").unwrap();
+        dev.put(Slot::Password, "news.example", "me", "dev's old one").unwrap();
+        release.put(Slot::Password, "news.example", "me", "release's own").unwrap();
+        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(&dir, false), &unbrowse_files::VAULT_SEALED);
+        all.insert(sealed_name(Slot::Password, "bad.example", "me"), base64::engine::general_purpose::STANDARD.encode(b"not sealed by anyone"));
+        store::write_json(&sealed_file(&dir, false), &unbrowse_files::VAULT_SEALED, &all).unwrap();
+        let dev_file_before = std::fs::read(sealed_file(&dir, false)).unwrap();
+
+        let done = release.reseal_from(&dev).unwrap();
+        assert_eq!((done.moved, done.kept, done.unreadable), (2, 1, 1), "{done:?}");
+        assert_eq!(release.get(Slot::Password, "shop.example", "me").unwrap().as_str(), "dev secret");
+        assert_eq!(release.get(Slot::Code, "shop.example", "me").unwrap().as_str(), "GEZDGNBV");
+        assert_eq!(release.get(Slot::Password, "news.example", "me").unwrap().as_str(), "release's own");
+        assert!(release.find(Slot::Password, "bad.example", "me").unwrap().is_none());
+        assert_eq!(std::fs::read(sealed_file(&dir, false)).unwrap(), dev_file_before, "the dev build's file is left as it was");
+        let disk = std::fs::read_to_string(sealed_file(&dir, true)).unwrap();
+        assert!(!disk.contains("dev secret") && !disk.contains("GEZDGNBV"), "{disk}");
+
+        let again = release.reseal_from(&dev).unwrap();
+        assert_eq!((again.moved, again.kept, again.unreadable), (0, 3, 1), "{again:?}");
+        assert!(release.reseal_from(&release).is_err(), "a build's own file is not resealed into itself");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
