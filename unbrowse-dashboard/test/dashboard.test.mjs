@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readTree, recordFromRun } from "../collect/collect.mjs";
+import { filesOfArtifacts, readTree, recordFromRun } from "../collect/collect.mjs";
 import { ARTIFACTS, WORKFLOWS, metricsFrom, parseCoverage, parseQa, parseResultsCost, parseVerdict } from "../collect/parse.mjs";
 import { handleApi } from "../src/lib/api.mjs";
 import { TOP1K_COUNTS, checkRecord } from "../src/lib/record.mjs";
@@ -167,6 +167,54 @@ test("a run whose every-shard job failed still reports what its shards spent, an
   assert.equal(joined.metrics.cost_usd, 3, "the joined file repeats the shards' lines: counted once");
   assert.equal(joined.metrics.top1k_right, 1210);
   assert.equal(metricsFrom("Gate 1k", { "gate-1k-abc/results.jsonl": shard(4) }).metrics.cost_usd, 4, "the joined file alone still counts");
+});
+
+// A run's spend is every line it wrote, each counted once, across its attempts, its shards, the job that joins them and
+// any run it resumed. A rerun keeps one artifact per attempt under one name (run 45429231057: two
+// gate-bank-slice-b5b1546… artifacts, 14937039419 and 14942305099), so artifacts are told apart by id, never by name.
+// Each line says which run and attempt wrote it (`written_by`, run_gate.py write_result): a line another run wrote was
+// that run's spend, and the same line read from two artifacts (a shard and the joined file) is one line.
+test("a run's spend counts every line it wrote once, across attempts, shards, the joined file and resumes", () => {
+  const T = "0f65c171374c9aa0ec50c702478c82b754911fd8";
+  const L = (id, c, by, extra = {}) => JSON.stringify({ id, at: by.at, written_by: { run: by.run, attempt: by.attempt }, meta: { total_cost_usd: c }, ...extra });
+  const a1 = { run: "500", attempt: "1", at: "2026-11-28T10:10:00+0000" };
+  const a2 = { run: "500", attempt: "2", at: "2026-11-28T11:10:00+0000" };
+  // Run 111 wrote these after run 500 was created (500 was queued behind it); a resume of 111 copied them in.
+  const r111 = { run: "111", attempt: "1", at: "2026-11-28T10:05:00+0000" };
+  const copied = [L("top1k:x.com", 8, r111, { copied_from_run: "111" }), L("top1k:y.com", 16, r111)];
+  const art = (id, name, at, lines, extra = {}) => ({ id, name, created_at: at, files: { "results.jsonl": lines.join("\n") + "\n", ...extra } });
+  const S0 = `gate-bank-top1k-${T}-0of2`, S1 = `gate-bank-top1k-${T}-1of2`, J = `gate-1k-${T}`;
+  const s0first = art(1, S0, "2026-11-28T10:20:00Z", [L("top1k:a.com", 1, a1)]);
+  const s0again = art(2, S0, "2026-11-28T11:20:00Z", [L("top1k:a.com", 2, a2)]);
+  const s1 = art(3, S1, "2026-11-28T10:21:00Z", [L("top1k:b.com", 4, a1)]);
+  const joined = (id, at, verdict) => art(id, J, at, [L("top1k:a.com", 2, a2), L("top1k:b.com", 4, a1)], { "verdict.md": verdict });
+  const v1300 = fx("top1k-verdict.md").replace("right 1210", "right 1300");
+  const resumedFirst = art(6, S0, "2026-11-28T10:20:00Z", [...copied, L("top1k:a.com", 1, a1)]);
+  const resumedAgain = art(7, S0, "2026-11-28T11:20:00Z", [...copied, L("top1k:a.com", 2, a2)]);
+  // Lines from before written_by: the joined file repeats the shard's line, which is still one line.
+  const legacy = JSON.stringify({ id: "top1k:c.com", at: "2026-11-28T10:30:00+0000", meta: { total_cost_usd: 32 } });
+  const cases = {
+    "one attempt, joined": { list: [s0first, s1, art(4, J, "2026-11-28T10:30:00Z", [L("top1k:a.com", 1, a1), L("top1k:b.com", 4, a1)], { "verdict.md": fx("top1k-verdict.md") })], cost: 5, right: 1210 },
+    "a shard rerun, joined": { list: [s0first, s0again, s1, joined(4, "2026-11-28T11:30:00Z", fx("top1k-verdict.md"))], cost: 7, right: 1210 },
+    "a shard rerun, the joining job failed": { list: [s0first, s0again, s1], cost: 7 },
+    "the joining job rerun too": { list: [s0first, s0again, s1, joined(4, "2026-11-28T11:30:00Z", fx("top1k-verdict.md")), joined(5, "2026-11-28T12:30:00Z", v1300)], cost: 7, right: 1300 },
+    "a resume, joined": { list: [resumedFirst, s1, art(4, J, "2026-11-28T10:30:00Z", [...copied, L("top1k:a.com", 1, a1), L("top1k:b.com", 4, a1)], { "verdict.md": fx("top1k-verdict.md") })], cost: 5, right: 1210 },
+    "a resume, a shard rerun, the joining job failed": { list: [resumedFirst, resumedAgain, s1], cost: 7 },
+    "lines from before written_by, joined": { list: [art(8, S0, "2026-11-28T10:20:00Z", [legacy]), art(9, J, "2026-11-28T10:30:00Z", [legacy])], cost: 32 },
+  };
+  const got = {};
+  const want = {};
+  for (const [name, c] of Object.entries(cases)) {
+    // Listed newest first, as the API lists them: the order read must not depend on it.
+    const files = filesOfArtifacts([...c.list].reverse(), ARTIFACTS["Gate bank"], (a, dir) => {
+      mkdirSync(dir, { recursive: true });
+      for (const [f, text] of Object.entries(a.files)) writeFileSync(join(dir, f), text);
+    });
+    const rec = recordFromRun({ ...run, id: 500, name: "Gate bank", created_at: "2026-11-28T10:00:00Z" }, files);
+    got[name] = { cost: rec.metrics.cost_usd, right: rec.metrics.top1k_right };
+    want[name] = { cost: c.cost, right: c.right };
+  }
+  assert.deepEqual(got, want);
 });
 
 // The top 1,000 sites' verdict counts every task under one category, and its chart stacks every one: a bar is as tall

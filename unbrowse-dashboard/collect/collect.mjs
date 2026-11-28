@@ -10,7 +10,7 @@
 // Markers: DASHBOARD_POST_OK run=… metrics=… sites=…   DASHBOARD_BACKFILL_OK runs=… posted=… metrics=… failed=0
 
 import { execFileSync } from "node:child_process";
-import { closeSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { checkRecord } from "../src/lib/record.mjs";
@@ -76,19 +76,21 @@ export function readTree(dir, prefix) {
   return files;
 }
 
-// The artifacts of a run that hold numbers, read into memory. Expired ones are skipped.
-function artifactFiles(runId, workflow) {
-  const wanted = ARTIFACTS[workflow];
-  if (!wanted) return {};
-  const list = ghJson(`repos/${REPO}/actions/runs/${runId}/artifacts?per_page=100`).artifacts ?? [];
+// The wanted artifacts of a list, oldest first, each unpacked by `unpack(artifact, dir)` and read into memory under
+// "<name>/<id>/". A rerun keeps one artifact per attempt under one name (run 45429231057), so artifacts are told apart by
+// id, never by name: every attempt's files are read, and where one is read for a score the newest is last. Expired ones
+// are skipped.
+export function filesOfArtifacts(list, wanted, unpack) {
   const tmp = mkdtempSync(join(tmpdir(), "dash-"));
   try {
-    let files = {};
-    for (const a of list) {
-      if (a.expired || !wanted.some((re) => re.test(a.name))) continue;
+    const files = {};
+    const read = list
+      .filter((a) => !a.expired && wanted.some((re) => re.test(a.name)))
+      .sort((x, y) => (x.created_at || "").localeCompare(y.created_at || "") || x.id - y.id);
+    for (const a of read) {
       const dir = join(tmp, String(a.id));
-      gh("run", "download", String(runId), "-R", REPO, "-n", a.name, "-D", dir);
-      files = { ...files, ...readTree(dir, a.name) };
+      unpack(a, dir);
+      Object.assign(files, readTree(dir, `${a.name}/${a.id}`));
     }
     return files;
   } finally {
@@ -96,9 +98,25 @@ function artifactFiles(runId, workflow) {
   }
 }
 
+// One artifact, fetched by its id (a name can stand for several), unpacked into dir. Python's zipfile keeps every entry
+// inside dir.
+function unpackById(a, dir) {
+  const zip = `${dir}.zip`;
+  writeFileSync(zip, execFileSync("gh", ["api", `repos/${REPO}/actions/artifacts/${a.id}/zip`], { maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "pipe"] }));
+  execFileSync("python3", ["-I", "-m", "zipfile", "-e", zip, dir], { stdio: ["ignore", "pipe", "pipe"] });
+}
+
+// The artifacts of a run that hold numbers, read into memory.
+export function artifactFiles(runId, workflow) {
+  const wanted = ARTIFACTS[workflow];
+  if (!wanted) return {};
+  const list = ghJson(`repos/${REPO}/actions/runs/${runId}/artifacts?per_page=100`).artifacts ?? [];
+  return filesOfArtifacts(list, wanted, unpackById);
+}
+
 export function recordFromRun(run, files, opts = {}) {
   // created_at, not run_started_at: a re-run attempt is the same run, and what its first attempt spent is still its own.
-  const { metrics, sites } = metricsFrom(run.name, files, { since: run.created_at });
+  const { metrics, sites } = metricsFrom(run.name, files, { since: run.created_at, run: run.id });
   return {
     run_id: run.id,
     attempt: run.run_attempt,
