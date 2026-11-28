@@ -73,8 +73,8 @@ pub fn stands_on_one_sighting(route: &Route) -> bool {
 /// Whether an ask with `given` (the values `api::goal::inputs_for` reads from the address, and the agent's own) asks
 /// `route` for the values it was learned on, so the walk that taught it made this very ask: every route input supplied
 /// in `given` matches the value the walk sent (including 1-character values, empty strings, or inputs the walk had no
-/// default for). A key the address gives twice is the value the walked request sent where the walk shows its place,
-/// and the caller's new value where it cannot: then the ask is not the walk's.
+/// default for). A key the address gives twice is the value the walked request sent on the walked address itself, and
+/// the caller's new value on any other: then the ask is not the walk's.
 pub fn asks_as_walked(route: &Route, given: &HashMap<String, String>) -> bool {
     route.inputs.iter().all(|i| match given.get(&i.name) {
         Some(now) => i.default.as_deref() == Some(now.as_str()),
@@ -299,10 +299,13 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     Confirmed::Agreed
 }
 
-/// Whether `answer`, `route`'s answer for `given` whole, lists nothing for the value: nothing beside what was asked
-/// (`answer::lists_nothing_beside`, the one reader of an empty answer), or nothing where the route's records were seen
-/// (`nothing_at_its_records`). The site found nothing for it; that says nothing against the call. Never an answer that
-/// says its search is still pending or loading, or failed (`answer::says_unsettled`): the site has not answered yet.
+/// Whether `answer`, `route`'s answer for `given` whole, is the site's settled "nothing" for those values, read from
+/// what the answer says of itself. Never one that says its search is still pending or loading, or failed
+/// (`answer::says_unsettled`). Then nothing beside what was asked (`answer::lists_nothing_beside`, the one reader of
+/// an empty answer); or, where the route's records were seen, the list there present and settled empty
+/// (`settled_empty_list`) and for this ask: a list that names its query (`stable_list_with_query`) names one of the
+/// values asked. An answer without that list says nothing of the records, and an empty list beside another query (the
+/// walk's, kept by a stale page) is that query's, not this ask's.
 pub(crate) fn lists_nothing_for(route: &Route, given: &HashMap<String, String>, answer: &serde_json::Value) -> bool {
     if unbrowse_learn::answer::says_unsettled(answer) {
         return false;
@@ -310,7 +313,13 @@ pub(crate) fn lists_nothing_for(route: &Route, given: &HashMap<String, String>, 
     let read = as_records(answer);
     let asked = asked_of(route, given);
     let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
-    unbrowse_learn::answer::lists_nothing_beside(&read, &asked, None) || nothing_at_its_records(route, &read)
+    if unbrowse_learn::answer::lists_nothing_beside(&read, &asked, None) {
+        return true;
+    }
+    let for_this_ask = |query: Option<&str>| query.is_none_or(|q| asked.iter().any(|a| a.trim().eq_ignore_ascii_case(q.trim())));
+    route.heard.records_at.as_deref().is_some_and(|place| {
+        settled_empty_list(answer, place) && stable_list_with_query(answer, place).is_some_and(|(_, query)| for_this_ask(query))
+    })
 }
 
 /// Whether `route`'s own call for a new value (`given`), answered `answer` whole, stands as the value's answer by the
@@ -337,7 +346,9 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
         return Err("the ask gives no value other than the one the route was learned on".into());
     }
     let read = as_records(answer);
-    if lists_nothing_for(route, given, answer) {
+    let asked = asked_of(route, given);
+    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+    if unbrowse_learn::answer::lists_nothing_beside(&read, &asked, None) || nothing_at_its_records(route, &read) {
         return Err("its answer lists nothing for the value".into());
     }
     let kept = super::sighted::first_answer(route);

@@ -5060,9 +5060,15 @@ fn an_ask_that_gives_other_values_than_the_walk_is_not_the_walks_answer() {
     assert!(!goal::answers_with_the_walk(&no_default, &HashMap::from([("after".to_string(), "x".to_string())])), "no-default override");
 }
 
-/// A site on this machine for a search: its page (`/search?...`, a document) and the call that lists what the search
-/// finds (`/api/search?...`, answered by `records` from the call's query); it keeps every request line it is asked.
+/// A site on this machine for a search: its pages (a document) and the calls under `/api/` that answer them (answered
+/// by `records` from the call's target, its path and query); it keeps every request line it is asked.
 fn a_site_that_searches(records: fn(&str) -> String) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    a_site_that_answers(move |target| if target.starts_with("/api/") { ("application/json", records(target)) } else { ("text/html", REGISTER_PAGE.to_string()) })
+}
+
+/// A site on this machine that answers each request by `answer` from its target (its type and body); it keeps every
+/// request line it is asked.
+fn a_site_that_answers(answer: impl Fn(&str) -> (&'static str, String) + Send + 'static) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, Write};
     let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = site.local_addr().unwrap().port();
@@ -5081,8 +5087,7 @@ fn a_site_that_searches(records: fn(&str) -> String) -> (u16, Arc<std::sync::Mut
             }
             let target = first.split_whitespace().nth(1).unwrap_or("/").to_string();
             kept.lock().unwrap().push(target.clone());
-            let query = target.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
-            let (mime, body) = if target.starts_with("/api/search") { ("application/json", records(&query)) } else { ("text/html", REGISTER_PAGE.to_string()) };
+            let (mime, body) = answer(&target);
             let mut out = stream;
             let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
         }
@@ -5090,8 +5095,9 @@ fn a_site_that_searches(records: fn(&str) -> String) -> (u16, Arc<std::sync::Mut
     (port, asked)
 }
 
-/// The first value `query` gives `key`.
-fn first_value(query: &str, key: &str) -> String {
+/// The first value `target`'s query (or `target` read as a query) gives `key`.
+fn first_value(target: &str, key: &str) -> String {
+    let query = target.split_once('?').map_or(target, |(_, q)| q);
     url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == key).map(|(_, v)| v.into_owned()).unwrap_or_default()
 }
 
@@ -5135,6 +5141,16 @@ fn a_search_walk(port: u16, page_query: &str, call_query: &str, answer: String) 
     let exchanges = vec![seen(&page, REGISTER_PAGE.into(), true), seen(&format!("http://127.0.0.1:{port}/api/search?{call_query}"), answer, false)];
     let trace = unbrowse_learn::Trace { inputs: crate::learn::walk_inputs(&page, &[], &[]), exchanges };
     (page, trace)
+}
+
+/// The walk of the page at `page` as the browser saw it: the page, and the call it made (`call`), answered `answer`.
+fn a_search_walk_at(page: &str, call: &str, answer: String) -> unbrowse_learn::Trace {
+    let seen = |url: &str, body: String, doc: bool| unbrowse_learn::Exchange {
+        method: "GET".into(), url: url.parse().unwrap(), request_headers: Vec::new(), request_body: None, status: 200, response_headers: Vec::new(),
+        response_body: Some(body), response_mime: if doc { "text/html" } else { "application/json" }.into(),
+        resource_type: Some(if doc { "Document" } else { "XHR" }.into()), main_frame: Some(true),
+    };
+    unbrowse_learn::Trace { inputs: crate::learn::walk_inputs(page, &[], &[]), exchanges: vec![seen(page, REGISTER_PAGE.into(), true), seen(call, answer, false)] }
 }
 
 /// The walk of the register's search page filtered `after`, as the browser saw it: the page, and the call that listed
@@ -5352,6 +5368,161 @@ fn a_key_the_address_repeats_is_the_value_the_page_sent_not_an_override() {
     assert_eq!(r["result"]["browser"], json!(true), "the walk's own answer: {r}");
     assert_eq!(goal::inputs_for(&route, &page, HashMap::new()).get("tag").map(String::as_str), Some("brass"), "the address asks the value the page sent");
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// What a shop answers for one item, by the last piece of the call's path (`brass-lamp`): its name, as the page
+/// titles it, and its price.
+fn an_items_record(target: &str) -> String {
+    let slug = target.split('?').next().unwrap_or_default().rsplit('/').next().unwrap_or_default().to_string();
+    let name: Vec<String> = slug.split('-').map(|w| w[..1].to_uppercase() + &w[1..]).collect();
+    let name = name.join(" ");
+    let price = slug.len() * 10;
+    json!({ "title": name, "text": format!("{name}. Price: ${price}. Made by hand by the old town works."), "state": { "item": { "name": name, "slug": slug, "price": price, "currency": "USD" } } }).to_string()
+}
+
+/// The name a walk of `page` binds `value` to, learned on a node of its own: what an agent reads in the reply of its
+/// first ask, and names in its next.
+fn the_input_named_for(name: &str, page: &str, walk: unbrowse_learn::Trace, goal_text: &str, value: &str) -> String {
+    let (home, rt, node, a, _) = node_and_site(name, vec![(200, "{}")]);
+    crate::learn::walks_in_test(page, walk);
+    let ask = DoBody { goal: goal_text.into(), url: page.into(), inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
+    let r = rt.block_on(async move { do_goal(&node, &a, ask).await }).unwrap_or_else(|f| panic!("learned: {f:?}"));
+    let named = r["route"]["inputs"].as_array().and_then(|i| i.iter().find(|i| i["default"] == value)).and_then(|i| i["name"].as_str()).unwrap_or_else(|| panic!("an input learned on {value}: {r}")).to_string();
+    let _ = std::fs::remove_dir_all(&home);
+    named
+}
+
+/// An override is judged by its own values: a first ask of an item's page (`/items/brass-lamp`) whose inputs ask for
+/// another item (`oak-chair`) is answered by the route's call for that item, and its answer, a page titled for the oak
+/// chair, is held to the item asked, never to the walked page's (the brass lamp).
+#[test]
+fn an_item_override_is_judged_by_the_item_it_asks_not_the_walked_page() {
+    let goal_text = "the price of this item";
+    let (port, asked) = a_site_that_searches(an_items_record);
+    let page = format!("http://127.0.0.1:{port}/items/brass-lamp");
+    let walk_of = || a_search_walk_at(&page, &format!("http://127.0.0.1:{port}/api/items/brass-lamp"), an_items_record("/api/items/brass-lamp"));
+    let name = the_input_named_for("item-override-name", &page, walk_of(), goal_text, "brass-lamp");
+    let (home, rt, node, a, _) = node_and_site("item-override", vec![(200, "{}")]);
+    crate::learn::walks_in_test(&page, walk_of());
+    let ask = DoBody { goal: goal_text.into(), url: page.clone(), inputs: HashMap::from([(name.clone(), "oak-chair".to_string())]), session: String::new(), browser: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, ask)).await.expect("answered") });
+    let r = r.unwrap_or_else(|f| panic!("the override is answered: {f:?}"));
+    assert_eq!(r["how"].as_str(), Some("learned"), "the item asked, from the route's call: {r}");
+    assert_eq!(r["result"]["data"]["title"].as_str(), Some("Oak Chair"), "{r}");
+    assert_eq!(r["result"]["browser"], json!(false), "{r}");
+    assert!(asked.lock().unwrap().iter().any(|t| t == "/api/items/oak-chair"), "{:?}", asked.lock().unwrap());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An override's answer comes only from a call that heard the override, and its "nothing" is read from what the
+/// answer says of itself (`confirm::lists_nothing_for`, the check the first ask's override takes its "nothing" from):
+/// at the place the route's records were seen, an empty list beside the walked query (`brass`, asked `oak`) is the
+/// walk's state again, and an answer without that list says nothing of the records. Neither is "nothing for this
+/// value"; an empty list for the query asked is.
+#[test]
+fn a_stale_or_listless_answer_is_never_the_overrides_nothing() {
+    let graph = json!({ "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/search?q={q}",
+        "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "brass" }], "needs_browser": false }], "provisional": false });
+    let mut route = store::Route::from_graph("s".into(), "search the fittings: each fitting's link".into(), "https://shop.example/search?q=brass".into(), serde_json::from_value(graph).unwrap()).unwrap();
+    route.heard.records_at = Some("search/results".into());
+    let oak = HashMap::from([("q".to_string(), "oak".to_string())]);
+    let nothing = |data: Value| crate::learn::confirm::lists_nothing_for(&route, &oak, &data);
+    assert!(!nothing(json!({ "search": { "query": "brass", "results": [] } })), "the walked query's empty list is not oak's nothing");
+    assert!(!nothing(json!({ "search": { "query": "oak" } })), "no list where the records were seen: nothing said of them");
+    assert!(!nothing(json!({ "title": "Fittings", "search": { "query": "oak", "facets": [] } })), "the records' list missing, another list empty");
+    assert!(nothing(json!({ "search": { "query": "oak", "results": [] } })), "oak's own empty list is oak's nothing");
+}
+
+/// A key an address repeats is the walk's own value only on the walked address itself, where the walk's request shows
+/// which value the page sent. On any other address with the key repeated, even as often, the page's choice is not
+/// known (it may skip a blank one, read the first or the last): the ask is the caller's, the last value given that the
+/// route was not learned on, never a value picked by its place on the walk.
+#[test]
+fn a_repeated_key_is_the_walks_only_on_the_walked_address() {
+    let graph = json!({ "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/search?tag={tag}",
+        "fields": [{ "loc": { "in": "query", "key": "tag" }, "class": "input", "name": "tag", "secret": false, "default": "oak" }], "needs_browser": false }], "provisional": false });
+    let walked = "https://shop.example/search?tag=oak&tag=pine";
+    let route = store::Route::from_graph("t".into(), "list the fittings with this tag".into(), walked.into(), serde_json::from_value(graph).unwrap()).unwrap();
+    let tag = |url: &str| goal::inputs_for(&route, url, HashMap::new()).get("tag").cloned();
+    assert_eq!(tag(walked).as_deref(), Some("oak"), "the walked address: the value its request sent");
+    assert!(goal::answers_with_the_walk(&route, &goal::inputs_for(&route, walked, HashMap::new())));
+    let blank_first = "https://shop.example/search?tag=&tag=brass";
+    assert_eq!(tag(blank_first).as_deref(), Some("brass"), "never the blank at the walk's place");
+    assert!(!goal::answers_with_the_walk(&route, &goal::inputs_for(&route, blank_first, HashMap::new())), "an override");
+    assert_eq!(tag("https://shop.example/search?tag=brass&tag=oak").as_deref(), Some("brass"), "the value not learned on, wherever it stands");
+}
+
+/// The override path, every way an ask comes: with no inputs or with an override; the site's answer for the value
+/// asked a list of records, an empty list, or one it says is still pending; the key the value goes in given once or
+/// twice in the address. An ask's answer is only ever the answer to its own values. With no override, the walk's: its
+/// records, the browser's; its empty list nothing, or the page handed over (a walk whose one call holds none of the
+/// goal teaches no route); its pending list never nothing. With an override, the route's own call for the override:
+/// its records with no browser, the site asked the override; its empty list, nothing; its pending list, never
+/// nothing; never the walk's records, and the route never judged wrong for the page. Every cell is read, and every
+/// one that fails is said.
+#[test]
+fn every_ask_is_answered_for_its_own_values_override_or_not_whatever_the_site_says_however_the_key_is_given() {
+    let walked_records = "priority:20200101";
+    let states = [("records", "publication:20200101"), ("empty", "publication:20990101"), ("pending", "publication:20980101")];
+    let mut wrong: Vec<String> = Vec::new();
+    for overriding in [false, true] {
+        for (state, value) in states {
+            for repeated in [false, true] {
+                let cell = format!("override={overriding} state={state} repeated={repeated}");
+                let (home, rt, node, a, _) = node_and_site(&format!("matrix-{overriding}-{state}-{repeated}"), vec![(200, "{}")]);
+                let (port, asked) = a_register_that_filters_its_search();
+                // The walk's value: the value asked when nothing overrides it, else a filter with records.
+                let walked = if overriding { walked_records } else { value };
+                let page_query = if repeated { format!("after={walked}&after=priority:19990101") } else { format!("after={walked}") };
+                let (page, walk) = a_search_walk(port, &page_query, &format!("after={walked}"), register_records(walked));
+                crate::learn::walks_in_test(&page, walk);
+                let inputs: Vec<(&str, &str)> = if overriding { vec![("after", value)] } else { Vec::new() };
+                let ask = a_register_ask(&page, &inputs, "");
+                let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, ask)).await.expect("answered") });
+                let r = match r {
+                    Ok(r) => r,
+                    Err(f) => {
+                        wrong.push(format!("{cell}: failed: {f:?}"));
+                        continue;
+                    }
+                };
+                let ids = listed_ids(&r);
+                let outcome = r["outcome"].as_str().unwrap_or_default().to_string();
+                let mut said = |ok: bool, what: &str| {
+                    if !ok {
+                        wrong.push(format!("{cell}: {what}: {}", r.to_string().chars().take(400).collect::<String>()));
+                    }
+                };
+                said(!overriding || !ids.iter().any(|id| id == "R0" || id == "R1"), "the walk's records for an override");
+                match state {
+                    "records" => {
+                        let want: Vec<String> = (100..110).map(|n| format!("R{n}")).collect();
+                        said(ids == want, "the value's ten records");
+                        said(r["result"]["browser"] == json!(!overriding), "the walk's own answer, or the route's call");
+                        if overriding {
+                            said(asked.lock().unwrap().iter().any(|t| t.starts_with("/api/search?after=publication")), "the site asked the override");
+                        }
+                    }
+                    "empty" => {
+                        said(ids.is_empty(), "no records");
+                        said(outcome == "answered_empty" || (!overriding && outcome == "needs_hands"), "nothing for the value, said so");
+                    }
+                    _ => {
+                        said(ids.is_empty(), "no records");
+                        said(outcome != "answered_empty", "a pending search is not nothing");
+                    }
+                }
+                if overriding {
+                    for route in store::load_routes() {
+                        said(route.wrong_for(&page).is_none(), "the route judged wrong for its page");
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&home);
+            }
+        }
+    }
+    let cells: std::collections::BTreeSet<&str> = wrong.iter().filter_map(|w| w.split(':').next()).collect();
+    assert!(wrong.is_empty(), "{} of 12 cells answered for other values than their own ({} checks):\n{}", cells.len(), wrong.len(), wrong.join("\n"));
 }
 
 /// A learn whose first reply came from the walk writes the route's first answer as its first sighting, as a call's

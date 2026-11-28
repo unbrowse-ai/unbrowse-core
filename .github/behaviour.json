@@ -42,6 +42,8 @@
   "api::tests::a_key_the_address_repeats_is_the_value_the_page_sent_not_an_override",
   "api::tests::an_override_whose_answer_is_pending_or_failed_is_never_said_empty",
   "api::tests::a_saved_route_asked_an_address_that_repeats_its_key_calls_the_new_value",
+  "api::tests::an_item_override_is_judged_by_the_item_it_asks_not_the_walked_page",
+  "api::tests::every_ask_is_answered_for_its_own_values_override_or_not_whatever_the_site_says_however_the_key_is_given",
   "api::tests::a_walk_and_its_replay_return_the_same_saved_records",
   "api::tests::a_warm_reply_is_judged_before_its_fields_are_projected",
   "api::tests::a_goal_can_validate_links_in_markup_before_projecting_the_reply",
