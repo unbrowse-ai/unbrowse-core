@@ -585,13 +585,38 @@ def _ephemeral_node_file(bench_dir: Path, slug: str) -> Path:
     return d / f"{slug}.json"
 
 
+# What the node itself says when it cannot use a login it lists: the node's own failure, never the site's wall.
+NODE_SIDE_GATE_MARKERS = (
+    "the vault holds no password",
+    "the vault holds no code",
+    "the vault opens once the node has its key",
+    "the vault seals its secrets under this node's key",
+)
+
+
+def node_side_gate(res: dict) -> str | None:
+    """The node-side reason behind a reported gate, if the gate came from the node and not the site."""
+    answer = res.get("answer")
+    text = json.dumps(answer).lower() if answer is not None else ""
+    text += " " + str(res.get("final_text") or "").lower()
+    for marker in NODE_SIDE_GATE_MARKERS:
+        if marker in text:
+            return marker
+    return None
+
+
 def _evaluate_result(task: dict, res: dict) -> tuple[bool, str, dict]:
     """Apply Key 1 (deterministic) + Key 2 (judged) contract gate on a single task result."""
     is_warm = bool(task.get("after"))
     outcome = res.get("outcome") or "error"
     browsed = bool(res.get("browsed"))
     wall_kind = None
-    if outcome == "set_aside":
+    node_gate = node_side_gate(res) if outcome == "set_aside" else None
+    if node_gate:
+        # The judge set it aside as a wall, but the node refused its own vault: count it as the engine's failure so
+        # early stop breaks out on it instead of quarantining every logged-in site behind the same cause.
+        outcome = "node_vault_unreadable"
+    elif outcome == "set_aside":
         wall_kind = (res.get("judge") or {}).get("wall_kind") or res.get("fail_reason") or "wall"
     key1_ok = (not browsed) if is_warm else True
     passed = (outcome == "right") and key1_ok
@@ -614,7 +639,7 @@ def _evaluate_result(task: dict, res: dict) -> tuple[bool, str, dict]:
     elif is_warm and browsed:
         summary = f"FAIL_KEY1 {task['id']} warm task opened browser (warm_browsed=true)"
     else:
-        why = (res.get("judge") or {}).get("why") or res.get("fail_reason") or ""
+        why = node_gate or (res.get("judge") or {}).get("why") or res.get("fail_reason") or ""
         summary = f"FAIL {task['id']} outcome={outcome} why={why[:240]}"
     evidence = {
         "task_id": task["id"],
