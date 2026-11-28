@@ -1,0 +1,29 @@
+{
+  "claim": "The bench harness can resume a cut-short 1k run, skipping every settled site, and the slice verifier reads completeness",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "test-banks/gate",
+    "-p",
+    "test_bench_contracts.py"
+  ],
+  "inputs": [
+    "test-banks/gate/bench_contracts.py",
+    "test-banks/gate/test_bench_contracts.py",
+    ".contracts/verify_bench_slice.py"
+  ],
+  "role": "source",
+  "against": "14ffd14b",
+  "verifier_inputs": [
+    "test-banks/gate/test_bench_contracts.py"
+  ],
+  "qualified": {
+    "at": "2026-11-28T18:52:34.364748+00:00",
+    "by": "control",
+    "control": "sed -i '' 's/if getattr(args, \"resume\", False):/if False:/' test-banks/gate/bench_contracts.py",
+    "exit": 1
+  }
+}

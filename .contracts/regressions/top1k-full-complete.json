@@ -1,0 +1,29 @@
+{
+  "claim": "Every site of the full top-1k native run settled: each cold ran, each passing cold's warm ran, and the pass ratchet holds",
+  "test": [
+    "python3",
+    ".contracts/verify_bench_slice.py",
+    "--bench-dir",
+    "/Users/owner/.unbrowse-bench/native-1k",
+    "complete"
+  ],
+  "requires": [
+    "top1k-full-harness"
+  ],
+  "uses_evidence_from": [
+    "top1k-full-harness"
+  ],
+  "inputs": [
+    ".contracts/verify_bench_slice.py"
+  ],
+  "role": "execution",
+  "against": "14ffd14b",
+  "verifier_inputs": [
+    ".contracts/verify_bench_slice.py"
+  ],
+  "qualified": {
+    "at": "2026-11-28T18:52:42.139336+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

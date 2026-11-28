@@ -1002,6 +1002,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         if authed_name in defs:
             if args.only_failed and existing.get(authed_name, {}).get("status") == "PASS":
                 continue
+            if getattr(args, "resume", False) and existing.get(authed_name, {}).get("status"):
+                continue
             site_pairs.append((site, authed_name, None))
             continue
         cold_name = f"{slug}-cold"
@@ -1012,6 +1014,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             cold_ok = existing.get(cold_name, {}).get("status") == "PASS"
             warm_ok = (warm_name is None) or (existing.get(warm_name, {}).get("status") == "PASS")
             if cold_ok and warm_ok:
+                continue
+        if getattr(args, "resume", False):
+            # Settled: its cold has a result, and its warm has one too (or never runs: no twin, or a cold that failed).
+            cold_st = existing.get(cold_name, {}).get("status")
+            if cold_st and (warm_name is None or cold_st != "PASS" or existing.get(warm_name, {}).get("status")):
                 continue
         site_pairs.append((site, cold_name, warm_name))
 
@@ -1351,6 +1358,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--per", type=int, default=12)
     p_run.add_argument("--warm-jobs", type=int, default=3)
     p_run.add_argument("--only-failed", action="store_true", help="Only re-run sites whose cold or warm did not pass")
+    p_run.add_argument("--resume", action="store_true", help="Skip every site already settled (a run cut short goes on from where it stopped)")
     p_run.add_argument("--stop-on-fail", type=int, default=0, help="Early-stop and exit 3 after N non-wall engine failures (writes breakout.json)")
     p_run.add_argument("--stop-on-wall", action="store_true", help="Also count quarantined walls toward --stop-on-fail")
     p_run.add_argument("--dry-run", action="store_true")
