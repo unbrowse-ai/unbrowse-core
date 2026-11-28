@@ -442,6 +442,30 @@ class NativeBenchTests(unittest.TestCase):
                 self.assertEqual(results[name]["definition"], regressions.definition_digest(loaded[name]),
                                  f"{name}: the runner's record must be contract-graph's own")
 
+    def test_a_resumed_run_skips_every_site_already_settled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench_dir = root / "bench"
+            runner = self._runner(root)
+            sites = ["a.example", "b.example", "c.example"]
+            self.assertEqual(bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(self._bank(root, sites))]), 0)
+            # A run cut short after a.example (passed) and b.example (failed cold, warm blocked).
+            bench_contracts._save_check_results(bench_dir, {
+                "top1k-a-example-cold": {"status": "PASS"}, "top1k-a-example-warm": {"status": "PASS"},
+                "top1k-b-example-cold": {"status": "FAIL"}, "top1k-b-example-warm": {"status": "BLOCKED"},
+                "top1k-c-example-cold": {"status": "PASS"},
+            })
+            saved = os.environ.get("BENCH_FAKE_RUNNER")
+            os.environ["BENCH_FAKE_RUNNER"] = str(runner)
+            try:
+                rc = bench_contracts.main(["run", "--bench-dir", str(bench_dir), "--workers", "1", "--per", "4", "--resume"])
+            finally:
+                os.environ.pop("BENCH_FAKE_RUNNER") if saved is None else os.environ.__setitem__("BENCH_FAKE_RUNNER", saved)
+            self.assertEqual(rc, 0)
+            invoked = (bench_dir / "invoked.log").read_text().split()
+            self.assertEqual(invoked, ["top1k:c.example", "top1k:c.example#warm"],
+                             "settled sites are skipped; a site with a cold but no warm result runs again from its cold")
+
     def test_a_bot_wall_the_solver_never_saw_is_the_engines_failure(self) -> None:
         task = {"id": "top1k:w.example"}
         wall = {"outcome": "set_aside", "browsed": True, "judge": {"wall_kind": "bot"}, "trace": [],

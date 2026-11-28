@@ -4,6 +4,8 @@
     verify_bench_slice.py --bench-dir DIR execution   every warm ran only after its cold passed, every passing warm
                                                       beat its cold's time, the ratchet passed, and each record is
                                                       contract-graph's own (its digest of the definition)
+    verify_bench_slice.py --bench-dir DIR complete    every site settled (cold ran; a passing cold's warm ran) and the
+                                                      ratchet holds; prints the tally and each confidently wrong answer
     verify_bench_slice.py --bench-dir DIR agentic     every passing warm answered with no browser, every bot wall went
                                                       to the node's captcha solver first, and the bench handed its
                                                       nodes a solver
@@ -64,6 +66,32 @@ def execution(bench: Path) -> list[str]:
     return problems
 
 
+def complete(bench: Path) -> list[str]:
+    """The whole bench settled: every site's cold has a result, every passing cold's warm has one, and the ratchet
+    holds. Prints the tally (and each confidently wrong answer, which the gate holds to zero) either way."""
+    history, evidence, _ = load(bench)
+    pairs = bench_contracts._site_contracts(bench)
+    problems = []
+    tally: dict[str, int] = {}
+    for site, (cold, warm) in sorted(pairs.items()):
+        cold_st = history.get(cold, {}).get("status")
+        if cold_st is None:
+            problems.append(f"{cold}: never ran")
+            continue
+        if warm and cold_st == "PASS" and history.get(warm, {}).get("status") is None:
+            problems.append(f"{warm}: its cold passed but it never ran")
+        outcome = evidence.get(cold, {}).get("outcome") or cold_st
+        tally[outcome] = tally.get(outcome, 0) + 1
+        for name in (cold, warm):
+            if name and evidence.get(name, {}).get("outcome") == "confidently_wrong":
+                print(f"CONFIDENTLY_WRONG {name}")
+    warm_pass = sum(1 for _, w in pairs.values() if w and history.get(w, {}).get("status") == "PASS")
+    print(f"TALLY sites={len(pairs)} cold outcomes={dict(sorted(tally.items()))} warm passes={warm_pass}")
+    if history.get(bench_contracts.RATCHET, {}).get("status") != "PASS":
+        problems.append(f"{bench_contracts.RATCHET}: {history.get(bench_contracts.RATCHET, {}).get('status', 'never ran')}")
+    return problems
+
+
 def agentic(bench: Path) -> list[str]:
     _, evidence, cfg = load(bench)
     problems = []
@@ -94,13 +122,13 @@ def agentic(bench: Path) -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bench-dir", required=True)
-    ap.add_argument("layer", choices=("execution", "agentic"))
+    ap.add_argument("layer", choices=("execution", "agentic", "complete"))
     args = ap.parse_args()
     bench = Path(args.bench_dir).expanduser().resolve()
     if not (bench / ".contract-runs" / "check-results.json").is_file():
         print(f"NOT VERIFIED {args.layer}: no contract run recorded in {bench}")
         return 1
-    problems = execution(bench) if args.layer == "execution" else agentic(bench)
+    problems = {"execution": execution, "agentic": agentic, "complete": complete}[args.layer](bench)
     for p in problems:
         print(f"BROKEN {p}")
     if problems:

@@ -1,0 +1,29 @@
+{
+  "claim": "In the full run warm never ran before its cold passed, every passing warm beat its cold's time, and every record is contract-graph's own",
+  "test": [
+    "python3",
+    ".contracts/verify_bench_slice.py",
+    "--bench-dir",
+    "/Users/lewistham/.unbrowse-bench/native-1k",
+    "execution"
+  ],
+  "requires": [
+    "top1k-full-complete"
+  ],
+  "uses_evidence_from": [
+    "top1k-full-complete"
+  ],
+  "inputs": [
+    ".contracts/verify_bench_slice.py"
+  ],
+  "role": "behavioral",
+  "against": "14ffd14b",
+  "verifier_inputs": [
+    ".contracts/verify_bench_slice.py"
+  ],
+  "qualified": {
+    "at": "2026-11-28T18:52:42.490001+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
