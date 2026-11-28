@@ -38,71 +38,65 @@ pub(super) fn compact(v: &Value) -> Value {
     }
 }
 
-/// Like [`compact`], while rewriting `named` field paths across any single-key object wrappers that compaction strips,
-/// dropping requested paths that did not start under the stripped wrapper so another page's paths never collide here.
+/// Like [`compact`], with the fields `named` (paths from `v`'s top) as they read in what it makes: across every
+/// single-key wrapper compaction strips, in an object or in a list's records, the paths read on from inside it; one
+/// that named a part compaction dropped, or another page's shape, names nothing here, so it never collides with
+/// this page's own. Read through [`crate::run::Named`], as the cut reads them.
 fn compact_with_named(v: &Value, named: &[String]) -> (Value, Vec<String>) {
-    if named.is_empty() {
-        return (compact(v), Vec::new());
+    let (v, kept) = compact_named(v, &crate::run::Named::of(named));
+    (v, kept.paths())
+}
+
+fn compact_named(v: &Value, named: &crate::run::Named) -> (Value, crate::run::Named) {
+    use crate::run::Named;
+    if !named.any() {
+        return (compact(v), Named::default());
+    }
+    // Named whole, so is all of what it compacts to.
+    if named.is_whole() {
+        return (compact(v), named.clone());
     }
     match v {
         Value::Object(o) => {
             let mut out = serde_json::Map::new();
-            let mut child_named: std::collections::BTreeSet<String> = named.iter().cloned().collect();
+            let mut kept = Named::default();
             for (k, x) in o {
-                let sub: Vec<String> = named.iter().filter_map(|n| under(n, k).map(String::from)).collect();
-                let (cx, sub_out) = compact_with_named(x, &sub);
+                let (cx, sub) = compact_named(x, &named.member(k));
                 if cx.is_null() || cx.as_object().is_some_and(|m| m.is_empty()) || cx.as_array().is_some_and(|a| a.is_empty()) {
                     continue;
                 }
-                if !sub.is_empty() {
-                    child_named.retain(|n| under(n, k).is_none());
-                    for s in sub_out {
-                        child_named.insert(format!("{k}.{s}"));
-                    }
-                }
+                kept = kept.and(Named::under(k, sub));
                 out.insert(k.clone(), cx);
             }
-            let mut cur_named: Vec<String> = child_named.into_iter().collect();
+            // A wrapper of one key is its inside, and what was named in it reads from there.
             while out.len() == 1 {
                 let (k, x) = out.iter().next().map(|(k, x)| (k.clone(), x.clone())).expect("one key");
                 match x {
                     Value::Object(inner) if inner.len() == 1 && inner.values().all(Value::is_object) => {
-                        // A field naming the stripped object itself names what it held alone, its one member.
-                        let only = inner.keys().next().cloned().expect("one key");
-                        cur_named = cur_named.iter().filter_map(|n| if names(n, &k) { Some(only.clone()) } else { under(n, &k).map(String::from) }).collect();
-                        cur_named.sort();
-                        cur_named.dedup();
+                        kept = kept.member(&k);
                         out = inner;
                     }
-                    _ => {
-                        let mut one = serde_json::Map::new();
-                        one.insert(k, x);
-                        out = one;
-                        break;
-                    }
+                    _ => break,
                 }
             }
-            if out.is_empty() { (Value::Null, Vec::new()) } else { (Value::Object(out), cur_named) }
+            if out.is_empty() { (Value::Null, Named::default()) } else { (Value::Object(out), kept) }
         }
         Value::Array(a) => {
-            let a: Vec<Value> = a.iter().map(compact).filter(|x| !x.is_null()).collect();
-            if a.is_empty() { (Value::Null, Vec::new()) } else { (Value::Array(a), named.to_vec()) }
+            let items = named.items();
+            let mut kept = Named::default();
+            let a: Vec<Value> = a
+                .iter()
+                .filter_map(|x| {
+                    let (cx, sub) = compact_named(x, &items);
+                    kept = std::mem::take(&mut kept).and(sub);
+                    (!cx.is_null()).then_some(cx)
+                })
+                .collect();
+            if a.is_empty() { (Value::Null, Named::default()) } else { (Value::Array(a), Named::of_items(kept)) }
         }
-        _ => (v.clone(), named.to_vec()),
+        // A value names nothing under it: only itself, whole, which is said above.
+        _ => (v.clone(), Named::default()),
     }
-}
-
-/// Whether the field path `n` names the member `key` itself, spelt as the answer does or as fields name it.
-fn names(n: &str, key: &str) -> bool {
-    n == key || n == unbrowse_learn::fields::field_key(key)
-}
-
-/// What of the field path `n` lies under the member `key`: the rest after `key.`, whether `n` spells the key as the
-/// answer does or as fields name it (`fields::field_key`, a cache key's arguments dropped: `search()`).
-fn under<'a>(n: &'a str, key: &str) -> Option<&'a str> {
-    let as_field = unbrowse_learn::fields::field_key(key);
-    let rest = [key, as_field.as_str()].into_iter().find_map(|k| n.strip_prefix(k).and_then(|rest| rest.strip_prefix('.')));
-    rest
 }
 
 /// Whether an answer holds a list of named records near its top (`learn::holds_records`).
@@ -723,8 +717,18 @@ mod fit_tests {
         assert_eq!(mapped, ["response.results[].name"]);
     }
 
-    /// A field that names the very object compaction strips names what is left in its place: the member that object
-    /// held alone, so the stripped wrapper's requested contents keep their priority.
+    /// A name through a list's records is remapped across the wrapper compaction strips inside each record, as one
+    /// outside a list is; another page's path that now reads as this page's own names nothing here.
+    #[test]
+    fn batch_compaction_remaps_fields_named_inside_a_lists_records() {
+        let raw = json!({ "items": [{ "wrapper": { "response": { "results": [{"name": "Lamp 1"}], "navigation": [{"label": "Home"}] } } }], "total": 1 });
+        let (compacted, mapped) = compact_with_named(&raw, &["items[].wrapper.response.results[].name".into(), "items[].response.navigation".into()]);
+        assert!(compacted["items"][0]["response"]["results"].is_array(), "the wrapper in each record is compacted away: {compacted}");
+        assert_eq!(mapped, ["items[].response.results[].name"]);
+    }
+
+    /// A field that names the very object compaction strips names what is left in its place: all the object held,
+    /// now its parent's whole inside, so the stripped wrapper's requested contents keep their priority.
     #[test]
     fn batch_compaction_remaps_a_field_naming_the_stripped_object_itself() {
         let raw = json!({
@@ -733,11 +737,11 @@ mod fit_tests {
         });
         let (compacted, mapped) = compact_with_named(&raw, &["payload.wrapper".into(), "sidebar".into()]);
         assert!(compacted["payload"]["response"]["results"].is_array(), "the wrapper is compacted away: {compacted}");
-        assert_eq!(mapped, ["payload.response", "sidebar"]);
+        assert_eq!(mapped, ["payload", "sidebar"], "payload holds only what the wrapper held");
         // Named as fields name a cache key, at the top of the answer.
         let raw = json!({ r#"search({"q":"lamp"})"#: { "response": { "results": [{"name": "Lamp 1"}], "navigation": [{"label": "Home"}] } } });
         let (_, mapped) = compact_with_named(&raw, &["search()".into()]);
-        assert_eq!(mapped, ["response"]);
+        assert_eq!(mapped, [""], "the whole compacted answer is what the cache key held");
     }
 
     /// A page of `records` records of about `each` bytes, answered by a route.
