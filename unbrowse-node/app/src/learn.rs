@@ -3295,10 +3295,6 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     for (step, header, class) in unbrowse_learn::graph::kept_though_made_per_call(&route.graph, walked) {
         eprintln!("   [route] keeps a value its page made anew on every call: step {} sends {header} as {class}", step + 1);
     }
-    // What nothing on the route makes again from inputs (`route.value-dag`): said once, for the x-ray (`opaque-leaf`).
-    for (step, place, why) in unbrowse_learn::graph::opaque_leaves(&route.graph, walked) {
-        eprintln!("   [route] a value no node sources: step {} {place}: {why}", step + 1);
-    }
     Ok(route)
 }
 
@@ -9638,7 +9634,7 @@ mod tests {
         assert!(why.contains("/index.html") && why.contains("nothing for that value"), "{why}");
         assert!(matches!(page_unreached(&turned, url), Some(Unlearned::Elsewhere(_))));
         store::scratch_home("turned-away");
-        let learned = corpus::read(url, "search stays", turned, &[], None, None);
+        let learned = corpus::read(url, "search stays", turned, &[], None);
         assert!(learned.call.is_empty() && learned.none.as_deref().is_some_and(|w| w.contains("nothing for that value")), "no route from the page it was sent to: {learned:?}");
         // The page moved and kept the value: the page.
         let kept = Trace { exchanges: vec![main_page(301, "https://stay.example/results?city=lisbon", ""), main_page(200, "https://stay.example/stays/lisbon", "<html><body>Stays</body></html>")], inputs: vec![] };
@@ -11048,7 +11044,7 @@ mod tests {
             }
             let call = format!("https://lib.example/services/search/page?user_query={q}&hits_per_page=50&client_url=https%3A%2F%2Flib.example%2Fsearch%3Fquery%3D{q}");
             let trace = Trace { exchanges: vec![walked("GET", &page, shell, true), walked("GET", &call, &answer.to_string(), false)], inputs: walk_inputs(&page, &[], &[]) };
-            corpus::read(&page, goal, trace, &[], None, None)
+            corpus::read(&page, goal, trace, &[], None)
         };
         let none = search("qzxvkjw", serde_json::Value::Null);
         assert!(none.call.is_empty() && none.none.as_deref().is_some_and(|w| w.contains("lists nothing")), "the envelope alone: {none:?}");
@@ -11066,7 +11062,7 @@ mod tests {
                 n = if found.contains("card") { 3 } else { 0 }
             );
             let trace = Trace { exchanges: vec![walked("GET", &page, &body, true)], inputs: walk_inputs(&page, &[], &[]) };
-            corpus::read(&page, goal, trace, &[], None, None)
+            corpus::read(&page, goal, trace, &[], None)
         };
         let none = rendered("qzxvkjw", "<div><p>There was nothing for 'qzxvkjw'</p></div>");
         assert!(none.call.is_empty() && none.none.as_deref().is_some_and(|w| w.contains("lists nothing")), "the page's frame alone: {none:?}");
