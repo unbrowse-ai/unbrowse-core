@@ -447,9 +447,18 @@ jobs:
       - name: Test the live view, in a real browser
         run: cargo test --locked -p unbrowse-node-app --bin unbrowse-node -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site
       # Agents as an OS user of their own, for real: the user is made, reads none of the owner's secrets, runs a
-      # program with its own token, and is removed (scripts/agent-user-e2e.sh).
+      # program with its own token, and is removed (scripts/agent-user-e2e.sh). It needs passwordless sudo, which a
+      # throwaway hosted Mac has and the owner's own Mac (Gitea's runner while GitHub refuses this repository's runs)
+      # does not: there it is not run, said as a warning and in the summary (Lewis, 29 Nov 2026: "Skip it there,
+      # loudly"). Builds on Linux runs the Linux version either way (test_agent_user_step.py).
       - name: Agents' OS user, end to end
-        run: cargo build --locked -p unbrowse-node-app --bins && sh scripts/agent-user-e2e.sh target/debug/unbrowse-node
+        run: |
+          if ! sudo -n true 2> /dev/null; then
+            echo "::warning::The agents' OS user test (scripts/agent-user-e2e.sh) was NOT RUN: this Mac's sudo asks for a password, and the test makes a real user, so it runs only on a throwaway machine. Builds on Linux ran the Linux version."
+            echo "- Agents' OS user (macOS): NOT RUN, no passwordless sudo on this runner (the owner's own Mac)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cargo build --locked -p unbrowse-node-app --bins && sh scripts/agent-user-e2e.sh target/debug/unbrowse-node
       # `unb connect` on a machine the hosted Unbrowse set up, for real: a fresh node leaves the v1 key's
       # ~/.unbrowse/config.json byte-identical, and connect shows, checks against the node, replaces and undoes, with no
       # token on a command line (scripts/connect-e2e.sh).
