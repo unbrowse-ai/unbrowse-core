@@ -123,7 +123,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         if !browsed {
             n += 1;
         }
-        if n > 1 && !browsed && (route.write || !unbrowse_learn::goal::only_reads(&goal)) {
+        // Every saved read is tried in turn until one answers: a read changes nothing, so a route that lacked a value or
+        // whose answer was not taken never stops the next. Only a write, which may have landed, is tried first or not
+        // at all; and a goal that reads in no words of its own is read only by routes found by its page.
+        if n > 1 && !browsed && (route.write || !reads_by_its_calls(&route) || !(unbrowse_learn::goal::only_reads(&goal) || reworded)) {
             continue;
         }
         // A route that needs a value this ask doesn't give can't be called for it. With a page to go to, the page is what
@@ -908,9 +911,9 @@ fn unanswered_from(r: &Value, route: &store::Route, ask: &Asked, whole: Option<&
         let (read, drawn) = unbrowse_learn::fields::with_markup_read_at(target.clone(), &base);
         !drawn.is_empty() && holds_goal(&read, ask.goal)
     });
-    // A route found by its page, not its words, answers only when its answer holds what this goal asks for, and holds
-    // as a field of its own a word the two goals share: the word it was found by.
-    if ok && ask.reworded && (!holds() || !carries_a_shared_field(data, route, ask) || (ask.sibling && !learn::data_names(data, ask.subject))) {
+    // A route found by its page, not its words, answers only when its answer holds what this goal asks for: each field
+    // the goal asks, read as the reply reads it, and the thing it names.
+    if ok && ask.reworded && (!holds() || !holds_what_it_asks(data, route, ask, whole) || (ask.sibling && !learn::data_names(data, ask.subject))) {
         return Some(json!(LACKS_THE_GOAL));
     }
     // A page for one thing answered with a list of others (a ranking that holds this coin on one page and not on the
@@ -962,19 +965,36 @@ fn unanswered_from(r: &Value, route: &store::Route, ask: &Asked, whole: Option<&
     (!ok && page).then(|| r["error"].clone())
 }
 
-/// Whether an answer of a route found by its page (`page_routes`, `sibling_routes`) carries, under a key of its own,
-/// one of the fields its goal and the asked goal share (`asked_of`). A field without a look of its own (a rating, a
-/// cast) is shown by its key alone, so `holds_goal` can't tell it is missing: "Godfather rating" answered by a route
-/// for "get the Godfather cast" would pass with the film's name and cast. A route found by its document, sharing no
-/// word, and a page read whole, whose text has no keys, are held by `holds_goal` alone.
-fn carries_a_shared_field(data: &Value, route: &store::Route, ask: &Asked) -> bool {
-    let asked = asked_of(ask.goal, ask.url);
-    let theirs = unbrowse_learn::goal::words(&route.what);
-    let shared: Vec<unbrowse_learn::goal::Field> = unbrowse_learn::goal::fields(ask.goal).into_iter().filter(|f| asked.contains(&f.word) && theirs.contains(&f.word)).collect();
+/// Whether the answer of a route found by its page (`page_routes`, `sibling_routes`) holds what the asked goal asks
+/// (`Phrases`): every field it asks (the head of each of its field phrases), read the way the reply reads the answer (its
+/// keys and the shapes of its values, the links its markup carries, the links the page rendered, a page's text), and
+/// the thing it names after "of", said by the answer. A field without a look of its own (a rating, a status) is shown by
+/// a key alone, so `holds_goal` can't tell it is missing: "current rating" answered with `currentPrice` holds no rating.
+fn holds_what_it_asks(data: &Value, route: &store::Route, ask: &Asked, whole: Option<&crate::run::WholeAnswer>) -> bool {
+    use unbrowse_learn::goal;
+    let said = Phrases::of(ask.goal);
+    let named = |w: &String| w.chars().count() < 3 || !w.chars().any(char::is_alphabetic) || learn::data_names(data, std::slice::from_ref(w));
+    if !said.things.iter().flatten().all(named) {
+        return false;
+    }
+    let fields = goal::fields(ask.goal);
+    let heads: Vec<goal::Field> = said.heads().iter().filter_map(|h| fields.iter().find(|f| &f.word == h).cloned()).collect();
     let page = data.get("text").is_some() && data.get("title").is_some();
-    let target = if page { data.get("state").filter(|s| !s.is_null()) } else { Some(data) };
-    let Some(target) = target.filter(|_| !shared.is_empty()) else { return true };
-    !unbrowse_learn::goal::holding_for_goal(target, &shared, &[], ask.goal).covered.is_empty()
+    let target = if route.heard.document_records {
+        route.heard.records_at.as_deref().and_then(|place| learn::confirm::stable_list_at(data, place)).unwrap_or(data)
+    } else {
+        data
+    };
+    let marked = url::Url::parse(&route.root).ok().map(|base| unbrowse_learn::fields::with_markup_read_at(target.clone(), &base).0);
+    let links = whole.and_then(|answer| answer.rendered_links.as_ref()).and_then(Value::as_array);
+    heads.iter().all(|head| {
+        let one = std::slice::from_ref(head);
+        let holds = |v: &Value| !goal::holding_for_goal(v, one, &[], ask.goal).covered.is_empty();
+        holds(target)
+            || marked.as_ref().is_some_and(holds)
+            || links.and_then(|links| goal::holding_with_rendered_links(target, links, one, &[], ask.goal)).is_some_and(|h| !h.holding.covered.is_empty())
+            || (page && (!goal::page_holding(target, one, &[]).covered.is_empty() || learn::data_names(&target["text"], std::slice::from_ref(&head.word))))
+    })
 }
 
 /// `said`, with what a route called before it said when its call failed (`refused`) said after it.
@@ -1334,12 +1354,11 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
         return Vec::new();
     }
     let explicit_read = goal::only_reads(goal);
-    let asked = asked_of(goal, url);
     let page = url::Url::parse(url).ok();
     let mut found: Vec<_> = routes
         .iter()
-        .filter(|r| !r.write && r.fetched.is_none() && !r.judged.named && fits(r, url))
-        .filter(|r| release || explicit_read || reads_in_its_words(goal, &r.what, url))
+        .filter(|r| !r.write && reads_by_its_calls(r) && r.fetched.is_none() && !r.judged.named && fits(r, url))
+        .filter(|r| release || explicit_read || says_what_it_reads(goal, &r.what))
         .filter(|r| !release || page.as_ref().is_some_and(|page| url::Url::parse(&r.root).is_ok_and(|root| &root == page)))
         .filter_map(|r| {
             let step = r.graph.steps.last();
@@ -1347,7 +1366,7 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
             if release && step.is_some_and(|step| step.reads_page) && !document {
                 return None;
             }
-            let shared = if !release || explicit_read { goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count() } else { 0 };
+            let shared = if !release || explicit_read { shared_fields(goal, &r.what, url) } else { 0 };
             (document || shared > 0).then_some(((document, shared), r))
         })
         .collect();
@@ -1379,43 +1398,104 @@ fn release_read(goal: &str) -> bool {
 }
 
 /// The words of `goal` that ask for a field, without the site's own name: every goal on a site may name it ("search
-/// Target products", "read redsky aggregations on target.com"), so it says nothing of what either asks for. Nor the
-/// thing the page is about (`learn::subject_of`): every goal of the Godfather's page names the Godfather, so "Godfather
-/// rating" and "get the Godfather cast" share which film, not what either asks of it.
+/// Target products", "read redsky aggregations on target.com"), so it says nothing of what either asks for.
 fn asked_of(goal: &str, url: &str) -> std::collections::BTreeSet<String> {
     let site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of)).unwrap_or_default();
     let name = site.split('.').next().unwrap_or_default().to_lowercase();
-    let thing = learn::subject_of(url, goal);
-    unbrowse_learn::goal::fields(goal).into_iter().map(|f| f.word).filter(|w| (name.is_empty() || *w != name) && !thing.contains(w)).collect()
+    unbrowse_learn::goal::fields(goal).into_iter().map(|f| f.word).filter(|w| name.is_empty() || *w != name).collect()
 }
 
-/// Whether `goal`, though it names no read verb, reads what a route was learned for (`route_what`) in other words: a
-/// goal says its command first, so it opens with a word the route's own goal says ("current share price of NVDA" of a
-/// route for "current share price of AAPL", "IMDb rating of The Godfather" of one for the Shawshank's), and that word
-/// is not followed by a thing it acts on. A goal that opens with a word the route never says ("refund the booking
-/// amount" of a route for "get the booking amount") asks for something the route doesn't do, a change the engine may
-/// have no word for (`goal::asks_a_change`), and is never read by it. Nor is a word followed by its object, whatever
-/// the route's goal says: an article or a pronoun ("refund the fee", "cancel my order"), an id ("refund 1042"), or the
-/// page's own thing, a piece of its address (`/bookings/1042`: "refund booking 1042"). Followed by what is read of
-/// the thing ("refund status", "the refund amount"), the word names it, and the goal reads.
-fn reads_in_its_words(goal: &str, route_what: &str, url: &str) -> bool {
-    const OPENS: [&str; 4] = ["please", "the", "a", "an"];
-    const OBJECTS: [&str; 22] = [
-        "the", "a", "an", "my", "your", "our", "their", "his", "her", "its", "this", "that", "these", "those", "all", "every", "each", "some", "me", "us",
-        "them", "it",
-    ];
-    let mut words = goal.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).filter(|w| !w.is_empty()).skip_while(|w| OPENS.contains(&w.as_str()));
-    let (Some(first), second) = (words.next(), words.next()) else { return false };
-    let address: Vec<String> = url::Url::parse(url)
-        .ok()
-        .map(|u| {
-            let pieces = u.path_segments().into_iter().flatten().map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned());
-            pieces.chain(u.query_pairs().map(|(_, v)| v.into_owned())).flat_map(|p| p.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>()).collect()
-        })
-        .unwrap_or_default();
-    let the_thing = |w: &str| address.iter().any(|p| p == w || p.strip_suffix('s') == Some(w) || w.strip_suffix('s') == Some(p.as_str()));
-    let acted_on = |w: &str| OBJECTS.contains(&w) || w.chars().any(|c| c.is_ascii_digit()) || the_thing(w);
-    unbrowse_learn::goal::words(route_what).contains(&first) && !second.is_some_and(|w| acted_on(&w))
+/// Whether every call a route makes only reads, by its recorded request (`ledger::writes`: GET and HEAD, and the POSTs
+/// a site uses only to ask), whatever its label or the goal it was learned for. A route that sends a write on its way
+/// to a read (a step that posts before the GET that answers) changes the site, and is never a read worded another way.
+pub(super) fn reads_by_its_calls(route: &store::Route) -> bool {
+    !route.judged.writes && !route.graph.steps.iter().any(unbrowse_learn::ledger::writes)
+}
+
+/// A goal read as phrases: its field phrases (what it asks, `fields`), each a run of words up to "and", a comma or a
+/// preposition, its articles left out; and its thing phrases, what follows "of" or "for" (the thing it asks about: "of
+/// NVDA", "of The Godfather"). Read from the part of the goal `goal::fields` reads (after `return`, `with` or a colon).
+/// A phrase's last word is its head, the field it asks; the words before it say which ("current share price" asks a
+/// price). The page's own thing is never a head: it is named after "of" or before the head ("Godfather rating").
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Phrases {
+    pub(super) fields: Vec<Vec<String>>,
+    pub(super) things: Vec<Vec<String>>,
+}
+
+impl Phrases {
+    pub(super) fn of(goal: &str) -> Phrases {
+        const ARTICLES: [&str; 3] = ["the", "a", "an"];
+        const THING: [&str; 2] = ["of", "for"];
+        const BEYOND: [&str; 18] = ["in", "on", "at", "from", "to", "by", "about", "per", "near", "under", "over", "since", "until", "into", "onto", "via", "vs", "versus"];
+        let low = goal.to_lowercase();
+        let tail = [" return ", " returning ", " with ", ": "].iter().filter_map(|m| low.rfind(m).map(|at| at + m.len())).max().map(|at| &low[at..]).unwrap_or(&low);
+        let mut said = Phrases::default();
+        // Where the words now go: a field phrase, a thing phrase, or nowhere (after a preposition that says neither).
+        #[derive(PartialEq)]
+        enum At { Field, Thing, Beyond }
+        let mut at = At::Field;
+        let mut phrase: Vec<String> = Vec::new();
+        let end = |phrase: &mut Vec<String>, at: &At, said: &mut Phrases| {
+            if !phrase.is_empty() {
+                match at {
+                    At::Field => said.fields.push(std::mem::take(phrase)),
+                    At::Thing => said.things.push(std::mem::take(phrase)),
+                    At::Beyond => phrase.clear(),
+                }
+            }
+        };
+        for token in tail.replace([',', ';'], " , ").split_whitespace() {
+            if token == "," || token == "and" || token == "or" || token == "&" {
+                end(&mut phrase, &at, &mut said);
+                // A list after "of" goes on naming things ("of bitcoin and ether"); one after anything else asks fields.
+                if at != At::Thing {
+                    at = At::Field;
+                }
+                continue;
+            }
+            if THING.contains(&token) || BEYOND.contains(&token) {
+                end(&mut phrase, &at, &mut said);
+                at = if THING.contains(&token) { At::Thing } else { At::Beyond };
+                continue;
+            }
+            phrase.extend(token.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !ARTICLES.contains(w)).map(String::from));
+        }
+        end(&mut phrase, &at, &mut said);
+        // Please, and a verb that only asks to see ("get", "show"), open the goal; they ask no field.
+        if let Some(first) = said.fields.first_mut() {
+            let opens = first.iter().take_while(|w| *w == "please" || unbrowse_learn::goal::only_reads(w)).count();
+            first.drain(..opens.min(first.len().saturating_sub(1)));
+        }
+        said
+    }
+
+    /// The fields the goal asks: each field phrase's last word that `goal::fields` counts as a field.
+    pub(super) fn heads(&self) -> Vec<String> {
+        self.fields.iter().filter_map(|p| p.last().cloned()).filter(|w| w.chars().count() >= 3).collect()
+    }
+}
+
+/// How many fields `goal` and what a route was learned for (`route_what`) both ask (`Phrases::heads`), the site's own name
+/// aside: "get current price" and "read honey price" both ask a price, though `/products/honey-price` names it too;
+/// "current rating" and "get current price" ask different fields, though both say "current".
+fn shared_fields(goal: &str, route_what: &str, url: &str) -> usize {
+    let asked = asked_of(goal, url);
+    let theirs = Phrases::of(route_what).heads();
+    let mut mine = Phrases::of(goal).heads();
+    mine.dedup();
+    mine.iter().filter(|h| asked.contains(*h) && theirs.contains(*h)).count()
+}
+
+/// Whether `goal`, naming no read verb, says only what a read route's own goal says: each of its field phrases is one of
+/// the route's, word for word ("current share price of NVDA" of the route for "current share price of AAPL", "lamp price
+/// and color" of one for "get the lamp price and color and availability"), with at least two words in them. The thing
+/// it names after "of" may differ (the answer must name it, `holds_what_it_asks`). Read from the route: a goal reads
+/// with a read route only by saying the route's own phrases, so a command, whatever its word ("refund booking 1042",
+/// "refund gift-card"), is never read by one, and no list of the words that change things decides it.
+pub(super) fn says_what_it_reads(goal: &str, route_what: &str) -> bool {
+    let (mine, theirs) = (Phrases::of(goal), Phrases::of(route_what));
+    !mine.fields.is_empty() && mine.fields.iter().map(Vec::len).sum::<usize>() >= 2 && mine.fields.iter().all(|p| theirs.fields.contains(p))
 }
 
 /// Routes learned on another page of the collection `url` is in (the same address but its last piece), taking no
@@ -1428,15 +1508,14 @@ pub(super) fn sibling_routes<'a>(routes: &'a [store::Route], goal: &str, url: &s
         (!last.is_empty() && !head.is_empty()).then(|| (u.host_str().unwrap_or_default().to_string(), head.to_string()))
     };
     let Some(mine) = parent(&u) else { return Vec::new() };
-    let asked = asked_of(goal, url);
     routes
         .iter()
-        .filter(|r| !r.write && r.fetched.is_none() && !r.judged.named && r.inputs.is_empty())
+        .filter(|r| !r.write && reads_by_its_calls(r) && r.fetched.is_none() && !r.judged.named && r.inputs.is_empty())
         // A route that is its page (the page read whole) is that page's thing, whatever else its text mentions.
         .filter(|r| r.graph.steps.last().and_then(|s| url::Url::parse(&s.url.replace('{', "%7B").replace('}', "%7D")).ok()).is_none_or(|t| t.path().trim_end_matches('/') != url::Url::parse(&r.root).map(|u| u.path().trim_end_matches('/').to_string()).unwrap_or_default()))
         .filter(|r| url::Url::parse(&r.root).ok().as_ref().and_then(parent).as_ref() == Some(&mine))
-        .filter(|r| unbrowse_learn::goal::fields(&r.what).into_iter().any(|f| asked.contains(&f.word)))
-        .filter(|r| unbrowse_learn::goal::only_reads(goal) || reads_in_its_words(goal, &r.what, url))
+        .filter(|r| shared_fields(goal, &r.what, url) > 0)
+        .filter(|r| unbrowse_learn::goal::only_reads(goal) || says_what_it_reads(goal, &r.what))
         .collect()
 }
 
