@@ -170,8 +170,9 @@ impl Truncated {
 pub(crate) fn held_to_ceiling(reply: &mut serde_json::Value, named: &[String], pages: &[Vec<String>]) {
     // Room for what a cut adds to the reply (its `truncated`, the note) beside what is over.
     const SAYING: usize = 2048;
-    let named = named_fields(named);
-    let pages: Vec<Vec<&str>> = pages.iter().map(|p| named_fields(p)).collect();
+    let named = Named::of(named);
+    let pages: Vec<Named> = pages.iter().map(|p| Named::of(p)).collect();
+    let none = Named::default();
     let mut answers = false;
     for _ in 0..8 {
         let over = size(reply).saturating_sub(REPLY_BUDGET);
@@ -194,8 +195,8 @@ pub(crate) fn held_to_ceiling(reply: &mut serde_json::Value, named: &[String], p
                 "/result" => "result.truncated",
                 _ => "truncated",
             };
-            let these: &[&str] = match p.strip_prefix("/pages/").and_then(|i| i.parse::<usize>().ok()) {
-                Some(i) => pages.get(i).map_or(&[], Vec::as_slice),
+            let these: &Named = match p.strip_prefix("/pages/").and_then(|i| i.parse::<usize>().ok()) {
+                Some(i) => pages.get(i).unwrap_or(&none),
                 None => &named,
             };
             let this = reply.pointer_mut(p).is_some_and(|answer| cut_again(answer, s.saturating_sub(share), from, these));
@@ -237,17 +238,11 @@ fn texts_to_ceiling(reply: &mut serde_json::Value, saying: usize) {
     let mut more = 0usize;
     while size(reply) > REPLY_BUDGET && cuts.len() + more < MOST_CUTS {
         let over = size(reply) - REPLY_BUDGET;
-        // What says the cuts is no text to cut: it is out of the reply while the longest is found.
-        let said = reply.as_object_mut().and_then(|o| o.remove("texts_cut"));
+        // What says the cuts is no text to cut.
         let mut longest = (String::new(), 0usize);
-        longest_text(reply, String::new(), &mut longest);
+        longest_text(reply, String::new(), "/texts_cut", &mut longest);
         let (at, chars) = longest;
-        let Some(serde_json::Value::String(s)) = reply.pointer_mut(&at).filter(|_| chars > 0) else {
-            if let (Some(said), Some(o)) = (said, reply.as_object_mut()) {
-                o.insert("texts_cut".into(), said);
-            }
-            break;
-        };
+        let Some(serde_json::Value::String(s)) = reply.pointer_mut(&at).filter(|_| chars > 0) else { break };
         // A text's escaped size is at least its characters, so this many fewer characters is at least `over` fewer bytes.
         let end = s.char_indices().nth(chars.saturating_sub(over + saying)).map_or(s.len(), |(i, _)| i);
         let end = s[..end].rfind('\n').filter(|&nl| end - nl < 2048).unwrap_or(end);
@@ -268,8 +263,8 @@ fn texts_to_ceiling(reply: &mut serde_json::Value, saying: usize) {
     }
 }
 
-/// The JSON pointer and length in characters of the longest text in `v`.
-fn longest_text(v: &serde_json::Value, at: String, best: &mut (String, usize)) {
+/// The JSON pointer and length in characters of the longest text in `v`, but under the pointer `skip`.
+fn longest_text(v: &serde_json::Value, at: String, skip: &str, best: &mut (String, usize)) {
     match v {
         serde_json::Value::String(s) => {
             let n = s.chars().count();
@@ -279,12 +274,15 @@ fn longest_text(v: &serde_json::Value, at: String, best: &mut (String, usize)) {
         }
         serde_json::Value::Object(o) => {
             for (k, x) in o {
-                longest_text(x, format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")), best);
+                let at = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
+                if at != skip {
+                    longest_text(x, at, skip, best);
+                }
             }
         }
         serde_json::Value::Array(a) => {
             for (i, x) in a.iter().enumerate() {
-                longest_text(x, format!("{at}/{i}"), best);
+                longest_text(x, format!("{at}/{i}"), skip, best);
             }
         }
         _ => {}
@@ -320,11 +318,11 @@ fn said_cut(answer: &mut serde_json::Value, from: &str) {
 /// `answer`'s data cut again to `budget` (`fit`, whole records from the front), its `truncated` saying the cuts of
 /// both times against the answer as it was whole: what each list held, the answer's whole size, its file; an answer
 /// that answered says `answered_cut`, read by `from`. False when nothing could be cut.
-fn cut_again(answer: &mut serde_json::Value, budget: usize, from: &str, named: &[&str]) -> bool {
+fn cut_again(answer: &mut serde_json::Value, budget: usize, from: &str, named: &Named) -> bool {
     let data = answer["data"].take();
     let before = size(&data);
     let mut cuts = Vec::new();
-    let kept = fit(data.clone(), budget, "", "", named, &mut cuts);
+    let kept = fit(data.clone(), budget, named, &mut cuts);
     if size(&kept) >= before || cuts.is_empty() {
         answer["data"] = data;
         return false;
@@ -1899,13 +1897,9 @@ pub(crate) fn fit_reply(v: serde_json::Value, budget: usize, named: &[String]) -
         return (v, None);
     }
     let mut cuts = Vec::new();
-    let kept = fit(v.clone(), budget, "", "", &named_fields(named), &mut cuts);
+    let kept = fit(v.clone(), budget, &Named::of(named), &mut cuts);
     cuts.truncate(20);
     (kept.clone(), Some((size(&kept), total, cuts, v)))
-}
-
-fn named_fields(fields: &[String]) -> Vec<&str> {
-    fields.iter().map(String::as_str).filter(|n| *n != unbrowse_learn::fields::ALL).collect()
 }
 
 /// How many bytes `v` takes written as JSON, the bytes `serde_json` writes, counted as they are written and never
@@ -1941,181 +1935,315 @@ const MANY_MEMBERS: usize = 20;
 /// A text shorter than this is never cut: it is a value, not a body.
 const SHORT_TEXT: usize = 1000;
 
-/// `v` cut to about `budget` bytes: a list keeps its first items that fit, an object gives each member a fair share
-/// (members smaller than their share stay whole, and the rest split what is left), and a long text keeps its start.
-/// Each list or text cut is noted in `cuts` at its JSON pointer. A member at or above a field the caller `named`
-/// (`path`, as fields name it) is given what it needs before the rest share what is left.
-fn fit(v: serde_json::Value, budget: usize, at: &str, path: &str, named: &[&str], cuts: &mut Vec<Cut>) -> serde_json::Value {
-    let whole = size(&v);
-    fit_sized(v, whole, budget, at, path, named, cuts)
+/// The fields a caller named, as seen from one place in an answer: each the rest of a field path from here, an empty
+/// one naming this place whole. One structure, read the same way at every depth and by every reader: an object's
+/// member (`member`: by its key as the answer spells it, as fields name it, `fields::field_key`, or any member through
+/// `{}`), a list's records (`items`: through `[]`, or a path that names no list and reads on into its records), the
+/// cut (`fit`) and a batch's compaction (`api::pages`) alike, so a name keeps the same part wherever either meets it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Named(Vec<String>);
+
+impl Named {
+    /// The fields named by their paths from the answer's top; `*` (every field) names none before another.
+    pub(crate) fn of(paths: &[String]) -> Named {
+        Named(paths.iter().filter(|p| p.as_str() != unbrowse_learn::fields::ALL).cloned().collect()).deduped()
+    }
+
+    fn whole() -> Named {
+        Named(vec![String::new()])
+    }
+
+    fn deduped(mut self) -> Named {
+        self.0.sort();
+        self.0.dedup();
+        self
+    }
+
+    /// Whether anything here or under it is named.
+    pub(crate) fn any(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    /// Whether this place is named whole.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.0.iter().any(String::is_empty)
+    }
+
+    /// The paths, from this place.
+    pub(crate) fn paths(self) -> Vec<String> {
+        self.0
+    }
+
+    /// What is named in the member `key`.
+    pub(crate) fn member(&self, key: &str) -> Named {
+        if self.is_whole() {
+            return Named::whole();
+        }
+        if self.0.is_empty() || key.is_empty() {
+            return Named::default();
+        }
+        let as_field = unbrowse_learn::fields::field_key(key);
+        let mut out = Vec::new();
+        for r in &self.0 {
+            for k in [key, as_field.as_str(), "{}"] {
+                let Some(rest) = r.strip_prefix(k) else { continue };
+                if rest.is_empty() {
+                    out.push(String::new());
+                } else if let Some(rest) = rest.strip_prefix('.') {
+                    out.push(rest.to_string());
+                } else if rest.starts_with('[') {
+                    out.push(rest.to_string());
+                } else {
+                    continue;
+                }
+                break;
+            }
+        }
+        Named(out).deduped()
+    }
+
+    /// What is named in each record of a list here.
+    pub(crate) fn items(&self) -> Named {
+        if self.is_whole() {
+            return Named::whole();
+        }
+        Named(self.0.iter().map(|r| r.strip_prefix("[]").map_or(r.as_str(), |r| r.strip_prefix('.').unwrap_or(r)).to_string()).collect()).deduped()
+    }
+
+    /// `named`, read from inside the member `key`, as it reads from here.
+    pub(crate) fn under(key: &str, named: Named) -> Named {
+        Named(named.0.into_iter().map(|r| if r.is_empty() { key.to_string() } else if r.starts_with('[') { format!("{key}{r}") } else { format!("{key}.{r}") }).collect())
+    }
+
+    /// `named`, read from inside each record of a list here, as it reads from here.
+    pub(crate) fn of_items(named: Named) -> Named {
+        Named(named.0.into_iter().map(|r| if r.is_empty() { "[]".to_string() } else { format!("[].{r}") }).collect())
+    }
+
+    /// Both.
+    pub(crate) fn and(mut self, other: Named) -> Named {
+        self.0.extend(other.0);
+        self.deduped()
+    }
 }
 
-/// [`fit`], with `v`'s size already measured (`whole`): a part's size is measured by its parent to share out the room,
-/// and measuring it again on the way in walked every part of a big answer twice at every level.
-fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: &str, named: &[&str], cuts: &mut Vec<Cut>) -> serde_json::Value {
+/// A part of an answer as measured once, before it is cut: its size as JSON, the least a cut can bring it to (a short
+/// text is never cut, a long one keeps its first `SHORT_TEXT / 5` characters, a list its first record, a wide map its
+/// named members, an object every member), with `kept_least` the least of an object that keeps every member, and its
+/// parts the same, in order. Measured once, an answer is cut in one pass: no part is measured, or cut, twice.
+struct Measured {
+    size: usize,
+    least: usize,
+    kept_least: usize,
+    parts: Vec<Measured>,
+}
+
+/// The JSON size of the text `s`, quotes and escapes counted.
+fn text_bytes(s: &str) -> usize {
+    2 + s.chars().map(json_bytes).sum::<usize>()
+}
+
+// Counts the parts the cut visits, in a test, and stops one that visits more than the test allows.
+#[cfg(test)]
+thread_local! {
+    static VISITS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, usize::MAX)) };
+}
+
+#[cfg(test)]
+fn visited() {
+    VISITS.with(|v| {
+        let (n, most) = v.get();
+        assert!(n < most, "the cut visited more than {most} parts");
+        v.set((n + 1, most));
+    });
+}
+
+#[cfg(not(test))]
+fn visited() {}
+
+/// `v` measured (`Measured`), what `named` names in it read as the cut reads it.
+fn measure(v: &serde_json::Value, named: &Named) -> Measured {
     use serde_json::Value;
-    if whole <= budget {
-        return v;
+    visited();
+    match v {
+        Value::String(s) => {
+            let size = text_bytes(s);
+            let least = if s.chars().count() > SHORT_TEXT { text_bytes(&s.chars().take(SHORT_TEXT / 5).collect::<String>()) } else { size };
+            Measured { size, least, kept_least: least, parts: Vec::new() }
+        }
+        Value::Array(a) => {
+            let items = named.items();
+            let parts: Vec<Measured> = a.iter().map(|x| measure(x, &items)).collect();
+            let size = 2 + parts.iter().map(|p| p.size).sum::<usize>() + parts.len().saturating_sub(1);
+            let least = 2 + parts.first().map_or(0, |p| p.least);
+            Measured { size, least, kept_least: least, parts }
+        }
+        Value::Object(o) => {
+            let mut parts = Vec::with_capacity(o.len());
+            let (mut keys, mut named_least) = (0, 2);
+            for (k, x) in o {
+                let these = named.member(k);
+                let p = measure(x, &these);
+                keys += text_bytes(k) + 1;
+                if these.any() {
+                    named_least += text_bytes(k) + 1 + p.least + 1;
+                }
+                parts.push(p);
+            }
+            let commas = parts.len().saturating_sub(1);
+            let size = 2 + keys + commas + parts.iter().map(|p| p.size).sum::<usize>();
+            let kept_least = 2 + keys + commas + parts.iter().map(|p| p.least).sum::<usize>();
+            let least = if parts.len() > MANY_MEMBERS { named_least.min(kept_least) } else { kept_least };
+            Measured { size, least, kept_least, parts }
+        }
+        other => {
+            let size = size(other);
+            Measured { size, least: size, kept_least: size, parts: Vec::new() }
+        }
     }
+}
+
+/// `room` shared out over `wants` (each part's want beyond its least), max-min fair: the smallest wants are met
+/// whole, and the rest split what is left evenly.
+fn fair_shares(wants: &[usize], room: usize) -> (Vec<usize>, usize) {
+    let mut order: Vec<usize> = (0..wants.len()).collect();
+    order.sort_by_key(|&i| wants[i]);
+    let mut share = vec![0; wants.len()];
+    let mut left = room;
+    for (n, &i) in order.iter().enumerate() {
+        share[i] = wants[i].min(left / (order.len() - n));
+        left -= share[i];
+    }
+    (share, left)
+}
+
+/// `v` cut to about `budget` bytes: a list keeps its first items that fit, an object gives each member a fair share
+/// (members smaller than their share stay whole, and the rest split what is left), and a long text keeps its start.
+/// Each list or text cut is noted in `cuts` at its JSON pointer. A member the caller `named`, or one a named field sits
+/// in, is given what it wants before the rest share what is left.
+///
+/// The cut is one pass over the answer, measured once (`measure`): each part is first given the least it can be cut
+/// to, so no share is ever smaller than what its part can come down to, and what is over that is shared out, the
+/// named parts first. A part is cut once, to its share, and comes out within it; nothing is cut again to see whether
+/// it fits, so the cost is the answer's size, however deep its maps nest. What comes back is within `budget` whenever
+/// `budget` is at least the answer's least, and at its least otherwise.
+fn fit(v: serde_json::Value, budget: usize, named: &Named, cuts: &mut Vec<Cut>) -> serde_json::Value {
+    let measured = measure(&v, named);
+    fit_measured(v, &measured, budget, "", named, cuts).0
+}
+
+/// [`fit`] of a part already measured (`m`), at the JSON pointer `at`: the part cut, and its size.
+fn fit_measured(v: serde_json::Value, m: &Measured, budget: usize, at: &str, named: &Named, cuts: &mut Vec<Cut>) -> (serde_json::Value, usize) {
+    use serde_json::Value;
+    visited();
+    if m.size <= budget {
+        return (v, m.size);
+    }
+    let pointer = |k: &str| format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
     match v {
         Value::Array(a) => {
             let total = a.len();
+            let items = named.items();
             let mut out = Vec::new();
             let mut used = 2;
-            for (i, item) in a.into_iter().enumerate() {
-                let s = size(&item) + 1;
-                if used + s <= budget {
-                    used += s;
+            for (i, (item, mi)) in a.into_iter().zip(&m.parts).enumerate() {
+                let comma = usize::from(!out.is_empty());
+                if used + comma + mi.size <= budget {
+                    used += comma + mi.size;
                     out.push(item);
                     continue;
                 }
                 // The first item alone is over: it is cut down to fit, so the list still shows one. So is a later
-                // one where most of the budget is still unspent: the items before it were small and it is the
-                // bulk (a key, then the data filed under it), and ending the list there would hand back the key and
-                // none of the answer. A list of like records has spent its share by the time one does not fit.
-                if out.is_empty() || budget.saturating_sub(used) * 2 >= budget {
-                    out.push(fit_sized(item, s - 1, budget.saturating_sub(used), &format!("{at}/{i}"), &format!("{path}[]"), named, cuts));
+                // one where most of the budget is still unspent and it can come down to what is left: the items
+                // before it were small and it is the bulk (a key, then the data filed under it), and ending the list
+                // there would hand back the key and none of the answer. A list of like records has spent its share
+                // by the time one does not fit.
+                let room = budget.saturating_sub(used + comma);
+                if out.is_empty() || (room * 2 >= budget && room >= mi.least) {
+                    let (kept, n) = fit_measured(item, mi, room, &format!("{at}/{i}"), &items, cuts);
+                    used += comma + n;
+                    out.push(kept);
                 }
                 break;
             }
             cuts.insert(cuts.iter().position(|c| c.at.starts_with(&format!("{at}/"))).unwrap_or(cuts.len()), Cut { at: at.to_string(), kept: out.len(), total, unit: "items" });
-            Value::Array(out)
+            (Value::Array(out), used)
         }
-        Value::Object(m) => {
-            let members: Vec<(String, Value, usize)> = m.into_iter().map(|(k, v)| { let s = size(&v); (k, v, s) }).collect();
-            let overhead = whole.saturating_sub(members.iter().map(|(_, _, s)| s).sum::<usize>());
-            let mut room = budget.saturating_sub(overhead);
-            let norm_paths: Vec<String> = members.iter().map(|(k, _, _)| {
-                let field = unbrowse_learn::fields::field_key(k);
-                if path.is_empty() { field } else { format!("{path}.{field}") }
-            }).collect();
-            let raw_paths: Vec<String> = members.iter().map(|(k, _, _)| {
-                if path.is_empty() { k.clone() } else { format!("{path}.{k}") }
-            }).collect();
-            // A member the caller named, or one a named field sits in, is kept first: the rest are left what it leaves.
-            // Match both the literal key path (e.g. `search({"q":"lamp"}).results`) and the normalized key path (`search().results`).
-            let is_named = |p: &str| named.iter().any(|n| *n == p || n.starts_with(&format!("{p}.")) || n.starts_with(&format!("{p}[]")));
-            let paths: Vec<String> = (0..members.len()).map(|i| {
-                if is_named(&raw_paths[i]) { raw_paths[i].clone() } else { norm_paths[i].clone() }
-            }).collect();
-            let firsts: Vec<usize> = (0..members.len()).filter(|&i| is_named(&paths[i])).collect();
+        Value::Object(o) => {
+            let members: Vec<(String, Value)> = o.into_iter().collect();
+            let these: Vec<Named> = members.iter().map(|(k, _)| named.member(k)).collect();
+            let firsts: Vec<usize> = (0..members.len()).filter(|&i| these[i].any()).collect();
+            let overhead = m.size - m.parts.iter().map(|p| p.size).sum::<usize>();
+            let room = budget.saturating_sub(overhead);
             // Hundreds of records filed by id (a map, not a list) can't each be cut to a share smaller than one of
             // them: each came back whole and the reply went out at three times its budget. Such a map is a list: it
-            // keeps the members the caller named, then its first others whole while they fit, and says how many.
-            let mut sizes: Vec<usize> = members.iter().map(|(_, _, s)| *s).collect();
+            // keeps the members the caller named, then its first others whole while they fit, and says how many. So
+            // is one whose members can't all come down to fit.
+            let mut sizes: Vec<usize> = m.parts.iter().map(|p| p.size).collect();
             sizes.sort_unstable();
-            if members.len() > MANY_MEMBERS && sizes[sizes.len() / 2] > room / members.len() {
+            if members.len() > MANY_MEMBERS && (sizes[sizes.len() / 2] > room / members.len() || m.kept_least > budget) {
                 let total = members.len();
-                let entry = |k: &str, s: usize| size(&Value::String(k.to_string())) + 1 + s + 1;
-                let mut named_entries = Vec::new();
-                let mut later = Vec::new();
-                for (i, (k, v, s)) in members.into_iter().enumerate() {
-                    if firsts.contains(&i) {
-                        named_entries.push((k, v, s, paths[i].clone()));
-                    } else {
-                        later.push((k, v, s));
-                    }
-                }
-                // Smallest-first max-min fair shares across requested members before considering the rest, so a short
-                // requested field hands its unused room to larger requested fields instead of unrequested `later` entries.
-                named_entries.sort_by_key(|(_, _, s, _)| *s);
-                // The least each named member can be cut to (`fit` to nothing: a short text is never cut, a long one
-                // keeps its start), as an entry of the map: what a member before it leaves it, when it can.
-                let least: Vec<usize> = named_entries
-                    .iter()
-                    .map(|(k, v, s, path)| entry(k, size(&fit_sized(v.clone(), *s, 0, "", path, named, &mut Vec::new()))))
-                    .collect();
-                let mut remaining_keys: usize = named_entries.iter().map(|(k, _, _, _)| entry(k, 0)).sum();
-                let mut remaining_named = named_entries.len();
+                let entry = |k: &str, n: usize| text_bytes(k) + 1 + n + 1;
+                // The named members, the least first, each given the least it can be cut to while those fit: what is
+                // over that is theirs, fair, before any other member is kept.
+                let mut order = firsts.clone();
+                order.sort_by_key(|&i| m.parts[i].least);
                 let mut used = 2;
-                let mut out = serde_json::Map::new();
-                let mut full = false;
-                for (j, (k, v, s, path)) in named_entries.into_iter().enumerate() {
-                    let key_cost = entry(&k, 0);
-                    let reserve: usize = least[j + 1..].iter().sum();
-                    let room_for_named = budget.saturating_sub(used + remaining_keys);
-                    let share = s.min(room_for_named / remaining_named);
-                    remaining_keys = remaining_keys.saturating_sub(key_cost);
-                    remaining_named -= 1;
-                    let pointer = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
-                    let mut member_cuts = Vec::new();
-                    let mut fitted = fit_sized(v.clone(), s, share, &pointer, &path, named, &mut member_cuts);
-                    let mut kept = size(&fitted);
-                    let fits_left = |n: usize| used + entry(&k, n) <= budget;
-                    let leaves_the_rest = |n: usize| used + entry(&k, n) + reserve <= budget;
-                    // A member fitted to its share can still come out over it (a short text is never cut, so the
-                    // rest of it is cut against less than its share says). It is cut again to a smaller target until
-                    // it fits its own share, so the named members after it keep theirs; one that cannot come down
-                    // that far is cut to what leaves each named member after it the least it can be cut to, and only
-                    // where even that is too much does it take what the map has left.
-                    if (kept > share || !leaves_the_rest(kept)) && share > 0 {
-                        let refit = |most: usize, fits: &dyn Fn(usize) -> bool| {
-                            let (mut lo, mut hi) = (0usize, most);
-                            let mut best: Option<(Value, usize, Vec<Cut>)> = None;
-                            for _ in 0..8 {
-                                if lo > hi {
-                                    break;
-                                }
-                                let mid = lo + (hi - lo) / 2;
-                                let mut try_cuts = Vec::new();
-                                let cand = fit_sized(v.clone(), s, mid, &pointer, &path, named, &mut try_cuts);
-                                let cand_size = size(&cand);
-                                if fits(cand_size) {
-                                    best = Some((cand, cand_size, try_cuts));
-                                    lo = mid + 1;
-                                } else if mid == 0 {
-                                    break;
-                                } else {
-                                    hi = mid - 1;
-                                }
-                            }
-                            best
-                        };
-                        let best = if kept > share { refit(share - 1, &|n| n <= share && fits_left(n)) } else { None };
-                        let best = best.or_else(|| if leaves_the_rest(kept) { None } else { refit(budget.saturating_sub(used + reserve), &leaves_the_rest) });
-                        let best = best.or_else(|| if fits_left(kept) { None } else { refit(share - 1, &fits_left) });
-                        if let Some((cand, cand_size, try_cuts)) = best {
-                            fitted = cand;
-                            kept = cand_size;
-                            member_cuts = try_cuts;
-                        }
-                    }
-                    if used + entry(&k, kept) <= budget {
-                        used += entry(&k, kept);
-                        cuts.extend(member_cuts);
-                        out.insert(k, fitted);
+                let mut kept = Vec::new();
+                for i in order {
+                    let need = entry(&members[i].0, m.parts[i].least);
+                    if used + need <= budget {
+                        used += need;
+                        kept.push(i);
                     }
                 }
-                for (k, v, s) in later {
-                    if !full && used + entry(&k, s) <= budget {
-                        used += entry(&k, s);
-                        out.insert(k, v);
-                    } else {
-                        full = true;
+                let wants: Vec<usize> = kept.iter().map(|&i| m.parts[i].size - m.parts[i].least).collect();
+                let (extra, _) = fair_shares(&wants, budget.saturating_sub(used));
+                let mut members: Vec<Option<(String, Value)>> = members.into_iter().map(Some).collect();
+                let mut out = serde_json::Map::new();
+                let mut used = 2;
+                for (n, &i) in kept.iter().enumerate() {
+                    let (k, v) = members[i].take().expect("each member once");
+                    let (v, size) = fit_measured(v, &m.parts[i], m.parts[i].least + extra[n], &pointer(&k), &these[i], cuts);
+                    used += entry(&k, size);
+                    out.insert(k, v);
+                }
+                for (i, member) in members.iter_mut().enumerate() {
+                    if firsts.contains(&i) {
+                        continue;
                     }
+                    let Some((k, v)) = member.take() else { continue };
+                    if used + entry(&k, m.parts[i].size) > budget {
+                        break;
+                    }
+                    used += entry(&k, m.parts[i].size);
+                    out.insert(k, v);
                 }
                 cuts.insert(cuts.iter().position(|c| c.at.starts_with(&format!("{at}/"))).unwrap_or(cuts.len()), Cut { at: at.to_string(), kept: out.len(), total, unit: "items" });
-                return Value::Object(out);
+                let size = if out.is_empty() { 2 } else { used - 1 };
+                return (Value::Object(out), size);
             }
-            let mut share = vec![0usize; members.len()];
-            // Max-min fair shares: the smallest members first, each kept whole while it fits its share; the named
-            // ones among themselves first, then the rest.
+            // Max-min fair shares over what each member wants beyond its least: the named ones among themselves
+            // first, then the rest.
+            let least: usize = m.parts.iter().map(|p| p.least).sum();
+            let mut left = room.saturating_sub(least);
+            let mut share: Vec<usize> = m.parts.iter().map(|p| p.least).collect();
             for group in [firsts.clone(), (0..members.len()).filter(|i| !firsts.contains(i)).collect::<Vec<usize>>()] {
-                let mut order = group;
-                order.sort_by_key(|&i| members[i].2);
-                let count = order.len();
-                for (n, &i) in order.iter().enumerate() {
-                    let fair = room / (count - n);
-                    share[i] = members[i].2.min(fair);
-                    room = room.saturating_sub(share[i]);
+                let wants: Vec<usize> = group.iter().map(|&i| m.parts[i].size - m.parts[i].least).collect();
+                let (extra, rest) = fair_shares(&wants, left);
+                for (n, &i) in group.iter().enumerate() {
+                    share[i] += extra[n];
                 }
+                left = rest;
             }
             let mut out = serde_json::Map::new();
-            for (i, (k, v, sized)) in members.into_iter().enumerate() {
-                let pointer = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
-                out.insert(k, fit_sized(v, sized, share[i], &pointer, &paths[i], named, cuts));
+            let mut size = overhead;
+            for (i, (k, v)) in members.into_iter().enumerate() {
+                let (v, n) = fit_measured(v, &m.parts[i], share[i], &pointer(&k), &these[i], cuts);
+                size += n;
+                out.insert(k, v);
             }
-            Value::Object(out)
+            (Value::Object(out), size)
         }
         Value::String(s) if s.chars().count() > SHORT_TEXT => {
             let total = s.chars().count();
@@ -2128,9 +2256,11 @@ fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: 
             }).count();
             let kept = fits.max(SHORT_TEXT / 5).min(total);
             cuts.push(Cut { at: at.to_string(), kept, total, unit: "chars" });
-            Value::String(s.chars().take(kept).collect())
+            let kept: String = s.chars().take(kept).collect();
+            let size = text_bytes(&kept);
+            (Value::String(kept), size)
         }
-        other => other,
+        other => (other, m.size),
     }
 }
 
@@ -3555,6 +3685,70 @@ mod tests {
         let before = small.clone();
         held_to_ceiling(&mut small, &[], &[]);
         assert_eq!(small, before, "a reply under the ceiling is untouched");
+    }
+
+    /// An answer measured once (`measure`) is the size `serde_json` writes, every part of it: escapes, letters outside
+    /// ASCII, numbers, keys and nesting counted alike, so a share given from it is what the reply carries.
+    #[test]
+    fn an_answer_measured_once_is_the_size_it_is_written_at() {
+        let v = serde_json::json!({ "a\"b": [1, -2.5, true, null, "x\n\u{1}é漢"], "c": { "d": [], "e": {}, "f": "q".repeat(1200) }, "": 12345678901u64 });
+        fn check(v: &serde_json::Value, m: &Measured) {
+            assert_eq!(m.size, size(v), "{v}");
+            match v {
+                serde_json::Value::Object(o) => o.values().zip(&m.parts).for_each(|(x, p)| check(x, p)),
+                serde_json::Value::Array(a) => a.iter().zip(&m.parts).for_each(|(x, p)| check(x, p)),
+                _ => {}
+            }
+        }
+        check(&v, &measure(&v, &Named::default()));
+    }
+
+    /// The cut is one pass, its cost the answer's size: a field named through wide maps (two dozen members each)
+    /// nested twelve deep, and twenty-four deep, visits each part a bounded number of times, twice the parts twice
+    /// the visits. Each map had asked the least of its named member by cutting it, and that member asked its own the
+    /// same way before it was cut to its share: each level doubled the work (PR 967's review, 28 Nov 2026).
+    #[test]
+    fn cutting_nested_wide_maps_costs_the_answers_size() {
+        fn level(depth: usize) -> serde_json::Value {
+            let mut m: serde_json::Map<String, serde_json::Value> = (0..24).map(|i| (format!("f{i:02}"), serde_json::json!({ "text": "f".repeat(120) }))).collect();
+            m.insert("next".into(), if depth == 0 { serde_json::json!({ "body": "b".repeat(5000) }) } else { level(depth - 1) });
+            serde_json::Value::Object(m)
+        }
+        fn parts(v: &serde_json::Value) -> usize {
+            1 + match v {
+                serde_json::Value::Object(o) => o.values().map(parts).sum(),
+                serde_json::Value::Array(a) => a.iter().map(parts).sum(),
+                _ => 0,
+            }
+        }
+        let visits = |depth: usize| {
+            let v = serde_json::json!({ "m": level(depth) });
+            let n = parts(&v);
+            VISITS.with(|c| c.set((0, 4 * n)));
+            let (kept, _) = fit_reply(v, 2048, &[format!("m{}.body", ".next".repeat(depth + 1))]);
+            let seen = VISITS.with(|c| c.replace((0, usize::MAX)).0);
+            assert!(size(&kept) <= 2048, "{} bytes", size(&kept));
+            let body = (0..=depth).fold(&kept["m"], |v, _| &v["next"]);
+            assert!(body["body"].as_str().is_some_and(|b| b.starts_with("bbb")), "the named field is kept: {kept}");
+            (seen, n)
+        };
+        let (twelve, n12) = visits(12);
+        let (twenty_four, n24) = visits(24);
+        assert!(twelve <= 3 * n12 && twenty_four <= 3 * n24, "{twelve} visits of {n12} parts, {twenty_four} of {n24}");
+        assert!(twenty_four * n12 <= 2 * twelve * n24, "the visits grow as the parts do: {twelve} then {twenty_four}");
+    }
+
+    /// The named members of a wide map each keep the least they can be cut to before any is given more: `a` is cut
+    /// to fit beside `b`'s least, never to what fits beside nothing. A 2,200-byte budget, `a` of 600 and 1,200
+    /// characters, `b` of 1,000 and 1,500: both fit, `b` at its least (PR 967's review, 28 Nov 2026).
+    #[test]
+    fn each_named_member_of_a_wide_map_keeps_its_least_before_any_has_more() {
+        let mut map: serde_json::Map<String, serde_json::Value> = (0..25).map(|i| (format!("menu{i:02}"), serde_json::json!({ "text": "y".repeat(90) }))).collect();
+        map.insert("a".into(), serde_json::json!({ "short": "s".repeat(600), "long": "l".repeat(1200) }));
+        map.insert("b".into(), serde_json::json!({ "short": "t".repeat(1000), "long": "u".repeat(1500) }));
+        let (kept, _) = fit_reply(serde_json::json!({ "m": map }), 2200, &["m.a".into(), "m.b".into()]);
+        assert!(size(&kept) <= 2200, "{} bytes", size(&kept));
+        assert!(kept["m"]["a"].is_object() && kept["m"]["b"].is_object(), "both named members fit: a {} bytes, b {}", size(&kept["m"]["a"]), kept["m"]["b"]);
     }
 
     /// A named member of a wide map that cannot come down to its share (its short text is never cut) is cut to what

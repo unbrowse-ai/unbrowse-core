@@ -4852,6 +4852,51 @@ fn a_reply_with_no_answer_to_cut_is_held_to_the_ceiling_too() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// An answer whose bulk is many texts too short for an answer's cut to shorten (each under a thousand characters, as
+/// the npm registry's signatures are) is cut text by text, each to nothing, until the reply fits with what says so in
+/// it: the first cuts listed, the rest counted, and the reply as the agent is handed it within the ceiling.
+#[test]
+fn a_reply_of_many_short_texts_is_held_to_the_ceiling_with_its_cuts_said() {
+    let (home, rt, node, headers) = node_with_a_token("ceiling-short-texts");
+    // Objects of twenty texts each: a map no wider than one cut whole members from, each text kept whole by `fit`.
+    let group = |g: usize| -> Value { (0..20).map(|i| (format!("s{i:02}"), json!(format!("{g}{i:02}{}", "q".repeat(900))))).collect::<serde_json::Map<_, _>>().into() };
+    let body: serde_json::Map<String, Value> = (0..3).map(|g| (format!("g{g}"), group(g))).collect();
+    let site = crate::run::test_site(vec![("/api/signed", 200, "application/json", Value::Object(body).to_string())]);
+    let url = format!("http://127.0.0.1:{site}/api/signed");
+    let (bytes, r) = text_over_mcp(&rt, &node, &headers, 1, "unbrowse_do", json!({ "goal": "read the signed items", "url": url, "fields": ["*"], "browser": "never" }));
+    assert!(bytes <= crate::run::REPLY_BUDGET, "the reply is {bytes} bytes, over the {} ceiling", crate::run::REPLY_BUDGET);
+    let said = &r["texts_cut"];
+    assert_eq!(said["cuts"].as_array().map(Vec::len), Some(8), "the first cuts listed: {said}");
+    assert!(said["more"].as_u64().is_some_and(|n| n > 0), "the rest counted: {said}");
+    assert_eq!(r["result"]["ok"], true, "{r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The fields a caller names are kept first at every depth of an answer over the ceiling, by one cut: two named
+/// members of a wide map (records filed by id), each with a text too short to cut beside one that is long, both kept;
+/// a list of records named through `[]`, its first records kept; and what nobody named, a list holding one long
+/// text, cut to its start. The reply as the agent is handed it is within the ceiling.
+#[test]
+fn a_reply_keeps_each_named_field_first_at_every_depth() {
+    let (home, rt, node, headers) = node_with_a_token("ceiling-named-depths");
+    let mut map: serde_json::Map<String, Value> = (0..28).map(|i| (format!("id{i:02}"), json!({ "text": format!("{i:02}{}", "r".repeat(900)) }))).collect();
+    map.insert("a".into(), json!({ "short": "s".repeat(600), "long": "l".repeat(1200) }));
+    map.insert("b".into(), json!({ "short": "t".repeat(1000), "long": "u".repeat(1500) }));
+    let rows: Vec<Value> = (0..30).map(|i| json!({ "name": format!("Row {i}"), "text": "w".repeat(2000) })).collect();
+    let body = json!({ "records": map, "rows": rows, "log": ["x".repeat(40_000)], "count": 30, "done": true });
+    let site = crate::run::test_site(vec![("/api/records", 200, "application/json", body.to_string())]);
+    let url = format!("http://127.0.0.1:{site}/api/records");
+    let fields = json!(["*", "records.a", "records.b", "rows[].name"]);
+    let (bytes, r) = text_over_mcp(&rt, &node, &headers, 1, "unbrowse_do", json!({ "goal": "read the records", "url": url, "fields": fields, "browser": "never" }));
+    assert!(bytes <= crate::run::REPLY_BUDGET, "the reply is {bytes} bytes, over the {} ceiling", crate::run::REPLY_BUDGET);
+    let data = &r["result"]["data"];
+    assert!(data["records"]["a"]["short"].is_string() && data["records"]["b"]["short"].is_string(), "both named members of the wide map: {}", data["records"]);
+    assert_eq!(data["rows"][0]["name"], "Row 0", "{r}");
+    assert!(data["log"][0].as_str().is_some_and(|l| l.len() < 40_000 && l.starts_with("xxx")), "the text nobody named keeps its start");
+    assert_eq!(r["result"]["outcome"].as_str().or(r["outcome"].as_str()), Some("answered_cut"), "{}", r["result"]["truncated"]);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A batch (`unbrowse_do` with `pages`) is one ask, and each of its pages an ask of its own. Answered within its
 /// caller's wait while a page is still being learned, the batch says `still_working` with the pages answered so far,
 /// in the order given, each naming its ask, the pending one `how: working` with the call that collects it alone; the
