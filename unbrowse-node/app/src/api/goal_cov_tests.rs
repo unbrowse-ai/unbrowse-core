@@ -104,7 +104,7 @@ fn a_route_the_site_answers_alike_for_every_value_is_deaf_to_its_input() {
 }
 
 fn ask_of(goal: &str, url: &str, many: bool, browser: &str) -> DoBody {
-    DoBody { goal: goal.into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: browser.into(), fields: Vec::new(), many, budget_usdc: None }
+    DoBody { goal: goal.into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: browser.into(), fields: Vec::new(), many, budget_usdc: None, wait_ms: None }
 }
 
 /// `do_goal` on a runtime worker (its future is deep: the test thread's own stack is small).

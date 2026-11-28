@@ -109,8 +109,10 @@ fn a_node_without_its_browser_says_so() {
     assert_eq!(r["browser"], "missing", "{r}");
     assert!(r["missing"].as_array().unwrap().contains(&json!("program")), "{r}");
     assert_eq!((r["install"].clone(), r["fetch"].clone()), (json!("unbrowse browser install"), json!(false)), "{r}");
-    // The words name the app's way to get it; `install` still names the command, for a script that runs it itself.
-    assert!(r["error"].as_str().unwrap().contains("Download Chrome for Testing") && !r["error"].as_str().unwrap().contains("unbrowse browser install"), "{r}");
+    // The words name this build's way to get it (the app's download, where a release holds the program; else what
+    // the build needs); `install` still names the command, for a script that runs it itself.
+    let how = crate::browsers::how_to_get(crate::update::browser_unfetchable());
+    assert!(r["error"].as_str().unwrap().contains(how) && !r["error"].as_str().unwrap().contains("unbrowse browser install"), "{r}");
 
     let (n, h) = (node.clone(), headers.clone());
     let (_, Json(m)) = rt.block_on(async move {
@@ -1606,7 +1608,7 @@ fn a_read_goal_that_finds_a_judged_write_leaves_the_verdict() {
         net: std::sync::OnceLock::new(),
         share: crate::share::Share::default(),
     });
-    let body = DoBody { goal: "read the waiting list".into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let body = DoBody { goal: "read the waiting list".into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
     assert_eq!(r["how"], "browse", "a read is never answered by a write: {r}");
     let kept = store::load_route(&learned.id).expect("the record stands");
@@ -2761,6 +2763,12 @@ fn each_mcp_client_browses_in_its_own_session() {
     assert_eq!(session(&HeaderMap::new(), json!({ "session": "b" })), "3:b", "over HTTP, the session named");
     let other = Agent { index: 4, ..a.clone() };
     assert_ne!(browse_session(&other, "b"), browse_session(&a, "b"), "one name on two keys is two sessions");
+    // A session the node said back (a `next` that asks the page again carries the ask's session) is the same session
+    // asked again by the same client, never one inside it.
+    for named in [json!({ "session": "b" }), json!({})] {
+        let said_back = in_mcp_session(&with(&one), named);
+        assert_eq!(in_mcp_session(&with(&one), said_back.clone()), said_back);
+    }
 }
 
 /// `agent-api.json` is the primitives as the other surfaces' tests read them: it says what PRIMITIVES says.
@@ -3052,7 +3060,7 @@ async fn a_page_that_finishes_after_the_reply_answers_the_next_ask() {
         browser: String::new(),
         fields: Vec::new(),
         many: true,
-        budget_usdc: None,
+        budget_usdc: None, wait_ms: None,
     };
     let run = {
         let walked = walked.clone();
@@ -3089,7 +3097,7 @@ async fn a_page_that_finishes_after_the_reply_answers_the_next_ask() {
 #[tokio::test]
 async fn a_panic_in_a_walk_leaves_no_page_pending_for_good() {
     let walks: &'static std::sync::Mutex<Walks> = Box::leak(Box::default());
-    let page = |url: &str| DoBody { goal: "get it".into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
+    let page = |url: &str| DoBody { goal: "get it".into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let site = vec![(0, page("https://a.example/1")), (1, page("https://a.example/2"))];
     let done = pages_run(vec![site], std::time::Duration::from_millis(200), walks, |_| async move {
         if true {
@@ -3117,7 +3125,7 @@ fn a_late_answer_goes_only_to_an_ask_with_the_same_values() {
         browser: String::new(),
         fields: Vec::new(),
         many: true,
-        budget_usdc: None,
+        budget_usdc: None, wait_ms: None,
     };
     assert_eq!(in_flight(&ask(&[("a", "1"), ("b", "2")], "")), in_flight(&ask(&[("b", "2"), ("a", "1")], "")), "the order they came in is no difference");
     assert_ne!(in_flight(&ask(&[("q", "lamp")], "")), in_flight(&ask(&[("q", "chair")], "")));
@@ -3158,7 +3166,7 @@ fn a_route_that_needs_a_value_the_ask_lacks_gives_way_to_the_page() {
     });
     let ask = |url: &str| {
         let (n, a) = (node.clone(), a.clone());
-        let body = DoBody { goal: "sign in".into(), url: url.to_string(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+        let body = DoBody { goal: "sign in".into(), url: url.to_string(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
         rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&n, &a, body)).await.expect("answered") })
     };
     // Past the route, on to the page: which here stops at the browser this call said it may not use.
@@ -3217,7 +3225,7 @@ fn a_route_another_node_listed_signs_in_only_as_this_nodes_own_owner() {
     };
     let ask = |node: &Arc<Node>, a: &agents::Agent| {
         let (n, a) = (node.clone(), a.clone());
-        let body = DoBody { goal: "the orders on my account".into(), url: format!("https://{site}/orders"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+        let body = DoBody { goal: "the orders on my account".into(), url: format!("https://{site}/orders"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
         rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&n, &a, body)).await.expect("answered") })
     };
     let kept = || crate::setups::load(&unbrowse_learn::identity::site_of(site));
@@ -3285,12 +3293,78 @@ fn node_and_site(name: &str, answers: Vec<(u16, &'static str)>) -> (std::path::P
 #[test]
 fn a_route_just_learned_answers_to_the_same_checks_as_a_stored_one() {
     let (home, rt, node, a, port) = node_and_site("learned-is-checked", vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#), (500, r#"{"error":"the shelf is down"}"#)]);
-    let body = DoBody { goal: "list the items".into(), url: format!("http://127.0.0.1:{port}/api/items"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let body = DoBody { goal: "list the items".into(), url: format!("http://127.0.0.1:{port}/api/items"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
     assert_eq!(r["how"], "browse", "{r}");
     assert!(r["why"].as_str().unwrap().contains("doesn't answer"), "{r}");
     assert!(r["route_failed"]["route_id"].is_string(), "the agent hears which route failed: {r}");
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A `next` that asks the page again is the same ask, field for field: read back as `unbrowse_do` reads its
+/// arguments (`DoBody::from_args`), it is the ask the caller sent. Built with every field given, so a field added to
+/// the ask is one the next must carry; the spending limit (`budget_usdc: 0`) above all.
+#[test]
+fn a_next_asking_the_page_again_carries_every_field_of_the_ask() {
+    let asked = DoBody {
+        goal: "list the items".into(),
+        url: "https://shop.example/items?q=lamp".into(),
+        inputs: HashMap::from([("q".to_string(), "lamp".to_string()), ("page".to_string(), "2".to_string())]),
+        session: "tab-2".into(),
+        browser: "never".into(),
+        fields: vec!["name".into(), "price".into()],
+        many: false,
+        budget_usdc: Some(0.0),
+        wait_ms: Some(90_000),
+    };
+    let failed = goal::lost_route("the route was lost".into(), &asked);
+    let next = failed.said.as_ref().and_then(|s| s.next.clone()).expect("a next");
+    assert_eq!(next["tool"], "unbrowse_do", "{next}");
+    assert_eq!(DoBody::from_args(&next["args"]), asked, "{next}");
+    // The arguments' own reading round-trips too, whatever is left unsaid.
+    let bare = DoBody::from_args(&json!({ "goal": "list the items" }));
+    assert_eq!(DoBody::from_args(&bare.args()), bare);
+    assert_eq!(DoBody::from_args(&asked.args()), asked);
+}
+
+/// A `next` is a call made as given, so a reply never cuts one: an ask too big to repeat whole inside the reply's
+/// ceiling gets no `next` rather than a shortened one, and the reply stays under the ceiling, alone and in a batch.
+#[test]
+fn a_next_too_big_for_the_reply_is_left_out_never_cut() {
+    let big = "lamp ".repeat(8 * 1024);
+    for batch in [false, true] {
+        let (home, rt, node, a, port) = node_and_site(&format!("lost-route-big-{batch}"), vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#); 2]);
+        let url = format!("http://127.0.0.1:{port}/api/items");
+        goal::walk_call_tests::lose_the_route_of(&url);
+        let mut args = json!({ "goal": "list the items", "inputs": { "q": big }, "browser": "never" });
+        if batch {
+            args["pages"] = json!([url]);
+        } else {
+            args["url"] = json!(url);
+        }
+        let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_do").unwrap();
+        let said = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), run_as_ask(p, &node, &a, args, p.path, asks::Ask::begin(p.tool))).await.expect("answered") });
+        let reply = match said {
+            Ok(v) => v,
+            Err(f) => answer_of(&f).1,
+        };
+        let text = reply.to_string();
+        assert!(text.contains("could not find it when it tried to answer"), "batch {batch}: {}", &text[..text.len().min(2000)]);
+        assert!(text.len() <= crate::run::REPLY_BUDGET, "batch {batch}: {} bytes, over the {} a reply carries", text.len(), crate::run::REPLY_BUDGET);
+        let mut nexts = Vec::new();
+        fn nexts_in(v: &Value, out: &mut Vec<Value>) {
+            match v {
+                Value::Object(o) => o.iter().for_each(|(k, x)| if k == "next" { out.push(x.clone()) } else { nexts_in(x, out) }),
+                Value::Array(a) => a.iter().for_each(|x| nexts_in(x, out)),
+                _ => {}
+            }
+        }
+        nexts_in(&reply, &mut nexts);
+        for next in nexts.iter().filter(|n| n["args"].get("inputs").is_some()) {
+            assert_eq!(next["args"]["inputs"]["q"].as_str(), Some(big.as_str()), "batch {batch}: a next is whole or not given");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
 
 /// A route a plain request learned, gone before the node asks it, is said as a plain request's to a caller that
@@ -3305,7 +3379,7 @@ fn a_lost_route_is_never_sent_to_the_browser_for_a_caller_that_cannot_browse() {
         }
         let url = format!("http://127.0.0.1:{port}/api/items");
         goal::walk_call_tests::lose_the_route_of(&url);
-        let body = DoBody { goal: "list the items".into(), url: url.clone(), inputs: HashMap::new(), session: String::new(), browser: browser.into(), fields: Vec::new(), many, budget_usdc: None };
+        let body = DoBody { goal: "list the items".into(), url: url.clone(), inputs: HashMap::new(), session: String::new(), browser: browser.into(), fields: Vec::new(), many, budget_usdc: None, wait_ms: None };
         let said = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), goal::do_goal_said(&node, &a, body)).await.expect("answered") });
         let reply = match said {
             Ok(v) => v,
@@ -3337,7 +3411,7 @@ fn a_read_that_errors_goes_on_wherever_it_stood_in_the_order() {
     let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
     assert!(!route.write && route.inputs.iter().any(|i| i.name == "q"), "{:?}", route.inputs);
     let inputs = HashMap::from([("q".to_string(), "vault:shop.example:me".to_string())]);
-    let body = DoBody { goal: "search the items".into(), url, inputs, session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let body = DoBody { goal: "search the items".into(), url, inputs, session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") });
     let r = r.expect("the goal went on past the route");
     assert_eq!(r["route_failed"]["route_id"], json!(route.id), "{r}");
@@ -3391,7 +3465,7 @@ fn a_goal_can_validate_links_in_markup_before_projecting_the_reply() {
     route.what = goal.into();
     route.root = url.clone();
     store::save_route(&route).unwrap();
-    let ask = DoBody { goal: goal.into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let ask = DoBody { goal: goal.into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let reply = rt.block_on(do_goal(&node, &agent, ask)).expect("the stored call returned links");
     assert_eq!(reply["how"], "called", "{reply}");
     assert_eq!(reply["result"]["browser"], false, "{reply}");
@@ -3806,7 +3880,7 @@ fn each_search_gets_its_own_listings_not_an_empty_strip_beside_them() {
         browser: "never".into(),
         fields: Vec::new(),
         many: true,
-        budget_usdc: None,
+        budget_usdc: None, wait_ms: None,
     };
     let titles = |r: &Value| -> Vec<String> {
         let mut out = Vec::new();
@@ -3966,7 +4040,7 @@ fn every_do_reply_names_one_outcome() {
     let crate::learn::Plain::Route(_) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
     let ask = |goal: &str, url: &str, browser: &str, many: bool| {
         let (n, a) = (node.clone(), a.clone());
-        let body = DoBody { goal: goal.into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: browser.into(), fields: Vec::new(), many, budget_usdc: None };
+        let body = DoBody { goal: goal.into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: browser.into(), fields: Vec::new(), many, budget_usdc: None, wait_ms: None };
         rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal_said(&n, &a, body)).await.expect("answered") })
     };
     let called = ask("search the items", &url, "never", false).expect("the route answers");
@@ -3985,7 +4059,7 @@ fn every_do_reply_names_one_outcome() {
 
     let (home, rt, node, a, port) = node_and_site("every-do-reply-hands", vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#), (500, r#"{"error":"the shelf is down"}"#)]);
     let page = format!("http://127.0.0.1:{port}/api/items");
-    let body = DoBody { goal: "list the items".into(), url: page.clone(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true , budget_usdc: None};
+    let body = DoBody { goal: "list the items".into(), url: page.clone(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true , budget_usdc: None, wait_ms: None};
     let hands = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal_said(&node, &a, body)).await.expect("answered") }).unwrap();
     assert_eq!((hands["how"].as_str(), names_one_outcome(&hands)), (Some("browse"), Outcome::NeedsHands), "{hands}");
     assert_eq!(hands["next"], json!({ "tool": "unbrowse_do", "args": { "goal": "list the items", "url": page } }), "the call that opens it: {hands}");
@@ -4130,8 +4204,8 @@ fn every_next_is_a_call_that_can_be_made_as_given() {
     }
     // A route lost before it answered, to a caller that can't browse: the same ask again, as it was asked.
     for browser in ["", "never", "if_present"] {
-        let body = DoBody { goal: goal.into(), url: url.into(), inputs: HashMap::from([("q".to_string(), "lamp".to_string())]), session: String::new(), browser: browser.into(), fields: vec!["name".into()], many: false, budget_usdc: None };
-        callable(goal::lost_route("the route was lost".into(), goal, url, &body).said.as_ref().unwrap());
+        let body = DoBody { goal: goal.into(), url: url.into(), inputs: HashMap::from([("q".to_string(), "lamp".to_string())]), session: String::new(), browser: browser.into(), fields: vec!["name".into()], many: false, budget_usdc: None, wait_ms: None };
+        callable(goal::lost_route("the route was lost".into(), &body).said.as_ref().unwrap());
     }
     callable(&outcome_of("unbrowse_challenge", &json!({ "site": "shop.example", "asks": true })));
     use crate::browse::Came;
@@ -4143,7 +4217,7 @@ fn every_next_is_a_call_that_can_be_made_as_given() {
 
     // The goal with no page and no route: the call to make next is a search, never an address to fill in.
     let (home, rt, node, a, _) = node_and_site("every-next-callable", vec![(200, "{}")]);
-    let body = DoBody { goal: "book a table".into(), url: String::new(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: false , budget_usdc: None};
+    let body = DoBody { goal: "book a table".into(), url: String::new(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: false , budget_usdc: None, wait_ms: None};
     let f = rt.block_on(async move { do_goal_said(&node, &a, body).await }).expect_err("no route");
     let said = f.said.expect("said");
     assert_eq!(said.next.as_ref().unwrap()["tool"], "unbrowse_search");
@@ -4499,7 +4573,7 @@ fn a_rejected_plain_learn_does_not_rewalk_when_the_browser_is_forbidden() {
     })).collect::<Vec<_>>()}).to_string().into_boxed_str());
     let (home, rt, node, agent, port) = node_and_site("plain-replay-only", vec![(200, listings("/item/")), (200, listings("unavailable "))]);
     let ask = DoBody { goal: "list the results with title, price and link of each".into(), url: format!("http://127.0.0.1:{port}/search"),
-        browser: "never".into(), inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: false, budget_usdc: None };
+        browser: "never".into(), inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: false, budget_usdc: None, wait_ms: None };
     let failure = rt.block_on(goal::do_goal_said(&node, &agent, ask)).expect_err("the replay lacked the requested links");
     let (_, body) = answer_of(&failure);
     assert_eq!(body["outcome_from"], "goal.replay_only", "{body}");
@@ -5037,7 +5111,7 @@ fn a_routes_records_are_read_on_its_answer_whole_not_on_the_replys_view() {
         r.judged.fields = true;
     })
     .unwrap();
-    let body = DoBody { goal: "search the items".into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let body = DoBody { goal: "search the items".into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
     assert_eq!(r["how"], "called", "{r}");
     assert!(r["result"]["data"].get("results").is_none(), "the reply's view holds only the named field: {r}");
@@ -5102,7 +5176,7 @@ fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_
     crate::apischema::check(&crate::apischema::r("CallResult"), &first, &crate::apischema::types()).unwrap_or_else(|e| panic!("the walk's reply {first}: {e}"));
     assert_eq!((first["ms"].clone(), first["browser"].clone()), (json!(1234), json!(true)), "{first}");
     let next = format!("http://127.0.0.1:{port}/api/item?id=8842");
-    let again = DoBody { goal: "details of this item".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true , budget_usdc: None};
+    let again = DoBody { goal: "details of this item".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true , budget_usdc: None, wait_ms: None};
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, again)).await.expect("answered") });
     let r = r.unwrap_or_else(|f| panic!("served warm, no browser: {f:?}"));
     assert_eq!((r["how"].as_str(), r["route"]["verdict"].as_str()), (Some("called"), Some("agreed")), "{r}");
@@ -5127,7 +5201,7 @@ fn a_warm_reply_is_judged_before_its_fields_are_projected() {
     route.fields = vec!["items[].title".into()];
     route.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
     store::save_route(&route).unwrap();
-    let ask = DoBody { goal: goal_text.into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let ask = DoBody { goal: goal_text.into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let reply = rt.block_on(async move { do_goal(&node, &a, ask).await }).expect("the whole reply has prices");
     assert_eq!(reply["how"], "called");
     assert_eq!(reply["result"]["browser"], false);
@@ -5162,7 +5236,7 @@ fn a_walk_and_its_replay_return_the_same_saved_records() {
     let ask = Asked { url: &root, goal: goal_text, subject: &[], reworded: false, sibling: false, given: &given };
     let cold = goal::take_the_walks_answer(&route, &given, &[], &walked, &ask, 42).unwrap();
     assert_eq!(cold["browser"], true);
-    let next = DoBody { goal: goal_text.into(), url: root, inputs: given, session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let next = DoBody { goal: goal_text.into(), url: root, inputs: given, session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let warm = rt.block_on(do_goal(&node, &agent, next)).unwrap();
     assert_eq!(warm["result"]["browser"], false);
     assert_eq!(cold["data"], warm["result"]["data"]);
@@ -5227,7 +5301,7 @@ fn a_document_walk_and_its_replay_keep_the_links_to_their_structured_records() {
     let unrelated = crate::learn::confirm::walks_answer(&route, &trace(page(false)), &given).unwrap();
     assert_eq!(unrelated.data["promotions"].as_array().unwrap().len(), 5);
     assert!(goal::take_the_walks_answer(&route, &given, &[], &unrelated, &ask, 42).is_none());
-    let next = DoBody { goal: goal_text.into(), url, inputs: given, session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let next = DoBody { goal: goal_text.into(), url, inputs: given, session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let warm = rt.block_on(do_goal(&node, &agent, next)).unwrap();
     assert_eq!(warm["result"]["browser"], false);
     assert_eq!(warm["result"]["data"]["links"], cold["data"]["links"]);
@@ -5260,7 +5334,7 @@ fn a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands() {
     let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
     crate::learn::sighted::called(&route, &HashMap::new(), Some(&serde_json::from_str(body("kettle")).unwrap()), true, 40, 0);
     let next = format!("http://127.0.0.1:{port}/api/items?q=teapot");
-    let ask = DoBody { goal: "search the items".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let ask = DoBody { goal: "search the items".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, ask)).await.expect("answered") }).unwrap();
     assert_eq!(r["how"], "called", "{r}");
     assert_eq!(r["route"]["verdict"], "agreed", "{r}");
@@ -5296,7 +5370,7 @@ fn a_completed_search_serves_its_changed_results_without_browser_confirmation() 
     crate::learn::sighted::called(&page, &HashMap::new(), Some(&body("lamps", "Lamp concert")), true, 1, 0);
     let ask = |query| DoBody {
         goal: page.what.clone(), url: format!("http://127.0.0.1:{port}/find?q={query}"), browser: "never".into(),
-        inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: true, budget_usdc: None,
+        inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None,
     };
     let stale = rt.block_on(do_goal(&node, &agent, ask("mirrors"))).expect_err("the cache key changed but the records stayed the same");
     assert_eq!(stale.0, StatusCode::PRECONDITION_FAILED);
@@ -5335,7 +5409,7 @@ fn another_stored_read_is_called_before_browser_confirmation() {
     store::save_route(&page).unwrap();
     let ask = DoBody {
         goal: goal.into(), url: format!("http://127.0.0.1:{port}/find?q=chairs"), browser: "never".into(),
-        inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: true, budget_usdc: None,
+        inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None,
     };
     let reply = rt.block_on(do_goal(&node, &agent, ask)).expect("the next stored route can answer");
     assert_eq!(reply["route"]["id"], "opening-page", "{reply}");
@@ -5362,7 +5436,7 @@ fn a_skipped_alternative_leaves_the_first_routes_browser_confirmation_queued() {
         route.learned_at = i as u64 + 1;
         store::save_route(&route).unwrap();
     }
-    let ask = DoBody { goal: goal.into(), url: format!("http://127.0.0.1:{port}/find?q=chairs"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let ask = DoBody { goal: goal.into(), url: format!("http://127.0.0.1:{port}/find?q=chairs"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let (status, why) = rt.block_on(do_goal(&node, &agent, ask)).expect_err("the first route still needs browser confirmation");
     assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{why}");
     assert!(why.contains("served by the node's browser"), "{why}");
@@ -5390,7 +5464,7 @@ fn a_browserless_search_serves_the_opening_pages_completed_empty_results() {
         store::save_route(&page).unwrap();
         let ask = DoBody {
             goal: goal.into(), url: format!("http://127.0.0.1:{port}/find?q=zqxv"), browser: "never".into(),
-            inputs: HashMap::new(), session: String::new(), fields: vec!["chrome.theme".into()], many: true, budget_usdc: None,
+            inputs: HashMap::new(), session: String::new(), fields: vec!["chrome.theme".into()], many: true, budget_usdc: None, wait_ms: None,
         };
         let reply = rt.block_on(do_goal(&node, &agent, ask)).expect("the completed empty result answers the ask");
         assert_eq!(reply["outcome"], "answered_empty", "{reply}");
@@ -5483,7 +5557,7 @@ fn a_direct_document_call_preserves_the_learned_querys_completed_empty_result() 
     assert_eq!(empty["outcome"], "answered_empty");
     assert_eq!(empty["data"]["results"], json!([]));
     let ask = DoBody { goal: saved.what, url: saved.root, browser: "never".into(), inputs: HashMap::new(),
-        session: String::new(), fields: Vec::new(), many: false, budget_usdc: None };
+        session: String::new(), fields: Vec::new(), many: false, budget_usdc: None, wait_ms: None };
     let empty = rt.block_on(goal::do_goal_said(&node, &agent, ask)).unwrap();
     assert_eq!(empty["outcome"], "answered_empty", "{empty}");
     assert_eq!(empty["result"]["browser"], false);
@@ -5500,7 +5574,7 @@ fn a_direct_document_call_preserves_the_learned_querys_completed_empty_result() 
     assert_eq!(empty_api["data"]["results"], json!([]));
     let empty_api_goal = rt.block_on(goal::do_goal_said(&node, &agent, DoBody {
         goal: search.what.clone(), url: format!("http://127.0.0.1:{port}/find?q=chairs"), browser: "never".into(),
-        inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: false, budget_usdc: None,
+        inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: false, budget_usdc: None, wait_ms: None,
     })).unwrap();
     assert_eq!(empty_api_goal["outcome"], "answered_empty", "{empty_api_goal}");
     assert_eq!(empty_api_goal["result"]["browser"], false);
@@ -5639,7 +5713,7 @@ fn unready_documents_and_pending_apis_cannot_certify_an_empty_replay() {
             continue;
         }
         let ask = DoBody { goal: route.what.clone(), url, browser: "never".into(),
-            inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: false, budget_usdc: None };
+            inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: false, budget_usdc: None, wait_ms: None };
         let failure = rt.block_on(goal::do_goal_said(&node, &agent, ask)).expect_err(id);
         assert!(failure.error.contains(goal::MISSING_RECORDS), "{failure:?}");
     }
@@ -5664,7 +5738,7 @@ fn a_pending_search_list_cannot_be_confirmed_by_other_records_on_its_page() {
     store::save_route(&page).unwrap();
 
     let ask = DoBody { goal: what.into(), url: format!("http://127.0.0.1:{port}/find?q=desk"), browser: "never".into(),
-        inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
+        inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let failure = rt.block_on(do_goal(&node, &agent, ask)).expect_err("the pending list has no answer yet");
     assert!(failure.1.contains(goal::MISSING_RECORDS), "{failure:?}");
     let direct = rt.block_on(call::with_the_browser_shut(true, call::do_call_when_settled(&node, &agent, page.id,
@@ -5691,7 +5765,7 @@ fn a_second_value_on_a_page_route_is_called_not_walked_again() {
     let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the places", "You") else { panic!("a JSON url is its own route") };
     crate::learn::sighted::called(&route, &HashMap::new(), Some(&serde_json::from_str(page("london")).unwrap()), true, 40, 0);
     let next = format!("http://127.0.0.1:{port}/en/search-locations?query=tokyo");
-    let ask = DoBody { goal: "search the places".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let ask = DoBody { goal: "search the places".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, ask)).await.expect("answered") }).unwrap_or_else(|f| panic!("called, never walked: {f:?}"));
     assert_eq!((r["how"].as_str(), r["route"]["id"].as_str(), r["route"]["verdict"].as_str()), (Some("called"), Some(route.id.as_str()), Some("agreed")), "{r}");
     assert!(r["result"]["data"].to_string().contains("tokyo place 3"), "{r}");
@@ -5834,7 +5908,7 @@ fn a_call_that_came_back_as_the_walks_answer_says_so() {
 fn an_owner_who_turned_learning_off_is_told_so_when_no_route_does_the_goal() {
     let (home, rt, node, a, _) = node_and_site("learning-off", vec![(200, "{}")]);
     store::save_settings(&store::Settings { fetch_browser: false, map_while_browsing: false, ..store::Settings::default() }).unwrap();
-    let body = DoBody { goal: "list the items".into(), url: "https://nowhere.example/items".into(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let body = DoBody { goal: "list the items".into(), url: "https://nowhere.example/items".into(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let (status, said) = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap_err();
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(said.contains("no route does that, and the owner has turned learning off"), "{said}");
@@ -5887,7 +5961,7 @@ fn a_value_the_site_has_nothing_for_is_told_at_once_through_the_goal() {
     route.write = false;
     route.heard = store::Heard { probed: true, ..Default::default() };
     store::save_route(&route).unwrap();
-    let body = DoBody { goal: "search the shop".into(), url: format!("http://127.0.0.1:{port}/find?q=zqxv"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let body = DoBody { goal: "search the shop".into(), url: format!("http://127.0.0.1:{port}/find?q=zqxv"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
     assert_eq!((r["how"].as_str(), r["outcome"].as_str(), r["outcome_from"].as_str()), (Some("called"), Some("answered_empty"), Some("goal.nothing_for_this_value")), "{r}");
     assert_eq!(r["result"]["ok"], false, "{r}");
@@ -6282,7 +6356,7 @@ fn a_page_is_answered_by_the_route_of_its_sibling_or_of_its_own_in_other_words()
     .unwrap();
     store::save_route(&route).unwrap();
     let ask = |goal: &str, page: &str| {
-        let body = DoBody { goal: goal.into(), url: format!("http://127.0.0.1:{port}{page}"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+        let body = DoBody { goal: goal.into(), url: format!("http://127.0.0.1:{port}{page}"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
         let (node, a) = (node.clone(), a.clone());
         rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") })
     };
@@ -6310,7 +6384,7 @@ fn a_goal_with_no_page_is_told_which_sites_do_it_and_its_inputs_pick_the_one() {
     elsewhere.root = "https://other.example/lamps".into();
     store::save_route(&elsewhere).unwrap();
     let ask = |inputs: HashMap<String, String>| {
-        let body = DoBody { goal: "list the lamps".into(), url: String::new(), inputs, session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+        let body = DoBody { goal: "list the lamps".into(), url: String::new(), inputs, session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
         let (node, a) = (node.clone(), a.clone());
         rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") })
     };
@@ -6340,7 +6414,7 @@ fn a_route_whose_answer_takes_nothing_from_the_pages_value_is_passed_over_and_sa
     }))
     .unwrap();
     store::save_route(&route).unwrap();
-    let body = DoBody { goal: "search the shop".into(), url: format!("http://127.0.0.1:{port}/search?q=chair"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let body = DoBody { goal: "search the shop".into(), url: format!("http://127.0.0.1:{port}/search?q=chair"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
     assert_eq!(r["route_failed"]["route_id"], "two-step", "{r}");
     assert!(r["route_failed"]["error"].as_str().unwrap().contains("its answer takes nothing from q, so the page is learned"), "{r}");
@@ -6356,7 +6430,7 @@ fn loading_a_page_that_finds_a_call_an_agent_rejected_hands_the_page_over() {
     let (home, rt, node, a, port) = node_and_site("rejected-found-again", vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"},{"id":2,"name":"floor lamp"}]}"#)]);
     let judge = |args: Value| judge::do_judge(&a, &args).unwrap();
     let ask = |goal: &str, url: &str| {
-        let body = DoBody { goal: goal.into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+        let body = DoBody { goal: goal.into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
         let (node, a) = (node.clone(), a.clone());
         rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap()
     };
@@ -6544,7 +6618,7 @@ fn a_goal_said_with_another_value_runs_its_route_and_an_empty_answer_is_asked_ag
     route.what = "search the shop for lamps".into();
     route.root = format!("http://127.0.0.1:{port}/find?q=lamps");
     store::save_route(&route).unwrap();
-    let body = DoBody { goal: "search the shop for chairs".into(), url: format!("http://127.0.0.1:{port}/find"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let body = DoBody { goal: "search the shop for chairs".into(), url: format!("http://127.0.0.1:{port}/find"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
     assert_eq!((r["how"].as_str(), r["route"]["id"].as_str()), (Some("called"), Some("shop-search")), "{r}");
     assert_eq!(r["result"]["data"]["items"][0]["name"], "red chairs", "the second asking's answer, for the goal's value: {r}");
@@ -6563,7 +6637,7 @@ fn a_route_called_for_a_new_value_whose_call_the_site_refuses_is_not_served() {
     let crate::learn::Plain::Route(mut route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
     route.root = format!("http://127.0.0.1:{port}/find?q=kettle");
     store::save_route(&route).unwrap();
-    let body = DoBody { goal: "search the items".into(), url: format!("http://127.0.0.1:{port}/find?q=teapot"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let body = DoBody { goal: "search the items".into(), url: format!("http://127.0.0.1:{port}/find?q=teapot"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let (status, said) = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap_err();
     assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{said}");
     assert!(said.contains("the call said browser: never") && said.contains("served by the node's browser"), "{said}");
@@ -6628,7 +6702,7 @@ fn a_wiring_the_site_bears_out_is_kept_and_the_route_goes_without_the_value() {
 #[test]
 fn a_page_whose_plain_request_the_site_fails_is_said_as_the_site_said_it() {
     let (home, rt, node, a, port) = node_and_site("plain-refused", vec![(500, r#"{"error":"the shop is down"}"#)]);
-    let body = DoBody { goal: "list the items".into(), url: format!("http://127.0.0.1:{port}/api/items"), inputs: HashMap::new(), session: String::new(), browser: "auto".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let body = DoBody { goal: "list the items".into(), url: format!("http://127.0.0.1:{port}/api/items"), inputs: HashMap::new(), session: String::new(), browser: "auto".into(), fields: Vec::new(), many: true, budget_usdc: None, wait_ms: None };
     let failed = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), goal::do_goal_said(&node, &a, body)).await.expect("answered") }).unwrap_err();
     assert_eq!(failed.status, StatusCode::BAD_GATEWAY, "{}", failed.error);
     assert!(failed.error.contains("500") && failed.error.contains("the shop is down"), "{}", failed.error);
