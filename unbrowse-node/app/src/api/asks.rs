@@ -512,14 +512,16 @@ pub(crate) fn words_of(agent: &str, id: &str) -> Vec<String> {
     DOING.locked().iter().find(|d| d.ask.id == id && d.agent == agent).map(|d| d.ask.words()).unwrap_or_default()
 }
 
-/// The fields of the original request, used when the same agent collects its reply by ask ID.
-pub(crate) fn fields_of(agent: &str, id: &str) -> Vec<String> {
-    DOING.locked().iter().find(|d| d.ask.id == id && d.agent == agent).map(|d| d.ask.fields().to_vec()).unwrap_or_default()
-}
-
-/// Each page's fields of a batch's ask, as its compacted answers spell them, when the same agent collects it by ask ID.
-pub(crate) fn page_fields_of(agent: &str, id: &str) -> Vec<Vec<String>> {
-    DOING.locked().iter().find(|d| d.ask.id == id && d.agent == agent).map(|d| d.ask.page_fields()).unwrap_or_default()
+/// The fields the final byte limit keeps first in `reply`, which `ask`'s call is handing `agent`: those of the ask
+/// the reply names (`ask`), when it is another of the same agent's (the work a collect or a joined call waited on),
+/// else `ask`'s own; with each page's, as a batch's compacted answers spell them. Read as the reply leaves, never when
+/// the call began: a batch's ask is told each page's as the page is heard.
+pub(crate) fn fields_answering(agent: &str, ask: &Ask, reply: &Value) -> (Vec<String>, Vec<Vec<String>>) {
+    let own = || (ask.fields().to_vec(), ask.page_fields());
+    match reply["ask"].as_str().filter(|id| *id != ask.id) {
+        Some(id) => DOING.locked().iter().find(|d| d.ask.id == id && d.agent == agent).map(|d| (d.ask.fields().to_vec(), d.ask.page_fields())).unwrap_or_else(own),
+        None => own(),
+    }
 }
 
 /// The answer kept for the ask `id` of `agent`, waited for within `wait` while its work goes on.
@@ -649,8 +651,13 @@ pub(crate) mod tests {
         crate::store::use_home(&home);
         let asked = enlist("field-owner", "do|requested fields".to_string(), || Ask::begin("unbrowse_do"));
         asked.ask.keep_fields(vec!["results[].name".into()]);
-        assert_eq!(fields_of("field-owner", &asked.ask.id), ["results[].name"]);
-        assert!(fields_of("field-stranger", &asked.ask.id).is_empty());
+        let collecting = Ask::begin("unbrowse_do");
+        let reply = json!({ "ask": asked.ask.id });
+        assert_eq!(fields_answering("field-owner", &collecting, &reply).0, ["results[].name"]);
+        assert!(fields_answering("field-stranger", &collecting, &reply).0.is_empty());
+        // A batch's pages say theirs as each is heard: read as the reply leaves, after the collect began.
+        asked.ask.keep_page_fields(vec![vec!["response.results[].name".into()]]);
+        assert_eq!(fields_answering("field-owner", &collecting, &reply).1, [vec!["response.results[].name".to_string()]]);
     }
 
     /// The run that exposed it: two asks of one page at once wrote their lines into each other, a character at a time,

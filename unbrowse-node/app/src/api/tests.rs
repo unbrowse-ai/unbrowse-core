@@ -4895,6 +4895,30 @@ fn a_batch_names_its_ask_and_each_page_its_own() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A batch collected by its ask while its page is still being learned keeps first, at the final cut, the fields as
+/// that page's compacted answer spells them once the page is heard, not as they stood when the collect began (none:
+/// the page was pending). The page's `wrapper` is compacted away, so the batch's own spelling names nothing in it.
+#[test]
+fn a_batch_collected_while_its_page_works_keeps_that_pages_fields_first() {
+    let (home, rt, node, headers) = node_with_a_token("batch-collect-fields");
+    let url = "https://slow.example/items?case=collect-fields";
+    // Over the ceiling, under what a batch carries (`PAGES_BUDGET`): only the final cut decides what stays.
+    let rows: Vec<Value> = (0..12).map(|i| json!({ "name": format!("Lamp {i}"), "description": "x".repeat(2000) })).collect();
+    let navigation: Vec<Value> = (0..40).map(|i| json!({ "label": format!("Menu {i}"), "text": "y".repeat(500) })).collect();
+    let data = json!({ "wrapper": { "response": { "results": rows, "navigation": navigation } } });
+    goal::slow::answers(url, std::time::Duration::from_millis(600), data);
+    let asked = json!({ "goal": "list the items", "pages": [url], "fields": ["wrapper.response.results[].name"], "wait_ms": 50 });
+    let (r, _) = do_over_mcp(&rt, &node, &headers, 1, asked);
+    assert_eq!(r["outcome"], "still_working", "{r}");
+    let batch = r["ask"].as_str().expect("the batch names its ask").to_string();
+    let (bytes, whole) = text_over_mcp(&rt, &node, &headers, 2, "unbrowse_do", json!({ "ask": batch, "wait_ms": 5000 }));
+    assert!(bytes <= crate::run::REPLY_BUDGET, "{bytes} bytes");
+    assert_eq!(whole["pages"][0]["ok"], true, "{whole}");
+    let kept = whole["pages"][0]["data"]["response"]["results"].as_array().map_or(0, Vec::len);
+    assert_eq!(kept, 12, "every requested record fits beside the rest: {kept} survived");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A page still pending when its batch replied is collected alone by its own ask, with the answer one `unbrowse_do`
 /// of it gives; and a later `unbrowse_do` of a pending page alone joins its walk in flight, naming the page's ask.
 #[test]

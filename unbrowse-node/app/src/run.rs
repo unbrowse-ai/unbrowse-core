@@ -221,30 +221,50 @@ pub(crate) fn held_to_ceiling(reply: &mut serde_json::Value, named: &[String], p
 /// taken from the reply's longest texts, each keeping its start up to the end of a line, and said in `texts_cut`. A
 /// page snapshot's start is the top of the page, where the first results are; a client that refuses a reply over its
 /// limit hands the agent nothing at all. Each cut takes `saying` more than is over, which is room for `texts_cut`
-/// itself, so a text is cut once: the next pass, if any, cuts the next longest.
+/// itself, so a text is cut once: the next pass, if any, cuts the next longest. The reply is measured with its
+/// `texts_cut` in it, as the agent is handed it: texts too short to give `saying` (each cut to nothing) had fitted the
+/// reply without it, and the 537 bytes saying so took it back over (the npm registry's signatures, 28 Nov 2026). The
+/// first `LISTED` cuts are listed, the rest counted (`more`), so many short texts cut never say more than they save.
 fn texts_to_ceiling(reply: &mut serde_json::Value, saying: usize) {
-    let mut cuts: Vec<Cut> = Vec::new();
-    while size(reply) > REPLY_BUDGET && cuts.len() < 8 {
-        let over = size(reply) - REPLY_BUDGET;
-        let mut longest = (String::new(), 0usize);
-        longest_text(reply, String::new(), &mut longest);
-        let (at, chars) = longest;
-        let Some(serde_json::Value::String(s)) = reply.pointer_mut(&at).filter(|_| chars > 0) else { break };
-        // A text's escaped size is at least its characters, so this many fewer characters is at least `over` fewer bytes.
-        let end = s.char_indices().nth(chars.saturating_sub(over + saying)).map_or(s.len(), |(i, _)| i);
-        let end = s[..end].rfind('\n').filter(|&nl| end - nl < 2048).unwrap_or(end);
-        s.truncate(end);
-        cuts.push(Cut { kept: s.chars().count(), at, total: chars, unit: "chars" });
-    }
-    if cuts.is_empty() {
-        return;
-    }
+    const LISTED: usize = 8;
+    // However many short texts there are, the reply is cut a bounded number of times.
+    const MOST_CUTS: usize = 256;
     let note = format!(
         "The reply was over the {} KB a reply carries: each text in cuts keeps only its first kept characters (a page's top, where its first results are).",
         REPLY_BUDGET / 1024
     );
-    if let Some(o) = reply.as_object_mut() {
-        o.insert("texts_cut".into(), serde_json::json!({ "cuts": cuts, "note": note }));
+    let mut cuts: Vec<Cut> = Vec::new();
+    let mut more = 0usize;
+    while size(reply) > REPLY_BUDGET && cuts.len() + more < MOST_CUTS {
+        let over = size(reply) - REPLY_BUDGET;
+        // What says the cuts is no text to cut: it is out of the reply while the longest is found.
+        let said = reply.as_object_mut().and_then(|o| o.remove("texts_cut"));
+        let mut longest = (String::new(), 0usize);
+        longest_text(reply, String::new(), &mut longest);
+        let (at, chars) = longest;
+        let Some(serde_json::Value::String(s)) = reply.pointer_mut(&at).filter(|_| chars > 0) else {
+            if let (Some(said), Some(o)) = (said, reply.as_object_mut()) {
+                o.insert("texts_cut".into(), said);
+            }
+            break;
+        };
+        // A text's escaped size is at least its characters, so this many fewer characters is at least `over` fewer bytes.
+        let end = s.char_indices().nth(chars.saturating_sub(over + saying)).map_or(s.len(), |(i, _)| i);
+        let end = s[..end].rfind('\n').filter(|&nl| end - nl < 2048).unwrap_or(end);
+        s.truncate(end);
+        let cut = Cut { kept: s.chars().count(), at, total: chars, unit: "chars" };
+        if cuts.len() < LISTED {
+            cuts.push(cut);
+        } else {
+            more += 1;
+        }
+        if let Some(o) = reply.as_object_mut() {
+            let mut said = serde_json::json!({ "cuts": cuts, "note": note });
+            if more > 0 {
+                said["more"] = serde_json::json!(more);
+            }
+            o.insert("texts_cut".into(), said);
+        }
     }
 }
 
@@ -1999,13 +2019,20 @@ fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: 
                 // Smallest-first max-min fair shares across requested members before considering the rest, so a short
                 // requested field hands its unused room to larger requested fields instead of unrequested `later` entries.
                 named_entries.sort_by_key(|(_, _, s, _)| *s);
+                // The least each named member can be cut to (`fit` to nothing: a short text is never cut, a long one
+                // keeps its start), as an entry of the map: what a member before it leaves it, when it can.
+                let least: Vec<usize> = named_entries
+                    .iter()
+                    .map(|(k, v, s, path)| entry(k, size(&fit_sized(v.clone(), *s, 0, "", path, named, &mut Vec::new()))))
+                    .collect();
                 let mut remaining_keys: usize = named_entries.iter().map(|(k, _, _, _)| entry(k, 0)).sum();
                 let mut remaining_named = named_entries.len();
                 let mut used = 2;
                 let mut out = serde_json::Map::new();
                 let mut full = false;
-                for (k, v, s, path) in named_entries {
+                for (j, (k, v, s, path)) in named_entries.into_iter().enumerate() {
                     let key_cost = entry(&k, 0);
+                    let reserve: usize = least[j + 1..].iter().sum();
                     let room_for_named = budget.saturating_sub(used + remaining_keys);
                     let share = s.min(room_for_named / remaining_named);
                     remaining_keys = remaining_keys.saturating_sub(key_cost);
@@ -2015,13 +2042,15 @@ fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: 
                     let mut fitted = fit_sized(v.clone(), s, share, &pointer, &path, named, &mut member_cuts);
                     let mut kept = size(&fitted);
                     let fits_left = |n: usize| used + entry(&k, n) <= budget;
+                    let leaves_the_rest = |n: usize| used + entry(&k, n) + reserve <= budget;
                     // A member fitted to its share can still come out over it (a short text is never cut, so the
                     // rest of it is cut against less than its share says). It is cut again to a smaller target until
                     // it fits its own share, so the named members after it keep theirs; one that cannot come down
-                    // that far takes what the map has left.
-                    if (kept > share || !fits_left(kept)) && share > 0 {
-                        let refit = |fits: &dyn Fn(usize) -> bool| {
-                            let (mut lo, mut hi) = (0usize, share.saturating_sub(1));
+                    // that far is cut to what leaves each named member after it the least it can be cut to, and only
+                    // where even that is too much does it take what the map has left.
+                    if (kept > share || !leaves_the_rest(kept)) && share > 0 {
+                        let refit = |most: usize, fits: &dyn Fn(usize) -> bool| {
+                            let (mut lo, mut hi) = (0usize, most);
                             let mut best: Option<(Value, usize, Vec<Cut>)> = None;
                             for _ in 0..8 {
                                 if lo > hi {
@@ -2042,8 +2071,9 @@ fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: 
                             }
                             best
                         };
-                        let best = if kept > share { refit(&|n| n <= share && fits_left(n)) } else { None };
-                        let best = best.or_else(|| if fits_left(kept) { None } else { refit(&fits_left) });
+                        let best = if kept > share { refit(share - 1, &|n| n <= share && fits_left(n)) } else { None };
+                        let best = best.or_else(|| if leaves_the_rest(kept) { None } else { refit(budget.saturating_sub(used + reserve), &leaves_the_rest) });
+                        let best = best.or_else(|| if fits_left(kept) { None } else { refit(share - 1, &fits_left) });
                         if let Some((cand, cand_size, try_cuts)) = best {
                             fitted = cand;
                             kept = cand_size;
@@ -3525,6 +3555,40 @@ mod tests {
         let before = small.clone();
         held_to_ceiling(&mut small, &[], &[]);
         assert_eq!(small, before, "a reply under the ceiling is untouched");
+    }
+
+    /// A named member of a wide map that cannot come down to its share (its short text is never cut) is cut to what
+    /// leaves the next named member the least it can be cut to, so both fit, rather than to what fits beside nothing.
+    #[test]
+    fn a_named_member_over_its_share_leaves_the_next_named_member_its_least() {
+        let mut map: serde_json::Map<String, serde_json::Value> = (0..25).map(|i| (format!("menu{i:02}"), serde_json::json!({ "text": "y".repeat(90) }))).collect();
+        map.insert("a".into(), serde_json::json!({ "short": "s".repeat(720), "long": "l".repeat(1500) }));
+        map.insert("b".into(), serde_json::json!("b".repeat(3000)));
+        let (kept, _) = fit_reply(serde_json::json!({ "m": map }), 1200, &["m.a".into(), "m.b".into()]);
+        assert!(size(&kept) <= 1200, "{} bytes", size(&kept));
+        assert!(kept["m"]["a"].is_object() && kept["m"]["b"].is_string(), "both named members fit: a {} bytes, b {}", size(&kept["m"]["a"]), kept["m"]["b"]);
+    }
+
+    /// The reply the agent is handed is within the ceiling with what says its texts were cut (`texts_cut`) in it. The
+    /// npm registry's answer for a package, 28 Nov 2026: fifteen named versions kept whole, the reply went out at 33,098
+    /// bytes, its four 913-character signatures cut to fit the ceiling and the 537-byte `texts_cut` added after.
+    #[test]
+    fn the_reply_with_its_texts_cut_said_fits_the_ceiling() {
+        // Over by three texts and most of a fourth: four cut whole leave less room than `texts_cut` takes.
+        let target = REPLY_BUDGET + 3 * 913 + 800;
+        let with = |n: usize, pad: usize| {
+            let texts: Vec<String> = (0..n).map(|i| format!("{i:02}{}", "g".repeat(911))).collect();
+            // Numbers, no text: never cut.
+            serde_json::json!({ "how": "browse", "texts": texts, "pad": vec![0; pad] })
+        };
+        let n = (1..).find(|&n| size(&with(n + 1, 1)) > target).unwrap();
+        let pad = (1..).find(|&p| size(&with(n, p + 1)) > target).unwrap();
+        let mut reply = with(n, pad);
+        assert!((target - 1..=target).contains(&size(&reply)), "{}", size(&reply));
+        held_to_ceiling(&mut reply, &[], &[]);
+        assert!(reply["texts_cut"]["cuts"].as_array().is_some_and(|c| !c.is_empty()), "{}", reply["texts_cut"]);
+        assert!(size(&reply) <= REPLY_BUDGET, "the reply is {} bytes, over the {REPLY_BUDGET} ceiling", size(&reply));
+        assert!(reply["texts_cut"]["note"].as_str().is_some_and(|n| n.contains("32 KB")), "the note is never itself cut: {}", reply["texts_cut"]);
     }
 
     /// A reply over the ceiling with no text in it is left as it is, said in the log: there is nothing a cut could keep

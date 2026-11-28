@@ -2190,6 +2190,8 @@ pub(crate) mod slow {
         takes: Option<std::time::Duration>,
         /// What the walk found, when it found nothing for the value (`Unlearned::Nothing`): the reply is that.
         nothing: Option<String>,
+        /// The data the walk's answer carries, when a test gives it (else one desk lamp).
+        data: Option<Value>,
         /// How many dos of the page started.
         pub(crate) started: AtomicUsize,
         /// Whether one saw its ask's stop flag set.
@@ -2203,6 +2205,13 @@ pub(crate) mod slow {
     /// Makes a do of `url` take `takes`, or until its ask gives up.
     pub(crate) fn make(url: &str, takes: Option<std::time::Duration>) -> Arc<Slow> {
         let slow = Arc::new(Slow { takes, ..Slow::default() });
+        PAGES.locked().push((url.to_string(), slow.clone()));
+        slow
+    }
+
+    /// Makes a do of `url` take `takes` and answer with `data`.
+    pub(crate) fn answers(url: &str, takes: std::time::Duration, data: Value) -> Arc<Slow> {
+        let slow = Arc::new(Slow { takes: Some(takes), data: Some(data), ..Slow::default() });
         PAGES.locked().push((url.to_string(), slow.clone()));
         slow
     }
@@ -2231,7 +2240,8 @@ pub(crate) mod slow {
         if let Some(why) = &slow.nothing {
             return Some(Ok(super::nothing(why)));
         }
-        Some(Ok(json!({ "how": "learned", "picked_by": "a test", "route": { "id": "slow" }, "result": { "ok": true, "data": { "items": [{ "name": "desk lamp" }] } } })))
+        let data = slow.data.clone().unwrap_or_else(|| json!({ "items": [{ "name": "desk lamp" }] }));
+        Some(Ok(json!({ "how": "learned", "picked_by": "a test", "route": { "id": "slow" }, "result": { "ok": true, "data": data } })))
     }
 }
 
