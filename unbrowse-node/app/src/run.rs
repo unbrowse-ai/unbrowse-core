@@ -2207,10 +2207,12 @@ fn fit_measured(v: serde_json::Value, m: &Measured, budget: usize, at: &str, nam
             // Hundreds of records filed by id (a map, not a list) can't each be cut to a share smaller than one of
             // them: each came back whole and the reply went out at three times its budget. Such a map is a list: it
             // keeps the members the caller named, then its first others whole while they fit, and says how many. So
-            // is one whose members can't all come down to fit.
+            // is one whose members can't all come down to fit beside what the fields named in it want: kept as an
+            // object of every member, the room goes to those nobody named (a package version's 23 other fields, and
+            // 0 of its 27 named dependencies).
             let mut sizes: Vec<usize> = m.parts.iter().map(|p| p.size).collect();
             sizes.sort_unstable();
-            if members.len() > MANY_MEMBERS && (sizes[sizes.len() / 2] > room / members.len() || m.kept_least > budget) {
+            if members.len() > MANY_MEMBERS && (sizes[sizes.len() / 2] > room / members.len() || m.kept_least + m.want > budget) {
                 let total = members.len();
                 let entry = |k: &str, n: usize| text_bytes(k) + 1 + n + 1;
                 // The named members, the least first, each given the least it can be cut to while those fit: what is
@@ -3769,14 +3771,28 @@ mod tests {
     }
 
     /// What a field names is given what it wants before the unnamed bulk around it: sixteen versions of a package
-    /// named, fifteen by their tarball and one by its dependencies, each version holding a readme nobody named. The
-    /// dependencies are kept whole and every tarball exactly. Shared out by each named version's whole bulk, the room
-    /// went to the readmes and the reply kept 20 of 27 dependencies (the npm registry, 28 Nov 2026).
+    /// named, fifteen by their tarball and one by its dependencies, each version holding a readme nobody named, and
+    /// none or as many small fields as a registry's version has (more than a wide map's twenty). The dependencies are
+    /// kept whole and every tarball exactly. Shared out by each named version's whole bulk, the room went to the
+    /// readmes (20 of 27 dependencies kept); with every member of a wide version kept at its least, to its unnamed
+    /// members (0 of 27): the npm registry, 28 Nov 2026.
     #[test]
     fn a_named_field_is_given_what_it_wants_before_the_bulk_around_it() {
-        let version = |v: String| serde_json::json!({ "name": "pkg", "version": v, "description": "d".repeat(300), "license": "MIT",
-            "homepage": "h".repeat(200), "readme": "r".repeat(4000), "dist": { "tarball": format!("https://registry.example/pkg/-/pkg-{v}.tgz"),
-            "shasum": "s".repeat(40), "integrity": "i".repeat(100), "signatures": [{ "keyid": "k".repeat(50), "sig": "g".repeat(400) }] } });
+        for small in [0, 16, 24] {
+            a_named_field_wants_first_with(small);
+        }
+    }
+
+    fn a_named_field_wants_first_with(small: usize) {
+        let version = |v: String| {
+            let mut o = serde_json::json!({ "name": "pkg", "version": v, "description": "d".repeat(300), "license": "MIT",
+                "homepage": "h".repeat(200), "readme": "r".repeat(4000), "dist": { "tarball": format!("https://registry.example/pkg/-/pkg-{v}.tgz"),
+                "shasum": "s".repeat(40), "integrity": "i".repeat(100), "signatures": [{ "keyid": "k".repeat(50), "sig": "g".repeat(400) }] } });
+            for f in 0..small {
+                o[format!("f{f:02}")] = serde_json::json!("v".repeat(40));
+            }
+            o
+        };
         let mut versions: serde_json::Map<String, serde_json::Value> = (0..40).map(|i| (format!("1.{i}.0"), version(format!("1.{i}.0")))).collect();
         let mut last = version("5.1.0".into());
         last["dependencies"] = (0..27).map(|i| (format!("dep-{i:02}"), serde_json::json!(format!("^{i}.0.0 || ~{i}.1.0")))).collect::<serde_json::Map<_, _>>().into();
@@ -3788,7 +3804,22 @@ mod tests {
         for i in 0..15 {
             assert_eq!(kept["versions"][format!("1.{i}.0")]["dist"]["tarball"], format!("https://registry.example/pkg/-/pkg-1.{i}.0.tgz"));
         }
-        assert_eq!(kept["versions"]["5.1.0"]["dependencies"].as_object().map_or(0, |d| d.len()), 27, "{}", kept["versions"]["5.1.0"]["dependencies"]);
+        assert_eq!(kept["versions"]["5.1.0"]["dependencies"].as_object().map_or(0, |d| d.len()), 27, "with {small} small fields: {}", kept["versions"]["5.1.0"]["dependencies"]);
+    }
+
+    /// A map wide enough to drop members drops those nobody named before it starves one a field names: a version of
+    /// a package, 25 members, its dependencies named, given less than every member at its least beside the
+    /// dependencies whole. Kept as an object of every member, the room went to the unnamed ones and the npm
+    /// registry's reply kept 0 of 27 dependencies (28 Nov 2026).
+    #[test]
+    fn a_wide_map_drops_unnamed_members_before_it_starves_a_named_one() {
+        let mut version: serde_json::Map<String, serde_json::Value> = (0..24).map(|i| (format!("f{i:02}"), serde_json::json!("v".repeat(60)))).collect();
+        version.insert("dependencies".into(), (0..27).map(|i| (format!("dep-{i:02}"), serde_json::json!(format!("^{i}.0.0")))).collect::<serde_json::Map<_, _>>().into());
+        let whole = serde_json::json!({ "v": version });
+        let budget = size(&whole) - size(&whole["v"]["dependencies"]) / 2;
+        let (kept, _) = fit_reply(whole, budget, &["v.dependencies".into()]);
+        assert!(size(&kept) <= budget, "{} bytes of {budget}", size(&kept));
+        assert_eq!(kept["v"]["dependencies"].as_object().map_or(0, |d| d.len()), 27, "{}", kept["v"]);
     }
 
     /// A map named whole is kept first, as a whole, and cut as any wide map is: its first members while they fit.
