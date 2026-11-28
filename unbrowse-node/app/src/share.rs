@@ -510,7 +510,30 @@ impl Bodies for Served {
 /// One whose site opted out for Unbrowse in its robots rules, as the node last read them (`optout::known_refusal`,
 /// R4.32), stands no more either: nothing is sent to the chain for it, and the owner is told (`autolist::opted_out`).
 pub fn listed_today(r: &store::Route) -> bool {
-    r.listing.as_ref().is_some_and(|l| l.live) && r.fetched.is_none() && recipe::of_route(r).is_ok() && crate::optout::known_refusal(r).is_none()
+    r.listing.as_ref().is_some_and(|l| l.live) && r.fetched.is_none() && stands_today(r).is_ok() && crate::optout::known_refusal(r).is_none()
+}
+
+/// Why the node's own route would not be listed today, if it wouldn't: it fails the check every new listing crosses
+/// (`recipe::of_route`), or a body this node lists for it, any version it still holds, is one its callers would refuse
+/// ([`hands_on`]). The route compiled today is not the body already listed: a part a new body leaves out because a
+/// rule now refuses it (a sign-in, `setups::shared`) is still in the old one, which is what callers are served.
+pub fn stands_today(r: &store::Route) -> Result<(), String> {
+    recipe::of_route(r)?;
+    for content_id in listing::bodies_listed_for(&r.id) {
+        if recipe::load_body(&content_id).is_some() {
+            hands_on(&content_id).map_err(|e| format!("the body it lists is one its callers would refuse: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The bytes of a body this node holds (`recipe::load_body`: they hash to its name), once they still pass what a listing
+/// of them crosses today (`recipe::still_shareable`): the only bytes it serves or announces. A body listed or kept
+/// before a rule was added, which its callers now refuse, is handed on no more, whoever's it is.
+pub(crate) fn hands_on(content_id: &str) -> Result<Vec<u8>, String> {
+    let bytes = recipe::load_body(content_id).ok_or("this node doesn't hold that body")?;
+    recipe::still_shareable(&bytes)?;
+    Ok(bytes)
 }
 
 /// Whether this node serves its own listing of `route_id`: only while the route stands as listed ([`listed_today`]). A
@@ -633,7 +656,8 @@ async fn release_within(node: &Node, from: PeerId, content_id: &str, payment: &[
     if crate::leak::taken_down(content_id) {
         return Err("that body was proven to leak a credential and is taken down".into());
     }
-    let bytes = recipe::load_body(content_id).ok_or("this node doesn't hold that body")?;
+    // Only a body its caller would run is served: one kept or listed before a rule was added is not, whoever's it is.
+    let bytes = hands_on(content_id).map_err(|e| format!("this node doesn't serve that body: {e}"))?;
     let v = network::BodyVoucher::from_bytes(payment)?;
     // The entry is the one the voucher pays for, so long as its listing names this body; an entry whose listing
     // names another is paid for with another body's voucher. A node that keeps the body for one entry also serves it
@@ -718,6 +742,10 @@ pub async fn provide(node: &Node, content_id: &str, own: bool) {
         return;
     }
     if node.share.refused(content_id).is_some() || crate::leak::taken_down(content_id) {
+        return;
+    }
+    // A body this node wouldn't serve (`hands_on`) isn't announced: a caller sent here would be refused it.
+    if recipe::load_body(content_id).is_some() && hands_on(content_id).is_err() {
         return;
     }
     if let Err(e) = net.provide_body(content_id).await {
@@ -1853,6 +1881,72 @@ mod tests {
         let n = store_node();
         recipe::drop_body(&id);
         may_run_kept(&n, &route).unwrap();
+    }
+
+    /// A listing stands only while the body it serves is one its callers would run (`recipe::recheck`, under the rule a
+    /// fetched body runs by), not only while its route would compile today. A body listed before a rule was added (here
+    /// a sign-in that sets `_method`, refused since) is served, announced and counted as standing no more, and is due
+    /// for withdrawal, though the route compiled today lists: the node's own sign-in that breaks the rule is left out of
+    /// a new body (`setups::shared`), never out of the one already listed.
+    #[tokio::test]
+    async fn a_listing_stands_only_while_its_callers_would_run_the_body_it_serves() {
+        use unbrowse_learn::graph::Body;
+        let _home = store::scratch_home("listed-body-refused");
+        let n = store_node();
+        let site = "shop.example.com";
+        let mut route = fetched_route(serde_json::json!([step("https://shop.example.com/api/items", sid())]));
+        (route.id, route.site, route.root, route.fetched) = ("own".into(), site.into(), "https://shop.example.com/".into(), None);
+        route.listing = Some(store::Listing { entry_id: format!("{:#x}", chain::test_entry("own")), tx: String::new(), listed_at: 1, live: true });
+        store::save_route(&route).unwrap();
+        let today = recipe::of_route(&route).expect("the route lists today");
+        // The site's sign-in, as an older build put it in the body it listed.
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+            "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example.com/session", "needs_browser": false,
+            "body": { "kind": "form", "fields": [["email", null], ["password", null]] },
+            "fields": [
+                { "loc": { "in": "form", "key": "email" }, "class": "input", "name": recipe::LOGIN_ACCOUNT, "secret": false, "default": null },
+                { "loc": { "in": "form", "key": "password" }, "class": "input", "name": recipe::LOGIN_SECRET, "secret": true, "default": null }
+            ] }] }))
+        .unwrap();
+        let mut sign_in_route = store::Route::from_graph("sign-in".into(), "POST".into(), "https://shop.example.com/".into(), graph).unwrap();
+        (sign_in_route.walk_without_fragment, sign_in_route.read_by) = (true, Some(crate::store::ReadBy::current()));
+        let clean = recipe::compile(&sign_in_route).unwrap();
+        recipe::sign_in_admitted(&clean, site).expect("the sign-in passes every rule but the new one");
+        let mut overrides = clean.clone();
+        let last = overrides.steps.last_mut().unwrap();
+        let Some(Body::Form { mut fields }) = last.body.as_deref().map(|t| serde_json::from_str(t).unwrap()) else { panic!("a form") };
+        fields.push(("_method".into(), Some("PUT".into())));
+        last.body = Some(serde_json::to_string(&Body::Form { fields }).unwrap());
+        last.fields.push(recipe::RecipeField { loc: unbrowse_learn::Loc::Form("_method".into()), from: recipe::Source::Constant { value: "PUT".into(), seen_in: None } });
+        let listed_with = |sign_in: &recipe::Recipe| {
+            let body = recipe::canonical(&recipe::Recipe { sign_in: Some(Box::new(sign_in.clone())), ..today.clone() });
+            let content_id = recipe::save_body(&body).unwrap();
+            let listing: listing::SignedListing = serde_json::from_value(serde_json::json!({
+                "route_id": "own", "site": site, "content_id": content_id, "agent_id": "7", "version": 1, "supersedes": null,
+                "terms": { "description": "the shop's items", "response": null, "price": listing::Price::default() }, "sig": ""
+            }))
+            .unwrap();
+            listing::keep_book(&n.chain, &listing::Book { listings: vec![listing::Kept { listing, leaf: FixedBytes::ZERO, root: None }], roots: vec![] });
+            (body, content_id)
+        };
+        // A body its callers run stands, and is served.
+        let (body, ok) = listed_with(&clean);
+        recipe::recheck(&body, &ok, Egress::Foreign).expect("a caller runs it");
+        assert!(listed_today(&route) && !held(&n.chain, &ok).is_empty());
+        assert_eq!(hands_on(&ok).unwrap(), body, "and its bytes go out");
+        assert!(crate::autolist::no_longer_listed(&[route.clone()]).is_empty());
+        // One its callers refuse does not, whatever the route compiles to today.
+        let (body, refused) = listed_with(&overrides);
+        let e = recipe::recheck(&body, &refused, Egress::Foreign).unwrap_err().to_string();
+        assert!(e.contains("overrides the request method"), "{e}");
+        assert!(recipe::of_route(&route).is_ok(), "the route itself still lists");
+        assert!(!listed_today(&route), "not served, spread or announced");
+        assert!(held(&n.chain, &refused).is_empty(), "no entry serves it");
+        // Nor does a release or an announcement hand it on, whoever's the entry it is asked under (a kept body too).
+        assert!(hands_on(&refused).unwrap_err().contains("overrides the request method"));
+        let due = crate::autolist::no_longer_listed(&[route.clone()]);
+        assert_eq!(due.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["own"], "its withdrawal is due");
+        assert!(due[0].1.contains("overrides the request method"), "and says why: {}", due[0].1);
     }
 
     /// Bodies are kept one store per home, and books one per deployment: a body listed on a chain this node has moved off

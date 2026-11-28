@@ -736,13 +736,21 @@ static BOOK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The bodies this node lists under any deployment it keeps a book for. Bodies live in one store per home whatever the
 /// chain, so a node moved to another network still serves, and still pins, what it lists on the one it left.
 pub fn listed_bodies() -> std::collections::HashSet<String> {
-    let Ok(files) = std::fs::read_dir(store::home()) else { return Default::default() };
-    files
+    kept_in_every_book().map(|k| k.listing.content_id).collect()
+}
+
+/// The bodies this node lists for `route_id`, every version, under any deployment it keeps a book for.
+pub fn bodies_listed_for(route_id: &str) -> std::collections::BTreeSet<String> {
+    kept_in_every_book().filter(|k| k.listing.route_id == route_id).map(|k| k.listing.content_id).collect()
+}
+
+fn kept_in_every_book() -> impl Iterator<Item = Kept> {
+    std::fs::read_dir(store::home())
+        .into_iter()
+        .flatten()
         .flatten()
         .filter(|f| f.file_name().to_string_lossy().starts_with("listings-"))
         .flat_map(|f| store::read_json::<Book>(&f.path(), &unbrowse_files::LISTINGS).listings)
-        .map(|k| k.listing.content_id)
-        .collect()
 }
 
 pub fn load_book(chain: &chain::Chain) -> Book {

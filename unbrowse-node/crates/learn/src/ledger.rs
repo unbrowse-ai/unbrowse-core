@@ -35,7 +35,14 @@ pub fn writes(step: &Step) -> bool {
 pub fn writes_as(step: &Step, foreign: bool) -> bool {
     // A foreign step that carries a payload is a write whatever its method: a GET with a body is a state change a
     // method check cannot see (U3). Holding both the store and the ledger to this one rule keeps retries consistent.
-    (foreign && step.body.is_some()) || Call::of(step, foreign).writes()
+    (foreign && sends_a_payload(step)) || Call::of(step, foreign).writes()
+}
+
+/// Whether a step's request goes out with a body. `Body::Other` keeps no bytes of the body it stands for, so nothing
+/// can send it (`replay::request_body` refuses it, and a browser sends no body on a GET): it is no payload. An upload
+/// sends the caller's file, so it is one.
+fn sends_a_payload(step: &Step) -> bool {
+    step.body.as_ref().is_some_and(|b| !matches!(b, crate::graph::Body::Other))
 }
 
 /// A step as the rule of writes reads it: what a graph's step holds and a step learned by example holds too, so
@@ -406,6 +413,26 @@ mod tests {
             step(0, "POST", "https://shop.example/api/session", true),
             step(1, "POST", "https://shop.example/api/orders", false),
         ]))
+    }
+
+    /// A foreign GET or HEAD is a write when its body can go out, whatever its method says (U3), and only then: a body
+    /// the route keeps no bytes of (`Body::Other`) is never sent (`replay::request_body` refuses it, and a browser sends
+    /// no body on a GET), so it changes nothing a bare GET doesn't. The node's own walk is read by its method alone.
+    #[test]
+    fn a_foreign_get_writes_only_with_a_body_that_can_go_out() {
+        let with = |method: &str, body: Option<Body>| Step { body, ..step(0, method, "https://shop.example/api/a", false) };
+        let json = || Some(Body::Json { template: serde_json::json!({ "q": "x" }), types: Default::default() });
+        let form = || Some(Body::Form { fields: vec![("_method".into(), Some("DELETE".into()))] });
+        for method in ["GET", "HEAD"] {
+            assert!(writes_as(&with(method, json()), true), "{method} with a JSON body");
+            assert!(writes_as(&with(method, form()), true), "{method} with a form body");
+            assert!(!writes_as(&with(method, Some(Body::Other)), true), "{method} whose body has no bytes to send");
+            assert!(!writes_as(&with(method, None), true), "{method} with no body");
+            assert!(!writes_as(&with(method, json()), false), "the node's own {method} reads by its method");
+        }
+        // Any other foreign method is a write, a body it can send or not.
+        assert!(writes_as(&with("POST", Some(Body::Other)), true));
+        assert!(writes_as(&with("DELETE", None), true));
     }
 
     /// The money rule: a write whose request may have reached the site is never healed and retried, and the caller is
