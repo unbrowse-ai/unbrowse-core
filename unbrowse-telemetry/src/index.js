@@ -361,8 +361,9 @@ function admin(request, env) {
 //   DELETE /v1/ours  {"kind": …, "value": …}
 //
 // An install of ours (a team member's node, a test box) or a version never offered to anyone (a device test build):
-// the counts leave it out from then on, and `ours` shows what was left out. "offered" is the other way round: a
-// prerelease build the site's Download buttons serve, so its installs are people's (every other prerelease is ours,
+// the counts leave it out from then on (all of an install's events, or every event of a version), and `ours` shows
+// what was left out. "offered" is the other way round: a prerelease build the site's Download buttons serve, so its
+// events are people's (every other prerelease's events are ours,
 // UNB-315). "version" and "offered" say opposite things of one version, so adding either takes the other off, in one
 // batch: the later word wins. 404 without the token, as the stats door.
 
