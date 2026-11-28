@@ -1325,16 +1325,30 @@ def _passing(history: dict, cold: str, twins) -> bool:
 
 
 def _raise_floor(bench_dir: Path) -> list[str]:
-    """Add every site whose cold and warm both pass now to the floor. The floor only rises: nothing is ever removed."""
+    """The floor only rises. A site joins once its cold and its warm pass, holding every twin that passed; a twin of a
+    floor site that passes later joins its site's floor. Nothing is ever removed: the ratchet holds each contract that
+    once passed, and only those."""
     cr_path = bench_dir / ".contract-runs" / "check-results.json"
     history = json.loads(cr_path.read_text()) if cr_path.is_file() else {}
     floor = _read_floor(bench_dir)
     raised = []
+    grew = False
+    ok = lambda n: history.get(n, {}).get("status") == "PASS"
     for site, (cold, twins) in _site_contracts(bench_dir).items():
-        if site not in floor["sites"] and _passing(history, cold, twins):
-            floor["sites"][site] = {"since": history[cold].get("checked") or _utc_now(), "cold": cold, "twins": list(twins)}
-            raised.append(site)
-    if raised:
+        passing = [n for n in twins if ok(n)]
+        held = floor["sites"].get(site)
+        if held is None:
+            warm = [n for n in twins if n.endswith("-warm")]
+            if ok(cold) and all(ok(n) for n in warm):
+                floor["sites"][site] = {"since": history[cold].get("checked") or _utc_now(), "cold": cold, "twins": passing}
+                raised.append(site)
+        else:
+            had = held.get("twins") or ([held["warm"]] if held.get("warm") else [])
+            new = [n for n in passing if n not in had]
+            if new:
+                held["twins"] = had + new
+                grew = True
+    if raised or grew:
         tmp = bench_dir / f"{FLOOR_FILE}.tmp"
         tmp.write_text(json.dumps(floor, indent=2) + "\n")
         tmp.replace(bench_dir / FLOOR_FILE)
@@ -1436,14 +1450,15 @@ def cmd_ratchet(args: argparse.Namespace) -> int:
     pairs = _site_contracts(bench_dir)
     changed = []
     for site, held in sorted(floor.items()):
-        cold, twins = pairs.get(site, (held.get("cold"), tuple(held.get("twins") or ([held["warm"]] if held.get("warm") else []))))
+        cold = held.get("cold") or pairs.get(site, (None, ()))[0]
+        twins = tuple(held.get("twins") or ([held["warm"]] if held.get("warm") else []))
         if not cold or not _passing(history, cold, twins):
             now = " ".join(f"{n.rsplit('-', 1)[-1]}={history.get(n, {}).get('status', 'unrun')}" for n in (cold, *twins))
             failing = next((n for n in (cold, *twins) if history.get(n, {}).get("status") != "PASS"), cold)
             ev = bench_dir / "evidence" / f"{failing}.json"
             changed.append(site)
             print(f"CHANGED top1k:{site} passed since {held.get('since')}, now {now} (evidence {ev})", flush=True)
-    passing = sum(1 for site in floor if site in pairs and _passing(history, *pairs[site]))
+    passing = sum(1 for site, held in floor.items() if site not in changed)
     print(f"RATCHET passes {passing} of a floor of {len(floor)}; {len(changed)} changed", flush=True)
     return 1 if changed else 0
 

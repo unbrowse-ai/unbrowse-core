@@ -510,7 +510,15 @@ class NativeBenchTests(unittest.TestCase):
             self.assertEqual(results["top1k-a-example-none"]["status"], "PASS")
             self.assertEqual(results["top1k-b-example-none"]["status"], "FAIL", "records served for a nonsense value")
             floor = json.loads((bench_dir / "pass-floor.json").read_text())
-            self.assertEqual(sorted(floor["sites"]), ["a.example", "r.example"], "a site joins the floor only once every twin passed")
+            self.assertEqual(sorted(floor["sites"]), ["a.example", "b.example", "r.example"], "a site joins once its cold and warm pass")
+            self.assertEqual(floor["sites"]["a.example"]["twins"], ["top1k-a-example-warm", "top1k-a-example-none"])
+            self.assertEqual(floor["sites"]["b.example"]["twins"], ["top1k-b-example-warm"], "the floor holds only what passed")
+            self.assertEqual(bench_contracts.main(["ratchet", "--bench-dir", str(bench_dir)]), 0, "b's failing nonsense twin never passed")
+
+            self._run(bench_dir, self._runner(root))  # b's nonsense twin passes now, and joins b's floor
+            self.assertIn("top1k-b-example-none", json.loads((bench_dir / "pass-floor.json").read_text())["sites"]["b.example"]["twins"])
+            self._run(bench_dir, self._runner(root), ECHO="a.example")
+            self.assertEqual(bench_contracts.main(["ratchet", "--bench-dir", str(bench_dir)]), 1, "a twin that passed and stopped is CHANGED")
 
     def test_a_reply_with_a_placeholder_or_a_link_that_is_no_address_fails_the_audit(self) -> None:
         task = {"id": "top1k:a.example"}
