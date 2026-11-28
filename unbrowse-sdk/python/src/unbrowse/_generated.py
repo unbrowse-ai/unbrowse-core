@@ -974,10 +974,20 @@ _LoginRequired = TypedDict('_LoginRequired', {'ref': 'str', 'site': 'str'})
 Login = TypedDict('Login', {'code': 'str', 'from': 'str'}, total=False)  # and _LoginRequired's
 
 
-class LoginsResult(TypedDict):
+class LoginsArgs(TypedDict, total=False):
+    site: str
+    """Filter logins to one site or domain."""
+
+
+class _LoginsResultRequired(TypedDict):
     logins: List[Login]
     cards: List[Card]
     sign_up: str
+
+
+class LoginsResult(_LoginsResultRequired, total=False):
+    total: int
+    truncated: bool
 
 
 class Money(TypedDict):
@@ -1865,7 +1875,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site", "wait_ms"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_challenge": {"tool": "unbrowse_challenge", "method": "POST", "path": "/v1/challenge", "renamed": [], "args": ["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], "required": ["action"], "sdk": ["challenge"], "cli": "challenge"},
     "unbrowse_observe": {"tool": "unbrowse_observe", "method": "POST", "path": "/v1/observe", "renamed": [], "args": ["goal", "session", "site"], "required": [], "sdk": ["observe"], "cli": "observe"},
-    "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
+    "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [{"http": "q", "tool": "site"}], "args": ["site"], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["browser", "fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
     "unbrowse_inspect": {"tool": "unbrowse_inspect", "method": "GET", "path": "/v1/routes/{id}/inspect", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["route_id"], "required": ["route_id"], "sdk": ["inspect"], "cli": "inspect"},
