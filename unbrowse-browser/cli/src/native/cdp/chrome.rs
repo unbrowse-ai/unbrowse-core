@@ -2493,16 +2493,32 @@ exec sleep 60
     #[test]
     fn webmcp_is_switched_on_by_the_name_chrome_157_and_later_know() {
         let features = |webmcp: bool| -> Vec<String> {
-            let result = build_chrome_args(&LaunchOptions { webmcp, ..Default::default() }).unwrap();
-            let flag = result.args.iter().find(|arg| arg.starts_with("--enable-features=")).unwrap().clone();
-            flag["--enable-features=".len()..].split(',').map(str::to_string).collect()
+            let result = build_chrome_args(&LaunchOptions {
+                webmcp,
+                ..Default::default()
+            })
+            .unwrap();
+            let flag = result
+                .args
+                .iter()
+                .find(|arg| arg.starts_with("--enable-features="))
+                .unwrap()
+                .clone();
+            flag["--enable-features=".len()..]
+                .split(',')
+                .map(str::to_string)
+                .collect()
         };
         let on = features(true);
         for name in ["WebMCP", "WebMCPTesting", "DevToolsWebMCPSupport"] {
             assert!(on.iter().any(|f| f == name), "{name} missing from {on:?}");
         }
         let off = features(false);
-        assert!(!off.iter().any(|f| f.starts_with("WebMCP") || f == "DevToolsWebMCPSupport"), "{off:?}");
+        assert!(
+            !off.iter()
+                .any(|f| f.starts_with("WebMCP") || f == "DevToolsWebMCPSupport"),
+            "{off:?}"
+        );
     }
 
     #[test]
