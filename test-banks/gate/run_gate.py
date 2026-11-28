@@ -132,8 +132,11 @@ WARM_RULES = (
     'longer asks, then replay the same ask. That is the only browser step a warm ask may take; report a gate only when '
     'the node could not pass it.\n'
     '- A complete answer is what the Task asks for from the site\'s own result list for this Task\'s query: the records '
-    'the Task names, all of them when the site has fewer, and none when the site verifiably has none for the query. A reply '
-    'that lists one of this Task\'s values in ignored_inputs did not answer the query, whatever it returned.\n'
+    'the Task names, all of them when the site has fewer, and none when the site verifiably has none for the query. '
+    'ignored_inputs lists input names, never values. A reply whose ignored_inputs (for a goal call, in its result) lists the '
+    'name of an input did not use the value it was sent under that name, so it did not answer the query, whatever it '
+    'returned; its inputs lists the names the route does take. Then call the same route once more with that value under '
+    'the name from inputs that stands for it, and if there is none, go on to the next saved route.\n'
     '- If the goal call\'s reply is not a complete answer, call each saved route it did not already answer with, by its ID, '
     'using unbrowse_call with browser: "never" and the current task\'s values, one at a time, and judge each reply by what it '
     'returned: stop at the first complete answer. A route the goal call already answered with is called again only to '
@@ -803,6 +806,7 @@ def _todo(args):
 
 
 def cmd_prepare(args):
+    os.makedirs(args.dir, exist_ok=True)  # the folder the next steps read, even when nothing is left to run
     todo = _todo(args)
     cold = [t for t in todo if not t.get("after")]
     paired = {t["after"] for t in todo if t.get("after")} if args.slice else set()
@@ -834,7 +838,8 @@ def cmd_warm_args(args):
     """Write each warm run's arguments from its pending ones, naming the routes its cold ask saved: read from that ask's
     own output, in the same round, with the reader twin_outcome scores by. Runs with no credential, between the waves."""
     n = 0
-    for d in sorted(x for x in os.listdir(args.dir) if x.startswith("round-")):
+    rounds = os.listdir(args.dir) if os.path.isdir(args.dir) else []  # nothing prepared: no warm run to write
+    for d in sorted(x for x in rounds if x.startswith("round-")):
         folder, warm = os.path.join(args.dir, d), os.path.join(args.dir, d, "warm")
         if not os.path.isdir(warm):
             continue
