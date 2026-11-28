@@ -1339,7 +1339,7 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
     let mut found: Vec<_> = routes
         .iter()
         .filter(|r| !r.write && r.fetched.is_none() && !r.judged.named && fits(r, url))
-        .filter(|r| release || explicit_read || reads_in_its_words(goal, &r.what))
+        .filter(|r| release || explicit_read || reads_in_its_words(goal, &r.what, url))
         .filter(|r| !release || page.as_ref().is_some_and(|page| url::Url::parse(&r.root).is_ok_and(|root| &root == page)))
         .filter_map(|r| {
             let step = r.graph.steps.last();
@@ -1392,10 +1392,13 @@ fn asked_of(goal: &str, url: &str) -> std::collections::BTreeSet<String> {
 /// Whether `goal`, though it names no read verb, reads what a route was learned for (`route_what`) in other words: a
 /// goal says its command first, so it opens with a word the route's own goal says ("current share price of NVDA" of a
 /// route for "current share price of AAPL", "IMDb rating of The Godfather" of one for the Shawshank's), and that word
-/// is not followed by an object of its own ("refund the fee", "cancel my order"). A goal that opens with a word the
-/// route never says ("refund the booking amount" of a route for "get the booking amount") asks for something the
-/// route doesn't do, a change the engine may have no word for (`goal::asks_a_change`), and is never read by it.
-fn reads_in_its_words(goal: &str, route_what: &str) -> bool {
+/// is not followed by a thing it acts on. A goal that opens with a word the route never says ("refund the booking
+/// amount" of a route for "get the booking amount") asks for something the route doesn't do, a change the engine may
+/// have no word for (`goal::asks_a_change`), and is never read by it. Nor is a word followed by its object, whatever
+/// the route's goal says: an article or a pronoun ("refund the fee", "cancel my order"), an id ("refund 1042"), or the
+/// page's own thing, a piece of its address (`/bookings/1042`: "refund booking 1042"). Followed by what is read of
+/// the thing ("refund status", "the refund amount"), the word names it, and the goal reads.
+fn reads_in_its_words(goal: &str, route_what: &str, url: &str) -> bool {
     const OPENS: [&str; 4] = ["please", "the", "a", "an"];
     const OBJECTS: [&str; 22] = [
         "the", "a", "an", "my", "your", "our", "their", "his", "her", "its", "this", "that", "these", "those", "all", "every", "each", "some", "me", "us",
@@ -1403,7 +1406,16 @@ fn reads_in_its_words(goal: &str, route_what: &str) -> bool {
     ];
     let mut words = goal.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).filter(|w| !w.is_empty()).skip_while(|w| OPENS.contains(&w.as_str()));
     let (Some(first), second) = (words.next(), words.next()) else { return false };
-    unbrowse_learn::goal::words(route_what).contains(&first) && !second.is_some_and(|w| OBJECTS.contains(&w.as_str()))
+    let address: Vec<String> = url::Url::parse(url)
+        .ok()
+        .map(|u| {
+            let pieces = u.path_segments().into_iter().flatten().map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned());
+            pieces.chain(u.query_pairs().map(|(_, v)| v.into_owned())).flat_map(|p| p.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>()).collect()
+        })
+        .unwrap_or_default();
+    let the_thing = |w: &str| address.iter().any(|p| p == w || p.strip_suffix('s') == Some(w) || w.strip_suffix('s') == Some(p.as_str()));
+    let acted_on = |w: &str| OBJECTS.contains(&w) || w.chars().any(|c| c.is_ascii_digit()) || the_thing(w);
+    unbrowse_learn::goal::words(route_what).contains(&first) && !second.is_some_and(|w| acted_on(&w))
 }
 
 /// Routes learned on another page of the collection `url` is in (the same address but its last piece), taking no
@@ -1424,7 +1436,7 @@ pub(super) fn sibling_routes<'a>(routes: &'a [store::Route], goal: &str, url: &s
         .filter(|r| r.graph.steps.last().and_then(|s| url::Url::parse(&s.url.replace('{', "%7B").replace('}', "%7D")).ok()).is_none_or(|t| t.path().trim_end_matches('/') != url::Url::parse(&r.root).map(|u| u.path().trim_end_matches('/').to_string()).unwrap_or_default()))
         .filter(|r| url::Url::parse(&r.root).ok().as_ref().and_then(parent).as_ref() == Some(&mine))
         .filter(|r| unbrowse_learn::goal::fields(&r.what).into_iter().any(|f| asked.contains(&f.word)))
-        .filter(|r| unbrowse_learn::goal::only_reads(goal) || reads_in_its_words(goal, &r.what))
+        .filter(|r| unbrowse_learn::goal::only_reads(goal) || reads_in_its_words(goal, &r.what, url))
         .collect()
 }
 
