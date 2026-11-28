@@ -78,6 +78,8 @@ with open(os.path.join(HERE, "prompt.md")) as _f:
 # the slice tests cold, warm and authed calls on sites with heavy anti-bot); the plain prompt forbids an account.
 with open(os.path.join(HERE, "prompt-authed.md")) as _f:
     PROMPT_AUTHED = _f.read()
+with open(os.path.join(HERE, "prompt-login.md")) as _f:
+    PROMPT_LOGIN = _f.read()
 with open(os.path.join(HERE, "judge.md")) as _f:
     JUDGE = _f.read()
 # A warm twin is judged against its cold twin's answer, not its check alone (judge-warm.md).
@@ -335,14 +337,21 @@ def describe_check(rule):
     return " OR ".join(out)
 
 
+EXISTING_MCP = "__existing__"
+
+
 def claude_cmd(args, prompt, system, model, mcp=None):
+    use_existing = mcp == EXISTING_MCP
     cmd = [args.claude, "-p", prompt, "--model", model, "--output-format", "stream-json", "--verbose",
-           "--strict-mcp-config", "--disallowedTools", BLOCKED, "--no-session-persistence",
-           "--setting-sources", "project", "--system-prompt", system]
-    if mcp:
-        cmd += ["--mcp-config", mcp, "--allowedTools", "mcp__unbrowse", "--max-turns", str(args.max_turns)]
+           "--disallowedTools", BLOCKED, "--no-session-persistence", "--system-prompt", system]
+    if use_existing:
+        cmd += ["--setting-sources", "user,project", "--allowedTools", "mcp__unbrowse", "--max-turns", str(args.max_turns)]
     else:
-        cmd += ["--max-turns", "2"]
+        cmd += ["--strict-mcp-config", "--setting-sources", "project"]
+        if mcp:
+            cmd += ["--mcp-config", mcp, "--allowedTools", "mcp__unbrowse", "--max-turns", str(args.max_turns)]
+        else:
+            cmd += ["--max-turns", "2"]
     return cmd
 
 
@@ -647,7 +656,8 @@ def client_argv(args, task, mcp, *, paired_cold=False, saved=None):
     # Some practice forms store usernames in a 20-character column. Keep all 64 random bits.
     signup_name = "ubqa" + secrets.token_hex(8) if phase == "authed" else ""
     cold_rules = PAIRED_COLD_RULES if paired_cold else COLD_RULES
-    prompt = (PROMPT_AUTHED if phase == "authed" else PROMPT).format(
+    template = PROMPT_AUTHED if phase == "authed" else (PROMPT_LOGIN if phase == "login" else PROMPT)
+    prompt = template.format(
         task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
         today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps,
         phase_rules=(WARM_RULES if saved is None else WARM_RULES.replace(SAVED_SLOT, saved_line(saved)))
