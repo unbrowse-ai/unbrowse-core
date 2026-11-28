@@ -137,3 +137,57 @@ test("a pass for Clef is its own: a chain's pass doesn't open it, nor Clef's a c
   assert.match(readPass(gate.CLEF_SCOPE, forChain, now).why, /isn't signed by the node/);
   assert.match(readPass("arc-mainnet", forClef, now).why, /isn't signed by the node/);
 });
+
+// A body that yields `chunks` pieces of `size` bytes, counting how many were read.
+function counted(chunks, size, headers = {}) {
+  const read = { pieces: 0, cancelled: false };
+  const piece = new Uint8Array(size).fill(0x61);
+  const body = new ReadableStream({
+    pull(c) {
+      if (read.pieces === chunks) return c.close();
+      read.pieces += 1;
+      c.enqueue(piece);
+    },
+    cancel() {
+      read.cancelled = true;
+    },
+  });
+  return { request: new Request("https://gw.example/clef/p/v1/systemone", { method: "POST", body, headers, duplex: "half" }), read };
+}
+
+test("a body is held to its cap in bytes, not in characters", async () => {
+  const max = 1024;
+  const wide = "é".repeat(max / 2 + 1); // 513 characters, 1,026 bytes
+  assert.ok(wide.length <= max && new TextEncoder().encode(wide).length > max);
+  const post = (text) => new Request("https://gw.example/x", { method: "POST", body: text });
+  assert.equal((await gate.readBounded(post(wide), max)).tooBig, true, "over the cap in bytes");
+  assert.deepEqual(await gate.readBounded(post("é".repeat(max / 2)), max), { text: "é".repeat(max / 2) }, "at the cap, read whole");
+  assert.deepEqual(await gate.readBounded(post(""), max), { text: "" });
+});
+
+test("a body over its cap is refused without being read whole, however it is sent", async () => {
+  const max = 4 * 1024;
+  const streamed = counted(16 * 1024, 1024); // 16 MiB, no length said
+  assert.equal((await gate.readBounded(streamed.request, max)).tooBig, true);
+  assert.ok(streamed.read.pieces <= max / 1024 + 2, `read no more than the cap and a piece: ${streamed.read.pieces} pieces`);
+  assert.ok(streamed.read.cancelled, "the rest is never pulled");
+  // A length said over the cap is refused before a byte is read.
+  const said = counted(16 * 1024, 1024);
+  const declared = { headers: new Headers({ "content-length": String(16 * 1024 * 1024) }), body: said.request.body };
+  assert.equal((await gate.readBounded(declared, max)).tooBig, true);
+  assert.equal(said.read.pieces, 0, "nothing read");
+  const within = counted(3, 1024);
+  assert.deepEqual(await gate.readBounded(within.request, max), { text: "a".repeat(3 * 1024) });
+});
+
+test("every body the Worker reads is read within its cap", async () => {
+  const { readFileSync } = await import("node:fs");
+  const worker = readFileSync(new URL("../src/worker.js", import.meta.url), "utf8");
+  assert.doesNotMatch(worker, /request\.(text|json|arrayBuffer|formData|blob)\(/, "a body read with no cap: read it with gate.js readBounded");
+  assert.doesNotMatch(worker, /request\.body\b/, "a body read by hand: read it with gate.js readBounded");
+  for (const handler of ["join", "relay", "decide", "solve"]) {
+    const at = worker.indexOf(`function ${handler}(`);
+    const body = worker.slice(at, worker.indexOf("\n}\n", at));
+    assert.match(body, /readBounded\(request, MAX_[A-Z_]+\)/, `${handler} reads its body within a cap`);
+  }
+});
