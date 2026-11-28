@@ -351,10 +351,10 @@ mod tests {
         let pass = format!("{AA}.1900000000.0xsig");
         let sign = || if open.load(Ordering::SeqCst) { Ok(pass.clone()) } else { Err("the key isn't open".to_string()) };
         let (gw, none, now) = (Some("https://gw.example".to_string()), Refusals::default(), std::time::Instant::now());
-        assert_eq!(clef_base_from(gw.clone(), &none, now, &sign), None, "the key isn't open yet");
+        assert_eq!(clef_base_from(gw.clone(), &none, now, sign), None, "the key isn't open yet");
         open.store(true, Ordering::SeqCst);
-        assert_eq!(clef_base_from(gw.clone(), &none, now, &sign), Some(format!("https://gw.example/clef/{pass}")), "it opened: the next ask has Clef");
-        assert_eq!(clef_base_from(None, &none, now, &sign), None, "the gateway is off");
+        assert_eq!(clef_base_from(gw.clone(), &none, now, sign), Some(format!("https://gw.example/clef/{pass}")), "it opened: the next ask has Clef");
+        assert_eq!(clef_base_from(None, &none, now, sign), None, "the gateway is off");
     }
 
     /// A refusal is its service's and its key's alone: the chain's never keeps Clef off (Clef's never touches the chain:
