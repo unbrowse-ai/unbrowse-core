@@ -672,7 +672,7 @@ fn amount(v: &Value) -> bool {
     fn figure(v: &Value) -> bool {
         match v {
             Value::Number(_) => true,
-            Value::String(s) => money(s) || s.trim().replace(',', "").parse::<f64>().is_ok(),
+            Value::String(s) => money(s) || crate::fields::a_figure(s),
             _ => false,
         }
     }
