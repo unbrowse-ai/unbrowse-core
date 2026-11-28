@@ -1275,13 +1275,14 @@ fn ask_clef<T>(ask: impl Fn(&unbrowse_learn::judge::TypesafeJudge) -> Option<T>)
 /// Keychain's key. A later source is asked only when the earlier gave nothing, or, for the gateway, gave no answer at
 /// all (it refused the node, or was down or busy: `TypesafeJudge::went_unanswered`): then the same question goes to the
 /// Keychain's key, the model the node asked before it was on the gateway, and the log says so. A refusal is said to
-/// `refused`, so the node leaves the gateway's Clef alone for a while (`gateway::refuse_clef`). A gateway that answered,
+/// `refused` with the address it refused (its pass names the key), so a pass of that key leaves the gateway's Clef alone
+/// for a while (`gateway::refuse_clef`). A gateway that answered,
 /// even with an answer the rule won't take, is the answer.
 fn ask_clef_from<T>(
     named: Option<unbrowse_learn::judge::TypesafeJudge>,
     gateway: impl FnOnce() -> Option<unbrowse_learn::judge::TypesafeJudge>,
     keychain: impl FnOnce() -> Option<unbrowse_learn::judge::TypesafeJudge>,
-    refused: impl FnOnce(),
+    refused: impl FnOnce(&str),
     ask: impl Fn(&unbrowse_learn::judge::TypesafeJudge) -> Option<T>,
 ) -> Option<T> {
     if let Some(judge) = named {
@@ -1293,7 +1294,7 @@ fn ask_clef_from<T>(
             return answer;
         }
         if judge.refused() {
-            refused();
+            refused(&judge.api_base);
         }
         let next = keychain()?;
         eprintln!("judge: the gateway's Clef gave no answer{}, so the Keychain's key is asked", if judge.refused() { " (it refused this node)" } else { "" });
@@ -13067,10 +13068,10 @@ $(document).ready(function() {
         let at = |base: &str| Some(TypesafeJudge::through(base));
         let unasked = || -> Option<TypesafeJudge> { panic!("a later source was asked") };
         let base = |j: &TypesafeJudge| Some(j.api_base.clone());
-        assert_eq!(ask_clef_from(at("http://named"), unasked, unasked, || {}, base).as_deref(), Some("http://named"));
-        assert_eq!(ask_clef_from(None, || at("http://gw/clef/0xn.1.0xs"), unasked, || {}, base).as_deref(), Some("http://gw/clef/0xn.1.0xs"));
-        assert_eq!(ask_clef_from(None, || None, || at("http://keychain"), || {}, base).as_deref(), Some("http://keychain"));
-        assert_eq!(ask_clef_from(None, || None, || None, || {}, base), None);
+        assert_eq!(ask_clef_from(at("http://named"), unasked, unasked, |_| {}, base).as_deref(), Some("http://named"));
+        assert_eq!(ask_clef_from(None, || at("http://gw/clef/0xn.1.0xs"), unasked, |_| {}, base).as_deref(), Some("http://gw/clef/0xn.1.0xs"));
+        assert_eq!(ask_clef_from(None, || None, || at("http://keychain"), |_| {}, base).as_deref(), Some("http://keychain"));
+        assert_eq!(ask_clef_from(None, || None, || None, |_| {}, base), None);
         // A blank key is none (`ask_clef`'s `keyed`): with no TYPESAFE_API_KEY in a test, nothing is asked at all.
         if std::env::var("TYPESAFE_API_KEY").is_err() {
             assert_eq!(ask_clef(|_| Some(())), None, "no model in a test that names none");
@@ -13126,14 +13127,14 @@ $(document).ready(function() {
             let (gw, gw_asked) = clef_endpoint(status, body);
             let (kc, kc_asked) = clef_endpoint(200, ANSWER);
             let refusals = AtomicUsize::new(0);
-            let got = ask_clef_from(None, || Some(TypesafeJudge::through(&format!("{gw}/clef/0xn.1.0xs"))), || keychain(&kc), || { refusals.fetch_add(1, Ordering::SeqCst); }, ask);
+            let got = ask_clef_from(None, || Some(TypesafeJudge::through(&format!("{gw}/clef/0xn.1.0xs"))), || keychain(&kc), |at: &str| { assert!(at.contains("/clef/0xn.1.0xs"), "{at}"); refusals.fetch_add(1, Ordering::SeqCst); }, ask);
             assert_eq!(got, Some(vec![0.9, 0.1]), "{status}: the Keychain's key answered");
             assert_eq!((gw_asked.load(Ordering::SeqCst), kc_asked.load(Ordering::SeqCst)), (1, 1), "{status}");
             assert_eq!(refusals.load(Ordering::SeqCst), usize::from(a_refusal), "{status}: a refusal is said, an outage isn't");
         }
         let (gw, _) = clef_endpoint(200, ANSWER);
         let unasked = || -> Option<TypesafeJudge> { panic!("the Keychain was asked though the gateway answered") };
-        let got = ask_clef_from(None, || Some(TypesafeJudge::through(&gw)), unasked, || panic!("no refusal"), ask);
+        let got = ask_clef_from(None, || Some(TypesafeJudge::through(&gw)), unasked, |_| panic!("no refusal"), ask);
         assert_eq!(got, Some(vec![0.9, 0.1]));
     }
 

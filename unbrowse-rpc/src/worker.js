@@ -169,7 +169,7 @@ async function join(request, env) {
 }
 
 async function relay(request, env, ctx, network, pass) {
-  const net = NETWORKS[network];
+  const net = NETWORKS.get(network);
   if (!net) return rpcError(null, -32601, `no network ${network}: arc-mainnet or arc-testnet`, 404);
   if (request.method !== "POST") return rpcError(null, -32600, "JSON-RPC is POSTed", 405);
   const p = readPass(network, pass, Math.floor(Date.now() / 1000));
@@ -232,7 +232,7 @@ async function decide(request, env) {
  *  key. Refusals are said in the solver's own shape (`errorId`, `errorCode`), which the node already reads. */
 async function solve(request, env, network, pass, call) {
   const no = (code, why, status) => json(solverError(code, why), status);
-  if (!NETWORKS[network]) return no("ERROR_NO_NETWORK", `no network ${network}: arc-mainnet or arc-testnet`, 404);
+  if (!NETWORKS.has(network)) return no("ERROR_NO_NETWORK", `no network ${network}: arc-mainnet or arc-testnet`, 404);
   if (request.method !== "POST") return no("ERROR_METHOD", "a task is POSTed", 405);
   if (!env.SOLVER_KEY) return no("ERROR_NO_SOLVER", "this gateway has no captcha solver", 503);
   const p = readPass(network, pass, Math.floor(Date.now() / 1000));
