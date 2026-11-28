@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { filesOfArtifacts, readTree, recordFromRun } from "../collect/collect.mjs";
+import { filesOfArtifacts, readTree, recordFromRun, runFiles, runsSince } from "../collect/collect.mjs";
 import { ARTIFACTS, WORKFLOWS, metricsFrom, parseCoverage, parseQa, parseResultsCost, parseVerdict } from "../collect/parse.mjs";
 import { handleApi } from "../src/lib/api.mjs";
 import { TOP1K_COUNTS, checkRecord } from "../src/lib/record.mjs";
@@ -213,6 +213,89 @@ test("a run's spend counts every line it wrote once, across attempts, shards, th
     const rec = recordFromRun({ ...run, id: 500, name: "Gate bank", created_at: "2026-11-28T10:00:00Z" }, files);
     got[name] = { cost: rec.metrics.cost_usd, right: rec.metrics.top1k_right };
     want[name] = { cost: c.cost, right: c.right };
+  }
+  assert.deepEqual(got, want);
+});
+
+// A stand-in GitHub API: each list served 100 a page, as GitHub serves it, from { "<path without query>": [items] }.
+function fakeGitHub(lists, single = {}) {
+  const asked = [];
+  const get = (path) => {
+    asked.push(path);
+    const u = new URL(`https://api/${path}`);
+    if (single[u.pathname.slice(1)]) return single[u.pathname.slice(1)];
+    const key = Object.keys(lists).find((k) => u.pathname.slice(1) === k.split("#")[0] && (!k.includes("#") || u.search.includes(k.split("#")[1])));
+    if (!key) throw new Error(`unexpected api call: ${path}`);
+    const per = Number(u.searchParams.get("per_page") || 30);
+    const page = Number(u.searchParams.get("page") || 1);
+    const items = lists[key];
+    const field = key.includes("/jobs") ? "jobs" : key.endsWith("/artifacts") ? "artifacts" : "workflow_runs";
+    return { total_count: items.length, [field]: items.slice((page - 1) * per, page * per) };
+  };
+  return { get, asked };
+}
+const R = "repos/unbrowse-ai/unbrowse-core/actions";
+const writeArtifact = (a, dir) => {
+  mkdirSync(dir, { recursive: true });
+  for (const [f, text] of Object.entries(a.files ?? {})) writeFileSync(join(dir, f), text);
+};
+
+// GitHub serves a list 100 at a time. A run of 64 shards rerun in full keeps 128 shard artifacts, and a list read only
+// to its first page leaves the rest's spend out. Every list the collector reads (a run's artifacts, an attempt's jobs,
+// a branch's runs) is read to its last page, through one helper.
+test("every GitHub list the collector reads is read to its last page", () => {
+  const T = "0f65c171374c9aa0ec50c702478c82b754911fd8";
+  const artifacts = Array.from({ length: 130 }, (_, i) => ({
+    id: 1000 + i, name: `gate-bank-top1k-${T}-${i}of130`, created_at: "2026-11-28T10:20:00Z",
+    files: { "results.jsonl": JSON.stringify({ id: `top1k:s${i}.com`, meta: { total_cost_usd: 1 } }) + "\n" },
+  }));
+  const gh = fakeGitHub({ [`${R}/runs/700/artifacts`]: artifacts });
+  const run700 = { ...run, id: 700, run_attempt: 1, name: "Gate bank", created_at: "2026-11-28T10:00:00Z" };
+  const { files, earlier } = runFiles(run700, { get: gh.get, unpack: writeArtifact });
+  assert.equal(recordFromRun(run700, files, { earlier }).metrics.cost_usd, 130, "all 130 shards' spend");
+  const runs = Array.from({ length: 230 }, (_, i) => ({ id: i + 1, name: "Gate bank", event: "push", status: "completed" }));
+  assert.equal(runsSince("staging", "2026-11-01", fakeGitHub({ [`${R}/runs#branch=staging`]: runs }).get).length, 230);
+});
+
+// A run's score and its conclusion come from the same attempt: the newest. An artifact carries no attempt, but the
+// upload step that made it does: each attempt's jobs (a job carried over from an earlier attempt keeps its steps' times)
+// and their upload steps say which attempt's artifact it is. When the newest attempt left no verdict, the run shows no
+// score beside its conclusion, never an older attempt's; spend is still every attempt's.
+test("a run's score is its newest attempt's or none, in either order", () => {
+  const T = "0f65c171374c9aa0ec50c702478c82b754911fd8";
+  const up = (from, to) => ({ name: "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", started_at: from, completed_at: to });
+  const job = (name, attempt, from, to, steps = [], conclusion = "success") => ({ name, run_attempt: attempt, started_at: from, completed_at: to, conclusion, steps });
+  const filler = (n) => Array.from({ length: 120 }, (_, i) => job(`filler ${i}`, n, "2026-11-28T09:00:00Z", "2026-11-28T09:00:01Z"));
+  const shardJob = (n) => job("Gate bank (top1k, shard 0)", n, "2026-11-28T10:01:00Z", "2026-11-28T10:30:00Z", [up("2026-11-28T10:29:00Z", "2026-11-28T10:29:05Z")]);
+  const shard = { id: 1, name: `gate-bank-top1k-${T}-0of1`, created_at: "2026-11-28T10:29:03Z", files: { "results.jsonl": JSON.stringify({ id: "top1k:a.com", meta: { total_cost_usd: 2 } }) + "\n" } };
+  const verdict = (id, at, right) => ({ id, name: `gate-1k-${T}`, created_at: at, files: { "verdict.md": fx("top1k-verdict.md").replace("right 1210", `right ${right}`) } });
+  const joinOk1 = job("Gate bank (top1k, every shard)", 1, "2026-11-28T10:31:00Z", "2026-11-28T10:40:00Z", [up("2026-11-28T10:39:00Z", "2026-11-28T10:39:05Z")]);
+  const joinFailed = (n, from, to) => job("Gate bank (top1k, every shard)", n, from, to, [{ name: "Every shard's score", started_at: from, completed_at: to }], "failure");
+  const joinOk2 = job("Gate bank (top1k, every shard)", 2, "2026-11-28T12:01:00Z", "2026-11-28T12:10:00Z", [up("2026-11-28T12:09:00Z", "2026-11-28T12:09:05Z")]);
+  const carried = (j) => ({ ...j, run_attempt: 2 });
+  const cases = {
+    "the first attempt scored, the rerun failed before its verdict": {
+      conclusion: "failure", jobs: { 1: [shardJob(1), joinOk1], 2: [...filler(2), carried(shardJob(1)), joinFailed(2, "2026-11-28T12:01:00Z", "2026-11-28T12:05:00Z")] },
+      artifacts: [shard, verdict(2, "2026-11-28T10:39:02Z", 1210)], want: { conclusion: "failure", right: undefined, cost: 2 } },
+    "the first attempt failed before its verdict, the rerun scored": {
+      conclusion: "success", jobs: { 1: [shardJob(1), joinFailed(1, "2026-11-28T10:31:00Z", "2026-11-28T10:35:00Z")], 2: [...filler(2), carried(shardJob(1)), joinOk2] },
+      artifacts: [shard, verdict(3, "2026-11-28T12:09:02Z", 1300)], want: { conclusion: "success", right: 1300, cost: 2 } },
+    "both attempts scored": {
+      conclusion: "success", jobs: { 1: [shardJob(1), joinOk1], 2: [...filler(2), carried(shardJob(1)), joinOk2] },
+      artifacts: [shard, verdict(2, "2026-11-28T10:39:02Z", 1210), verdict(3, "2026-11-28T12:09:02Z", 1300)], want: { conclusion: "success", right: 1300, cost: 2 } },
+    "the rerun carried the verdict's job over": {
+      conclusion: "success", jobs: { 1: [shardJob(1), joinOk1, job("Dashboard", 1, "2026-11-28T10:41:00Z", "2026-11-28T10:42:00Z", [], "failure")], 2: [...filler(2), carried(shardJob(1)), carried(joinOk1), job("Dashboard", 2, "2026-11-28T12:01:00Z", "2026-11-28T12:02:00Z")] },
+      artifacts: [shard, verdict(2, "2026-11-28T10:39:02Z", 1210)], want: { conclusion: "success", right: 1210, cost: 2 } },
+  };
+  const got = {};
+  const want = {};
+  for (const [name, c] of Object.entries(cases)) {
+    const r = { ...run, id: 600, run_attempt: 2, name: "Gate bank", conclusion: c.conclusion, created_at: "2026-11-28T10:00:00Z", run_started_at: "2026-11-28T12:00:00Z", updated_at: "2026-11-28T12:11:00Z" };
+    const gh = fakeGitHub({ [`${R}/runs/600/artifacts`]: [...c.artifacts].reverse(), [`${R}/runs/600/attempts/1/jobs`]: c.jobs[1], [`${R}/runs/600/attempts/2/jobs`]: c.jobs[2] });
+    const { files, earlier } = runFiles(r, { get: gh.get, unpack: writeArtifact });
+    const rec = recordFromRun(r, files, { earlier });
+    got[name] = { conclusion: rec.conclusion, right: rec.metrics.top1k_right, cost: rec.metrics.cost_usd };
+    want[name] = c.want;
   }
   assert.deepEqual(got, want);
 });

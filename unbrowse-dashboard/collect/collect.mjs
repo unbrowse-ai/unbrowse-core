@@ -106,17 +106,78 @@ function unpackById(a, dir) {
   execFileSync("python3", ["-I", "-m", "zipfile", "-e", zip, dir], { stdio: ["ignore", "pipe", "pipe"] });
 }
 
-// The artifacts of a run that hold numbers, read into memory.
-export function artifactFiles(runId, workflow) {
-  const wanted = ARTIFACTS[workflow];
-  if (!wanted) return {};
-  const list = ghJson(`repos/${REPO}/actions/runs/${runId}/artifacts?per_page=100`).artifacts ?? [];
-  return filesOfArtifacts(list, wanted, unpackById);
+// Every item of a GitHub list, read to its last page (GitHub serves 100 at most a page). `field` is the list's key in
+// each page ("artifacts", "jobs", "workflow_runs"). Every list the collector reads goes through here.
+export function listAll(path, field, get = ghJson) {
+  const items = [];
+  for (let page = 1; ; page++) {
+    const doc = get(`${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`);
+    const got = doc?.[field] ?? [];
+    items.push(...got);
+    if (got.length < 100 || (Number.isFinite(doc?.total_count) && items.length >= doc.total_count)) return items;
+  }
+}
+
+// When a step that uploads an artifact ran: GitHub names a step that only `uses:` an action "Run <action>@<ref>".
+const uploads = (jobs) =>
+  jobs.flatMap((j) => (j.steps ?? []).filter((s) => /upload-artifact/i.test(s.name ?? "") && s.started_at).map((s) => ({
+    key: `${j.name}|${s.started_at}|${s.completed_at}`,
+    from: Date.parse(s.started_at),
+    to: s.completed_at ? Date.parse(s.completed_at) : Infinity,
+  })));
+
+// The ids of a run's artifacts that an earlier attempt made, not its newest one (`jobs[n]`: attempt n's jobs). An
+// artifact says nothing of its attempt; the upload step that made it does. The newest attempt's jobs include those it
+// carried over from an earlier attempt, with their steps' times, so an artifact made inside one of the newest attempt's
+// upload steps, and inside no upload step of an execution the newest attempt ran again, is the newest attempt's. One
+// made in no upload step either list shows is the newest attempt's when it was made after that attempt began.
+export function earlierArtifacts(run, artifacts, jobs) {
+  const n = run.run_attempt ?? 1;
+  const earlier = new Set();
+  if (n <= 1) return earlier;
+  const newest = uploads(jobs[n] ?? []);
+  const kept = new Set(newest.map((w) => w.key));
+  const redone = Object.entries(jobs).filter(([k]) => Number(k) < n).flatMap(([, js]) => uploads(js)).filter((w) => !kept.has(w.key));
+  const began = Date.parse(run.run_started_at);
+  for (const a of artifacts) {
+    const at = Date.parse(a.created_at);
+    const inside = (ws) => ws.some((w) => w.from <= at && at <= w.to);
+    const mine = inside(newest);
+    const theirs = inside(redone);
+    if (mine && !theirs) continue;
+    if (!mine && !theirs && !(at < began)) continue;
+    earlier.add(a.id);
+  }
+  return earlier;
+}
+
+// The artifacts of a run that hold numbers, read into memory: { files, earlier } (earlier: the ids an earlier attempt
+// made; see earlierArtifacts). `get` reads one GitHub API path, `unpack` one artifact into a folder.
+export function runFiles(run, { get = ghJson, unpack = unpackById } = {}) {
+  const wanted = ARTIFACTS[run.name];
+  if (!wanted) return { files: {}, earlier: new Set() };
+  const list = listAll(`repos/${REPO}/actions/runs/${run.id}/artifacts`, "artifacts", get);
+  const jobs = {};
+  for (let k = 1; k <= (run.run_attempt ?? 1) && run.run_attempt > 1; k++) {
+    jobs[k] = listAll(`repos/${REPO}/actions/runs/${run.id}/attempts/${k}/jobs`, "jobs", get);
+  }
+  return { files: filesOfArtifacts(list, wanted, unpack), earlier: earlierArtifacts(run, list, jobs) };
+}
+
+// The ids of the runs to backfill on a branch since a date.
+export function runsSince(branch, since, get = ghJson) {
+  return listAll(`repos/${REPO}/actions/runs?branch=${encodeURIComponent(branch)}&created=%3E%3D${since}`, "workflow_runs", get)
+    .filter((r) => WORKFLOWS.includes(r.name) && TRUSTED_EVENTS.has(r.event) && r.status === "completed")
+    .map((r) => r.id);
 }
 
 export function recordFromRun(run, files, opts = {}) {
   // created_at, not run_started_at: a re-run attempt is the same run, and what its first attempt spent is still its own.
-  const { metrics, sites } = metricsFrom(run.name, files, { since: run.created_at, run: run.id });
+  // A score is read only from the newest attempt's artifacts (opts.earlier: the ids an earlier attempt made), so it is
+  // always the attempt whose conclusion it stands beside; what every attempt spent is still the run's.
+  const earlier = opts.earlier ?? new Set();
+  const scored = (p) => !earlier.has(Number(p.split("/")[1]));
+  const { metrics, sites } = metricsFrom(run.name, files, { since: run.created_at, run: run.id, scored });
   return {
     run_id: run.id,
     attempt: run.run_attempt,
@@ -147,7 +208,8 @@ async function post(url, record) {
 
 async function one(runId, a) {
   const run = ghJson(`repos/${REPO}/actions/runs/${runId}`);
-  const rec = recordFromRun(run, artifactFiles(runId, run.name), { conclusion: a.conclusion, inProgress: a["in-progress"] });
+  const { files, earlier } = runFiles(run);
+  const rec = recordFromRun(run, files, { conclusion: a.conclusion, inProgress: a["in-progress"], earlier });
   const { record, error } = checkRecord(rec);
   if (error) throw new Error(`run ${runId}: ${error}`);
   if (a.dry) console.log(JSON.stringify(record));
@@ -169,15 +231,7 @@ async function main() {
     if (!a.since) throw new Error("give --since <date>");
     const branches = (a.branches || "staging,main").split(",");
     const ids = new Set((a.also || "").split(",").filter(Boolean).map(Number));
-    for (const branch of branches) {
-      for (let page = 1; ; page++) {
-        const runs = ghJson(`repos/${REPO}/actions/runs?branch=${encodeURIComponent(branch)}&created=%3E%3D${a.since}&per_page=100&page=${page}`).workflow_runs ?? [];
-        for (const r of runs) {
-          if (WORKFLOWS.includes(r.name) && TRUSTED_EVENTS.has(r.event) && r.status === "completed") ids.add(r.id);
-        }
-        if (runs.length < 100) break;
-      }
-    }
+    for (const branch of branches) for (const id of runsSince(branch, a.since)) ids.add(id);
     let posted = 0;
     let metrics = 0;
     const failed = [];
