@@ -1,0 +1,29 @@
+{
+  "claim": "A live native slice of the top-1k bench ran cold before warm, every passing warm beat its cold's time, the pass ratchet held, and every record is contract-graph's own",
+  "test": [
+    "python3",
+    ".contracts/verify_bench_slice.py",
+    "--bench-dir",
+    "/Users/owner/.unbrowse-bench/native-slice",
+    "execution"
+  ],
+  "requires": [
+    "top1k-native-harness"
+  ],
+  "uses_evidence_from": [
+    "top1k-native-harness"
+  ],
+  "inputs": [
+    ".contracts/verify_bench_slice.py"
+  ],
+  "role": "execution",
+  "against": "b981b003",
+  "verifier_inputs": [
+    ".contracts/verify_bench_slice.py"
+  ],
+  "qualified": {
+    "at": "2026-11-28T17:53:50.830750+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

@@ -108,6 +108,7 @@ class BenchContractsTests(unittest.TestCase):
                 [
                     "top1k-alpha-example-cold",
                     "top1k-alpha-example-warm",
+                    "top1k-pass-ratchet",
                     "top1k-walled-example-cold",
                     "top1k-walled-example-warm",
                     "top1k-warmbrowse-example-cold",
@@ -297,6 +298,209 @@ class BenchContractsTests(unittest.TestCase):
             self.assertIn("--allowedTools", argv)
             self.assertIn("mcp__unbrowse,mcp__plugin_unbrowse_unbrowse", argv)
             self.assertTrue(bench_contracts.run_gate.is_unbrowse_tool("mcp__plugin_unbrowse_unbrowse__unbrowse_logins"))
+
+
+def _solve_step() -> dict:
+    return {"tool": "mcp__unbrowse__unbrowse_challenge", "input": {"action": "solve"}, "is_error": False, "result": "{}"}
+
+
+class NativeBenchTests(unittest.TestCase):
+    """Lewis, 29 November 2026: "convert the 1k site benchmark into contract drive native and prevent regressions of
+    the pass while passing all cold then warm and make sure warm is faster than cold, and that we hook up the solver
+    for blockers"."""
+
+    def _bank(self, root: Path, sites: list[str]) -> Path:
+        bank = root / "bank.json"
+        bank.write_text(json.dumps({"schema_version": 1, "cases": [
+            {"site": s, "kind": "search", "url": f"https://{s}/s?q={{q}}", "goal": f"search {s}", "values": ["one", "two"]}
+            for s in sites]}))
+        return bank
+
+    def _run(self, bench_dir: Path, runner: Path, **env: str) -> int:
+        saved = {k: os.environ.get(k) for k in ("BENCH_FAKE_RUNNER", *env)}
+        os.environ["BENCH_FAKE_RUNNER"] = str(runner)
+        os.environ.update(env)
+        try:
+            return bench_contracts.main(["run", "--bench-dir", str(bench_dir), "--workers", "1", "--per", "4", "--warm-jobs", "2"])
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def _runner(self, root: Path) -> Path:
+        """A fake agent: `<site>` cold takes COLD_S, warm WARM_S; a site named in FAIL fails; a site named in WALL
+        reports a bot wall, having tried the solver only when SOLVED names it."""
+        code = textwrap.dedent("""\
+            import argparse, json, os
+            ap = argparse.ArgumentParser(); ap.add_argument("--bench-dir"); ap.add_argument("--task-id"); a = ap.parse_args()
+            tid = a.task_id; warm = tid.endswith("#warm"); site = tid.replace("top1k:", "").replace("#warm", "")
+            with open(os.path.join(a.bench_dir, "invoked.log"), "a") as f: f.write(tid + "\\n")
+            names = lambda k: [s for s in os.environ.get(k, "").split(",") if s]
+            out = {"id": tid, "phase": "warm" if warm else "cold", "outcome": "right", "browsed": not warm,
+                   "wall_s": float(os.environ.get("WARM_S" if warm else "COLD_S", "0.5" if warm else "2.0")),
+                   "judge": {"meets_check": True}, "trace": [], "tool_calls": 1, "needed_hands": False, "meta": {"total_cost_usd": 0.01}}
+            if warm: out["after"] = "top1k:" + site
+            if site in names("FAIL"):
+                out.update(outcome="honest_fail", judge={"why": "no data"})
+            if site in names("WALL") and not warm:
+                out.update(outcome="set_aside", judge={"wall_kind": "bot"},
+                           answer={"status": "gate", "gate": {"kind": "bot", "evidence": "a reCAPTCHA"}})
+                if site in names("SOLVED"):
+                    out["trace"] = [{"tool": "mcp__unbrowse__unbrowse_challenge", "input": {"action": "solve"}, "is_error": False, "result": "{}"}]
+            print(json.dumps(out))
+            """)
+        path = root / "runner.py"
+        path.write_text(code)
+        return path
+
+    def _results(self, bench_dir: Path) -> dict:
+        return json.loads((bench_dir / ".contract-runs" / "check-results.json").read_text())
+
+    def test_a_warm_run_no_faster_than_its_cold_run_fails(self) -> None:
+        task = {"id": "top1k:a.example#warm", "after": "top1k:a.example"}
+        res = {"outcome": "right", "browsed": False, "wall_s": 3.0}
+        passed, summary, ev = bench_contracts._evaluate_result(task, res, cold={"wall_s": 2.0, "passed": True})
+        self.assertFalse(passed, summary)
+        self.assertTrue(summary.startswith("FAIL_SLOWER"), summary)
+        self.assertEqual((ev["wall_s"], ev["cold_wall_s"]), (3.0, 2.0))
+        passed, summary, ev = bench_contracts._evaluate_result(task, dict(res, wall_s=0.7), cold={"wall_s": 2.0, "passed": True})
+        self.assertTrue(passed, summary)
+        self.assertIn("faster=2.9x", summary)
+        passed, summary, _ = bench_contracts._evaluate_result(task, dict(res, wall_s=0.7), cold=None)
+        self.assertFalse(passed, "a warm with no cold timing to beat has not shown it is faster")
+        self.assertIn("no cold timing", summary)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench_dir = root / "bench"
+            self.assertEqual(bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(self._bank(root, ["a.example"]))]), 0)
+            self._run(bench_dir, self._runner(root), COLD_S="1.0", WARM_S="1.5")
+            results = self._results(bench_dir)
+            self.assertEqual(results["top1k-a-example-cold"]["status"], "PASS")
+            self.assertEqual(results["top1k-a-example-warm"]["status"], "FAIL")
+            log = (bench_dir / ".contract-runs" / "logs" / "top1k-a-example-warm.log").read_text()
+            self.assertIn("FAIL_SLOWER", log)
+
+    def test_every_cold_runs_before_any_warm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench_dir = root / "bench"
+            sites = ["a.example", "b.example", "c.example"]
+            self.assertEqual(bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(self._bank(root, sites))]), 0)
+            self._run(bench_dir, self._runner(root))
+            results = self._results(bench_dir)
+            colds = [results[f"top1k-{s.replace('.', '-')}-cold"] for s in sites]
+            warms = [results[f"top1k-{s.replace('.', '-')}-warm"] for s in sites]
+            self.assertTrue(all(r["status"] == "PASS" for r in colds + warms), results)
+            invoked = (bench_dir / "invoked.log").read_text().split()
+            last_cold = max(i for i, t in enumerate(invoked) if not t.endswith("#warm"))
+            first_warm = min(i for i, t in enumerate(invoked) if t.endswith("#warm"))
+            self.assertLess(last_cold, first_warm, f"a warm ran before every cold had: {invoked}")
+
+    def test_a_site_that_passed_and_now_fails_breaks_the_ratchet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench_dir = root / "bench"
+            runner = self._runner(root)
+            self.assertEqual(bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(self._bank(root, ["a.example", "b.example"]))]), 0)
+            ratchet = json.loads((bench_dir / ".contracts" / "regressions" / "top1k-pass-ratchet.json").read_text())
+            self.assertEqual(ratchet["role"], "behavioral")
+
+            self._run(bench_dir, runner, FAIL="b.example")
+            floor = json.loads((bench_dir / "pass-floor.json").read_text())
+            self.assertEqual(sorted(floor["sites"]), ["a.example"], "a site joins the floor once its cold and warm both passed")
+            self.assertEqual(bench_contracts.main(["ratchet", "--bench-dir", str(bench_dir)]), 0)
+
+            self._run(bench_dir, runner, FAIL="a.example")
+            floor = json.loads((bench_dir / "pass-floor.json").read_text())
+            self.assertIn("a.example", floor["sites"], "the floor only rises: a failing run never removes a site")
+            out = subprocess.run([sys.executable, str(GATE_DIR / "bench_contracts.py"), "ratchet", "--bench-dir", str(bench_dir)],
+                                 capture_output=True, text=True)
+            self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+            self.assertIn("CHANGED top1k:a.example", out.stdout)
+            self.assertIn("passes 1 of a floor of 2", out.stdout, "b.example passed this time and joined the floor")
+
+    def test_the_ratchet_is_checked_by_contract_graph_itself(self) -> None:
+        contract_py = bench_contracts.contract_graph_script()
+        if contract_py is None:
+            self.skipTest("contract-graph plugin not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench_dir = root / "bench"
+            self.assertEqual(bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(self._bank(root, ["a.example"]))]), 0)
+            self._run(bench_dir, self._runner(root))
+            c = subprocess.run([sys.executable, str(contract_py), "--project", str(bench_dir), "check", "top1k-pass-ratchet"],
+                               capture_output=True, text=True)
+            self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+            self.assertIn("PASS top1k-pass-ratchet", c.stdout)
+            regressions = bench_contracts.contract_graph_module("regressions")
+            loaded = regressions.load(bench_dir)
+            results = self._results(bench_dir)
+            for name in ("top1k-a-example-cold", "top1k-a-example-warm"):
+                self.assertEqual(results[name]["definition"], regressions.definition_digest(loaded[name]),
+                                 f"{name}: the runner's record must be contract-graph's own")
+
+    def test_a_bot_wall_the_solver_never_saw_is_the_engines_failure(self) -> None:
+        task = {"id": "top1k:w.example"}
+        wall = {"outcome": "set_aside", "browsed": True, "judge": {"wall_kind": "bot"}, "trace": [],
+                "answer": {"status": "gate", "gate": {"kind": "bot", "evidence": "a reCAPTCHA"}}}
+        passed, summary, ev = bench_contracts._evaluate_result(task, wall, solver=True)
+        self.assertFalse(passed)
+        self.assertEqual(ev["outcome"], "wall_unsolved")
+        self.assertIsNone(ev["wall_kind"], "a captcha nobody handed to the solver is not the site's wall")
+        self.assertIn("never asked the solver", summary)
+
+        passed, summary, ev = bench_contracts._evaluate_result(task, dict(wall, trace=[_solve_step()]), solver=True)
+        self.assertTrue(summary.startswith("QUARANTINED_WALL"), summary)
+        self.assertEqual(ev["solver"], "tried")
+
+        passed, summary, ev = bench_contracts._evaluate_result(task, dict(wall, trace=[_solve_step()]), solver=False)
+        self.assertEqual(ev["outcome"], "wall_no_solver", "a node with no solver configured can't have met the wall")
+        self.assertIn("no captcha solver", summary)
+
+        auth = dict(wall, judge={"wall_kind": "auth"}, answer={"status": "gate", "gate": {"kind": "auth", "evidence": "SMS code"}})
+        passed, summary, ev = bench_contracts._evaluate_result(task, auth, solver=False)
+        self.assertTrue(summary.startswith("QUARANTINED_WALL"), "a sign-in wall is not a captcha: no solver needed")
+
+    def test_the_solver_comes_from_the_keychain_and_never_lands_in_the_bench(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            security = bin_dir / "security"
+            security.write_text("#!/bin/sh\n[ \"$2\" = -s ] && [ \"$3\" = unbrowse-2captcha ] && echo 0123456789abcdef0123456789abcdef\n")
+            security.chmod(0o755)
+            bench_dir = root / "bench"
+            self.assertEqual(bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(self._bank(root, ["a.example"])),
+                                                   "--solver", "keychain"]), 0)
+            cfg = json.loads((bench_dir / "bench-config.json").read_text())
+            self.assertEqual(cfg["solver"], "keychain")
+            saved = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{bin_dir}:{saved}"
+            try:
+                env = bench_contracts.solver_env(cfg)
+            finally:
+                os.environ["PATH"] = saved
+            self.assertEqual(env, {"UNBROWSE_CAPTCHA_SOLVER": "https://api.2captcha.com|0123456789abcdef0123456789abcdef"})
+            for path in bench_dir.rglob("*"):
+                if path.is_file():
+                    self.assertNotIn("0123456789abcdef0123456789abcdef", path.read_text(errors="replace"), path)
+            self.assertEqual(bench_contracts.solver_env({"solver": "none"}), {})
+
+    def test_scratch_nodes_carry_the_solver_through_their_clean_environment(self) -> None:
+        script = (GATE_DIR.parent / "popular-sites" / "scratch-node.sh").read_text()
+        start = script.index("in_scratch() {")
+        body = script[start:script.index("\n}\n", start) + 3]
+        probe = f"dir=/tmp/x home=/tmp/x port=1\n{body}\nin_scratch /usr/bin/env\n"
+        for solver, expected in (("https://solver.example|k", True), ("", False)):
+            env = {"PATH": "/usr/bin:/bin"}
+            if solver:
+                env["UNBROWSE_CAPTCHA_SOLVER"] = solver
+            out = subprocess.run(["sh", "-c", probe], env=env, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(f"UNBROWSE_CAPTCHA_SOLVER={solver}" in out.stdout, expected, out.stdout)
 
 
 if __name__ == "__main__":
