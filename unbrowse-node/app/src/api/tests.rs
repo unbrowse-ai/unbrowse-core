@@ -3293,20 +3293,38 @@ fn a_route_just_learned_answers_to_the_same_checks_as_a_stored_one() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A freshly kept route can disappear before the node asks it. Report which page went unanswered without giving
-/// the agent the stored endpoint or claiming the site refused its request.
+/// A route a plain request learned, gone before the node asks it, is said as a plain request's to a caller that
+/// can't open the node's browser (it said `browser: never`, or it asked a public peer): no walk ran, and nothing in
+/// the reply, its words or its next call, sends that caller to the browser. Asking the page again is what answers.
 #[test]
-fn a_route_that_disappears_after_learning_is_reported_through_the_goal() {
-    let (home, rt, node, a, port) = node_and_site("learned-route-gone", vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#)]);
-    let url = format!("http://127.0.0.1:{port}/api/items");
-    *goal::walk_call_tests::LOST_ROUTE_URL.locked() = Some(url.clone());
-    let body = DoBody { goal: "list the items".into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
-    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
-    assert_eq!(r["how"], "browse", "{r}");
-    let error = r["route_failed"]["error"].as_str().expect("the goal says why the read failed");
-    assert!(error.contains("could not find it when it tried to answer"), "{error}");
-    assert!(!error.contains("/api/items"), "{error}");
-    let _ = std::fs::remove_dir_all(&home);
+fn a_lost_route_is_never_sent_to_the_browser_for_a_caller_that_cannot_browse() {
+    for (name, browser, many, public) in [("never-batch", "never", true, false), ("never-alone", "never", false, false), ("public-alone", "", false, true), ("public-batch", "", true, true)] {
+        let (home, rt, node, a, port) = node_and_site(&format!("lost-route-{name}"), vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#); 2]);
+        if public {
+            crate::remote::turn_on_as("https://unbrowse.ai", true).unwrap();
+        }
+        let url = format!("http://127.0.0.1:{port}/api/items");
+        goal::walk_call_tests::lose_the_route_of(&url);
+        let body = DoBody { goal: "list the items".into(), url: url.clone(), inputs: HashMap::new(), session: String::new(), browser: browser.into(), fields: Vec::new(), many, budget_usdc: None };
+        let said = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), goal::do_goal_said(&node, &a, body)).await.expect("answered") });
+        let reply = match said {
+            Ok(v) => v,
+            Err(f) => answer_of(&f).1,
+        };
+        let text = reply.to_string();
+        // Said of the page, never with the stored endpoint the route calls.
+        let error = reply["error"].as_str().unwrap_or_else(|| panic!("{name}: the reply says why: {reply}"));
+        assert!(!error.contains("/api/items") && !error.contains("no such route"), "{name}: {error}");
+        assert!(text.contains("could not find it when it tried to answer"), "{name}: {reply}");
+        assert!(text.contains("a plain request for the page"), "{name}: said as the plain request's that kept it: {reply}");
+        assert!(!text.contains("walk"), "{name}: no walk ran: {reply}");
+        assert!(!text.contains("unbrowse_browse") && !text.contains("node's browser"), "{name}: the caller can't browse: {reply}");
+        let next = &reply["next"];
+        assert_eq!(next["tool"], "unbrowse_do", "{name}: the page asked again: {reply}");
+        assert_eq!((next["args"]["url"].as_str(), next["args"]["goal"].as_str()), (Some(url.as_str()), Some("list the items")), "{name}: {reply}");
+        assert_eq!(next["args"]["browser"].as_str().unwrap_or_default(), browser, "{name}: asked again as it was asked: {reply}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
 
 /// A read that came back an error changed nothing: the goal goes on, whether it was the first route tried or the second,
@@ -4109,6 +4127,11 @@ fn every_next_is_a_call_that_can_be_made_as_given() {
             callable(&goal::hands_said(why, goal, url, site, owner));
         }
         callable(goal::stopped(why, url).said.as_ref().unwrap());
+    }
+    // A route lost before it answered, to a caller that can't browse: the same ask again, as it was asked.
+    for browser in ["", "never", "if_present"] {
+        let body = DoBody { goal: goal.into(), url: url.into(), inputs: HashMap::from([("q".to_string(), "lamp".to_string())]), session: String::new(), browser: browser.into(), fields: vec!["name".into()], many: false, budget_usdc: None };
+        callable(goal::lost_route("the route was lost".into(), goal, url, &body).said.as_ref().unwrap());
     }
     callable(&outcome_of("unbrowse_challenge", &json!({ "site": "shop.example", "asks": true })));
     use crate::browse::Came;

@@ -522,14 +522,21 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                                 not_this_page = Some((route.id.clone(), said.clone()));
                             }
                             failed = failed.or(Some(json!({ "route_id": route.id, "error": why })));
-                            Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {said}")))
+                            Err(Unlearned::Hands(format!("{} doesn't answer on its own: {said}", found_by(walked.is_some()))))
                         }
                     },
                     Err(e) if ends_the_goal(&route, &url) => return Err(Failed::of_call(e)),
                     Err((status, e)) => {
-                        let e = walk_call_failed(status, e, &route);
+                        let lost = status == StatusCode::NOT_FOUND && e == super::call::MISSING_ROUTE;
+                        let browse = can_browse(crate::browsers::Need::Hands, browser);
+                        let e = walk_call_failed(status, e, &route, walked.is_some(), browse);
+                        // Asking the page again learns the route again; a caller with no browser to drive is told
+                        // only that, never handed a page it can't open.
+                        if lost && !browse {
+                            return Err(lost_route(e, &goal, &url, &body));
+                        }
                         failed = failed.or(Some(json!({ "route_id": route.id, "error": e })));
-                        Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {e}")))
+                        Err(Unlearned::Hands(format!("{} doesn't answer on its own: {e}", found_by(walked.is_some()))))
                     }
                 }
             }
@@ -695,12 +702,41 @@ pub(super) struct Asked<'a> {
     pub(super) given: &'a HashMap<String, String>,
 }
 
-/// Explain when the node cannot find the route it just chose. Other call failures can share the same status.
-fn walk_call_failed(status: StatusCode, e: String, route: &store::Route) -> String {
+/// The call a route just learned on the page makes, said as what found it: the walk, or a plain request for the page
+/// when no browser ran.
+fn found_by(walked: bool) -> &'static str {
+    if walked {
+        "the call the walk found"
+    } else {
+        "the call a plain request for the page found"
+    }
+}
+
+/// Explain when the node cannot find the route it just chose. Other call failures can share the same status. Said
+/// as what learned it (`walked`), and naming the browser only to a caller that can drive it (`browse`).
+fn walk_call_failed(status: StatusCode, e: String, route: &store::Route, walked: bool, browse: bool) -> String {
     if status != StatusCode::NOT_FOUND || e != super::call::MISSING_ROUTE {
         return e;
     }
-    format!("the walk kept a {} route for {}, but the node could not find it when it tried to answer. Ask for the page again or drive it with unbrowse_browse.", route.method, route.site)
+    let by = if walked { "the walk" } else { "a plain request for the page" };
+    let then = if browse { "Ask for the page again or drive it with unbrowse_browse." } else { "Ask for the page again." };
+    format!("{by} kept a {} route for {}, but the node could not find it when it tried to answer. {then}", route.method, route.site)
+}
+
+/// A route lost before it answered, for a caller that can't be sent to the browser: why, and the same ask again
+/// (its goal, page, values and browser), which learns the route anew.
+pub(super) fn lost_route(why: String, goal: &str, url: &str, body: &DoBody) -> Failed {
+    let mut again = json!({ "goal": goal, "url": url });
+    if !body.inputs.is_empty() {
+        again["inputs"] = json!(body.inputs);
+    }
+    if !body.fields.is_empty() {
+        again["fields"] = json!(body.fields);
+    }
+    if !body.browser.trim().is_empty() {
+        again["browser"] = json!(body.browser.trim());
+    }
+    Failed::new(StatusCode::INTERNAL_SERVER_ERROR, why, Said::new(Outcome::CallFailed, "goal.route_lost").then("unbrowse_do", again))
 }
 
 /// Whether a read is worth one more call before anything else is tried: a page's own state sometimes ships without its
@@ -2254,15 +2290,20 @@ mod goal_cov_tests;
 pub(super) mod walk_call_tests {
     use super::*;
 
-    pub(crate) static LOST_ROUTE_URL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    /// The pages whose route is deleted the moment it is kept, once each: one per test, so tests side by side never
+    /// take each other's.
+    pub(crate) static LOST_ROUTE_URLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    pub(crate) fn lose_the_route_of(url: &str) {
+        LOST_ROUTE_URLS.locked().push(url.to_string());
+    }
 
     pub(super) fn drop_if_marked(url: &str, route_id: &str) {
-        let mut marked = LOST_ROUTE_URL.locked();
-        if marked.as_deref() == Some(url) {
-            marked.take();
-            drop(marked);
-            store::delete_route(route_id).expect("the fixture deletes the route the node just kept");
-        }
+        let mut marked = LOST_ROUTE_URLS.locked();
+        let Some(at) = marked.iter().position(|u| u == url) else { return };
+        marked.remove(at);
+        drop(marked);
+        store::delete_route(route_id).expect("the fixture deletes the route the node just kept");
     }
 
     /// Explain the missing route with its method and site and keep any other call error.
@@ -2274,13 +2315,23 @@ pub(super) mod walk_call_tests {
             "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1, "graph": { "provisional": false, "steps": [] }
         }))
         .unwrap();
-        let said = walk_call_failed(StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into(), &route);
-        assert!(!said.contains("no such route"), "{said}");
-        assert!(said.contains("GET route for search.example") && said.contains("Ask for the page again"), "{said}");
-        assert!(!said.contains("sample-private-value"), "{said}");
-        let missing_card = "the named payment card is missing";
-        assert_eq!(walk_call_failed(StatusCode::NOT_FOUND, missing_card.into(), &route), missing_card);
-        let other = walk_call_failed(StatusCode::BAD_GATEWAY, "step 1 answered 403".into(), &route);
-        assert_eq!(other, "step 1 answered 403");
+        let gone = || super::super::call::MISSING_ROUTE.to_string();
+        for (walked, browse) in [(true, true), (true, false), (false, true), (false, false)] {
+            let said = walk_call_failed(StatusCode::NOT_FOUND, gone(), &route, walked, browse);
+            assert!(!said.contains("no such route"), "{said}");
+            assert!(said.contains("GET route for search.example") && said.contains("Ask for the page again"), "{said}");
+            assert!(!said.contains("sample-private-value"), "{said}");
+            // Said as what learned it: a walk only where one ran.
+            assert_eq!(said.starts_with("the walk kept"), walked, "{said}");
+            assert_eq!(said.starts_with("a plain request for the page kept"), !walked, "{said}");
+            // The browser is named only to a caller that can drive it.
+            assert_eq!(said.contains("unbrowse_browse"), browse, "{said}");
+            let missing_card = "the named payment card is missing";
+            assert_eq!(walk_call_failed(StatusCode::NOT_FOUND, missing_card.into(), &route, walked, browse), missing_card);
+            let other = walk_call_failed(StatusCode::BAD_GATEWAY, "step 1 answered 403".into(), &route, walked, browse);
+            assert_eq!(other, "step 1 answered 403");
+        }
+        assert_eq!(found_by(true), "the call the walk found");
+        assert!(!found_by(false).contains("walk"), "{}", found_by(false));
     }
 }

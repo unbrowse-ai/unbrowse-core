@@ -754,6 +754,12 @@ fn step(how: Use, lacking: &[&str], fetch: bool) -> Step {
     }
 }
 
+/// Whether a call may have the browser for `need`, as `how` allows: here already, or fetched for it (`ensure` would
+/// make it ready). Nothing is fetched or opened.
+pub fn may_have(need: Need, how: Use) -> bool {
+    matches!(step(how, &lacking(need), fetch_allowed()), Step::Ready | Step::Fetch)
+}
+
 /// How long a call waits for the browser the node is fetching for it before answering `browser_missing` with
 /// `installing`: inside the 330 s the SDKs wait for an answer.
 const FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
