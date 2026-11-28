@@ -1818,194 +1818,21 @@ const backstop = setTimeout(done, spec.settleMs + 64000);
 "#;
 
 pub(crate) fn runtime() -> Option<String> {
-    if let Some(explicit) = std::env::var("SIGNING_PROGRAM").ok().filter(|p| !p.trim().is_empty()) {
-        return Some(explicit);
-    }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from);
-    let nvm_dir = std::env::var_os("NVM_DIR").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-    let candidates = node_candidates(std::env::var_os("PATH").as_deref(), home.as_deref(), nvm_dir.as_deref());
-    pick_runtime_with(candidates, |p| confined(p).is_some())
+    std::env::var("SIGNING_PROGRAM").ok().filter(|p| !p.trim().is_empty()).or_else(|| {
+        // The owner's own JS runtime, when it is on the path: the same arrangement as the browser program.
+        node_on_path(&std::env::var_os("PATH")?)
+    })
 }
 
 /// The first `node` (`node.exe` on Windows) in the folders `path` lists, read straight from the folders. A Unix shell
 /// was asked before (`sh -c 'command -v node'`): Windows has none, or Git's, which answers `/c/...`, a path no Windows
 /// program opens, so the sandbox never ran there and the page's values came from the browser instead.
-#[cfg(test)]
 fn node_on_path(path: &std::ffi::OsStr) -> Option<String> {
-    nodes_on_path(path).into_iter().next()
-}
-
-fn nodes_on_path(path: &std::ffi::OsStr) -> Vec<String> {
     std::env::split_paths(path)
         .filter(|d| !d.as_os_str().is_empty())
         .flat_map(|d| [d.join("node.exe"), d.join("node")])
-        .filter(|c| c.is_file())
+        .find(|c| c.is_file())
         .map(|c| c.to_string_lossy().into_owned())
-        .collect()
-}
-
-/// Candidate `node` binaries in preference order: `PATH` first, then standard install and version-manager folders
-/// (real binaries, not shims that `exec` another process and would be denied inside the OS sandbox). A GUI-launched
-/// node — macOS LaunchServices starts `Unbrowse.app` with `PATH=/usr/bin:/bin:/usr/sbin:/sbin` — never sees Homebrew
-/// or nvm on `PATH`, so looking in the usual folders lets the sandbox run without asking the owner to set
-/// `SIGNING_PROGRAM`. Duplicates that resolve to the same file are dropped.
-fn node_candidates(
-    path: Option<&std::ffi::OsStr>,
-    home: Option<&std::path::Path>,
-    nvm_dir: Option<&std::path::Path>,
-) -> Vec<String> {
-    let mut raw = Vec::new();
-    if let Some(p) = path {
-        raw.extend(nodes_on_path(p));
-    }
-    raw.extend(node_in_known_dirs(home, nvm_dir, known_system_bin_dirs()));
-    dedup_paths(raw)
-}
-
-fn dedup_paths(paths: Vec<String>) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::with_capacity(paths.len());
-    for p in paths {
-        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| std::path::PathBuf::from(&p));
-        if seen.insert(key) {
-            out.push(p);
-        }
-    }
-    out
-}
-
-/// Picks the first candidate that passes confinement when more than one exists (e.g. an older system Node alongside a
-/// newer nvm Node), falling back to the first candidate so `unheld()` still reports why it failed instead of claiming
-/// there is no runtime. With a single candidate it returns it without probing eagerly.
-fn pick_runtime_with(candidates: Vec<String>, mut is_confined: impl FnMut(&str) -> bool) -> Option<String> {
-    if candidates.len() <= 1 {
-        return candidates.into_iter().next();
-    }
-    if let Some(held) = candidates.iter().find(|p| is_confined(p)) {
-        return Some(held.clone());
-    }
-    candidates.into_iter().next()
-}
-
-fn known_system_bin_dirs() -> Vec<std::path::PathBuf> {
-    #[cfg(unix)]
-    {
-        ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/nix/var/nix/profiles/default/bin"]
-            .into_iter()
-            .map(std::path::PathBuf::from)
-            .collect()
-    }
-    #[cfg(windows)]
-    {
-        let mut dirs = Vec::new();
-        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(base) = std::env::var_os(var) {
-                dirs.push(std::path::PathBuf::from(base).join("nodejs"));
-            }
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(std::path::PathBuf::from(local).join("Programs").join("nodejs"));
-        }
-        dirs
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        Vec::new()
-    }
-}
-
-/// Well-known real `node` binaries outside `PATH`: system package-manager dirs and real versioned installs from nvm,
-/// fnm, Volta, mise, asdf and nodenv (newest semver version first). Shims (`asdf/shims`, `volta/bin`, etc.) are
-/// intentionally skipped because a confined child process cannot `exec` through a shim into the real binary.
-fn node_in_known_dirs(
-    home: Option<&std::path::Path>,
-    nvm_dir: Option<&std::path::Path>,
-    system_dirs: Vec<std::path::PathBuf>,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    let push_dir = |out: &mut Vec<String>, dir: &std::path::Path| {
-        for name in ["node.exe", "node"] {
-            let c = dir.join(name);
-            if c.is_file() {
-                out.push(c.to_string_lossy().into_owned());
-                break;
-            }
-        }
-    };
-
-    for dir in &system_dirs {
-        push_dir(&mut out, dir);
-    }
-
-    let mut versioned_roots: Vec<(std::path::PathBuf, &[&str])> = Vec::new();
-    if let Some(nvm) = nvm_dir {
-        versioned_roots.push((nvm.join("versions").join("node"), &["bin"]));
-        versioned_roots.push((nvm.to_path_buf(), &[]));
-    }
-    if let Some(h) = home {
-        if nvm_dir.is_none() {
-            versioned_roots.push((h.join(".nvm").join("versions").join("node"), &["bin"]));
-        }
-        versioned_roots.push((h.join(".fnm").join("node-versions"), &["installation", "bin"]));
-        versioned_roots.push((h.join("Library").join("Application Support").join("fnm").join("node-versions"), &["installation", "bin"]));
-        versioned_roots.push((h.join(".local").join("share").join("fnm").join("node-versions"), &["installation", "bin"]));
-        versioned_roots.push((h.join(".volta").join("tools").join("image").join("node"), &["bin"]));
-        versioned_roots.push((h.join(".local").join("share").join("mise").join("installs").join("node"), &["bin"]));
-        versioned_roots.push((h.join(".asdf").join("installs").join("nodejs"), &["bin"]));
-        versioned_roots.push((h.join(".nodenv").join("versions"), &["bin"]));
-        #[cfg(windows)]
-        {
-            if let Some(appdata) = std::env::var_os("APPDATA") {
-                let app = std::path::PathBuf::from(appdata);
-                versioned_roots.push((app.join("nvm"), &[]));
-                versioned_roots.push((app.join("fnm").join("node-versions"), &["installation"]));
-            }
-            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                versioned_roots.push((std::path::PathBuf::from(local).join("Volta").join("tools").join("image").join("node"), &[]));
-            }
-            push_dir(&mut out, &h.join("scoop").join("apps").join("nodejs").join("current"));
-            push_dir(&mut out, &h.join("scoop").join("apps").join("nodejs-lts").join("current"));
-        }
-        for extra in [h.join("n").join("bin"), h.join(".local").join("bin"), h.join("bin")] {
-            push_dir(&mut out, &extra);
-        }
-    }
-
-    for (root, suffix) in versioned_roots {
-        for dir in version_dirs_desc(&root, suffix) {
-            push_dir(&mut out, &dir);
-        }
-    }
-    out
-}
-
-/// Immediate subdirectories of `root` sorted by descending numeric version (`v26.13.1` before `v22.23.3` before
-/// `v9.11.2`), each joined with `suffix`.
-fn version_dirs_desc(root: &std::path::Path, suffix: &[&str]) -> Vec<std::path::PathBuf> {
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
-    let mut dirs: Vec<((u64, u64, u64), String, std::path::PathBuf)> = entries
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().ok().is_some_and(|t| t.is_dir() || t.is_symlink()))
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let key = version_key(&name);
-            let mut p = e.path();
-            for s in suffix {
-                p = p.join(s);
-            }
-            (key, name, p)
-        })
-        .collect();
-    dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    dirs.into_iter().map(|(_, _, p)| p).collect()
-}
-
-fn version_key(name: &str) -> (u64, u64, u64) {
-    let s = name.strip_prefix('v').or_else(|| name.strip_prefix('V')).unwrap_or(name);
-    let mut parts = s.split('.').map(|p| {
-        p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u64>().unwrap_or(0)
-    });
-    (parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0))
 }
 
 /// Whether this machine can run a bundle at all: a runtime, and one it can confine.
@@ -3516,73 +3343,6 @@ mod tests {
         assert_eq!(found, Some(win.join("node.exe").to_string_lossy().into_owned()), "a folder with spaces, node.exe");
         assert_eq!(later, Some(unix.join("node").to_string_lossy().into_owned()));
         assert_eq!(none, None);
-    }
-
-    /// macOS GUI launch (LaunchServices), 28 Nov 2026: `Unbrowse.app` starts `unbrowse-node` with
-    /// `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, hiding Homebrew and nvm Node installs and causing `sandbox.no_runtime`.
-    /// Known system and version-manager folders are searched without a shell, newest semver version first, skipping
-    /// shims that would fail confinement.
-    #[test]
-    fn node_is_found_in_known_dirs_when_path_is_stripped_and_sorted_by_semver() {
-        let root = std::env::temp_dir().join(format!("sandbox-known-dirs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let home = root.join("home");
-        let brew = root.join("homebrew").join("bin");
-        let nvm_v9 = home.join(".nvm/versions/node/v9.11.2/bin");
-        let nvm_v22 = home.join(".nvm/versions/node/v22.23.3/bin");
-        let nvm_v26 = home.join(".nvm/versions/node/v26.13.1/bin");
-        let fnm_v20 = home.join("Library/Application Support/fnm/node-versions/v20.18.0/installation/bin");
-        let volta_shim = home.join(".volta/bin");
-        let volta_real = home.join(".volta/tools/image/node/22.12.0/bin");
-        let mise_v24 = home.join(".local/share/mise/installs/node/24.1.0/bin");
-        let asdf_v22 = home.join(".asdf/installs/nodejs/22.5.0/bin");
-        let nodenv_v22 = home.join(".nodenv/versions/22.4.0/bin");
-        for d in [&brew, &nvm_v9, &nvm_v22, &nvm_v26, &fnm_v20, &volta_shim, &volta_real, &mise_v24, &asdf_v22, &nodenv_v22] {
-            std::fs::create_dir_all(d).unwrap();
-            std::fs::write(d.join("node"), b"").unwrap();
-        }
-
-        let found = super::node_in_known_dirs(Some(&home), None, vec![brew.clone()]);
-        let s = |p: &std::path::Path| p.join("node").to_string_lossy().into_owned();
-        // System dir comes first; nvm sorts v26 > v22 > v9 (numeric, not lexicographic); volta shim is skipped.
-        assert_eq!(found.first().map(String::as_str), Some(s(&brew).as_str()));
-        let pos = |p: &std::path::Path| found.iter().position(|x| x == &s(p));
-        assert!(pos(&nvm_v26).unwrap() < pos(&nvm_v22).unwrap(), "v26 before v22: {found:?}");
-        assert!(pos(&nvm_v22).unwrap() < pos(&nvm_v9).unwrap(), "v22 before v9 (numeric semver): {found:?}");
-        assert!(pos(&fnm_v20).is_some(), "macOS fnm found: {found:?}");
-        assert!(pos(&volta_real).is_some(), "volta real image binary found: {found:?}");
-        assert!(pos(&volta_shim).is_none(), "volta shim must not be returned: {found:?}");
-        assert!(pos(&mise_v24).is_some(), "mise real binary found: {found:?}");
-        assert!(pos(&asdf_v22).is_some(), "asdf real binary found: {found:?}");
-        assert!(pos(&nodenv_v22).is_some(), "nodenv real binary found: {found:?}");
-
-        // Custom NVM_DIR overrides ~/.nvm.
-        let custom_nvm = root.join("custom-nvm");
-        let custom_v25 = custom_nvm.join("versions/node/v25.0.0/bin");
-        std::fs::create_dir_all(&custom_v25).unwrap();
-        std::fs::write(custom_v25.join("node"), b"").unwrap();
-        let with_custom = super::node_in_known_dirs(Some(&home), Some(&custom_nvm), vec![]);
-        assert_eq!(with_custom.first().map(String::as_str), Some(s(&custom_v25).as_str()));
-
-        // Deduplication drops repeated paths (e.g. when PATH already holds the same binary).
-        let deduped = super::dedup_paths(vec![s(&nvm_v22), s(&nvm_v22), s(&nvm_v26)]);
-        assert_eq!(deduped, vec![s(&nvm_v22), s(&nvm_v26)]);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn pick_runtime_prefers_confined_candidate_and_falls_back_to_first_for_error_reporting() {
-        let old = "/usr/local/bin/node".to_string();
-        let newer = "/Users/owner/.nvm/versions/node/v22.23.3/bin/node".to_string();
-        // When an older Node fails confinement and a newer one passes, the newer one is chosen.
-        let picked = super::pick_runtime_with(vec![old.clone(), newer.clone()], |p| p == newer);
-        assert_eq!(picked.as_deref(), Some(newer.as_str()));
-        // When none pass confinement, the first candidate is kept so `unheld()` reports why instead of NoRuntime.
-        let kept = super::pick_runtime_with(vec![old.clone(), newer.clone()], |_| false);
-        assert_eq!(kept.as_deref(), Some(old.as_str()));
-        // Empty stays None.
-        assert_eq!(super::pick_runtime_with(vec![], |_| true), None);
     }
     use super::*;
 
