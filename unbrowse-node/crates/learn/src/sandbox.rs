@@ -3352,6 +3352,24 @@ fn warm_value(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::
             // A page that stopped answering, or answered nothing: dropped (killed), and booted afresh below.
         }
     }
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        // What the page kept booted is keyed on, part by part: a page booted again names the part that moved.
+        let part = |v: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            v(&mut h);
+            h.finish() % 100_000
+        };
+        eprintln!(
+            "   [sign] booting a page to keep: program {} page {} markup {} scripts {} browser {} storage {}/{}",
+            part(&|h| program.hash(h)),
+            part(&|h| page_url.hash(h)),
+            part(&|h| html.hash(h)),
+            part(&|h| scripts.hash(h)),
+            part(&|h| fingerprint.to_string().hash(h)),
+            part(&|h| serde_json::to_string(&storage.local).unwrap_or_default().hash(h)),
+            part(&|h| serde_json::to_string(&storage.session).unwrap_or_default().hash(h)),
+        );
+    }
     let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
     let page = url::Url::parse(page_url).map_err(|e| e.to_string())?;
     let origin = page.origin().ascii_serialization();
