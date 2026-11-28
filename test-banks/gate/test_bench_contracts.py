@@ -225,6 +225,59 @@ class BenchContractsTests(unittest.TestCase):
             self.assertEqual(breakout["failures"][0]["contract"], "top1k-warmbrowse-example-warm")
             self.assertEqual(breakout["failures"][0]["key1_ok"], False)
 
+    def test_login_mode_excludes_sensitive_sites_and_includes_register_contracts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bank = root / "bank-mix.json"
+            bank.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "cases": [
+                            {"site": "github.com", "kind": "search", "url": "https://github.com/search?q={q}", "goal": "search repos", "values": ["rust", "zig"]},
+                            {"site": "paypal.com", "kind": "read", "url": "https://paypal.com/", "goal": "read paypal"},
+                        ],
+                    }
+                )
+            )
+            logins_file = root / "logins.json"
+            logins_file.write_text(
+                json.dumps(
+                    {
+                        "logins": [
+                            {"site": "github.com", "ref": "vault:github.com:u"},
+                            {"site": "paypal.com", "ref": "vault:paypal.com:u"},
+                        ]
+                    }
+                )
+            )
+            bench_dir = root / "bench-login"
+            rc = bench_contracts.main([
+                "init",
+                "--bench-dir", str(bench_dir),
+                "--bank", str(bank),
+                "--from-logins-json", str(logins_file),
+                "--auth-mode", "login",
+                "--use-existing-mcp",
+                "--include-register",
+            ])
+            self.assertEqual(rc, 0)
+            cfg = json.loads((bench_dir / "bench-config.json").read_text())
+            self.assertEqual(cfg["auth_mode"], "login")
+            self.assertTrue(cfg["use_existing_mcp"])
+            # paypal.com must be excluded by default; github.com kept with phase=login; 3 register tasks included!
+            self.assertIn("top1k:github.com", cfg["tasks_by_id"])
+            self.assertEqual(cfg["tasks_by_id"]["top1k:github.com"]["phase"], "login")
+            self.assertNotIn("top1k:paypal.com", cfg["tasks_by_id"])
+            authed_ids = [tid for tid, t in cfg["tasks_by_id"].items() if t.get("phase") == "authed"]
+            self.assertEqual(len(authed_ids), 3)
+            # Verify EXISTING_MCP mode in run_gate.claude_cmd omits --strict-mcp-config and keeps mcp__unbrowse
+            ns = bench_contracts.types.SimpleNamespace(claude="claude", max_turns=25)
+            argv = bench_contracts.run_gate.claude_cmd(ns, "hi", "sys", "sonnet", mcp=bench_contracts.run_gate.EXISTING_MCP)
+            self.assertNotIn("--strict-mcp-config", argv)
+            self.assertIn("--allowedTools", argv)
+            self.assertIn("mcp__unbrowse", argv)
+
 
 if __name__ == "__main__":
     unittest.main()

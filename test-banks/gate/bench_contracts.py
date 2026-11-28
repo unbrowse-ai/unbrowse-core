@@ -44,6 +44,18 @@ import urllib.request
 GATE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = GATE_DIR.parents[1]
 DEFAULT_BANK = REPO_ROOT / "test-banks" / "popular-sites" / "top-1000.json"
+DEFAULT_REGISTER_BANK = GATE_DIR / "bank.json"
+
+# High-risk payment, financial, cloud-admin, primary-IDP, and adult domains excluded by default
+# when `--auth-mode login` runs automated signed-in reads against a user's live vault.
+DEFAULT_SENSITIVE_SITES = frozenset({
+    "amazon.co.jp", "amazon.co.uk", "amazon.com", "apple.com", "auth0.com", "binance.com",
+    "cloudflare.com", "datadoghq.com", "digitalocean.com", "ebay.com", "godaddy.com",
+    "gofundme.com", "google.com", "hostgator.com", "icloud.com", "linode.com", "live.com",
+    "microsoft.com", "namecheap.com", "oracle.com", "patreon.com", "paypal.com", "pornhub.com",
+    "sentry.io", "shopify.com", "stripe.com", "taobao.com", "tesla.com", "twilio.com",
+    "walmart.com", "wise.com",
+})
 
 if str(GATE_DIR) not in sys.path:
     sys.path.insert(0, str(GATE_DIR))
@@ -355,16 +367,28 @@ def load_tasks_from_bank(bank_path: Path, first: int | None = None, sites: list[
     return tasks
 
 
+def load_register_tasks(register_bank: Path) -> list[dict]:
+    """Load fresh-account registration (`phase == 'authed'`) tasks from `bank.json`."""
+    data = json.loads(register_bank.read_text())
+    tasks = data.get("tasks", [])
+    return [t for t in tasks if t.get("phase") == "authed" or str(t.get("id", "")).endswith("#authed")]
+
+
 def build_contracts(
     bench_dir: Path,
     tasks: list[dict],
     *,
     include_repo_inputs: bool = False,
+    auth_mode: str = "public",
 ) -> tuple[dict[str, dict], dict[str, str]]:
-    """Build contract-graph definitions (2 per site: cold -> warm) for `tasks`."""
+    """Build contract-graph definitions (2 per site: cold -> warm, plus standalone authed/register tasks)."""
     by_site: dict[str, dict[str, dict]] = {}
     site_order: list[str] = []
+    standalone: list[dict] = []
     for t in tasks:
+        if t.get("phase") == "authed":
+            standalone.append(t)
+            continue
         site = t["id"].replace("top1k:", "").replace("#warm", "")
         if site not in by_site:
             by_site[site] = {}
@@ -378,6 +402,31 @@ def build_contracts(
     script = str(Path(__file__).resolve())
     bench_str = str(bench_dir.resolve())
 
+    # Register (`authed`) contracts come first so fresh-account signup regressions surface immediately.
+    for t in standalone:
+        raw_id = t["id"].replace("phases:", "").replace("#authed", "")
+        slug = site_slug(f"register-{raw_id}", used_slugs)
+        slug_by_site[t["id"]] = slug
+        cname = f"{slug}-authed"
+        cdef: dict = {
+            "claim": f"Fresh account registration and signed-in read for {raw_id} succeeds via vault:new",
+            "test": [
+                "python3",
+                script,
+                "exec",
+                "--bench-dir",
+                bench_str,
+                "--task-id",
+                t["id"],
+                "--contract-name",
+                cname,
+            ],
+            "on": ["bench.register", "bench.authed"],
+            "role": "execution",
+        }
+        cdef["inputs"] = SEARCH_COLD_INPUTS if include_repo_inputs else ["bench-config.json"]
+        contracts[cname] = cdef
+
     for site in site_order:
         pair = by_site[site]
         slug = site_slug(site, used_slugs)
@@ -388,8 +437,10 @@ def build_contracts(
             continue
         kind = cold.get("kind", "search")
         cold_name = f"{slug}-cold"
+        mode_tag = "bench.login" if auth_mode == "login" else "bench.public"
+        cold_verb = "Signed-in cold walk (vault login)" if auth_mode == "login" else "Cold walk"
         cold_def: dict = {
-            "claim": f"Cold walk on {site} ({kind}) answers its task and learns a reusable route",
+            "claim": f"{cold_verb} on {site} ({kind}) answers its task and learns a reusable route",
             "test": [
                 "python3",
                 script,
@@ -401,7 +452,7 @@ def build_contracts(
                 "--contract-name",
                 cold_name,
             ],
-            "on": ["bench.top1k", f"bench.kind.{kind}", "bench.cold"],
+            "on": ["bench.top1k", mode_tag, f"bench.kind.{kind}", "bench.cold"],
             "role": "execution",
         }
         if include_repo_inputs:
@@ -427,7 +478,7 @@ def build_contracts(
                 ],
                 "requires": [cold_name],
                 "uses_evidence_from": [cold_name],
-                "on": ["bench.top1k", f"bench.kind.{kind}", "bench.warm"],
+                "on": ["bench.top1k", mode_tag, f"bench.kind.{kind}", "bench.warm"],
                 "role": "behavioral",
             }
             if include_repo_inputs:
@@ -460,7 +511,25 @@ def cmd_init(args: argparse.Namespace) -> int:
     elif args.from_logins_json:
         raw_domains = domains_from_logins_json(Path(args.from_logins_json))
         site_list = match_domains_to_bank(raw_domains, bank_path)
-    tasks = load_tasks_from_bank(bank_path, first=args.first, sites=site_list)
+
+    auth_mode = getattr(args, "auth_mode", "public") or "public"
+    if auth_mode == "login" and not getattr(args, "allow_sensitive", False) and site_list is not None:
+        site_list = [s for s in site_list if s.lower() not in DEFAULT_SENSITIVE_SITES]
+
+    tasks: list[dict] = []
+    if getattr(args, "include_register", False):
+        reg_bank = Path(getattr(args, "register_bank", None) or DEFAULT_REGISTER_BANK).resolve()
+        tasks.extend(load_register_tasks(reg_bank))
+    if not getattr(args, "register_only", False):
+        bank_selected = load_tasks_from_bank(bank_path, first=args.first, sites=site_list)
+        if auth_mode == "login":
+            for t in bank_selected:
+                if not t.get("after"):
+                    t = dict(t)
+                    t["phase"] = "login"
+                tasks.append(t)
+        else:
+            tasks.extend(bank_selected)
     if not tasks:
         print("No tasks matched the selection.", file=sys.stderr)
         return 1
@@ -469,6 +538,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         bench_dir,
         tasks,
         include_repo_inputs=args.include_repo_inputs,
+        auth_mode=auth_mode,
     )
     if args.clean:
         for old in reg_dir.glob("top1k-*.json"):
@@ -481,6 +551,9 @@ def cmd_init(args: argparse.Namespace) -> int:
         "created_at": _utc_now(),
         "repo_root": str(Path(args.repo_root).resolve()),
         "bank": str(bank_path),
+        "auth_mode": auth_mode,
+        "use_existing_mcp": bool(getattr(args, "use_existing_mcp", False)),
+        "mcp_config": str(Path(args.mcp_config).resolve()) if getattr(args, "mcp_config", None) else None,
         "claude": args.claude,
         "model": args.model,
         "judge_model": args.judge_model,
@@ -501,7 +574,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     (bench_dir / "bench-config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     cold_n = sum(1 for n in contracts if n.endswith("-cold"))
     warm_n = sum(1 for n in contracts if n.endswith("-warm"))
-    print(f"Initialized {len(contracts)} contracts ({cold_n} cold, {warm_n} warm) in {reg_dir}")
+    authed_n = sum(1 for n in contracts if n.endswith("-authed"))
+    print(f"Initialized {len(contracts)} contracts ({authed_n} register, {cold_n} cold, {warm_n} warm; auth_mode={auth_mode}) in {reg_dir}")
     return 0
 
 
@@ -568,9 +642,11 @@ def cmd_exec(args: argparse.Namespace) -> int:
         print(f"Unknown task_id: {args.task_id}", file=sys.stderr)
         return 2
 
-    site = task["id"].replace("top1k:", "").replace("#warm", "")
-    slug = cfg["slug_by_site"][site]
-    contract_name = args.contract_name or f"{slug}-{'warm' if task.get('after') else 'cold'}"
+    is_authed = task.get("phase") == "authed"
+    site_key = task["id"] if is_authed else task["id"].replace("top1k:", "").replace("#warm", "")
+    slug = cfg["slug_by_site"][site_key]
+    default_suffix = "authed" if is_authed else ("warm" if task.get("after") else "cold")
+    contract_name = args.contract_name or f"{slug}-{default_suffix}"
     is_warm = bool(task.get("after"))
     out_jsonl = str(bench_dir / "results.jsonl")
 
@@ -595,8 +671,10 @@ def cmd_exec(args: argparse.Namespace) -> int:
         print(summary, flush=True)
         return 0 if passed else 1
 
-    # Pooled mode (invoked by `bench_contracts.py run`) vs standalone `contract.py check`.
+    # Pooled mode (invoked by `bench_contracts.py run`), live-node MCP mode, or standalone `contract.py check`.
     pooled_mcp = os.environ.get("BENCH_MCP_CONFIG")
+    use_existing = bool(cfg.get("use_existing_mcp")) and not is_authed
+    explicit_mcp = cfg.get("mcp_config") if not is_authed else None
     ephemeral_node: dict | None = None
     eph_file = _ephemeral_node_file(bench_dir, slug)
     cleanup_after = False
@@ -604,6 +682,12 @@ def cmd_exec(args: argparse.Namespace) -> int:
         if pooled_mcp:
             mcp_path = pooled_mcp
             pid_file = os.environ.get("BENCH_NODE_PID_FILE")
+        elif use_existing:
+            mcp_path = run_gate.EXISTING_MCP
+            pid_file = None
+        elif explicit_mcp:
+            mcp_path = explicit_mcp
+            pid_file = None
         elif is_warm:
             if not eph_file.is_file():
                 print(f"FAIL {task['id']} missing ephemeral cold node state at {eph_file}", flush=True)
@@ -615,7 +699,10 @@ def cmd_exec(args: argparse.Namespace) -> int:
         else:
             port = alloc_port_pair(int(cfg.get("port_base", 18400)))
             ephemeral_node = start_scratch_node(cfg, port, slug[-12:])
-            eph_file.write_text(json.dumps(ephemeral_node, indent=2) + "\n")
+            if not is_authed:
+                eph_file.write_text(json.dumps(ephemeral_node, indent=2) + "\n")
+            else:
+                cleanup_after = True
             mcp_path = ephemeral_node["mcp_path"]
             pid_file = ephemeral_node["node_pid_file"]
 
@@ -721,9 +808,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         except ValueError:
             existing = {}
 
-    # Pair each site's cold + warm contracts in bank order.
+    # Pair each site's cold + warm contracts (or standalone authed/register contract) in bank order.
     site_pairs: list[tuple[str, str, str | None]] = []
     for site, slug in cfg["slug_by_site"].items():
+        authed_name = f"{slug}-authed"
+        if authed_name in defs:
+            if args.only_failed and existing.get(authed_name, {}).get("status") == "PASS":
+                continue
+            site_pairs.append((site, authed_name, None))
+            continue
         cold_name = f"{slug}-cold"
         warm_name = f"{slug}-warm" if f"{slug}-warm" in defs else None
         if cold_name not in defs:
@@ -735,12 +828,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                 continue
         site_pairs.append((site, cold_name, warm_name))
 
+    authed_pairs = [p for p in site_pairs if p[1].endswith("-authed")]
+    regular_pairs = [p for p in site_pairs if not p[1].endswith("-authed")]
+    batches = (
+        [authed_pairs[i : i + args.per] for i in range(0, len(authed_pairs), args.per)]
+        + [regular_pairs[i : i + args.per] for i in range(0, len(regular_pairs), args.per)]
+    )
     if args.dry_run:
-        batches = [site_pairs[i : i + args.per] for i in range(0, len(site_pairs), args.per)]
         print(f"DRY RUN: {len(site_pairs)} sites across {len(batches)} batch(es) (workers={args.workers}, per={args.per}, warm_jobs={args.warm_jobs})")
         return 0
-
-    batches = [site_pairs[i : i + args.per] for i in range(0, len(site_pairs), args.per)]
     results_lock = threading.Lock()
     stop_event = threading.Event()
     breakouts: list[dict] = []
@@ -790,11 +886,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         env = dict(os.environ)
         batch_statuses: dict[str, str] = {}
         try:
-            if not fake_mode:
+            uses_live_node = bool(cfg.get("use_existing_mcp") or cfg.get("mcp_config"))
+            batch_has_authed = any(cname.endswith("-authed") for _, cname, _ in batch)
+            if not fake_mode and (batch_has_authed or not uses_live_node):
                 port = alloc_port_pair(int(cfg.get("port_base", 18400)))
                 node = start_scratch_node(cfg, port, f"b{batch_idx}")
                 env["BENCH_MCP_CONFIG"] = node["mcp_path"]
                 env["BENCH_NODE_PID_FILE"] = node["node_pid_file"]
+            elif not fake_mode and cfg.get("use_existing_mcp"):
+                env["BENCH_MCP_CONFIG"] = run_gate.EXISTING_MCP
+            elif not fake_mode and cfg.get("mcp_config"):
+                env["BENCH_MCP_CONFIG"] = str(cfg["mcp_config"])
 
             ready_warms: list[tuple[str, str]] = []
             updates: dict[str, dict] = {}
@@ -948,6 +1050,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--sites", default=None, help="Comma-separated list of site domains")
     p_init.add_argument("--sites-file", default=None, help="Newline-separated file of site domains to intersect with bank")
     p_init.add_argument("--from-logins-json", default=None, help="JSON output from unbrowse_logins / /v1/logins (domains only)")
+    p_init.add_argument("--auth-mode", choices=("public", "login"), default="public", help="Run public (logged-out) or vault-signed-in (`login`) tasks")
+    p_init.add_argument("--allow-sensitive", action="store_true", help="Do not exclude financial/payment/admin domains in --auth-mode login")
+    p_init.add_argument("--include-register", action="store_true", help="Include fresh-account signup (`authed` / `vault:new:`) contracts from bank.json")
+    p_init.add_argument("--register-only", action="store_true", help="Generate only the register (`authed`) contracts")
+    p_init.add_argument("--register-bank", default=str(DEFAULT_REGISTER_BANK), help="Bank JSON holding `phase=authed` register tasks")
+    p_init.add_argument("--use-existing-mcp", action="store_true", help="Connect login tasks to the caller's existing unbrowse MCP server (no token copied)")
+    p_init.add_argument("--mcp-config", default=None, help="Explicit MCP config JSON for live-node login tasks")
     p_init.add_argument("--include-repo-inputs", action="store_true", help="Declare repo-relative engine inputs (when bench-dir is repo root)")
     p_init.add_argument("--clean", action="store_true", help="Remove existing top1k-*.json definitions before generating")
     p_init.add_argument("--claude", default="claude")
