@@ -70,13 +70,8 @@ function writtenAt(row) {
   return Date.parse(row.at.replace(/([+-]\d\d)(\d\d)$/, "$1:$2"));
 }
 
-// The lines of a results file that are this run's spend, each as [its identity, what it cost]. A line another run wrote
-// is that run's spend, which it reports itself, so it is never counted here: one that names its writer (`written_by`,
-// run_gate.py write_result) and is not `run`; one the resume step marked copied (`copied_from_run`, run_gate.py keep);
-// one written before this run was created (`since`, ms or an ISO time), for a line that says neither. A line that says
-// nothing of either is counted.
-function ownCostLines(jsonl, { since, run } = {}) {
-  const from = typeof since === "string" ? Date.parse(since) : since;
+// A results line's identity key and whether it names its writer (`written_by`) or was marked copied.
+function parsedLines(jsonl) {
   const out = [];
   for (const line of jsonl.split("\n")) {
     if (!line.trim()) continue;
@@ -86,13 +81,47 @@ function ownCostLines(jsonl, { since, run } = {}) {
     } catch {
       continue;
     }
-    if (!row || typeof row !== "object") continue;
+    if (row && typeof row === "object") out.push(row);
+  }
+  return out;
+}
+
+// Whether a results file holds a costed line that says neither who wrote it nor that it was copied: a line from before
+// run_gate.py stamped its writer, which only another run's artifact can show to be a copy.
+export function hasUnstampedCost(jsonl) {
+  return parsedLines(jsonl).some((r) => r.written_by == null && r.copied_from_run == null && costsOf(r).length > 0);
+}
+
+// The identity keys of a results file's costed lines (see identity): what another run's artifact holds.
+export function lineKeys(jsonl) {
+  return parsedLines(jsonl).filter((r) => costsOf(r).length > 0).map((r) => JSON.stringify(identity(r)));
+}
+
+// The UTC day ("2026-11-28") a line was written on, or `fallback` when it says no time.
+function dayOf(row, fallback) {
+  const at = writtenAt(row);
+  return Number.isFinite(at) ? new Date(at).toISOString().slice(0, 10) : fallback;
+}
+
+// The lines of a results file that are this run's spend, each as [its identity, what it cost, the day it was spent]. A
+// line another run wrote is that run's spend, which it reports itself, so it is never counted here: one that names its
+// writer (`written_by`, run_gate.py write_result) and is not `run`; one the resume step marked copied (`copied_from_run`,
+// run_gate.py keep); one written before this run was created (`since`, ms or an ISO time); and one that says neither
+// whose identity an earlier run's artifact of the same name already holds (`claimed`: a resume from before both marks,
+// which copied lines unchanged, even lines written after it was created). A line that says nothing of any is counted.
+function ownCostLines(jsonl, { since, run, claimed, day } = {}) {
+  const from = typeof since === "string" ? Date.parse(since) : since;
+  const out = [];
+  for (const row of parsedLines(jsonl)) {
     const by = row.written_by?.run;
     if (by != null && run != null && String(by) !== String(run)) continue;
     if (row.copied_from_run != null) continue;
     if (Number.isFinite(from) && writtenAt(row) < from) continue;
     const costs = costsOf(row);
-    if (costs.length) out.push([JSON.stringify(identity(row)), costs.reduce((a, b) => a + b, 0)]);
+    if (!costs.length) continue;
+    const key = JSON.stringify(identity(row));
+    if (by == null && claimed?.has(key)) continue;
+    out.push([key, costs.reduce((a, b) => a + b, 0), dayOf(row, day)]);
   }
   return out;
 }
@@ -105,20 +134,30 @@ export function parseResultsCost(jsonl, since, run) {
   return lines.length ? cents(lines.reduce((t, [, c]) => t + c, 0)) : undefined;
 }
 
-// Model spend of a run across all its results files: every line it wrote, each once. One line can sit in several files
-// (a shard's and the file joining the shards, the joined file of each attempt of the joining job), so a line counts as
-// many times as the one file holding it most often does, never once per file.
-export function runCost(texts, opts) {
+// Model spend of a run across all its results files: every line it wrote, each once, as { total, byDay }. One line can
+// sit in several files (a shard's and the file joining the shards, the joined file of each attempt of the joining job),
+// so a line counts as many times as the one file holding it most often does, never once per file. `byDay` is the spend
+// by the UTC day each line was written ([{ day, usd }], oldest first).
+export function runSpend(texts, opts) {
   const most = new Map();
   for (const text of texts) {
     const here = new Map();
-    for (const [key, c] of ownCostLines(text, opts)) here.set(key, { c, n: (here.get(key)?.n ?? 0) + 1 });
+    for (const [key, c, d] of ownCostLines(text, opts)) here.set(key, { c, d, n: (here.get(key)?.n ?? 0) + 1 });
     for (const [key, v] of here) if ((most.get(key)?.n ?? 0) < v.n) most.set(key, v);
   }
   if (!most.size) return undefined;
   let total = 0;
-  for (const { c, n } of most.values()) total += c * n;
-  return cents(total);
+  const days = new Map();
+  for (const { c, d, n } of most.values()) {
+    total += c * n;
+    if (d) days.set(d, (days.get(d) ?? 0) + c * n);
+  }
+  return { total: cents(total), byDay: [...days].sort(([a], [b]) => a.localeCompare(b)).map(([day, usd]) => ({ day, usd: cents(usd) })) };
+}
+
+// Model spend of a run across all its results files (runSpend's total).
+export function runCost(texts, opts) {
+  return runSpend(texts, opts)?.total;
 }
 
 export function parseQa(verdictText, costText) {
@@ -165,11 +204,13 @@ function onAnotherNode(artifact, files) {
 
 // files: { "<artifact name>/<path inside>": text }, oldest artifact first (the collector reads them as
 // "<name>/<id>/<path>"): where one file is read for a score, the newest is. `since` and `run`: when the run was created and
-// its id (see ownCostLines). `scored(path)`: whether a file may be read for a score (the collector's: it is the newest
-// attempt's); spend is read from every file. Returns { metrics, sites }.
-export function metricsFrom(workflow, files, { since, run, scored = () => true } = {}) {
+// its id, `claimed` the lines earlier runs hold (see ownCostLines). `scored(path)`: whether a file may be read for a
+// score (the collector's: it is the newest attempt's); spend is read from every file. `day`: the UTC day spend that says
+// no time of its own is counted on (the run's end). Returns { metrics, sites, spend }, spend by day ([{ day, usd }]).
+export function metricsFrom(workflow, files, { since, run, claimed, day, scored = () => true } = {}) {
   const metrics = {};
   let sites = [];
+  let spend = [];
   const find = (re) => Object.keys(files).filter((p) => re.test(p));
   const findScored = (re) => find(re).filter(scored);
   if (workflow === "Gate bank" || workflow === "Gate 1k") {
@@ -182,15 +223,19 @@ export function metricsFrom(workflow, files, { since, run, scored = () => true }
     }
     // Every attempt's every results file: the shards' (gate-bank-top1k-*, there even when the job joining them failed),
     // the joined gate-1k-<tree>, a slice's or the whole bank's. Each line is counted once (runCost).
-    const cost = runCost(find(/^(?:gate-bank-(?:slice|full|top1k)|gate-1k)-[^/]+\/(?:.*\/)?results\.jsonl$/).map((p) => files[p]), { since, run });
-    if (cost !== undefined) metrics.cost_usd = Math.round(cost * 10000) / 10000;
+    const got = runSpend(find(/^(?:gate-bank-(?:slice|full|top1k)|gate-1k)-[^/]+\/(?:.*\/)?results\.jsonl$/).map((p) => files[p]), { since, run, claimed, day });
+    if (got) {
+      metrics.cost_usd = got.total;
+      spend = got.byDay;
+    }
   } else if (workflow === "QA") {
     const v = findScored(/^qa-report\/(?:.*\/)?qa-verdict\.json$/).at(-1);
     const c = findScored(/^qa-report\/(?:.*\/)?qa-cost\.json$/).at(-1);
     if (v) Object.assign(metrics, parseQa(files[v], c ? files[c] : ""));
+    if (metrics.cost_usd !== undefined && day) spend = [{ day, usd: metrics.cost_usd }];
   } else if (workflow === "Coverage") {
     const s = findScored(/^coverage-summary-[^/]+\/(?:.*\/)?coverage-summary\.json$/).at(-1);
     if (s) Object.assign(metrics, parseCoverage(files[s]));
   }
-  return { metrics, sites };
+  return { metrics, sites, spend };
 }

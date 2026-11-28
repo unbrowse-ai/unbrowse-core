@@ -7,6 +7,7 @@ import { filesOfArtifacts, readTree, recordFromRun, runFiles, runsSince } from "
 import { ARTIFACTS, WORKFLOWS, metricsFrom, parseCoverage, parseQa, parseResultsCost, parseVerdict } from "../collect/parse.mjs";
 import { handleApi } from "../src/lib/api.mjs";
 import { TOP1K_COUNTS, checkRecord } from "../src/lib/record.mjs";
+import { spendSince } from "../src/lib/spend.mjs";
 import { sign, verify } from "../src/lib/sign.mjs";
 import { fakeD1 } from "./d1.mjs";
 
@@ -45,7 +46,7 @@ test("coverage reads", () => {
 test("the live-site bank is not collected, and the top 1,000 sites' gate is", () => {
   assert.deepEqual(WORKFLOWS, ["CI", "Coverage", "QA", "Gate bank", "Gate 1k"]);
   assert.equal(ARTIFACTS.Bank, undefined);
-  assert.deepEqual(metricsFrom("Bank", { "hard-sites-report/hard-sites.json": "{}", "bank/_temp/reads.md": "5 of 13 sites still pass" }), { metrics: {}, sites: [] });
+  assert.deepEqual(metricsFrom("Bank", { "hard-sites-report/hard-sites.json": "{}", "bank/_temp/reads.md": "5 of 13 sites still pass" }), { metrics: {}, sites: [], spend: [] });
   const page = readFileSync(new URL("../src/routes/index.tsx", import.meta.url), "utf8");
   for (const gone of ["30 hard sites", "Live-site bank", '"Bank"', "hard_wrong", "bank_total"]) assert.ok(!page.includes(gone), gone);
   const top = metricsFrom("Gate bank", { "gate-1k-abc/verdict.md": fx("top1k-verdict.md"), "gate-1k-abc/results.jsonl": fx("slice-results.jsonl.txt") });
@@ -225,11 +226,13 @@ function fakeGitHub(lists, single = {}) {
     const u = new URL(`https://api/${path}`);
     if (single[u.pathname.slice(1)]) return single[u.pathname.slice(1)];
     const key = Object.keys(lists).find((k) => u.pathname.slice(1) === k.split("#")[0] && (!k.includes("#") || u.search.includes(k.split("#")[1])));
+    // Another run's artifacts of a name, when a test gives none: no other run keeps one.
+    if (!key && u.pathname.endsWith("/actions/artifacts") && u.searchParams.get("name")) return { total_count: 0, artifacts: [] };
     if (!key) throw new Error(`unexpected api call: ${path}`);
     const per = Number(u.searchParams.get("per_page") || 30);
     const page = Number(u.searchParams.get("page") || 1);
     const items = lists[key];
-    const field = key.includes("/jobs") ? "jobs" : key.endsWith("/artifacts") ? "artifacts" : "workflow_runs";
+    const field = u.pathname.endsWith("/jobs") ? "jobs" : u.pathname.endsWith("/artifacts") ? "artifacts" : "workflow_runs";
     return { total_count: items.length, [field]: items.slice((page - 1) * per, page * per) };
   };
   return { get, asked };
@@ -300,6 +303,65 @@ test("a run's score is its newest attempt's or none, in either order", () => {
   assert.deepEqual(got, want);
 });
 
+// A resume made before result lines named their writer copied the earlier run's lines unchanged, and one dispatched
+// while that run was still working copied lines written after the resume was created: neither mark nor time tells them
+// apart. Such a line is still in the earlier run's own artifact of the same name, so a line an earlier run already
+// holds (the same task, written at the same moment, at the same cost) is that run's spend, never counted again.
+test("a resume from before written_by never counts a line an earlier run holds", () => {
+  const T = "0f65c171374c9aa0ec50c702478c82b754911fd8";
+  const N = `gate-bank-top1k-${T}-0of1`;
+  const line = (id, at, c) => JSON.stringify({ id, at, meta: { total_cost_usd: c } });
+  const a90 = { id: 90, name: N, created_at: "2026-11-26T18:20:00Z", workflow_run: { id: 790 }, files: { "results.jsonl": line("top1k:x.com", "2026-11-26T18:00:00+0000", 1) + "\n" } };
+  // Run 800 was created at 17:55, queued behind 790, and resumed it: its first line is 790's, copied unchanged.
+  const a80 = { id: 80, name: N, created_at: "2026-11-26T18:40:00Z", workflow_run: { id: 800 }, files: { "results.jsonl": [line("top1k:x.com", "2026-11-26T18:00:00+0000", 1), line("top1k:y.com", "2026-11-26T18:30:00+0000", 0.5)].join("\n") + "\n" } };
+  const named = { [`${R}/artifacts#name=${encodeURIComponent(N)}`]: [a80, a90] };
+  const cost = (id, created, own) => {
+    const r = { ...run, id, run_attempt: 1, name: "Gate bank", created_at: created };
+    const gh = fakeGitHub({ [`${R}/runs/${id}/artifacts`]: [own], ...named });
+    const { files, earlier, claimed } = runFiles(r, { get: gh.get, unpack: writeArtifact });
+    return recordFromRun(r, files, { earlier, claimed }).metrics.cost_usd;
+  };
+  assert.equal(cost(800, "2026-11-26T17:55:00Z", a80), 0.5, "the resume's own line only");
+  assert.equal(cost(790, "2026-11-26T17:50:00Z", a90), 1, "the line stays the run's that wrote it");
+  // Lines that name their writer need no such look: no other run's artifacts are asked for.
+  const stamped = { id: 81, name: N, created_at: "2026-11-28T10:40:00Z", workflow_run: { id: 801 }, files: { "results.jsonl": JSON.stringify({ id: "top1k:z.com", at: "2026-11-28T10:30:00+0000", written_by: { run: "801", attempt: "1" }, meta: { total_cost_usd: 2 } }) + "\n" } };
+  const gh = fakeGitHub({ [`${R}/runs/801/artifacts`]: [stamped] });
+  const r801 = { ...run, id: 801, run_attempt: 1, name: "Gate bank", created_at: "2026-11-28T10:00:00Z" };
+  const got = runFiles(r801, { get: gh.get, unpack: writeArtifact });
+  assert.equal(recordFromRun(r801, got.files, got).metrics.cost_usd, 2);
+  assert.ok(!gh.asked.some((p) => p.includes("/actions/artifacts?")), gh.asked.join("\n"));
+});
+
+// Spend is counted on the day it was spent: each result line says when it was written (`at`), so a run rerun today
+// after spending ten days ago adds only today's spend to the last seven days. A record carries its spend by UTC day;
+// a line that says no time, and a run stored before the record carried it, count on the day the run finished.
+test("spend counts on the day each line was written, not the day the run was collected", async () => {
+  const L = (id, at, c) => JSON.stringify({ id, at, written_by: { run: "900", attempt: at < "2026-11-20" ? "1" : "2" }, meta: { total_cost_usd: c } });
+  const files = { [`gate-bank-top1k-abc-0of1/1/results.jsonl`]: [L("top1k:a.com", "2026-11-18T09:00:00+0000", 120), L("top1k:b.com", "2026-11-18T23:59:00+0000", 80)].join("\n"),
+                  [`gate-bank-top1k-abc-0of1/2/results.jsonl`]: [L("top1k:a.com", "2026-11-28T08:00:00+0000", 50), JSON.stringify({ id: "top1k:c.com", meta: { total_cost_usd: 1 } })].join("\n") };
+  const r = { ...run, id: 900, run_attempt: 2, name: "Gate bank", created_at: "2026-11-18T08:00:00Z", run_started_at: "2026-11-28T07:00:00Z", updated_at: "2026-11-28T09:00:00Z" };
+  const rec = recordFromRun(r, files);
+  assert.equal(rec.metrics.cost_usd, 251);
+  assert.deepEqual(rec.spend, [{ day: "2026-11-18", usd: 200 }, { day: "2026-11-28", usd: 51 }]);
+  const { record, error } = checkRecord(rec);
+  assert.equal(error, undefined);
+  assert.deepEqual(record.spend, rec.spend);
+  assert.equal(checkRecord({ ...rec, spend: [{ day: "18 Nov", usd: 1 }] }).error, "spend");
+  assert.equal(checkRecord({ ...rec, spend: [{ day: "2026-11-18", usd: -1 }] }).error, "spend");
+  const env = { DB: fakeD1(), INGEST_KEY: KEY };
+  assert.equal((await post(env, rec)).status, 200);
+  const old = { ...recordFromRun({ ...run, id: 901, name: "QA", updated_at: "2026-11-27T10:00:00Z" }, { "qa-report/qa-verdict.json": fx("qa-verdict.json"), "qa-report/qa-cost.json": JSON.stringify({ total_cost_usd: 10 }) }) };
+  delete old.spend; // stored before records carried their spend
+  assert.equal((await post(env, old)).status, 200);
+  const gone = { ...recordFromRun({ ...run, id: 902, name: "QA", updated_at: "2026-11-10T10:00:00Z" }, { "qa-report/qa-verdict.json": fx("qa-verdict.json"), "qa-report/qa-cost.json": JSON.stringify({ total_cost_usd: 99 }) }) };
+  assert.equal((await post(env, gone)).status, 200);
+  const { runs } = await (await get(env, "/api/runs?branch=staging&days=365")).json();
+  assert.deepEqual(runs.find((x) => x.run_id === 900).spend, rec.spend, "kept as sent");
+  assert.equal(spendSince(runs, Date.parse("2026-11-28T12:00:00Z")), 61, "today's 51 and the older record's 10, not the 200 of ten days ago");
+  const page = readFileSync(new URL("../src/routes/index.tsx", import.meta.url), "utf8");
+  assert.ok(page.includes("spendSince(costed"), "the page's seven-day total is spendSince's");
+});
+
 // The top 1,000 sites' verdict counts every task under one category, and its chart stacks every one: a bar is as tall
 // as the run's tasks, so a task unfinished, answered warm through the browser, lost to infrastructure or not run shows
 // instead of disappearing.
@@ -326,7 +388,7 @@ test("a workflow's artifacts become metrics under the right scope", () => {
   assert.equal(gb.metrics.full_right, 59);
   assert.equal(gb.metrics.slice_right, undefined);
   assert.equal(gb.metrics.cost_usd, 0.2782);
-  assert.deepEqual(metricsFrom("CI", { "x/verdict.md": fx("slice-verdict.md") }), { metrics: {}, sites: [] });
+  assert.deepEqual(metricsFrom("CI", { "x/verdict.md": fx("slice-verdict.md") }), { metrics: {}, sites: [], spend: [] });
 });
 
 const run = {

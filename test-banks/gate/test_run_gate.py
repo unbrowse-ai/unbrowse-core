@@ -480,23 +480,48 @@ class EveryShard(unittest.TestCase):
     25 Nov 2026) ran 40 tasks in its one shard and this job scored none: one artifact is unpacked straight into the
     download's folder, several each into a folder of its own name, and the step looked only inside named folders."""
 
-    def run_step(self, layout):
+    def run_step(self, layout, finished=None, joined=None):
+        """`layout`: folder -> task ids, each folder one shard's artifact ("." for one unpacked straight into the path).
+        `finished`: the shards whose job succeeded in this attempt (the step before writes them; default: every one)."""
+        import re as _re
         import subprocess
         import yaml
         wf = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())
         step = next(s for s in wf["jobs"]["top1k"]["steps"] if s.get("name") == "Every shard's score")["run"]
         row = lambda i: json.dumps({"id": i, "phase": "cold", "outcome": "right", "tool_calls": 1, "wall_s": 30,
                                     "meta": {"total_cost_usd": 0.1}}) + "\n"
+        key = lambda folder: "/".join(_re.search(r"(\d+)of(\d+)", folder).groups()) if "of" in folder else "0/1"
         with tempfile.TemporaryDirectory() as tmp:
             shards = pathlib.Path(tmp) / "shards"
             for folder, ids in layout.items():
                 (shards / folder).mkdir(parents=True, exist_ok=True)
                 (shards / folder / "results.jsonl").write_text("".join(row(i) for i in ids))
+                (shards / folder / "verdict.md").write_text(f"top1k shard {key(folder)}\n")
+            done = sorted(key(f) for f in layout) if finished is None else sorted(finished)
+            (pathlib.Path(tmp) / "finished-shards.txt").write_text("".join(f"{k}\n" for k in done))
             env = {"PATH": os.environ["PATH"], "HOME": tmp, "RUNNER_TEMP": tmp, "SITES": "2",
                    "GITHUB_ENV": str(pathlib.Path(tmp) / "env"), "GITHUB_STEP_SUMMARY": str(pathlib.Path(tmp) / "sum")}
             p = subprocess.run(["bash", "-e", "-c", step], cwd=HERE.parents[1], env=env, capture_output=True, text=True,
                                timeout=120)
+            out = pathlib.Path(tmp) / "top1k" / "results.jsonl"
+            if joined is not None and out.exists():
+                joined.extend(json.loads(l)["id"] for l in out.read_text().splitlines() if l.strip())
             return p.returncode, p.stdout + p.stderr, (pathlib.Path(tmp) / "sum").read_text() if p.returncode == 0 else ""
+
+    def test_a_shard_whose_job_did_not_succeed_in_this_attempt_is_not_joined(self):
+        # Shard 1 of 2 uploaded on the first attempt, and its rerun failed before uploading: its newest artifact is the
+        # first attempt's. Only the shards whose job succeeded in this attempt (carried over or run again) are joined;
+        # shard 1's tasks are not run, never measured by the old artifact.
+        joined = []
+        code, said, summary = self.run_step({"a-0of2": ["top1k:google.com"], "a-1of2": ["top1k:cloudflare.com"]},
+                                            finished={"0/2"}, joined=joined)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(joined, ["top1k:google.com"])
+        self.assertIn("tasks 4; run 1; not run 3", summary)
+
+    def test_no_shard_that_finished_is_red(self):
+        code, said, _ = self.run_step({"a-0of2": ["top1k:google.com"]}, finished=set())
+        self.assertNotEqual(code, 0, said)
 
     def test_one_shards_artifact_unpacked_straight_into_the_folder_is_scored(self):
         code, said, summary = self.run_step({".": ["top1k:google.com", "top1k:cloudflare.com"]})
@@ -1838,6 +1863,43 @@ class TheNewestAttempt(unittest.TestCase):
                              "another download-artifact: check that it still lists by pattern with latest: true")
             for key in ("merge-multiple", "artifact-ids", "name"):
                 self.assertNotIn(key, w, w)
+
+
+class FinishedShards(unittest.TestCase):
+    """The shards whose job succeeded in this attempt, read from the attempt's own jobs: a job carried over from an
+    earlier attempt is listed in this one with its result, a shard run again with its new one. A reusable call prefixes
+    the caller's job name ("Gate 1k / ...")."""
+
+    def test_only_the_shards_whose_job_succeeded_in_this_attempt(self):
+        # Job names number shards from 1 (the place step's label, "shard {i + 1} of {n}"); artifacts and each shard's
+        # verdict.md from 0 (matrix.shard.i). Run 45989021813's jobs are "shard 1 of 25" to "shard 25 of 25", its
+        # artifacts "-0of25" to "-24of25".
+        jobs = [{"name": "Gate bank (top1k, shard 1 of 3)", "conclusion": "success"},
+                {"name": "Gate 1k / Gate bank (top1k, shard 2 of 3)", "conclusion": "success"},
+                {"name": "Gate bank (top1k, shard 3 of 3)", "conclusion": "failure"},
+                {"name": "Gate bank (top1k, every shard)", "conclusion": None},
+                {"name": "Where the bank runs", "conclusion": "success"}]
+        self.assertEqual(run_gate.finished_shards(jobs), ["0/3", "1/3"])
+
+    def test_the_job_names_number_shards_as_finished_shards_reads_them(self):
+        import yaml
+        wf = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())
+        place = "\n".join(str(s.get("run")) for s in wf["jobs"]["place"]["steps"])
+        self.assertIn('f"top1k, shard {i + 1} of {n}"', place)
+        self.assertEqual(wf["jobs"]["bank"]["name"], "Gate bank (${{ matrix.shard.label }})")
+        self.assertIn("top1k shard $SHARD", "\n".join(str(s.get("run")) for s in wf["jobs"]["bank"]["steps"]))
+        self.assertEqual(wf["jobs"]["bank"]["env"]["SHARD"], "${{ matrix.shard.i }}/${{ matrix.shard.n }}")
+
+    def test_the_join_asks_for_them_with_a_token_that_can_read_the_run(self):
+        import yaml
+        job = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())["jobs"]["top1k"]
+        self.assertEqual(job["permissions"].get("actions"), "read")
+        step = next(s for s in job["steps"] if "finished-shards" in str(s.get("run")))
+        self.assertIn("GITHUB_RUN_ATTEMPT", step["run"])
+        self.assertIn("finished-shards.txt", step["run"])
+        self.assertEqual(step["env"]["GH_TOKEN"], "${{ github.token }}")
+        names = [s.get("name") for s in job["steps"]]
+        self.assertLess(names.index(step.get("name")), names.index("Every shard's score"))
 
 
 if __name__ == "__main__":

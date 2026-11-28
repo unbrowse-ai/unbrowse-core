@@ -55,6 +55,13 @@ export function checkRecord(input) {
     sites.push({ site: s.site, label: s.label, seconds: Number.isFinite(s.seconds) ? s.seconds : null });
   }
   if (sites.length > 100) return { error: "sites" };
+  // What the run spent on each UTC day ([{ day: "2026-11-28", usd }]); none from a collector before it said so.
+  const spend = [];
+  for (const d of r.spend ?? []) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d?.day ?? "") || Number.isNaN(Date.parse(d.day)) || typeof d.usd !== "number" || !Number.isFinite(d.usd) || d.usd < 0) return { error: "spend" };
+    spend.push({ day: d.day, usd: d.usd });
+  }
+  if (!Array.isArray(r.spend ?? []) || spend.length > 400) return { error: "spend" };
   const wall = (Date.parse(r.finished_at) - Date.parse(r.started_at)) / 1000;
   return {
     record: {
@@ -70,6 +77,7 @@ export function checkRecord(input) {
       wall_s: wall >= 0 ? Math.round(wall) : null,
       metrics,
       sites,
+      spend,
     },
   };
 }

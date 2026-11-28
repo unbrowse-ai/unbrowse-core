@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { checkRecord } from "../src/lib/record.mjs";
 import { sign } from "../src/lib/sign.mjs";
-import { ARTIFACTS, WORKFLOWS, metricsFrom, resultCostLine } from "./parse.mjs";
+import { ARTIFACTS, WORKFLOWS, hasUnstampedCost, lineKeys, metricsFrom, resultCostLine } from "./parse.mjs";
 
 const REPO = process.env.GITHUB_REPOSITORY || "unbrowse-ai/unbrowse-core";
 const TRUSTED_EVENTS = new Set(["push", "schedule", "workflow_dispatch"]);
@@ -151,17 +151,38 @@ export function earlierArtifacts(run, artifacts, jobs) {
   return earlier;
 }
 
-// The artifacts of a run that hold numbers, read into memory: { files, earlier } (earlier: the ids an earlier attempt
-// made; see earlierArtifacts). `get` reads one GitHub API path, `unpack` one artifact into a folder.
+// The lines earlier runs hold: the identity keys (parse.mjs lineKeys) of the results lines in every artifact an earlier
+// run keeps under the name of one of this run's top1k shards. A resume starts a shard from the same shard of an earlier
+// run, so a line it copied is in that run's artifact of the same name. Read only when this run holds a costed line that
+// says neither who wrote it nor that it was copied (from before run_gate.py said so); otherwise nothing is asked.
+export function claimedLines(run, list, files, { get = ghJson, unpack = unpackById } = {}) {
+  const claimed = new Set();
+  const results = Object.keys(files).filter((p) => p.startsWith("gate-bank-top1k-") && p.endsWith("/results.jsonl"));
+  const names = new Set(results.filter((p) => hasUnstampedCost(files[p])).map((p) => p.slice(0, p.indexOf("/"))));
+  for (const name of names) {
+    const theirs = listAll(`repos/${REPO}/actions/artifacts?name=${encodeURIComponent(name)}`, "artifacts", get).filter(
+      (a) => !a.expired && a.name === name && Number(a.workflow_run?.id) < Number(run.id),
+    );
+    if (!theirs.length) continue;
+    const got = filesOfArtifacts(theirs, [/^gate-bank-top1k-/], unpack);
+    for (const [p, text] of Object.entries(got)) if (p.endsWith("/results.jsonl")) for (const k of lineKeys(text)) claimed.add(k);
+  }
+  return claimed;
+}
+
+// The artifacts of a run that hold numbers, read into memory: { files, earlier, claimed } (earlier: the ids an earlier
+// attempt made, see earlierArtifacts; claimed: the lines earlier runs hold, see claimedLines). `get` reads one GitHub API
+// path, `unpack` one artifact into a folder.
 export function runFiles(run, { get = ghJson, unpack = unpackById } = {}) {
   const wanted = ARTIFACTS[run.name];
-  if (!wanted) return { files: {}, earlier: new Set() };
+  if (!wanted) return { files: {}, earlier: new Set(), claimed: new Set() };
   const list = listAll(`repos/${REPO}/actions/runs/${run.id}/artifacts`, "artifacts", get);
   const jobs = {};
   for (let k = 1; k <= (run.run_attempt ?? 1) && run.run_attempt > 1; k++) {
     jobs[k] = listAll(`repos/${REPO}/actions/runs/${run.id}/attempts/${k}/jobs`, "jobs", get);
   }
-  return { files: filesOfArtifacts(list, wanted, unpack), earlier: earlierArtifacts(run, list, jobs) };
+  const files = filesOfArtifacts(list, wanted, unpack);
+  return { files, earlier: earlierArtifacts(run, list, jobs), claimed: claimedLines(run, list, files, { get, unpack }) };
 }
 
 // The ids of the runs to backfill on a branch since a date.
@@ -177,7 +198,10 @@ export function recordFromRun(run, files, opts = {}) {
   // always the attempt whose conclusion it stands beside; what every attempt spent is still the run's.
   const earlier = opts.earlier ?? new Set();
   const scored = (p) => !earlier.has(Number(p.split("/")[1]));
-  const { metrics, sites } = metricsFrom(run.name, files, { since: run.created_at, run: run.id, scored });
+  // Spend that says no time of its own is counted on the day the run ended.
+  const finished = opts.inProgress ? new Date().toISOString() : run.updated_at;
+  const day = typeof finished === "string" && !Number.isNaN(Date.parse(finished)) ? new Date(finished).toISOString().slice(0, 10) : undefined;
+  const { metrics, sites, spend } = metricsFrom(run.name, files, { since: run.created_at, run: run.id, claimed: opts.claimed, day, scored });
   return {
     run_id: run.id,
     attempt: run.run_attempt,
@@ -187,9 +211,10 @@ export function recordFromRun(run, files, opts = {}) {
     event: run.event,
     conclusion: opts.conclusion || run.conclusion,
     started_at: run.run_started_at || run.created_at,
-    finished_at: opts.inProgress ? new Date().toISOString() : run.updated_at,
+    finished_at: finished,
     metrics,
     sites,
+    spend,
   };
 }
 
@@ -208,8 +233,8 @@ async function post(url, record) {
 
 async function one(runId, a) {
   const run = ghJson(`repos/${REPO}/actions/runs/${runId}`);
-  const { files, earlier } = runFiles(run);
-  const rec = recordFromRun(run, files, { conclusion: a.conclusion, inProgress: a["in-progress"], earlier });
+  const { files, earlier, claimed } = runFiles(run);
+  const rec = recordFromRun(run, files, { conclusion: a.conclusion, inProgress: a["in-progress"], earlier, claimed });
   const { record, error } = checkRecord(rec);
   if (error) throw new Error(`run ${runId}: ${error}`);
   if (a.dry) console.log(JSON.stringify(record));
