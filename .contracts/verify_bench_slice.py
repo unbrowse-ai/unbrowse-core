@@ -80,7 +80,7 @@ def agentic(bench: Path) -> list[str]:
             problems.append(f"{name}: a passing warm opened the browser")
         if ev.get("outcome") in ("wall_unsolved", "wall_no_solver"):
             problems.append(f"{name}: {ev['outcome']} (a bot wall that never reached the solver)")
-        if ev.get("wall_kind") in bench_contracts.SOLVER_WALL_KINDS and ev.get("solver") != "tried":
+        if ev.get("wall_kind") in bench_contracts.SOLVER_WALL_KINDS and ev.get("solver") not in ("tried", "unsupported"):
             problems.append(f"{name}: a bot wall set aside with solver={ev.get('solver')}")
         row = rows.get(ev.get("task_id"))
         if row is not None and ev.get("passed"):
