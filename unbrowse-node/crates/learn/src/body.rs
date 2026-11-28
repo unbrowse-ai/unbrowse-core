@@ -1458,8 +1458,7 @@ impl<F: Fetch + ?Sized> route::World for Replaying<'_, F> {
     /// The page's own export, run on the page the route carries (`Fetch::environment`), handed what the body made for
     /// it: the one runner of a page's function, as the graph's caller runs it (`slice::call`).
     fn function(&mut self, module: &str, export: &str, args: &[String], _sent: &route::Built) -> Option<String> {
-        let function = crate::graph::PageFunction { module: module.to_string(), export: export.to_string(), args: args.iter().map(|v| crate::graph::Arg::Literal { value: v.clone() }).collect() };
-        crate::slice::call(&function, &serde_json::Value::Null, &self.fetch.environment())
+        crate::slice::call_given(module, export, args, &self.fetch.environment())
     }
 
     fn program_reading(&mut self, source: &str, sent: &route::Built, fed: &[(route::Reach, Option<String>)]) -> Option<String> {

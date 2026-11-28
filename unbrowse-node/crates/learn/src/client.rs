@@ -3111,6 +3111,11 @@ mod heal_tests {
 /// key is an input's name (a page kept as the address it was walked on, `?acity=kul`, still says what the page asks
 /// for in that key). Else a page whose code signs the call would sign the walk's search, not the caller's.
 impl Runner {
+    /// Whether every value `req`'s step's page makes has a function of the page's own script to make it.
+    fn made_by_its_functions(&self, req: &Request) -> bool {
+        self.steps.get(&req.exchange).is_some_and(|s| !s.page_producers.is_empty() && s.page_producers.iter().all(|p| p.function.is_some()))
+    }
+
     /// The values of `req`'s step the page's own functions make, each called with this call's own fields on the page
     /// `on_this_page` holds (`slice::call`, the one runner of a page's function), as the request's page-made headers.
     /// None when the step has no such function or none made a value.
@@ -3124,8 +3129,9 @@ impl Runner {
             .iter()
             .filter_map(|p| {
                 let (Loc::Header(name), Some(function)) = (&p.loc, p.function.as_ref()) else { return None };
+                let started = std::time::Instant::now();
                 let value = crate::slice::call(function, &ctx, on_this_page)?;
-                eprintln!("   [sign] {} {}: the page's own function made {name}", req.method, req.url.path());
+                eprintln!("   [sign] {} {}: the page's own function made {name} in {} ms", req.method, req.url.path(), started.elapsed().as_millis());
                 Some((name.clone(), value))
             })
             .collect();
@@ -3149,6 +3155,24 @@ impl Runner {
         let key = page_call_key(&req.method, req.url.as_str(), req.body.as_deref());
         if let Some(found) = the_pages_call(&self.signed.borrow(), &key) {
             return Some(found.clone());
+        }
+        // A step whose every page-made value a function of the page's own script makes is made by calling those
+        // functions (`route.value-dag`), on the page the route carries: the function is handed this call's own fields,
+        // so neither the site's page for this value is asked for nor the page booted first to see whether its code makes
+        // the whole call (a timeline site's search: both, every call, 16 s). The page booted for the functions is kept
+        // between calls (`sandbox::run_program_on_page_warm`). Where they make nothing, the page is booted as before.
+        if self.made_by_its_functions(req) && !self.scripts.is_empty() && !self.sandbox_off.get() {
+            let carried = crate::generated::Environment {
+                fingerprint: self.fingerprint.clone(),
+                storage: self.storage.clone(),
+                page_url: Some(walked_page.clone()),
+                html: Some(self.page_html.clone().unwrap_or_default()),
+                answers: self.answers.clone(),
+                scripts: self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect(),
+            };
+            if let Some(made) = self.made_by_the_pages_function(req, &carried) {
+                return Some(made);
+            }
         }
         // A page already booted at this address has already made the calls this run read: take this step's from that
         // run. A step it did *not* make may be one the walk's storage suppressed (its result cache): boot the page once
@@ -3215,16 +3239,6 @@ impl Runner {
                 answers: answers.clone(),
                 scripts: bundle.iter().map(|(u, b)| (u.clone(), b.clone())).collect(),
             };
-            // A step whose every page-made value a function of the page's own script makes is made by calling those
-            // functions (`route.value-dag`): the page is not booted first to see whether its code makes the whole call,
-            // which cost a boot of the whole page, twice, before the function ran (a timeline site's search, 16 s a call,
-            // 28 November 2026). Where the functions make nothing, the page is booted for its call as before.
-            let by_its_functions = self.steps.get(&req.exchange).is_some_and(|s| !s.page_producers.is_empty() && s.page_producers.iter().all(|p| p.function.is_some()));
-            if by_its_functions {
-                if let Some(made) = self.made_by_the_pages_function(req, &on_this_page) {
-                    return Some(made);
-                }
-            }
             let mut page_net = crate::http::ChromeFetch::held_to(crate::egress::Egress::Foreign).ok().map(|t| t.with_client_hints(crate::http::ClientHints::of(&fingerprint)));
             let mut bridge = |r: &Request, until: std::time::Instant| -> Result<Exchange, String> {
                 let Some(transport) = page_net.as_mut() else { return Err("no transport for the page's own calls".to_string()) };
@@ -3287,7 +3301,7 @@ impl Runner {
             // The page booted and made no call for this step: its own function for each value it writes, called with
             // this call's own fields, is the recompute that remains, with no browser. A value it makes goes in that
             // value's place; the site's answer judges it, and a refusal is the recall's, then the browser's (`replay`).
-            if !by_its_functions {
+            if !self.made_by_its_functions(req) {
                 if let Some(made) = self.made_by_the_pages_function(req, &on_this_page) {
                     return Some(made);
                 }

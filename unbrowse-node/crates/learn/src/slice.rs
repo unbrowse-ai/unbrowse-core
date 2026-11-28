@@ -663,22 +663,53 @@ pub fn page_function(scripts: &[(&str, &str)], producer: &Producer, header: &str
 /// scripts, browser and storage), handed `ctx` as the call's fields: the one runner of a page's function, for the
 /// graph's caller and the body's alike. None when no page code runs here, or the page's code made nothing.
 pub fn call(f: &crate::graph::PageFunction, ctx: &serde_json::Value, env: &crate::generated::Environment) -> Option<String> {
+    use crate::graph::{Arg, CallField};
+    // Each argument as the text it comes to for this call, so the graph's caller and the body's run one program, on one
+    // page kept booted (`call_given`). The headers, which a page hands as an object, are no text: that call is
+    // rendered with the call's fields instead.
+    let field = |name: &str| ctx.get(name).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let given: Option<Vec<String>> = f
+        .args
+        .iter()
+        .map(|a| match a {
+            Arg::Literal { value } => Some(value.clone()),
+            Arg::Call { field: CallField::Origin } => Some(field("origin")),
+            Arg::Call { field: CallField::Host } => Some(field("host")),
+            Arg::Call { field: CallField::Path } => Some(field("path")),
+            Arg::Call { field: CallField::Method } => Some(field("method")),
+            Arg::Call { field: CallField::Url } => Some(field("url")),
+            Arg::Call { field: CallField::Search } => Some(field("search")),
+            Arg::Call { field: CallField::Body } => Some(field("body")),
+            Arg::Call { field: CallField::Headers } => None,
+        })
+        .collect();
+    match given {
+        Some(args) => call_given(&f.module, &f.export, &args, env),
+        None => run(&render(f), ctx, env),
+    }
+}
+
+/// The value export `export` of the page's module `module` makes, handed `args` as they are (each already made for
+/// this call), run on the page `env` holds: the body's way of calling a page's function (`Expr::Function`). The
+/// program is the same for every call, its arguments ride in the call's fields, so the page booted for it is kept.
+pub fn call_given(module: &str, export: &str, args: &[String], env: &crate::generated::Environment) -> Option<String> {
+    let given: Vec<String> = (0..args.len()).map(|i| format!("ctx.args[{i}]")).collect();
+    run(&render_with(module, export, &given), &serde_json::json!({ "args": args }), env)
+}
+
+/// A page function's program run for one call, on the page `env` holds, kept booted between calls
+/// (`sandbox::run_program_on_page_warm`).
+fn run(program: &str, ctx: &serde_json::Value, env: &crate::generated::Environment) -> Option<String> {
     let page = env.page_url.as_deref()?;
     if env.scripts.is_empty() {
         return None;
     }
-    let program = render(f);
     let html = env.html.clone().unwrap_or_default();
-    crate::sandbox::run_program_on_page_many(&program, std::slice::from_ref(ctx), &env.fingerprint, &env.storage, page, &html, &env.answers, &env.scripts)
-        .ok()?
-        .into_iter()
-        .next()
-        .filter(|v| !v.is_empty() && v != "undefined")
+    crate::sandbox::run_program_on_page_warm(program, ctx, &env.fingerprint, &env.storage, page, &html, &env.answers, &env.scripts).ok().filter(|v| !v.is_empty() && v != "undefined")
 }
 
 pub fn render(f: &crate::graph::PageFunction) -> String {
     use crate::graph::{Arg, CallField};
-    let module = if !f.module.is_empty() && f.module.chars().all(|c| c.is_ascii_digit()) { f.module.clone() } else { serde_json::to_string(&f.module).unwrap_or_default() };
     let args: Vec<String> = f
         .args
         .iter()
@@ -697,10 +728,17 @@ pub fn render(f: &crate::graph::PageFunction) -> String {
             .to_string(),
         })
         .collect();
+    render_with(&f.module, &f.export, &args)
+}
+
+/// The program that calls export `export` of the page's module `module` with `args`, each a JavaScript expression over
+/// the call's fields (`ctx`).
+fn render_with(module: &str, export: &str, args: &[String]) -> String {
+    let module = if !module.is_empty() && module.chars().all(|c| c.is_ascii_digit()) { module.to_string() } else { serde_json::to_string(module).unwrap_or_default() };
     format!(
         "var __ub_f=null,__ub_n=0;function __ub_find(){{if(__ub_f)return __ub_f;var ns=Object.getOwnPropertyNames(globalThis);for(var i=0;i<ns.length;i++){{var reg;try{{reg=globalThis[ns[i]]}}catch(e){{continue}}if(!Array.isArray(reg)||typeof reg.push!=='function'||reg.push===Array.prototype.push)continue;var req=null;try{{reg.push([['__ub_call_'+i+'_'+(__ub_n++)],{{}},function(r){{req=r}}])}}catch(e){{continue}}if(typeof req!=='function')continue;var m;try{{m=req({module})}}catch(e){{continue}}var f=m&&m[{export}];if(typeof f==='function')return __ub_f=f}}return null}}function sign(ctx){{var f=__ub_find();if(!f)return '';return Promise.resolve(f({args})).then(function(v){{return v==null?'':String(v)}})}}",
         module = module,
-        export = serde_json::to_string(&f.export).unwrap_or_default(),
+        export = serde_json::to_string(export).unwrap_or_default(),
         args = args.join(","),
     )
 }

@@ -89,7 +89,7 @@ function inRealm(e) {
   return e;
 }
 const guard = (f) => function () { try { return f.apply(undefined, arguments); } catch (e) { throw inRealm(e); } };
-const handlers = { uncaughtException: null, unhandledRejection: null };
+const handlers = { uncaughtException: null, unhandledRejection: null, call: null };
 process.on('uncaughtException', (e) => { const f = handlers.uncaughtException; if (typeof f === 'function') { try { f(inRealm(e)); } catch (x) {} } });
 process.on('unhandledRejection', (e) => { const f = handlers.unhandledRejection; if (typeof f === 'function') { try { f(inRealm(e)); } catch (x) {} } });
 let out = '';
@@ -112,7 +112,10 @@ process.stdin.on('data', (d) => {
     const text = inbuf.slice(0, i);
     inbuf = inbuf.slice(i + 1);
     let id = 0;
-    try { id = Number(JSON.parse(text).id); } catch (e) {}
+    let msg = null;
+    try { msg = JSON.parse(text); id = Number(msg.id); } catch (e) {}
+    // A page kept booted is called again: the node's `call` line, answered with a `value` line (`H.answer`).
+    if (msg && msg.t === 'call') { const f = handlers.call; if (typeof f === 'function') { try { f(String(msg.id), String(msg.ctx == null ? 'null' : msg.ctx)); } catch (e) {} } continue; }
     const cb = pending.get(id);
     if (cb) { pending.delete(id); try { cb(text); } catch (e) { const f = handlers.uncaughtException; if (typeof f === 'function') { try { f(inRealm(e)); } catch (x) {} } } }
   }
@@ -154,6 +157,9 @@ Object.assign(H, {
   log: guard((s) => { if (debug) { try { process.stderr.write(String(s)); } catch (e) {} } }),
   out: guard((s) => { if (out.length < OUT_MAX) out += String(s); }),
   exit: guard(() => { line({ t: 'done', out }); process.exit(0); }),
+  // A page kept booted says it is done with its first answer and stays, to be called again.
+  served: guard(() => { line({ t: 'done', out }); out = ''; }),
+  answer: guard((id, v) => { line({ t: 'value', id: Number(id), v: String(v) }); }),
   on: guard((ev, f) => { if (ev in handlers) handlers[ev] = f; }),
   timer: guard((cb, ms) => {
     const id = ++timerIds;
@@ -249,6 +255,8 @@ const process = {
   stderr: { write: (s) => { H.log(String(s)); return true; } },
   stdout: { write: (s) => { H.out(String(s)); return true; } },
   exit: () => H.exit(),
+  served: () => H.served(),
+  answer: (id, v) => H.answer(String(id), String(v)),
   on: (ev, f) => { H.on(String(ev), f); },
 };
 const setTimeout = (f, ms, ...args) => H.timer(() => { if (typeof f === 'function') f(...args); }, ms);
@@ -720,7 +728,11 @@ let settleTimer = null;
 // loader asked for. A route can keep only what the call touched, and a generator can see the module list it is in.
 const used = [];
 const noteUsed = (url) => { try { if (used.indexOf(url) < 0) used.push(url); } catch (e) {} };
-const done = () => { let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} let global; try { if (spec.readGlobal) { const v = g[spec.readGlobal]; global = v == null ? '' : String(v); } } catch (e) { global = ''; } let cookies = []; try { cookies = Array.from(jar.entries()); } catch (e) {} if (process.env.UNBROWSE_SIGN_DEBUG) { try { const uniq = Array.from(new Set(typeof descMissing !== 'undefined' ? descMissing : [])); process.stderr.write('[desc] ' + uniq.join(' ') + '\n'); } catch (e) {} } process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values, global, cookies, targets: spec.targets || [], seen: Array.from(targetSeen) })); process.exit(0); };
+let doneOnce = false;
+const done = () => { if (doneOnce) return; doneOnce = true; let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} let global; try { if (spec.readGlobal) { const v = g[spec.readGlobal]; global = v == null ? '' : String(v); } } catch (e) { global = ''; } let cookies = []; try { cookies = Array.from(jar.entries()); } catch (e) {} if (process.env.UNBROWSE_SIGN_DEBUG) { try { const uniq = Array.from(new Set(typeof descMissing !== 'undefined' ? descMissing : [])); process.stderr.write('[desc] ' + uniq.join(' ') + '\n'); } catch (e) {} } process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values, global, cookies, targets: spec.targets || [], seen: Array.from(targetSeen) })); if (spec.serve) process.served(); else process.exit(0); };
+// A page kept booted for a function of its own (`spec.serve`): each call of the node's runs the function again on this
+// page, with the call's own fields, and answers its value; the page is not booted again.
+if (spec.serve) process.on('call', (id, ctxText) => { (async () => { let v = ''; try { const f = g.__ub_call; if (typeof f === 'function') { const ctx = JSON.parse(ctxText); v = await f(ctx); } } catch (e) {} process.answer(id, v == null ? '' : String(v)); })(); });
 // The call(s) the route asks about: once the page has made them all, a short grace is enough. A call after that is
 // not the signature this boot was for, and waiting the whole quiet window for it is time the caller pays. The window
 // is armed in many places (a fetch in flight, a chunk, the page's own answer); every arm reads this, so no later
@@ -3189,6 +3201,186 @@ fn answer_with(v: &serde_json::Value, net: &mut Net<'_>, page: Option<&url::Url>
     }
 }
 
+/// A page booted once in the sandbox and kept, for a function of its own script called again on each call
+/// (`route.value-dag`): the booted page is a node whose value depends only on the route's page, markup and scripts, so
+/// it is cached for as long as those stand, and each call runs only the function. The child is the same confined run
+/// as any other; it is killed when it is dropped, past its memory, or when it stops answering.
+struct Warm {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    rx: std::sync::mpsc::Receiver<Option<String>>,
+    _dir: RunDir,
+    calls: u64,
+    used: std::time::Instant,
+}
+
+impl Drop for Warm {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// How long a page kept booted is kept unused, and how many are kept at once.
+const WARM_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+const WARM_HELD: usize = 4;
+/// The most a call of a page kept booted may take.
+const WARM_CALL: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl Warm {
+    /// Boots `shim` with `spec` and `input` as a run that stays (`spec.serve`), and waits for its first answer: the
+    /// child kept, and what it said when done.
+    fn boot(program: &str, shim: &str, spec: &serde_json::Value, input: &str, limits: Limits) -> Option<(Warm, String)> {
+        use std::io::{BufRead, Read};
+        let c = confined(program)?;
+        let dir = RunDir::new("warm")?;
+        let boot = dir.write("boot.js", BOOT.as_bytes())?;
+        let shim = dir.write("shim.js", format!("((H) => {{\n{PRELUDE}\n{shim}\n}})").as_bytes())?;
+        let spec_path = dir.write("spec.json", spec.to_string().as_bytes())?;
+        let input_path = dir.write("input", input.as_bytes())?;
+        // The CPU a kept page may spend over its whole life: many calls, each a function's run.
+        let mut cmd = c.command(&dir, limits.ready + limits.wall + WARM_IDLE);
+        let debug = std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some();
+        cmd.arg(&boot).arg(&shim).arg(&spec_path).arg(&input_path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if debug { Stdio::piped() } else { Stdio::null() });
+        let mut child = cmd.spawn().ok()?;
+        if let Some(said) = child.stderr.take() {
+            relay_console(said);
+        }
+        let stdout = child.stdout.take()?;
+        let stdin = child.stdin.take()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(64);
+        std::thread::spawn(move || {
+            let mut r = std::io::BufReader::new(stdout);
+            loop {
+                let mut buf = Vec::new();
+                match (&mut r).take(LINE_MAX as u64 + 1).read_until(b'\n', &mut buf) {
+                    Ok(n) if n > 0 && buf.len() <= LINE_MAX && buf.ends_with(b"\n") => {
+                        if tx.send(Some(String::from_utf8_lossy(&buf).into_owned())).is_err() {
+                            return;
+                        }
+                    }
+                    _ => {
+                        let _ = tx.send(None);
+                        return;
+                    }
+                }
+            }
+        });
+        let mut warm = Warm { child, stdin, rx, _dir: dir, calls: 0, used: std::time::Instant::now() };
+        let deadline = std::time::Instant::now() + limits.ready + limits.wall;
+        let out = warm.until(deadline, |said| (said.get("t").and_then(|t| t.as_str()) == Some("done")).then(|| said.get("out").and_then(|o| o.as_str()).unwrap_or_default().to_string()))?;
+        Some((warm, out))
+    }
+
+    /// Reads the run's lines until `wanted` takes one, refusing every request the page makes (a function's page has
+    /// no line to the network), and watching the run's memory. None at the deadline or when the run ends.
+    fn until<T>(&mut self, deadline: std::time::Instant, mut wanted: impl FnMut(&serde_json::Value) -> Option<T>) -> Option<T> {
+        use std::io::Write;
+        loop {
+            let left = deadline.checked_duration_since(std::time::Instant::now())?;
+            if resident_mb(self.child.id()).is_some_and(|mb| mb > memory_mb()) {
+                eprintln!("   [sign] a page kept booted held more than {} MiB and was closed", memory_mb());
+                return None;
+            }
+            let line = match self.rx.recv_timeout(left.min(std::time::Duration::from_millis(20))) {
+                Ok(Some(line)) => line,
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            };
+            let said: serde_json::Value = serde_json::from_str(&line).ok()?;
+            if said.get("t").and_then(|t| t.as_str()) == Some("net") {
+                let mut reply = refused("a page kept for its function has no line to the network");
+                reply["id"] = said.get("id").cloned().unwrap_or_default();
+                let mut text = reply.to_string();
+                text.push('\n');
+                self.stdin.write_all(text.as_bytes()).ok()?;
+                self.stdin.flush().ok()?;
+                continue;
+            }
+            if let Some(found) = wanted(&said) {
+                return Some(found);
+            }
+        }
+    }
+
+    /// The function's value for one call's fields, from the page as it stands booted.
+    fn call(&mut self, ctx: &serde_json::Value) -> Option<String> {
+        use std::io::Write;
+        self.calls += 1;
+        self.used = std::time::Instant::now();
+        let id = 1_000_000_000 + self.calls;
+        let mut line = serde_json::json!({ "t": "call", "id": id, "ctx": ctx.to_string() }).to_string();
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).ok()?;
+        self.stdin.flush().ok()?;
+        let deadline = std::time::Instant::now() + WARM_CALL;
+        self.until(deadline, |said| (said.get("t").and_then(|t| t.as_str()) == Some("value") && said.get("id").and_then(|i| i.as_u64()) == Some(id)).then(|| said.get("v").and_then(|v| v.as_str()).unwrap_or_default().to_string()))
+    }
+}
+
+/// The pages kept booted, by what they were booted from.
+static WARM_PAGES: std::sync::Mutex<Vec<(u64, Warm)>> = std::sync::Mutex::new(Vec::new());
+
+/// A program's value for one call's fields (`ctx`) on the page-shaped runtime, as [`run_program_on_page`] makes it,
+/// from a page booted once and kept: the first call boots the page and keeps it; each later call with the same
+/// program, page, markup, scripts, browser and storage runs only the program in it. A page that stops answering is
+/// dropped and booted again. Answers the value, or why there is none.
+#[allow(clippy::too_many_arguments)]
+pub fn run_program_on_page_warm(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer], scripts: &[(String, String)]) -> Result<String, String> {
+    warm_value(program, ctx, fingerprint, storage, page_url, html, answers, scripts).map(|(v, _)| v)
+}
+
+/// [`run_program_on_page_warm`], and whether this call booted the page.
+#[allow(clippy::too_many_arguments)]
+fn warm_value(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer], scripts: &[(String, String)]) -> Result<(String, bool), String> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (program, page_url, html, scripts, fingerprint.to_string(), serde_json::to_string(&storage.local).unwrap_or_default(), serde_json::to_string(&storage.session).unwrap_or_default()).hash(&mut h);
+    let key = h.finish();
+    {
+        let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|(_, w)| w.used.elapsed() < WARM_IDLE);
+        if let Some(i) = held.iter().position(|(k, _)| *k == key) {
+            let (_, mut warm) = held.remove(i);
+            if let Some(v) = warm.call(ctx).filter(|v| !v.is_empty()) {
+                if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                    eprintln!("   [sign] the page kept booted answered its function's call {}", warm.calls);
+                }
+                held.push((key, warm));
+                return Ok((v, false));
+            }
+            // A page that stopped answering, or answered nothing: dropped (killed), and booted afresh below.
+        }
+    }
+    let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
+    let page = url::Url::parse(page_url).map_err(|e| e.to_string())?;
+    let origin = page.origin().ascii_serialization();
+    let path = "/__unbrowse_generated";
+    let samples_json = serde_json::to_string(std::slice::from_ref(ctx)).map_err(|e| e.to_string())?;
+    let mut bundle: Bundle = scripts.to_vec();
+    bundle.push((format!("{origin}{path}"), program_on_page(program, &samples_json, path)));
+    let settle = settle_ms();
+    let spec = serde_json::json!({
+        "pageUrl": page_url, "cookies": "", "localStorage": storage.local, "sessionStorage": storage.session, "html": html,
+        "fingerprint": fingerprint, "net": false, "answers": answers, "bootAll": true,
+        "targets": [{ "method": "POST", "path": path }], "readGlobal": null, "settleMs": settle, "scriptMs": script_ms().min(settle),
+        "debug": std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some(), "serve": true,
+    });
+    let input: Vec<serde_json::Value> = bundle.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect();
+    let (warm, out) = Warm::boot(&runtime, HARNESS, &spec, &serde_json::Value::Array(input).to_string(), Limits::new(std::time::Duration::from_millis(settle + 70_000))).ok_or_else(|| "the page sandbox made no generated call".to_string())?;
+    let said: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    let value = said.get("values").and_then(|v| v.get(0)).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    if value.is_empty() {
+        return Err("the program answered no value".to_string());
+    }
+    let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    while held.len() >= WARM_HELD {
+        held.remove(0);
+    }
+    held.push((key, warm));
+    Ok((value, true))
+}
+
 /// One confined run of `shim` (the prelude and a harness): its spec and its input (the page's scripts, or a program)
 /// beside it in a fresh private folder, the line to the node answered by `net`. The text the shim wrote when it was
 /// done, or None.
@@ -3364,6 +3556,15 @@ pub fn run_program_on_page(program: &str, ctx: &serde_json::Value, fingerprint: 
 /// The same, for every sample at once: the page's scripts boot **once**, and the program is called for each context in
 /// that one runtime. This is the shape the verifier uses — a page boot per sighting was the cost that made a pick take
 /// minutes. Answers one value per sample; a sample the program threw on is an empty string.
+/// The program a page-shaped run evaluates after the page's own scripts: `program` in a CommonJS shim with the
+/// primitives in its own scope, called for each of `samples_json`, its values written into the synthetic request at
+/// `path`. It leaves `__ub_call` behind, so a page kept booted (`run_program_on_page_warm`) can call it again.
+fn program_on_page(program: &str, samples_json: &str, path: &str) -> String {
+    format!(
+    ";(function(){{var module={{exports:{{}}}},exports=module.exports;var md5=function(v){{return crypto.createHash('md5').update(String(v)).digest('hex')}},sha1=function(v){{return crypto.createHash('sha1').update(String(v)).digest('hex')}},sha256=function(v){{return crypto.createHash('sha256').update(String(v)).digest('hex')}},sha512=function(v){{return crypto.createHash('sha512').update(String(v)).digest('hex')}},hmacSha256=function(k,v){{return crypto.createHmac('sha256',String(k)).update(String(v)).digest('hex')}},base64=function(v){{return Buffer.from(String(v),'utf8').toString('base64')}},base64url=function(v){{return Buffer.from(String(v),'utf8').toString('base64url')}},hex=function(v){{return Buffer.from(String(v),'utf8').toString('hex')}};{program}\n;if(window.__ub_ran)return;Object.defineProperty(window,'__ub_ran',{{value:true}});window.__ub_call=function(c){{var v=(typeof sign==='function')?sign(c):((typeof module.exports==='function')?module.exports(c):undefined);return Promise.resolve(v).then(function(x){{return x==null?'':String(x)}})}};window.__ub_values=[];var __ub_samples={samples_json};\n(async function(){{for(var __ub_i=0;__ub_i<__ub_samples.length;__ub_i++){{try{{var __ub_v=(typeof sign==='function')?sign(__ub_samples[__ub_i]):((typeof module.exports==='function')?module.exports(__ub_samples[__ub_i]):undefined);if(__ub_v&&typeof __ub_v.then==='function')__ub_v=await (typeof window.__ub_working==='function'?window.__ub_working(__ub_v):__ub_v);window.__ub_values.push(String(__ub_v));}}catch(e){{window.__ub_values.push('');}}}}\nfetch('{path}',{{method:'POST',headers:{{'x-generated':String(window.__ub_values[0]||'')}}}});}})();}})();"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_program_on_page_many(program: &str, samples: &[serde_json::Value], fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer], scripts: &[(String, String)]) -> Result<Vec<String>, String> {
     let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
@@ -3373,9 +3574,7 @@ pub fn run_program_on_page_many(program: &str, samples: &[serde_json::Value], fi
     let samples_json = serde_json::to_string(samples).map_err(|e| e.to_string())?;
     // A CommonJS shim and the primitives only inside the program's own scope: the page-shaped runtime stays a browser,
     // and a program that answers through `module.exports` still works.
-    let body = format!(
-        ";(function(){{var module={{exports:{{}}}},exports=module.exports;var md5=function(v){{return crypto.createHash('md5').update(String(v)).digest('hex')}},sha1=function(v){{return crypto.createHash('sha1').update(String(v)).digest('hex')}},sha256=function(v){{return crypto.createHash('sha256').update(String(v)).digest('hex')}},sha512=function(v){{return crypto.createHash('sha512').update(String(v)).digest('hex')}},hmacSha256=function(k,v){{return crypto.createHmac('sha256',String(k)).update(String(v)).digest('hex')}},base64=function(v){{return Buffer.from(String(v),'utf8').toString('base64')}},base64url=function(v){{return Buffer.from(String(v),'utf8').toString('base64url')}},hex=function(v){{return Buffer.from(String(v),'utf8').toString('hex')}};{program}\n;if(window.__ub_ran)return;Object.defineProperty(window,'__ub_ran',{{value:true}});window.__ub_values=[];var __ub_samples={samples_json};\n(async function(){{for(var __ub_i=0;__ub_i<__ub_samples.length;__ub_i++){{try{{var __ub_v=(typeof sign==='function')?sign(__ub_samples[__ub_i]):((typeof module.exports==='function')?module.exports(__ub_samples[__ub_i]):undefined);if(__ub_v&&typeof __ub_v.then==='function')__ub_v=await (typeof window.__ub_working==='function'?window.__ub_working(__ub_v):__ub_v);window.__ub_values.push(String(__ub_v));}}catch(e){{window.__ub_values.push('');}}}}\nfetch('{path}',{{method:'POST',headers:{{'x-generated':String(window.__ub_values[0]||'')}}}});}})();}})();"
-    );
+    let body = program_on_page(program, &samples_json, path);
     // The page's own scripts first, in load order, then the program: a global the page defines (a class, its own
     // encoder) exists for a program that calls it. This is the page's runtime as an opaque leaf; the verifier decides.
     let mut bundle: Bundle = scripts.to_vec();
@@ -4111,6 +4310,30 @@ mod tests {
         let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), html, &serde_json::Value::Null, None).expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
         assert_eq!(sig, Some("k-123:M5 6L7 8:2|G|anim-0|M1 2L3 4|2|3|3|2"), "{:?}", signed.headers);
+    }
+
+    /// A page booted for a function of its own script is kept, and each later call runs only the function in it
+    /// (`route.value-dag`: the booted page is a node whose lifetime is its page and scripts, cached for that lifetime):
+    /// the second call answers for its own fields without booting the page again, and another page is booted apart.
+    #[test]
+    fn a_page_kept_booted_answers_its_function_again_without_booting_again() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        use crate::slice::module_call_tests::{CHUNK, MAIN, RUNTIME};
+        let scripts: Vec<(String, String)> = [("https://cdn.app.example/runtime.js", RUNTIME), ("https://cdn.app.example/main.js", MAIN), ("https://cdn.app.example/chunk7.js", CHUNK)].iter().map(|(u, b)| (u.to_string(), b.to_string())).collect();
+        let f = crate::graph::PageFunction { module: "100".into(), export: "kc".into(), args: vec![crate::graph::Arg::Call { field: crate::graph::CallField::Origin }, crate::graph::Arg::Call { field: crate::graph::CallField::Path }, crate::graph::Arg::Call { field: crate::graph::CallField::Method }] };
+        let program = crate::slice::render(&f);
+        let html = "<html><head></head><body></body></html>";
+        let ctx = |method: &str, url: &str| crate::generated::context_of(method, url, None, &[], &[]);
+        let page = "https://app.example/search-kept";
+        let first = warm_value(&program, &ctx("GET", "https://app.example/api/search?q=a"), &serde_json::Value::Null, &Storage::default(), page, html, &[], &scripts).expect("the first call");
+        let second = warm_value(&program, &ctx("POST", "https://app.example/api/list"), &serde_json::Value::Null, &Storage::default(), page, html, &[], &scripts).expect("the second call");
+        assert_eq!(first, ("sig:/api/search:GET".to_string(), true), "the first call boots the page");
+        assert_eq!(second, ("sig:/api/list:POST".to_string(), false), "the second runs the function in the page kept, for its own fields");
+        let other = warm_value(&program, &ctx("GET", "https://app.example/api/search"), &serde_json::Value::Null, &Storage::default(), "https://app.example/other-kept", html, &[], &scripts).expect("another page");
+        assert!(other.1, "another page is booted apart");
     }
 
     /// A page that runs an animation of its own, holds it at a moment and reads what its element shows then (its computed
