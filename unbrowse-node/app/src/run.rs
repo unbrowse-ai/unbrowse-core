@@ -1974,6 +1974,13 @@ impl Named {
         self.0
     }
 
+    /// Whether a member, `these` named in it, is kept before the others here: a path names it, or one under it. A
+    /// place named whole names all its members alike and none before another, so a map named whole is cut as any is,
+    /// by its members (the npm registry's `users`, 2,652 of them, had gone out whole beside the rest cut to nothing).
+    pub(crate) fn puts_first(&self, these: &Named) -> bool {
+        these.any() && !self.is_whole()
+    }
+
     /// What is named in the member `key`.
     pub(crate) fn member(&self, key: &str) -> Named {
         if self.is_whole() {
@@ -2085,7 +2092,7 @@ fn measure(v: &serde_json::Value, named: &Named) -> Measured {
                 let these = named.member(k);
                 let p = measure(x, &these);
                 keys += text_bytes(k) + 1;
-                if these.any() {
+                if named.puts_first(&these) {
                     named_least += text_bytes(k) + 1 + p.least + 1;
                 }
                 parts.push(p);
@@ -2172,7 +2179,7 @@ fn fit_measured(v: serde_json::Value, m: &Measured, budget: usize, at: &str, nam
         Value::Object(o) => {
             let members: Vec<(String, Value)> = o.into_iter().collect();
             let these: Vec<Named> = members.iter().map(|(k, _)| named.member(k)).collect();
-            let firsts: Vec<usize> = (0..members.len()).filter(|&i| these[i].any()).collect();
+            let firsts: Vec<usize> = (0..members.len()).filter(|&i| named.puts_first(&these[i])).collect();
             let overhead = m.size - m.parts.iter().map(|p| p.size).sum::<usize>();
             let room = budget.saturating_sub(overhead);
             // Hundreds of records filed by id (a map, not a list) can't each be cut to a share smaller than one of
@@ -3736,6 +3743,20 @@ mod tests {
         let (twenty_four, n24) = visits(24);
         assert!(twelve <= 3 * n12 && twenty_four <= 3 * n24, "{twelve} visits of {n12} parts, {twenty_four} of {n24}");
         assert!(twenty_four * n12 <= 2 * twelve * n24, "the visits grow as the parts do: {twelve} then {twenty_four}");
+    }
+
+    /// A map named whole is kept first, as a whole, and cut as any wide map is: its first members while they fit.
+    /// Naming it names none of its members before another. The npm registry's `users` (2,652 members) named in a
+    /// batch's fields went out whole, 44,553 bytes, beside every other part cut to nothing (28 Nov 2026).
+    #[test]
+    fn a_wide_map_named_whole_is_still_cut_by_its_members() {
+        let users: serde_json::Map<String, serde_json::Value> = (0..3000).map(|i| (format!("user{i:04}"), serde_json::json!(true))).collect();
+        let answer = serde_json::json!({ "name": "pkg", "users": users, "readme": "r".repeat(5000) });
+        let (kept, _) = fit_reply(answer, 8192, &["users".into()]);
+        assert!(size(&kept) <= 8192, "{} bytes", size(&kept));
+        let kept_users = kept["users"].as_object().map_or(0, |u| u.len());
+        assert!(kept_users > 100 && kept_users < 3000, "{kept_users} users kept");
+        assert_eq!(kept["name"], "pkg");
     }
 
     /// The named members of a wide map each keep the least they can be cut to before any is given more: `a` is cut
