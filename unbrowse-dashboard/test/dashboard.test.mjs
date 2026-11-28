@@ -83,6 +83,53 @@ test("a run's cost is read from a results file however large it is", () => {
   }
 });
 
+// A Gate bank run given `node_ref` benchmarks another build's node (the floor's run on the last promoted tag) with this
+// commit's bench. Its verdict measured that build, not the run's branch or commit, so it is never charted as the
+// branch's score; what it spent is still the run's spend. Both meta.json files are real artifacts' (runs 45860272582,
+// node v13.18.1, and 45989021813, the run's own node).
+test("a verdict on another build's node is never the branch's score", () => {
+  const tree = "ae604f2f96c6a0e84226b1150dda5f9ca42afacc";
+  const floor = recordFromRun({ ...run, id: 45860272582, name: "Gate bank" }, {
+    [`gate-1k-${tree}-node-v13.18.1/verdict.md`]: fx("top1k-verdict.md"),
+    [`gate-1k-${tree}-node-v13.18.1/meta.json`]: fx("top1k-node-ref-meta.json"),
+    [`gate-1k-${tree}-node-v13.18.1/results.jsonl`]: fx("slice-results.jsonl.txt"),
+  });
+  assert.deepEqual(Object.keys(floor.metrics).filter((k) => k.startsWith("top1k_")), [], "no score from another build's node");
+  assert.equal(floor.metrics.cost_usd, 0.2782, "its spend is still the run's");
+  assert.equal(checkRecord(floor).error, undefined);
+  // The artifact's own record is read, not only its name: a meta.json naming a node_ref is another build's run.
+  const named = metricsFrom("Gate bank", { [`gate-1k-${tree}/verdict.md`]: fx("top1k-verdict.md"), [`gate-1k-${tree}/meta.json`]: fx("top1k-node-ref-meta.json") });
+  assert.equal(named.metrics.top1k_right, undefined);
+  // The name alone says so too, for an artifact with no meta.json.
+  assert.equal(metricsFrom("Gate 1k", { [`gate-1k-${tree}-node-v13.18.1/verdict.md`]: fx("top1k-verdict.md") }).metrics.top1k_right, undefined);
+  // A run on its own node still reads as its score.
+  const own = metricsFrom("Gate bank", { [`gate-1k-${tree}/verdict.md`]: fx("top1k-verdict.md"), [`gate-1k-${tree}/meta.json`]: fx("top1k-meta.json") });
+  assert.equal(own.metrics.top1k_right, 1210);
+});
+
+// A Gate bank run given `resume_run` starts each shard from the earlier run's results.jsonl, so its artifact carries
+// the earlier run's lines and their costs beside its own. That money was spent by the earlier run, which reports it
+// itself: a line written before this run was created is not this run's spend. `at` is run_gate.py's own format.
+test("a resumed run's cost is only what it spent itself", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dash-test-"));
+  try {
+    const row = (id, at, c) => JSON.stringify({ id, at, answer: "x", meta: { total_cost_usd: c }, judge_meta: { total_cost_usd: c / 10 } });
+    const earlier = ["top1k:a.com", "top1k:b.com", "top1k:c.com"].map((id) => row(id, "2026-11-26T17:50:16+0000", 1));
+    const own = [row("top1k:c.com", "2026-11-26T18:12:08+0000", 0.5), row("top1k:d.com", "2026-11-26T18:23:13+0000", 0.5)];
+    writeFileSync(join(dir, "results.jsonl"), [...earlier, ...own].join("\n") + "\n");
+    writeFileSync(join(dir, "verdict.md"), fx("top1k-verdict.md"));
+    const files = readTree(dir, "gate-1k-abc");
+    const resumed = recordFromRun({ ...run, id: 45871252443, name: "Gate bank", created_at: "2026-11-26T17:51:40Z", run_started_at: "2026-11-26T17:51:40Z" }, files);
+    assert.equal(resumed.metrics.cost_usd, 1.1, "two tasks run here at $0.55 each; the three copied lines are the earlier run's");
+    assert.equal(resumed.metrics.top1k_right, 1210);
+    // A re-run attempt of the same run keeps its first attempt's spend: the run is the same run from when it was created.
+    const again = recordFromRun({ ...run, id: 45871252443, run_attempt: 2, name: "Gate bank", created_at: "2026-11-26T17:40:00Z", run_started_at: "2026-11-26T19:00:00Z" }, files);
+    assert.equal(again.metrics.cost_usd, 4.4);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // The top 1,000 sites' verdict counts every task under one category, and its chart stacks every one: a bar is as tall
 // as the run's tasks, so a task unfinished, answered warm through the browser, lost to infrastructure or not run shows
 // instead of disappearing.

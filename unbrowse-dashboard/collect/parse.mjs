@@ -44,6 +44,7 @@ export function resultCostLine(line) {
   }
   if (!costsOf(row).length) return null;
   const slim = {};
+  if (typeof row.at === "string") slim.at = row.at;
   for (const k of ["meta", "judge_meta"]) {
     const c = row?.[k]?.total_cost_usd;
     if (typeof c === "number" && Number.isFinite(c)) slim[k] = { total_cost_usd: c };
@@ -51,8 +52,17 @@ export function resultCostLine(line) {
   return JSON.stringify(slim);
 }
 
-// Model spend of a bank run: the client's and the judge's cost per task.
-export function parseResultsCost(jsonl) {
+// When a result line was written (run_gate.py's `at`, "2026-11-26T18:12:08+0000"), in ms, or NaN when it says none.
+function writtenAt(row) {
+  if (typeof row?.at !== "string") return NaN;
+  return Date.parse(row.at.replace(/([+-]\d\d)(\d\d)$/, "$1:$2"));
+}
+
+// Model spend of a bank run: the client's and the judge's cost per task. `since` (ms, or an ISO time) is when the run
+// was created: a line written before it is an earlier run's, copied in when this run resumed that one (`resume_run`),
+// and its spend is that run's, so it is not counted again. A line that says no time is counted.
+export function parseResultsCost(jsonl, since) {
+  const from = typeof since === "string" ? Date.parse(since) : since;
   let total = 0;
   let seen = 0;
   for (const line of jsonl.split("\n")) {
@@ -63,6 +73,7 @@ export function parseResultsCost(jsonl) {
     } catch {
       continue;
     }
+    if (Number.isFinite(from) && writtenAt(row) < from) continue;
     for (const c of costsOf(row)) {
       total += c;
       seen++;
@@ -98,20 +109,38 @@ export function parseCoverage(text) {
   return {};
 }
 
-// files: { "<artifact name>/<path inside>": text }. Returns { metrics, sites }.
-export function metricsFrom(workflow, files) {
+// A top 1,000 sites' artifact that measured another build's node: a Gate bank run given `node_ref` (the floor's run on
+// the last promoted tag) benchmarks that build's node with this commit's bench, and keeps it as
+// gate-1k-<tree>-node-<ref>. Its meta.json says which node it ran; the name says so where there is none.
+function onAnotherNode(artifact, files) {
+  if (/^gate-1k-[^/]*-node-/.test(artifact)) return true;
+  const meta = Object.keys(files).find((p) => p.startsWith(`${artifact}/`) && /(?:^|\/)meta\.json$/.test(p));
+  if (!meta) return false;
+  try {
+    const ref = JSON.parse(files[meta]).node_ref;
+    return typeof ref === "string" && ref !== "";
+  } catch {
+    return false;
+  }
+}
+
+// files: { "<artifact name>/<path inside>": text }. `since`: when the run was created (see parseResultsCost).
+// Returns { metrics, sites }.
+export function metricsFrom(workflow, files, { since } = {}) {
   const metrics = {};
   let sites = [];
   const find = (re) => Object.keys(files).filter((p) => re.test(p));
   if (workflow === "Gate bank" || workflow === "Gate 1k") {
     for (const p of find(/^(?:gate-bank-(?:slice|full)|gate-1k)-[^/]+\/(?:.*\/)?verdict\.md$/)) {
       const scope = p.startsWith("gate-1k-") ? "top1k" : p.startsWith("gate-bank-full-") ? "full" : "slice";
+      // Another build's verdict is not this run's branch or commit's score; its spend below is still this run's.
+      if (scope === "top1k" && onAnotherNode(p.slice(0, p.indexOf("/")), files)) continue;
       const v = parseVerdict(files[p], scope === "top1k" ? TOP1K_COUNTS : BANK_COUNTS);
       if (v) for (const [k, n] of Object.entries(v)) metrics[`${scope}_${k}`] = n;
     }
     let cost;
     for (const p of find(/^(?:gate-bank-(?:slice|full)|gate-1k)-[^/]+\/(?:.*\/)?results\.jsonl$/)) {
-      const c = parseResultsCost(files[p]);
+      const c = parseResultsCost(files[p], since);
       if (c !== undefined) cost = (cost ?? 0) + c;
     }
     if (cost !== undefined) metrics.cost_usd = Math.round(cost * 10000) / 10000;
