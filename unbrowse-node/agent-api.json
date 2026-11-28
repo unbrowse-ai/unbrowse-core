@@ -5982,11 +5982,18 @@
     },
     {
       "tool": "unbrowse_logins",
-      "description": "Vault logins and cards as refs, never a password, code or number: fill <ref> in unbrowse_browse and the node types it. Login: ref vault:<site>:<account>, code vault:code:<site>:<account> if the vault makes its two-step codes; from: login keychain for one saved in the owner's macOS login keychain (filled the same way; macOS may ask the owner once, then the vault keeps it). Card: label, last four, refs for number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only if the owner has the vault keep codes. New account, no login needed: on sign-up fill the password box (and its repeat) with vault:new:<site>:<account> (account: the username or email used); the node makes, types and keeps it, listed from then on. You never see or write a password. Existing account not listed: fill vault:ask:<site>:<account> (the owner types it). A card: ask the owner.",
+      "description": "Vault logins and cards as refs, never a password, code or number: fill <ref> in unbrowse_browse and the node types it. Pass site (e.g. facebook.com) to filter a large vault. Login: ref vault:<site>:<account>, code vault:code:<site>:<account> if the vault makes its two-step codes; from: login keychain for one saved in the owner's macOS login keychain (filled the same way; macOS may ask the owner once, then the vault keeps it). Card: label, last four, refs for number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only if the owner has the vault keep codes. New account, no login needed: on sign-up fill the password box (and its repeat) with vault:new:<site>:<account> (account: the username or email used); the node makes, types and keeps it, listed from then on. You never see or write a password. Existing account not listed: fill vault:ask:<site>:<account> (the owner types it). A card: ask the owner.",
       "method": "GET",
       "path": "/v1/logins",
-      "renamed": [],
-      "args": [],
+      "renamed": [
+        {
+          "http": "q",
+          "tool": "site"
+        }
+      ],
+      "args": [
+        "site"
+      ],
       "required": [],
       "sdk": [
         "logins",
@@ -5995,7 +6002,12 @@
       "cli": "logins",
       "input": {
         "type": "object",
-        "properties": {}
+        "properties": {
+          "site": {
+            "type": "string",
+            "description": "Filter logins to one site or domain."
+          }
+        }
       },
       "returns": {
         "type": "object",
@@ -6014,6 +6026,12 @@
           },
           "sign_up": {
             "type": "string"
+          },
+          "total": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
           }
         },
         "required": [

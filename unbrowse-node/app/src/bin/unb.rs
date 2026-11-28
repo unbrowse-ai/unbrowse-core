@@ -510,7 +510,14 @@ fn request_with(args: &[String], stdin: &mut dyn FnMut() -> Option<String>) -> O
         Some("whoami") => Req::Get("/v1/whoami".into(), None),
         // The node's setup, or one step of it (`unb setup connect_site github.com`): the owner is asked on their screen.
         Some("setup") => Req::Post("/v1/setup".into(), json!({ "do": args.get(1), "host": args.get(2) })),
-        Some("logins") => Req::Get("/v1/logins".into(), None),
+        Some("logins") => {
+            let site = match (args.get(1).map(String::as_str), args.get(2)) {
+                (Some("--site"), Some(s)) if !s.trim().is_empty() => Some(s.clone()),
+                (Some(s), _) if !s.starts_with("--") && !s.trim().is_empty() => Some(s.to_string()),
+                _ => None,
+            };
+            Req::Get("/v1/logins".into(), site)
+        }
         Some("browse") if args.len() >= 2 => {
             let (mut steps, mut site, mut goal, mut session) = (Vec::new(), String::new(), String::new(), env_session());
             let mut rest = args[1..].iter();

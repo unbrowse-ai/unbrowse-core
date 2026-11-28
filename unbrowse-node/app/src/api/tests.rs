@@ -2806,7 +2806,7 @@ fn the_tool_list_stays_small_and_keeps_every_argument() {
         ("unbrowse_browse", &["do", "goal", "session", "site", "wait_ms"], &["do"]),
         ("unbrowse_challenge", &["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], &["action"]),
         ("unbrowse_observe", &["goal", "session", "site"], &[]),
-        ("unbrowse_logins", &[], &[]),
+        ("unbrowse_logins", &["site"], &[]),
         ("unbrowse_open", &["link"], &["link"]),
         ("unbrowse_call", &["browser", "fields", "inputs", "route_id"], &["route_id"]),
         ("unbrowse_inspect", &["route_id"], &["route_id"]),
@@ -2865,6 +2865,37 @@ fn a_login_keychain_login_is_listed_until_the_vault_keeps_it() {
     let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_logins").unwrap();
     crate::apischema::check(&(p.returns)(), &view, &crate::apischema::types()).unwrap();
     crate::keychain_logins::keep_in_test(&[]);
+}
+
+/// Large vaults (hundreds or thousands of imported logins) must not blow past MCP token limits:
+/// passing `site` filters to matching entries, and an unfiltered reply caps `logins` under budget
+/// while reporting `total` and `truncated: true`.
+#[test]
+fn unbrowse_logins_filters_by_site_and_caps_large_vaults_under_budget() {
+    let home = store::scratch_home("logins-filter-cap");
+    store::use_home(&home);
+    let mut entries: Vec<Value> = (0..450)
+        .map(|i| json!({ "site": format!("site-{i:04}.example"), "account": format!("user-{i:04}@example.com"), "kind": "stored", "created": i }))
+        .collect();
+    entries.push(json!({ "site": "facebook.com", "account": "alice@example.com", "kind": "stored", "created": 999 }));
+    entries.push(json!({ "site": "m.facebook.com", "account": "bob@example.com", "kind": "stored", "created": 1000 }));
+    store::write_json(&home.join("vault.json"), &unbrowse_files::VAULT, &Value::Array(entries)).unwrap();
+
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_logins").unwrap();
+    let filtered = logins_view_for(Some("https://www.facebook.com/".into()));
+    let matched = filtered["logins"].as_array().unwrap();
+    assert_eq!(matched.len(), 2, "url/www query must match site and subdomain: {filtered}");
+    assert!(filtered.get("truncated").is_none(), "filtered view is not truncated: {filtered}");
+    crate::apischema::check(&(p.returns)(), &filtered, &crate::apischema::types()).unwrap();
+
+    let all = logins_view_for(None);
+    let all_json = serde_json::to_string(&all).unwrap();
+    assert!(all_json.len() < crate::run::REPLY_BUDGET, "unfiltered reply must stay under REPLY_BUDGET, got {} bytes", all_json.len());
+    assert_eq!(all["truncated"], json!(true), "{all}");
+    assert_eq!(all["total"], json!(452), "{all}");
+    assert!(all["logins"].as_array().unwrap().len() < 452);
+    assert!(all["sign_up"].as_str().unwrap().contains("pass site"), "{all}");
+    crate::apischema::check(&(p.returns)(), &all, &crate::apischema::types()).unwrap();
 }
 
 /// An agent is told before it asks whether the owner can be asked at all, and that a check asking for a person is one

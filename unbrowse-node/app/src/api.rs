@@ -557,13 +557,13 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         tool: "unbrowse_logins",
         method: "GET",
         path: "/v1/logins",
-        renamed: &[],
-        description: "Vault logins and cards as refs, never a password, code or number: fill <ref> in unbrowse_browse and the node types it. Login: ref vault:<site>:<account>, code vault:code:<site>:<account> if the vault makes its two-step codes; from: login keychain for one saved in the owner's macOS login keychain (filled the same way; macOS may ask the owner once, then the vault keeps it). Card: label, last four, refs for number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only if the owner has the vault keep codes. New account, no login needed: on sign-up fill the password box (and its repeat) with vault:new:<site>:<account> (account: the username or email used); the node makes, types and keeps it, listed from then on. You never see or write a password. Existing account not listed: fill vault:ask:<site>:<account> (the owner types it). A card: ask the owner.",
-        schema: || json!({ "type": "object", "properties": {} }),
-        returns: || json!({ "type": "object", "properties": { "logins": list(r("Login")), "cards": list(r("Card")), "sign_up": { "type": "string" } }, "required": ["logins", "cards", "sign_up"], "additionalProperties": false }),
+        renamed: &[("q", "site")],
+        description: "Vault logins and cards as refs, never a password, code or number: fill <ref> in unbrowse_browse and the node types it. Pass site (e.g. facebook.com) to filter a large vault. Login: ref vault:<site>:<account>, code vault:code:<site>:<account> if the vault makes its two-step codes; from: login keychain for one saved in the owner's macOS login keychain (filled the same way; macOS may ask the owner once, then the vault keeps it). Card: label, last four, refs for number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only if the owner has the vault keep codes. New account, no login needed: on sign-up fill the password box (and its repeat) with vault:new:<site>:<account> (account: the username or email used); the node makes, types and keeps it, listed from then on. You never see or write a password. Existing account not listed: fill vault:ask:<site>:<account> (the owner types it). A card: ask the owner.",
+        schema: || json!({ "type": "object", "properties": { "site": { "type": "string", "description": "Filter logins to one site or domain." } } }),
+        returns: || json!({ "type": "object", "properties": { "logins": list(r("Login")), "cards": list(r("Card")), "sign_up": { "type": "string" }, "total": { "type": "integer" }, "truncated": { "type": "boolean" } }, "required": ["logins", "cards", "sign_up"], "additionalProperties": false }),
         sdk: &["logins", "cards"],
         cli: "logins",
-        run: |_, _, _| plainly(async { Ok(logins_view()) }),
+        run: |_, _, args| plainly(async move { Ok(logins_view_for(Some(text_arg(&args, "site")).filter(|s| !s.trim().is_empty()))) }),
     },
     Primitive {
         tool: "unbrowse_open",
@@ -987,8 +987,42 @@ pub(crate) struct DoBody {
 /// next step is not the owner's.
 pub(super) const SIGN_UP: &str = "To make a new account, fill the sign-up page's password box with vault:new:<site>:<account> (unbrowse_browse: fill <ref> vault:new:<site>:<account>; account is the username or email you sign up with). The node makes the password and types it; it keeps the login, listed here, once the site accepts the sign-up. For an account that already exists and isn't listed, fill vault:ask:<site>:<account>: the owner is asked to type its password in the Unbrowse window, never in your conversation, and the node keeps it and types it.";
 
+/// Maximum serialized bytes of the `logins` array in an unfiltered `/v1/logins` reply so large vaults
+/// (hundreds or thousands of imported entries) stay well under `REPLY_BUDGET` (32 KB) and MCP token caps.
+const LOGINS_BUDGET: usize = 20 * 1024;
+
+fn normalize_site_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let host = if trimmed.contains("://") {
+        url::Url::parse(trimmed).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| trimmed.to_string())
+    } else {
+        trimmed.split('/').next().unwrap_or(trimmed).split(':').next().unwrap_or(trimmed).to_string()
+    };
+    let lower = host.trim().to_ascii_lowercase();
+    lower.strip_prefix("www.").unwrap_or(&lower).to_string()
+}
+
+fn login_site_matches(login_site: &str, query: &str) -> bool {
+    let ls = normalize_site_query(login_site);
+    let q = normalize_site_query(query);
+    if ls.is_empty() || q.is_empty() {
+        return false;
+    }
+    ls == q
+        || unbrowse_learn::identity::same_site(&ls, &q)
+        || ls.ends_with(&format!(".{q}"))
+        || q.ends_with(&format!(".{ls}"))
+        || (q.len() >= 3 && ls.contains(&q))
+}
+
 /// login's password and its one-time code are typed by the node, never told, and so is a card.
+#[cfg(test)]
 fn logins_view() -> Value {
+    logins_view_for(None)
+}
+
+fn logins_view_for(site: Option<String>) -> Value {
+    let filter = site.as_deref().map(normalize_site_query).filter(|s| !s.is_empty());
     let codes = store::load_settings().keep_card_codes;
     let kept = vault::list();
     // The owner's login keychain's web logins the vault doesn't hold yet, by name only (listing them reads no password,
@@ -996,27 +1030,56 @@ fn logins_view() -> Value {
     let in_keychain: Vec<Value> = crate::keychain_logins::listed()
         .into_iter()
         .filter(|s| !kept.iter().any(|l| l.site == s.server && l.account == s.account))
+        .filter(|s| filter.as_deref().is_none_or(|q| login_site_matches(&s.server, q)))
         .map(|s| json!({ "ref": format!("vault:{}:{}", s.server, s.account), "site": s.server, "from": "login keychain" }))
         .collect();
-    json!({ "sign_up": SIGN_UP, "logins": kept.into_iter().map(|l| {
+    let all_logins: Vec<Value> = kept
+        .into_iter()
+        .filter(|l| filter.as_deref().is_none_or(|q| login_site_matches(&l.site, q)))
+        .map(|l| {
             let mut v = json!({ "ref": format!("vault:{}:{}", l.site, l.account), "site": l.site });
             if l.code {
                 v["code"] = json!(format!("vault:code:{}:{}", l.site, l.account));
             }
             v
-        }).chain(in_keychain).collect::<Vec<_>>(),
-        // A card by its label and last four digits, with the reference for each field a checkout asks for. Filling one
-        // asks the owner to approve the payment first. The security code's reference only for a card kept with one, while
-        // the owner keeps them (#185): otherwise the owner types it on the page.
-        "cards": vault::cards().into_iter().map(|c| {
-            let field = |f: &str| format!("vault:card:{}:{f}", c.label);
-            let mut card = json!({ "label": c.label, "last4": c.last4, "number": field("number"), "expiry": field("expiry"), "month": field("month"),
-                "year": field("year"), "yy": field("yy"), "name": field("name") });
-            if c.code && codes {
-                card["cvv"] = json!(field("cvv"));
-            }
-            card
-        }).collect::<Vec<_>>() })
+        })
+        .chain(in_keychain)
+        .collect();
+    let total = all_logins.len();
+    let mut logins: Vec<Value> = Vec::with_capacity(total);
+    let mut used_bytes = 2usize;
+    for entry in all_logins {
+        let entry_bytes = serde_json::to_string(&entry).map(|s| s.len() + 1).unwrap_or(128);
+        if !logins.is_empty() && used_bytes + entry_bytes > LOGINS_BUDGET {
+            break;
+        }
+        used_bytes += entry_bytes;
+        logins.push(entry);
+    }
+    let truncated = logins.len() < total;
+    let sign_up = if truncated {
+        format!(
+            "{SIGN_UP} Showing {} of {total} logins; pass site (e.g. site: \"example.com\") to filter for a specific site.",
+            logins.len()
+        )
+    } else {
+        SIGN_UP.to_string()
+    };
+    let cards: Vec<Value> = vault::cards().into_iter().map(|c| {
+        let field = |f: &str| format!("vault:card:{}:{f}", c.label);
+        let mut card = json!({ "label": c.label, "last4": c.last4, "number": field("number"), "expiry": field("expiry"), "month": field("month"),
+            "year": field("year"), "yy": field("yy"), "name": field("name") });
+        if c.code && codes {
+            card["cvv"] = json!(field("cvv"));
+        }
+        card
+    }).collect();
+    let mut out = json!({ "sign_up": sign_up, "logins": logins, "cards": cards });
+    if truncated {
+        out["total"] = json!(total);
+        out["truncated"] = json!(true);
+    }
+    out
 }
 
 /// `GET /v1/health`: whether the node is alive and whether it is ready, each part of readiness said apart
