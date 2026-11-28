@@ -929,6 +929,27 @@ def cmd_again(args):
     return 0
 
 
+def cmd_keep(args):
+    """Start a shard from an earlier run's results (`resume_run`): copy each line, marking it with the run that wrote it
+    (`copied_from_run`; a line copied once already keeps its first run). That run paid for it and reports it; the mark is
+    how this run's own spend is told apart, whenever the line was written. A line that is not JSON is kept as it is."""
+    kept = 0
+    with open(args.src) as f, open(args.out, "w") as out:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                out.write(line if line.endswith("\n") else line + "\n")
+            else:
+                row.setdefault("copied_from_run", args.run)
+                out.write(json.dumps(row) + "\n")
+            kept += 1
+    print(f"kept {kept} result line(s) from run {args.run}")
+    return 0
+
+
 def load_results(path):
     done = {}
     if os.path.exists(path):
@@ -1166,6 +1187,10 @@ def main(argv=None):
     tk.add_argument("--write")
     tk.add_argument("--ids")
     tk.add_argument("--slice")
+    kp = sub.add_parser("keep", help="copy an earlier run's results to start from, each line marked with its run")
+    kp.add_argument("--from", dest="src", required=True)
+    kp.add_argument("--run", required=True, help="the earlier run's id")
+    kp.add_argument("--out", required=True)
     ag = sub.add_parser("again", help="write the tasks to run once more: a verdict that measured nothing or changed")
     ag.add_argument("--out", required=True)
     ag.add_argument("--floor", help="the floor's verdicts (promoted-1k.json); none: only what measured nothing")
@@ -1186,7 +1211,7 @@ def main(argv=None):
         p.add_argument("--build", default="")
     a = ap.parse_args(argv)
     return {"run": cmd_run, "score": cmd_score, "left": cmd_left, "prepare": cmd_prepare, "judges": cmd_judges,
-            "collect": cmd_collect, "tasks": cmd_tasks, "again": cmd_again, "browser-verdict": cmd_browser_verdict}[a.cmd](a)
+            "collect": cmd_collect, "tasks": cmd_tasks, "again": cmd_again, "keep": cmd_keep, "browser-verdict": cmd_browser_verdict}[a.cmd](a)
 
 
 if __name__ == "__main__":
