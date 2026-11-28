@@ -146,10 +146,10 @@ The stats door needs the secret `ADMIN_TOKEN` on each Worker (`npx wrangler secr
 are the questions in [queries.sql](queries.sql); `funnel` is the node's half of the funnel: by the week an
 install was first seen, how many started, had an agent call a tool, got a first good call (within 7 days, and at
 all), and came back a week on.
-`funnel_by_from` is the same split by each install's first source tag (`from_tag`, `direct` for none), over the last 12
-weeks. `arms` judges the site's hero test on the first good call: per arm (a tag ending in `-<one letter>`, so `hn-e`
-is arm `e`), installs, how many got a first good call within 7 days, and the same for `settled` installs, first seen 7
-or more days ago, whose window is over.
+`funnel_by_from` is the same split by each install's first source tag (`from_tag`, `direct` for none), over the
+funnel's 12 whole weeks, this one the last. `arms` judges the site's hero test on the first good call: per arm (a tag ending in `-<one letter>`, so `hn-e`
+is arm `e`), installs, how many got a first good call within 7 days, and the same for `settled` installs, whose 7 days
+of follow-up are over by the clock.
 **Our own use is left out** of every question but `gate`, `ours` and `install`. Every question reads one view,
 `labelled` in [schema.sql](schema.sql), and never the events table, so none can split events before it knows what their
 install is. The view first reads, over all of an install's events, what the install is: its first source tag and the
@@ -166,10 +166,14 @@ curl -X POST https://telemetry.unbrowse.ai/v1/ours -H "authorization: Bearer $TO
 ```
 
 `ours` answers what was left out in the last 30 days: by reason, the installs that sent those events and their calls.
-A question over days or weeks starts at the start of a whole day or week (the Monday on or before), the same start
-for every count it gives, so its oldest bucket is whole. Every question that reads the time reads the worker's clock,
-bound as its first value (`clocked` in [src/sql.js](src/sql.js)), never SQLite's own, so its tests pin the clock and run
-at 00:30, 01:30 and 23:30 UTC.
+Every question starts `WITH clock`, which [src/sql.js](src/sql.js) writes out as the one clock helper at the top of
+[queries.sql](queries.sql). The worker binds the second it is asked at (`clocked`; never SQLite's own clock), every
+window's start is a column of `clock`, and every question reads `seen`, the events before the clock. So each window is
+`>= start` and `< now`, nothing after the clock is counted, and questions over one span share one start: `funnel` and
+`funnel_by_from` cover the same 12 whole weeks, and `weeks`, `cohorts`, `tool_weeks`, `error_weeks` and `arm_weeks` the
+same 28. A window over days or weeks starts at a whole day or Monday, so its oldest bucket is whole. An arm's install is
+`settled` once its whole 7 days of follow-up are over by the clock, including the hour bucket the last qualifying call
+is kept in. The tests pin the clock and run the time-sensitive questions again at 00:30, 01:30 and 23:30 UTC.
 
 A **prerelease build** (a version with a `-`, such as `13.21.0-installers.6` or `13.21.0-staging.2`) is ours unless the
 site's Download buttons offered it to people: `offered_list` in [schema.sql](schema.sql) holds those
