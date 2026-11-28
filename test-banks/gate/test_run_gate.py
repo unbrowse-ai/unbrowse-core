@@ -252,6 +252,45 @@ class Runner(Fixture):
         self.run_bank({"tool_text": "rows", "answer": ANSWERED}, ids="u6:t1,u6:t2")
         self.assertEqual(len(self.calls()), before + 4)  # two clients and two judges, then nothing
 
+    def test_warm_wave_honors_jobs_limit(self):
+        # Capping warm concurrency via --jobs prevents spawning dozens of simultaneous MCP clients per node.
+        tasks = []
+        for i in range(4):
+            cid = f"u6:c{i}"
+            tasks.append({"id": cid, "source": "top1k", "phase": "cold", "url": f"https://s{i}.example/",
+                          "task": "Read", "check": "regex:ok"})
+            tasks.append({"id": f"{cid}#warm", "source": "top1k", "phase": "warm", "after": cid,
+                          "url": f"https://s{i}.example/", "task": "Read", "check": "regex:ok"})
+        self.bank.write_text(json.dumps({"tasks": tasks}))
+        seen_workers = []
+        real_pool = run_gate.cf.ThreadPoolExecutor
+
+        class RecordingPool:
+            def __init__(self, max_workers=None, *a, **kw):
+                seen_workers.append(max_workers)
+                self._inner = real_pool(max_workers=max_workers, *a, **kw)
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+            def __exit__(self, *a):
+                return self._inner.__exit__(*a)
+            def submit(self, *a, **kw):
+                return self._inner.submit(*a, **kw)
+
+        run_gate.cf.ThreadPoolExecutor = RecordingPool
+        try:
+            os.environ["FAKE_CLIENT"] = json.dumps({
+                "tool_text": '{"how":"learned","ok":true,"route_id":"r1"}',
+                "warm_tool_text": '{"how":"called","ok":true,"route_id":"r1"}',
+                "answer": {"status": "answered", "answer": "ok", "items": [], "source_url": "https://s0.example/"},
+            })
+            os.environ["FAKE_JUDGE"] = judged(True)
+            run_gate.main(["run", "--mcp", "mcp.json", "--out", str(self.out), "--claude", str(self.claude),
+                           "--bank", str(self.bank), "--jobs", "2", "--timeout", "60"])
+        finally:
+            run_gate.cf.ThreadPoolExecutor = real_pool
+        self.assertEqual(seen_workers, [1, 2], f"expected cold=1 and warm capped to --jobs=2, saw {seen_workers}")
+
     # Steve QA 2026-11-24, UNB-300: the nightly bank 45323992199 scored seven tasks right that never called the node:
     # its client had Bash and WebFetch, and the judge found their answers met the check.
     def test_an_answer_fetched_without_the_node_is_never_scored_right(self):

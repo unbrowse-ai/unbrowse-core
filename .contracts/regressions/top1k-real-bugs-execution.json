@@ -1,0 +1,28 @@
+{
+  "claim": "Built agent-browser hides navigator.webdriver by default and built unbrowse-node replays kaspersky.com dotted-key fields.more components",
+  "test": [
+    "python3",
+    ".contracts/verify_top1k_fixes.py"
+  ],
+  "requires": [
+    "top1k-real-bugs-source"
+  ],
+  "uses_evidence_from": [
+    "top1k-real-bugs-source"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/fields.rs",
+    "unbrowse-node/crates/learn/src/page.rs",
+    "unbrowse-browser/cli/src/native/cdp/chrome.rs"
+  ],
+  "role": "execution",
+  "against": "c5b4ef67",
+  "verifier_inputs": [
+    ".contracts/verify_top1k_fixes.py"
+  ],
+  "qualified": {
+    "at": "2026-11-28T14:58:59.471607+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

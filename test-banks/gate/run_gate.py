@@ -1125,11 +1125,13 @@ def cmd_run(args):
     if args.node_pid_file:
         with open(args.node_pid_file) as f:
             watch = NodeWatch(int(f.read().strip()), args.rss_cap_mb, args.rss_every)
-    # Cold asks one at a time, each learning alone with no other browser on the node; then every warm ask at once on
-    # the same node: each asks a route its cold task learned, so none should need a browser (Lewis, 25 Nov 2026:
-    # "make it do cold calls in sequence then warm calls in parallel").
+    # Cold asks one at a time, each learning alone with no other browser on the node; then warm asks in parallel on
+    # the same node (capped by --jobs when set so overlapping batches do not overwhelm MCP handshakes): each asks a
+    # route its cold task learned, so none should need a browser (Lewis, 25 Nov 2026: "make it do cold calls in
+    # sequence then warm calls in parallel").
     cold, warm = [t for t in todo if not t.get("after")], [t for t in todo if t.get("after")]
-    for wave, jobs in ((cold, 1), (warm, max(1, len(warm)))):
+    warm_jobs = max(1, min(len(warm), args.jobs)) if args.jobs and args.jobs > 0 else max(1, len(warm))
+    for wave, jobs in ((cold, 1), (warm, warm_jobs)):
         with cf.ThreadPoolExecutor(jobs) as ex:
             futs = [ex.submit(lambda t=t: None if (args.stop_file and os.path.exists(args.stop_file)) or (watch and watch.dead)
                               or CREDENTIAL_STOP.is_set() else run_one(t, args, watch)) for t in wave]

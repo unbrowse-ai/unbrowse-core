@@ -445,14 +445,19 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         enable_features.push("Vulkan".to_string());
     }
 
-    // User-supplied --enable-features values are merged into that single
-    // flag too: appending them as a second switch would silently clobber
-    // the preset's features (e.g. drop the WebGPU preset's Vulkan). To turn
-    // a preset feature off, pass --disable-features=<name>, which Chrome
-    // resolves as disabled.
+    // User-supplied --enable-features and --disable-blink-features values are merged into single
+    // flags: appending a second switch silently clobbers the first. Always disable
+    // AutomationControlled so a launched browser does not expose navigator.webdriver = true.
+    let mut disable_blink: Vec<String> = vec!["AutomationControlled".to_string()];
     let mut user_args: Vec<String> = Vec::new();
     for arg in &options.args {
-        if let Some(values) = arg.strip_prefix("--enable-features=") {
+        if let Some(values) = arg.strip_prefix("--disable-blink-features=") {
+            for feature in values.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+                if !disable_blink.iter().any(|f| f == feature) {
+                    disable_blink.push(feature.to_string());
+                }
+            }
+        } else if let Some(values) = arg.strip_prefix("--enable-features=") {
             for feature in values.split(',').map(str::trim).filter(|f| !f.is_empty()) {
                 if !enable_features.iter().any(|f| f == feature) {
                     enable_features.push(feature.to_string());
@@ -465,6 +470,7 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
 
     let mut args = vec![
         "--remote-debugging-port=0".to_string(),
+        format!("--disable-blink-features={}", disable_blink.join(",")),
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         "--disable-background-networking".to_string(),
@@ -3152,5 +3158,28 @@ exec sleep 60
     fn auto_connect_wait_stays_below_client_read_timeout() {
         let client_floor = crate::connection::read_timeout_for(&serde_json::json!({}));
         assert!(AUTO_CONNECT_WS_VERIFY_TIMEOUT < client_floor);
+    }
+
+    #[test]
+    fn build_chrome_args_disables_automation_controlled_and_merges_user_blink_features() {
+        let default_args = build_chrome_args(&LaunchOptions::default()).unwrap().args;
+        assert!(
+            default_args.iter().any(|a| a == "--disable-blink-features=AutomationControlled"),
+            "default launch must disable AutomationControlled: {default_args:?}"
+        );
+        let merged_args = build_chrome_args(&LaunchOptions {
+            args: vec!["--disable-blink-features=Foo,AutomationControlled".to_string()],
+            ..Default::default()
+        })
+        .unwrap()
+        .args;
+        assert!(
+            merged_args.iter().any(|a| a == "--disable-blink-features=AutomationControlled,Foo"),
+            "user blink features must merge with AutomationControlled: {merged_args:?}"
+        );
+        assert_eq!(
+            merged_args.iter().filter(|a| a.starts_with("--disable-blink-features=")).count(),
+            1
+        );
     }
 }
