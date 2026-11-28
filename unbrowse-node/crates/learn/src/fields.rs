@@ -186,12 +186,17 @@ fn keyed_records(map: &Map<String, Value>) -> bool {
     }
     // Alike when more than half of what the two hold between them is held by both, or when one holds nothing the other
     // doesn't (a record with its optional fields left out).
-    let first = &held[0];
-    let alike = |h: &std::collections::BTreeSet<String>| {
-        let both = h.intersection(first).count();
-        both * 2 > h.union(first).count() || both == h.len().min(first.len())
-    };
-    held.iter().filter(|h| alike(h)).count() * 5 >= held.len() * 4
+    type Held = std::collections::BTreeSet<String>;
+    let shared = |a: &Held, b: &Held| a.intersection(b).count();
+    let close = |a: &Held, b: &Held| shared(a, b) * 2 > a.union(b).count();
+    let alike = |a: &Held, b: &Held| close(a, b) || shared(a, b) == a.len().min(b.len());
+    // Measured against the shape most members hold, not the first member's: one odd member (an entry marked
+    // unavailable, holding only its `error`) ahead of six alike products made every product unlike it, and the products
+    // were read as fields named by their ids. The shape is the member most others are close to (more than half shared,
+    // so a member holding one field all share is no shape), the first of those that tie.
+    let reference = (0..held.len()).rev().max_by_key(|&i| held.iter().filter(|h| close(h, &held[i])).count()).unwrap_or(0);
+    let shape = &held[reference];
+    held.iter().filter(|h| alike(h, shape)).count() * 5 >= held.len() * 4
 }
 
 /// The most fields of one member read to tell whether members are alike: enough to see a record's shape.
@@ -475,7 +480,8 @@ fn keys(path: &str) -> Vec<&str> {
 /// 8: a goal for one thing hands back the thing's own record, not the richest list beside it (2026-11-25).
 /// 9: release reads keep fields whose names and values carry a release version (2026-11-26).
 /// 10: deep record fields include requested text and handles.
-/// 11: a member that holds nothing makes no object records keyed by value, and a list the goal names answers first (UNB-300).
+/// 11: a member that holds nothing makes no object records keyed by value, nor one odd member unmakes them, and a list
+/// the goal names, by a field that holds something, answers first (UNB-300).
 pub const DEFAULTS_RULE: u32 = 11;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
@@ -833,9 +839,11 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     // Of those, a list whose records hold a field the goal names, by a key anywhere inside them (a game's `gameOdds`, for
     // "game scores"), before a richer one that holds none: a scoreboard's 26 seasons said the league back as well as its
     // three games did, and outweighed them.
-    let named_in: std::collections::HashSet<&str> = fields
+    // A field that holds nothing (`price: null`) names nothing: read from the usable fields only, or a small list
+    // whose records leave the goal's field empty stood ahead of the one that holds it under another name (`fare`).
+    let named_in: std::collections::HashSet<&str> = usable
         .iter()
-        .filter(|f| !in_a_menu(f) && wanted.iter().any(|w| names(&f.path, &w.word)))
+        .filter(|f| wanted.iter().any(|w| names(&f.path, &w.word)))
         .flat_map(|f| lists_on_the_way(&f.path))
         .filter(|l| saying.contains(l))
         .collect();
@@ -1399,6 +1407,39 @@ mod tests {
         }
         let all = paths(&serde_json::json!({ "components": grid }));
         assert!(all.iter().any(|f| f.path == "components{}.name"), "{:?}", all.iter().map(|f| &f.path).collect::<Vec<_>>());
+    }
+
+    /// Records keyed by value are measured by the shape most of them hold, not by whichever member comes first: one odd
+    /// member (an entry the site marks unavailable, holding only its `error`) ahead of six alike products made the
+    /// products unlike it, the map read as fields, and defaults named each product's id. A warm call then handed back
+    /// the products it was learned on and dropped a new one.
+    #[test]
+    fn one_odd_member_never_unmakes_records_keyed_by_value() {
+        let product = |name: &str| serde_json::json!({"name": name, "pricing": {"price": "9.90", "currency": "SGD"}});
+        let mut grid = serde_json::Map::new();
+        grid.insert("placeholder".into(), serde_json::json!({}));
+        grid.insert("unavailable".into(), serde_json::json!({"error": "not available"}));
+        for (i, n) in ["HAT", "SCARF", "SOCKS", "COAT", "SHIRT", "TEE"].iter().enumerate() {
+            grid.insert(format!("58471080{i}"), product(n));
+        }
+        let all = paths(&serde_json::json!({ "components": grid }));
+        assert!(all.iter().any(|f| f.path == "components{}.name"), "{:?}", all.iter().map(|f| &f.path).collect::<Vec<_>>());
+        assert!(!all.iter().any(|f| f.path.starts_with("components.58471080")), "{:?}", all.iter().map(|f| &f.path).collect::<Vec<_>>());
+    }
+
+    /// A field that holds nothing names nothing: a list whose records leave the goal's field empty (`price: null`) is
+    /// not the list the goal names. Taken for it, a small list of alerts that said the city back stood ahead of the
+    /// flights, and each flight's fare (`fare`, a price by its key alone) went unread.
+    #[test]
+    fn a_field_holding_nothing_never_names_the_answers_list() {
+        let flights: Vec<Value> = (0..8)
+            .map(|i| serde_json::json!({"origin": "SIN", "destination": "Paris", "airline": format!("Air {i}"), "stops": i % 2, "departs": format!("2026-12-0{}T08:00:00", i + 1), "fare": 700 + i * 10}))
+            .collect();
+        let alerts: Vec<Value> = (0..3).map(|i| serde_json::json!({"city": "Paris", "message": format!("alert {i}"), "severity": "low", "issued": format!("2026-11-2{i}T09:00:00"), "price": null})).collect();
+        let all = paths(&serde_json::json!({ "flights": flights, "alerts": alerts }));
+        let chosen = defaults(&all, "flights to Paris with price", &["paris".into()]);
+        assert!(chosen.first().is_some_and(|p| p.starts_with("flights[].")), "the flights first: {chosen:?}");
+        assert!(chosen.iter().any(|p| p == "flights[].fare"), "each flight's fare: {chosen:?}");
     }
 
     /// A goal for one thing (`IMDb rating of The Shawshank Redemption`), asked with the thing's id (`tt0111161`), is
