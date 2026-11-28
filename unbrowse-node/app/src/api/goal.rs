@@ -467,6 +467,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     let mut again = usize::from(!matches!(browser, crate::browsers::Use::Never));
     // The route's own call listed nothing for the agent's value, and the walk saw it answer the page for its own.
     let mut empty_for_the_value = false;
+    // What the ask's answer is about: the walked page's subject for the walk's own ask, an override's own address's
+    // (`asked_address`) for an override. Its records are kept by it.
+    let mut reply_subject: Option<Vec<String>> = None;
     let learned = loop {
         let deafened = match learned {
             // The site was asked at learn time and answered the same for a word nobody searches for: where that word
@@ -502,7 +505,13 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             Ok((route, by)) => {
                 let inputs = inputs_for(&route, &url, body.inputs.clone());
                 let given = inputs.clone();
-                let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded: false, sibling: false, given: &given };
+                let as_walked = answers_with_the_walk(&route, &inputs);
+                // An override is judged by its own values only: its address is the walked one with each value it
+                // changes written in (`asked_address`), and its subject that address's, never the walked page's.
+                let asked_url = if as_walked { url.clone() } else { asked_address(&route, &url, &inputs) };
+                let asked_subject = if as_walked { subject.clone() } else { learn::subject_of(&asked_url, &goal) };
+                let ask = Asked { url: &asked_url, goal: &goal, subject: &asked_subject, reworded: false, sibling: false, given: &given };
+                reply_subject = Some(asked_subject.clone());
                 // A read the walk answered: the walk's own answer for this value is the reply, read as the route reads
                 // it, and the route's own first call confirms it behind the reply (`first_call_behind`), as a route of
                 // one sighting is confirmed by use. The reply says the browser answered, for this value.
@@ -510,7 +519,6 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 // address repeats where the walk cannot place the page's choice, `repeated_value`) is the route's own
                 // call's to answer; the walk's answer for the values it walked is still the route's first sighting
                 // (`take_the_walks_answer` writes it), the answer a later value's call is held against.
-                let as_walked = answers_with_the_walk(&route, &inputs);
                 let walked_inputs = if as_walked { inputs.clone() } else { inputs_for(&route, &url, HashMap::new()) };
                 let walked_ask = Asked { url: &url, goal: &goal, subject: &subject, reworded: false, sibling: false, given: &walked_inputs };
                 let from_the_walk = walked
@@ -524,6 +532,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     first_call_behind(node, a, &route, &inputs, &body.fields, &url, &subject);
                     break Ok((route, BY_THE_WALK, r));
                 }
+                // Past here the answer is only ever the route's own call with the ask's values: the walk's answer,
+                // records or none, is for the values it walked.
                 let (mut called, mut whole) = call::with_call_answer(do_call_as_seen(node, a, route.id.clone(), inputs.clone(), body.fields.clone(), Some(route.write))).await;
                 if came_back_empty(&called, &route, &url) && !learn::own_asks::held_at(learn::own_asks::Ask::Again, "api::goal::came_back_empty") {
                     (called, whole) = call::with_call_answer(do_call_as_seen(node, a, route.id.clone(), inputs.clone(), body.fields.clone(), Some(route.write))).await;
@@ -534,7 +544,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                         // The site listed nothing for the agent's value, from the call the walk just saw answer this
                         // page for its own: nothing is there for it, and the route stands for the page.
                         Some(_) if walk_answered && r["ok"].as_bool() == Some(true)
-                            && learn::confirm::lists_nothing_for(&route, &inputs, whole.as_deref().map_or(&r["data"], |w| &w.data)) => {
+                            && nothing_for_the_ask(&route, &inputs, whole.as_deref().map_or(&r["data"], |w| &w.data)) => {
                             eprintln!("   [goal] {} {} listed nothing for the value asked, and answered the page for the value its walk asked: nothing for this value", route.method, route.site);
                             empty_for_the_value = true;
                             Ok((route, by, r))
@@ -593,7 +603,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             for old in superseded(&routes, &goal, &url, &route, &companions) {
                 let _ = store::retire_route_for(&old.id, &route.id);
             }
-            let mut reply = json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) });
+            let mut reply = json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, reply_subject.as_deref().unwrap_or(&subject), &body.fields) });
             if empty_for_the_value {
                 Said::new(Outcome::AnsweredEmpty, "goal.nothing_for_this_value").put(&mut reply);
             }
@@ -1732,27 +1742,62 @@ pub(super) fn inputs_for(route: &store::Route, url: &str, given: HashMap<String,
 }
 
 /// The value an address that gives the input `name` the `values` it does, in order, asks of it. One value is itself. A
-/// key given more than once (`?tag=brass&tag=oak`) reaches the page's call as the one the page reads, and the walk
-/// shows which only where the walked address (`route.root`) gave the key as often and held the value its request sent
-/// (`default`, what the route was learned on) at one place: the value at that place. Anywhere else the page's choice
-/// is not known (a site may read the first or the last), and the ask is the caller's: the last value the route was not
-/// learned on, asked of the route as any new value is (`confirm::asks_as_walked` then sees an ask the walk never made).
+/// key given more than once (`?tag=brass&tag=oak`) reaches the page's call as the one the page reads, and only the
+/// walk's own request shows which: on the walked address itself (`route.root`, the key's values the same, in the same
+/// order), the value that request sent (`default`, what the route was learned on). On any other address the page's
+/// choice is not known (it may read the first, the last, or skip a blank one), and no place recorded on the walk says
+/// it: the ask is the caller's, the last non-blank value the route was not learned on, asked of the route as any new
+/// value is (`confirm::asks_as_walked` then sees an ask the walk never made).
 fn repeated_value<'a>(route: &store::Route, name: &str, default: Option<&str>, values: &[&'a str]) -> Option<&'a str> {
     if values.len() < 2 {
         return values.last().copied();
     }
-    let place = url::Url::parse(&route.root).ok().and_then(|root| {
+    let walked = url::Url::parse(&route.root).ok().is_some_and(|root| {
         let walked: Vec<String> = unbrowse_learn::trace::asked_pairs(&root).into_iter().filter(|(k, _)| k == name).map(|(_, v)| v).collect();
-        let mut held = walked.iter().enumerate().filter(|(_, v)| Some(v.as_str()) == default).map(|(n, _)| n);
-        match (walked.len() == values.len(), held.next(), held.next()) {
-            (true, Some(n), None) => Some(n),
-            _ => None,
-        }
+        walked.len() == values.len() && walked.iter().zip(values).all(|(w, v)| w == v)
     });
-    match place {
-        Some(n) => values.get(n).copied(),
-        None => values.iter().rev().find(|v| Some(**v) != default).or(values.last()).copied(),
+    if let Some(sent) = default.filter(|d| walked && values.contains(d)) {
+        return values.iter().find(|v| **v == sent).copied();
     }
+    let given = |v: &&&str| !v.trim().is_empty();
+    values.iter().rev().filter(given).find(|v| Some(**v) != default).or_else(|| values.iter().rev().find(given)).or(values.last()).copied()
+}
+
+/// The address an ask of `route` with `inputs` asks for: `url`, the walked page, with each value the route was learned
+/// on that `inputs` changes written as the new one, wherever the address holds it (a query's value, a piece of its
+/// path). What an override is judged against, its page and its subject (`learn::subject_of`), never the walked
+/// address's. The address itself where nothing changes.
+pub(super) fn asked_address(route: &store::Route, url: &str, inputs: &HashMap<String, String>) -> String {
+    let moved: Vec<(&str, &str)> = route
+        .inputs
+        .iter()
+        .filter_map(|i| {
+            let (was, now) = (i.default.as_deref()?, inputs.get(&i.name)?);
+            (was != now && !was.is_empty()).then_some((was, now.as_str()))
+        })
+        .collect();
+    let Ok(mut u) = url::Url::parse(url) else { return url.to_string() };
+    if moved.is_empty() {
+        return url.to_string();
+    }
+    let swap = |v: &str| moved.iter().find(|(was, _)| *was == v).map_or_else(|| v.to_string(), |(_, now)| now.to_string());
+    let pairs: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), swap(&v))).collect();
+    if !pairs.is_empty() {
+        u.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    let pieces: Option<Vec<String>> = u.path_segments().map(|s| s.map(|p| swap(&percent_encoding::percent_decode_str(p).decode_utf8_lossy())).collect());
+    if let (Some(pieces), Ok(mut path)) = (pieces, u.path_segments_mut()) {
+        path.clear().extend(pieces);
+    }
+    u.to_string()
+}
+
+/// Whether `data`, the route's own call's answer for the ask's values (`inputs`), is the site's settled "nothing" for
+/// them (`confirm::lists_nothing_for`: no record, no search still running or failed, the records' list there where it
+/// was seen, for this ask's query), and the answer to this call, not the walk's state again
+/// (`replay_answers_the_walk`: an empty list beside the walked query is the walk's, and says nothing of the value).
+fn nothing_for_the_ask(route: &store::Route, inputs: &HashMap<String, String>, data: &Value) -> bool {
+    learn::confirm::lists_nothing_for(route, inputs, data) && !replay_answers_the_walk(route, inputs, data, data)
 }
 
 /// Whether `route` does `url`'s page: the page it was learned on, or the address of one of the route's own calls,
