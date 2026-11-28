@@ -106,42 +106,62 @@ PAIRED_COLD_RULES = (
     'site, the full Task text as goal, and do: ["open", "<Start page>"]. Collect the requested data in that session '
     'using the site’s search page and controls. Keep the session through any visible interaction and use it for any '
     'normal verification the site asks you to complete. If access is blocked in this session, report what the site showed.\n'
-    '- If open times out or returns no receipt, read the tab before another navigation: use do: ["get", "url"] on the same '
-    'browser site, then do: ["snapshot"]. Decide from that address, never from an empty snapshot alone. '
-    'If the address is about:blank or empty, the open never started: use do: ["open", "<Start page>"] once in that tab '
-    'and go on. Any other address means the navigation started, so never open the Start page again: if the snapshot is '
-    'empty, the page is still rendering: use do: ["wait", "2000"] and snapshot again, up to three times. Go on in that tab '
-    'when the snapshot shows the requested page or a page on the way to it, such as a consent notice or an interstitial '
-    'with a visible Continue control: use that control in the same tab. Report what the tab showed, with its address, '
-    'only when it shows an error page or a block with no visible way on.\n'
+    '- If open times out or returns no receipt, read the tab before another navigation: use do: ["snapshot"] on the same '
+    'browser site, then do: ["get", "url"]. The address read after the snapshot decides, never an empty snapshot alone: '
+    'a navigation only moves forward, so a blank address then means the snapshot was blank too. Open the Start page only '
+    'when that address is about:blank or empty: use do: ["open", "<Start page>"] once in that tab and go on. Any other '
+    'address means the navigation started, so never open the Start page again: if the snapshot is empty, the page is '
+    'still rendering: use do: ["wait", "2000"] and snapshot again, up to three times. Go on in that tab when the snapshot '
+    'shows the requested page or a page on the way to it, such as a consent notice or an interstitial with a visible '
+    'Continue control: use that control in the same tab. Report what the tab showed, with its address, only when it '
+    'shows an error page or a block with no visible way on.\n'
     + READ_LINKS +
     '- After you have read the requested data, close that session with unbrowse_browse, do: ["close"], the same browser '
     'site and the full Task text as goal. This saves the route the warm ask will use. Confirm the close reply recorded '
     'the route before reporting the answer.'
 )
+# Where a warm run's saved routes go until `warm-args` (CI) or `run_one` (one process) reads them from its cold ask.
+SAVED_SLOT = "<the routes the gate reads from the cold ask>"
 WARM_RULES = (
     '- This warm task measures replay of a route learned by the preceding task on this node. '
+    + SAVED_SLOT + ' '
     'Start with unbrowse_do using the Start page as url, the full Task text as goal, and browser: "never". '
     'If the node is still working, collect the same ask by its ID.\n'
     '- If replay meets a person check (the reply says a challenge, or next: unbrowse_challenge), pass it through the '
     'node before giving up: unbrowse_challenge (look, then click, drag, hold or type as its picture shows) until it no '
     'longer asks, then replay the same ask. That is the only browser step a warm ask may take; report a gate only when '
     'the node could not pass it.\n'
-    '- If the goal call does not supply the requested data in full (an error, fewer records than asked, or a requested '
-    'field missing), replay the other routes the cold ask saved for this read. List local routes using unbrowse_search with '
-    'an empty query: the candidates are this site\'s routes whose saved goal (its what) is this Task\'s read. A route the '
-    'goal call named has already answered with its reply: call it again only to request fields it left out. Call each '
-    'other candidate with unbrowse_call, browser: "never" and the current task\'s values, one at a time, and judge each '
-    'reply by what it returned: stop at the first whose reply supplies the requested number of records and every '
-    'requested field. A route that answered short or failed does not end the fallback while another candidate is left. '
-    'Never call a route saved for another read: the warm ask is scored on the routes its cold ask saved. If no candidate '
-    'supplies the data in full, answer from the fullest reply and say what was missing.\n'
+    '- A complete answer is what the Task asks for from the site\'s own result list for this Task\'s query: the records '
+    'the Task names, all of them when the site has fewer, and none when the site verifiably has none for the query. A reply '
+    'that lists one of this Task\'s values in ignored_inputs did not answer the query, whatever it returned.\n'
+    '- If the goal call\'s reply is not a complete answer, call each saved route it did not already answer with, by its ID, '
+    'using unbrowse_call with browser: "never" and the current task\'s values, one at a time, and judge each reply by what it '
+    'returned: stop at the first complete answer. A route the goal call already answered with is called again only to '
+    'request fields its reply left out. A route that answered short or failed does not end the fallback while a saved route '
+    'is left. Never call a route that is not in that list: the warm ask is scored on the routes its cold ask saved. If no '
+    'saved route gives a complete answer, answer from the fullest reply and say what was missing.\n'
     '- Use the order and fields of the site records returned by replay. Use the saved route for any additional '
     'fields you need. When the replay contains several lists, verify the query on the result list itself, with an explicit '
     'request label when available. For tasks asking for the site’s first results, keep the site\'s order even when individual titles omit the search words. '
     'Keep the requested search values in any follow-up calls. Do not open a browser to confirm the '
     'results, learn the route again, or use a remote route. If replay does not supply the requested data, report the failure and its evidence.'
 )
+
+
+def saved_routes(cold):
+    """The route IDs a warm twin may replay: what its cold ask saved, read by the reader twin_outcome scores with."""
+    return sorted(route_evidence((cold or {}).get("trace") or [], cold=True))
+
+
+def saved_line(ids):
+    """The warm prompt's sentence naming the routes its cold ask saved (the gate's reading, never the client's)."""
+    if not ids:
+        return ("The gate read no route saved by the preceding cold ask, so there is no saved route to fall back to: "
+                "if the goal call does not answer, report that.")
+    return ("The routes the preceding cold ask saved for this read, read by the gate from that ask's own replies: "
+            + ", ".join(f"`{i}`" for i in ids) + ". These are the only routes this warm ask may replay.")
+
+
 SYSTEM = ("You are a careful web research agent in a benchmark. Follow the user's rules exactly and end "
           "with the requested JSON block. If three attempts to access the same site fail with DNS, "
           "connection, or request-timeout errors, stop retrying that site. Changing its path, country, "
@@ -617,7 +637,9 @@ def twin_outcome(res, cold):
     return was if was in ("set_aside", "infra") else "honest_fail"
 
 
-def client_argv(args, task, mcp, *, paired_cold=False):
+def client_argv(args, task, mcp, *, paired_cold=False, saved=None):
+    """One client run's arguments. A warm run names the routes its cold ask saved (`saved`); with None they are left
+    for `warm-args` to fill once that ask has run."""
     phase = task.get("phase")
     # Some practice forms store usernames in a 20-character column. Keep all 64 random bits.
     signup_name = "ubqa" + secrets.token_hex(8) if phase == "authed" else ""
@@ -625,7 +647,8 @@ def client_argv(args, task, mcp, *, paired_cold=False):
     prompt = (PROMPT_AUTHED if phase == "authed" else PROMPT).format(
         task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
         today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps,
-        phase_rules=WARM_RULES if phase == "warm" else cold_rules,
+        phase_rules=(WARM_RULES if saved is None else WARM_RULES.replace(SAVED_SLOT, saved_line(saved)))
+        if phase == "warm" else cold_rules,
         signup_name=signup_name,
     )
     return claude_cmd(args, prompt, SYSTEM, args.model, mcp=mcp)[1:]
@@ -724,7 +747,8 @@ def run_one(task, args, watch=None):
     t0 = time.time()
     if watch:
         watch.start(task["id"])
-    lines, err, timed_out = run_model([args.claude] + client_argv(args, task, args.mcp), args.timeout)
+    saved = saved_routes(load_results(args.out).get(task["after"])) if task.get("after") else None
+    lines, err, timed_out = run_model([args.claude] + client_argv(args, task, args.mcp, saved=saved), args.timeout)
     res = client_result(task, args, lines, err, timed_out, time.time() - t0)
     if watch:
         res["node_peak_rss_mb"], killed = watch.end(task["id"])
@@ -798,10 +822,40 @@ def cmd_prepare(args):
         if twins:
             os.makedirs(os.path.join(folder, "warm"), exist_ok=True)
         for k, t in enumerate(twins):
-            _write_args(os.path.join(folder, "warm", f"{k:03}.args"), client_argv(args, t, args.mcp[r]))
+            # Pending: `warm-args` names the routes its cold ask saved, once that ask has run, and writes the .args.
+            _write_args(os.path.join(folder, "warm", f"{k:03}.args.pending"), client_argv(args, t, args.mcp[r]))
             with open(os.path.join(folder, "warm", f"{k:03}.task.json"), "w") as f:
                 json.dump(t, f)
     print(len(rounds))
+    return 0
+
+
+def cmd_warm_args(args):
+    """Write each warm run's arguments from its pending ones, naming the routes its cold ask saved: read from that ask's
+    own output, in the same round, with the reader twin_outcome scores by. Runs with no credential, between the waves."""
+    n = 0
+    for d in sorted(x for x in os.listdir(args.dir) if x.startswith("round-")):
+        folder, warm = os.path.join(args.dir, d), os.path.join(args.dir, d, "warm")
+        if not os.path.isdir(warm):
+            continue
+        cold = {}
+        for name in os.listdir(folder):
+            if name.endswith(".task.json"):
+                with open(os.path.join(folder, name)) as f:
+                    cold[json.load(f)["id"]] = os.path.join(folder, name[:-len(".task.json")])
+        for name in sorted(f for f in os.listdir(warm) if f.endswith(".args.pending")):
+            stem = os.path.join(warm, name[:-len(".args.pending")])
+            with open(stem + ".task.json") as f:
+                task = json.load(f)
+            twin = cold.get(task.get("after"))
+            ids = saved_routes({"trace": parse_stream(_read_lines(twin + ".out"))[0]}) if twin else []
+            with open(stem + ".args.pending", "rb") as f:
+                argv = [a.decode() for a in f.read().split(b"\0")]
+            _write_args(stem + ".args", [a.replace(SAVED_SLOT, saved_line(ids)) for a in argv])
+            with open(stem + ".saved.json", "w") as f:
+                json.dump(ids, f)
+            n += 1
+    print(n)
     return 0
 
 
@@ -1167,6 +1221,8 @@ def main(argv=None):
     pr.add_argument("--out", help="results so far: their tasks are not prepared again (but infra)")
     pr.add_argument("--ids")
     pr.add_argument("--slice")
+    wa = sub.add_parser("warm-args", help="after the cold wave: write each warm run's arguments with its cold ask's routes")
+    wa.add_argument("--dir", required=True)
     jd = sub.add_parser("judges", help="read the clients' runs, write each judge run's arguments")
     jd.add_argument("--dir", required=True)
     co = sub.add_parser("collect", help="read the judges' runs, append every task's result")
@@ -1202,7 +1258,7 @@ def main(argv=None):
         p.add_argument("--max-turns", type=int, default=40)
         p.add_argument("--build", default="")
     a = ap.parse_args(argv)
-    return {"run": cmd_run, "score": cmd_score, "left": cmd_left, "prepare": cmd_prepare, "judges": cmd_judges,
+    return {"run": cmd_run, "score": cmd_score, "left": cmd_left, "prepare": cmd_prepare, "warm-args": cmd_warm_args, "judges": cmd_judges,
             "collect": cmd_collect, "tasks": cmd_tasks, "again": cmd_again, "browser-verdict": cmd_browser_verdict}[a.cmd](a)
 
 
