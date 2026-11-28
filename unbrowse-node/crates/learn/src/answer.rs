@@ -450,19 +450,29 @@ pub fn search_unready(object: &serde_json::Map<String, Value>) -> bool {
         || object.get("error").is_some_and(|e| !e.is_null() && e.as_bool() != Some(false))
 }
 
-/// Whether any object of an answer declares its search unsettled (`search_unready`: still pending or loading, or
-/// failed). Such an answer has not said what the site holds for the value, whatever its lists hold: an empty list in
-/// it is no "nothing" ([`lists_nothing`]).
+/// Whether an answer declares a search of its unsettled (`search_unready`: still pending or loading, or failed) on the
+/// way to one of its lists: on an object that holds a list, itself or deeper. Such an answer has not said what the site
+/// holds for the value: an empty list in it is no "nothing" ([`lists_nothing`]). A flag on an object that holds no list
+/// (a strip of recommendations still loading beside a search that finished) is that object's, and unsettles nothing.
 pub fn says_unsettled(data: &Value) -> bool {
-    fn walk(v: &Value, depth: usize) -> bool {
+    // (holds a list, unsettled on the way to one)
+    fn walk(v: &Value, depth: usize) -> (bool, bool) {
         match v {
-            _ if depth > 32 => false,
-            Value::Object(o) => search_unready(o) || o.values().any(|x| walk(x, depth + 1)),
-            Value::Array(items) => items.iter().any(|x| walk(x, depth + 1)),
-            _ => false,
+            _ if depth > 32 => (false, false),
+            Value::Array(items) => (true, items.iter().any(|x| walk(x, depth + 1).1)),
+            Value::Object(o) => {
+                let (mut list, mut unsettled) = (false, false);
+                for x in o.values() {
+                    let (l, u) = walk(x, depth + 1);
+                    list |= l;
+                    unsettled |= u;
+                }
+                (list, unsettled || (list && search_unready(o)))
+            }
+            _ => (false, false),
         }
     }
-    walk(data, 0)
+    walk(data, 0).1
 }
 
 /// The fields that show a page's search settled with zero results for this query. A page can carry menus, filters
