@@ -62,6 +62,31 @@ TASK = {"id": "u6:t1", "source": "unbrowse6", "url": "https://example.com/", "ta
 ANSWERED = {"status": "answered", "answer": "HTS 8507.60", "items": [], "source_url": "https://example.com/"}
 
 
+def node_reply(kind, **fields):
+    """A node reply built only from what the node's own manifest (unbrowse-node/agent-api.json, rewritten from the
+    node's types and held current by `the_agent_api_manifest_is_current`) declares for `kind`: every field must be
+    one the type has, of the JSON type it declares. A fixture in the shape the node sends, never one imagined here."""
+    api = json.loads((HERE.parents[1] / "unbrowse-node" / "agent-api.json").read_text())
+    kind_schema = api["types"][kind]
+    props = kind_schema.get("properties") or next(a["properties"] for a in kind_schema["anyOf"] if "properties" in a)
+    simple = {"boolean": bool, "integer": int, "number": (int, float), "string": str, "object": dict, "array": list}
+    for name, value in fields.items():
+        assert name in props, f"the node's {kind} has no field {name!r}"
+        declared = props[name]
+        if "$ref" in declared:
+            assert isinstance(value, dict), f"{kind}.{name} is a {declared['$ref']}"
+            continue
+        types = declared.get("type")
+        types = types if isinstance(types, list) else [types] if types else []
+        if types:
+            assert any(value is None if t == "null" else isinstance(value, simple[t]) for t in types), f"{kind}.{name}: {types}"
+        if declared.get("enum"):
+            assert value in declared["enum"], f"{kind}.{name} is one of {declared['enum']}"
+        if isinstance(value, list) and declared.get("items", {}).get("type") == "string":
+            assert all(isinstance(v, str) for v in value), f"{kind}.{name} holds strings"
+    return dict(fields)
+
+
 def judged(meets, finished=True):
     return "```json\n" + json.dumps({"meets_check": meets, "finished": finished, "why": "w"}) + "\n```"
 
@@ -369,6 +394,55 @@ class TheCiSteps(Fixture):
         self.assertNotIn(run_gate.SAVED_SLOT, args)
         self.assertIn("--mcp-config\0m0.json", args, "the rest of the run is what prepare wrote")
         self.assertEqual(json.loads((warm / "000.saved.json").read_text()), ["opening"])
+
+    def test_every_step_is_a_quiet_success_when_there_is_nothing_to_do(self):
+        d = pathlib.Path(self.tmp.name)
+        empty = d / "empty.json"
+        empty.write_text(json.dumps({"tasks": []}))
+        out, none = d / "out.jsonl", d / "never-written.jsonl"
+        out.write_text("")
+        steps = {
+            "prepare": ["prepare", "--dir", str(d / "p"), "--mcp", "m0.json", "--bank", str(empty)],
+            "warm-args after an empty prepare": ["warm-args", "--dir", str(d / "p")],
+            "warm-args on no folder": ["warm-args", "--dir", str(d / "absent")],
+            "judges": ["judges", "--dir", str(d / "p")],
+            "collect": ["collect", "--dir", str(d / "p"), "--out", str(d / "collected.jsonl")],
+            "run": ["run", "--mcp", "m.json", "--out", str(out), "--bank", str(empty), "--claude", str(self.claude)],
+            "score": ["score", "--out", str(none), "--bank", str(empty)],
+            "left": ["left", "--out", str(out), "--bank", str(empty)],
+            "tasks": ["tasks", "--bank", str(empty)],
+            "again": ["again", "--out", str(out), "--bank", str(empty), "--write", str(d / "again.ids")],
+        }
+        for name, argv in steps.items():
+            with self.subTest(step=name):
+                said = io.StringIO()
+                with contextlib.redirect_stdout(said):
+                    self.assertEqual(run_gate.main(argv), 0, said.getvalue())
+        self.assertTrue((d / "p").is_dir(), "prepare leaves the folder the next steps read, even with no round")
+        self.calls()  # no client was started
+
+    def test_a_resumed_split_run_with_every_task_done_runs_through(self):
+        d = pathlib.Path(self.tmp.name) / "ci"
+        self.bank.write_text(json.dumps({"tasks": [TASK, dict(TASK, id="u6:t1#warm", phase="warm", after="u6:t1")]}))
+        self.out.write_text("".join(json.dumps({"id": i, "outcome": "right"}) + "\n" for i in ("u6:t1", "u6:t1#warm")))
+        for argv in (["prepare", "--dir", str(d), "--mcp", "m0.json", "--out", str(self.out), "--bank", str(self.bank)],
+                     ["warm-args", "--dir", str(d)], ["judges", "--dir", str(d)],
+                     ["collect", "--dir", str(d), "--out", str(self.out)]):
+            with self.subTest(step=argv[0]):
+                said = io.StringIO()
+                with contextlib.redirect_stdout(said):
+                    self.assertEqual(run_gate.main(argv), 0)
+                if argv[0] in ("prepare", "warm-args", "judges"):
+                    self.assertEqual(said.getvalue().split(), ["0"], argv[0])
+        self.assertEqual(self.calls(), [])
+
+    def test_the_browser_verdict_still_refuses_a_run_that_left_no_launch_counts(self):
+        # The one step that is a verdict, not a step of work: nothing to read there is missing evidence, never a pass.
+        d = pathlib.Path(self.tmp.name)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(run_gate.main(["browser-verdict", "--dir", str(d / "absent"), "--results", str(self.out)]), 1)
+        self.assertIn("REFUSE", said.getvalue())
 
     def test_a_client_killed_by_its_alarm_is_an_error_not_a_pass(self):
         d = pathlib.Path(self.tmp.name) / "ci"
@@ -1182,12 +1256,37 @@ class Phases(unittest.TestCase):
         self.assertIn("A complete answer is what the Task asks for from the site's own result list for this Task's query: "
                       "the records the Task names, all of them when the site has fewer, and none when the site "
                       "verifiably has none for the query", prompt)
-        self.assertIn("A reply that lists one of this Task's values in ignored_inputs did not answer the query, whatever "
-                      "it returned", prompt)
+        self.assertIn("did not use the value it was sent under that name, so it did not answer the query, whatever it "
+                      "returned", prompt)
         self.assertNotIn("fewer records than asked", prompt)
         self.assertNotIn("requested number of records", prompt)
         self.assertNotIn("zzqxvkwj\"", prompt.split("Task:")[0], "the expected answer stays with the judge")
         self.assertNotIn("none:zzqxvkwj", prompt)
+
+    def test_a_warm_reply_that_ignored_an_input_says_its_name_and_the_client_reads_the_name(self):
+        # The node says what a call did not use by the input's name, never its value: bind_inputs (api/goal.rs) keeps
+        # the key the route has no place for, and run_route (api/call.rs) publishes the list as ignored_inputs, beside
+        # inputs, the names the route takes. A route that takes `query`, sent `q: "ipad mini"`, serves its default rows.
+        sent = {"q": "ipad mini"}
+        direct = node_reply("CallResult", ok=True, data=[{"title": f"default {i}"} for i in range(5)],
+                            ignored_inputs=sorted(sent), inputs=["query"])
+        goal = node_reply("DoResult", how="called", result=direct)
+        self.assertEqual(goal["result"]["ignored_inputs"], ["q"], "a goal call carries it in its result (DoResult.result)")
+        self.assertNotIn("ipad mini", direct["ignored_inputs"], "the node names the input, not the value")
+        with self.assertRaises(AssertionError, msg="a field the node never sends is refused"):
+            node_reply("CallResult", ignored_values=["ipad mini"])
+        with self.assertRaises(AssertionError, msg="and so is a field of the wrong type"):
+            node_reply("CallResult", ignored_inputs=[1])
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(model="sonnet", max_steps=30, max_turns=40,
+                               claude="claude", judge_model="sonnet")
+        prompt = " ".join(run_gate.client_argv(args, dict(TASK, phase="warm"), "mcp.json", saved=["api", "opening"]))
+        self.assertIn("A reply whose ignored_inputs (for a goal call, in its result) lists the name of an input did not use "
+                      "the value it was sent under that name", prompt)
+        self.assertIn("its inputs lists the names the route does take", prompt)
+        self.assertIn("call the same route once more with that value under the name from inputs that stands for it", prompt)
+        self.assertNotIn("lists one of this Task's values in ignored_inputs", prompt)
 
     def test_a_warm_client_is_handed_the_routes_its_cold_ask_saved_not_left_to_infer_them(self):
         # Routes' saved goals do not say which ask saved them: an older local route for the same read matches, and one
