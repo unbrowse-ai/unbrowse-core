@@ -613,6 +613,11 @@ def judged_outcome(res, verdict, meta):
     if verdict is None:
         return "infra"
     if not verdict["meets_check"]:
+        # Confidently wrong is wrong data handed back as ok. An answer that said it failed and served no record handed
+        # back nothing (a none: twin's failed read reaches the judge in case it honestly found nothing): an honest fail.
+        ans = res.get("answer") if isinstance(res.get("answer"), dict) else {}
+        if ans.get("status") == "failed" and not ans.get("items"):
+            return "honest_fail"
         return "confidently_wrong"
     if (res.get("phase") == "authed" or res["needed_hands"]) and verdict.get("finished") is not True:
         return "unfinished"
