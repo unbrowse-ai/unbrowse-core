@@ -468,7 +468,7 @@ pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
             if crate::recipe::credential_field(&unbrowse_learn::slots::Loc::Header(k.to_ascii_lowercase())) {
                 own.push(v.trim().to_string());
                 own.extend(v.trim().split_once(' ').map(|(_, t)| t.trim().to_string()));
-            } else if !k.eq_ignore_ascii_case("cookie") && !an_address(ex, v) && crate::recipe::session_shaped(k, v) {
+            } else if !k.eq_ignore_ascii_case("cookie") && crate::recipe::session_shaped(k, v) {
                 own.push(v.trim().to_string());
             }
         }
@@ -477,9 +477,8 @@ pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
     // folder, a file's hashed name): what the site issues to one visitor rides in a named place, a query's value, a
     // body or a header. A value an answer listed among others ([`listed`]) is a pick from what every visitor is shown.
     // A host is not read so: a value an answer handed this visitor and the page sent back stays held when a host
-    // carries it too (a session's own subdomain), since the host shows it as plainly as the query does. A host name
-    // sent as itself is the request's own address ([`an_address`]), and a bare one is no session value at all
-    // (`provenance::session_values`).
+    // carries it too (a session's own subdomain), since the host shows it as plainly as the query does. A bare host
+    // name is no session value at all (`provenance::session_values`).
     let pathed: Vec<String> = trace
         .exchanges
         .iter()
@@ -493,43 +492,75 @@ pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
     let answers: Vec<Value> = trace.exchanges.iter().filter_map(unbrowse_learn::trace::Exchange::own_json).collect();
     let listed = |v: &str| answers.iter().any(|a| listed_among_others(v, a));
     let asked = asked_by_name(trace);
-    let back: Vec<String> = unbrowse_learn::provenance::session_values(trace)
-        .into_iter()
-        .filter(|v| !own.contains(v) && !in_a_path(v) && unguessable(v) && !in_a_script(v) && !listed(v) && !asked(v))
-        .collect();
+    // The one rule every exemption keeps: a value is spared only when no place the walk shows it is a credential's.
+    let places = credentials_places(trace, &answers);
+    let where_a_credential_goes = |v: &str| places.iter().any(|t| t.contains(v));
+    let spared = |v: &str| !where_a_credential_goes(v) && (in_a_path(v) || in_a_script(v) || listed(v) || asked(v));
+    let back: Vec<String> = unbrowse_learn::provenance::session_values(trace).into_iter().filter(|v| !own.contains(v) && unguessable(v) && !spared(v)).collect();
     note(own);
     note(back);
 }
 
-/// Whether a request of the walk asked for a value by name: it sent the value, never where a credential goes (a header,
-/// a cookie, a field whose name says secret, `unbrowse_detector::secret_name`), and its own answer gives that value as
-/// a field its records share ([`field_names`]). The page named a field and the site answered with it (booking.com's
-/// `amountPerStay`, under each hotel's price): the site's schema, the same for every visitor. A token a site keys
-/// records by in some other answer (each project's permissions under the visitor's session) is no field the request
-/// that sent it asked for, and a token sent where a credential goes is a credential whatever its answer holds: both
-/// stay held.
-fn asked_by_name(trace: &unbrowse_learn::Trace) -> impl Fn(&str) -> bool {
+/// Every text the walk shows where a credential goes, for the one rule [`note_trace`]'s exemptions keep (Lewis,
+/// 28 Nov 2026: a value is spared only when every place it appears is no credential's): each header a request carried
+/// but the browser's own address fields (`Host`, the pseudo-headers, `Referer`, `Origin`: `recipe::address_field`),
+/// its cookies with them; each cookie an answer set; each value a request sent under a name that says secret
+/// (`unbrowse_detector::secret_name`); and each value an answer gave under such a name. A value any of them holds is
+/// held, whatever else the walk shows it as: a private upload's path repeated in a header, a token keyed in records
+/// that a cookie also carries.
+fn credentials_places(trace: &unbrowse_learn::Trace, answers: &[Value]) -> Vec<String> {
     use unbrowse_learn::slots::Loc;
-    let credentials_place = |loc: &Loc| match loc {
-        Loc::Header(_) | Loc::Cookie(_) => true,
-        Loc::Query(k) | Loc::Form(k) | Loc::Part(k, _) => unbrowse_detector::secret_name(k),
-        Loc::Json(p) => unbrowse_detector::secret_name(p.rsplit('/').next().unwrap_or(p)),
-        Loc::Path(_) | Loc::Url => false,
-    };
-    let asked: Vec<(std::collections::HashSet<String>, Vec<unbrowse_learn::slots::Slot>)> = trace
+    let last = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let mut out: Vec<String> = Vec::new();
+    for ex in &trace.exchanges {
+        out.extend(ex.request_headers.iter().filter(|(k, _)| !crate::recipe::address_field(k)).map(|(_, v)| v.clone()));
+        out.extend(ex.response_headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).map(|(_, v)| v.clone()));
+        out.extend(
+            unbrowse_learn::slots::slots(ex)
+                .into_iter()
+                .filter(|s| match &s.loc {
+                    Loc::Query(k) | Loc::Form(k) | Loc::Part(k, _) => unbrowse_detector::secret_name(k),
+                    Loc::Json(p) => unbrowse_detector::secret_name(&last(p)),
+                    Loc::Header(_) | Loc::Cookie(_) | Loc::Path(_) | Loc::Url => false,
+                })
+                .map(|s| s.value),
+        );
+    }
+    for a in answers {
+        out.extend(unbrowse_learn::slots::json_leaves(a).into_iter().filter(|(p, _)| unbrowse_detector::secret_name(&last(p))).map(|(_, v)| v));
+    }
+    out
+}
+
+/// The fewest characters of a field name read as a long random value, which earns the field-name exemption only by a
+/// schema role in two distinct answers: the detector's shortest random cookie value (`MIN_COOKIE_VALUE`).
+const LONG_RANDOM_SHORTEST: usize = 16;
+/// The randomness of a long random value, in millibits per character: the detector's floor for a random secret
+/// (`VALUE_MILLIBITS`).
+const LONG_RANDOM_MILLIBITS: u32 = 3300;
+
+/// Whether a request of the walk asked for a value by name: it sent the value, and its own answer gives that value as a
+/// field its records share ([`field_names`]). The page named a field and the site answered with it (booking.com's
+/// `amountPerStay`, under each hotel's price): the site's schema, the same for every visitor. A long random value
+/// ([`LONG_RANDOM_SHORTEST`], [`LONG_RANDOM_MILLIBITS`]) is a field name only when two distinct answers give it that
+/// role: a token one answer keys records by (each project's permissions under the visitor's `sid`), or one answer
+/// polled, is the visitor's, not the site's schema. A token a site keys records by in some other answer is no field
+/// the request that sent it asked for. Where a credential goes overrides all of it ([`credentials_places`]).
+fn asked_by_name(trace: &unbrowse_learn::Trace) -> impl Fn(&str) -> bool {
+    let answered: Vec<(String, std::collections::HashSet<String>, Vec<String>)> = trace
         .exchanges
         .iter()
         .filter_map(|ex| {
             let answer = ex.own_json()?;
             let fields: std::collections::HashSet<String> = field_names(std::slice::from_ref(&answer)).into_iter().map(String::from).collect();
-            (!fields.is_empty()).then(|| (fields, unbrowse_learn::slots::slots(ex)))
+            (!fields.is_empty()).then(|| (answer.to_string(), fields, unbrowse_learn::slots::slots(ex).into_iter().map(|s| s.value).collect()))
         })
         .collect();
     move |v: &str| {
-        asked.iter().any(|(fields, slots)| {
-            let mut sent = slots.iter().filter(|s| s.value.contains(v)).peekable();
-            fields.contains(v) && sent.peek().is_some() && sent.all(|s| !credentials_place(&s.loc))
-        })
+        let asked = answered.iter().any(|(_, fields, sent)| fields.contains(v) && sent.iter().any(|s| s.contains(v)));
+        let long_random = v.chars().count() >= LONG_RANDOM_SHORTEST && unbrowse_detector::random::entropy_millibits(v.as_bytes()) >= LONG_RANDOM_MILLIBITS;
+        let roles: std::collections::HashSet<&str> = answered.iter().filter(|(_, fields, _)| fields.contains(v)).map(|(answer, ..)| answer.as_str()).collect();
+        asked && (!long_random || roles.len() >= 2)
     }
 }
 
@@ -665,26 +696,6 @@ pub(crate) fn unguessable(v: &str) -> bool {
 fn plain_text(v: &str) -> bool {
     let mut runs = v.split(|c: char| !c.is_alphanumeric()).filter(|r| !r.is_empty()).peekable();
     runs.peek().is_some() && runs.all(|r| unbrowse_learn::provenance::a_plain_word(r) || (r.len() <= 6 && r.chars().all(|c| c.is_ascii_digit())))
-}
-
-/// Whether a request header's value is the request's own address: the host it went to, `host:port`, the path it asked,
-/// or its whole web address. That names the place the request went, the same for everyone sent there, however
-/// token-shaped its letters read (a host named for a customer's account, a query of codes); what a site issues one
-/// visitor rides in an address's query, and is read from there (`provenance::session_values`). UNB-300: a search
-/// route's site and an IMDb route's path read `{session}`. The browser's own address fields (`Referer`, `Origin`, the
-/// pseudo-headers) are never held at all (`recipe::session_shaped`). Any other web address a header carries is a value
-/// the page sends, not where the request went (a signed link in `X-Session`), and is held as any token-shaped header is.
-fn an_address(ex: &unbrowse_learn::trace::Exchange, v: &str) -> bool {
-    let v = v.trim();
-    let host = ex.url.host_str().unwrap_or_default();
-    let path = match ex.url.query() {
-        Some(q) => format!("{}?{q}", ex.url.path()),
-        None => ex.url.path().to_string(),
-    };
-    v.eq_ignore_ascii_case(host)
-        || ex.url.port().is_some_and(|p| v.eq_ignore_ascii_case(&format!("{host}:{p}")))
-        || v == path
-        || url::Url::parse(v).is_ok_and(|u| u == ex.url)
 }
 
 /// The fewest characters of a text inside a page's stored record that is held without a name saying it is a secret:
@@ -858,18 +869,105 @@ mod tests {
         assert!(noted(key), "a key picked from a list of keys is still a credential");
     }
 
-    /// A web address in a header of the page's own is a value it sends, not where the request went: a signed link in
-    /// `X-Session` is held whole, as any token-shaped header is, while the request's own address there is not.
+    /// A header the page sets is a credential's place whatever it repeats: a signed link in `X-Session` is held whole,
+    /// and so is the request's own address repeated in a header of the page's (a private upload's path in
+    /// `X-Upload-Session`). Only the browser's own address fields (`Host`, the pseudo-headers, `Referer`, `Origin`) are
+    /// left alone.
     #[test]
-    fn a_web_address_in_a_header_of_its_own_is_held_unless_it_is_the_requests_own() {
+    fn a_web_address_in_a_header_of_its_own_is_held_even_when_it_is_the_requests_own() {
         let own = "https://api.files.example/v1/list?page=2";
         let signed = "https://cdn.files.example/s/obj?sig=Hq7mZx2vB9nW4pL8rT3k";
         note_trace(&unbrowse_learn::Trace {
-            exchanges: vec![exchange(own, &[("X-Session", signed), ("X-Original-Url", own)], "{}")],
+            exchanges: vec![exchange(own, &[("X-Session", signed), ("X-Original-Url", own), ("Host", "api.files.example"), (":path", "/v1/list?page=2")], "{}")],
             inputs: Vec::new(),
         });
         assert!(noted(signed), "a signed link sent in a header of its own is the session's");
-        assert!(!noted(own), "the request's own address is no session");
+        assert!(noted(own), "the request's own address repeated in a header of the page's is held");
+        assert!(!noted("api.files.example") && !noted("/v1/list?page=2"), "the browser's own address fields are no session");
+    }
+
+    /// The one rule every exemption keeps: a value is spared only when every place the walk shows it is no credential's
+    /// (the request's own address or path, a field name of its own answer's records, a pick from a list, the site's
+    /// script), and never when the walk shows it anywhere a credential goes: a header the page sets (anything but
+    /// `Host`, the pseudo-headers, `Referer` and `Origin`), a cookie, a field whose name says secret, or, for a field
+    /// name, a long random value no two distinct answers give a schema role. Each row is a walk and what must be held.
+    #[test]
+    fn a_value_shown_anywhere_a_credential_goes_is_never_spared() {
+        let records = |key: &str, n: &str| format!(r#"{{"projects":[{{"name":"A{n}","perms":{{"{key}":"rw"}}}},{{"name":"B{n}","perms":{{"{key}":"r"}}}}]}}"#);
+        // path-in-header: a private upload's path, handed by an answer, asked at and repeated in a header of the page's.
+        let up = "U7xK2mQ9vB4nW8pL3rT6";
+        let up_path = format!("/upload/{up}");
+        let path_in_header = vec![
+            exchange("https://www.files.example/api/start", &[], &format!(r#"{{"location":"https://up.files.example{up_path}"}}"#)),
+            exchange(&format!("https://up.files.example{up_path}"), &[("X-Upload-Session", up_path.as_str()), (":path", up_path.as_str())], "{}"),
+        ];
+        // key-in-records-and-cookie: a token two distinct answers key records by, sent in a query, and also inside a
+        // cookie another request carries.
+        let kc = "Kc4vN7xQ2mB9wL5pR8tZ";
+        let cookie = format!("prefs=v:{kc}|t:1");
+        let key_and_cookie = vec![
+            exchange("https://www.stays.example/api/projects?page=1", &[], &records(kc, "1")),
+            exchange(&format!("https://www.stays.example/api/projects?page=2&sid={kc}"), &[], &records(kc, "2")),
+            exchange("https://www.stays.example/api/beacon", &[("Cookie", cookie.as_str())], "{}"),
+        ];
+        // host: a token handed alone, made a host of and sent back in a query.
+        let host = "h3qk8xv2mb7wn4pl9rt5";
+        let in_a_host = vec![
+            exchange("https://www.stays.example/api/login", &[], &format!(r#"{{"session":"{host}"}}"#)),
+            exchange(&format!("https://{host}.live.stays.example/api/feed?sid={host}"), &[], "{}"),
+        ];
+        // repeated JSON key: a token the request's own answer keys two records by, in that one answer only.
+        let rk = "Rj6mX3qB8vN1zK5wL2pT";
+        let repeated_key = vec![
+            exchange("https://www.stays.example/api/me", &[], &format!(r#"{{"handle":"{rk}"}}"#)),
+            exchange(&format!("https://www.stays.example/api/projects?sid={rk}"), &[], &records(rk, "")),
+        ];
+        // repeated JSON key, polled: the same answer twice is one answer, not two.
+        let pk = "Pw2nB7xK4mQ9vL6zR1tS";
+        let polled = vec![
+            exchange("https://www.stays.example/api/me", &[], &format!(r#"{{"handle":"{pk}"}}"#)),
+            exchange(&format!("https://www.stays.example/api/projects?sid={pk}"), &[], &records(pk, "")),
+            exchange(&format!("https://www.stays.example/api/projects?sid={pk}"), &[], &records(pk, "")),
+        ];
+        // repeated JSON key under a credential's name, though two distinct answers key records by it.
+        let sk = "Sx9vM2nQ7kB4wL8pZ3tR";
+        let secret_named = vec![
+            exchange("https://www.stays.example/api/projects?page=1", &[], &records(sk, "1")),
+            exchange(&format!("https://www.stays.example/api/projects?page=2&session_token={sk}"), &[], &records(sk, "2")),
+        ];
+        let mut spared: Vec<String> = Vec::new();
+        for (row, exchanges, held) in [
+            ("path-in-header", path_in_header, vec![up_path.as_str(), up]),
+            ("key-in-records-and-cookie", key_and_cookie, vec![kc]),
+            ("host", in_a_host, vec![host]),
+            ("repeated JSON key", repeated_key, vec![rk]),
+            ("repeated JSON key, polled", polled, vec![pk]),
+            ("repeated JSON key, secret-named", secret_named, vec![sk]),
+        ] {
+            note_trace(&unbrowse_learn::Trace { exchanges, inputs: Vec::new() });
+            spared.extend(held.into_iter().filter(|v| !noted(v)).map(|v| format!("{row}: {v}")));
+        }
+        assert!(spared.is_empty(), "spared, though the walk shows them where a credential goes: {spared:?}");
+    }
+
+    /// What the rule spares stays spared: the browser's own address fields, a short field name the request's own answer
+    /// gives its records, and a long one two distinct answers give a schema role.
+    #[test]
+    fn a_value_shown_only_where_no_credential_goes_is_spared() {
+        let (host, path) = ("acct7q2x9k-dsn.search.example", "/1/indexes/items/query");
+        let (short, long) = ("pricePerNight", "strikethroughPricePerNight");
+        let results = |n: &str| format!(r#"{{"results":[{{"name":"A{n}","{short}":1,"{long}":2}},{{"name":"B{n}","{short}":3,"{long}":4}}]}}"#);
+        note_trace(&unbrowse_learn::Trace {
+            exchanges: vec![
+                exchange(&format!("https://{host}{path}"), &[("Host", host), (":path", path)], "{}"),
+                exchange(&format!("https://www.stays.example/api/config?f={short}&g={long}"), &[], &results("1")),
+                exchange(&format!("https://www.stays.example/api/search?select={short}&also={long}"), &[], &results("2")),
+            ],
+            inputs: Vec::new(),
+        });
+        for v in [host, path, short, long] {
+            assert!(!noted(v), "{v} is shown only where no credential goes, and was held");
+        }
     }
 
     /// A token the site handed this visitor stays held when the page also makes a host of it (a session's own

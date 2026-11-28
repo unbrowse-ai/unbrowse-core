@@ -363,7 +363,7 @@ pub(crate) fn session_shaped(header: &str, value: &str) -> bool {
 /// `Referer` and `Origin`): a host, a path or a page, the same for everyone who asks there, never who is asking. A host
 /// name reads token-shaped (`uj5wyc0l7x-dsn.algolia.net`), and holding it said a route's site as `{session}` (Steve,
 /// UNB-300).
-fn address_field(h: &str) -> bool {
+pub(crate) fn address_field(h: &str) -> bool {
     h.starts_with(':') || ["host", "referer", "origin"].iter().any(|f| h.eq_ignore_ascii_case(f))
 }
 
