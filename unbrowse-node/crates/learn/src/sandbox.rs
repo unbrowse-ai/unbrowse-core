@@ -1342,10 +1342,86 @@ const withText = (o) => {
   // would overwrite the block's own text (a JSON state block read by id came back empty).
   return o;
 };
+// An animation the page runs on an element (Web Animations), held as the page sets it: its keyframes, duration and
+// easing, and the moment it stands at. What the element shows at that moment is what `getComputedStyle` answers for
+// the animated properties, as a browser's style engine does: a page that hashes what its own animation shows signs
+// with what a browser would show (a colour between the keyframes' as the easing has it, a turn as its matrix).
+const easingOf = (s) => {
+  const named = { linear: [0, 0, 1, 1], ease: [0.25, 0.1, 0.25, 1], 'ease-in': [0.42, 0, 1, 1], 'ease-out': [0, 0, 0.58, 1], 'ease-in-out': [0.42, 0, 0.58, 1] };
+  const m = /cubic-bezier\(([^)]+)\)/.exec(String(s || ''));
+  const [x1, y1, x2, y2] = m ? m[1].split(',').map(Number) : (named[String(s || 'linear').trim()] || named.linear);
+  const at = (t, a, b) => 3 * a * (1 - t) * (1 - t) * t + 3 * b * (1 - t) * t * t + t * t * t;
+  return (x) => {
+    if (x <= 0 || x >= 1) return x;
+    let lo = 0, hi = 1, mid = 0;
+    for (let i = 0; i < 60; i++) { mid = (lo + hi) / 2; const v = at(mid, x1, x2); if (Math.abs(v - x) < 1e-7) break; if (v < x) lo = mid; else hi = mid; }
+    return at(mid, y1, y2);
+  };
+};
+// Keyframes as a list of frames, whichever way the page wrote them: a list of frames, or one frame of lists.
+const keyframesOf = (frames) => {
+  let list = Array.isArray(frames) ? frames.slice() : [frames || {}];
+  if (list.length === 1 && Object.values(list[0] || {}).some(Array.isArray)) {
+    const one = list[0];
+    const n = Math.max(...Object.values(one).filter(Array.isArray).map((v) => v.length));
+    list = Array.from({ length: n }, (_, i) => { const f = {}; for (const [k, v] of Object.entries(one)) f[k] = Array.isArray(v) ? v[Math.min(i, v.length - 1)] : v; return f; });
+  }
+  return list;
+};
+const animationOn = (el, frames, opts) => {
+  const o = typeof opts === 'number' ? { duration: opts } : (opts || {});
+  const a = {
+    currentTime: 0, playState: 'running', duration: Number(o.duration) || 0, frames: keyframesOf(frames), ease: easingOf(o.easing),
+    pause() { this.playState = 'paused'; }, play() { this.playState = 'running'; }, reverse: noop,
+    cancel() { this.playState = 'idle'; if (el.__ub_anim === this) el.__ub_anim = null; }, finish() { this.currentTime = this.duration; this.playState = 'finished'; },
+    addEventListener: noop, removeEventListener: noop, onfinish: null, oncancel: null, finished: Promise.resolve(), ready: Promise.resolve(),
+  };
+  a.effect = { getComputedTiming: () => ({ duration: a.duration, progress: a.duration ? Math.min(Math.max(a.currentTime / a.duration, 0), 1) : 0 }), getKeyframes: () => a.frames };
+  el.__ub_anim = a;
+  return a;
+};
+const rgbOf = (c) => {
+  const t = String(c).trim();
+  let m = /^#([0-9a-f]{3,8})$/i.exec(t);
+  if (m) { let h = m[1]; if (h.length <= 4) h = h.split('').map((x) => x + x).join(''); return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)); }
+  m = /^rgba?\(([^)]+)\)$/i.exec(t);
+  return m ? m[1].split(/[\s,\/]+/).filter(Boolean).slice(0, 3).map(Number) : null;
+};
+const degOf = (t) => { const m = /rotate\(\s*(-?[\d.]+)(deg|rad|turn)?\s*\)/.exec(String(t)); if (!m) return String(t).trim() === 'none' ? 0 : null; const v = parseFloat(m[1]); return m[2] === 'rad' ? v * 180 / Math.PI : m[2] === 'turn' ? v * 360 : v; };
+const sig6 = (v) => String(+(+v).toPrecision(6));
+const shownBy = (a) => {
+  const out = {};
+  const n = a.frames.length;
+  if (!n) return out;
+  const x = a.ease(a.duration ? Math.min(Math.max(a.currentTime / a.duration, 0), 1) : 0);
+  const seg = n === 1 ? 0 : Math.min(Math.floor(x * (n - 1)), n - 2);
+  const from = a.frames[seg], to = a.frames[Math.min(seg + 1, n - 1)];
+  const p = easingOf(from.easing)(n === 1 ? 0 : x * (n - 1) - seg);
+  for (const k of Object.keys(from)) {
+    if (k === 'easing' || k === 'offset' || k === 'composite') continue;
+    const v = from[k], w = to[k] === undefined ? v : to[k];
+    let shown;
+    const [cv, cw] = [rgbOf(v), rgbOf(w)];
+    const [dv, dw] = [degOf(v), degOf(w)];
+    if (cv && cw) shown = 'rgb(' + cv.map((c, i) => Math.round(c + (cw[i] - c) * p)).join(', ') + ')';
+    else if (k === 'transform' && dv !== null && dw !== null) { const r = (dv + (dw - dv) * p) * Math.PI / 180; shown = 'matrix(' + [Math.cos(r), Math.sin(r), -Math.sin(r), Math.cos(r), 0, 0].map(sig6).join(', ') + ')'; }
+    else if (/^-?[\d.]+[a-z%]*$/i.test(String(v).trim()) && /^-?[\d.]+[a-z%]*$/i.test(String(w).trim())) { const unit = String(v).trim().replace(/^-?[\d.]+/, ''); shown = sig6(parseFloat(v) + (parseFloat(w) - parseFloat(v)) * p) + unit; }
+    else shown = String(p < 0.5 ? v : w);
+    out[k] = shown;
+    out[k.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase())] = shown;
+  }
+  return out;
+};
+const computedStyle = (el) => {
+  const out = { getPropertyValue: (prop) => (out[prop] !== undefined && typeof out[prop] === 'string' ? out[prop] : '') };
+  if (el && el.__ub_anim) Object.assign(out, shownBy(el.__ub_anim));
+  return out;
+};
 const dom = () => withText({
   style: {}, dataset: {}, setAttribute: noop, getAttribute: () => null, removeAttribute: noop, hasAttribute: () => false,
   appendChild: (c) => inserted(c), insertBefore: (c) => inserted(c), append: (c) => void inserted(c), prepend: noop, removeChild: (c) => c, remove: noop,
   addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true,
+  animate(frames, opts) { return animationOn(this, frames, opts); }, getAnimations() { return this.__ub_anim ? [this.__ub_anim] : []; },
   querySelector: (s) => q(s), querySelectorAll: (s) => qa(s), getElementsByTagName: (t) => qa(t),
   contains: () => false, cloneNode: () => el(), getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }),
   children: [], childNodes: [], parentNode: null, previousElementSibling: null, nextElementSibling: null, previousSibling: null, nextSibling: null, focus: noop, click: noop, offsetWidth: 0, offsetHeight: 0,
@@ -1458,9 +1534,10 @@ let g = {
   dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; },
   requestAnimationFrame: (f) => setTimeout(() => f(Date.now()), 16), cancelAnimationFrame: noop,
   requestIdleCallback: (f) => setTimeout(() => f({ timeRemaining: () => 50, didTimeout: false }), 1), cancelIdleCallback: noop,
-  // What a page's code measures and watches: a computed style, an observer it starts. A stub that answers '' keeps the
-  // code running; the values that matter are the ones the page records in its own state, which the sandbox carries.
-  getComputedStyle: () => ({ getPropertyValue: () => '', ...{} }),
+  // What a page's code measures and watches: a computed style, an observer it starts. A property an animation of the
+  // page's own moves is answered as a browser shows it at the animation's moment (`computedStyle`); any other answers
+  // '', which keeps the code running, and the values that matter are the ones the page records in its own state.
+  getComputedStyle: (el) => computedStyle(el),
   // The platform's own data types come from the runtime: a bundle builds a Blob, a FormData, a Request, and reads
   // them the way a browser would.
   Blob, File: typeof File === 'function' ? File : undefined, FormData, Headers, Request, Response, AbortController,
@@ -4034,6 +4111,41 @@ mod tests {
         let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), html, &serde_json::Value::Null, None).expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
         assert_eq!(sig, Some("k-123:M5 6L7 8:2|G|anim-0|M1 2L3 4|2|3|3|2"), "{:?}", signed.headers);
+    }
+
+    /// A page that runs an animation of its own, holds it at a moment and reads what its element shows then (its computed
+    /// colour and transform) signs with what a browser shows at that moment: the colour between the keyframes' as the
+    /// easing has it, written `rgb(r, g, b)`, and the turn written as the matrix it is. A page that hashes what its own
+    /// animation shows into a call's signature was refused on every call while the sandbox answered nothing for a style
+    /// (a timeline site's transaction id, 28 November 2026). Before the animation moves, the first keyframe's.
+    #[test]
+    fn a_page_that_reads_its_own_animation_signs_with_what_a_browser_shows() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            (function () {
+                function shown(at) {
+                    var div = document.createElement('div');
+                    document.body.append(div);
+                    var a = div.animate([{ color: ['#dca095', '#87f623'], transform: ['rotate(0deg)', 'rotate(89deg)'], easing: 'cubic-bezier(0.54,0.38,0.65,0.82)' }], 4096);
+                    a.pause();
+                    a.currentTime = at;
+                    var s = getComputedStyle(div);
+                    var out = s.color + '|' + s.transform + '|' + s.getPropertyValue('color');
+                    div.remove();
+                    return out;
+                }
+                fetch('/api/search?q=kettle', { headers: { 'x-mid': shown(2048), 'x-early': shown(460), 'x-start': shown(0) } });
+            })();
+        "#.into())];
+        let asked = request("GET", "https://shop.example.com/api/search?q=kettle", None);
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's signed call");
+        let header = |name: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+        assert_eq!(header("x-mid").as_deref(), Some("rgb(179, 202, 94)|matrix(0.730745, 0.68265, -0.68265, 0.730745, 0, 0)|rgb(179, 202, 94)"), "{:?}", signed.headers);
+        assert_eq!(header("x-early").as_deref(), Some("rgb(213, 167, 139)|matrix(0.991381, 0.131012, -0.131012, 0.991381, 0, 0)|rgb(213, 167, 139)"));
+        assert_eq!(header("x-start").as_deref(), Some("rgb(220, 160, 149)|matrix(1, 0, 0, 1, 0, 0)|rgb(220, 160, 149)"));
     }
 
     /// A page that asks whether it has the focus, as a visible page does before it reports itself, still signs: the
