@@ -90,6 +90,30 @@ pub enum Class {
     CookieIn { template: String, name: String },
 }
 
+/// The most a kept reply is kept for, whatever the site says.
+pub const LIFETIME_MAX: u64 = 3600;
+
+/// How long a reply stays good, as the site said when it answered: `Cache-Control`'s `max-age` (or `s-maxage`),
+/// else `Expires` against the answer's `Date`; never for a reply the site says not to keep (`no-store`, `no-cache`), nor
+/// for a failed one, and never past [`LIFETIME_MAX`]. None: the site gave the reply no lifetime.
+pub fn reply_lifetime(ex: &Exchange) -> Option<u64> {
+    if !(200..300).contains(&ex.status) {
+        return None;
+    }
+    let cache = ex.response_header("cache-control").unwrap_or_default().to_ascii_lowercase();
+    let directives: Vec<&str> = cache.split(',').map(str::trim).collect();
+    if directives.iter().any(|d| *d == "no-store" || *d == "no-cache" || d.starts_with("max-age=0")) {
+        return None;
+    }
+    let max_age = directives.iter().filter_map(|d| d.strip_prefix("s-maxage=").or_else(|| d.strip_prefix("max-age="))).filter_map(|v| v.trim_matches('"').parse::<u64>().ok()).max();
+    let secs = max_age.or_else(|| {
+        let expires = crate::fresh::http_date(ex.response_header("expires")?)?;
+        let date = crate::fresh::http_date(ex.response_header("date")?)?;
+        u64::try_from(expires - date).ok()
+    })?;
+    (secs > 0).then_some(secs.min(LIFETIME_MAX))
+}
+
 /// Where a session cookie's value stands in a [`Class::CookieIn`] template.
 pub const COOKIE_IN: &str = "{cookie}";
 
@@ -129,6 +153,47 @@ pub struct PageProducer {
     /// run, before the browser makes it (recompute, else recall, else the browser). Never a reason to skip the page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recalled: Option<String>,
+    /// The page's own function that makes the value, as data (`route.value-dag`, R2.7): the module and export of the
+    /// page's own scripts and its arguments as edges to the call's own fields. The engine writes the program that calls
+    /// it (`slice::render`) and runs it on the booted page: the recompute a page whose UI never reaches the call still
+    /// has. Kept only when it ran on the walk's page; the site's answer judges each value it makes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<PageFunction>,
+}
+
+/// A function of the page's own scripts, as data: the module its bundle keys it by, the name that module exports it
+/// under, and what it is called with. No code: the engine writes the call (`slice::render`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageFunction {
+    /// The module's id as the bundle keys it (`265390`, or a quoted name).
+    pub module: String,
+    pub export: String,
+    pub args: Vec<Arg>,
+}
+
+/// One argument of a page function: an edge to a field of the call being made, or a literal the write site wrote.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum Arg {
+    Call { field: CallField },
+    Literal { value: String },
+}
+
+/// A field of the call being made, as a page function's argument reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallField {
+    /// The scheme and host (`https://app.example`).
+    Origin,
+    /// The host alone.
+    Host,
+    Path,
+    Method,
+    Url,
+    /// The query, with its `?`.
+    Search,
+    Body,
+    Headers,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -190,6 +255,12 @@ pub struct Step {
     /// sent as the walk's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallbacks: Vec<(Loc, String)>,
+    /// Seconds the step's reply stays good for the same request, as the site said when the walk asked it (its
+    /// `Cache-Control` or `Expires`: `reply_lifetime`). A call that sends the same request within it is answered from
+    /// the reply it kept, for a step that only asks and is not the call's answer (`route.value-dag`: an earlier answer
+    /// is a node with a lifetime). None: asked on every call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<u64>,
 }
 
 impl Step {
@@ -944,6 +1015,7 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
                     let bound = |loc: &Loc| fields.iter().any(|f| f.loc == *loc && matches!(f.class, Class::Input { .. }));
                     slots(ex).iter().filter(|s| !bound(&s.loc)).flat_map(|s| held_in(s, &a.inputs)).collect()
                 },
+                lifetime: reply_lifetime(ex),
                 fields,
                 fallbacks: Vec::new(),
             }
@@ -1704,6 +1776,15 @@ pub fn made_per_call(trace: &Trace, name: &str) -> bool {
     sent >= 2 && calls_of.values().all(|&n| n == 1)
 }
 
+/// The values a route sends that nothing on it makes again from inputs (`route.value-dag`): a value only the page's
+/// own code makes, with no function of the page's to call for it (a page producer without `call`, a `Computed` or
+/// `Script` field), and a header made anew on every call that is only ever recalled (`Unconfirmed`, with nothing that
+/// recomputes it). Each is `(step, place, why)`, the place as the x-ray writes one (`header:x-sig`).
+pub fn opaque_leaves(graph: &Graph, trace: &Trace) -> Vec<(usize, String, &'static str)> {
+    // One reader of where a value comes from: the way the route's body makes it (`body::sources`).
+    crate::body::opaque_leaves(graph, trace)
+}
+
 /// The headers a route keeps as one value although the walk shows the page writing them anew on every call: a field of
 /// one that is a constant or the session's, on a step a plain call makes (one the browser makes, the page writes
 /// itself). Each is `(step, header, class)`. Empty is the contract: whatever the walk shows made per call reaches the
@@ -2193,6 +2274,40 @@ mod session_header_tests {
         assert_eq!(put_back, vec!["x-request-sig".to_string()]);
     }
 
+    /// An opaque leaf is a value a route sends that nothing on it makes again from inputs: a value only the page's own
+    /// code makes, with no function of the page's to call for it, or a value made anew on every call that is only ever
+    /// recalled. A page producer with its function, an input, a constant and the session's are sourced. Each is named
+    /// by its step and place, for the x-ray's `opaque-leaf` and the corpus's count.
+    #[test]
+    fn an_opaque_leaf_is_a_value_nothing_on_the_route_makes_again() {
+        let call = |sig: &str| Exchange {
+            method: "GET".into(), url: "https://app.example/api/search".parse().unwrap(),
+            request_headers: vec![("x-request-sig".into(), sig.into()), ("x-kept".into(), "same".into())], request_body: None, status: 200,
+            response_headers: vec![], response_body: Some(r#"{"items":[1]}"#.into()), response_mime: "application/json".into(), resource_type: Some("XHR".into()), main_frame: None,
+        };
+        let trace = Trace { exchanges: vec![call("s-one-aaaaaaaa"), call("s-two-bbbbbbbb")], inputs: vec![] };
+        let mut g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/api/search").expect("a graph");
+        let producer = crate::signing::Producer { script: "https://app.example/app.js".into(), at: 1, frame: false };
+        {
+            let step = g.steps.last_mut().unwrap();
+            for f in &mut step.fields {
+                match &f.loc {
+                    Loc::Header(h) if h == "x-request-sig" => f.class = Class::Unconfirmed { value: "s-two-bbbbbbbb".into() },
+                    Loc::Header(h) if h == "x-kept" => f.class = Class::Minted { name: "x-kept".into() },
+                    _ => {}
+                }
+            }
+            step.page_producers.push(PageProducer { loc: Loc::Header("x-page-made".into()), producer: producer.clone(), recalled: None, function: None });
+            step.page_producers.push(PageProducer { loc: Loc::Header("x-page-fn".into()), producer, recalled: None, function: Some(PageFunction { module: "1".into(), export: "a".into(), args: vec![Arg::Call { field: CallField::Path }] }) });
+        }
+        let leaves = opaque_leaves(&g, &trace);
+        let places: Vec<&str> = leaves.iter().map(|(_, p, _)| p.as_str()).collect();
+        assert!(places.contains(&"header:x-request-sig"), "a per-call value only ever recalled: {leaves:?}");
+        assert!(places.contains(&"header:x-page-made"), "the page's code alone makes it: {leaves:?}");
+        assert!(!places.contains(&"header:x-page-fn"), "the page's function makes it again: {leaves:?}");
+        assert!(!places.contains(&"header:x-kept"), "the session's value is sourced: {leaves:?}");
+    }
+
     /// Contract, over generated walks: for any number of calls, any of them relayed by a worker (sent twice the same),
     /// and any earlier reading of the header, a header whose value differs on every call the walk made is never left
     /// as the session's or a constant after the route's passes (`session_headers`, then the per-call guard), and a
@@ -2605,6 +2720,27 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long a reply stays good is what the site said when it answered: `max-age` (or `s-maxage`), else `Expires`
+    /// against its `Date`; nothing for a reply it says not to keep, a failed one, or one with no word on it; never more
+    /// than an hour (`route.value-dag`: a node's lifetime measured from the walk).
+    #[test]
+    fn a_replys_lifetime_is_what_the_site_said_when_it_answered() {
+        let reply = |status: u16, headers: &[(&str, &str)]| Exchange {
+            method: "GET".into(), url: "https://shop.example/api/config".parse().unwrap(), request_headers: vec![], request_body: None, status,
+            response_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), response_body: Some("{}".into()),
+            response_mime: "application/json".into(), resource_type: Some("Fetch".into()), main_frame: None,
+        };
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "public, max-age=600")])), Some(600));
+        assert_eq!(reply_lifetime(&reply(200, &[("Cache-Control", "max-age=60, s-maxage=300")])), Some(300));
+        assert_eq!(reply_lifetime(&reply(200, &[("date", "Sat, 28 Nov 2026 02:00:00 GMT"), ("expires", "Sat, 28 Nov 2026 02:02:00 GMT")])), Some(120));
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "max-age=86400")])), Some(LIFETIME_MAX), "never more than an hour");
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "no-store, max-age=600")])), None);
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "private, no-cache")])), None);
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "max-age=0")])), None);
+        assert_eq!(reply_lifetime(&reply(500, &[("cache-control", "max-age=600")])), None, "a failed reply is kept for nothing");
+        assert_eq!(reply_lifetime(&reply(200, &[])), None, "a reply the site said nothing of is asked every call");
+    }
 
     /// The door is kept as a step of the route: the address the wall stood at in the walk, which need not be the
     /// page the walk began on. It is what the node's engine runs again to earn the pass; the route's own wire never
@@ -3714,7 +3850,7 @@ mod held_tests {
     }
 
     fn step(exchange: usize, method: &str, fields: Vec<Field>) -> Step {
-        Step {
+        Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange,
