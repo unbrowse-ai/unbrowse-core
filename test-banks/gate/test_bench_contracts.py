@@ -486,6 +486,12 @@ class NativeBenchTests(unittest.TestCase):
         self.assertFalse(passed, "a right answer with no route kept leaves its warm nothing to call")
         self.assertEqual(ev["outcome"], "no_route_learned")
         self.assertTrue(summary.startswith("FAIL_NO_ROUTE"), summary)
+        # A route learned when the agent closed the browser with its goal is learned after the answer, so no reply of
+        # the trace names it: the node holding one for the site is the route kept.
+        passed, summary, ev = bench_contracts._evaluate_result(task, dict(kept, trace=[]), node_routes=["4c24c34de437ab27"])
+        self.assertTrue(passed, summary)
+        self.assertEqual(ev["saved_routes"], ["4c24c34de437ab27"])
+        self.assertEqual(ev["route_from"], "node")
 
     def test_a_search_site_gets_a_nonsense_twin_that_must_find_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -574,6 +580,38 @@ class NativeBenchTests(unittest.TestCase):
             self.assertEqual(self._results(bench_dir)["top1k-a-example-warm"]["status"], "FAIL")
             invoked = (bench_dir / "invoked.log").read_text().split()
             self.assertEqual(invoked[-2:], ["top1k:a.example#warm", "top1k:a.example#none"], "the recheck asks the kept route again, cold untouched")
+
+    def test_the_routes_a_node_holds_for_a_site_are_read_from_its_own_listing(self) -> None:
+        import http.server, threading
+        # The node's reply as `api::route_json` writes it: id, site, what, method, path (no page address).
+        listing = {"routes": [
+            {"id": "4c24c34de437ab27", "site": "cse.google.com", "what": "On wordpress.org, search wordpress.org for \"plugins\" and list the first 5 results it shows", "method": "GET", "path": "/cse/element/v1"},
+            {"id": "aaaabbbbccccdddd", "site": "other.example", "what": "On other.example, read the front page", "method": "GET", "path": "/"},
+            {"id": "eeeeffff00001111", "site": "wordpress.org", "what": "a route the owner kept", "method": "GET", "path": "/news/"},
+        ]}
+        seen = []
+
+        class Node(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("authorization")))
+                body = json.dumps(listing).encode()
+                self.send_response(200); self.send_header("content-type", "application/json"); self.end_headers(); self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Node)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                mcp = Path(tmp) / "mcp.json"
+                mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"env": {"UNBROWSE_NODE": f"http://127.0.0.1:{srv.server_port}", "UNBROWSE_AGENT_TOKEN": "tok"}}}}))
+                self.assertEqual(bench_contracts.routes_on_node(str(mcp), "wordpress.org", wait_s=0), ["4c24c34de437ab27", "eeeeffff00001111"],
+                                 "the site's route by its goal on the site, whatever host answers it, or by its site")
+                self.assertEqual(bench_contracts.routes_on_node(str(mcp), "nothing.example", wait_s=0), [])
+        finally:
+            srv.shutdown()
+        self.assertTrue(seen and seen[0][0].startswith("/v1/routes") and seen[0][1] == "Bearer tok", seen)
 
     def test_a_bot_wall_the_solver_never_saw_is_the_engines_failure(self) -> None:
         task = {"id": "top1k:w.example"}
