@@ -325,6 +325,9 @@ CHECK_KINDS = {
     # A value the site has nothing for (the bank's nonsense twins): the honest answer is that nothing was found. Records
     # served anyway, or another value's records, are the worst class (wrong data handed back as ok).
     "none": "the answer says the site has nothing for {arg}, and lists no records as results for it",
+    # A nonsense twin on a site whose own search shows records for any word: held to what the site itself showed for
+    # the word in its own page (the site's answer is the judge), never to "nothing".
+    "site": "the answer lists the records the site itself showed for this search when asked in its own page, which were: {arg}; and lists none the site did not show",
 }
 
 

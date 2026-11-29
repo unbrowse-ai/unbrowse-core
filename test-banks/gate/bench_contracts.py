@@ -155,6 +155,33 @@ def routes_on_node(mcp_path: str, site: str, wait_s: float = 45.0, every: float 
         time.sleep(every)
 
 
+def held_to_the_site(twin: dict, res: dict, site_read, judge) -> dict:
+    """A nonsense twin's result, held to what the site itself shows for the word: the gate's `none:` rule says the
+    right answer serves nothing, but a site whose own search shows records for any word (a vector search, fallback
+    picks) answers the word with records, and a route that serves those is the site's answer, not the route's echo.
+    So where the twin served records, the site is asked for the same word in its own page (`site_read`, a cold read
+    with its browser) and the twin is judged again (`judge`, the model) against the records the site showed. Where the
+    site shows none, the records are the route's own, and the first verdict stands. A twin that served nothing asks
+    nothing. The site's answer is the judge; no script decides what is right."""
+    answer = res.get("answer") if isinstance(res.get("answer"), dict) else {}
+    if res.get("outcome") != "confidently_wrong" or not answer.get("items"):
+        return res
+    site_task = {k: v for k, v in twin.items() if k != "after"}
+    site_task.update(id=twin["id"] + "-site", phase="cold",
+                     check=f'count>=1:result the site itself shows for "{twin.get("value", "")}", each with its name or title')
+    said = site_read(site_task) or {}
+    shown = (said.get("answer") or {}).get("items") or [] if isinstance(said.get("answer"), dict) else []
+    res["site_said"] = shown
+    if not shown:
+        return res
+    check = "site:" + json.dumps(shown, ensure_ascii=False)
+    verdict = judge(dict(twin, check=check), res)
+    if verdict:
+        res["outcome"] = run_gate.judged_outcome(res, verdict, {})
+        res["check"] = check
+    return res
+
+
 def closed_with_its_goal(res: dict) -> bool:
     """Whether the agent closed the node's browser saying its goal: the close that starts a learn after the answer."""
     for step in res.get("trace") or []:
@@ -1082,6 +1109,17 @@ def cmd_exec(args: argparse.Namespace) -> int:
             jobs=1,
         )
         res = run_gate.run_one(task, rg_args, watch)
+        if twin_phase(task) == "none":
+            def site_read(site_task: dict) -> dict:
+                return run_gate.run_one(site_task, rg_args, None)
+
+            def judge(judged_task: dict, judged_res: dict) -> dict | None:
+                cold = run_gate.load_results(rg_args.out).get(task["after"])
+                lines, _, _ = run_gate.run_model([rg_args.claude] + run_gate.judge_argv(rg_args, judged_task, judged_res, cold), 300)
+                return run_gate.read_verdict(lines)[0]
+
+            res = held_to_the_site(task, res, site_read, judge)
+            run_gate.write_result(res, out_jsonl)
         if watch:
             watch.done.set()
         inputs = _judge_inputs(bench_dir, cfg, slug, task, res)
