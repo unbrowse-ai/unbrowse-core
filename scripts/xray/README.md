@@ -47,6 +47,28 @@ and median reply an agent was sent (`reply {"tool":…,"bytes":…}`), and brows
 `cost` (with `over`: field, value, budget). Each route's line shows the median time of its recent calls. All are names,
 counts and sizes; the log's counts are over the whole log, which a scratch node appends to across restarts.
 
+## Describing and filling captured holes from an agent
+
+Call `xray_holes` with the scratch node’s `ub_dir` and a saved `route` id. Each request field gets an id, a generated description, its primitives, and the earlier steps and fields that supply it. `answer_steps` follows those references back from the answer. It includes possible sources across alternative readings of a compiled body. Missing or forward references are marked unresolved. The default representation is the graph used by the node’s inspect and judge tools. Choose `representation: "body"` to inspect a compiled body when one is available.
+
+For example, an agent inspecting a third-page request might see hole `3.1` supplied by the preceding response. It can give the field a meaning for the next agent by calling `xray_describe_holes`:
+
+```json
+{"route":"catalog","revision":"<from xray_holes>","descriptions":{"3.1":"Cursor returned by the preceding search page."}}
+```
+
+Use null to restore the generated description. Descriptions are stored locally by route directory, id and revision in `$XDG_STATE_HOME/unbrowse-xray` (default `~/.local/state/unbrowse-xray`). Read the route again if its revision changes.
+
+To propose an actual binding, call `xray_holes` again with that revision and, for example, `"bindings":{"3.1":{"step":2,"pointer":"/next"}}`. A caller input uses `{"input":"query"}`. The tool returns a native `unbrowse_judge` request for captured GET query or path fields. The source must be a listed caller input or a JSON field of an earlier response. Submit the returned request to the capturing node with a second `word` to verify the binding against the walk and the site. An annotation alone cannot change replay.
+
+Structural descriptions are available as soon as a capture is saved. To have a local agent enrich them on inspection, set `XRAY_DESCRIBE_PROGRAM` to an executable and its arguments in the x-ray server environment. To generate in the background as captures arrive, also set `UB_DIR` and `XRAY_DESCRIBE_ON_CAPTURE=1`. This processes existing and newly saved routes in that home, once per successfully generated default revision. The program receives one JSON object on stdin with observed field names, primitives, source steps and eligible binding targets. It returns JSON, for example:
+
+```json
+{"descriptions":{"3.1":"Cursor returned by the preceding search page."},"bindings":{"3.1":{"step":2,"pointer":"/next"}}}
+```
+
+A successful result is cached. A failed generation leaves the capture description available and can be retried on inspection. Explicit agent descriptions take precedence. Suggested bindings are returned as `suggested_proposal` for the node to verify.
+
 ## What the live view shows
 
 Every route of a home at once. Each hole of each request sits on the bottom sheet, with a string running up to the

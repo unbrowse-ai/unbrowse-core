@@ -1,0 +1,30 @@
+{
+  "claim": "A recorded route yields descriptions and transitive producer steps without a model or an edit",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "scripts/xray",
+    "-p",
+    "test_hole_descriptions.py",
+    "-k",
+    "test_passive"
+  ],
+  "inputs": [
+    "scripts/xray/*holes*.py",
+    "scripts/xray/wiring.py",
+    "scripts/xray/xray_mcp.py"
+  ],
+  "role": "source",
+  "against": "6805caa8",
+  "verifier_inputs": [
+    "scripts/xray/test_hole_descriptions.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T13:21:41.158750+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

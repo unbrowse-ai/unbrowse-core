@@ -1,0 +1,30 @@
+{
+  "claim": "An agent annotates an observed hole over MCP and a fresh agent sees it while invalid or stale edits leave the graph intact",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "scripts/xray",
+    "-p",
+    "test_hole_descriptions.py",
+    "-k",
+    "test_an_agent"
+  ],
+  "inputs": [
+    "scripts/xray/*holes*.py",
+    "scripts/xray/xray_mcp.py",
+    "scripts/xray/test_hole_descriptions.py"
+  ],
+  "role": "agentic",
+  "against": "6805caa8",
+  "verifier_inputs": [
+    "scripts/xray/test_hole_descriptions.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T13:21:42.320451+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
