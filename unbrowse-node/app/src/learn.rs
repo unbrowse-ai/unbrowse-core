@@ -4483,6 +4483,12 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
     if list && !e.is_main_document() && elsewhere && h.covered.is_empty() && h.records <= 1 {
         return Some("it is another site's call, and its answer lists nothing and holds none of what was asked for: it was told about the page, and answers nothing".into());
     }
+    // A list the page itself shows is not answered by one record of it: a call for one item's box (one article's
+    // teaser, one product's card) answers that item, and a route made of it hands every caller one line as the page.
+    // Where the page lists nothing, one record may be all there is, and it is judged as any other answer.
+    if list && !e.is_main_document() && h.records == 1 && page_lists_many(trace, page) {
+        return Some("its answer holds one record, and the page asked for lists many: it answers one item on the page, not the page's list".into());
+    }
     if !h.has_shapes() {
         let shaped: Vec<&str> = fields.iter().filter(|f| f.required_shape()).map(|f| f.word.as_str()).collect();
         return Some(format!("its answer holds no {}", shaped.join(" or ")));
@@ -4712,6 +4718,14 @@ fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String], goal: &str
         return goal::holding_for_goal(&v, fields, asked, goal);
     }
     goal::holding(&serde_json::Value::Null, fields, asked)
+}
+
+/// Whether the page asked for, as its document was served on this walk, lists many things: at least `goal::FEWEST`
+/// links with words of their own (`shows_document_records`).
+fn page_lists_many(trace: &Trace, page: &str) -> bool {
+    let Ok(asked) = url::Url::parse(page) else { return false };
+    let same = |e: &&Exchange| e.url.host_str() == asked.host_str() && e.url.path().trim_end_matches('/') == asked.path().trim_end_matches('/');
+    main_pages(trace).filter(same).any(shows_document_records)
 }
 
 fn shows_document_records(e: &Exchange) -> bool {
@@ -7788,13 +7802,16 @@ fn learn_from_flow(
                             Some((_, i, _, reasons)) => (i, "the rule", reasons),
                             None => {
                                 // Why each of the best scored calls was passed over, said once, so the x-ray can show
-                                // what the learn decided (`xray_pick`): the call by host and path, never a value, and
-                                // the check it failed in that check's own words.
+                                // what the learn decided (`xray_pick`). A browsed flow is the owner's own: no call's
+                                // address goes out, only its rank and the check it failed in that check's own words,
+                                // with every word the page was asked for said as `‹word›`.
+                                let masked = |why: String| values.iter().chain(queried.iter()).filter(|v| !v.is_empty()).fold(why, |w, v| w.replace(v.as_str(), "‹word›"));
                                 let why: Vec<String> = scores
                                     .iter()
                                     .filter(|s| !s.2)
                                     .take(3)
-                                    .map(|s| {
+                                    .enumerate()
+                                    .map(|(rank, s)| {
                                         let e = &trace.exchanges[s.1];
                                         let failed = goal
                                             .and_then(|g| {
@@ -7802,7 +7819,7 @@ fn learn_from_flow(
                                                 fails_goal(e, g, about, asked, &landed(trace), trace)
                                             })
                                             .or_else(|| shows_nothing(e, &shown, site, &values, goal.unwrap_or_default()));
-                                        format!("{} {}{}: {}", e.method, e.url.host_str().unwrap_or_default(), e.url.path(), failed.unwrap_or_else(|| "passed both checks, and no rule picked it".into()))
+                                        format!("call {}: {}", rank + 1, masked(failed.unwrap_or_else(|| "passed both checks, and no rule picked it".into())))
                                     })
                                     .collect();
                                 eye(Eye::Failed { walk: id.to_string(), error: format!("none of the scored browser calls answered the goal: {}", why.join("; ")) });
@@ -8447,6 +8464,29 @@ mod tests {
         let mut again = walked("GET", "https://widget.example/element/v1?q=ingress&callback=api123", r#"api123({"error":{"code":429,"message":"unusual traffic"}});"#, false);
         again.resource_type = Some("Script".into());
         assert!(the_pages_ask_was_refused(&Trace { exchanges: vec![bare, code, again], inputs: vec![] }, "https://docs.example/search/?q=ingress", "docs.example").is_some());
+    }
+
+    /// The walk that exposed it: a news front page, read for "up to 5 of the main items it shows … with the title of
+    /// each and its link where it has one". The page's document lists its headlines; one of its boxes fills itself
+    /// from a call for one article's teaser (`components/bundle?content=article:…`), one record with a title and an
+    /// image. With the link optional, that call answered the goal, and every caller would have been handed one
+    /// headline as the front page. A call holding one record answers one item on a page that lists many: it is not the
+    /// list the goal asks for. Where the page itself lists nothing, one record may be all there is, and it stands.
+    #[test]
+    fn a_call_holding_one_record_does_not_answer_a_page_that_lists_many() {
+        let goal = "On news.example, read the main content of news.example's front page: list up to 5 of the main items it shows (headlines, products, listings, posts or sections), with the title of each and its link where it has one.";
+        let page = "https://www.news.example/";
+        let heads: String = (1..=8).map(|i| format!(r#"<article><a href="/nyheter/a/{i}/story-{i}">Headline number {i} about the day</a></article>"#)).collect();
+        let doc = walked("GET", page, &format!("<html><head><title>News</title></head><body><main>{heads}</main></body></html>"), true);
+        let teaser = walked("GET", "https://www.news.example/front-page-api/components/bundle?content=article:wdPMLL&src=jm-a&subtype=auto",
+            r#"[{"type":"teaser","title":{"value":"Det gick som tåget\n– nu deppar vi igen"},"promotionImage":{"urls":[{"url":"https://img.news.example/v2/images/1373?w=40"}]},"authors":[{"title":"A Reporter"}]}]"#, false);
+        let trace = Trace { exchanges: vec![doc.clone(), teaser.clone()], inputs: vec![] };
+        let why = fails_goal(&teaser, goal, page, &[], "", &trace);
+        assert!(why.as_deref().is_some_and(|w| w.contains("one record")), "{why:?}");
+        // Without a page that lists anything, the one record is judged as before.
+        let bare = walked("GET", page, "<html><body><main><p>One thing today</p></main></body></html>", true);
+        let trace = Trace { exchanges: vec![bare, teaser.clone()], inputs: vec![] };
+        assert!(!fails_goal(&teaser, goal, page, &[], "", &trace).as_deref().is_some_and(|w| w.contains("one record")));
     }
 
     /// The walk that exposed it: a stays search whose page tells an advertising service, on another site, that the
@@ -13518,7 +13558,10 @@ $(document).ready(function() {
         let [Eye::Started { .. }, Eye::Failed { error, .. }] = events.as_slice() else {
             panic!("an unkept flow cannot share its scored candidate paths");
         };
-        assert_eq!(error, "none of the scored browser calls answered the goal");
+        // It says why each was passed over, by rank and in the check's own words, and never the call's address or a
+        // word the page was asked for.
+        assert!(error.starts_with("none of the scored browser calls answered the goal: call 1: "), "{error}");
+        assert!(!error.contains("private-candidate-path") && !error.contains(site) && !error.contains("lamps"), "{error}");
     }
 
     #[test]
