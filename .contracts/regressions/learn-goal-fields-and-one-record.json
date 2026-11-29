@@ -1,0 +1,21 @@
+{
+  "claim": "A learn keeps a list goal's real answer: a field asked for only where the page shows one is optional, one record never answers a page that lists many, and the no-answer log names no call's address",
+  "test": [
+    "sh",
+    ".contracts/verify_learn_goal_fields.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/learn.rs",
+    "unbrowse-node/crates/learn/src/goal.rs",
+    ".contracts/verify_learn_goal_fields.sh"
+  ],
+  "verifier_inputs": [
+    ".contracts/verify_learn_goal_fields.sh"
+  ],
+  "qualified": {
+    "at": "2026-11-29T03:38:43.572499+00:00",
+    "by": "control",
+    "control": "sed -i '' 's/h.records == 1 \\&\\& page_lists_many/false \\&\\& page_lists_many/' unbrowse-node/app/src/learn.rs",
+    "exit": 101
+  }
+}
