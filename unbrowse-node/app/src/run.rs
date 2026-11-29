@@ -1640,8 +1640,9 @@ pub fn failure_variant(e: &unbrowse_learn::ReplayError, steps: usize) -> String 
 /// out of an answer would change what it says.
 const JAR_SECRET_LEN: usize = 12;
 
-/// The values the jar of `graph`'s site holds that a call may send as a session, each with the name the reply shows
-/// in its place (`jar:<name>`).
+/// The values the jar of `graph`'s site holds that a call may send as a session, each with what the reply says in its
+/// place: the vault's reference to it (`vault:session:<site>:<handle>`, `credential.reference`), which the vault fills
+/// toward that site alone when an agent passes it back.
 fn jar_secrets(graph: &unbrowse_learn::Graph) -> Vec<(String, String)> {
     let Some(host) = unbrowse_learn::client::jar_name(graph) else { return Vec::new() };
     let public_site = unbrowse_learn::identity::is_public_name(&host).then(|| unbrowse_learn::identity::site_of(&host));
@@ -1651,7 +1652,10 @@ fn jar_secrets(graph: &unbrowse_learn::Graph) -> Vec<(String, String)> {
         // a plain address on the site itself (`own_address`).
         value.chars().count() >= JAR_SECRET_LEN
             && public_site.as_deref().is_none_or(|site| value.as_str() != host.as_str() && value.as_str() != site && !own_address(value, site))
-    }).map(|(name, v)| (v, format!("jar:{name}"))).collect()
+    }).map(|(_, v)| {
+        let said = crate::vault::session_reference(&host, &v);
+        (v, said)
+    }).collect()
 }
 
 /// Whether a jar value is a plain address on `site` (a page's own URL the site kept): public, as every link the site
@@ -2558,8 +2562,9 @@ mod tests {
         let data = serde_json::json!({"url":url,"echo":secret,"other":lookalike});
         let said = scrub.json(data);
         assert_eq!(said["url"], url);
-        assert_eq!(said["echo"], "jar:sid");
-        assert_eq!(said["other"], "jar:lookalike");
+        assert_eq!(said["echo"], crate::vault::session_reference(host, secret).as_str(), "the jar's value, said as the vault's reference to it");
+        assert!(said["echo"].as_str().is_some_and(|r| crate::vault::SessionRef::parse(r).is_some_and(|r| r.site == domain)), "{said}");
+        assert_eq!(said["other"], crate::vault::session_reference(host, lookalike).as_str());
     }
 
     /// A jar value that is a plain address on the route's own site (a page's own URL the site kept, digicert.com's
@@ -2586,8 +2591,8 @@ mod tests {
         let said = scrub.json(serde_json::json!({"link": link, "apex": "https://certs-example.com/blog", "back": tokened, "elsewhere": "https://tracker-example.net/x"}));
         assert_eq!(said["link"], link, "the site's own address is not a secret");
         assert_eq!(said["apex"], "https://certs-example.com/blog");
-        assert_eq!(said["back"], "jar:back", "an address carrying a query may carry a session");
-        assert_eq!(said["elsewhere"], "jar:elsewherex", "another site's address stays masked");
+        assert_eq!(said["back"], crate::vault::session_reference(host, &tokened).as_str(), "an address carrying a query may carry a session");
+        assert_eq!(said["elsewhere"], format!("{}x", crate::vault::session_reference(host, "https://tracker-example.net/")), "another site's address stays held");
     }
 
     /// A value's size is the bytes `serde_json` writes for it, counted without writing them anywhere.

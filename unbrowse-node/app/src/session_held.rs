@@ -46,8 +46,27 @@ pub(crate) const SHORTEST: usize = 4;
 /// A session value at least this long is masked wherever it stands, inside a longer word too; a shorter one only where
 /// it stands whole.
 pub(crate) const ANYWHERE: usize = unbrowse_learn::trace::WRITTEN_ANYWHERE;
-/// What an agent reads where a session value stood.
+/// What a value held back read as before `credential.reference`: tests of what is held, and where, read each
+/// reference as this ([`as_placeholders`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const SAID: &str = "{session}";
+
+/// The site that issued each value the node holds, where it is known: a jar's host, a route's site, the host of the
+/// walk's request that carried it. A value is said as the vault's reference to it, which names that site and is
+/// filled toward it alone (`vault::session_reference`, `credential.reference`).
+static SITES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Keeps that `value` was issued by `site` (a host), the first site said for it standing.
+fn sited(value: &str, site: &str) {
+    if !value.is_empty() && !site.is_empty() {
+        SITES.locked().entry(value.to_string()).or_insert_with(|| site.to_string());
+    }
+}
+
+/// The site that issued `value`, or empty when the node can't name one.
+fn site_of_value(value: &str) -> String {
+    SITES.locked().get(value).cloned().unwrap_or_default()
+}
 
 /// The most values [`note_trace`] keeps; the oldest go first.
 const NOTED_MOST: usize = 4096;
@@ -297,8 +316,8 @@ impl Held {
 
     /// Where a value still held stands in `text`, by one finder of each layer (`pick`), where `counts` lets it: the
     /// longest at each place, then left to right without overlap, as one finder of every form would read it.
-    fn stands<'a>(&'a self, text: &str, pick: impl Fn(&'a Layer) -> Option<&'a Finder>, counts: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize)> {
-        let mut hits: Vec<(usize, usize)> = Vec::new();
+    fn stands<'a>(&'a self, text: &str, pick: impl Fn(&'a Layer) -> Option<&'a Finder>, counts: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize, &'a str)> {
+        let mut hits: Vec<(usize, usize, &'a str)> = Vec::new();
         for (layer, still) in &self.layers {
             // Nothing is listed for a text that holds none: an answer of a page's state is tens of thousands of texts.
             let Some(finder) = pick(layer).filter(|f| f.ac.is_match(text)) else { continue };
@@ -310,13 +329,13 @@ impl Held {
                         let of = finder.of[m.pattern().as_usize()] as usize;
                         still.as_ref().is_none_or(|still| still[of]) && !self.spared.contains(&layer.values[of])
                     })
-                    .map(|m| (m.start(), m.end()))
-                    .filter(|(s, e)| counts(*s, *e)),
+                    .map(|m| (m.start(), m.end(), layer.values[finder.of[m.pattern().as_usize()] as usize].as_str()))
+                    .filter(|(s, e, _)| counts(*s, *e)),
             );
         }
         hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         let mut last = 0;
-        hits.retain(|(s, e)| {
+        hits.retain(|(s, e, _)| {
             let stands = *s >= last;
             if stands {
                 last = *e;
@@ -326,13 +345,15 @@ impl Held {
         hits
     }
 
-    /// `text` with each of `hits` (in order, apart) said as [`SAID`].
-    fn said(text: &str, hits: &[(usize, usize)]) -> String {
+    /// `text` with each of `hits` (in order, apart) said as the vault's reference to the value found there
+    /// (`credential.reference`): one reference per value, naming the site that issued it, which the vault fills toward
+    /// that site alone when an agent passes it back. Never a bare placeholder, which loses which value stood there.
+    fn said(text: &str, hits: &[(usize, usize, &str)]) -> String {
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
-        for (s, e) in hits {
+        for (s, e, value) in hits {
             out.push_str(&text[last..*s]);
-            out.push_str(SAID);
+            out.push_str(&crate::vault::session_reference(&site_of_value(value), value));
             last = *e;
         }
         out.push_str(&text[last..]);
@@ -346,11 +367,32 @@ impl Held {
         let anywhere = self.stands(text, |l| l.anywhere.as_ref(), |_, _| true);
         let out = if anywhere.is_empty() { std::borrow::Cow::Borrowed(text) } else { std::borrow::Cow::Owned(Held::said(text, &anywhere)) };
         let alnum_at = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-        let whole = self.stands(&out, |l| l.whole.as_ref(), |s, e| !alnum_at(out[..s].chars().next_back()) && !alnum_at(out[e..].chars().next()));
+        // A reference said for a value above is the vault's, never a value: what it holds is not looked for again.
+        let whole = self.stands(&out, |l| l.whole.as_ref(), |s, e| !alnum_at(out[..s].chars().next_back()) && !alnum_at(out[e..].chars().next()) && !in_a_reference(&out, s));
         if whole.is_empty() {
             return out.into_owned();
         }
         Held::said(&out, &whole)
+    }
+
+    /// [`Held::text`], each reference it says read back as [`SAID`]: what tests of what is held, and where, compare.
+    #[cfg(test)]
+    pub(crate) fn text_as_placeholder(&self, text: &str) -> String {
+        as_placeholders(&self.text(text))
+    }
+
+    /// [`Held::value`], each reference read back as [`SAID`].
+    #[cfg(test)]
+    pub(crate) fn value_as_placeholder(&self, v: Value) -> Value {
+        fn all(v: Value) -> Value {
+            match v {
+                Value::String(s) => Value::String(as_placeholders(&s)),
+                Value::Array(i) => Value::Array(i.into_iter().map(all).collect()),
+                Value::Object(m) => Value::Object(m.into_iter().map(|(k, i)| (as_placeholders(&k), all(i))).collect()),
+                o => o,
+            }
+        }
+        all(self.value(v))
     }
 
     /// `v` with every string in it, keys too, said through [`Held::text`].
@@ -365,6 +407,37 @@ impl Held {
             other => other,
         }
     }
+}
+
+/// `text` with each vault reference in it said as [`SAID`].
+#[cfg(test)]
+pub(crate) fn as_placeholders(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(crate::vault::SESSION_PREFIX) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let len = tail.find(|c: char| c.is_whitespace() || "\"'<>&?#/,;)]}".contains(c)).unwrap_or(tail.len());
+        let mut cut = len;
+        while cut > crate::vault::SESSION_PREFIX.len() && crate::vault::SessionRef::parse(&tail[..cut]).is_none() {
+            cut -= 1;
+        }
+        if crate::vault::SessionRef::parse(&tail[..cut]).is_some() {
+            out.push_str(SAID);
+            rest = &tail[cut..];
+        } else {
+            out.push_str(crate::vault::SESSION_PREFIX);
+            rest = &tail[crate::vault::SESSION_PREFIX.len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether byte `at` of `text` falls inside a vault reference said there.
+fn in_a_reference(text: &str, at: usize) -> bool {
+    let start = text[..at].rfind(crate::vault::SESSION_PREFIX);
+    start.is_some_and(|s| crate::vault::SessionRef::parse(text[s..].split(|c: char| c.is_whitespace() || "\"'<>&?#/".contains(c)).next().unwrap_or("")).is_some_and(|r| at < s + r.name().len()))
 }
 
 /// The session values the node holds now ([`Held`]). Fails closed: a running browser whose cookies can't be read
@@ -411,6 +484,7 @@ fn jar_values() -> Result<Vec<String>, String> {
         let Some(kind) = kind else { continue };
         let v: Option<Value> = unbrowse_files::JAR.read_at(&path).map_err(|e| unread(&format!("the jar {name}"), e.message(&path)))?;
         let Some(v) = v else { continue };
+        let host = name.strip_suffix(kind).unwrap_or_default().to_string();
         let found = match kind {
             ".json" => texts(Some(&v)),
             ".json.only" => v.as_object().and_then(|m| m.values().map(|o| o.get("value").and_then(Value::as_str).map(String::from)).collect()),
@@ -427,7 +501,11 @@ fn jar_values() -> Result<Vec<String>, String> {
                 _ => None,
             },
         };
-        out.extend(found.unwrap_or_default());
+        let found = found.unwrap_or_default();
+        for v in &found {
+            sited(v, &host);
+        }
+        out.extend(found);
     }
     Ok(out)
 }
@@ -439,9 +517,15 @@ fn route_values() -> Vec<String> {
     use unbrowse_learn::Class;
     crate::store::load_routes()
         .into_iter()
-        .flat_map(|r| r.graph.steps.into_iter().flat_map(|s| s.fields))
-        .filter_map(|f| match (&f.loc, f.class) {
-            (loc, Class::Constant { value, .. } | Class::Unconfirmed { value }) if matches!(loc, Loc::Cookie(_)) || crate::recipe::credential_field(loc) => Some(value),
+        .flat_map(|r| {
+            let site = r.site.clone();
+            r.graph.steps.into_iter().flat_map(|s| s.fields).map(move |f| (site.clone(), f))
+        })
+        .filter_map(|(site, f)| match (&f.loc, f.class) {
+            (loc, Class::Constant { value, .. } | Class::Unconfirmed { value }) if matches!(loc, Loc::Cookie(_)) || crate::recipe::credential_field(loc) => {
+                sited(&value, &site);
+                Some(value)
+            }
             _ => None,
         })
         .collect()
@@ -457,6 +541,7 @@ fn route_values() -> Vec<String> {
 pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
     let mut own: Vec<String> = Vec::new();
     for ex in &trace.exchanges {
+        let from = own.len();
         own.extend(ex.cookies().into_iter().map(|(_, v)| v.trim().to_string()));
         for (k, v) in &ex.response_headers {
             if k.eq_ignore_ascii_case("set-cookie") {
@@ -471,6 +556,9 @@ pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
             } else if !k.eq_ignore_ascii_case("cookie") && crate::recipe::session_shaped(k, v) {
                 own.push(v.trim().to_string());
             }
+        }
+        for v in &own[from..] {
+            sited(v, ex.url.host_str().unwrap_or_default());
         }
     }
     // A piece of an address's path names a place on the site, the same for everyone the page sends there (a part's
@@ -492,6 +580,12 @@ pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
         .into_iter()
         .filter(|v| !own.contains(v) && !in_a_path(v) && unguessable(v) && !in_a_script(v) && !listed(v))
         .collect();
+    // A value the walk was handed and sent back is the site's that it was sent to.
+    for v in &back {
+        if let Some(ex) = trace.exchanges.iter().find(|ex| ex.url.as_str().contains(v.as_str()) || ex.request_body.as_deref().is_some_and(|b| b.contains(v.as_str())) || ex.request_headers.iter().any(|(_, h)| h.contains(v.as_str()))) {
+            sited(v, ex.url.host_str().unwrap_or_default());
+        }
+    }
     note(own);
     note(back);
 }
@@ -666,6 +760,28 @@ pub(crate) fn callers_words(args: &Value) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// `credential.reference`: what the mask holds back is said as the vault's reference to it, naming the site that
+    /// issued it, never as a bare `{session}`, which lost which value stood there and broke the answer where a site's
+    /// own value was held by mistake. Two values are two references; the same value twice is one. Passed back toward
+    /// its own site the reference is the value again, and toward any other it is refused.
+    #[test]
+    fn a_held_value_is_said_as_a_vault_reference_the_vault_fills_back() {
+        let (sid, other) = ("Zq9xSessionToken77Kp", "Wq8yOtherToken55Lm3");
+        sited(sid, "www.shop-held.example");
+        let held = Held::of([sid.to_string(), other.to_string()]).unwrap();
+        let said = held.text(&format!("https://www.shop-held.example/a?s={sid}&t={other}&again={sid}"));
+        assert!(!said.contains(sid) && !said.contains(other) && !said.contains("{session}"), "{said}");
+        let refs: Vec<&str> = said.split(['=', '&']).filter(|p| p.starts_with(crate::vault::SESSION_PREFIX)).collect();
+        assert_eq!(refs.len(), 3, "{said}");
+        assert_eq!(refs[0], refs[2], "the same value, one reference: {said}");
+        assert_ne!(refs[0], refs[1], "two values, two references: {said}");
+        assert!(refs[0].starts_with("vault:session:shop-held.example:"), "named by the site that issued it: {said}");
+        let link = format!("https://www.shop-held.example/a?s={}", refs[0]);
+        assert_eq!(crate::vault::fill_session_refs(&link, &link).unwrap(), format!("https://www.shop-held.example/a?s={sid}"));
+        assert!(crate::vault::fill_session_refs(&format!("https://elsewhere.example/?s={}", refs[0]), "https://elsewhere.example/").is_err());
+        assert_eq!(as_placeholders(&said), "https://www.shop-held.example/a?s={session}&t={session}&again={session}");
+    }
+
     /// A value no one could have written is long, has letters, and is random by its length and its characters: what a
     /// site mints for one visitor. A number however it is grouped, a path or an address, a version, a word or words,
     /// and anything short are what pages say and people type.
@@ -728,12 +844,12 @@ mod tests {
     fn a_short_values_piece_of_base64_never_masks_another_sites_ids() {
         let held = Held::of(["5088".to_string(), "Zq9xSessionToken77".to_string()]).unwrap();
         let photo = "https://a0.muscache.com/im/pictures/hosting/Hosting-U3RheVN1cHBseUxpc3Rpbmc6MTI3NjUwODg4OTIzOTUwNzU3OQ%3D%3D/original/04d86abe.jpeg";
-        assert_eq!(held.text(photo), photo);
-        assert_eq!(held.text("code 5088 here"), "code {session} here", "the short value is still masked whole");
-        assert_eq!(held.text(r#"{"pin":"NTA4OA=="}"#), r#"{"pin":"{session}"}"#, "and so is its base64, where it stands whole");
+        assert_eq!(held.text_as_placeholder(photo), photo);
+        assert_eq!(held.text_as_placeholder("code 5088 here"), "code {session} here", "the short value is still masked whole");
+        assert_eq!(held.text_as_placeholder(r#"{"pin":"NTA4OA=="}"#), r#"{"pin":"{session}"}"#, "and so is its base64, where it stands whole");
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode("xx Zq9xSessionToken77 yy");
-        assert!(held.text(&b64).contains("{session}"), "a long value inside base64 is still masked: {b64}");
+        assert!(held.text_as_placeholder(&b64).contains("{session}"), "a long value inside base64 is still masked: {b64}");
     }
 
     /// A cookie that holds nothing a visitor was issued is left alone however it is written: an empty record
@@ -744,10 +860,10 @@ mod tests {
     fn a_cookie_that_holds_a_page_a_domain_or_nothing_is_left_in_its_answers() {
         let held = Held::of(["%7B%7D", "/pricing", "/singapore", ".allrecipes.com", "/aB3xZ9kQ", "Zq9xSessionToken77"].map(String::from)).unwrap();
         for said in ["/graphql?variables=%7B%7D&extensions=%7B%7D", "/pricing", "/singapore/{path[1]}", "www.allrecipes.com"] {
-            assert_eq!(held.text(said), said);
+            assert_eq!(held.text_as_placeholder(said), said);
         }
-        assert_eq!(held.text("/aB3xZ9kQ"), "{session}", "a path that reads as a token is still masked");
-        assert_eq!(held.text("t=Zq9xSessionToken77"), "t={session}");
+        assert_eq!(held.text_as_placeholder("/aB3xZ9kQ"), "{session}", "a path that reads as a token is still masked");
+        assert_eq!(held.text_as_placeholder("t=Zq9xSessionToken77"), "t={session}");
     }
 
     /// The words a call asked with are its goal, its address and the pieces of it, its inputs, a batch's pages, a query,
@@ -776,11 +892,11 @@ mod tests {
     fn a_sites_setting_is_left_in_its_answers() {
         let held = Held::of(["en-us", "none", "en_US", "dark", "plno0t", "qZxWvK", "Authenticated"].map(String::from)).unwrap();
         assert_eq!(
-            held.text("/hc/en-us/articles, status none, locale en_US, theme dark"),
+            held.text_as_placeholder("/hc/en-us/articles, status none, locale en_US, theme dark"),
             "/hc/en-us/articles, status none, locale en_US, theme dark"
         );
-        assert_eq!(held.text("id plno0t, k qZxWvK"), "id {session}, k {session}", "a short token is still masked");
-        assert_eq!(held.text("state Authenticated"), "state {session}", "a word as long as a token is still masked");
+        assert_eq!(held.text_as_placeholder("id plno0t, k qZxWvK"), "id {session}, k {session}", "a short token is still masked");
+        assert_eq!(held.text_as_placeholder("state Authenticated"), "state {session}", "a word as long as a token is still masked");
         assert!(a_setting("en-us") && a_setting("NONE") && !a_setting("v14iv") && !a_setting("en--") && !a_setting("aBcD"));
     }
 
@@ -802,25 +918,25 @@ mod tests {
         let held = Held::of(public.iter().chain(&tokens).map(|v| v.to_string())).unwrap();
         for v in public {
             let said = format!(r#"{{"site":"{v}","default_version":"{v}"}}"#);
-            assert_eq!(held.text(&said), said, "{v} is the site's, not the session's");
+            assert_eq!(held.text_as_placeholder(&said), said, "{v} is the site's, not the session's");
         }
         for t in tokens {
-            assert_eq!(held.text(&format!("x {t} y")), "x {session} y", "{t} is still the session's");
+            assert_eq!(held.text_as_placeholder(&format!("x {t} y")), "x {session} y", "{t} is still the session's");
         }
     }
 
     #[test]
     fn a_session_value_is_said_as_the_session_however_it_is_written() {
         let held = Held::of(["Zq9xSessionToken77".to_string(), "k9ZpQ".to_string(), "true".to_string(), "en".to_string()]).unwrap();
-        assert_eq!(held.text("sid=Zq9xSessionToken77; x"), "sid={session}; x");
-        assert_eq!(held.text("abcZq9xSessionToken77def"), "abc{session}def", "a long one inside a longer word too");
-        assert_eq!(held.text("t=Zq9xSessionToken77%3D"), "t={session}%3D");
+        assert_eq!(held.text_as_placeholder("sid=Zq9xSessionToken77; x"), "sid={session}; x");
+        assert_eq!(held.text_as_placeholder("abcZq9xSessionToken77def"), "abc{session}def", "a long one inside a longer word too");
+        assert_eq!(held.text_as_placeholder("t=Zq9xSessionToken77%3D"), "t={session}%3D");
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode("Zq9xSessionToken77");
-        assert_eq!(held.text(&format!("blob {b64} end")), "blob {session} end", "as base64");
-        assert_eq!(held.text("sid k9ZpQ, k9ZpQx"), "sid {session}, k9ZpQx", "a short one only whole");
-        assert_eq!(held.text("true en"), "true en", "a flag and a two-letter value stay");
-        let v = held.value(serde_json::json!({ "Zq9xSessionToken77": ["k9ZpQ", 1, { "a": "x Zq9xSessionToken77" }] }));
+        assert_eq!(held.text_as_placeholder(&format!("blob {b64} end")), "blob {session} end", "as base64");
+        assert_eq!(held.text_as_placeholder("sid k9ZpQ, k9ZpQx"), "sid {session}, k9ZpQx", "a short one only whole");
+        assert_eq!(held.text_as_placeholder("true en"), "true en", "a flag and a two-letter value stay");
+        let v = held.value_as_placeholder(serde_json::json!({ "Zq9xSessionToken77": ["k9ZpQ", 1, { "a": "x Zq9xSessionToken77" }] }));
         assert_eq!(v, serde_json::json!({ "{session}": ["{session}", 1, { "a": "x {session}" }] }));
     }
 
@@ -860,8 +976,8 @@ mod tests {
         let (held, whole) = (Held::over(layers, &after), Held::of(after.clone()).unwrap());
         for v in [&after[0], &after[41], &after[42]] {
             let said = format!("a {v} b, c{v}d");
-            assert_eq!(held.text(&said), "a {session} b, c{session}d");
-            assert_eq!(held.text(&said), whole.text(&said));
+            assert_eq!(held.text_as_placeholder(&said), "a {session} b, c{session}d");
+            assert_eq!(held.text_as_placeholder(&said), whole.text_as_placeholder(&said));
         }
     }
 
@@ -878,15 +994,15 @@ mod tests {
         assert!(layers.len() == 1 && std::sync::Arc::ptr_eq(&layers[0], &kept[0]), "two of its three values are held: kept");
         let (held, fresh) = (Held::over(layers, &now), Held::of(now.clone()).unwrap());
         for said in [format!("x {long} y"), format!("sid {other}, {other}x"), format!("{inside}{long}")] {
-            assert_eq!(held.text(&said), fresh.text(&said), "{said}");
+            assert_eq!(held.text_as_placeholder(&said), fresh.text_as_placeholder(&said), "{said}");
         }
-        assert_eq!(held.text(&format!("x {long} y")), "x Zq9x{session}Extra y", "the longer value is gone, the one inside it is still held");
+        assert_eq!(held.text_as_placeholder(&format!("x {long} y")), "x Zq9x{session}Extra y", "the longer value is gone, the one inside it is still held");
         // Under half held: the layer is given up and what is still held built again; none held: nothing is masked.
         let one = vec![other.clone()];
         let layers = layered(&kept, &one).unwrap();
         assert!(layers.len() == 1 && layers[0].values == one, "built again from the one value still held");
         let none = Held::over(layered(&kept, &[]).unwrap(), &[]);
-        assert_eq!(none.text(&format!("x {long} {other} y")), format!("x {long} {other} y"));
+        assert_eq!(none.text_as_placeholder(&format!("x {long} {other} y")), format!("x {long} {other} y"));
     }
 
     /// However what the node holds changes (values come, values go, a few at a time or most at once), the layered
@@ -926,7 +1042,7 @@ mod tests {
                     2 => format!("blob {} end {s}", base64::engine::general_purpose::STANDARD.encode(a)),
                     _ => format!(r#"{{"k":"{a}","{s}":"{b}{s}"}}"#),
                 };
-                assert_eq!(layered.text(&said), fresh.text(&said), "round {round}: {said}");
+                assert_eq!(layered.text_as_placeholder(&said), fresh.text_as_placeholder(&said), "round {round}: {said}");
             }
         }
     }
@@ -970,7 +1086,7 @@ mod tests {
         assert_eq!(layers.iter().map(|l| l.values.len()).collect::<Vec<_>>(), [7, 7, 6]);
         let held = Held::over(layers, &values);
         for v in &values {
-            assert_eq!(held.text(&format!("a {v} b")), "a {session} b");
+            assert_eq!(held.text_as_placeholder(&format!("a {v} b")), "a {session} b");
         }
     }
 
@@ -1000,7 +1116,7 @@ mod tests {
         let mask = Held::over(layers.clone(), &more);
         let text: Vec<String> = (0..20_000).map(|i| format!("item {i} of the page's state, with nothing held in it")).collect();
         let t = std::time::Instant::now();
-        let found = text.iter().filter(|s| mask.text(s) != **s).count();
+        let found = text.iter().filter(|s| mask.text_as_placeholder(s) != **s).count();
         let read = t.elapsed();
         println!("MASK_COST values={n} forms_per_value={forms} one_finder_ms={} first_answer_ms={} layers={} after_a_walk_of_40_ms={} layers_after={} read_20000_texts_ms={} found={found}",
             whole.as_millis(), first.as_millis(), kept.len(), walk.as_millis(), layers.len(), read.as_millis());
