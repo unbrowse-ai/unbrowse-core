@@ -1,0 +1,22 @@
+{
+  "claim": "An item's own page, opened from a list, learns a route another item can be asked of, browserless",
+  "test": [
+    "sh",
+    ".contracts/verify_item_page_routes.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/learn.rs",
+    "unbrowse-node/crates/learn/src/replay.rs",
+    "unbrowse-node/crates/learn/src/graph.rs",
+    ".contracts/verify_item_page_routes.sh"
+  ],
+  "verifier_inputs": [
+    ".contracts/verify_item_page_routes.sh"
+  ],
+  "qualified": {
+    "at": "2026-11-29T05:22:10.139359+00:00",
+    "by": "control",
+    "control": "sed -i '' 's/    said.extend(listed_among_siblings(\\&u, \\&segs, trace));//' unbrowse-node/app/src/learn.rs",
+    "exit": 101
+  }
+}
