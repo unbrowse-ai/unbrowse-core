@@ -613,6 +613,38 @@ class NativeBenchTests(unittest.TestCase):
             srv.shutdown()
         self.assertTrue(seen and seen[0][0].startswith("/v1/routes") and seen[0][1] == "Bearer tok", seen)
 
+    def test_a_nonsense_twin_is_held_to_what_the_site_itself_shows_for_the_word(self) -> None:
+        twin = {"id": "top1k:shop.example#none", "after": "top1k:shop.example", "kind": "search", "phase": "warm",
+                "value": "zzqxvkwj", "url": "https://shop.example/s?q=zzqxvkwj", "task": "search for zzqxvkwj", "check": "none:zzqxvkwj"}
+        served = {"outcome": "confidently_wrong", "needed_hands": False, "phase": "warm",
+                  "answer": {"status": "answered", "items": ["Pricing - /plans", "KV - /kv"]}}
+        asked, judged = [], []
+
+        def site_says(items):
+            def read(task):
+                asked.append(task)
+                return {"outcome": "right", "answer": {"status": "answered" if items else "failed", "items": items}}
+            return read
+
+        def judge(task, res):
+            judged.append(task["check"])
+            return {"meets_check": True, "finished": True, "accurate": True, "why": "the same records the site shows"}
+
+        out = bench_contracts.held_to_the_site(twin, dict(served), site_read=site_says(["Pricing - /plans", "KV - /kv"]), judge=judge)
+        self.assertEqual(out["outcome"], "right", out)
+        self.assertEqual(out["site_said"], ["Pricing - /plans", "KV - /kv"])
+        self.assertNotIn("after", asked[0], "the site is asked as a cold read, with its browser")
+        self.assertIn("Pricing - /plans", judged[0], "judged against the site's own records")
+
+        asked.clear(); judged.clear()
+        out = bench_contracts.held_to_the_site(twin, dict(served), site_read=site_says([]), judge=judge)
+        self.assertEqual(out["outcome"], "confidently_wrong", "records where the site itself shows none are the route's own")
+        self.assertEqual(judged, [], "nothing to judge against: the first verdict stands")
+
+        honest = {"outcome": "right", "answer": {"status": "answered", "items": []}}
+        self.assertIs(bench_contracts.held_to_the_site(twin, honest, site_read=site_says(["x"]), judge=judge), honest)
+        self.assertEqual(len(asked), 1, "a twin that served nothing asks the site nothing")
+
     def test_a_bot_wall_the_solver_never_saw_is_the_engines_failure(self) -> None:
         task = {"id": "top1k:w.example"}
         wall = {"outcome": "set_aside", "browsed": True, "judge": {"wall_kind": "bot"}, "trace": [],
