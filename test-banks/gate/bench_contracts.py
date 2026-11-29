@@ -68,6 +68,8 @@ _NEXT_PORT: dict[int, int] = {}
 # The contract that holds every pass: a site whose cold and warm both passed joins `pass-floor.json` and never leaves it.
 RATCHET = "top1k-pass-ratchet"
 FLOOR_FILE = "pass-floor.json"
+PROVIDER_BLOCKED = "PROVIDER_BLOCKED"
+PROVIDER_BLOCKED_EXIT = 4
 
 # The gate kinds a captcha solver answers: a bot check. A sign-in, paywall or geo wall is not the solver's.
 SOLVER_WALL_KINDS = frozenset({"bot", "captcha"})
@@ -1113,6 +1115,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
     ephemeral_node: dict | None = None
     eph_file = _ephemeral_node_file(bench_dir, slug)
     cleanup_after = False
+    watch = None
     try:
         if pooled_mcp:
             mcp_path = pooled_mcp
@@ -1141,7 +1144,6 @@ def cmd_exec(args: argparse.Namespace) -> int:
             mcp_path = ephemeral_node["mcp_path"]
             pid_file = ephemeral_node["node_pid_file"]
 
-        watch = None
         if pid_file and Path(pid_file).is_file():
             try:
                 watch = run_gate.NodeWatch(
@@ -1175,13 +1177,15 @@ def cmd_exec(args: argparse.Namespace) -> int:
 
             def judge(judged_task: dict, judged_res: dict) -> dict | None:
                 cold = run_gate.load_results(rg_args.out).get(task["after"])
-                lines, _, _ = run_gate.run_model([rg_args.claude] + run_gate.judge_argv(rg_args, judged_task, judged_res, cold), 300)
-                return run_gate.read_verdict(lines)[0]
+                verdict, _ = run_gate.judge_one(rg_args, judged_task, judged_res, cold)
+                if str(judged_res.get("fail_reason") or "").startswith("credential:"):
+                    judged_res["outcome"] = "infra"
+                    run_gate.write_result(judged_res, out_jsonl)
+                    run_gate.stop_on_credential_refusal(judged_res)
+                return verdict
 
             res = held_to_the_site(task, res, site_read, judge)
             run_gate.write_result(res, out_jsonl)
-        if watch:
-            watch.done.set()
         inputs = _judge_inputs(bench_dir, cfg, slug, task, res)
         if not is_warm and not is_authed and res.get("outcome") == "right" and not run_gate.saved_routes(res):
             inputs["node_routes"] = routes_on_node(mcp_path, site_of_task(task["id"]), wait_s=45.0 if closed_with_its_goal(res) else 0.0)
@@ -1195,7 +1199,13 @@ def cmd_exec(args: argparse.Namespace) -> int:
             # Cold failed -> dependent warm will be blocked, so free the scratch node immediately.
             cleanup_after = True
         return 0 if passed else 1
+    except run_gate.CredentialRefused as refusal:
+        cleanup_after = True
+        print(refusal, file=sys.stderr, flush=True)
+        return PROVIDER_BLOCKED_EXIT
     finally:
+        if watch:
+            watch.done.set()
         if cleanup_after and ephemeral_node is not None:
             stop_scratch_node(ephemeral_node)
             if eph_file.exists():
@@ -1237,7 +1247,7 @@ def _run_contract_subprocess(bench_dir: Path, name: str, defn: dict, env: dict[s
         text=True,
         errors="replace",
     )
-    status = "PASS" if proc.returncode == 0 else "FAIL"
+    status = {0: "PASS", PROVIDER_BLOCKED_EXIT: PROVIDER_BLOCKED}.get(proc.returncode, "FAIL")
     log_text = header + proc.stdout + f"{status} {name} exit {proc.returncode}\n"
     _write_contract_log(bench_dir, name, log_text)
     return status, started
@@ -1316,10 +1326,22 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 0
     results_lock = threading.Lock()
     stop_event = threading.Event()
+    provider_blocked = threading.Event()
     breakouts: list[dict] = []
     stop_on_fail = int(getattr(args, "stop_on_fail", 0) or 0)
     stop_on_wall = bool(getattr(args, "stop_on_wall", False))
     fake_mode = bool(os.environ.get("BENCH_FAKE_RUNNER"))
+
+    def run_if_active(name, env):
+        if stop_event.is_set() or (bench_dir / "STOP").exists():
+            return None
+        status, started = _run_contract_subprocess(bench_dir, name, defs[name], env)
+        if status == PROVIDER_BLOCKED:
+            provider_blocked.set()
+            stop_event.set()
+            print(f"{PROVIDER_BLOCKED} {name}: model quota or credential refused the ask", flush=True)
+            return None
+        return status, started
 
     def _is_breakout_failure(name: str, status: str) -> dict | None:
         if status == "PASS":
@@ -1380,9 +1402,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 
             # Cold wave: sequential on the batch's scratch node, each site's chains in turn.
             for site, cold_name, twins in [(site, c, t) for site, chains in batch for c, t in chains]:
-                if stop_event.is_set() or (bench_dir / "STOP").exists():
+                result = run_if_active(cold_name, env)
+                if result is None:
                     break
-                status, started = _run_contract_subprocess(bench_dir, cold_name, defs[cold_name], env)
+                status, started = result
                 batch_statuses[cold_name] = status
                 updates[cold_name] = {
                     "status": status,
@@ -1418,10 +1441,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                     for _, wname in ready_warms:
                         if stop_event.is_set() or (bench_dir / "STOP").exists():
                             break
-                        futs[wex.submit(_run_contract_subprocess, bench_dir, wname, defs[wname], env)] = wname
+                        futs[wex.submit(run_if_active, wname, env)] = wname
                     for fut in cf.as_completed(futs):
                         wname = futs[fut]
-                        status, started = fut.result()
+                        result = fut.result()
+                        if result is None:
+                            continue
+                        status, started = result
                         batch_statuses[wname] = status
                         updates[wname] = {
                             "status": status,
@@ -1465,6 +1491,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                                                        "definition": definition_digest(defs[RATCHET], RATCHET)}})
         print(f"{status} {RATCHET}", flush=True)
     cmd_score(types.SimpleNamespace(bench_dir=str(bench_dir)))
+    if provider_blocked.is_set():
+        return PROVIDER_BLOCKED_EXIT
     if stop_on_fail > 0 and len(breakouts) >= stop_on_fail:
         breakout_path = bench_dir / "breakout.json"
         payload = {"reason": "engine_failure", "threshold": stop_on_fail, "failures": breakouts}
@@ -1614,6 +1642,10 @@ def cmd_recheck(args: argparse.Namespace) -> int:
             for site in sites:
                 for name in pairs[site][1]:
                     status, started = _run_contract_subprocess(bench_dir, name, defs[name], env)
+                    if status == PROVIDER_BLOCKED:
+                        _save_check_results(bench_dir, updates)
+                        print(f"{PROVIDER_BLOCKED} {name}: model quota or credential refused the ask", flush=True)
+                        return PROVIDER_BLOCKED_EXIT
                     updates[name] = {"status": status, "started": started, "checked": _utc_now(),
                                      "definition": definition_digest(defs[name], name)}
                     print(f"RECHECK {status} {name}", flush=True)

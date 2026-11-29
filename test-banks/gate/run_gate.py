@@ -189,6 +189,7 @@ LOADS_TOOLS = {"ToolSearch"}
 # where the client gave no answer at all).
 CREDENTIAL_REFUSAL = re.compile(
     r"(?i)(usage|weekly|monthly) limit (?:reached|hit|exceeded)"
+    r"|hit your org(?:anization)?['’]s monthly spend limit"
     r"|credit balance is too low|insufficient[_ ]quota|exceeded your current quota|insufficient balance"
     r"|out of credits|insufficient credits?|add credits to keep going|top up at"
     r"|invalid (?:api key|x-api-key)|incorrect api key"
@@ -205,6 +206,12 @@ RETRY_CAP_S = 300.0
 # Set when the credential refuses an ask: the wave in flight stops starting tasks, so one dead window costs one ask, not
 # every task behind it. A run that resumes retries each of them (infra).
 CREDENTIAL_STOP = threading.Event()
+
+
+class CredentialRefused(SystemExit):
+    """A local run stopped because its model provider refused the credential."""
+
+
 # What the node said answered an ask: a route it called (`called`), or the page learned, walked or handed over.
 HOW = re.compile(r'"how"\s*:\s*"([a-z_]+)"')
 BROWSER_USED = re.compile(r'"browser"\s*:\s*true')
@@ -375,8 +382,8 @@ def run_claude(cmd, timeout):
 def rate_limit_words(lines, err):
     """What the provider said when it asked to be asked again later, or "" when it did not.
 
-    A rate limit is the one refusal a wait fixes: a per-minute window, a burst of 12 parallel asks, an `overloaded`. A
-    spent usage window (`usage limit reached`) matches nothing here and is not waited for — no wait brings it back.
+    A retry can resolve a per-minute limit, a burst of parallel asks, or temporary overload. A provider can also
+    return HTTP 429 for an exhausted quota, so callers check the provider's message before backing off.
     """
     text = "\n".join((lines or [])[-20:]) + "\n" + (err or "")
     found = RATE_LIMIT.search(text)
@@ -415,6 +422,9 @@ def run_model(cmd, timeout, say=print):
         lines, err, timed_out = run_claude(cmd, timeout)
         words = "" if timed_out else rate_limit_words(lines, err)
         if not words or attempt == tries:
+            return lines, err, timed_out
+        _, final, _ = parse_stream(lines)
+        if credential_refusal({"stderr": err, "final_text": final}):
             return lines, err, timed_out
         say(f"  rate limited ({words}); waiting {delay:.0f}s and asking again ({attempt}/{tries})")
         time.sleep(delay)
@@ -541,6 +551,17 @@ def read_verdict(lines):
     verdict = last_json(final)
     if not isinstance(verdict, dict) or not isinstance(verdict.get("meets_check"), bool):
         return None, meta
+    return verdict, meta
+
+
+def judge_one(args, task, res, cold):
+    lines, err, _ = run_model([args.claude] + judge_argv(args, task, res, cold), 300)
+    verdict, meta = read_verdict(lines)
+    if verdict is None:
+        _, final, _ = parse_stream(lines)
+        refused = credential_refusal({"stderr": err, "final_text": final})
+        if refused:
+            res["fail_reason"] = f"credential: {refused}"
     return verdict, meta
 
 
@@ -794,18 +815,20 @@ def run_one(task, args, watch=None):
     res["outcome"] = first_outcome(res)
     if res["outcome"] is None:
         cold = load_results(args.out).get(task["after"]) if task.get("after") else None
-        jlines, _, _ = run_model([args.claude] + judge_argv(args, task, res, cold), 300)
-        res["outcome"] = judged_outcome(res, *read_verdict(jlines))
+        res["outcome"] = judged_outcome(res, *judge_one(args, task, res, cold))
     if task.get("after"):
         res["outcome"] = twin_outcome(res, load_results(args.out).get(task["after"]))
     write_result(res, args.out)
+    stop_on_credential_refusal(res)
+    return res
+
+
+def stop_on_credential_refusal(res):
     if str(res.get("fail_reason") or "").startswith("credential:"):
         why = str(res["fail_reason"]).split(": ", 1)[-1]
         CREDENTIAL_STOP.set()
-        raise SystemExit(f"run_gate: the model's credential refused the ask ({why}); stopped at {res['id']}. "
-                         f"Nothing about the site is measured: give the run a credential that answers and run it again "
-                         f"(the task is infra, and a rerun retries it).")
-    return res
+        raise CredentialRefused(f"run_gate: the model's credential refused the ask ({why}); stopped at {res['id']}. "
+                                "The task is infrastructure and can be retried after the provider recovers.")
 
 
 # CI runs the two models in steps of their own, where the model's credential is and no script of this repository

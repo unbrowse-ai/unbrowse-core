@@ -9,6 +9,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 GATE_DIR = Path(__file__).resolve().parent
 if str(GATE_DIR) not in sys.path:
@@ -365,6 +366,40 @@ class NativeBenchTests(unittest.TestCase):
 
     def _results(self, bench_dir: Path) -> dict:
         return json.loads((bench_dir / ".contract-runs" / "check-results.json").read_text())
+
+    def test_provider_quota_stops_the_pool_and_resume_retries_the_chain(self) -> None:
+        from test_run_gate import FAKE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench = root / "bench"
+            client = root / "claude"
+            client.write_text(FAKE)
+            client.chmod(0o755)
+            calls = root / "calls.jsonl"
+            mcp = root / "mcp.json"
+            mcp.write_text("{}")
+            bank = self._bank(root, ["a.example", "b.example"])
+            self.assertEqual(bench_contracts.main([
+                "init", "--bench-dir", str(bench), "--bank", str(bank),
+                "--mcp-config", str(mcp), "--claude", str(client), "--solver", "none",
+            ]), 0)
+            run = ["run", "--bench-dir", str(bench), "--workers", "1", "--per", "1", "--resume"]
+            refusal = "You've hit your org's monthly spend limit"
+            with patch.dict(os.environ, {"FAKE_LOG": str(calls), "FAKE_CLIENT": json.dumps({"final": refusal})}):
+                self.assertEqual(bench_contracts.main(run), 4, "the operator must see the provider stop")
+                self.assertEqual(len(calls.read_text().splitlines()), 1, "no later site starts")
+                history = (bench / ".contract-runs" / "check-results.json")
+                self.assertNotIn("top1k-a-example-cold", json.loads(history.read_text()) if history.exists() else {})
+                self.assertFalse((bench / "evidence" / "top1k-a-example-cold.json").exists())
+                attempt = bench_contracts.run_gate.load_results(str(bench / "results.jsonl"))["top1k:a.example"]
+                self.assertEqual(attempt["outcome"], "infra")
+
+                os.environ["FAKE_CLIENT"] = json.dumps({"tool_text": "unavailable", "answer": {"status": "failed"}})
+                self.assertEqual(bench_contracts.main(run), 0)
+                self.assertEqual(len(calls.read_text().splitlines()), 3)
+                self.assertEqual(self._results(bench)["top1k-a-example-cold"]["status"], "FAIL")
+                self.assertEqual(self._results(bench)["top1k-a-example-warm"]["status"], "BLOCKED")
 
     def test_a_warm_run_no_faster_than_its_cold_run_fails(self) -> None:
         task = {"id": "top1k:a.example#warm", "after": "top1k:a.example"}

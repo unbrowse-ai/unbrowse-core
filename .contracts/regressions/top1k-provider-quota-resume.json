@@ -1,0 +1,28 @@
+{
+  "claim": "A model quota refusal in the benchmark client or judge stops the pool, leaves the attempted chain eligible for resume, and produces no site verdict.",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "test-banks/gate",
+    "-p",
+    "test_*.py",
+    "-k",
+    "provider_quota"
+  ],
+  "inputs": [
+    "test-banks/gate/bench_contracts.py",
+    "test-banks/gate/run_gate.py"
+  ],
+  "verifier_inputs": [
+    "test-banks/gate/test_bench_contracts.py",
+    "test-banks/gate/test_run_gate.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T10:06:47.957267+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

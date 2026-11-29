@@ -14,6 +14,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -120,6 +121,23 @@ class Fixture(unittest.TestCase):
 
 
 class Runner(Fixture):
+    def test_provider_quota_takes_precedence_over_http_429(self):
+        final = "You've hit your org's monthly spend limit"
+        response = ([json.dumps({"type": "result", "result": final})], "HTTP 429", False)
+        with patch.object(run_gate, "run_claude", return_value=response) as ask, patch.object(run_gate.time, "sleep") as sleep:
+            self.assertEqual(run_gate.run_model(["claude"], 30), response)
+        ask.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_provider_quota_at_the_judge_stops_the_run(self):
+        with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
+            self.run_bank({"tool_text": "rows", "answer": ANSWERED},
+                          "You've hit your org's monthly spend limit", ids="u6:t1,u6:t2")
+        row = run_gate.load_results(str(self.out))["u6:t1"]
+        self.assertEqual(row["outcome"], "infra")
+        self.assertIn("credential:", row["fail_reason"])
+        self.assertEqual(len(self.calls()), 2)
+
     def test_an_answer_the_judge_finds_meets_its_check_is_right(self):
         res = self.run_bank({"tool_text": "rows", "answer": ANSWERED})
         self.assertEqual(res["u6:t1"]["outcome"], "right")
