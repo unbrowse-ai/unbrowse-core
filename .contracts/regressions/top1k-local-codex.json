@@ -1,0 +1,27 @@
+{
+  "claim": "The benchmark runs its agent and judge in local Codex on ChatGPT and records the model and Unbrowse MCP replies.",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "test-banks/gate",
+    "-p",
+    "test_run_gate.py",
+    "-k",
+    "local_codex_mode"
+  ],
+  "inputs": [
+    "test-banks/gate/local_codex.py",
+    ".github/scripts/agent_cli.py"
+  ],
+  "verifier_inputs": [
+    "test-banks/gate/test_run_gate.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T10:26:34.768890+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
