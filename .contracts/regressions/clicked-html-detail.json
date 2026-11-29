@@ -1,0 +1,21 @@
+{
+  "claim": "A passive HTML read learns the clicked same-origin article and exposes its observed sibling path pieces to browserless replay. An unrelated document cannot become the clicked result.",
+  "test": [
+    "sh",
+    ".contracts/verify_clicked_html.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/learn.rs",
+    "unbrowse-node/crates/learn/src/page.rs",
+    ".contracts/verify_clicked_html.sh"
+  ],
+  "verifier_inputs": [
+    "unbrowse-node/app/src/learn.rs",
+    ".contracts/verify_clicked_html.sh"
+  ],
+  "qualified": {
+    "at": "2026-11-29T15:23:44.181446+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

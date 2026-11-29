@@ -1,0 +1,19 @@
+{
+  "claim": "A public HTML read returns the main article body and linked title when a promotional article precedes the main region.",
+  "test": [
+    "sh",
+    ".contracts/verify_html_main.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/page.rs",
+    ".contracts/verify_html_main.sh"
+  ],
+  "verifier_inputs": [
+    ".contracts/verify_html_main.sh"
+  ],
+  "qualified": {
+    "at": "2026-11-29T15:30:54.777218+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
