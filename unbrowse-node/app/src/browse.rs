@@ -3375,6 +3375,13 @@ pub(crate) fn cookie_values_at(ws: &str) -> Result<Vec<String>, String> {
 /// isn't given.
 fn cookie_values_of(said: &serde_json::Value) -> Result<Vec<String>, String> {
     let list = unbrowse_learn::mint::browser_cookie_list(&said.to_string()).ok_or("its answer wasn't a list of cookies")?;
+    // Each value with the site that set it: the reference it is said by names that site, and is filled toward it alone
+    // (`credential.reference`).
+    for c in &list {
+        if let (Some(value), Some(domain)) = (c["value"].as_str(), c["domain"].as_str()) {
+            crate::session_held::sited(value, domain.trim_start_matches('.'));
+        }
+    }
     Ok(list.iter().filter_map(|c| c["value"].as_str().map(String::from)).collect())
 }
 

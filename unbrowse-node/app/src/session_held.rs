@@ -57,7 +57,7 @@ pub(crate) const SAID: &str = "{session}";
 static SITES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
 
 /// Keeps that `value` was issued by `site` (a host), the first site said for it standing.
-fn sited(value: &str, site: &str) {
+pub(crate) fn sited(value: &str, site: &str) {
     if !value.is_empty() && !site.is_empty() {
         SITES.locked().entry(value.to_string()).or_insert_with(|| site.to_string());
     }
