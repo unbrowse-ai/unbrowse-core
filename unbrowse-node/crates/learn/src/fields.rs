@@ -891,6 +891,26 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
             }
         }
     }
+    // A look the goal asks for that no field of the record has by itself (a date, a price) may open the record's text:
+    // a search result says its date at the head of its snippet ("Nov 3, 2022 ... Hallway Hangout …"). That text is
+    // where the record shows it, and comes back with it; text that opens with no such value stays out, as long text
+    // does. The record's shallowest such text.
+    if let Some(list) = main_list {
+        for shape in [Shape::Date, Shape::Money] {
+            let has_look = |p: &str| p.starts_with(list) && usable.iter().any(|f| f.path == p && looks_like(f, shape));
+            if keep.is_empty() || !wanted.iter().any(|w| w.shape == shape) || keep.iter().any(|p| has_look(p)) {
+                continue;
+            }
+            let opens_with_it = |f: &&&Field| {
+                f.kind == "long text"
+                    && f.path.starts_with(list)
+                    && f.example.as_deref().is_some_and(|head| if shape == Shape::Date { goal::date(head) } else { goal::money(head) })
+            };
+            if let Some(f) = usable.iter().filter(opens_with_it).min_by_key(|f| depth_in(&f.path)) {
+                keep.push(&f.path);
+            }
+        }
+    }
     // A record that names itself only by an id (`productCard.cgproductId`) says what it is in the text of its parts
     // (`infoFields[].fields[].paragraph.text`): the shallowest such text comes back with it, or every record reads as
     // a number and a price.
@@ -1330,6 +1350,28 @@ pub fn shown_for_read(answer: &Value, all: Vec<Field>, defaults: &[String], aske
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    /// A search result says its date where a search result does, at the head of its snippet ("Nov 3, 2022 ... Hallway
+    /// Hangout …"): a goal that asks for each result's date, where it shows one, takes that snippet back when no field
+    /// of the result is a date by itself. The walk that exposed it: a site search whose results carry a title, a link
+    /// and a snippet; the cold answer, read off the page, gave each date, and the route's warm call handed back none.
+    #[test]
+    fn a_snippet_that_opens_with_the_looked_for_value_is_where_a_record_shows_it() {
+        let goal = "On wordpress.org, search wordpress.org for \"showcase\" and list the first 5 results it shows (the name or title and the link of each, and its price or date where it shows one).";
+        let snippet = |d: &str| format!("{d} ... Hallway Hangout: a long look at how block themes, the site editor and the showcase pages came together over the release cycle, with notes from the team");
+        let answer = serde_json::json!({ "results": [
+            { "titleNoFormatting": "Hallway Hangout: Showcase", "url": "https://make.wordpress.org/test/2022/11/03/hallway/", "contentNoFormatting": snippet("Nov 3, 2022") },
+            { "titleNoFormatting": "Showcase – WordPress.org", "url": "https://wordpress.org/showcase/", "contentNoFormatting": snippet("Mar 10, 2023") },
+            { "titleNoFormatting": "Showcase sites", "url": "https://wordpress.org/showcase/sites/", "contentNoFormatting": snippet("Jan 5, 2024") } ] });
+        let got = defaults(&paths(&answer), goal, &["showcase".into()]);
+        assert!(got.iter().any(|p| p == "results[].contentNoFormatting"), "{got:?}");
+        // Snippets that open with no date are not where a date is shown: they stay out, as long text does.
+        let plain = serde_json::json!({ "results": [
+            { "titleNoFormatting": "Showcase", "url": "https://wordpress.org/showcase/", "contentNoFormatting": snippet("Discover") },
+            { "titleNoFormatting": "Showcase sites", "url": "https://wordpress.org/showcase/sites/", "contentNoFormatting": snippet("Browse") } ] });
+        assert!(!defaults(&paths(&plain), goal, &["showcase".into()]).iter().any(|p| p.contains("content")));
+    }
+
     #[test]
     fn a_release_read_returns_the_version_field_after_projection() {
         use super::*;
