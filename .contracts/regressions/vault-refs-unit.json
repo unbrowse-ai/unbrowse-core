@@ -1,0 +1,24 @@
+{
+  "claim": "The vault's reference layer says each held value as one vault:session reference naming its site and fills it only toward that site over https, in an address or a route input; session_held, the jar mask and answers say references, never placeholders",
+  "test": [
+    "sh",
+    "-c",
+    "cd unbrowse-node && CARGO_TARGET_DIR=$HOME/.cache/unbrowse-dev-target cargo test -p unbrowse-node-app --bin unbrowse-node reference"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/vault.rs",
+    "unbrowse-node/app/src/session_held.rs",
+    "unbrowse-node/app/src/run.rs",
+    "unbrowse-node/app/src/api.rs"
+  ],
+  "role": "source",
+  "against": "5e549a6e",
+  "verifier_inputs": [
+    "unbrowse-node/app/src/vault.rs"
+  ],
+  "qualified": {
+    "at": "2026-11-29T00:54:44.426547+00:00",
+    "by": "unqualified",
+    "reason": "seen red before the work: the new vault and session_held tests failed to compile (no session_reference, fill_session_refs, fill_addresses, SessionRef) and the jar and owner-value tests asserted the old placeholders; a --control would rebuild in a scratch copy that lacks the gitignored vendored btls-sys and fail for the wrong reason"
+  }
+}
