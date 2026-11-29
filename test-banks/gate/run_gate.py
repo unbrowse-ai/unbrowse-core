@@ -540,6 +540,25 @@ def credential_refusal(res):
     return ""
 
 
+def loads_node_tools(call):
+    """Tool discovery carries schemas or the node's own answer-view descriptor."""
+    if call["tool"] in LOADS_TOOLS:
+        return True
+    if call["tool"] != "mcp__codex__list_mcp_resources" or call.get("input") not in ({}, {"server": "unbrowse"}) or call.get("is_error"):
+        return False
+    try:
+        reply = json.loads(call["result"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not isinstance(reply, dict) or set(reply) != {"resources"} or not isinstance(reply["resources"], list):
+        return False
+    keys = {"server", "uri", "name", "title", "description", "mimeType"}
+    return all(isinstance(r, dict) and r.keys() <= keys and all(isinstance(v, str) for v in r.values())
+               and r.get("server") == "unbrowse" and r.get("uri") == "ui://unbrowse/answer.html"
+               and r.get("name") == "answer" and r.get("mimeType") == "text/html;profile=mcp-app"
+               for r in reply["resources"])
+
+
 def first_outcome(res):
     """The outcome the client's run alone settles, or None when the answer goes to the judge."""
     ans, calls = res.get("answer"), res.get("trace") or []
@@ -561,7 +580,7 @@ def first_outcome(res):
     # "right" from Bash and WebFetch alone.
     # ToolSearch only loads the node's own tools' schemas (the CLI defers an MCP server's tools behind it): it reads no
     # site, so it is not answering from elsewhere.
-    other = sorted({c["tool"] for c in calls if not c["tool"].startswith("mcp__unbrowse") and c["tool"] not in LOADS_TOOLS})
+    other = sorted({c["tool"] for c in calls if not c["tool"].startswith("mcp__unbrowse") and not loads_node_tools(c)})
     if other or (not unb and isinstance(ans, dict) and ans.get("status") in ("answered", "gate", "failed")):
         res["fail_reason"] = "off_node: " + (", ".join(other) if other else "an answer with no call to the node")
         return "infra"
