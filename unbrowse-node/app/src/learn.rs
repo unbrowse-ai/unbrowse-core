@@ -5196,7 +5196,13 @@ pub enum Plain {
 /// its path the caller chose. A page is the browser's to walk. A refusal is said in the site's words: one answered
 /// with data the browser can't change (gone, too many requests, the site's own failure) ends here; any other is
 /// left to the walk, which may pass what a plain request can't, and its words go with the walk's failure.
+#[cfg(test)]
 pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
+    plain_with_capture(url, goal, who, None)
+}
+
+/// Keep a successful public data read in the same bounded walk store used by the native judge.
+pub fn plain_with_capture(url: &str, goal: &str, who: &str, capture: Option<(&Walks, &str)>) -> Plain {
     let Ok(parsed) = url::Url::parse(url.trim()) else { return Plain::Page(None) };
     let Some(host) = parsed.host_str().filter(|_| matches!(parsed.scheme(), "http" | "https")) else { return Plain::Page(None) };
     // The walk says why an excluded host is never walked.
@@ -5249,7 +5255,7 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
     trace.inputs = walk_inputs(url, &in_path, &trace.exchanges);
     // A plain request: no page ran, so the address asked is the only one there was.
     let asked = [url.to_string()];
-    match route_of(&trace, 0, goal, url, false, &[], &[], Some(&asked)).and_then(|r| save_learned(r, who)) {
+    let result = match route_of(&trace, 0, goal, url, false, &[], &[], Some(&asked)).and_then(|r| save_learned(r, who)) {
         // An address that answers a plain request with data is a route only when it hears what it is asked (`hears`):
         // one that answers the same for a word nobody searches for is a frame its page fills in, and the page is walked.
         Ok(route) => match hears(&route, &asked_values(url, &in_path)) {
@@ -5267,7 +5273,14 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
             Hears::Unasked(_) => Plain::Route(route),
         },
         Err(e) => Plain::Page(Some(e)),
+    };
+    if let (Plain::Route(_), Some((walks, id))) = (&result, capture) {
+        keep_walk(&mut walks.0.locked(), id.to_owned(), Walk {
+            url: url.to_owned(), trace: trace.into(), probes: Vec::new(),
+            recording: None, at: std::time::Instant::now(), addresses: None,
+        });
     }
+    result
 }
 
 /// Whether the page at `url`, asked for plainly as `learn_plain` asks for it, lists results of `goal` that say back
@@ -8031,8 +8044,8 @@ mod links;
 
 /// A route as an agent wired it, held to the site (`links::wired_by_an_agent`): the route as kept, or why nothing
 /// was.
-pub fn wired_by_an_agent(walks: &Walks, route: Route, links: &[(usize, String, String)], word: Option<&str>) -> Result<Route, String> {
-    links::wired_by_an_agent(walks, route, links, word)
+pub fn wired_by_an_agent(walks: &Walks, route: Route, links: &[(usize, String, String)], word: Option<&str>, capture: Option<&str>) -> Result<Route, String> {
+    links::wire_capture(walks, route, links, word, capture)
 }
 
 /// How a value's place in a request is named to whoever wires a route (`header:x-request-id`, `json:/variables/id`).

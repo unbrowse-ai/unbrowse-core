@@ -631,21 +631,35 @@ pub(super) fn by_an_agent(mut route: Route, walked: &Trace, stored: &unbrowse_le
 /// The walk a route was learned from, among those the node still holds: the newest whose calls include every step
 /// of the route. And the same page walked for another word, if that is held too: one that made the route's last
 /// call and is not the first.
+#[cfg(test)]
 pub(super) fn walks_of(walks: &Walks, route: &Route) -> Option<(Trace, Option<Trace>)> {
+    walks_for_capture(walks, route, None)
+}
+
+fn walks_for_capture(walks: &Walks, route: &Route, capture: Option<&str>) -> Option<(Trace, Option<Trace>)> {
     let held = walks.0.locked();
     let mut newest: Vec<&Walk> = held.values().collect();
     newest.sort_by_key(|w| std::cmp::Reverse(w.at));
-    let first = newest.iter().find(|w| route.graph.steps.iter().all(|s| sighting(&w.trace, s).is_some()))?;
+    let matches = |w: &Walk| route.graph.steps.iter().all(|s| sighting(&w.trace, s).is_some());
+    let first = match capture {
+        Some(id) => held.get(id).filter(|walk| matches(walk))?,
+        None => newest.iter().copied().find(|walk| matches(walk))?,
+    };
     let last = route.graph.steps.last()?;
     let asked = asked_of(&route.graph);
-    let again = newest.iter().find(|w| !std::ptr::eq(**w, *first) && w.url != first.url && sighting_again(&first.trace, &w.trace, last, &asked).is_some());
+    let again = newest.iter().find(|w| !std::ptr::eq(**w, first) && w.url != first.url && sighting_again(&first.trace, &w.trace, last, &asked).is_some());
     Some((first.trace.as_ref().clone(), again.map(|w| w.trace.as_ref().clone())))
 }
 
 /// `by_an_agent`, with the node's walks and the site. `links` is each value as the agent named it: the step as
 /// `unbrowse_inspect` numbers it (from 1), the value's place (`at`), and what it is. `word` is the second value the
 /// agent would ask the site; else the one the route already answered, or the one the page was walked for again.
+#[cfg(test)]
 pub(super) fn wired_by_an_agent(walks: &Walks, route: Route, links: &[(usize, String, String)], word: Option<&str>) -> Result<Route, String> {
+    wire_capture(walks, route, links, word, None)
+}
+
+pub(super) fn wire_capture(walks: &Walks, route: Route, links: &[(usize, String, String)], word: Option<&str>, capture: Option<&str>) -> Result<Route, String> {
     let said: Vec<Said> = links.iter().filter_map(|(step, at, is)| Said::new(step.checked_sub(1)?, at, is)).collect();
     if said.len() != links.len() {
         return Err("each link is a step (as unbrowse_inspect numbers them, from 1), a place (at, as unbrowse_inspect names it) and what the value is: keep, fixed, drop, session, input:<name>, or from:<step>:<json pointer>".into());
@@ -658,7 +672,7 @@ pub(super) fn wired_by_an_agent(walks: &Walks, route: Route, links: &[(usize, St
             _ => s,
         })
         .collect();
-    let Some((walked, again)) = walks_of(walks, &route) else {
+    let Some((walked, again)) = walks_for_capture(walks, &route, capture) else {
         return Err("the node no longer holds the walk this route was learned from: learn the page again (unbrowse_do with its url), then say it".into());
     };
     let url = route.graph.page.clone().filter(|p| !p.contains('{')).unwrap_or_else(|| route.root.clone());

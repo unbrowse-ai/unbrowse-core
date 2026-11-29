@@ -1,0 +1,22 @@
+{
+  "claim": "An ordinary fresh JSON cold returns its capture and keeps the original read for a later judgment.",
+  "test": [
+    "sh",
+    ".contracts/verify_second_item_node.sh",
+    "a_plain_json_cold_keeps_its_evidence_for_judgment"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/learn.rs",
+    "unbrowse-node/app/src/api/goal.rs"
+  ],
+  "role": "execution",
+  "against": "d5fcb8e1",
+  "verifier_inputs": [
+    "unbrowse-node/app/src/api/tests.rs"
+  ],
+  "qualified": {
+    "at": "2026-11-29T13:36:58.967500+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

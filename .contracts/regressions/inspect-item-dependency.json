@@ -1,0 +1,22 @@
+{
+  "claim": "The benchmark agent can follow the second item identifier through the public GET route to the listing and its recorded field.",
+  "test": [
+    "sh",
+    ".contracts/verify_second_item_node.sh",
+    "inspect_traces_an_item_id_to_its_list_step"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/api/call.rs",
+    "unbrowse-node/app/src/api/tests.rs"
+  ],
+  "role": "source",
+  "against": "d5fcb8e1",
+  "verifier_inputs": [
+    "unbrowse-node/app/src/api/tests.rs"
+  ],
+  "qualified": {
+    "at": "2026-11-29T13:36:58.130941+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

@@ -229,6 +229,7 @@ export type DoResult =
       route: Route;
       result: CallResult;
       picked_by?: string;
+      capture?: string;
       learned_routes?: string[];
       outcome?: Outcome;
       outcome_from?: string;
@@ -958,6 +959,10 @@ export interface AgentPrimitives {
     args: {
       /** From unbrowse_do, unbrowse_call or unbrowse_walk. */
       route_id: string;
+      /** Zero for the answer or the one-based number of a source step. */
+      step?: number;
+      /** Within that step, select one request field by its at coordinate. */
+      at?: string;
     };
     result: {
       route: Record<string, unknown>;
@@ -984,6 +989,8 @@ export interface AgentPrimitives {
         at: string;
         is: string;
       }[];
+      /** The capture returned by the cold unbrowse_do. With links, verify using precisely that retained walk. */
+      capture?: string;
       /** With links: another value the site surely answers there; default the one already asked. */
       word?: string;
       /** true: calling changes the site whatever its method (even a GET): a write from then on, held to write rules, never called to read. false undoes it. */
@@ -1050,8 +1057,8 @@ export const PRIMITIVES = {
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_open: { tool: "unbrowse_open", method: "GET", path: "/v1/open", renamed: [{ http: "q", tool: "link" }], args: ["link"], required: ["link"], sdk: ["open"], cli: "open" },
   unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["browser", "fields", "inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
-  unbrowse_inspect: { tool: "unbrowse_inspect", method: "GET", path: "/v1/routes/{id}/inspect", renamed: [{ http: "id", tool: "route_id" }], args: ["route_id"], required: ["route_id"], sdk: ["inspect"], cli: "inspect" },
-  unbrowse_judge: { tool: "unbrowse_judge", method: "POST", path: "/v1/routes/{id}/judge", renamed: [{ http: "id", tool: "route_id" }], args: ["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], required: ["route_id", "verdict"], sdk: ["judge"], cli: "judge" },
+  unbrowse_inspect: { tool: "unbrowse_inspect", method: "GET", path: "/v1/routes/{id}/inspect", renamed: [{ http: "id", tool: "route_id" }], args: ["at", "route_id", "step"], required: ["route_id"], sdk: ["inspect"], cli: "inspect" },
+  unbrowse_judge: { tool: "unbrowse_judge", method: "POST", path: "/v1/routes/{id}/judge", renamed: [{ http: "id", tool: "route_id" }], args: ["bounty", "capture", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], required: ["route_id", "verdict"], sdk: ["judge"], cli: "judge" },
   unbrowse_whoami: { tool: "unbrowse_whoami", method: "GET", path: "/v1/whoami", renamed: [], args: [], required: [], sdk: ["whoami"], cli: "whoami" },
   unbrowse_setup: { tool: "unbrowse_setup", method: "POST", path: "/v1/setup", renamed: [], args: ["do", "host"], required: [], sdk: ["setup"], cli: "setup" },
   unbrowse_report: { tool: "unbrowse_report", method: "POST", path: "/v1/report", renamed: [], args: ["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], required: ["kind", "summary", "expected", "got"], sdk: ["report"], cli: "report" },

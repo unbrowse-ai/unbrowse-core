@@ -37,9 +37,10 @@ pub(super) async fn do_wire(node: &Arc<Node>, a: &Agent, args: &Value) -> Result
     if said.len() > MOST_LINKS {
         return Err((StatusCode::BAD_REQUEST, format!("links takes at most {MOST_LINKS} values")));
     }
+    let capture = args.get("capture").and_then(Value::as_str).map(str::to_owned);
     let word = text_arg(args, "word").trim().to_string();
     let (n, before) = (node.clone(), (route.graph.steps.len(), route.graph.steps.iter().any(|s| s.is_page_signed())));
-    let wired = tokio::task::spawn_blocking(move || learn::wired_by_an_agent(&n.walks, route, &said, Some(word.as_str()).filter(|w| !w.is_empty())))
+    let wired = tokio::task::spawn_blocking(move || learn::wired_by_an_agent(&n.walks, route, &said, Some(word.as_str()).filter(|w| !w.is_empty()), capture.as_deref()))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|why| (StatusCode::CONFLICT, format!("{why}. Nothing was changed.")))?;
