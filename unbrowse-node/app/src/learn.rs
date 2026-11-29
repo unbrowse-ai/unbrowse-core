@@ -4484,7 +4484,7 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
         return Some("it is another site's call, and its answer lists nothing and holds none of what was asked for: it was told about the page, and answers nothing".into());
     }
     if !h.has_shapes() {
-        let shaped: Vec<&str> = fields.iter().filter(|f| f.shape != goal::Shape::Plain).map(|f| f.word.as_str()).collect();
+        let shaped: Vec<&str> = fields.iter().filter(|f| f.required_shape()).map(|f| f.word.as_str()).collect();
         return Some(format!("its answer holds no {}", shaped.join(" or ")));
     }
     if !h.has_record_fields(goal, &fields) && (!e.is_main_document() || !shows_document_records(e)) {
@@ -7782,12 +7782,30 @@ fn learn_from_flow(
                 None => match ruled {
                     Some((i, reasons)) => (i, "the rule", reasons),
                     None => {
-                        let passing: Vec<_> = scores.into_iter().filter(|s| !s.2 && passes(s.1)).collect();
+                        let passing: Vec<_> = scores.iter().filter(|s| !s.2 && passes(s.1)).cloned().collect();
                         let best = passing.iter().position(|s| fills(s.1)).unwrap_or(0);
                         match passing.into_iter().nth(best) {
                             Some((_, i, _, reasons)) => (i, "the rule", reasons),
                             None => {
-                                eye(Eye::Failed { walk: id.to_string(), error: "none of the scored browser calls answered the goal".into() });
+                                // Why each of the best scored calls was passed over, said once, so the x-ray can show
+                                // what the learn decided (`xray_pick`): the call by host and path, never a value, and
+                                // the check it failed in that check's own words.
+                                let why: Vec<String> = scores
+                                    .iter()
+                                    .filter(|s| !s.2)
+                                    .take(3)
+                                    .map(|s| {
+                                        let e = &trace.exchanges[s.1];
+                                        let failed = goal
+                                            .and_then(|g| {
+                                                let (about, asked) = if fills(s.1) { ("", &queried) } else { (page.as_str(), &values) };
+                                                fails_goal(e, g, about, asked, &landed(trace), trace)
+                                            })
+                                            .or_else(|| shows_nothing(e, &shown, site, &values, goal.unwrap_or_default()));
+                                        format!("{} {}{}: {}", e.method, e.url.host_str().unwrap_or_default(), e.url.path(), failed.unwrap_or_else(|| "passed both checks, and no rule picked it".into()))
+                                    })
+                                    .collect();
+                                eye(Eye::Failed { walk: id.to_string(), error: format!("none of the scored browser calls answered the goal: {}", why.join("; ")) });
                                 return Ok(Outcome::Nothing("the browsing made no call whose answer answers the goal".into()));
                             }
                         }
