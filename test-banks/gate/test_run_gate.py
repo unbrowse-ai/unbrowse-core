@@ -121,6 +121,46 @@ class Fixture(unittest.TestCase):
 
 
 class Runner(Fixture):
+    def test_local_codex_mode_uses_chatgpt_and_preserves_the_gate_trace(self):
+        wrapper = HERE / "local_codex.py"
+        fake = self.tmp.name + "/codex"
+        pathlib.Path(fake).write_text(textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json, os, sys
+            assert "OPENAI_API_KEY" not in os.environ
+            assert 'forced_login_method="chatgpt"' in sys.argv
+            assert "--ignore-user-config" in sys.argv
+            assert 'web_search="disabled"' in sys.argv
+            assert "shell_tool" in sys.argv
+            prompt = sys.stdin.read()
+            def say(kind, **fields):
+                print(json.dumps(dict(type=kind, **fields)))
+            if "Find the code" in prompt and any("mcp_servers.unbrowse.command" in a for a in sys.argv):
+                assert "test-node-token" not in " ".join(sys.argv)
+                say("item.completed", item={"type":"mcp_tool_call","id":"i","server":"unbrowse",
+                    "tool":"unbrowse_do","arguments":{"url":"https://example.com"},
+                    "result":{"content":[{"type":"text","text":"the site's code is 8507.60"}]},"status":"completed"})
+                answer = {"status":"answered","answer":"HTS 8507.60"}
+            else:
+                assert not any("mcp_servers.unbrowse." in a for a in sys.argv)
+                answer = {"meets_check":True,"finished":True}
+            say("item.completed", item={"type":"agent_message","text":"```json\\n"+json.dumps(answer)+"\\n```"})
+            say("turn.completed", usage={"input_tokens":12,"output_tokens":4})
+            """))
+        pathlib.Path(fake).chmod(0o755)
+        mcp = pathlib.Path(self.tmp.name) / "mcp.json"
+        mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": "/bin/false", "args": ["mcp"],
+            "env": {"UNBROWSE_NODE": "http://127.0.0.1:7788", "UNBROWSE_AGENT_TOKEN": "test-node-token"}}}}))
+        with patch.dict(os.environ, {"PATH": self.tmp.name + ":" + os.environ["PATH"], "OPENAI_API_KEY": "unused"}):
+            run_gate.main(["run", "--mcp", str(mcp), "--out", str(self.out), "--claude", str(wrapper),
+                           "--model", "gpt-6.2-sol", "--judge-model", "gpt-6.2-sol",
+                           "--bank", str(self.bank), "--ids", "u6:t1"])
+        result = run_gate.load_results(str(self.out))["u6:t1"]
+        self.assertEqual(result["outcome"], "right")
+        self.assertEqual(result["model_ran"], "gpt-6.2-sol")
+        self.assertEqual(result["trace"][0]["tool"], "mcp__unbrowse__unbrowse_do")
+        self.assertEqual(result["judge_meta"]["agent_cli"]["cli"], "codex")
+
     def test_provider_quota_takes_precedence_over_http_429(self):
         final = "You've hit your org's monthly spend limit"
         response = ([json.dumps({"type": "result", "result": final})], "HTTP 429", False)
