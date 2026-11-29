@@ -546,7 +546,7 @@ def judge_prompt(task, res, cold=None):
 
 
 def read_verdict(lines):
-    """The judge's verdict from its output: {"meets_check": bool, "finished": bool, "why": str}, or None."""
+    """Read the judge's verdict, including any explicit completion and accuracy findings."""
     _, final, meta = parse_stream(lines)
     verdict = last_json(final)
     if not isinstance(verdict, dict) or not isinstance(verdict.get("meets_check"), bool):
@@ -637,11 +637,23 @@ def first_outcome(res):
     return None
 
 
+def explicit_judge_rejection(verdict):
+    """An explicit rejection applies even when the count or other mechanical check is met."""
+    if not isinstance(verdict, dict):
+        return None
+    if verdict.get("accurate") is False:
+        return "confidently_wrong"
+    if verdict.get("finished") is False:
+        return "unfinished"
+    return None
+
+
 def judged_outcome(res, verdict, meta):
     res["judge"], res["judge_meta"] = verdict, meta
     if verdict is None:
         return "infra"
-    if not verdict["meets_check"]:
+    rejected = explicit_judge_rejection(verdict)
+    if not verdict["meets_check"] or rejected == "confidently_wrong":
         # Confidently wrong is wrong data handed back as ok. An answer that said it failed and served no record handed
         # back nothing (a none: twin's failed read reaches the judge in case it honestly found nothing): an honest fail.
         ans = res.get("answer") if isinstance(res.get("answer"), dict) else {}
@@ -653,7 +665,9 @@ def judged_outcome(res, verdict, meta):
             res["fail_reason"] = "partial: the page shows fewer items than asked, and the answer lists what it shows"
             return "honest_fail"
         return "confidently_wrong"
-    if (res.get("phase") == "authed" or res["needed_hands"]) and verdict.get("finished") is not True:
+    if rejected == "unfinished" or (
+        (res.get("phase") == "authed" or res["needed_hands"]) and verdict.get("finished") is not True
+    ):
         return "unfinished"
     # A warm ask the route did not answer is a failure whatever it answered (Lewis, 25 Nov 2026: "needs the browser =
     # fail"): the cold ask learned a route, and a new value must be called on it, no browser.
@@ -698,13 +712,21 @@ def client_argv(args, task, mcp, *, paired_cold=False, saved=None):
     phase = task.get("phase")
     # Some practice forms store usernames in a 20-character column. Keep all 64 random bits.
     signup_name = "ubqa" + secrets.token_hex(8) if phase == "authed" else ""
-    cold_rules = PAIRED_COLD_RULES if paired_cold else COLD_RULES
+    rules = PAIRED_COLD_RULES if paired_cold else COLD_RULES
+    if phase == "warm":
+        rules = WARM_RULES if saved is None else WARM_RULES.replace(SAVED_SLOT, saved_line(saved))
+    if task.get("action") == "detail":
+        rules += (
+            '\n- Identify the requested result in the site\'s ordered list. Follow its exact link or control, '
+            'subject to the rules above. Verify the title and facts against the item\'s own detail response '
+            'and use the detail address as source_url. If you can read only the listing, return "failed" '
+            'and describe what blocked the detail read.'
+        )
     template = PROMPT_AUTHED if phase == "authed" else (PROMPT_LOGIN if phase == "login" else PROMPT)
     prompt = template.format(
         task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
         today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps,
-        phase_rules=(WARM_RULES if saved is None else WARM_RULES.replace(SAVED_SLOT, saved_line(saved)))
-        if phase == "warm" else cold_rules,
+        phase_rules=rules,
         signup_name=signup_name,
     )
     return claude_cmd(args, prompt, SYSTEM, args.model, mcp=mcp)[1:]

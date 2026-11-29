@@ -1,0 +1,30 @@
+{
+  "claim": "A task cannot pass when the judge says it is unfinished or inaccurate, even when it meets the count. The full verifier rejects such a saved pass and resume re-runs its chain.",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "test-banks/gate",
+    "-p",
+    "test_*.py",
+    "-k",
+    "explicit_judge_rejection"
+  ],
+  "inputs": [
+    "test-banks/gate/run_gate.py",
+    "test-banks/gate/bench_contracts.py",
+    "test-banks/gate/judge.md",
+    ".contracts/verify_top1k_all_pass.py"
+  ],
+  "verifier_inputs": [
+    "test-banks/gate/test_run_gate.py",
+    "test-banks/gate/test_bench_contracts.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T10:47:44.867287+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

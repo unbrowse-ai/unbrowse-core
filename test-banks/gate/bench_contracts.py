@@ -1312,10 +1312,13 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     def settled(name: str) -> bool:
         status = existing.get(name, {}).get("status")
-        if status == "FAIL":
+        if status in ("PASS", "FAIL"):
             path = bench_dir / "evidence" / f"{name}.json"
-            if path.is_file() and json.loads(path.read_text()).get("outcome") == "infra":
-                return False
+            if path.is_file():
+                evidence = json.loads(path.read_text())
+                if status == "PASS":
+                    return run_gate.explicit_judge_rejection(evidence.get("judge")) is None
+                return evidence.get("outcome") != "infra"
         return bool(status)
 
     # Each site's chains (its own cold and twins, then each further action's), or its standalone authed contract, in
@@ -1325,7 +1328,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     for site, slug in cfg["slug_by_site"].items():
         authed_name = f"{slug}-authed"
         if authed_name in defs:
-            if args.only_failed and existing.get(authed_name, {}).get("status") == "PASS":
+            if args.only_failed and existing.get(authed_name, {}).get("status") == "PASS" and settled(authed_name):
                 continue
             if getattr(args, "resume", False) and settled(authed_name):
                 continue
@@ -1333,10 +1336,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             continue
         chains = []
         for cold_name, twins in chains_of.get(site, []):
-            if args.only_failed and all(existing.get(n, {}).get("status") == "PASS" for n in (cold_name, *twins)):
+            if args.only_failed and all(
+                existing.get(n, {}).get("status") == "PASS" and settled(n) for n in (cold_name, *twins)
+            ):
                 continue
             if getattr(args, "resume", False):
-                # Retry infrastructure failures with their whole chain on a fresh node.
+                # Retry infrastructure failures and invalid saved passes on a fresh node with their whole chain.
                 cold_st = existing.get(cold_name, {}).get("status")
                 if settled(cold_name) and (cold_st != "PASS" or all(settled(n) for n in twins)):
                     continue

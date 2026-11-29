@@ -4,7 +4,8 @@
     verify_top1k_all_pass.py [bench-dir]
 
 Reads the bench's own record (`.contract-runs/check-results.json`, written by `bench_contracts.py run`) against its
-contracts (`.contracts/regressions/`). A contract passes when its latest status is PASS. A site's wall (a bot check,
+contracts (`.contracts/regressions/`). A contract passes when its latest status is PASS and its judge did not reject
+completion or accuracy. A site's wall (a bot check,
 a sign-in, a region) is set aside and counted apart, never as a pass, as the task gate counts it: a contract whose
 evidence names a wall is excluded from the total, and so are the twins its wall blocked. Every other contract must
 pass; one unrun, failed or blocked by a failed cold is not. Exit 0 only when every one passes; 1 with the counts by
@@ -17,6 +18,9 @@ import json
 import os
 from pathlib import Path
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test-banks" / "gate"))
+from run_gate import explicit_judge_rejection
 
 RATCHET = "top1k-pass-ratchet"
 
@@ -47,6 +51,8 @@ def main() -> int:
     failing: list[str] = []
     for n in counted:
         status = history.get(n, {}).get("status", "UNRUN")
+        if status == "PASS" and explicit_judge_rejection(evidence(n).get("judge")):
+            status = "FAIL"
         by[kind_of(n)][status] += 1
         if status != "PASS":
             failing.append(n)
