@@ -30,6 +30,20 @@ fn install_prefers_cached_chrome_without_access_to_the_manifest() {
             .output()
             .unwrap()
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o644)).unwrap();
+        let unusable = install(&["install", "--prefer-cache"]);
+        assert!(
+            !unusable.status.success(),
+            "a cached Chrome without execute permission cannot pass setup"
+        );
+        assert!(String::from_utf8_lossy(&unusable.stderr).contains("Failed to fetch version info"));
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     let cached = install(&["install", "--prefer-cache"]);
     assert!(
         cached.status.success(),

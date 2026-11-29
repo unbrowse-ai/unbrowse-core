@@ -71,18 +71,14 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
     for entry in versions {
         let dir = entry.path();
         if let Some(bin) = chrome_binary_in_dir(&dir) {
-            let exists = bin.exists();
             if debug {
                 let _ = writeln!(
                     io::stderr(),
-                    "[chrome-search] candidate {} exists={}",
-                    bin.display(),
-                    exists
+                    "[chrome-search] using candidate {}",
+                    bin.display()
                 );
             }
-            if exists {
-                return Some(bin);
-            }
+            return Some(bin);
         } else if debug {
             let _ = writeln!(
                 io::stderr(),
@@ -98,22 +94,40 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
     None
 }
 
+fn is_chrome_executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let app =
             dir.join("Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing");
-        if app.exists() {
+        if is_chrome_executable(&app) {
             return Some(app);
         }
         let inner = dir.join("chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing");
-        if inner.exists() {
+        if is_chrome_executable(&inner) {
             return Some(inner);
         }
         let inner_x64 = dir.join(
             "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
         );
-        if inner_x64.exists() {
+        if is_chrome_executable(&inner_x64) {
             return Some(inner_x64);
         }
         None
@@ -122,11 +136,11 @@ fn chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let bin = dir.join("chrome");
-        if bin.exists() {
+        if is_chrome_executable(&bin) {
             return Some(bin);
         }
         let inner = dir.join("chrome-linux64/chrome");
-        if inner.exists() {
+        if is_chrome_executable(&inner) {
             return Some(inner);
         }
         None
@@ -135,11 +149,11 @@ fn chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         let bin = dir.join("chrome.exe");
-        if bin.exists() {
+        if is_chrome_executable(&bin) {
             return Some(bin);
         }
         let inner = dir.join("chrome-win64/chrome.exe");
-        if inner.exists() {
+        if is_chrome_executable(&inner) {
             return Some(inner);
         }
         None
@@ -497,7 +511,7 @@ pub fn run_install(with_deps: bool, prefer_cache: bool) {
     }
 
     if prefer_cache {
-        if let Some(bin) = find_installed_chrome().filter(|bin| bin.is_file()) {
+        if let Some(bin) = find_installed_chrome() {
             println!(
                 "{} Using cached Chrome at {}",
                 color::success_indicator(),
@@ -531,15 +545,13 @@ pub fn run_install(with_deps: bool, prefer_cache: bool) {
 
     let dest = get_browsers_dir().join(format!("chrome-{}", version));
 
-    if let Some(bin) = chrome_binary_in_dir(&dest) {
-        if bin.exists() {
-            println!(
-                "{} Chrome {} is already installed",
-                color::success_indicator(),
-                version
-            );
-            return;
-        }
+    if chrome_binary_in_dir(&dest).is_some() {
+        println!(
+            "{} Chrome {} is already installed",
+            color::success_indicator(),
+            version
+        );
+        return;
     }
 
     println!("  Downloading Chrome {} for {}", version, platform_key());
