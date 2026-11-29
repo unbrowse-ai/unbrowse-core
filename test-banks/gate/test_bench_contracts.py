@@ -534,6 +534,20 @@ class NativeBenchTests(unittest.TestCase):
             {"site": "r.example", "kind": "read", "url": "https://r.example/", "goal": "read r's front page"}]}))
         return bank
 
+    def test_a_scratch_node_whose_mcp_client_is_missing_is_never_started(self) -> None:
+        """The smoke run that exposed it: a bench pointed at a checkout with the node built and no `unb`; every agent's
+        MCP server failed to spawn, and each task was spent and recorded as infra."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("node", "browser", "scratch.sh"):
+                (root / name).write_text("")
+            cfg = {"repo_root": str(root), "node": str(root / "node"), "browser": str(root / "browser"),
+                   "scratch_script": str(root / "scratch.sh"), "scratch_root": str(root)}
+            with self.assertRaises(RuntimeError) as said:
+                bench_contracts.start_scratch_node(cfg, 29999, "t")
+            self.assertIn("unb", str(said.exception))
+            self.assertIn("--unb", str(said.exception))
+
     def test_each_site_gets_more_actions_than_its_one_task_each_a_chain_of_its_own(self) -> None:
         """Lewis, 29 Nov 2026: "dont just do search, do more actions per site". With --actions a search site also opens
         a result's own page, reads its next page of results and asks a third value; a read site opens an item's page

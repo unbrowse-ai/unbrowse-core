@@ -402,6 +402,12 @@ def start_scratch_node(cfg: dict, port: int, tag: str) -> dict:
     node_bin = cfg.get("node") or str(repo_root / "unbrowse-node" / "target" / "debug" / "unbrowse-node")
     unb_bin = cfg.get("unb") or str(repo_root / "unbrowse-node" / "target" / "debug" / "unb")
     browser_bin = cfg.get("browser") or str(repo_root / "unbrowse-browser" / "cli" / "target" / "debug" / "agent-browser")
+    # A node no agent can reach answers nothing: every task on it would be spent and recorded as "infra". Each program
+    # the node and its MCP client need is there before one starts, or the run stops naming which.
+    for what, path, flag in (("node", node_bin, "--node"), ("MCP client (unb)", unb_bin, "--unb"),
+                             ("browser program", browser_bin, "--browser"), ("scratch script", str(scratch_script), "--scratch-script")):
+        if not Path(path).is_file():
+            raise RuntimeError(f"no {what} at {path}: build it, or name it with init {flag}")
 
     env = dict(os.environ)
     env.update(
