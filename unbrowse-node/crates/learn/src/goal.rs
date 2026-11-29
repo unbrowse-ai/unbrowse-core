@@ -30,7 +30,24 @@ pub struct Field {
     pub shape: Shape,
     /// The goal asks for it as it is now (`live price`, `current price`): a figure of the moment, not one over a span.
     pub now: bool,
+    /// The goal asks for it only where the page shows one (`its price or date where it shows one`, `a price if any`):
+    /// an answer without it can still answer the goal, and holds it when it does.
+    pub optional: bool,
 }
+
+impl Field {
+    /// A field an answer must hold before it answers the goal: one with a shape of its own, asked for plainly.
+    pub fn required_shape(&self) -> bool {
+        self.shape != Shape::Plain && !self.optional
+    }
+}
+
+/// What a goal says after fields it asks for only where the page has them: "where it shows one", "if any", "where
+/// available". Each qualifies the fields of its own clause.
+const ONLY_WHERE_SHOWN: [&str; 12] = [
+    "where it shows one", "where it shows them", "where shown", "where there is one", "where it has one", "where available",
+    "if any", "if shown", "if available", "if it has one", "when available", "when shown",
+];
 
 /// The words that ask for a value as it is now.
 const NOW: [&str; 5] = ["live", "current", "latest", "now", "spot"];
@@ -77,14 +94,23 @@ pub fn fields(goal: &str) -> Vec<Field> {
     let goal_words = || goal.split(|c: char| !c.is_alphanumeric());
     let release = goal_words().any(|w| matches!(w, "latest" | "current" | "published" | "release"));
     let release_tag = release && goal_words().any(|w| matches!(w, "image" | "release" | "version"));
-    for w in tail.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3 && !JOINS.contains(w)) {
-        if !out.iter().any(|f| f.word == w) {
-            let shape = match stem(w) {
-                "version" if release => Shape::ReleaseVersion,
-                "tag" if release_tag => Shape::ReleaseVersion,
-                _ => shape_of(w),
-            };
-            out.push(Field { word: w.to_string(), now: now && shape == Shape::Money, shape });
+    // A clause runs to the next comma, semicolon, bracket or full stop: "and its price or date where it shows one"
+    // qualifies its own price and date, never the link an earlier clause asked for.
+    for clause in tail.split([',', ';', '(', ')', '.']) {
+        let optional = ONLY_WHERE_SHOWN.iter().any(|q| clause.contains(q));
+        for w in clause.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3 && !JOINS.contains(w)) {
+            match out.iter_mut().find(|f| f.word == w) {
+                // Asked for plainly anywhere, a field is required.
+                Some(f) => f.optional &= optional,
+                None => {
+                    let shape = match stem(w) {
+                        "version" if release => Shape::ReleaseVersion,
+                        "tag" if release_tag => Shape::ReleaseVersion,
+                        _ => shape_of(w),
+                    };
+                    out.push(Field { word: w.to_string(), now: now && shape == Shape::Money, shape, optional });
+                }
+            }
         }
     }
     out
@@ -374,7 +400,7 @@ pub fn page_holding(page: &Value, fields: &[Field], asked: &[String]) -> Holding
         let needed = if f.shape == Shape::ReleaseVersion { 1 } else { FEWEST };
         if shown >= needed {
             rendered.covered.push(f.word.clone());
-            rendered.shaped += 1;
+            rendered.shaped += usize::from(f.required_shape());
             rendered.records = rendered.records.max(shown);
         }
     }
@@ -383,7 +409,7 @@ pub fn page_holding(page: &Value, fields: &[Field], asked: &[String]) -> Holding
 }
 
 fn empty(fields: &[Field]) -> Holding {
-    Holding { shaped_asked: fields.iter().filter(|f| f.shape != Shape::Plain).count(), ..Holding::default() }
+    Holding { shaped_asked: fields.iter().filter(|f| f.required_shape()).count(), ..Holding::default() }
 }
 
 /// Which list best answers: the one with the goal's shaped fields, then the one saying back what was asked, then
@@ -448,7 +474,7 @@ fn held_one(answer: &Value, fields: &[Field], _asked: &[String]) -> Holding {
     for f in fields {
         if r.carries(f, includes_images) {
             h.covered.push(f.word.clone());
-            if f.shape != Shape::Plain {
+            if f.required_shape() {
                 h.shaped += 1;
             }
         }
@@ -472,7 +498,7 @@ fn held_reads(reads: &[Read], fields: &[Field], asked: &[String]) -> Holding {
     for f in fields {
         if half(reads.iter().filter(|r| r.carries(f, includes_images)).count()) {
             h.covered.push(f.word.clone());
-            if f.shape != Shape::Plain {
+            if f.required_shape() {
                 h.shaped += 1;
             }
         }
@@ -481,7 +507,7 @@ fn held_reads(reads: &[Read], fields: &[Field], asked: &[String]) -> Holding {
     h.records = reads.len();
     h.linked_records = half(reads.iter().filter(|r| {
         fields.iter().any(|f| f.shape == Shape::Plain && r.carries(f, includes_images))
-            && fields.iter().filter(|f| f.shape != Shape::Plain).all(|f| r.carries(f, includes_images))
+            && fields.iter().filter(|f| f.required_shape()).all(|f| r.carries(f, includes_images))
     }).count());
     h
 }
@@ -875,6 +901,28 @@ mod tests {
     }
 
     use super::*;
+
+    /// A field the goal asks for only where the page shows one (`its price or date where it shows one`, `a price if
+    /// any`) is not one the answer must hold: search results with their titles and links answer such a goal, though
+    /// none has a price or a date. Asked for plainly, a price is still required.
+    #[test]
+    fn a_field_asked_for_only_where_the_page_shows_one_is_not_required() {
+        let results: Vec<_> = (1..=10).map(|i| serde_json::json!({"titleNoFormatting":format!("Plugin {i} - WordPress.org"),"url":format!("https://wordpress.org/plugins/p{i}/"),"content":"Choose from thousands of free plugins"})).collect();
+        let answer = serde_json::json!({"cursor":{"estimatedResultCount":"1220000"},"results":results});
+        for goal in [
+            "On wordpress.org, search wordpress.org for \"plugins\" and list the first 5 results it shows (the name or title and the link of each, and its price or date where it shows one).",
+            "search for plugins and list each result's title and link, and a price if any",
+            "search for plugins: title, link and date where available",
+        ] {
+            let fields = fields(goal);
+            let holding = holding_for_goal(&answer, &fields, &["plugins".into()], goal);
+            assert!(holding.has_shapes() && holding.has_record_fields(goal, &fields), "{goal}: {holding:?}");
+        }
+        for goal in ["search for plugins and list each result's title, link and price", "search for plugins: title, link and date"] {
+            let fields = fields(goal);
+            assert!(!holding_for_goal(&answer, &fields, &["plugins".into()], goal).has_shapes(), "{goal}: a plainly asked field is required");
+        }
+    }
 
     #[test]
     fn linked_results_can_be_a_list_of_one_or_two_records() {
