@@ -758,6 +758,26 @@ def call(tool, result, is_error=False):
 
 
 class JudgeEvidence(unittest.TestCase):
+    def test_item_detail_evidence_keeps_the_final_panel(self):
+        # A map's place panel can appear well after its listing in the same snapshot.
+        listing = call("unbrowse_browse", "Search result card\n" * 450)
+        listing["input"] = {"do": ["snapshot"]}
+        click = call("unbrowse_browse", "✓ Done")
+        click["input"] = {"do": ["click", "@e13"]}
+        detail = call("unbrowse_browse", "Search listing\n" * 400 + "Overview: Harbour Market, Unit 301\n" + "Footer\n" * 260)
+        detail["input"] = {"do": ["snapshot"]}
+        address = call("unbrowse_browse", "https://example.com/places/harbour-market")
+        address["input"] = {"do": ["get", "url"]}
+        trace = [call("unbrowse_do", "earlier result " * 510)] * 8 + [listing, click, detail, address]
+        result = {"trace": trace, "answer": ANSWERED, "needed_hands": True}
+        ordinary = run_gate.judge_prompt(TASK, result)
+        prompt = run_gate.judge_prompt(dict(TASK, action="detail"), result)
+        self.assertNotIn("Overview: Harbour Market, Unit 301", ordinary)
+        self.assertIn("Overview: Harbour Market, Unit 301", prompt)
+        self.assertIn("https://example.com/places/harbour-market", prompt)
+        self.assertIn("(click): ✓ Done", prompt)
+        self.assertLessEqual(len(prompt), run_gate.JUDGE_TRACE_LIMIT + 3000)
+
     def test_a_followup_using_the_same_read_action_keeps_the_earlier_record(self):
         trace = [call("unbrowse_browse", "earlier browser result " * 180) for _ in range(20)]
         read = call("unbrowse_browse", "leading page text " * 38 + "Actual departure 9:56 PM" + " later rows" * 205)

@@ -485,7 +485,7 @@ def last_json(text):
     return None
 
 
-def judge_evidence(trace):
+def judge_evidence(trace, *, detail=False):
     replies, actions = [], []
     last_reads = {}
     for number, call in enumerate(trace, start=1):
@@ -517,12 +517,24 @@ def judge_evidence(trace):
     # Follow-up browser reads can use the same action as the read that found the record.
     reads = sorted((i for recent in last_reads.values() for i in recent), key=lambda i: len(replies[i]))
     reserve = remaining * 2 // 3
+    # Search cards can precede the selected item's panel in a single snapshot. Preserve the final
+    # content read before dividing the remaining budget. Short URL and title lookups keep their usual share.
+    detail_read = max(
+        (i for action in ("snapshot", "eval", "route") for i in last_reads.get(action, [])),
+        default=None,
+    ) if detail else None
+    if detail_read is not None:
+        reads.remove(detail_read)
+        replies[detail_read] = limit_evidence(replies[detail_read], max(0, min(reserve, TRACE_RESULT_LIMIT + 128)))
+        used = len(replies[detail_read])
+        reserve -= used
+        remaining -= used
     for position, i in enumerate(reads):
         share = reserve // (len(reads) - position)
         replies[i] = limit_evidence(replies[i], max(0, min(share, TRACE_RESULT_LIMIT + 128)))
         reserve -= len(replies[i])
         remaining -= len(replies[i])
-    other = [i for i in range(len(replies)) if i not in reads]
+    other = [i for i in range(len(replies)) if i not in reads and i != detail_read]
     # Short replies leave room for longer ones, and even middle replies retain an excerpt in time order.
     for position, i in enumerate(sorted(other, key=lambda i: len(replies[i]))):
         replies[i] = limit_evidence(replies[i], max(0, remaining // (len(other) - position)))
@@ -536,7 +548,7 @@ def judge_prompt(task, res, cold=None):
     answer is judged against nothing, and says so."""
     text = JUDGE.format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]), check=task["check"],
                         check_words=describe_check(task["check"]), answer=json.dumps(res["answer"], indent=1),
-                        seen=judge_evidence(res["trace"]) or "(no tool results)",
+                        seen=judge_evidence(res["trace"], detail=task.get("action") == "detail") or "(no tool results)",
                         needed_hands="yes" if res["needed_hands"] else "no")
     if task.get("after"):
         text += (JUDGE_WARM_READ if task.get("kind") == "read" else JUDGE_WARM).format(cold_task=taskmod.fill_dates((cold or {}).get("task_text") or task["after"]),

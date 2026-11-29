@@ -1,0 +1,26 @@
+{
+  "claim": "The final item detail read reaches the benchmark verifier within the existing evidence limit.",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "test-banks/gate",
+    "-p",
+    "test_run_gate.py",
+    "-k",
+    "item_detail_evidence"
+  ],
+  "inputs": [
+    "test-banks/gate/run_gate.py"
+  ],
+  "verifier_inputs": [
+    "test-banks/gate/test_run_gate.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T10:51:42.818116+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
