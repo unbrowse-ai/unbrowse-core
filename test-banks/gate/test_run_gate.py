@@ -131,6 +131,8 @@ class Runner(Fixture):
             assert 'forced_login_method="chatgpt"' in sys.argv
             assert "--ignore-user-config" in sys.argv
             assert 'web_search="disabled"' in sys.argv
+            assert any(sys.argv[i:i+2] == ["--disable", "apps"] for i in range(len(sys.argv)))
+            assert any(sys.argv[i:i+2] == ["--disable", "plugins"] for i in range(len(sys.argv)))
             assert "shell_tool" in sys.argv
             prompt = sys.stdin.read()
             def say(kind, **fields):

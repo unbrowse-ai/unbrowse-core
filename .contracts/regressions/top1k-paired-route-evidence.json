@@ -1,0 +1,28 @@
+{
+  "claim": "A cold task gets credit only for routes attributable to that task. Its warm prompt and verdict use the same route IDs, including routes first listed after the cold answer.",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "test-banks/gate",
+    "-p",
+    "test_bench_contracts.py",
+    "-k",
+    "async_cold_route_evidence"
+  ],
+  "inputs": [
+    "test-banks/gate/bench_contracts.py",
+    "test-banks/gate/run_gate.py",
+    "test-banks/gate/test_bench_contracts.py"
+  ],
+  "verifier_inputs": [
+    "test-banks/gate/test_bench_contracts.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T10:33:39.296373+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

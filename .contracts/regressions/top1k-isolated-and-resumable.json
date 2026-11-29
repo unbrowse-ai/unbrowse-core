@@ -1,0 +1,30 @@
+{
+  "claim": "Codex benchmark tasks and judges run with apps and plugins disabled, and resume retries infrastructure failures without repeating settled site verdicts.",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "test-banks/gate",
+    "-p",
+    "test_*.py",
+    "-k",
+    "local_codex_mode",
+    "-k",
+    "resume_retries_infra"
+  ],
+  "inputs": [
+    "test-banks/gate/local_codex.py",
+    "test-banks/gate/bench_contracts.py"
+  ],
+  "verifier_inputs": [
+    "test-banks/gate/test_*gate.py",
+    "test-banks/gate/test_bench_contracts.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T10:37:04.335735+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

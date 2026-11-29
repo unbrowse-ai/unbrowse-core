@@ -43,7 +43,8 @@ def run(args: dict) -> int:
 
     command = ["codex", "exec", "--json", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
                "--sandbox", "read-only", "--disable", "shell_tool", "--disable", "hooks",
-               "--disable", "multi_agent_v2", "-m", MODEL, "-c", 'approval_policy="never"',
+               "--disable", "apps", "--disable", "plugins", "--disable", "multi_agent_v2",
+               "-m", MODEL, "-c", 'approval_policy="never"',
                "-c", 'model_provider="openai"', "-c", 'forced_login_method="chatgpt"',
                "-c", 'model_reasoning_effort="high"', "-c", 'service_tier="fast"',
                "-c", 'web_search="disabled"', "-c", "project_doc_max_bytes=0"]

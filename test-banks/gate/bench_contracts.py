@@ -128,28 +128,37 @@ def solver_unsupported(res: dict) -> bool:
     return False
 
 
-def routes_on_node(mcp_path: str, site: str, wait_s: float = 45.0, every: float = 5.0) -> list[str]:
+def routes_on_node(mcp_path: str, site: str, wait_s: float = 45.0, every: float = 5.0,
+                   *, exclude: set[str] | None = None) -> list[str] | None:
     """The routes the node behind `mcp_path` holds for `site`, by its own listing (`unbrowse_search`, `GET /v1/routes`):
     one whose goal is the bench's on that site (`On <site>, …`, whatever host answers it), or whose site is it. Asked
     again every `every` seconds up to `wait_s`, for a learn the agent's closing of the browser started after its
-    answer. Empty when the node can't be asked or holds none."""
+    answer. Exclude routes already seen before the task. An unreadable listing is different from an empty one."""
     try:
         env = json.loads(Path(mcp_path).read_text())["mcpServers"]["unbrowse"]["env"]
         node, token = env["UNBROWSE_NODE"].rstrip("/"), env["UNBROWSE_AGENT_TOKEN"]
     except (OSError, ValueError, KeyError, TypeError):
-        return []
-    from urllib.parse import quote
+        return None
     deadline = time.monotonic() + wait_s
+    excluded = exclude or set()
     while True:
-        found: list[str] = []
+        found = None
         try:
-            req = urllib.request.Request(f"{node}/v1/routes?query={quote(site)}", headers={"authorization": f"Bearer {token}"})
+            # An empty query lists local routes only.
+            req = urllib.request.Request(f"{node}/v1/routes", headers={"authorization": f"Bearer {token}"})
             with urllib.request.urlopen(req, timeout=15) as resp:
-                listing = json.loads(resp.read().decode() or "{}")
-            for r in listing.get("routes") or []:
-                what, own = str(r.get("what") or ""), str(r.get("site") or "").lower()
-                if what.startswith(f"On {site},") or own == site or own.endswith("." + site):
-                    found.append(str(r.get("id")))
+                listing = json.load(resp)
+            if isinstance(listing, dict) and isinstance(listing.get("routes"), list):
+                found = []
+                for route in listing["routes"]:
+                    if not isinstance(route, dict) or route.get("remote"):
+                        continue
+                    route_id = route.get("id")
+                    what = str(route.get("what") or "")
+                    own = str(route.get("site") or "").lower()
+                    if isinstance(route_id, str) and route_id and route_id not in excluded:
+                        if what.startswith(f"On {site},") or own == site or own.endswith("." + site):
+                            found.append(route_id)
         except (OSError, ValueError):
             pass
         if found or time.monotonic() >= deadline:
@@ -962,6 +971,7 @@ def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bo
     is_warm = bool(task.get("after"))
     outcome = res.get("outcome") or "error"
     browsed = bool(res.get("browsed"))
+    warm_browser = res.get("warm_browser") if is_warm else None
     wall_kind = None
     solver_state = None
     node_gate = node_side_gate(res) if outcome == "set_aside" else None
@@ -978,7 +988,7 @@ def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bo
                 outcome, wall_kind, solver_state = "wall_unsolved", None, "not_tried"
             else:
                 solver_state = "unsupported" if solver_unsupported(res) else "tried"
-    key1_ok = (not browsed) if is_warm else True
+    key1_ok = not (is_warm and (browsed or warm_browser))
     passed = (outcome == "right") and key1_ok
     audit = reply_audit(res)
     if passed and audit:
@@ -1031,10 +1041,11 @@ def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bo
         summary = f"FAIL {task['id']} outcome=wall_no_solver why=a bot wall on a node with no captcha solver configured"
     elif outcome == "wall_unsolved":
         summary = f"FAIL {task['id']} outcome=wall_unsolved why=a bot wall the agent never asked the solver about (unbrowse_challenge solve)"
-    elif is_warm and browsed:
-        summary = f"FAIL_KEY1 {task['id']} warm task opened browser (warm_browsed=true)"
+    elif is_warm and (browsed or warm_browser):
+        why = warm_browser or "warm task opened browser"
+        summary = f"FAIL_KEY1 {task['id']} {why} (warm_browsed=true)"
     else:
-        why = node_gate or (res.get("judge") or {}).get("why") or res.get("fail_reason") or ""
+        why = node_gate or res.get("fail_reason") or (res.get("judge") or {}).get("why") or ""
         summary = f"FAIL {task['id']} outcome={outcome} why={why[:240]}"
     evidence = {
         "task_id": task["id"],
@@ -1044,6 +1055,7 @@ def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bo
         "key1_ok": key1_ok,
         "passed": passed,
         "browsed": browsed,
+        "warm_browser": warm_browser,
         "wall_kind": wall_kind,
         "solver": solver_state,
         "audit": audit,
@@ -1058,15 +1070,16 @@ def _evaluate_result(task: dict, res: dict, cold: dict | None = None, solver: bo
     return passed, summary, evidence
 
 
-def _judge_inputs(bench_dir: Path, cfg: dict, slug: str, task: dict, res: dict) -> dict:
-    """What a result is judged against beyond itself: a warm task's cold evidence (to beat its time), and, only for a
-    task that stopped at a wall, whether its node had a captcha solver (read from the Keychain only then)."""
-    inputs: dict = {}
-    if task.get("after"):
-        # The cold of its own chain: the site's, or the action's (`@detail`) whose warm this is.
-        cold_task = cfg.get("tasks_by_id", {}).get(task["after"]) or {"id": task["after"]}
-        cold_path = bench_dir / "evidence" / f"{contract_of(cold_task, slug)}.json"
-        inputs["cold"] = json.loads(cold_path.read_text()) if cold_path.is_file() else None
+def _paired_cold(bench_dir: Path, cfg: dict, slug: str, task: dict) -> dict | None:
+    if not task.get("after"):
+        return None
+    cold_task = cfg["tasks_by_id"][task["after"]]
+    cold_path = bench_dir / "evidence" / f"{contract_of(cold_task, slug)}.json"
+    return json.loads(cold_path.read_text()) if cold_path.is_file() else None
+
+
+def _judge_inputs(cfg: dict, cold: dict | None, res: dict) -> dict:
+    inputs = {"cold": cold}
     if res.get("outcome") == "set_aside" and "solver" in cfg:
         inputs["solver"] = solver_ready(cfg)
     return inputs
@@ -1085,6 +1098,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
     slug = cfg["slug_by_site"][site_key]
     contract_name = args.contract_name or (f"{slug}-authed" if is_authed else contract_of(task, slug))
     is_warm = bool(task.get("after"))
+    cold = _paired_cold(bench_dir, cfg, slug, task)
     out_jsonl = str(bench_dir / "results.jsonl")
 
     # Test hook for deterministic unit tests (no live Claude / Chrome).
@@ -1100,7 +1114,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
             return proc.returncode
         res = json.loads(proc.stdout.strip())
         run_gate.write_result(res, out_jsonl)
-        passed, summary, evidence = _evaluate_result(task, res, **_judge_inputs(bench_dir, cfg, slug, task, res))
+        passed, summary, evidence = _evaluate_result(task, res, **_judge_inputs(cfg, cold, res))
         evidence["contract"] = contract_name
         ev_dir = bench_dir / "evidence"
         ev_dir.mkdir(parents=True, exist_ok=True)
@@ -1170,7 +1184,9 @@ def cmd_exec(args: argparse.Namespace) -> int:
             stop_file=str(bench_dir / "STOP"),
             jobs=1,
         )
-        res = run_gate.run_one(task, rg_args, watch)
+        routes_before = routes_on_node(mcp_path, site_key, wait_s=0) if not is_warm and not is_authed else None
+        paired_routes = cold.get("saved_routes") if cold else None
+        res = run_gate.run_one(task, rg_args, watch, paired_routes=paired_routes)
         if twin_phase(task) == "none":
             def site_read(site_task: dict) -> dict:
                 return run_gate.run_one(site_task, rg_args, None)
@@ -1185,10 +1201,15 @@ def cmd_exec(args: argparse.Namespace) -> int:
                 return verdict
 
             res = held_to_the_site(task, res, site_read, judge)
-            run_gate.write_result(res, out_jsonl)
-        inputs = _judge_inputs(bench_dir, cfg, slug, task, res)
-        if not is_warm and not is_authed and res.get("outcome") == "right" and not run_gate.saved_routes(res):
-            inputs["node_routes"] = routes_on_node(mcp_path, site_of_task(task["id"]), wait_s=45.0 if closed_with_its_goal(res) else 0.0)
+            if "site_said" in res:
+                cold_result = run_gate.load_results(out_jsonl).get(task["after"])
+                res["outcome"] = run_gate.twin_outcome(res, cold_result, paired_routes=paired_routes)
+                run_gate.write_result(res, out_jsonl)
+        inputs = _judge_inputs(cfg, cold, res)
+        if routes_before is not None and res.get("outcome") == "right" and not run_gate.saved_routes(res):
+            inputs["node_routes"] = routes_on_node(
+                mcp_path, site_key, wait_s=45.0 if closed_with_its_goal(res) else 0.0, exclude=set(routes_before),
+            )
         passed, summary, evidence = _evaluate_result(task, res, **inputs)
         evidence["contract"] = contract_name
         ev_dir = bench_dir / "evidence"
@@ -1289,6 +1310,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         except ValueError:
             existing = {}
 
+    def settled(name: str) -> bool:
+        status = existing.get(name, {}).get("status")
+        if status == "FAIL":
+            path = bench_dir / "evidence" / f"{name}.json"
+            if path.is_file() and json.loads(path.read_text()).get("outcome") == "infra":
+                return False
+        return bool(status)
+
     # Each site's chains (its own cold and twins, then each further action's), or its standalone authed contract, in
     # bank order. A batch takes whole sites: every chain of a site runs on that site's node.
     chains_of = _chains(cfg, defs)
@@ -1298,7 +1327,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if authed_name in defs:
             if args.only_failed and existing.get(authed_name, {}).get("status") == "PASS":
                 continue
-            if getattr(args, "resume", False) and existing.get(authed_name, {}).get("status"):
+            if getattr(args, "resume", False) and settled(authed_name):
                 continue
             site_pairs.append((site, [(authed_name, ())]))
             continue
@@ -1307,9 +1336,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             if args.only_failed and all(existing.get(n, {}).get("status") == "PASS" for n in (cold_name, *twins)):
                 continue
             if getattr(args, "resume", False):
-                # Settled: its cold has a result, and so has every twin (or none runs: a cold that failed blocks them).
+                # Retry infrastructure failures with their whole chain on a fresh node.
                 cold_st = existing.get(cold_name, {}).get("status")
-                if cold_st and (cold_st != "PASS" or all(existing.get(n, {}).get("status") for n in twins)):
+                if settled(cold_name) and (cold_st != "PASS" or all(settled(n) for n in twins)):
                     continue
             chains.append((cold_name, twins))
         if chains:
@@ -1848,7 +1877,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--per", type=int, default=12)
     p_run.add_argument("--warm-jobs", type=int, default=3)
     p_run.add_argument("--only-failed", action="store_true", help="Only re-run sites whose cold or warm did not pass")
-    p_run.add_argument("--resume", action="store_true", help="Skip every site already settled (a run cut short goes on from where it stopped)")
+    p_run.add_argument("--resume", action="store_true", help="Retry interrupted or infrastructure-failed chains and skip settled verdicts")
     p_run.add_argument("--stop-on-fail", type=int, default=0, help="Early-stop and exit 3 after N non-wall engine failures (writes breakout.json)")
     p_run.add_argument("--stop-on-wall", action="store_true", help="Also count quarantined walls toward --stop-on-fail")
     p_run.add_argument("--dry-run", action="store_true")
