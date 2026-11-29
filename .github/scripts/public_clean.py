@@ -349,7 +349,7 @@ def gitleaks():
     return str(binary)
 
 
-def run_gitleaks(mode, target, names):
+def run_gitleaks(mode, target, names, log_opts="--all"):
     """[(path, line, rule)] the scanner found, `names` mapping its file paths back to ours. Raises on any error. The
     scanner's report holds each value; it is read here only to tell a made-up one, in a scratch folder removed at once,
     and no value is kept or printed."""
@@ -361,7 +361,7 @@ def run_gitleaks(mode, target, names):
         argv = [binary, mode, str(target), "--config", str(config), "--gitleaks-ignore-path", str(ignore),
                 "--no-banner", "--no-color", "--log-level", "error", "-f", "json", "-r", str(report), "--exit-code", "0"]
         if mode == "git":
-            argv += ["--log-opts", "--all"]
+            argv += ["--log-opts", log_opts]
         r = subprocess.run(argv, capture_output=True, text=True, env={**os.environ, "GITLEAKS_CONFIG": ""})
         if r.returncode != 0 or not report.is_file():
             raise RuntimeError(f"gitleaks exited {r.returncode}: {(r.stderr or r.stdout).strip()[-300:]}")
@@ -580,7 +580,7 @@ def audit(repo, refs):
         found += scan_text(f"commit {c[:9]} message", msg, rules, True)
     try:
         found += [Finding(p, l, r, "the secret scanner's history mode found a credential")
-                  for p, l, r in run_gitleaks("git", pathlib.Path(repo), {})]
+                  for p, l, r in run_gitleaks("git", pathlib.Path(repo), {}, " ".join(refs))]
     except Exception as e:
         found.append(Finding("(secret scanner)", 0, "secret:scanner-missing", f"gitleaks history did not run: {e}"))
     out.append(f"## history: {len(commits)} commits, {len(content)} blobs")

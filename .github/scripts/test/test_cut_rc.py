@@ -184,8 +184,9 @@ class CuttingAReleaseCandidateRunsThe1kBench(unittest.TestCase):
             self.assertIn("PUBLIC_CLEAN_OK", out)
             self.assertIn("PUBLIC_SYNC_OK", out)
             self.assertIn("sync/core-staging", s.heads(s.public_remote))
-            sync = (ROOT / ".github/workflows/public-sync.yml").read_text()
-            self.assertIn("cut_rc.py sync", sync, "public-sync.yml syncs by the same path")
+            sync = ROOT / ".github/workflows/public-sync.yml"
+            if sync.is_file():  # core's alone: the public tree leaves it out (.github/public-tree-exclude)
+                self.assertIn("cut_rc.py sync", sync.read_text(), "public-sync.yml syncs by the same path")
 
 
 class NothingSecretOrHiddenReachesThePublicRepo(unittest.TestCase):
@@ -306,6 +307,14 @@ class TheCleaner(unittest.TestCase):
         for name in (public_clean.RULES, ".github/scripts/public_clean.py", ".github/scripts/test/test_cut_rc.py"):
             found = public_clean.scan_text(name, (ROOT / name).read_text(), rules, False)
             self.assertEqual([f.text() for f in found], [], name)
+
+    def test_a_name_ending_in_auth_is_code_and_an_npmrc_token_is_a_credential(self):
+        # The audit of public's release/13.0 found `let has_proxy_auth = options.proxy_username…` read as an .npmrc.
+        rules = public_clean.load_rules((ROOT / public_clean.RULES).read_text())
+        rule = lambda text: [f.rule for f in public_clean.scan_text("x", text, rules, False)]
+        self.assertNotIn("secret:npm-auth", rule("    let has_proxy_auth = options.proxy_username.is_some();\n"))
+        token = "Zq" + "7".join("abcdefghijklmnop")
+        self.assertIn("secret:npm-auth", rule(f"//registry.npmjs.org/:_auth" + f"Token={token}\n"))
 
 
 class ThePromotionGateFindsCoresVerdict(unittest.TestCase):
