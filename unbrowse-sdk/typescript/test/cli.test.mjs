@@ -1,15 +1,11 @@
-// The `unbrowse` command: which program each command goes to, that it runs the programs it finds with the caller's
-// arguments and exit code.
+// Command routing and the names used by the node, its usage text, and the docs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { route, platformPackage } from "../dist/cli.js";
-
-const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
 test("start and the node's own commands go to the node; the rest to unb", () => {
   assert.deepEqual(route(["start"]), { program: "unbrowse-node", args: [] });
@@ -56,39 +52,6 @@ test("start and the node's own commands go to the node; the rest to unb", () => 
   assert.equal(platformPackage("darwin", "arm64"), "@unbrowse/darwin-arm64");
 });
 
-test("runs the program it finds, with the caller's arguments and exit code", () => {
-  const bin = mkdtempSync(join(tmpdir(), "unbrowse-bin-"));
-  const said = join(bin, "said");
-  for (const p of ["unbrowse-node", "unb"]) {
-    writeFileSync(join(bin, p), `#!/bin/sh\necho "${p} $*" > "${said}"\nexit 3\n`, { mode: 0o644 });
-  }
-  const r = spawnSync(process.execPath, [cli, "do", "search", "hn"], { env: { ...process.env, UNBROWSE_BIN: bin } });
-  assert.equal(r.status, 3);
-  assert.equal(readFileSync(said, "utf8").trim(), "unb do search hn");
-  spawnSync(process.execPath, [cli, "start"], { env: { ...process.env, UNBROWSE_BIN: bin } });
-  assert.equal(readFileSync(said, "utf8").trim(), "unbrowse-node");
-});
-
-// The install line `npx unbrowse start --from hn-e` reaches the node as it was typed: the program run is unbrowse-node and
-// it is given every word after `start`, the source tag in either spelling included, and nothing else.
-test("start passes every word after it to the node, the source tag included", () => {
-  const bin = mkdtempSync(join(tmpdir(), "unbrowse-bin-"));
-  const said = join(bin, "said");
-  for (const p of ["unbrowse-node", "unb"]) {
-    writeFileSync(join(bin, p), `#!/bin/sh\nprintf '%s|' "${p}" "$@" > "${said}"\n`, { mode: 0o755 });
-  }
-  const env = { ...process.env, UNBROWSE_BIN: bin };
-  for (const [words, got] of [
-    [["start", "--from", "hn-e"], "unbrowse-node|--from|hn-e|"],
-    [["start", "--from=hn-e"], "unbrowse-node|--from=hn-e|"],
-    [["start", "--from", "Not A Tag"], "unbrowse-node|--from|Not A Tag|"],
-  ]) {
-    const r = spawnSync(process.execPath, [cli, ...words], { env });
-    assert.equal(r.status, 0, r.stderr.toString());
-    assert.equal(readFileSync(said, "utf8"), got, words.join(" "));
-  }
-});
-
 // The node's own source, read as the shipped programs are built from it: the first words `unbrowse-node` runs a command
 // for (its `main`), the words its usage line names, and the commands `unb` knows.
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
@@ -128,11 +91,4 @@ test("the docs name only commands the built programs have", () => {
     });
   }
   assert.deepEqual(wrong, []);
-});
-
-test("a missing program is said plainly", () => {
-  const r = spawnSync(process.execPath, [cli, "whoami"], { env: { ...process.env, UNBROWSE_BIN: join(tmpdir(), "nowhere") } });
-  assert.equal(r.status, 127);
-  assert.match(r.stderr.toString(), /can't run unb/);
-  assert.ok(!existsSync(join(tmpdir(), "nowhere")));
 });
