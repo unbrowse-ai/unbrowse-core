@@ -8584,6 +8584,38 @@ mod tests {
         assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Token { input: "pageToken".into(), from: "/nextPageToken".into() }));
     }
 
+    /// The same, through a browsed flow as the node learns it: the page, its search, the reader scrolling to the next
+    /// page, and the flow closed with its goal. The route kept reads on by the token.
+    #[test]
+    fn a_browsed_flow_scrolled_past_its_search_keeps_how_the_search_reads_on() {
+        let _home = store::scratch_home("flow-reads-on");
+        std::fs::create_dir_all(crate::browse::capture_dir()).unwrap();
+        let site = "games.example";
+        let page = format!("https://www.{site}/discover/?Keyword=adopt");
+        let call = |t: f64, token: &str, names: [&str; 3], next: &str| {
+            let answer = serde_json::json!({ "searchResults": names.iter().enumerate().map(|(i, n)| serde_json::json!({ "name": n, "canonicalUrlPath": format!("/games/{}/{}", 9200 + i, n.replace(' ', "-").replace('!', "")) })).collect::<Vec<_>>(), "nextPageToken": next }).to_string();
+            serde_json::json!({ "type": "exchange", "t": t, "resourceType": "Fetch", "entry": { "_resourceType": "Fetch",
+                "request": { "method": "GET", "url": format!("https://apis.{site}/search-api/omni-search?searchQuery=adopt&pageToken={token}"), "headers": [] },
+                "response": { "status": 200, "headers": [{ "name": "content-type", "value": "application/json" }], "content": { "mimeType": "application/json", "text": answer } } } }).to_string()
+        };
+        let doc = serde_json::json!({ "type": "exchange", "t": 1.5, "resourceType": "Document", "entry": { "_resourceType": "Document",
+            "request": { "method": "GET", "url": page, "headers": [{ "name": "Sec-Fetch-Dest", "value": "document" }] },
+            "response": { "status": 200, "headers": [], "content": { "mimeType": "text/html", "text": "<html><head><title>Discover</title></head><body><div id=\"results\"></div></body></html>" } } } }).to_string();
+        let log = [
+            serde_json::json!({ "type": "action", "t": 1.0, "action": "navigate", "value": page }).to_string(),
+            doc,
+            call(2.0, "", ["Adopt Me!", "Raise a Family", "Adopt a Baby"], "eyJzdGFydCI6NDB9"),
+            serde_json::json!({ "type": "action", "t": 3.0, "action": "scroll", "value": "down" }).to_string(),
+            call(4.0, "eyJzdGFydCI6NDB9", ["Save a Pet", "My Daycare", "Pet Store"], "eyJzdGFydCI6ODB9"),
+        ];
+        std::fs::write(log_of(site), log.join("\n") + "\n").unwrap();
+        Marks { flow: 0.5, sent: 0.5, at: 0 }.write(site);
+        crate::browse::set_goal(site, "1:a", "search games for adopt and list the results it shows, with the name and link of each");
+        let (route, _) = learn_auto(site, "1:a", Some(5.0), "agent", &|_| {}).expect("the search is kept");
+        assert!(route.path.contains("omni-search"), "{}", route.path);
+        assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Token { input: "pageToken".into(), from: "/nextPageToken".into() }));
+    }
+
     #[test]
     fn a_call_about_a_thing_the_page_links_to_on_another_site_is_not_the_page() {
         let goal = "On pkgs.example, search pkgs.example for \"requests\", open the first result it lists, and read that result's own page: give its title, its address, and the main facts that page shows about it (such as a price, a date, an author, a rating or a description, where it shows one).";
