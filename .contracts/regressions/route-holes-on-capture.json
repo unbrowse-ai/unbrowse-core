@@ -1,0 +1,30 @@
+{
+  "claim": "An opted-in scratch capture reaches the description proposer before any agent asks for its holes",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "scripts/xray",
+    "-p",
+    "test_hole_descriptions.py",
+    "-k",
+    "test_a_new_capture"
+  ],
+  "inputs": [
+    "scripts/xray/route_holes.py",
+    "scripts/xray/xray_mcp.py",
+    "scripts/xray/test_hole_descriptions.py"
+  ],
+  "role": "execution",
+  "against": "6805caa8",
+  "verifier_inputs": [
+    "scripts/xray/test_hole_descriptions.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T13:26:21.644766+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

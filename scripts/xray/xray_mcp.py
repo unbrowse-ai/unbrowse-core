@@ -12,6 +12,7 @@ The scratch node is `ub_dir` on each call, or UB_DIR in the server's environment
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import importlib.util
 import json
 import os
@@ -170,7 +171,28 @@ TOOLS = {
     'xray_live': (live, 'Start the live x-ray page for a scratch node and return its address, for a person to open.',
                   dict(NODE, port={'type': 'integer'})),
 }
-REQUIRED = {'xray_why': ['finding'], 'xray_diff': ['before', 'after']}
+HOLE_ROUTE = dict(NODE, route={'type': 'string', 'description': 'A saved route id.'},
+                  representation={'type': 'string', 'enum': ['graph', 'body'], 'description': 'The native inspect graph (default when available) or the compiled body.'})
+
+
+@lru_cache(maxsize=1)
+def hole_reader():
+    return module('route_holes', 'route_holes.py')
+
+
+def route_holes(args, editing=False):
+    return hole_reader().describe(node_dir(args), args, editing)
+
+
+TOOLS['xray_holes'] = (route_holes, 'Read the descriptions generated from a capture, the steps supplying the answer, and each hole’s sources. Supply bindings and the revision to prepare an unbrowse_judge request for eligible captured reads.',
+    dict(HOLE_ROUTE, revision={'type': 'string'}, bindings={'type': 'object', 'description': 'Map hole ids to a caller input or a JSON pointer from an earlier step.',
+        'additionalProperties': {'oneOf': [
+            {'type': 'object', 'properties': {'input': {'type': 'string'}}, 'required': ['input'], 'additionalProperties': False},
+            {'type': 'object', 'properties': {'step': {'type': 'integer'}, 'pointer': {'type': 'string'}}, 'required': ['step', 'pointer'], 'additionalProperties': False}]}}))
+TOOLS['xray_describe_holes'] = (lambda args: route_holes(args, True), 'Describe observed holes for other agents on this machine. These descriptions are local metadata. Null restores the capture description.',
+    dict(HOLE_ROUTE, revision={'type': 'string', 'description': 'The revision returned by xray_holes.'},
+         descriptions={'type': 'object', 'additionalProperties': {'type': ['string', 'null']}, 'description': 'Map hole ids to descriptions.'}))
+REQUIRED = {'xray_holes': ['route'], 'xray_describe_holes': ['route', 'revision', 'descriptions'], 'xray_why': ['finding'], 'xray_diff': ['before', 'after']}
 
 
 def handle(msg):
@@ -214,6 +236,22 @@ def check():
 def main():
     if '--check' in sys.argv[1:]:
         sys.exit(check())
+    # An opted-in server follows its one configured scratch home even while stdin is idle.
+    worker = None
+    if os.environ.get('XRAY_DESCRIBE_ON_CAPTURE') == '1' and os.environ.get('UB_DIR') and os.environ.get('XRAY_DESCRIBE_PROGRAM'):
+        import threading
+        stop = threading.Event()
+        worker = threading.Thread(target=hole_reader().watch_captures, args=(os.environ['UB_DIR'], stop))
+        worker.start()
+    try:
+        serve()
+    finally:
+        if worker is not None:
+            stop.set()
+            worker.join()
+
+
+def serve():
     for line in sys.stdin:
         line = line.strip()
         if not line:

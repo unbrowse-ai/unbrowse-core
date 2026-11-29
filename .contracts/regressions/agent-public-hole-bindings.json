@@ -1,0 +1,30 @@
+{
+  "claim": "Agents can populate public data holes with caller slots or observed upstream JSON fields and receive a native judge request; nonexistent and forward references fail",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "scripts/xray",
+    "-p",
+    "test_hole_descriptions.py",
+    "-k",
+    "test_agent_composes"
+  ],
+  "inputs": [
+    "scripts/xray/route_holes.py",
+    "scripts/xray/xray_mcp.py",
+    "scripts/xray/test_hole_descriptions.py"
+  ],
+  "role": "behavioral",
+  "against": "6805caa8",
+  "verifier_inputs": [
+    "scripts/xray/test_hole_descriptions.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T13:25:18.592205+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

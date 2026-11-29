@@ -31,6 +31,7 @@ class Client:
     def close(self):
         self.p.stdin.close()
         self.p.wait(timeout=10)
+        self.p.stdout.close()
 
 
 def eye(**e):
@@ -47,7 +48,7 @@ class TheServer(unittest.TestCase):
 
     def test_it_lists_its_tools(self):
         names = [t['name'] for t in self.c.ask('tools/list')['result']['tools']]
-        self.assertEqual(names, ['xray_pick', 'xray_routes', 'xray_why', 'xray_diff', 'xray_live'])
+        self.assertEqual(names, ['xray_pick', 'xray_routes', 'xray_why', 'xray_diff', 'xray_live', 'xray_holes', 'xray_describe_holes'])
 
     def test_a_finding_points_at_the_engine_as_this_checkout_has_it(self):
         _, got = self.c.call('xray_why', finding='door-took-the-walk')
@@ -103,7 +104,7 @@ class TheServer(unittest.TestCase):
     def test_the_install_check_says_ok(self):
         p = subprocess.run([sys.executable, '-I', SERVER, '--check'], capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertTrue(p.stdout.startswith('XRAY_MCP_OK 5 tools'), p.stdout)
+        self.assertTrue(p.stdout.startswith('XRAY_MCP_OK 7 tools'), p.stdout)
 
     def test_a_missing_node_is_said_not_raised(self):
         r, said = self.c.call('xray_pick', ub_dir='/nonexistent/node')

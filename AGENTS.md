@@ -85,6 +85,8 @@ before the next:
 2. `xray_why`: what a finding means and the engine functions that decide it, at `file:line` in your checkout. Read
    those functions; the cause is in them or in what they were handed.
 3. `xray_routes`: each kept route's holes, findings and the code they point at.
+   Read `xray_holes` for descriptions generated from a saved route, the steps that supply its answer, and the
+   links the capture shows. Use `xray_describe_holes` to leave a description for another agent on this machine.
 4. After the fix, a fresh learn on a fresh node, and `xray_diff` from before to after: the finding is gone and
    `new_break` is false. Paste its text in the pull request, not prose.
 

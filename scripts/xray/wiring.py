@@ -509,10 +509,14 @@ def from_body(route, body):
             label, kind = place(h.get('at'))
             ways = []
             hole_ctx = None
+            possible_reads = []
             for w in h.get('ways') or []:
                 ctx = Ctx(secrets, step_n, mask=kind == 'cookie')
                 one, tree = expr(w.get('expr'), ctx)
                 hole_ctx = hole_ctx or ctx
+                for read in ctx.reads:
+                    if read not in possible_reads:
+                        possible_reads.append(read)
                 ways.append({'rung': w.get('rung', 0), 'line': one.strip(), 'tree': '\n'.join(tree), 'layers': sorted({l for l, _ in ctx.layers}),
                              'unknown': ctx.unknown, 'programs': [{k: v for k, v in p.items() if k != 'source'} for p in ctx.programs],
                              '_sources': [p['source'] for p in ctx.programs]})
@@ -531,7 +535,7 @@ def from_body(route, body):
             if person and 'person' not in [x['layer'] for x in layers]: layers.append({'layer': 'person', 'why': person})
             tied = [t for t in [tied_words(h.get('tied'))] + [tied_words(w.get('tied')) for w in h.get('ways') or []] + [x['tied'] for x in sightings] if t]
             first_expr = ((h.get('ways') or [{}])[0] or {}).get('expr') or {}
-            holes.append({'place': label, 'in': kind, 'ways': ways, 'layers': layers, 'sent': first.sent, 'reads': first.reads, 'open': bool(h.get('open')) or not ways,
+            holes.append({'place': label, 'in': kind, 'ways': ways, 'layers': layers, 'sent': first.sent, 'reads': first.reads, 'possible_reads': possible_reads, 'open': bool(h.get('open')) or not ways,
                           'fixed': pure_text, 'fold': fold, 'over': bool(h.get('over')), 'sightings': sightings, 'rung': min((w['rung'] for w in ways), default=None), 'flags': [],
                           'tied': tied, 'kinds': kinds_of_ways(h.get('ways') or []), 'findings': [],
                           '_value': first_expr.get('is') if pure_text and first_expr.get('op') == 'text' else None})
