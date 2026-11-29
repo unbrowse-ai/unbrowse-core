@@ -427,6 +427,36 @@ class NativeBenchTests(unittest.TestCase):
             self.assertEqual(results["top1k-b-example-warm"]["status"], "PASS")
             self.assertEqual(results["top1k-c-example-cold"]["status"], "FAIL")
 
+    def test_explicit_judge_rejection_invalidates_a_saved_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench = root / "bench"
+            runner = self._runner(root)
+            self.assertEqual(bench_contracts.main([
+                "init", "--bench-dir", str(bench), "--bank", str(self._bank(root, ["a.example", "b.example"])),
+                "--no-nonsense",
+            ]), 0)
+            self._run(bench, runner)
+            path = bench / "evidence" / "top1k-a-example-cold.json"
+            evidence = json.loads(path.read_text())
+            evidence["judge"] = {"meets_check": True, "finished": False, "accurate": False}
+            path.write_text(json.dumps(evidence))
+
+            verifier = GATE_DIR.parents[1] / ".contracts" / "verify_top1k_all_pass.py"
+            check = subprocess.run([sys.executable, str(verifier), str(bench)], capture_output=True, text=True)
+            self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+            self.assertIn("top1k-a-example-cold", check.stdout)
+
+            invoked = bench / "invoked.log"
+            before = len(invoked.read_text().splitlines())
+            with patch.dict(os.environ, {"BENCH_FAKE_RUNNER": str(runner)}):
+                self.assertEqual(bench_contracts.main([
+                    "run", "--bench-dir", str(bench), "--workers", "1", "--per", "1", "--resume",
+                ]), 0)
+            self.assertEqual(invoked.read_text().splitlines()[before:], ["top1k:a.example", "top1k:a.example#warm"])
+            check = subprocess.run([sys.executable, str(verifier), str(bench)], capture_output=True, text=True)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
     def test_a_warm_run_no_faster_than_its_cold_run_fails(self) -> None:
         task = {"id": "top1k:a.example#warm", "after": "top1k:a.example"}
         res = {"outcome": "right", "browsed": False, "wall_s": 3.0}

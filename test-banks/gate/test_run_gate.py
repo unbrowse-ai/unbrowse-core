@@ -208,6 +208,38 @@ class Runner(Fixture):
         self.assertEqual(res["u6:t1"]["outcome"], "unfinished")
         self.assertTrue(res["u6:t1"]["needed_hands"])
 
+    def test_explicit_judge_rejection_overrides_a_matching_check(self):
+        # The Maps detail attempt met the count but the judge could not verify the item page or some of its facts.
+        client = {"tool_text": '{"how":"called","result":{"ok":true}}', "answer": ANSWERED}
+        for finished, accurate, expected in (
+            (False, False, "confidently_wrong"),
+            (True, False, "confidently_wrong"),
+            (False, True, "unfinished"),
+        ):
+            with self.subTest(finished=finished, accurate=accurate):
+                verdict = {"meets_check": True, "finished": finished, "accurate": accurate}
+                self.out.unlink(missing_ok=True)
+                result = self.run_bank(client, "```json\n" + json.dumps(verdict) + "\n```")
+                row = result["u6:t1"]
+                self.assertFalse(row["needed_hands"])
+                self.assertEqual(row["outcome"], expected)
+
+    def test_explicit_judge_rejection_has_matching_detail_instructions(self):
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(claude="claude", model="sonnet", max_steps=20, max_turns=25)
+        for phase in ("cold", "warm"):
+            with self.subTest(phase=phase):
+                plain = dict(TASK, phase=phase)
+                detail = dict(plain, action="detail")
+                argv = run_gate.client_argv(args, detail, "mcp.json", saved=["paired"])
+                prompt = argv[argv.index("-p") + 1]
+                self.assertIn("item's own detail response", prompt)
+                self.assertIn("return \"failed\"", prompt)
+                self.assertNotIn("item's own detail response", run_gate.client_argv(args, plain, "mcp.json")[1])
+                if phase == "warm":
+                    self.assertIn('browser: "never"', prompt)
+
     def test_no_final_json_is_an_error(self):
         res = self.run_bank({"tool_text": "rows", "final": "I ran out of turns"})
         self.assertEqual(res["u6:t1"]["outcome"], "error")
