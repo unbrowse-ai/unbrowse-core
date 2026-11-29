@@ -19,7 +19,7 @@ Rules:
 When you finish, end your reply with exactly one JSON object in a ```json code block, and nothing after it:
 ```json
 {{
-  "status": "answered" | "gate" | "failed",
+  "status": "answered" | "partial" | "gate" | "failed",
   "answer": "the direct answer to the task in one or two sentences",
   "items": ["one entry per listed item, if the task asks for a list"],
   "source_url": "the page the answer came from",
@@ -27,4 +27,4 @@ When you finish, end your reply with exactly one JSON object in a ```json code b
   "notes": "anything that limits confidence"
 }}
 ```
-Use "gate" only when a bot check, an uncompletable sign-in/2FA wall, a paywall or a geo block stopped you. Use "failed" when you could not get the data for any other reason. Omit "gate" when status is not "gate".
+Use "partial" when the page itself shows fewer items than the task asks for: list what it shows, every one real. Use "gate" only when a bot check, an uncompletable sign-in/2FA wall, a paywall or a geo block stopped you. Use "failed" when you could not get the data for any other reason. Omit "gate" when status is not "gate".
