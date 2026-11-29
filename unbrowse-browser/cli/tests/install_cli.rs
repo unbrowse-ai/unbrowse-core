@@ -34,13 +34,21 @@ fn install_prefers_cached_chrome_without_access_to_the_manifest() {
     {
         use std::os::unix::fs::PermissionsExt;
 
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o644)).unwrap();
-        let unusable = install(&["install", "--prefer-cache"]);
-        assert!(
-            !unusable.status.success(),
-            "a cached Chrome without execute permission cannot pass setup"
-        );
-        assert!(String::from_utf8_lossy(&unusable.stderr).contains("Failed to fetch version info"));
+        let mut modes = vec![0o644];
+        if unsafe { libc::geteuid() } != 0 {
+            modes.push(0o655);
+        }
+        for mode in modes {
+            fs::set_permissions(&executable, fs::Permissions::from_mode(mode)).unwrap();
+            let unusable = install(&["install", "--prefer-cache"]);
+            assert!(
+                !unusable.status.success(),
+                "the installer must reject an inaccessible Chrome with mode {mode:o}"
+            );
+            assert!(
+                String::from_utf8_lossy(&unusable.stderr).contains("Failed to fetch version info")
+            );
+        }
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
