@@ -335,7 +335,7 @@ class NativeBenchTests(unittest.TestCase):
         code = textwrap.dedent("""\
             import argparse, json, os
             ap = argparse.ArgumentParser(); ap.add_argument("--bench-dir"); ap.add_argument("--task-id"); a = ap.parse_args()
-            tid = a.task_id; warm = tid.endswith("#warm"); site = tid.replace("top1k:", "").replace("#warm", "")
+            tid = a.task_id; warm = tid.endswith(("#warm", "#again")); site = tid.replace("top1k:", "").replace("#warm", "").replace("#again", "")
             with open(os.path.join(a.bench_dir, "invoked.log"), "a") as f: f.write(tid + "\\n")
             names = lambda k: [s for s in os.environ.get(k, "").split(",") if s]
             out = {"id": tid, "phase": "warm" if warm else "cold", "outcome": "right", "browsed": not warm,
@@ -345,11 +345,12 @@ class NativeBenchTests(unittest.TestCase):
             if none:
                 out.update(phase="warm", browsed=False, wall_s=float(os.environ.get("WARM_S", "0.5")),
                            outcome="confidently_wrong" if site in names("ECHO") else "right")
+            if "@" in site and os.environ.get("ACTION_COLD_S") and not warm: out["wall_s"] = float(os.environ["ACTION_COLD_S"])
             if warm or none: out["after"] = "top1k:" + site
             elif not none: out["trace"] = [{"tool": "mcp__unbrowse__unbrowse_walk", "input": {}, "is_error": False, "said": {"route": "r-" + site}}]
             if site in names("LEAK") and not none:
                 out["answer"] = {"status": "answered", "items": ["Plans — jar:currentURLplans/"]}
-            if site in names("FAIL") and not none:
+            if site.split("@")[0] in names("FAIL") and not none and ("@" not in site or os.environ.get("FAIL_ACTIONS")):
                 out.update(outcome="honest_fail", judge={"why": "no data"})
             if site in names("WALL") and not warm and not none:
                 out.update(outcome="set_aside", judge={"wall_kind": "bot"},
@@ -525,6 +526,70 @@ class NativeBenchTests(unittest.TestCase):
             self.assertIn("top1k-b-example-none", json.loads((bench_dir / "pass-floor.json").read_text())["sites"]["b.example"]["twins"])
             self._run(bench_dir, self._runner(root), ECHO="a.example")
             self.assertEqual(bench_contracts.main(["ratchet", "--bench-dir", str(bench_dir)]), 1, "a twin that passed and stopped is CHANGED")
+
+    def _bank_with_values(self, root: Path) -> Path:
+        bank = root / "bank.json"
+        bank.write_text(json.dumps({"schema_version": 1, "cases": [
+            {"site": "a.example", "kind": "search", "url": "https://a.example/s?q={q}", "goal": "search a", "values": ["one", "two", "three"]},
+            {"site": "r.example", "kind": "read", "url": "https://r.example/", "goal": "read r's front page"}]}))
+        return bank
+
+    def test_each_site_gets_more_actions_than_its_one_task_each_a_chain_of_its_own(self) -> None:
+        """Lewis, 29 Nov 2026: "dont just do search, do more actions per site". With --actions a search site also opens
+        a result's own page, reads its next page of results and asks a third value; a read site opens an item's page
+        and a section from its menu. Each action learns on its own cold and is replayed on its own warm, which depends
+        on that cold alone; the third value is a twin of the site's cold."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench_dir = root / "bench"
+            self.assertEqual(bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(self._bank_with_values(root)), "--actions"]), 0)
+            reg = bench_dir / ".contracts" / "regressions"
+            names = sorted(p.stem for p in reg.glob("top1k-*.json") if p.stem != bench_contracts.RATCHET)
+            self.assertEqual(names, sorted([
+                "top1k-a-example-cold", "top1k-a-example-warm", "top1k-a-example-none", "top1k-a-example-again",
+                "top1k-a-example-detail-cold", "top1k-a-example-detail-warm", "top1k-a-example-next-cold", "top1k-a-example-next-warm",
+                "top1k-r-example-cold", "top1k-r-example-warm",
+                "top1k-r-example-detail-cold", "top1k-r-example-detail-warm", "top1k-r-example-section-cold", "top1k-r-example-section-warm"]))
+            req = lambda n: json.loads((reg / f"{n}.json").read_text()).get("requires")
+            self.assertEqual(req("top1k-a-example-detail-warm"), ["top1k-a-example-detail-cold"])
+            self.assertEqual(req("top1k-a-example-again"), ["top1k-a-example-cold"])
+            self.assertIsNone(req("top1k-a-example-detail-cold"), "an action learns on its own cold")
+            tasks = json.loads((bench_dir / "bench-config.json").read_text())["tasks_by_id"]
+            again = tasks["top1k:a.example#again"]
+            self.assertEqual((again["value"], again["after"]), ("three", "top1k:a.example"))
+            detail = tasks["top1k:a.example@detail"]
+            self.assertNotIn("after", detail)
+            self.assertIn('"one"', detail["task"]) ; self.assertIn("first result", detail["task"])
+            self.assertIn("second result", tasks["top1k:a.example@detail#warm"]["task"])
+            self.assertEqual(tasks["top1k:a.example@detail#warm"]["after"], "top1k:a.example@detail")
+            self.assertTrue(all(t["check"].startswith("count>=") for k, t in tasks.items() if "@" in k), "every action is held to a count")
+            self.assertEqual(bench_contracts.site_of_task("top1k:a.example@detail#warm"), "a.example")
+            # Without --actions a site has only its task, as the release gate does.
+            plain = root / "plain"
+            self.assertEqual(bench_contracts.main(["init", "--bench-dir", str(plain), "--bank", str(self._bank_with_values(root))]), 0)
+            self.assertFalse(list((plain / ".contracts" / "regressions").glob("*-detail-*.json")))
+
+    def test_an_actions_warm_is_judged_against_its_own_cold_and_a_sites_colds_run_before_its_warms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench_dir = root / "bench"
+            self.assertEqual(bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(self._bank_with_values(root)), "--actions"]), 0)
+            # The detail cold takes 0.3 s, so its warm (0.5 s) is slower than its own cold, though faster than the site's.
+            self._run(bench_dir, self._runner(root), ACTION_COLD_S="0.3")
+            results = self._results(bench_dir)
+            self.assertEqual(results["top1k-a-example-warm"]["status"], "PASS")
+            self.assertEqual(results["top1k-a-example-again"]["status"], "PASS")
+            self.assertEqual(results["top1k-a-example-detail-warm"]["status"], "FAIL", "judged against the detail cold's 0.3 s")
+            ev = json.loads((bench_dir / "evidence" / "top1k-a-example-detail-warm.json").read_text())
+            self.assertEqual(ev["cold_wall_s"], 0.3)
+            invoked = (bench_dir / "invoked.log").read_text().split()
+            twin = lambda t: t.endswith(("#warm", "#none", "#again"))
+            mine = [t for t in invoked if t.startswith("top1k:a.example")]
+            self.assertLess(max(i for i, t in enumerate(mine) if not twin(t)), min(i for i, t in enumerate(mine) if twin(t)), mine)
+            # Every action runs, whatever the site's own task did; and an action that passes joins its site's floor.
+            floor = json.loads((bench_dir / "pass-floor.json").read_text())["sites"]
+            self.assertIn("top1k-a-example-detail-cold", floor["a.example"]["twins"])
+            self.assertNotIn("top1k-a-example-detail-warm", floor["a.example"]["twins"], "the floor holds only what passed")
 
     def test_a_reply_with_a_placeholder_or_a_link_that_is_no_address_fails_the_audit(self) -> None:
         task = {"id": "top1k:a.example"}
