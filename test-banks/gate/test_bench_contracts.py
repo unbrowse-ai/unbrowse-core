@@ -877,10 +877,10 @@ class NativeBenchTests(unittest.TestCase):
                   "answer": {"status": "answered", "items": ["Pricing - /plans", "KV - /kv"]}}
         asked, judged = [], []
 
-        def site_says(items):
+        def site_says(items, outcome="right"):
             def read(task):
                 asked.append(task)
-                return {"outcome": "right", "answer": {"status": "answered" if items else "failed", "items": items}}
+                return {"outcome": outcome, "answer": {"status": "answered" if items else "failed", "items": items}}
             return read
 
         def judge(task, res):
@@ -898,9 +898,17 @@ class NativeBenchTests(unittest.TestCase):
         self.assertEqual(out["outcome"], "confidently_wrong", "records where the site itself shows none are the route's own")
         self.assertEqual(judged, [], "nothing to judge against: the first verdict stands")
 
+        out = bench_contracts.held_to_the_site(
+            twin, dict(served), site_read=site_says(["Pricing - /plans"], "confidently_wrong"), judge=judge,
+        )
+        self.assertEqual(out["outcome"], "confidently_wrong", "a rejected reference read cannot promote the warm")
+        self.assertEqual(judged, [], "the standard for comparison must first pass its own check")
+        self.assertNotIn("site_said", out)
+
+        asked.clear()
         honest = {"outcome": "right", "answer": {"status": "answered", "items": []}}
         self.assertIs(bench_contracts.held_to_the_site(twin, honest, site_read=site_says(["x"]), judge=judge), honest)
-        self.assertEqual(len(asked), 1, "a twin that served nothing asks the site nothing")
+        self.assertEqual(asked, [], "a twin that served nothing asks the site nothing")
 
     def test_a_bot_wall_the_solver_never_saw_is_the_engines_failure(self) -> None:
         task = {"id": "top1k:w.example"}

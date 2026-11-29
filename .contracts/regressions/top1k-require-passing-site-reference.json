@@ -1,0 +1,26 @@
+{
+  "claim": "A rejected site reference read cannot promote a failed warm benchmark result.",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "test-banks/gate",
+    "-p",
+    "test_bench_contracts.py",
+    "-k",
+    "test_a_nonsense_twin_is_held_to_what_the_site_itself_shows_for_the_word"
+  ],
+  "inputs": [
+    "test-banks/gate/bench_contracts.py"
+  ],
+  "verifier_inputs": [
+    "test-banks/gate/test_bench_contracts.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T11:14:15.196692+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
