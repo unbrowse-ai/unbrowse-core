@@ -162,6 +162,15 @@ class Runner(Fixture):
         self.assertEqual(res["outcome"], "infra")
         self.assertTrue(res["fail_reason"].startswith("credential: "), res["fail_reason"])
 
+    def test_codex_usage_limit_stops_the_bank_after_one_client(self):
+        refusal = "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again later."
+        with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
+            self.run_bank({"tool_text": "rows", "final": refusal}, ids="u6:t1,u6:t2")
+        rows = run_gate.load_results(str(self.out))
+        self.assertEqual(set(rows), {"u6:t1"})
+        self.assertEqual(rows["u6:t1"]["outcome"], "infra")
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 1)
+
     def test_a_spent_credential_stops_the_run_instead_of_writing_a_thousand_errors(self):
         with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
             self.run_bank({"tool_text": "rows", "final": "Credit balance is too low"}, ids="u6:t1,u6:t2")
