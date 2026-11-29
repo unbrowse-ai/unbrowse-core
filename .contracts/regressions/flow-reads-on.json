@@ -1,0 +1,20 @@
+{
+  "claim": "A flow paged past the call it picked learns how that call reads on, and a learn still holds its browsing once",
+  "test": [
+    "sh",
+    ".contracts/verify_flow_reads_on.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/learn.rs",
+    ".contracts/verify_flow_reads_on.sh"
+  ],
+  "verifier_inputs": [
+    ".contracts/verify_flow_reads_on.sh"
+  ],
+  "qualified": {
+    "at": "2026-11-29T06:28:20.034697+00:00",
+    "by": "control",
+    "control": "sed -i '' 's/        if let Some(j) = next_repeat(trace, index, \\&in_flow) {/        if let Some(j) = None::<usize>.filter(|_| next_repeat(trace, index, \\&in_flow).is_some()) {/' unbrowse-node/app/src/learn.rs",
+    "exit": 101
+  }
+}
