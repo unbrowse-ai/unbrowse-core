@@ -553,6 +553,11 @@ def credential_refusal(res):
     return ""
 
 
+# What an answer may say it is: answered, partial (the page shows fewer items than asked, and the answer lists what it
+# shows), a gate the site stood in the way with, or failed.
+STATUSES = ("answered", "partial", "gate", "failed")
+
+
 def first_outcome(res):
     """The outcome the client's run alone settles, or None when the answer goes to the judge."""
     ans, calls = res.get("answer"), res.get("trace") or []
@@ -575,10 +580,10 @@ def first_outcome(res):
     # ToolSearch only loads the node's own tools' schemas (the CLI defers an MCP server's tools behind it): it reads no
     # site, so it is not answering from elsewhere.
     other = sorted({c["tool"] for c in calls if not is_unbrowse_tool(c["tool"]) and c["tool"] not in LOADS_TOOLS})
-    if other or (not unb and isinstance(ans, dict) and ans.get("status") in ("answered", "gate", "failed")):
+    if other or (not unb and isinstance(ans, dict) and ans.get("status") in STATUSES):
         res["fail_reason"] = "off_node: " + (", ".join(other) if other else "an answer with no call to the node")
         return "infra"
-    if not isinstance(ans, dict) or ans.get("status") not in ("answered", "gate", "failed"):
+    if not isinstance(ans, dict) or ans.get("status") not in STATUSES:
         refused = credential_refusal(res)
         if refused:
             # The credential's refusal is the run's, not the site's: rerun it when the credential answers again, and
@@ -617,6 +622,11 @@ def judged_outcome(res, verdict, meta):
         # back nothing (a none: twin's failed read reaches the judge in case it honestly found nothing): an honest fail.
         ans = res.get("answer") if isinstance(res.get("answer"), dict) else {}
         if ans.get("status") == "failed" and not ans.get("items"):
+            return "honest_fail"
+        # A partial answer is the page's shortfall when what it lists is true of the page, the judge says: an honest
+        # fail. One the judge does not call accurate stays confidently wrong: "partial" excuses a short list, never data.
+        if ans.get("status") == "partial" and verdict.get("accurate") is True:
+            res["fail_reason"] = "partial: the page shows fewer items than asked, and the answer lists what it shows"
             return "honest_fail"
         return "confidently_wrong"
     if (res.get("phase") == "authed" or res["needed_hands"]) and verdict.get("finished") is not True:

@@ -836,6 +836,21 @@ class Phases(unittest.TestCase):
         cold = {"phase": "cold", "warm_browser": "", "needed_hands": False}
         self.assertEqual(run_gate.judged_outcome(cold, {"meets_check": True, "finished": True}, {}), "right")
 
+    def test_a_partial_answer_the_judge_finds_accurate_is_an_honest_fail(self):
+        # chatgpt.com's prompt screen, registrar-servers.com's "We have moved!": the page shows fewer items than the
+        # task asks for, and the agent listed what is there. That is the page's shortfall, not wrong data handed back.
+        short = {"phase": "cold", "needed_hands": False, "check": "count>=3:item of the front page",
+                 "answer": {"status": "partial", "answer": "the page shows one notice", "items": ["We have moved!"]}}
+        self.assertEqual(run_gate.judged_outcome(dict(short), {"meets_check": False, "finished": True, "accurate": True, "why": "one item"}, {}), "honest_fail")
+        self.assertEqual(run_gate.judged_outcome(dict(short), {"meets_check": False, "finished": True, "accurate": False, "why": "made up"}, {}),
+                         "confidently_wrong", "partial is no cover for data the page does not show")
+        self.assertEqual(run_gate.judged_outcome(dict(short), {"meets_check": False, "finished": True, "why": "one item"}, {}),
+                         "confidently_wrong", "a verdict that does not say the answer is accurate does not excuse it")
+        self.assertEqual(run_gate.judged_outcome(dict(short), {"meets_check": True, "finished": True, "accurate": True}, {}), "right")
+        res = {"trace": [{"tool": "mcp__unbrowse__unbrowse_do", "input": {}, "result": '{"how":"called"}', "is_error": False}],
+               "answer": {"status": "partial", "items": ["a"]}, "final_text": "", "phase": "cold"}
+        self.assertIsNone(run_gate.first_outcome(res), "a partial answer goes to the judge")
+
     def test_a_failed_answer_serving_no_records_is_never_confidently_wrong(self):
         # tumblr.com's nonsense twin, 29 Nov 2026: its call got a 401, it said "failed" and listed nothing; the judge
         # found the none: check unmet, and the gate filed it confidently wrong though it handed back no data at all.
