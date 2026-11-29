@@ -6,3 +6,7 @@ hoy ?san	a client's name
 /home/deck	a person's home folder
 lewis-6d8	the owner's Cloudflare account subdomain
 garan2314	a person's private email
+garvee	a client's name
+\bdaemon-hub@|board\.unbrowse\.si	the owner's private agent hub and its board
+(?:127\.0\.0\.1|localhost):(?:808[2-5]|8091)\b	a port of the owner's private agent hub on his machine
+(?<![\d.])(?:100\.101\.77\.52|100\.102\.13\.42|100\.105\.25\.76|100\.109\.179\.110|100\.110\.181\.18|100\.110\.242\.87|100\.110\.6\.25|100\.119\.4\.28|100\.122\.56\.41|100\.123\.71\.13|100\.124\.140\.92|100\.125\.26\.61|100\.67\.11\.99|100\.70\.93\.109|100\.72\.142\.28|100\.80\.221\.56|100\.81\.2\.57|100\.86\.107\.47|100\.88\.122\.34|100\.90\.66\.50|100\.95\.58\.122|100\.96\.103\.65|100\.97\.148\.92|100\.98\.157\.91|100\.98\.188\.54)(?![\d.])	an address of one of the owner's machines on his private network (its git server among them)

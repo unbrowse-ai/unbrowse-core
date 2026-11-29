@@ -2,7 +2,9 @@
 # .github/public-tree-exclude (the contracts' sources, the internal ledgers and the agents' and CI's process docs;
 # Lewis, 27 Nov 2026: "scrub public repo on CI for unnecessary docs like REQUIREMENTS.md"), with the public repo's own
 # files (.github/public-tree-keep) left alone. The tree is checked first (public_tree.py check: no client, home folder
-# or account named, no link to a path left out) and nothing leaves when it fails. The sync is one commit on the public
+# or account named, no link to a path left out), then built and cleaned by cut_rc.py sync, the same path a release
+# candidate's cut takes (public_clean.py: secrets, captured sessions, hidden information; UNB-307), and nothing leaves
+# when either fails. The sync is one commit on the public
 # branch sync/core-staging and one pull request from it into public staging, updated in place by the next push; it
 # merges there as any pull request does. It never pushes to public staging or main.
 #
@@ -39,37 +41,21 @@ jobs:
           filter: blob:none
       - name: Check the public tree
         run: python3 -I .github/scripts/public_tree.py check
+      # The same build and cleaning phase a release candidate's cut runs (cut_rc.py, UNB-307): one commit on public
+      # staging with no core history, cleaned (secrets, captured sessions, hidden information) before anything leaves;
+      # a refusal pushes nothing.
       - name: Sync it into a pull request on unbrowse-ai/unbrowse
         env:
           GH_TOKEN: ${{ secrets.PUBLIC_SYNC_TOKEN }}
           SHA: ${{ github.sha }}
           PUBLIC: unbrowse-ai/unbrowse
-          BRANCH: sync/core-staging
         run: |
           if [ -z "$GH_TOKEN" ]; then
             echo "::error::PUBLIC_SYNC_TOKEN is not set in the public-sync environment, so nothing was synced: a fine-grained token on $PUBLIC with Contents, Pull requests and Workflows read and write (docs/OPERATIONS.md)"
             exit 1
           fi
-          gh repo clone "$PUBLIC" public -- --branch staging --filter=blob:none --quiet
           gh auth setup-git
-          git -C public switch -q -C "$BRANCH"
-          python3 -I .github/scripts/public_tree.py sync --dest public --report body.md --source "$SHA"
-          short=${SHA:0:9}
-          title="feat: sync unbrowse-core staging $short"
-          cd public
-          if git diff --cached --quiet; then
-            echo "PUBLIC_SYNC_NONE public staging already holds core $short's public tree"
-            exit 0
-          fi
-          git -c user.name="unbrowse-sync" -c user.email="unbrowse-sync@users.noreply.github.com" \
-            commit -q -m "$title" -m "From unbrowse-core staging $SHA, less .github/public-tree-exclude."
-          git push -q --force origin "$BRANCH"
-          open=$(gh pr list --repo "$PUBLIC" --head "$BRANCH" --base staging --state open --json number --jq '.[0].number // empty')
-          if [ -n "$open" ]; then
-            gh pr edit "$open" --repo "$PUBLIC" --title "$title" --body-file ../body.md
-          else
-            gh pr create --repo "$PUBLIC" --base staging --head "$BRANCH" --title "$title" --body-file ../body.md
-            open=$(gh pr list --repo "$PUBLIC" --head "$BRANCH" --base staging --state open --json number --jq '.[0].number')
-          fi
-          echo "PUBLIC_SYNC_OK $PUBLIC#$open holds core $short"
-          { echo "Public sync: $PUBLIC#$open, core \`$short\`"; echo; cat ../body.md; } >> "$GITHUB_STEP_SUMMARY"
+          python3 -I .github/scripts/cut_rc.py sync --sha "$SHA" --no-fetch --public "https://github.com/$PUBLIC.git" \
+            --public-repo "$PUBLIC" --record "$RUNNER_TEMP/clean.txt" | tee "$RUNNER_TEMP/sync.txt"
+          { echo "### Public sync, core \`${SHA:0:9}\`"; echo; echo '```'; grep -v '^  ' "$RUNNER_TEMP/sync.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          grep -q -E '^PUBLIC_SYNC_(OK|NONE)' "$RUNNER_TEMP/sync.txt"
