@@ -1100,6 +1100,7 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
     let pieces: Vec<(usize, &String)> = segs.iter().enumerate().filter(|(_, s)| s.len() >= 2).collect();
     let mut said = said_back(&segs, &answering);
     said.extend(worded);
+    said.extend(listed_among_siblings(&u, &segs, trace));
     let named = |at: &std::collections::BTreeSet<usize>| -> Vec<(String, String)> {
         at.iter()
             .map(|&i| {
@@ -1175,7 +1176,53 @@ pub fn data_names(data: &serde_json::Value, subject: &[String]) -> bool {
     subject.iter().any(|t| names_it(&text, t))
 }
 
-/// The pieces of a page's path that a call answering it carries, in any place, and whose answer says back as one of
+/// The pieces of a page's path it differs from its siblings by, where the walk shows the list it was opened from: an
+/// answer (a search's JSON, a page's links) that lists this page's own address beside at least two others of the same
+/// shape. Those pieces are the item (`/games/{id}/{name}` among a search's results); the pieces every sibling shares
+/// are the collection's address (`games`). The page's own document is no list it was opened from.
+fn listed_among_siblings(page: &url::Url, segs: &[String], trace: &Trace) -> std::collections::BTreeSet<usize> {
+    let mut out = std::collections::BTreeSet::new();
+    let own: Vec<String> = segs.iter().map(|s| s.to_lowercase()).collect();
+    if own.iter().filter(|s| !s.is_empty()).count() < 2 {
+        return out;
+    }
+    let host = page.host_str().map(site_of).unwrap_or_default();
+    let path_of = |v: &str| -> Option<Vec<String>> {
+        let url = if v.starts_with('/') && !v.starts_with("//") { page.join(v).ok()? } else { url::Url::parse(v).ok().filter(|u| matches!(u.scheme(), "http" | "https"))? };
+        if url.host_str().map(site_of).unwrap_or_default() != host {
+            return None;
+        }
+        url.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().to_lowercase()).collect())
+    };
+    for e in trace.exchanges.iter().filter(|e| e.url.path() != page.path()) {
+        let listed: Vec<String> = if let Some(answer) = e.json_body() {
+            unbrowse_learn::slots::json_leaves(&answer).into_iter().map(|(_, v)| v).collect()
+        } else if unbrowse_learn::page::is_markup(&e.response_mime, e.response_body.as_deref().unwrap_or_default()) {
+            let read = unbrowse_learn::page::read(e.response_body.as_deref().unwrap_or_default(), &e.url);
+            read["links"].as_array().map(|l| l.iter().filter_map(|x| x["url"].as_str().map(String::from)).collect()).unwrap_or_default()
+        } else {
+            continue;
+        };
+        let paths: Vec<Vec<String>> = listed.iter().filter_map(|v| path_of(v)).filter(|p| p.len() == own.len()).collect();
+        if !paths.contains(&own) {
+            continue;
+        }
+        // Siblings share at least one piece with the page in its place (the collection), and differ in another.
+        let siblings: Vec<&Vec<String>> = paths.iter().filter(|p| **p != own && p.iter().zip(&own).any(|(a, b)| a == b && !a.is_empty())).collect();
+        if siblings.len() < 2 {
+            continue;
+        }
+        for i in 0..own.len() {
+            // A piece the item is named by is its own: no sibling has it in that place.
+            if !own[i].is_empty() && siblings.iter().all(|p| p[i] != own[i]) {
+                out.insert(i);
+            }
+        }
+    }
+    out
+}
+
+/// The pieces of a page's path that a call answering it carries, in any place, and whose answer says back as one of/// The pieces of a page's path that a call answering it carries, in any place, and whose answer says back as one of
 /// its own values: what the page is about (a package, a repository's owner and name), which the next page of the
 /// same kind asks about in its place. A site's own route words (`repos`, `downloads`, `api`) are carried too, but an
 /// answer never says them back. A value said back whole may span pieces (`@scope/name`, `owner/repo`), and a piece may
@@ -4480,6 +4527,9 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
     // few lines. A search service the page uses on another site lists what it found, and is not this. A goal for one
     // thing is left to the readers that judge one thing.
     let elsewhere = url::Url::parse(page).ok().and_then(|p| p.host_str().map(site_of)).zip(e.url.host_str().map(site_of)).is_some_and(|(here, there)| here != there);
+    if about_a_link_of_the_page(trace, page, e) {
+        return Some("it is another site's call about a thing the page links to there: it fills the box beside the link, not the page".into());
+    }
     if list && !e.is_main_document() && elsewhere && h.covered.is_empty() && h.records <= 1 {
         return Some("it is another site's call, and its answer lists nothing and holds none of what was asked for: it was told about the page, and answers nothing".into());
     }
@@ -4720,7 +4770,29 @@ fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String], goal: &str
     goal::holding(&serde_json::Value::Null, fields, asked)
 }
 
-/// Whether the page asked for, as its document was served on this walk, lists many things: at least `goal::FEWEST`
+/// Whether `e`, a call to another site, is about a thing the page asked for links to on that site: a link of the
+/// page's own document goes to `e`'s site, and `e`'s path carries that link's whole path (`github.com/psf/requests`,
+/// and `api.github.com/repos/psf/requests`). Two pieces at least, so a link to a site's front page or one section names
+/// nothing in particular.
+fn about_a_link_of_the_page(trace: &Trace, page: &str, e: &Exchange) -> bool {
+    let Ok(asked) = url::Url::parse(page) else { return false };
+    let there = e.url.host_str().map(site_of).unwrap_or_default();
+    if e.is_main_document() || there == asked.host_str().map(site_of).unwrap_or_default() {
+        return false;
+    }
+    let pieces = |u: &url::Url| -> Vec<String> { u.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(|p| p.to_lowercase()).collect()).unwrap_or_default() };
+    let sent = pieces(&e.url);
+    let same = |d: &&Exchange| d.url.host_str() == asked.host_str() && d.url.path().trim_end_matches('/') == asked.path().trim_end_matches('/');
+    main_pages(trace).filter(same).any(|doc| {
+        let read = unbrowse_learn::page::read(doc.response_body.as_deref().unwrap_or_default(), &doc.url);
+        read["links"].as_array().into_iter().flatten().filter_map(|l| l["url"].as_str()).filter_map(|l| url::Url::parse(l).ok()).any(|link| {
+            let named = pieces(&link);
+            link.host_str().map(site_of).unwrap_or_default() == there && named.len() >= 2 && sent.windows(named.len()).any(|w| w == named.as_slice())
+        })
+    })
+}
+
+/// Whether the page asked for, as its document was served on this walk, lists many things: at least `goal::FEWEST`/// Whether the page asked for, as its document was served on this walk, lists many things: at least `goal::FEWEST`
 /// links with words of their own (`shows_document_records`).
 fn page_lists_many(trace: &Trace, page: &str) -> bool {
     let Ok(asked) = url::Url::parse(page) else { return false };
@@ -7776,11 +7848,15 @@ fn learn_from_flow(
             // to what the goal asks, and to what the page's query asked.
             let fills = |i: usize| !trace.exchanges[i].is_main_document() && trace.exchanges[i].json_body().is_some() && shown.asks_for(&trace.exchanges[i]);
             let queried = asked_values(&page, &[]);
+            // A call that fills the page is held to the goal without the page's address (its pieces ask it nothing), but a
+            // call about a thing the page links to on another site is that box's, whatever it fills.
             let passes = |i: usize| {
-                goal.is_none_or(|g| {
-                    let (about, asked) = if fills(i) { ("", &queried) } else { (page.as_str(), &values) };
-                    fails_goal(&trace.exchanges[i], g, about, asked, &landed(trace), trace).is_none()
-                }) && shows_nothing(&trace.exchanges[i], &shown, site, &values, goal.unwrap_or_default()).is_none()
+                !about_a_link_of_the_page(trace, &page, &trace.exchanges[i])
+                    && goal.is_none_or(|g| {
+                        let (about, asked) = if fills(i) { ("", &queried) } else { (page.as_str(), &values) };
+                        fails_goal(&trace.exchanges[i], g, about, asked, &landed(trace), trace).is_none()
+                    })
+                    && shows_nothing(&trace.exchanges[i], &shown, site, &values, goal.unwrap_or_default()).is_none()
             };
             // With a goal, the rule picks as a walk's does (`rule_pick`): by what each answer holds of the goal (records
             // that say back what was asked over a call that only scores higher), not by score alone.
@@ -8464,6 +8540,51 @@ mod tests {
         let mut again = walked("GET", "https://widget.example/element/v1?q=ingress&callback=api123", r#"api123({"error":{"code":429,"message":"unusual traffic"}});"#, false);
         again.resource_type = Some("Script".into());
         assert!(the_pages_ask_was_refused(&Trace { exchanges: vec![bare, code, again], inputs: vec![] }, "https://docs.example/search/?q=ingress", "docs.example").is_some());
+    }
+
+    /// The walk that exposed it: a package index's project page, read for "that result's own page: its title, its
+    /// address and the main facts that page shows". The page links to the project's repository on another site
+    /// (`github.com/psf/requests`), and its sidebar fills a box from that site's call about it
+    /// (`api.github.com/repos/psf/requests`). Picked as "the call that fills the page", the route sent the caller's
+    /// package into the repository's address under the first package's owner: every other package was a 404. A call to
+    /// the site a link of the page goes to, whose path carries that link's whole path, is about the linked thing.
+    #[test]
+    fn a_call_about_a_thing_the_page_links_to_on_another_site_is_not_the_page() {
+        let goal = "On pkgs.example, search pkgs.example for \"requests\", open the first result it lists, and read that result's own page: give its title, its address, and the main facts that page shows about it (such as a price, a date, an author, a rating or a description, where it shows one).";
+        let page = "https://pkgs.example/project/requests/";
+        let doc = walked("GET", page, r#"<html><head><title>requests · PyPI</title></head><body><h1>requests 2.34.2</h1><p>Released: May 14, 2026</p><p>Python HTTP for Humans.</p><a href="https://github.com/psf/requests">Homepage</a></body></html>"#, true);
+        let repo = walked("GET", "https://api.github.com/repos/psf/requests", r#"{"full_name":"psf/requests","description":"A simple, yet elegant, HTTP library.","stargazers_count":53000,"created_at":"2011-02-13T18:38:17Z","html_url":"https://github.com/psf/requests"}"#, false);
+        let trace = Trace { exchanges: vec![doc.clone(), repo.clone()], inputs: vec![] };
+        let why = fails_goal(&repo, goal, page, &["requests".to_string()], "", &trace);
+        assert!(why.as_deref().is_some_and(|w| w.contains("links to")), "{why:?}");
+        // A search service on another site, sent the word the page was asked, is the page's own search: it stands.
+        let search_page = "https://docs.example/search/?q=ingress";
+        let sdoc = walked("GET", search_page, r#"<html><body><a href="https://github.com/docs/site">Source</a><div id="results"></div></body></html>"#, true);
+        let cse = walked("GET", "https://cse.search.example/cse/element/v1?q=ingress", r#"{"results":[{"title":"Ingress","url":"https://docs.example/ingress/"},{"title":"Ingress controllers","url":"https://docs.example/ingress-controllers/"},{"title":"Ingress classes","url":"https://docs.example/ingress-class/"}]}"#, false);
+        let trace = Trace { exchanges: vec![sdoc, cse.clone()], inputs: vec![] };
+        assert!(!fails_goal(&cse, "search the docs", search_page, &["ingress".to_string()], "", &trace).as_deref().is_some_and(|w| w.contains("links to")));
+    }
+
+    /// The walk that exposed it: a game search, then the first result's own page, read for "search games for
+    /// \"adopt\", open the first result it lists, and read that result's own page". The game page's address
+    /// (`/games/920587237/Adopt-Me`) was one of the addresses the search answer listed, beside its siblings
+    /// (`/games/89537559330901/Raise-the-Biggest-Family`): the pieces it differs from them by are the item, and a
+    /// route that reads it reads the second result in its place. Kept with no input, it read the first game forever.
+    #[test]
+    fn a_page_opened_from_a_list_takes_the_pieces_its_siblings_differ_by_as_inputs() {
+        let goal = "On games.example, search games for \"adopt\", open the first result it lists, and read that result's own page: give its title, its address, and the main facts that page shows about it.";
+        let page = "https://www.games.example/games/920587237/Adopt-Me";
+        let search = walked("GET", "https://apis.games.example/search-api/omni-search?searchQuery=adopt",
+            r#"{"searchResults":[{"contents":[{"canonicalUrlPath":"/games/920587237/Adopt-Me","name":"Adopt Me!"}]},{"contents":[{"canonicalUrlPath":"/games/89537559330901/Raise-the-Biggest-Family","name":"Raise the Biggest Family"}]},{"contents":[{"canonicalUrlPath":"/games/6158357460/Adopt-and-Raise-a-Baby","name":"Adopt and Raise a Baby!"}]}]}"#, false);
+        let doc = walked("GET", page, r#"<html><head><title>Adopt Me! | Play</title></head><body><div data-universe-id="383310974"></div><h1>Adopt Me!</h1></body></html>"#, true);
+        let trace = Trace { exchanges: vec![search, doc.clone()], inputs: vec![] };
+        let (got, _) = path_inputs(page, goal, &trace);
+        let values: Vec<&str> = got.iter().map(|(_, v)| v.as_str()).collect();
+        assert!(values.contains(&"920587237"), "{got:?}");
+        assert!(!values.contains(&"games"), "the collection's own word is the address: {got:?}");
+        // Opened by itself, with no list it came from, its pieces are read as before.
+        let alone = Trace { exchanges: vec![doc], inputs: vec![] };
+        assert!(path_inputs(page, goal, &alone).0.iter().all(|(_, v)| v != "920587237"));
     }
 
     /// The walk that exposed it: a news front page, read for "up to 5 of the main items it shows … with the title of
