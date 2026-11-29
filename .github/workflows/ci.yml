@@ -367,7 +367,17 @@ jobs:
       # that, so they run here, one at a time. A walk that can't start its browser fails (UNB-208).
       - name: Test the engine's walks in a real browser
         working-directory: unbrowse-node/crates/browser
-        run: cargo test --locked -- --ignored --test-threads=1 --skip windows_process
+        env:
+          BROWSER_TEST_RUNNER: ${{ runner.name }}
+        run: |
+          if [[ "$BROWSER_TEST_RUNNER" == steam-machine-gitea* ]]; then
+            # Keep the browser profiles on the job container's filesystem. The shared runner
+            # data drive delayed Chrome's debugger beyond its startup limit in Gitea run 40639.
+            browser_test_tmp=$(mktemp -d "$HOME/.unbrowse-engine-test.XXXXXX")
+            trap 'rm -rf -- "$browser_test_tmp"' EXIT
+            export TMPDIR="$browser_test_tmp"
+          fi
+          cargo test --locked -- --ignored --test-threads=1 --skip windows_process
       # Upstream's own suite, as upstream runs it, plus the fork's module (`cli/src/native/unbrowse/`). What the node
       # needs of the browser in a real one (the capture log, a secret named, a replay) is the node job's learn_shop
       # and replay_shop tests.
