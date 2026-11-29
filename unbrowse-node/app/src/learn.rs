@@ -1179,11 +1179,17 @@ pub fn data_names(data: &serde_json::Value, subject: &[String]) -> bool {
 /// The pieces of a page's path it differs from its siblings by, where the walk shows the list it was opened from: an
 /// answer (a search's JSON, a page's links) that lists this page's own address beside at least two others of the same
 /// shape. Those pieces are the item (`/games/{id}/{name}` among a search's results); the pieces every sibling shares
-/// are the collection's address (`games`). The page's own document is no list it was opened from.
+/// are the collection's address (`games`). A one-piece address (`/docs`) is a section: its siblings are the other
+/// one-piece addresses the same list gives (a menu's `/pricing`, `/faq`), and its one piece is the input; a section's
+/// own page shows that menu too. A one-piece address with a query is a page asked by it, never a section. An item's own
+/// document is no list it was opened from.
 fn listed_among_siblings(page: &url::Url, segs: &[String], trace: &Trace) -> std::collections::BTreeSet<usize> {
     let mut out = std::collections::BTreeSet::new();
     let own: Vec<String> = segs.iter().map(|s| s.to_lowercase()).collect();
-    if own.iter().filter(|s| !s.is_empty()).count() < 2 {
+    let pieces = own.iter().filter(|s| !s.is_empty()).count();
+    // A one-piece address asked by its query (`/search/?q=…`) names the site's page for the asking, not a section: the
+    // caller's value is in the query, and the piece is the site's word.
+    if pieces == 0 || (pieces == 1 && page.query_pairs().next().is_some()) {
         return out;
     }
     let host = page.host_str().map(site_of).unwrap_or_default();
@@ -1194,12 +1200,14 @@ fn listed_among_siblings(page: &url::Url, segs: &[String], trace: &Trace) -> std
         }
         url.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().to_lowercase()).collect())
     };
-    for e in trace.exchanges.iter().filter(|e| e.url.path() != page.path()) {
+    // An item's own document lists what is beside it (related items), not the list it was opened from; a section's
+    // own page carries the site's menu, which lists it beside its siblings as the front page's does.
+    for e in trace.exchanges.iter().filter(|e| pieces == 1 || e.url.path() != page.path()) {
         let listed: Vec<String> = if let Some(answer) = e.json_body() {
             unbrowse_learn::slots::json_leaves(&answer).into_iter().map(|(_, v)| v).collect()
         } else if unbrowse_learn::page::is_markup(&e.response_mime, e.response_body.as_deref().unwrap_or_default()) {
-            let read = unbrowse_learn::page::read(e.response_body.as_deref().unwrap_or_default(), &e.url);
-            read["links"].as_array().map(|l| l.iter().filter_map(|x| x["url"].as_str().map(String::from)).collect()).unwrap_or_default()
+            // Every link, its menus too: a section is opened from a menu, which a page's read leaves out.
+            unbrowse_learn::controls::hrefs(e.response_body.as_deref().unwrap_or_default(), &e.url).into_iter().map(String::from).collect()
         } else {
             continue;
         };
@@ -1207,8 +1215,12 @@ fn listed_among_siblings(page: &url::Url, segs: &[String], trace: &Trace) -> std
         if !paths.contains(&own) {
             continue;
         }
-        // Siblings share at least one piece with the page in its place (the collection), and differ in another.
-        let siblings: Vec<&Vec<String>> = paths.iter().filter(|p| **p != own && p.iter().zip(&own).any(|(a, b)| a == b && !a.is_empty())).collect();
+        // Siblings share at least one piece with the page in its place (the collection), and differ in another. A
+        // section's one piece shares nothing: its siblings are the list's other one-piece addresses.
+        let siblings: Vec<&Vec<String>> = paths
+            .iter()
+            .filter(|p| **p != own && !p.iter().all(|x| x.is_empty()) && (pieces == 1 || p.iter().zip(&own).any(|(a, b)| a == b && !a.is_empty())))
+            .collect();
         if siblings.len() < 2 {
             continue;
         }
@@ -8631,6 +8643,30 @@ mod tests {
         let cse = walked("GET", "https://cse.search.example/cse/element/v1?q=ingress", r#"{"results":[{"title":"Ingress","url":"https://docs.example/ingress/"},{"title":"Ingress controllers","url":"https://docs.example/ingress-controllers/"},{"title":"Ingress classes","url":"https://docs.example/ingress-class/"}]}"#, false);
         let trace = Trace { exchanges: vec![sdoc, cse.clone()], inputs: vec![] };
         assert!(!fails_goal(&cse, "search the docs", search_page, &["ingress".to_string()], "", &trace).as_deref().is_some_and(|w| w.contains("links to")));
+    }
+
+    /// The walk that exposed it: an IP-lookup site's front page, then the first section its main menu links to
+    /// (`/docs`), read for "open the first section its front page's main menu links to, and list up to 5 of its items".
+    /// The section's address is one piece, and the menu lists it beside its siblings (`/pricing`, `/faq`): that piece is
+    /// the section, and the route reads the second section in its place. Kept with no input, the warm asked it for the
+    /// second section and handed back the first's records as the second's.
+    #[test]
+    fn a_section_opened_from_the_menu_takes_its_one_piece_as_the_input() {
+        let goal = "On ipapi.example, open the first section its front page's main menu links to, and list up to 5 of the items that section's page shows, with the title of each and its link where it has one.";
+        let front = walked("GET", "https://ipapi.example/", r#"<html><body><nav><a href="/docs">API Docs</a><a href="/pricing">Pricing</a><a href="/faq">FAQ</a><a href="/contact">Contact</a></nav><main><p>Fast IP geolocation</p></main></body></html>"#, true);
+        let page = "https://ipapi.example/docs";
+        let docs = walked("GET", page, r#"<html><head><title>API Docs</title></head><body><a href="/docs/json">JSON</a><a href="/docs/xml">XML</a><a href="/docs/csv">CSV</a></body></html>"#, true);
+        let trace = Trace { exchanges: vec![front, docs.clone()], inputs: vec![] };
+        let (got, _) = path_inputs(page, goal, &trace);
+        assert!(got.iter().any(|(_, v)| v == "docs"), "{got:?}");
+        // Opened by itself, with no menu it came from, a one-piece address is read as before.
+        let alone = Trace { exchanges: vec![docs], inputs: vec![] };
+        assert!(path_inputs(page, goal, &alone).0.iter().all(|(_, v)| v != "docs"));
+        // A section's own page carries the menu too: opened straight at its address (the browser sent there, the front
+        // page read by another walk), the menu it shows lists it beside its siblings all the same.
+        let menued = walked("GET", page, r#"<html><head><title>API Docs</title></head><body><nav><a href="/docs">API Docs</a><a href="/pricing">Pricing</a><a href="/faq">FAQ</a></nav><a href="/docs/json">JSON</a><a href="/docs/xml">XML</a></body></html>"#, true);
+        let own_menu = Trace { exchanges: vec![menued], inputs: vec![] };
+        assert!(path_inputs(page, goal, &own_menu).0.iter().any(|(_, v)| v == "docs"), "{:?}", path_inputs(page, goal, &own_menu).0);
     }
 
     /// The walk that exposed it: a game search, then the first result's own page, read for "search games for

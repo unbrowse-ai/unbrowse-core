@@ -110,18 +110,22 @@ pub fn form_address_pieces(html: &str, page: &Url) -> Vec<String> {
     out
 }
 
+/// Every link of a page, its menus and footer too, resolved against `page`: what a reader can follow from it. A page's
+/// read (`page::read`) keeps the links that carry its content; this is all of them.
+pub fn hrefs(html: &str, page: &Url) -> Vec<Url> {
+    Html::parse_document(html).select(&sel("a[href]")).filter_map(|a| a.value().attr("href").and_then(|h| page.join(h).ok())).collect()
+}
+
 /// The pieces of `page`'s path its own links say are where the site lives: a piece that most of the page's links to
 /// its own host carry in the same place (`/en/` on a page whose menus, footer and results all begin `/en/`). A value
 /// the page was asked sits in its own address and in few of its links: the menus go elsewhere without it. Only
 /// where the page links to enough of its own site to say so. Lowercased, with each piece's place.
 pub fn link_address_pieces(html: &str, page: &Url) -> Vec<(usize, String)> {
     const ENOUGH_LINKS: usize = 12;
-    let doc = Html::parse_document(html);
     let pieces = |u: &Url| -> Vec<String> { u.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(|p| p.to_lowercase()).collect()).unwrap_or_default() };
     let here = pieces(page);
-    let links: Vec<Vec<String>> = doc
-        .select(&sel("a[href]"))
-        .filter_map(|a| a.value().attr("href").and_then(|h| page.join(h).ok()))
+    let links: Vec<Vec<String>> = hrefs(html, page)
+        .into_iter()
         .filter(|to| to.host_str() == page.host_str() && to.path() != page.path() && to.path() != "/")
         .map(|to| pieces(&to))
         .collect();

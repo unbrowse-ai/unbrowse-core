@@ -1095,6 +1095,21 @@ fn a_routes_steps_that_are_not_plain_reads_are_said() {
     assert!(route_json(&r).get("also_sends").is_none(), "a route of reads says nothing extra");
 }
 
+/// A route that takes no input reads one page and answers for that page alone, and its reply says so, naming the page.
+/// The walk that exposed it: a section route learned on a site's first menu section (`/docs`); asked for the second
+/// section, the node declined, the agent called the route by its id, and handed the first section's records back as the
+/// second's, with nothing in the reply to say they were one page's.
+#[test]
+fn a_route_with_no_input_says_it_answers_only_its_own_page() {
+    let mut r = route("docs", "ipapi.example", "Read docs on ipapi.example", &[]);
+    r.root = "https://ipapi.example/docs".into();
+    r.graph = serde_json::from_value(json!({ "steps": [step_of("GET", "https://ipapi.example/docs", json!([]))], "provisional": false })).unwrap();
+    let notes = input_notes(&r, &HashMap::new());
+    assert!(notes.iter().any(|n| n.contains("takes no input") && n.contains("https://ipapi.example/docs")), "{notes:?}");
+    let asked = route("sp", "shop.example", "search shop", &["q"]);
+    assert!(!input_notes(&asked, &HashMap::new()).iter().any(|n| n.contains("takes no input")), "a route with inputs reads what it is asked");
+}
+
 /// A value with a space in a piece of the address finds nothing on a site that writes such pieces another way: the
 /// caller hears so, and how the site wrote the one the walk saw.
 #[test]

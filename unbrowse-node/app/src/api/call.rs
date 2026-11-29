@@ -832,6 +832,7 @@ fn report_failed_stake(node: &Arc<Node>, a: &Agent, entry_id: &str) {
 
 /// What the caller should know of how its values went out. A value with a space in a piece of the address reaches the
 /// site as `%20`, and a site that writes such pieces its own way (`gluten-free`) finds nothing, with nothing to say why.
+/// A route that takes no input says which one page it answers for.
 pub(super) fn input_notes(route: &store::Route, given: &HashMap<String, String>) -> Vec<String> {
     use unbrowse_learn::{slots::Loc, Class};
     let in_path = |name: &str| route.graph.steps.iter().flat_map(|s| &s.fields).find_map(|f| match (&f.loc, &f.class) {
@@ -845,6 +846,14 @@ pub(super) fn input_notes(route: &store::Route, given: &HashMap<String, String>)
         notes.push(format!("{name} goes into the address as a piece of its path, and a site may find nothing for a space there{form}"));
     }
     notes.sort();
+    // A route that takes no input asks the site the same thing every time: its answer is one page's, whatever the
+    // caller wanted. Said with the page, so an answer for another item or section is never taken from it.
+    if route.inputs.is_empty() {
+        notes.push(format!(
+            "this route takes no input: it reads {} and answers for that page only; another page (another item, the next section) needs a route of its own, so ask unbrowse_do for that page",
+            route.root
+        ));
+    }
     notes
 }
 
