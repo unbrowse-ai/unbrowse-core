@@ -52,7 +52,7 @@ pub enum Waiting {
     /// Listed under the owner's wallet's identity, and waiting for the wallet to sign it (`listings_to_sign`): this node
     /// doesn't hold the wallet's key, and no other key signs for it (R1.12, issue #184).
     Unsigned,
-    /// It stays on this node: learned before the owner signed in, or no one has signed in yet (R2.8).
+    /// It stays on this node: learned while the owner kept the node off the network, or before it joined (R2.8).
     Local { signed_in: bool },
     /// It will be listed once the owner has seen which routes the node shares (`share_status`).
     Preview,

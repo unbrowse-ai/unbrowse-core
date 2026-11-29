@@ -654,8 +654,9 @@ impl Route {
         self.listing.is_some() || self.yours || !self.judged.is_empty()
     }
 
-    /// Whether this route stays on the node for good, learned before the owner signed in at `since` (or with no
-    /// sign-in yet): its own mark, or for a record from before the mark, when it was learned (R2.8).
+    /// Whether this route stays on the node for good: its own mark, made as it is learned while the owner keeps the
+    /// node off the network, or for a record from before the mark, whether it was learned before the node joined at
+    /// `since` (R2.8).
     pub fn local_since(&self, since: Option<u64>) -> bool {
         self.local.unwrap_or_else(|| since.is_none_or(|t| self.learned_at < t))
     }
@@ -1188,10 +1189,13 @@ pub fn update_route(id: &str, change: impl FnOnce(&mut Route)) -> Result<Option<
 /// stats, and whose it is).
 pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
     let _held = routes_held();
-    // Learned while the node was off the network, it stays on the node for good (R2.8), whether or not it had joined
-    // before the owner turned it off; learned again after, it still does.
+    // Learned while the owner keeps the node off the network, it stays on the node for good (R2.8, R1.35), whether or
+    // not it had joined before they turned it off; learned again after, it still does. A node still waiting for its
+    // owner to answer the terms isn't one they keep off: what it learns lists only once they join, after the preview
+    // (R2.14a), and is never marked to stay.
     let since = crate::link::on_network_now();
-    route.local = Some(route.local.unwrap_or(false) || since.is_none());
+    let kept_off = crate::terms::standing(&load_settings()) == crate::terms::Standing::KeptOff;
+    route.local = Some(route.local.unwrap_or(false) || kept_off);
     if let Some(old) = load_route(&route.id) {
         if old.listing.is_some() || (old.yours && !route.yours) {
             return Ok((old, false));
@@ -2787,6 +2791,20 @@ mod route_record_tests {
         s.peer_network = false;
         save_settings(&s).unwrap();
         assert_eq!(keep_learned(route("off1")).unwrap().0.local, Some(true));
+    }
+
+    /// The Deck, 7 to 11 November 2026: a release began waiting for the owner to answer the terms before joining, and
+    /// every route the node learned in those days was marked to stay on it for good, though the owner never chose to
+    /// keep it off, so none of them could ever be shared (its X routes among them). Waiting on the terms isn't keeping
+    /// the node off: what it learns then is listed only once the owner joins, after the preview, like any route.
+    #[test]
+    fn a_route_learned_while_the_terms_wait_is_not_kept_on_the_node() {
+        scratch_home("terms-due-learns");
+        crate::link::set_node("0x00000000000000000000000000000000000000a2");
+        save_settings(&Settings { peer_network: true, terms_accepted: None, ..Settings::default() }).unwrap();
+        assert_eq!(crate::terms::standing(&load_settings()), crate::terms::Standing::TermsDue);
+        assert!(crate::link::on_network_now().is_none(), "not on the network while the terms wait");
+        assert_eq!(keep_learned(route("due1")).unwrap().0.local, Some(false));
     }
 
     #[test]
