@@ -160,14 +160,28 @@ const BLOCKS: [&str; 26] = ["p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "td",
 /// Every node under an element `selector` names.
 fn chrome(doc: &Html, selector: &str) -> std::collections::HashSet<ego_tree::NodeId> {
     let sel = Selector::parse(selector).expect("static selector");
-    doc.select(&sel).flat_map(|e| e.descendants().map(|n| n.id())).collect()
+    doc.select(&sel)
+        .filter(|e| {
+            // An article header contains the result title, its link and its byline.
+            !(e.value().name() == "header"
+                && e.value().attr("role") != Some("banner")
+                && e.ancestors().filter_map(scraper::ElementRef::wrap).any(|a| a.value().name() == "article"))
+        })
+        .flat_map(|e| e.descendants().map(|n| n.id()))
+        .collect()
 }
 
 /// The page's main region: `main`, its ARIA role, the ids pages use for it, or an article, the first that sits outside
 /// the page's chrome (`skipped`) and reads something. None when the page names none.
 fn main_region<'d>(doc: &'d Html, skipped: &std::collections::HashSet<ego_tree::NodeId>) -> Option<scraper::ElementRef<'d>> {
-    let sel = Selector::parse("main, [role=main], #main, #content, #main-content, [id*=main], article").expect("static selector");
-    doc.select(&sel).filter(|e| !skipped.contains(&e.id())).find(|e| e.descendants().any(|n| !skipped.contains(&n.id()) && n.value().as_text().is_some_and(|t| !t.trim().is_empty())))
+    // A promotion may itself be an article. Prefer an explicit main landmark anywhere in the document.
+    let readable = |e: &scraper::ElementRef<'_>| {
+        !skipped.contains(&e.id()) && e.descendants().any(|n| !skipped.contains(&n.id()) && n.value().as_text().is_some_and(|t| !t.trim().is_empty()))
+    };
+    ["main, [role=main]", "#main, #content, #main-content, [id*=main], article"].into_iter().find_map(|selector| {
+        let sel = Selector::parse(selector).expect("static selector");
+        doc.select(&sel).find(readable)
+    })
 }
 
 /// Whether a page, as served, says nothing but the ask back: in its content (its main region where it marks one,
@@ -308,6 +322,34 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&
         Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => (state, false),
         _ => (page, true),
     }
+}
+
+/// Links in repeated content headings of the same level as the one opened, in document order.
+pub fn linked_headings(body: &str, base: &url::Url, opened: &url::Url) -> Option<(String, Vec<url::Url>)> {
+    let doc = Html::parse_document(body);
+    let skipped = chrome(&doc, CHROME);
+    let sel = Selector::parse("h2 a[href], h3 a[href], h4 a[href]").unwrap();
+    let depth = opened.path_segments()?.count();
+    let mut links = Vec::new();
+    for a in doc.select(&sel).filter(|a| !skipped.contains(&a.id())) {
+        let Some(url) = a.value().attr("href").and_then(|href| base.join(href).ok()) else { continue };
+        if url.origin() != opened.origin() || url.query().is_some() || url.fragment().is_some() || url.path_segments().is_none_or(|p| p.count() != depth) {
+            continue;
+        }
+        let level = a.ancestors().filter_map(scraper::ElementRef::wrap).map(|n| n.value().name()).find(|name| matches!(*name, "h2" | "h3" | "h4"))?;
+        // Different sections can list articles of the same shape. Only siblings in the clicked result's list
+        // can establish the varying pieces. Cards in repeated article or list-item elements share their parent.
+        let card = a.ancestors().filter_map(scraper::ElementRef::wrap).find(|e| matches!(e.value().name(), "article" | "li"));
+        let group = if let Some(card) = card {
+            card.parent()?.id()
+        } else {
+            a.ancestors().filter_map(scraper::ElementRef::wrap).find(|e| matches!(e.value().name(), "section" | "main" | "body"))?.id()
+        };
+        links.push((group, level, url, squash(&a.text().collect::<Vec<_>>().join(" "))));
+    }
+    let (group, level, _, text) = links.iter().find(|(_, _, u, _)| u == opened)?;
+    let siblings: Vec<_> = links.iter().filter(|(g, l, u, _)| g == group && l == level && u != opened).map(|(_, _, u, _)| u.clone()).collect();
+    (!text.is_empty() && !siblings.is_empty()).then(|| (text.clone(), siblings))
 }
 
 /// The links the received markup actually rendered. Preserve distinct query strings and the first text for a URL.
@@ -696,6 +738,17 @@ mod tests {
         let body = r#"<!doctype html><html><body><div id="promo">Deals today</div><main><p>Steel flask</p></main></body></html>"#;
         let page = read(body, &"https://www.shop.example/s?k=flask".parse().unwrap());
         assert_eq!(page["text"].as_str().unwrap(), "Steel flask");
+    }
+
+    #[test]
+    fn main_article_wins_over_the_promotional_article_above_it() {
+        let html = r#"<html><body><article>Support our fundraiser.</article><main>
+            <article><header><h2><a href="/news/story">Town library opens</a></h2></header>
+            <p>Its reading room opens on Monday.</p></article></main></body></html>"#;
+        let page = read(html, &"https://news.example/".parse().unwrap());
+        let text = page["text"].as_str().unwrap();
+        assert!(text.contains("reading room") && !text.contains("fundraiser"), "wrong article body: {text}");
+        assert_eq!(page["links"][0]["text"], "Town library opens");
     }
 
     /// A search page's results are its main region's: a header's menu of a hundred links would spend the answer's text

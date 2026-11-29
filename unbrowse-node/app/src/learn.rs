@@ -6831,7 +6831,14 @@ fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Si
         }
         // A page only read is kept when what answered it is plain: the call that carries the page's own inputs, or
         // the one the agent's stated goal for the page picks.
-        Ok(Outcome::Route { route, by, at, carries_page, notes, secrets }) if by == "what was typed" || (until.is_some() && (carries_page || goal.is_some())) => {
+        Ok(Outcome::Route { route, by, at, carries_page, notes, secrets, listing }) if by == "what was typed" || (until.is_some() && (listing.is_some() || carries_page || goal.is_some())) => {
+            if let Some(listing) = listing {
+                let listed = known(&listing).map(Ok).unwrap_or_else(|| keep_browsed(*listing, &site, who, &id, eye));
+                match listed {
+                    Ok(r) => crate::browse::note_learned(&site, browsing, &r.id),
+                    Err(e) => eprintln!("   [learn] {site}: could not keep the source listing: {e}"),
+                }
+            }
             // A value the walk shows the site only checks leaves the record, now that it is known to be one.
             for value in &secrets {
                 if let Err(why) = crate::browse::forget(&site, value) {
@@ -7327,7 +7334,7 @@ enum Outcome {
     /// A route: the call that sent what was typed (`by` "what was typed", sent at `at`), or for a flow that only
     /// read, the call that answered (`carries_page`: it sent the page's own inputs).
     /// `secrets`: what was typed that the walk shows the site only checks, still written as typed in the record.
-    Route { route: Route, by: &'static str, notes: Vec<String>, at: f64, carries_page: bool, secrets: Vec<String> },
+    Route { route: Route, listing: Option<Box<Route>>, by: &'static str, notes: Vec<String>, at: f64, carries_page: bool, secrets: Vec<String> },
     /// Something was typed, but it left by no call the browser records.
     Unsent(String),
     /// Nothing to learn.
@@ -7570,6 +7577,88 @@ fn with_flow<T>(session: &mut unbrowse_learn::session::Session, within: impl Fn(
     out
 }
 
+/// Identify the public document opened by an actual anchor click. A document that happened to load
+/// after a click is insufficient: the captured listing must name it, and its visible title must agree.
+fn clicked_article(session: &unbrowse_learn::session::Session, site: &str, since: f64, until: f64, goal: Option<&str>) -> Option<(Route, Route, f64)> {
+    if session.actions.iter().any(|a| a.t > since && a.t <= until && (a.secret || a.gives_a_value())) {
+        return None;
+    }
+    let action = session.actions.iter().rev().find(|a| a.t > since && a.t <= until && a.kind != "read")?;
+    if action.kind != "click" {
+        return None;
+    }
+    let href = action.locator.as_deref()?.strip_prefix("a[href=\"")?.strip_suffix("\"]")?;
+    let docs = || {
+        session.trace.exchanges.iter().enumerate().filter(|(n, e)| {
+            let t = session.time_of(*n);
+            t > since && t <= until && e.is_main_document()
+        })
+    };
+    let public_html = |e: &Exchange| {
+        e.method == "GET"
+            && e.status == 200
+            && e.request_header("authorization").is_none()
+            && e.request_header("cookie").is_none()
+            && unbrowse_learn::page::is_markup(&e.response_mime, e.response_body.as_deref().unwrap_or_default())
+    };
+    let (_, listing) = docs().rfind(|(n, _)| session.time_of(*n) <= action.t)?;
+    if !public_html(listing) {
+        return None;
+    }
+    let target = listing.url.join(href).ok()?;
+    if target.origin() != listing.url.origin()
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.query().is_some()
+        || target.fragment().is_some()
+        || target == listing.url
+        || !target.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site))
+    {
+        return None;
+    }
+    let (n, detail) = docs().next_back()?;
+    if session.time_of(n) < action.t || detail.url != target || !public_html(detail) {
+        return None;
+    }
+    if page_asks_for_person(detail) || unbrowse_learn::answer::not_an_answer(detail, false).is_some() {
+        return None;
+    }
+    let listing_body = listing.response_body.as_deref()?;
+    let (label, siblings) = unbrowse_learn::page::linked_headings(listing_body, &listing.url, &target)?;
+    let body = detail.response_body.as_deref()?;
+    let read = unbrowse_learn::page::read(body, &target);
+    if read["text"].as_str()?.trim().len() <= label.len() || !unbrowse_learn::page::headings(body).iter().any(|title| title.eq_ignore_ascii_case(&label)) {
+        return None;
+    }
+    let parts: Vec<_> = target.path_segments()?.collect();
+    let mut extra = Vec::new();
+    for (i, segment) in parts.iter().enumerate() {
+        if !segment.is_empty() && siblings.iter().any(|u| u.path_segments().and_then(|p| p.skip(i).next()) != Some(*segment)) {
+            let value = percent_encoding::percent_decode_str(segment).decode_utf8().ok()?.into_owned();
+            if value.contains('/') || extra.iter().any(|(_, v)| v == &value) {
+                return None;
+            }
+            extra.push((format!("path_{i}"), value));
+        }
+    }
+    if extra.is_empty() {
+        return None;
+    }
+    let trace = Trace { inputs: walk_inputs(target.as_str(), &extra, &[]), exchanges: vec![detail.clone()] };
+    let what = goal.unwrap_or("Read a linked article");
+    let route = route_of(&trace, 0, what, target.as_str(), false, &[], &[], None).ok()?;
+    if route.write || route.inputs.is_empty() {
+        return None;
+    }
+    let listing_url = listing.url.as_str();
+    let listing_trace = Trace { inputs: walk_inputs(listing_url, &[], &[]), exchanges: vec![listing.clone()] };
+    let listing_route = route_of(&listing_trace, 0, "Read the listing and its article links", listing_url, false, &[], &[], None).ok()?;
+    if listing_route.write {
+        return None;
+    }
+    Some((route, listing_route, session.time_of(n)))
+}
+
 /// The pick, from the flow of a browsed session: after `since`, up to `until`. Each value typed in the flow is sent
 /// by the first call after it that carries it (and after `sent`, the last send already learned); the route is the
 /// latest such send. A flow that typed nothing was reading: its page's own inputs (the query, a searched path) are
@@ -7588,6 +7677,9 @@ fn learn_from_flow(
     eye: Sink,
     known_page: Option<&str>,
 ) -> Result<Outcome, Unread> {
+    if let Some((route, listing, at)) = clicked_article(session, site, since, until, goal) {
+        return Ok(Outcome::Route { route, by: "the clicked article", listing: Some(Box::new(listing)), notes: Vec::new(), at, carries_page: false, secrets: Vec::new() });
+    }
     let within = |t: f64| t > since && t <= until;
     // The page the flow is on: the last one opened, in the part of the log read, else the one the node noted when it
     // was opened (`known_page`); the site's front page only when neither is known.
@@ -7708,7 +7800,7 @@ fn learn_from_flow(
         let route = socket_route(session, j, since, until, &page, goal)?;
         eye(Eye::Picked { walk: id.to_string(), index: j, method: "WS".into(), host: route.site.clone(), path: route.path.clone(), by: "what was typed", reasons: vec!["it sent the latest thing typed, over the page's socket".into()] });
         let secrets = unnamed(frame_values(session, since, until, &page).into_iter().filter(|(_, _, secret)| *secret).map(|(_, v, _)| v));
-        return Ok(Outcome::Route { route, by: "what was typed", notes, at: session.sockets[j].t, carries_page: false, secrets });
+        return Ok(Outcome::Route { route, listing: None, by: "what was typed", notes, at: session.sockets[j].t, carries_page: false, secrets });
     }
     let latest = latest.map(|s| match s {
         Sent::Call(i) => i,
@@ -7884,7 +7976,7 @@ fn learn_from_flow(
     if goal.is_none_or(|g| g.trim().is_empty()) || !tied_to_the_goal {
         route.what = name_of(target, route.write);
     }
-    Ok(Outcome::Route { route, by, notes, at: session.time_of(index), carries_page, secrets })
+    Ok(Outcome::Route { route, listing: None, by, notes, at: session.time_of(index), carries_page, secrets })
 }
 
 /// Whether two calls are one call sent with other values: the same method, host and path, the same query keys, and a
@@ -12282,6 +12374,34 @@ mod tests {
         assert_eq!(fails_goal(&all, goal, "https://ex.example/prices", &[], "", &no_walk()), None);
         let config = walked("GET", "https://ex.example/api/config", &rows(&["A", "B", "C"]), false);
         assert!(fails_goal(&config, "list crypto prices with name and price", "https://ex.example/prices", &[], "", &no_walk()).is_some());
+    }
+
+    #[test]
+    fn clicked_html_result_is_a_reusable_read() {
+        let site = "news.example";
+        let start = "https://news.example/?s=stories";
+        let first = "https://news.example/articles/first-story/";
+        let listing = r#"<html><title>Stories</title><main><article><header><h2><a href="/articles/first-story/">The first story</a></h2></header></article><article><header><h2><a href="/articles/other-story/">The other story</a></h2></header></article></main></html>"#;
+        let detail = "<html><title>The first story | News</title><main><h1>The first story</h1><p>The library has opened a new reading room for the town.</p></main></html>";
+        let doc = |t: f64, url: &str, html: &str| serde_json::json!({"type":"exchange","t":t,"resourceType":"Document","entry":{"_resourceType":"Document","request":{"method":"GET","url":url,"headers":[]},"response":{"status":200,"headers":[],"content":{"mimeType":"text/html","text":html}}}});
+        let flow = |href: &str| {
+            let lines = [
+                serde_json::json!({"type":"action","t":1,"action":"navigate","value":start}),
+                doc(2., start, listing),
+                serde_json::json!({"type":"action","t":3,"action":"click","locator":format!("a[href=\"{href}\"]")}),
+                doc(4., first, detail),
+            ];
+            unbrowse_learn::session::Session::from_log(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n")).unwrap()
+        };
+        let goal = "Search for stories, open the first result it lists, and read that result's own page: give its title, its address, and the main facts that page shows about it.";
+        let learn = |href: &str| learn_from_session(&flow(href), site, Some(goal), 0., 0., 5., "clicked", &no_eye, None).unwrap();
+        let Outcome::Route { route, listing: Some(source), .. } = learn("/articles/first-story/") else {
+            panic!("the clicked article should have been learned")
+        };
+        assert_eq!(source.root, start, "the warm read can ask the listing for its current links");
+        assert_eq!(route.root, first, "the route must read the clicked article");
+        assert!(route.inputs.iter().any(|i| i.default.as_deref() == Some("first-story")), "its listed sibling can replace this slug: {:?}", route.inputs);
+        assert!(!matches!(learn("/elsewhere"),Outcome::Route{route,..} if route.root==first), "an unrelated navigation cannot supply this route");
     }
 
     /// A page read by browsing, with what the node's browser logged of it: the document and the calls after it.
