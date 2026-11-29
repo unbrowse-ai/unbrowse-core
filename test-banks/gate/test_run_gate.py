@@ -119,6 +119,46 @@ class Fixture(unittest.TestCase):
 
 
 
+class ObservedLinks(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.event = "https://www.ticketweb.com/event/declan-j-donovan-valley-bar-tickets/14441154"
+        self.venue = "https://www.ticketweb.com/venue/valley-bar-phoenix-az/462065"
+        self.label = "Find Tickets DECLAN J DONOVAN, Phoenix, AZ Valley Bar 4/1/27, 7:30 PM On partner site"
+        self.links = [{"text": self.label, "url": self.event}, {"text": "Valley Bar", "url": self.venue}]
+
+    def resolve(self, ref, links):
+        source = json.dumps({"ok": True, "data": {"prefix": "x" * 9000, "links": links, "suffix": "x" * 9000}})
+        item = {"description": "DECLAN J DONOVAN at Valley Bar", "link_from": ref}
+        return self.run_bank({"tool_text": source, "answer": dict(ANSWERED, items=[item])})["u6:t1"]
+
+    def test_event_link_comes_from_the_event_anchor(self):
+        row = self.resolve({"text": self.label, "id": "14441154"}, self.links)
+        self.assertEqual(row["answer"]["items"], ["DECLAN J DONOVAN at Valley Bar — " + self.event])
+        self.assertEqual(row["outcome"], "right")
+
+    def test_an_event_cannot_take_its_venues_id(self):
+        row = self.resolve({"text": self.label, "id": "462065"}, self.links)
+        self.assertNotEqual(row["outcome"], "right")
+        self.assertIn("link", row.get("fail_reason", ""))
+
+    def test_a_label_with_two_addresses_requires_disambiguation(self):
+        links = self.links + [{"text": self.label, "url": "https://other.example/event/12"}]
+        self.assertNotEqual(self.resolve({"text": self.label}, links)["outcome"], "right")
+
+    def test_shared_label_can_use_a_whole_id_but_not_a_prefix(self):
+        links = self.links + [{"text": self.label, "url": "https://other.example/event/144411540"}]
+        row = self.resolve({"text": self.label, "id": "14441154"}, links)
+        self.assertEqual(row["link_evidence"], [{"item": 1, "text": self.label, "url": self.event}])
+        self.assertFalse(run_gate.url_contains_id(self.event, "1444115"))
+        self.assertFalse(run_gate.url_contains_id(self.event + "?venue=4620650", "462065"))
+
+    def test_query_id_matches_the_whole_decoded_value_and_preserves_the_href(self):
+        href = "https://other.example/show?id=A%2FB&lang=en#details"
+        row = self.resolve({"text": self.label, "id": "A/B"}, [{"text": self.label, "url": href}])
+        self.assertEqual(row["answer"]["items"], ["DECLAN J DONOVAN at Valley Bar — " + href])
+
+
 class Runner(Fixture):
     def test_an_answer_the_judge_finds_meets_its_check_is_right(self):
         res = self.run_bank({"tool_text": "rows", "answer": ANSWERED})
