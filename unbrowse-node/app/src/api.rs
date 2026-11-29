@@ -184,16 +184,29 @@ pub(crate) fn also_sends(r: &store::Route) -> Vec<Value> {
 /// description made from the walk, an address, an error. The one place an answer about a kept route crosses on its way
 /// to an agent. A flag or a single character carries nothing of the owner's and is left alone.
 pub(crate) fn said_to_an_agent(r: &store::Route, v: Value) -> Value {
-    said_to_an_agent_who_sent(r, v, &[])
+    said_over(r, v, &[], |name, _| format!("{{{name}}}"))
 }
 
 /// [`said_to_an_agent`] for the answer to an agent's own call: a value the agent sent itself (`theirs`) is its own
-/// word, and is said back as the site said it.
-pub(crate) fn said_to_an_agent_who_sent(r: &store::Route, mut v: Value, theirs: &[&str]) -> Value {
+/// word, and is said back as the site said it. In an answer the owner's value is said as the vault's reference to it
+/// (`credential.reference`), not as `{name}`: a route's description names the input a caller fills, while an answer
+/// is the site's data, and a value held inside it (a word of a product's address) stays usable through the node, which
+/// fills the reference toward the route's own site alone.
+pub(crate) fn said_to_an_agent_who_sent(r: &store::Route, v: Value, theirs: &[&str]) -> Value {
+    let site = r.site.clone();
+    said_over(r, v, theirs, move |_, value| crate::vault::session_reference(&site, value))
+}
+
+/// `v` with each value the owner's own session gave `r` (but those in `theirs`) said as `say` says it.
+fn said_over(r: &store::Route, mut v: Value, theirs: &[&str], say: impl Fn(&str, &str) -> String) -> Value {
     let own: Vec<(String, String)> = r
         .owners_own()
         .into_iter()
         .filter(|(_, d)| !unbrowse_learn::slots::bound_by_key(d) && !theirs.contains(&d.as_str()))
+        .map(|(name, value)| {
+            let said = say(&name, &value);
+            (value, said)
+        })
         .collect();
     if own.is_empty() {
         return v;
@@ -201,10 +214,10 @@ pub(crate) fn said_to_an_agent_who_sent(r: &store::Route, mut v: Value, theirs: 
     fn walk(v: &mut Value, own: &[(String, String)]) {
         match v {
             Value::String(t) => {
-                for (name, value) in own {
+                for (value, said) in own {
                     // Every way a page or a site says a value back as text (`trace::Written`): as itself, as an address
                     // carries it, as JSON or markup escapes it, as base64, and those again, three layers deep.
-                    *t = unbrowse_learn::trace::Written::of(value).replace_all(t, &format!("{{{name}}}"));
+                    *t = unbrowse_learn::trace::Written::of(value).replace_all(t, said);
                 }
             }
             Value::Array(items) => items.iter_mut().for_each(|i| walk(i, own)),
@@ -786,6 +799,18 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
     if let Some(ask) = asks::current() {
         ask.hear(&words);
     }
+    // A value the node held back and said as its vault reference, passed back in an address the agent asks the node to
+    // open, is filled here, toward that address's own site alone, encrypted; anywhere else the call is refused, unsent
+    // (`credential.reference`). After the caller's words are read: the value filled in is no word of theirs, and stays
+    // held in what comes back.
+    let args = match crate::vault::fill_addresses(&args) {
+        Ok(filled) => filled,
+        Err(why) => {
+            let mut r = Err(Failed::from((StatusCode::BAD_REQUEST, why)));
+            crate::outcome::stamp(p.tool, &mut r);
+            return r;
+        }
+    };
     // What a failure came to rides beside it, past what reads only the status.
     let (mut r, said, why, ask) = match (p.run)(node, a, args.clone()).await {
         Ok(v) => (Ok(v), None, None, None),

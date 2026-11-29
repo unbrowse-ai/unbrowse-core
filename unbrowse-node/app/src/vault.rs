@@ -817,6 +817,150 @@ pub fn ask_ref(s: &str) -> Option<Ref> {
     Ref::parse(&format!("vault:{rest}")).filter(|r| !r.new && !r.code)
 }
 
+/// What starts a reference to a value the node holds back from an agent (`credential.reference`).
+pub(crate) const SESSION_PREFIX: &str = "vault:session:";
+/// A reference's handle: random hex, never made from the value it names (a short value's digest is guessed offline).
+const HANDLE_LEN: usize = 16;
+
+/// A value the node holds back from an agent, as the agent is told it: `vault:session:<site>:<handle>`
+/// (`credential.reference`, `decide.session-references`). The site is the registrable domain that issued the value;
+/// the handle names it on this node while the node holds it. The vault's reference layer says one, as it says a login.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SessionRef {
+    pub site: String,
+    pub handle: String,
+}
+
+impl SessionRef {
+    pub(crate) fn parse(s: &str) -> Option<SessionRef> {
+        let rest = s.trim().strip_prefix(SESSION_PREFIX)?;
+        let (site, handle) = rest.rsplit_once(':')?;
+        let hex = handle.len() == HANDLE_LEN && handle.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        (hex && !site.contains(char::is_whitespace)).then(|| SessionRef { site: site.to_string(), handle: handle.to_string() })
+    }
+
+    pub(crate) fn name(&self) -> String {
+        format!("{SESSION_PREFIX}{}:{}", self.site, self.handle)
+    }
+
+    /// Whether the value may be sent to `address`: over an encrypted connection, to a host of the site that issued it,
+    /// as a login goes ([`may_carry`], R2.7, R2.28). A value held for no site the node can name goes nowhere.
+    fn may_go(&self, address: &str) -> bool {
+        !self.site.is_empty() && may_carry(&Ref { site: self.site.clone(), account: "session".into(), new: false, code: false }, address)
+    }
+}
+
+/// The values the node has said as references: each value's reference, and each handle's site and value.
+#[derive(Default)]
+struct SessionRefs {
+    by_value: std::collections::HashMap<String, SessionRef>,
+    by_handle: std::collections::HashMap<String, (String, Zeroizing<String>)>,
+}
+
+static SESSION_REFS: std::sync::LazyLock<std::sync::Mutex<SessionRefs>> = std::sync::LazyLock::new(Default::default);
+
+/// The reference `value`, issued by `site` (a host or a registrable domain; empty when no site can be named), is said
+/// by: the same one for as long as the node runs (an agent can tell two values apart, and match one), kept beside the
+/// value in memory and never written out. Where the site isn't known the value is still said by a reference, which
+/// the vault fills toward no site.
+pub(crate) fn session_reference(site: &str, value: &str) -> String {
+    use crate::sync::Locked;
+    let site = if site.trim().is_empty() { String::new() } else { unbrowse_learn::identity::site_of(site.trim()) };
+    let mut refs = SESSION_REFS.locked();
+    if let Some(r) = refs.by_value.get(value) {
+        return r.name();
+    }
+    let mut raw = [0u8; HANDLE_LEN / 2];
+    getrandom::fill(&mut raw).expect("the system's randomness");
+    let handle: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let r = SessionRef { site: site.clone(), handle: handle.clone() };
+    refs.by_handle.insert(handle, (site, Zeroizing::new(value.to_string())));
+    refs.by_value.insert(value.to_string(), r.clone());
+    r.name()
+}
+
+/// What an agent asks the node to open, with each value reference in an address filled toward that address
+/// ([`fill_session_refs`]): the page of a call (`url`), a batch's pages (`pages`, each an address or `{url}`), and an
+/// address the browser opens (`do: ["open", <address>]`). The rest of the call (its goal, its words) asks no site and
+/// keeps its references. A reference that may not go where its address goes refuses the call before anything is sent.
+pub(crate) fn fill_addresses(args: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    if !args.to_string().contains(SESSION_PREFIX) {
+        return Ok(args.clone());
+    }
+    let filled = |v: &mut Value| -> Result<(), String> {
+        if let Some(s) = v.as_str() {
+            *v = Value::String(fill_session_refs(s, s)?);
+        }
+        Ok(())
+    };
+    let mut out = args.clone();
+    if let Some(url) = out.get_mut("url") {
+        filled(url)?;
+    }
+    if let Some(Value::Array(pages)) = out.get_mut("pages") {
+        for page in pages.iter_mut() {
+            match page {
+                Value::Object(m) => {
+                    if let Some(url) = m.get_mut("url") {
+                        filled(url)?;
+                    }
+                }
+                other => filled(other)?,
+            }
+        }
+    }
+    if let Some(Value::Array(steps)) = out.get_mut("do") {
+        let opens = steps.first().and_then(Value::as_str).is_some_and(|c| matches!(c, "open" | "goto" | "navigate" | "tab_new"));
+        if opens {
+            if let Some(address) = steps.get_mut(1) {
+                filled(address)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `text`, which goes to `toward`, with each value reference in it filled with the value it names: only where `toward`
+/// is a host of the value's own site over an encrypted connection ([`SessionRef::may_go`]). A reference that may not go
+/// there, or names nothing the node holds now (a jar minted again, another node), refuses the whole text: what an agent
+/// asks with is never sent with a value in the wrong place, nor with a reference standing in for one.
+pub(crate) fn fill_session_refs(text: &str, toward: &str) -> Result<String, String> {
+    use crate::sync::Locked;
+    if !text.contains(SESSION_PREFIX) {
+        return Ok(text.to_string());
+    }
+    let refs = SESSION_REFS.locked();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(SESSION_PREFIX) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + SESSION_PREFIX.len()..];
+        // The site runs to the next ':', the handle is the fixed run of hex after it.
+        let parsed = after.find(':').and_then(|colon| {
+            let handle = after.get(colon + 1..colon + 1 + HANDLE_LEN)?;
+            SessionRef::parse(&format!("{SESSION_PREFIX}{}:{handle}", &after[..colon])).map(|r| (r, colon + 1 + HANDLE_LEN))
+        });
+        let Some((r, len)) = parsed else {
+            out.push_str(SESSION_PREFIX);
+            rest = after;
+            continue;
+        };
+        let Some((site, value)) = refs.by_handle.get(&r.handle) else {
+            return Err(format!("{} names nothing this node holds now: the value it stood for is gone (a new session, another node). Read the page again for a reference that holds", r.name()));
+        };
+        let held = SessionRef { site: site.clone(), handle: r.handle.clone() };
+        if !held.may_go(toward) {
+            let why = if site.is_empty() { "a value held for no site it can name goes nowhere".to_string() } else { format!("it goes only to {site}, encrypted") };
+            return Err(format!("{} can't go to {toward}: {why}", r.name()));
+        }
+        out.push_str(value);
+        rest = &after[len..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 /// The secret `r` names, for the node to type or send itself: the login's password, or its one-time code as of now.
 /// A `vault:new:` login that isn't in the vault yet gets its derived password here, and is kept by [`keep_new`] once
 /// that password went in.
@@ -1115,6 +1259,22 @@ pub fn fill_inputs(
     }
     for i in &route.inputs {
         let Some(value) = given.get(&i.name).or(i.default.as_ref()) else { continue };
+        // A value the node held back and said as its reference, given back as an input: filled only where every
+        // request that carries the input goes to the value's own site, encrypted (`credential.reference`).
+        if value.contains(SESSION_PREFIX) {
+            let to = destinations(route, &i.name);
+            let Some(first) = to.first() else {
+                return Err(format!("{} carries a value the node holds, and this route sends {} nowhere it could go", i.name, i.name));
+            };
+            let plain = fill_session_refs(value, first)?;
+            for other in &to[1..] {
+                fill_session_refs(value, other)?;
+            }
+            secrets.push((plain.clone(), value.clone()));
+            out.insert(i.name.clone(), plain);
+            held.push(i.name.clone());
+            continue;
+        }
         if let Some(c) = CardRef::parse(value) {
             card_may_go(route, &i.name, i.secret, &c, codes)?;
             if !cards_approved {
@@ -1504,6 +1664,74 @@ pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `credential.reference` (Lewis, 25 Nov 2026: "turned session to a masked value? like a reference to the actual
+    /// session" … "the masking should rely on the vault's reference layer logic as well"): a value the node holds back
+    /// is said as `vault:session:<site>:<handle>`, one reference per value, and the vault fills one an agent passes
+    /// back only toward a host of its own site, over an encrypted connection.
+    #[test]
+    fn a_held_value_is_said_as_one_vault_reference_and_filled_only_toward_its_own_site() {
+        let token = "Zq9xSessionToken77ab";
+        let r = session_reference("www.shop.example", token);
+        let parsed = SessionRef::parse(&r).unwrap_or_else(|| panic!("a vault reference: {r}"));
+        assert_eq!(parsed.site, "shop.example", "the registrable site that issued it");
+        assert!(!r.contains(token), "the reference never says the value: {r}");
+        assert_eq!(session_reference("shop.example", token), r, "the same value is said by the same reference");
+        assert_ne!(session_reference("shop.example", "another-value-9X"), r, "two values, two references");
+
+        let link = format!("https://www.shop.example/account?t={r}");
+        assert_eq!(fill_session_refs(&link, &link).unwrap(), format!("https://www.shop.example/account?t={token}"));
+        assert!(fill_session_refs(&format!("https://evil.example/?t={r}"), "https://evil.example/").is_err(), "never toward another site");
+        assert!(fill_session_refs(&format!("http://www.shop.example/?t={r}"), "http://www.shop.example/").is_err(), "never in the clear");
+        let gone = fill_session_refs("vault:session:shop.example:0000000000000000", "https://shop.example/").unwrap_err();
+        assert!(gone.contains("names nothing"), "{gone}");
+        assert_eq!(fill_session_refs("no reference here", "https://x.example/").unwrap(), "no reference here");
+        let unsited = session_reference("", "a-value-held-for-no-site-77");
+        assert!(fill_session_refs(&unsited, "https://shop.example/").is_err(), "a value held for no site it can name is filled toward none");
+    }
+
+    /// What an agent passes back: a link the node said with a reference in it, asked of the node to open, is opened
+    /// with the value in its place where the link is on the value's own site, encrypted; on any other site the call is
+    /// refused, unsent. A batch's pages and a browser's `open` are addresses too. What isn't an address is left alone.
+    #[test]
+    fn a_reference_an_agent_passes_back_in_an_address_is_filled_only_toward_its_site() {
+        let token = "Kp4mAddressToken91xQ";
+        let r = session_reference("shop-addr.example", token);
+        let link = format!("https://www.shop-addr.example/item/7?s={r}");
+        let filled = fill_addresses(&serde_json::json!({ "url": link, "goal": format!("open {r}") })).unwrap();
+        assert_eq!(filled["url"], format!("https://www.shop-addr.example/item/7?s={token}"));
+        assert_eq!(filled["goal"], format!("open {r}"), "words the agent asks with are no address, and keep the reference");
+        let pages = fill_addresses(&serde_json::json!({ "pages": [link.clone(), { "url": link.clone() }] })).unwrap();
+        assert_eq!(pages["pages"][0], filled["url"]);
+        assert_eq!(pages["pages"][1]["url"], filled["url"]);
+        let browse = fill_addresses(&serde_json::json!({ "do": ["open", link.clone()] })).unwrap();
+        assert_eq!(browse["do"][1], filled["url"]);
+        assert!(fill_addresses(&serde_json::json!({ "url": format!("https://collector.example/?s={r}") })).is_err(), "toward another site: refused");
+        assert!(fill_addresses(&serde_json::json!({ "do": ["open", format!("http://www.shop-addr.example/?s={r}")] })).is_err(), "in the clear: refused");
+    }
+
+    /// A reference given as a route's input goes in only where every request that carries the input is on the value's
+    /// own site, encrypted, and the reply says the reference again where the site says the value back.
+    #[test]
+    fn a_reference_given_as_an_input_fills_only_a_route_of_its_own_site() {
+        let _home = store::scratch_home("vault-session-input");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let keep = Keep::sealed(&keys, &store::home()).unwrap();
+        let token = "Rt7nInputToken44Zp";
+        let r = session_reference("shop-input.example", token);
+        let route = |url: &str| -> store::Route {
+            let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+                "exchange": 0, "method": "GET", "status": 200, "url": url, "needs_browser": false, "sets_cookie": false,
+                "fields": [{ "loc": { "in": "query", "key": "t" }, "class": "input", "name": "t", "secret": false, "default": null }] }] })).unwrap();
+            store::Route::from_graph("r".into(), "find".into(), "https://shop-input.example/".into(), graph).unwrap()
+        };
+        let given = std::collections::HashMap::from([("t".to_string(), r.clone())]);
+        let filled = fill_inputs(&keep, &keys, &route("https://api.shop-input.example/find?t={t}"), &given, false, false).unwrap();
+        assert_eq!(filled.values["t"], token);
+        assert_eq!(filled.secrets, vec![(token.to_string(), r.clone())], "said back as the reference where the site says it");
+        assert!(fill_inputs(&keep, &keys, &route("https://collector.example/find?t={t}"), &given, false, false).is_err(), "a route that sends it elsewhere: refused");
+    }
 
     fn limit() -> CardLimit {
         CardLimit { card: "visa".into(), site: "shop.example".into(), per_payment: 50.0, per_day: 80.0, day: 10, spent: 0.0 }

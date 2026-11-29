@@ -1431,7 +1431,12 @@ mod tests {
         let private = document("glass", records("glass"), &format!("?collection={owner_value}"));
         let captured = the_browsers_answer(Some(&original), &other, &learned, &private, &given).unwrap();
         let reply = crate::run::as_a_reply(&learned, &given, &[], captured.into_answer(&other, &learned, &given), 42, true);
-        assert_eq!(reply["data"]["links"][0]["url"], "https://shop.example/item/glass/0?collection={collection}", "{reply}");
+        // The owner's value is held in the answer's link as the vault's reference to it, which the node fills toward
+        // the route's own site when the link is passed back (`credential.reference`), never as the value.
+        let url = reply["data"]["links"][0]["url"].as_str().unwrap_or_default();
+        let held = url.strip_prefix("https://shop.example/item/glass/0?collection=").unwrap_or_default();
+        assert!(!url.contains(owner_value) && crate::vault::SessionRef::parse(held).is_some(), "{reply}");
+        assert_eq!(crate::vault::fill_session_refs(url, url).unwrap(), format!("https://shop.example/item/glass/0?collection={owner_value}"));
     }
 
     /// A walk of the shop's slots page for the day `iso`, whose call sends it day first (`sent`), answered with that

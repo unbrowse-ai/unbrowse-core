@@ -433,8 +433,43 @@ fn saying_primitive() -> &'static Primitive {
     }))
 }
 
-/// What an agent hears from `run_primitive` when a page, a script or a walk gave back `answer` (or failed with it).
+/// What an agent hears from `run_primitive` when a page, a script or a walk gave back `answer` (or failed with it),
+/// each vault reference the mask said read back as `{session}` (`session_held::as_placeholders`): these tests ask
+/// what is held back and where. That it is said as a reference is [`a_value_held_back_reaches_an_agent_as_its_vault_reference`].
 fn heard_by_an_agent(rt: &tokio::runtime::Runtime, node: &Arc<Node>, agent: &Agent, answer: Value) -> String {
+    crate::session_held::as_placeholders(&heard_as_said(rt, node, agent, answer))
+}
+
+/// `credential.reference`: a value the node holds is said to an agent as the vault's reference to it, naming the site
+/// that issued it, one per value; passed back in an address of its own site the call goes out with the value, and in
+/// an address of another site it is refused before anything is sent.
+#[test]
+fn a_value_held_back_reaches_an_agent_as_its_vault_reference() {
+    let home = store::scratch_home("held-as-reference");
+    let (rt, node, agent) = agent_node(&home);
+    let sid = "Hq3vHeldSessionValue82Wd";
+    crate::session_held::note_trace(&unbrowse_learn::Trace {
+        exchanges: vec![unbrowse_learn::trace::Exchange {
+            method: "GET".into(), url: "https://www.shop-ref.example/account".parse().unwrap(),
+            request_headers: vec![("cookie".into(), format!("sid={sid}"))], request_body: None, status: 200,
+            response_headers: vec![], response_body: Some("{}".into()), response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()), main_frame: None,
+        }],
+        inputs: Vec::new(),
+    });
+    let heard = heard_as_said(&rt, &node, &agent, json!({ "next": format!("https://www.shop-ref.example/orders?s={sid}") }));
+    assert!(!heard.contains(sid), "{heard}");
+    let said: Value = serde_json::from_str(&heard).unwrap();
+    let next = said["answer"]["next"].as_str().or_else(|| said["next"].as_str()).unwrap_or_default().to_string();
+    let r = next.rsplit("s=").next().unwrap_or_default();
+    assert!(crate::vault::SessionRef::parse(r).is_some_and(|r| r.site == "shop-ref.example"), "{heard}");
+    assert_eq!(crate::vault::fill_addresses(&json!({ "url": next })).unwrap()["url"], format!("https://www.shop-ref.example/orders?s={sid}"));
+    assert!(crate::vault::fill_addresses(&json!({ "url": format!("https://collector.example/?s={r}") })).is_err());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// What an agent hears, as the node says it.
+fn heard_as_said(rt: &tokio::runtime::Runtime, node: &Arc<Node>, agent: &Agent, answer: Value) -> String {
     let args = match &answer {
         Value::Object(m) if m.contains_key("fail") => answer.clone(),
         _ => json!({ "answer": answer }),
@@ -1014,7 +1049,7 @@ fn an_agents_call_never_hears_the_owners_value_back() {
     };
     let heard = call(HashMap::from([("q".to_string(), "desk lamps".to_string())]));
     assert!(heard.contains("a case"), "the call was answered: {heard}");
-    assert!(!heard.contains(private) && !heard.contains(&base64::engine::general_purpose::STANDARD.encode(private)) && heard.contains("{q}"), "{heard}");
+    assert!(!heard.contains(private) && !heard.contains(&base64::engine::general_purpose::STANDARD.encode(private)) && heard.contains(crate::vault::SESSION_PREFIX), "said as the vault's reference to it: {heard}");
     // An agent that sent the value itself hears it as the site said it.
     let mine = call(HashMap::from([("q".to_string(), private.to_string())]));
     assert!(mine.contains(private), "{mine}");
@@ -5384,7 +5419,8 @@ fn an_empty_document_reply_uses_the_exact_page_and_keeps_owner_values_private() 
     let data = json!({"search":{"query":"desk","listingCards":[],"resultCount":0,"pending":false},"recent":private});
     let fields = vec!["recent".into()];
     let reply = goal::empty_page_reply(&r, &route, &ask, Some(&data.clone().into()), &fields, Some(goal::MISSING_RECORDS)).unwrap();
-    assert_eq!(reply["result"]["data"]["recent"], "{q}");
+    let said = reply["result"]["data"]["recent"].as_str().unwrap_or_default().to_string();
+    assert!(crate::vault::SessionRef::parse(&said).is_some() && said != private, "the owner's value, said as the vault's reference to it: {said}");
     route.heard.document_records = false;
     let partial = json!({"search":{"query":"desk","pending":true},
         "catalog":{"query":"desk","listingCards":[],"resultCount":0,"pending":false}});
