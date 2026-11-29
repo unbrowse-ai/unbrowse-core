@@ -124,6 +124,11 @@ PAIRED_COLD_RULES = (
 )
 # Where a warm run's saved routes go until `warm-args` (CI) or `run_one` (one process) reads them from its cold ask.
 SAVED_SLOT = "<the routes the gate reads from the cold ask>"
+SITE_REFERENCE_RULES = (
+    '- Use only unbrowse_browse for this reference read. Open the Start page, use the site’s own public '
+    'search controls if needed, and verify which records its result list shows for the exact query. '
+    'Give the address of the page showing the results. Report the evidence if the site has no results or blocks access.\n'
+)
 WARM_RULES = (
     '- This warm task measures replay of a route learned by the preceding task on this node. '
     + SAVED_SLOT + ' '
@@ -725,7 +730,9 @@ def client_argv(args, task, mcp, *, paired_cold=False, saved=None):
     # Some practice forms store usernames in a 20-character column. Keep all 64 random bits.
     signup_name = "ubqa" + secrets.token_hex(8) if phase == "authed" else ""
     rules = PAIRED_COLD_RULES if paired_cold else COLD_RULES
-    if phase == "warm":
+    if task.get("site_reference"):
+        rules = SITE_REFERENCE_RULES
+    elif phase == "warm":
         rules = WARM_RULES if saved is None else WARM_RULES.replace(SAVED_SLOT, saved_line(saved))
     if task.get("action") == "detail":
         rules += (

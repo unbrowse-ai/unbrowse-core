@@ -877,10 +877,14 @@ class NativeBenchTests(unittest.TestCase):
                   "answer": {"status": "answered", "items": ["Pricing - /plans", "KV - /kv"]}}
         asked, judged = [], []
 
-        def site_says(items, outcome="right"):
+        def site_says(items, outcome="right", tools=("unbrowse_browse",)):
             def read(task):
                 asked.append(task)
-                return {"outcome": outcome, "answer": {"status": "answered" if items else "failed", "items": items}}
+                return {
+                    "outcome": outcome, "browsed": "unbrowse_browse" in tools,
+                    "answer": {"status": "answered" if items else "failed", "items": items},
+                    "trace": [{"tool": f"mcp__unbrowse__{tool}"} for tool in tools],
+                }
             return read
 
         def judge(task, res):
@@ -904,6 +908,19 @@ class NativeBenchTests(unittest.TestCase):
         self.assertEqual(out["outcome"], "confidently_wrong", "a rejected reference read cannot promote the warm")
         self.assertEqual(judged, [], "the standard for comparison must first pass its own check")
         self.assertNotIn("site_said", out)
+
+        out = bench_contracts.held_to_the_site(
+            twin, dict(served),
+            site_read=site_says(["Pricing - /plans"], tools=("unbrowse_browse", "unbrowse_call")), judge=judge,
+        )
+        self.assertEqual(out["outcome"], "confidently_wrong", "a learned route cannot be its own reference")
+        self.assertEqual(judged, [])
+        argv = bench_contracts.run_gate.client_argv(
+            bench_contracts.types.SimpleNamespace(claude="claude", model="sonnet", max_steps=20, max_turns=20),
+            asked[-1], "fake-mcp.json",
+        )
+        prompt = argv[argv.index("-p") + 1]
+        self.assertIn("Use only unbrowse_browse for this reference read", prompt)
 
         asked.clear()
         honest = {"outcome": "right", "answer": {"status": "answered", "items": []}}

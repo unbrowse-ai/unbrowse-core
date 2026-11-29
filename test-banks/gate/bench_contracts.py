@@ -171,17 +171,21 @@ def held_to_the_site(twin: dict, res: dict, site_read, judge) -> dict:
     right answer serves nothing, but a site whose own search shows records for any word (a vector search, fallback
     picks) answers the word with records, and a route that serves those is the site's answer, not the route's echo.
     So where the twin served records, the site is asked for the same word in its own page (`site_read`, a cold read
-    with its browser). A passing reference read can supply records for the model to judge the twin against. The first
-    verdict stands when the reference fails or supplies no records. A twin that served nothing asks nothing."""
+    with its browser). A passing reference read made directly through the browser can supply records for the model to
+    judge the twin against. The first verdict stands when the reference fails, replays a route, or supplies no records."""
     answer = res.get("answer") if isinstance(res.get("answer"), dict) else {}
     if res.get("outcome") != "confidently_wrong" or not answer.get("items"):
         return res
     site_task = {k: v for k, v in twin.items() if k != "after"}
-    site_task.update(id=twin["id"] + "-site", phase="cold",
+    site_task.update(id=twin["id"] + "-site", phase="cold", site_reference=True,
                      check=f'count>=1:result the site itself shows for "{twin.get("value", "")}", each with its name or title')
     said = site_read(site_task) or {}
-    if said.get("outcome") != "right":
+    if said.get("outcome") != "right" or not said.get("browsed"):
         return res
+    for call in said.get("trace") or []:
+        tool = call.get("tool") or ""
+        if run_gate.is_unbrowse_tool(tool) and not tool.endswith("unbrowse_browse"):
+            return res
     shown = (said.get("answer") or {}).get("items") or [] if isinstance(said.get("answer"), dict) else []
     res["site_said"] = shown
     if not shown:
