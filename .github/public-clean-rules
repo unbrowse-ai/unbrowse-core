@@ -7,7 +7,7 @@
 # Tokens of the services this organisation holds.
 secret:github-token	\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{60,}	a GitHub token gives write access to the organisation's repositories
 secret:npm-token	\bnpm_[A-Za-z0-9]{36}\b	an npm token publishes packages as the organisation
-secret:npm-auth	_auth(?:Token)?\s*=\s*(?![$<{])\S{8,}	an npm registry credential in an .npmrc
+secret:npm-auth	(?<![A-Za-z0-9_])_auth(?:Token)?\s*=\s*(?![$<{])\S{8,}	an npm registry credential in an .npmrc
 secret:model-key	\bsk-(?:ant-|or-v1-|proj-|svcacct-)?[A-Za-z0-9_-]{32,}	an OpenAI, OpenRouter or Anthropic key spends the organisation's model credit
 secret:aws-key	\b(?:AKIA|ASIA)[0-9A-Z]{16}\b	an AWS access key
 secret:cloudflare-token	(?i)(?:cloudflare|cf)[_-]?(?:api)?[_-]?(?:token|key)["']?\s*[:=]\s*["']?[A-Za-z0-9_-]{40}\b	a Cloudflare API token deploys and reads the organisation's workers
