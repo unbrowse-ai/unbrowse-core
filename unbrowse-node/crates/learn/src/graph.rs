@@ -264,6 +264,11 @@ pub struct Step {
 }
 
 impl Step {
+    /// Whether the caller's inputs go into this step's request: a field that is an input, or one held inside a value.
+    pub fn takes_inputs(&self) -> bool {
+        !self.held.is_empty() || self.fields.iter().any(|f| matches!(f.class, Class::Input { .. }))
+    }
+
     /// What the walk read for the value this step sends at `loc`, where a fresh answer does not hold its place.
     pub fn fallback(&self, loc: &Loc) -> Option<&str> {
         self.fallbacks.iter().find(|(at, _)| at == loc).map(|(_, value)| value.as_str())
@@ -2645,6 +2650,9 @@ impl Graph {
     /// the route has to source: a step the page makes whole is the one that takes nothing but an address value.
     pub fn feeds_later(&self, n: usize) -> bool {
         let Some(ex) = self.steps.get(n).map(|s| s.exchange) else { return false };
+        // What the walk read from a step that takes the caller's inputs was read for the walk's own inputs: it stands
+        // for no other call, so a later step reading it reads this step's answer on every call.
+        let asked = self.steps.get(n).is_some_and(Step::takes_inputs);
         // A value read from an earlier answer (`Class::Derived`) is one the route must source wherever it sits — a
         // header or a query as much as a path — unless the page makes the whole request (a page-signed step that is
         // not a plain read) or the walk kept what to send (`Step::fallback`).
@@ -2656,7 +2664,7 @@ impl Graph {
             (method == "GET" || method == "HEAD") && !crate::ledger::writes(s)
         };
         self.steps.iter().skip(n + 1).any(|s| {
-            let reads = |f: &Field| matches!(&f.class, Class::Derived { origin } if origin.exchange == ex) && s.fallback(&f.loc).is_none();
+            let reads = |f: &Field| matches!(&f.class, Class::Derived { origin } if origin.exchange == ex) && (asked || s.fallback(&f.loc).is_none());
             let reads_address = |f: &Field| reads(f) && matches!(f.loc, Loc::Path(_));
             if signed_by_page(s) && !sent_as_built(s) {
                 s.fields.iter().any(reads_address)

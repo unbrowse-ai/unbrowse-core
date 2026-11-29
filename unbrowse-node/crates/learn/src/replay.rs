@@ -461,7 +461,8 @@ pub fn values_it_lacks(said: &str, inputs: &HashMap<String, String>) -> Vec<Stri
 
 /// The caller's inputs that `step` is held to carrying: every value in `inputs`, except an input that `step` itself
 /// does not take and that another step of `graph` already holds at its walked default (unchanged from the walk, so
-/// `step`'s walked request already reflects it). A caller-changed value is always checked.
+/// `step`'s walked request already reflects it), or that reaches `step` through a value it reads from a step that
+/// takes it. A caller-changed value is otherwise always checked.
 fn values_for_step(graph: &Graph, step: &Step, inputs: &HashMap<String, String>) -> HashMap<String, String> {
     let step_takes = |name: &str| {
         step.held.iter().any(|h| h.input == name)
@@ -473,7 +474,20 @@ fn values_for_step(graph: &Graph, step: &Step, inputs: &HashMap<String, String>)
                 || s.fields.iter().any(|f| matches!(&f.class, Class::Input { name: n, default: Some(was), .. } if n == name && was == val))
         })
     };
-    inputs.iter().filter(|(k, v)| step_takes(k) || !walked_elsewhere(k, v)).map(|(k, v)| (k.clone(), v.clone())).collect()
+    // An input that reaches the step through a value it reads from an earlier step that takes that input (a page asked
+    // for the caller's item, whose markup names the item's id) is carried: the earlier step's answer for the caller's
+    // value is what this step sends.
+    let reaches_it = |name: &str| {
+        step.fields.iter().any(|f| {
+            matches!(&f.class, Class::Derived { origin } if graph.steps.iter().any(|s| s.exchange == origin.exchange
+                && (s.held.iter().any(|h| h.input == name) || s.fields.iter().any(|g| matches!(&g.class, Class::Input { name: n, .. } if n == name)))))
+        })
+    };
+    inputs
+        .iter()
+        .filter(|(k, v)| step_takes(k) || !(walked_elsewhere(k, v) || reaches_it(k)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// What a successful HTTP replay did.
@@ -597,7 +611,7 @@ fn held_for_later(graph: &Graph, step: &crate::graph::Step, fetch: &mut impl Fet
 /// Whether the route's first page step is served from the markup the route carries. The scoreboard's question: the
 /// page is data here, not a fetch.
 pub fn page_is_carried(graph: &Graph) -> bool {
-    graph.steps.first().is_some_and(|s| carried_page(graph, s, 1).is_some())
+    graph.steps.first().is_some_and(|s| carried_page(graph, s, 1, None).is_some())
 }
 
 /// What the route reads from the page it carries: `text` (all text markers, so the markup answers), `live` (a value
@@ -631,10 +645,16 @@ fn hands_over_its_redirect(graph: &Graph, step: &crate::graph::Step) -> bool {
         })
 }
 
-fn carried_page(graph: &Graph, step: &crate::graph::Step, n: usize) -> Option<String> {
+fn carried_page(graph: &Graph, step: &crate::graph::Step, n: usize, inputs: Option<&HashMap<String, String>>) -> Option<String> {
     // The first step (1-based in the replay loop) is the page the walk started on; a single-step route's page is its
     // target and is fetched live.
     if n != 1 || graph.steps.len() < 2 || step.sets_cookie || step.status != 200 || !step.method.eq_ignore_ascii_case("GET") {
+        return None;
+    }
+    // The page carried is the walk's: it answers this step only for the walk's own values. A step whose address the
+    // caller fills with another (an item's id in `/games/{id}/{name}`) asks for another page, fetched live.
+    let other = |name: &str, default: &Option<String>| inputs.and_then(|i| i.get(name)).is_some_and(|v| default.as_deref() != Some(v.as_str()));
+    if step.fields.iter().any(|f| matches!(&f.class, crate::graph::Class::Input { name, default, .. } if other(name, default))) {
         return None;
     }
     let html = graph.page_html.clone()?;
@@ -1140,7 +1160,7 @@ fn run_steps(
         // The page the route carries is the first step's own answer. Its markup is what the route's page-derived
         // values read and what a signing bridge boots; re-fetching it buys nothing and can meet a wall the walk never
         // did. It is fetched live only when a later step reads its live headers, it set a cookie, or it is the target.
-        let carried = carried_page(graph, step, n);
+        let carried = carried_page(graph, step, n, Some(inputs));
         // A page the route carries is the walk's own markup, not the site's current answer: it cannot be the site
         // checking a caller, and a client-rendered shell (a short static text, no links, its app's scripts) is a page.
         let from_markup = carried.is_some();
@@ -3553,6 +3573,72 @@ mod signing_tests {
         assert_eq!(&*fetch.seen.borrow(), &[("/templates".to_string(), String::new()), ("/_ajax/masonry".to_string(), "seo_landing_page".to_string())], "the target is sent with what the walk read");
         assert_eq!(run.steps.len(), 1, "the challenged page is not one of the call's steps");
         assert!(run.target.response_body.unwrap_or_default().contains("Lamp resume"));
+    }
+
+    /// A value read from a step whose address takes the caller's inputs is read from that step's answer on every call:
+    /// what the walk read there was for the walk's own inputs. The route that exposed it: a game's page
+    /// (`/games/{id}/{name}`), whose markup holds the game's universe id, then the games call that sends that id. Asked
+    /// for another game, the page was skipped as read by nothing (the walk had kept its value), and the games call,
+    /// not carrying the new game literally, was refused as one the page makes: every game needed a browser.
+    #[test]
+    fn a_value_read_from_a_step_that_takes_the_callers_input_is_read_again_on_each_call() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://www.games.example/games/{path[1]}/{path[2]}", "needs_browser": false, "on_load": true,
+                  "fields": [{"loc": {"in": "path", "key": 1}, "class": "input", "name": "games", "secret": false, "default": "920587237"},
+                             {"loc": {"in": "path", "key": 2}, "class": "input", "name": "part2", "secret": false, "default": "Adopt-Me"}] },
+                { "exchange": 29, "method": "GET", "status": 200, "url": "https://api.games.example/v1/games?universeIds={universeIds}", "needs_browser": false, "on_load": true,
+                  "fallbacks": [[{ "in": "query", "key": "universeIds" }, "383310974"]],
+                  "fields": [{ "loc": { "in": "query", "key": "universeIds" }, "class": "derived",
+                               "origin": { "exchange": 1, "url": "https://www.games.example/games/{path[1]}/{path[2]}", "at": { "from": "text", "before": "data-universe-id=\"", "after": "\"", "nth": 0 } } }] }
+            ]
+        }))
+        .unwrap();
+        struct Games { seen: RefCell<Vec<String>> }
+        impl Fetch for Games {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.seen.borrow_mut().push(req.url.to_string());
+                let (mime, body) = match req.url.path() {
+                    "/games/89537559330901/Raise-the-Biggest-Family" => ("text/html", r#"<html><body><div data-universe-id="10770699460"></div></body></html>"#.to_string()),
+                    "/games/920587237/Adopt-Me" => ("text/html", r#"<html><body><div data-universe-id="383310974"></div></body></html>"#.to_string()),
+                    _ => {
+                        let id = req.url.query_pairs().find(|(k, _)| k == "universeIds").map(|(_, v)| v.into_owned()).unwrap_or_default();
+                        ("application/json", format!(r#"{{"data":[{{"id":{id},"name":"game {id}"}}]}}"#))
+                    }
+                };
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), mime.into())],
+                    response_body: Some(body), response_mime: mime.into(), resource_type: None, main_frame: None,
+                })
+            }
+        }
+        let inputs: HashMap<String, String> = [("games", "89537559330901"), ("part2", "Raise-the-Biggest-Family")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let mut fetch = Games { seen: RefCell::new(vec![]) };
+        let run = replay(&graph, &inputs, &mut fetch).expect("another game answers without a browser");
+        let seen = fetch.seen.borrow();
+        assert!(seen.iter().any(|u| u.ends_with("/games/89537559330901/Raise-the-Biggest-Family")), "the page is asked for the caller's game: {seen:?}");
+        assert!(seen.iter().any(|u| u.contains("universeIds=10770699460")), "the id is read from that page, not the walk's: {seen:?}");
+        assert!(run.target.response_body.unwrap_or_default().contains("game 10770699460"));
+        // The games call reaches the caller's game through the id it reads from that page: held to carrying the game
+        // literally, a request the page's code signs was refused as one that had lost it.
+        assert!(values_for_step(&graph, &graph.steps[1], &inputs).is_empty(), "{:?}", values_for_step(&graph, &graph.steps[1], &inputs));
+        // The route carries the walk's page (`page_html`, the first game's): it answers the walk's own inputs, and
+        // never another game's page in its place.
+        let mut carrying = graph.clone();
+        carrying.page_html = Some(r#"<html><body><div data-universe-id="383310974"></div></body></html>"#.into());
+        let mut fetch = Games { seen: RefCell::new(vec![]) };
+        replay(&carrying, &inputs, &mut fetch).expect("another game answers without a browser");
+        assert!(fetch.seen.borrow().iter().any(|u| u.contains("universeIds=10770699460")), "read from the caller's page: {:?}", fetch.seen.borrow());
+        let walked: HashMap<String, String> = [("games", "920587237"), ("part2", "Adopt-Me")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let mut fetch = Games { seen: RefCell::new(vec![]) };
+        replay(&carrying, &walked, &mut fetch).expect("the walk's own game");
+        assert!(!fetch.seen.borrow().iter().any(|u| u.contains("/games/920587237")), "the walk's own inputs are answered by the page it carries: {:?}", fetch.seen.borrow());
     }
 
     /// A one-time bootstrap the page skips on a warm session is not a browser step when the jar already holds what
