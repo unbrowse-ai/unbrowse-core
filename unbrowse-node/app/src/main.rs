@@ -3117,6 +3117,7 @@ fn share_show() -> Result<(), String> {
             "blocked" => "waiting: the node can't list now".into(),
             "queued" => "next to be listed".into(),
             "opted_out" => "kept off by you".into(),
+            "local" => "stays on this node: learned while it was off the network (R2.8)".into(),
             "off" => "not shared: sharing is off".into(),
             "not_run_yet" => "not yet: it hasn't run successfully".into(),
             "excluded" => format!("not shared: {} is excluded", r["host"].as_str().unwrap_or_default()),
@@ -3134,12 +3135,14 @@ fn share_show() -> Result<(), String> {
 fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
     let route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;
     let live = route.listing.as_ref().is_some_and(|l| l.live);
+    let stayed = route.local_since(link::joined_since());
     if owner_call("share_route", serde_json::json!({ "id": id, "on": on })).is_err() {
         store::update_route(id, |r| r.share = Some(on))?;
     }
     println!(
         "{id}: {}",
         match (on, live) {
+            (true, _) if stayed => "kept as shared, but it was learned while the node was off the network, so it stays on this node (R2.8)",
             (true, _) => "shared: the node lists it by itself, even before it has earned it",
             (false, true) => "kept off the network from now on; it stays listed until you delist it (`unbrowse-node share delist`)",
             (false, false) => "kept off the network",
