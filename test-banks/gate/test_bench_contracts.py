@@ -534,6 +534,28 @@ class NativeBenchTests(unittest.TestCase):
             {"site": "r.example", "kind": "read", "url": "https://r.example/", "goal": "read r's front page"}]}))
         return bank
 
+    def test_every_generated_contract_is_qualified_by_a_failure_it_was_seen_to_have(self) -> None:
+        """Lewis, 29 Nov 2026: "turn the entire benchmark into contracts programmatically so that we can ensure they all
+        work". A contract counts once it has been seen to fail (drive-contract's `qualified`). `qualify` records it for
+        every generated contract: a run the bench saw fail is its pre-work failure, and any other is run once with its
+        task's config emptied, which must fail. Afterwards drive-contract's own graph shows no contract unproven."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench_dir = root / "bench"
+            self.assertEqual(bench_contracts.main(["init", "--bench-dir", str(bench_dir), "--bank", str(self._bank_with_values(root)), "--actions"]), 0)
+            self._run(bench_dir, self._runner(root), FAIL="r.example")
+            self.assertEqual(bench_contracts.main(["qualify", "--bench-dir", str(bench_dir)]), 0)
+            reg = bench_dir / ".contracts" / "regressions"
+            defs = {p.stem: json.loads(p.read_text()) for p in reg.glob("*.json")}
+            self.assertTrue(all("qualified" in d for d in defs.values()), [n for n, d in defs.items() if "qualified" not in d])
+            self.assertEqual(defs["top1k-r-example-cold"]["qualified"]["by"], "pre-work", "the run saw it fail")
+            self.assertEqual(defs["top1k-a-example-cold"]["qualified"]["by"], "empty-world", "it passed: its own test fails with its task's config emptied")
+            self.assertNotEqual(defs["top1k-a-example-cold"]["qualified"]["exit"], 0)
+            script = bench_contracts.contract_graph_script()
+            if script is not None:
+                graph = subprocess.run([sys.executable, str(script), "--project", str(bench_dir), "graph"], capture_output=True, text=True)
+                self.assertNotIn("gate: unproven", graph.stdout, graph.stdout[-600:])
+
     def test_a_scratch_node_whose_mcp_client_is_missing_is_never_started(self) -> None:
         """The smoke run that exposed it: a bench pointed at a checkout with the node built and no `unb`; every agent's
         MCP server failed to spawn, and each task was spent and recorded as infra."""

@@ -1650,6 +1650,57 @@ def cmd_ratchet(args: argparse.Namespace) -> int:
     return 1 if changed else 0
 
 
+def _empty_world_exit(test: list[str], empty: Path) -> int:
+    """`test` run as written, its `--bench-dir` an empty world: a bench whose config (the task it runs) is emptied."""
+    argv = list(test)
+    if "--bench-dir" in argv:
+        argv[argv.index("--bench-dir") + 1] = str(empty)
+    env = {k: v for k, v in os.environ.items() if k != "BENCH_FAKE_RUNNER"}
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, env=env, timeout=120).returncode
+    except subprocess.TimeoutExpired:
+        return 0
+
+
+def cmd_qualify(args: argparse.Namespace) -> int:
+    """Records how each generated contract was seen to fail, as drive-contract's `qualified` (`gates.qualify`): a
+    contract counts once it has been. One the run saw fail is qualified by that run (pre-work, its log beside it); any
+    other runs once against an empty world, its bench's config emptied, which it must fail. A contract that passes
+    even then is left unqualified and named, and the command fails."""
+    bench_dir = Path(args.bench_dir).resolve()
+    reg = bench_dir / ".contracts" / "regressions"
+    cr = bench_dir / ".contract-runs" / "check-results.json"
+    history = json.loads(cr.read_text()) if cr.is_file() else {}
+    todo = {p: json.loads(p.read_text()) for p in sorted(reg.glob("*.json"))}
+    todo = {p: d for p, d in todo.items() if args.again or "qualified" not in d}
+    now = _utc_now()
+    unproven: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="bench-empty-") as tmp:
+        empty = Path(tmp)
+        (empty / "bench-config.json").write_text("")
+        needs_run = []
+        for path, defn in todo.items():
+            seen = history.get(path.stem, {})
+            if seen.get("status") == "FAIL":
+                defn["qualified"] = {"by": "pre-work", "exit": 1, "at": seen.get("checked") or now,
+                                     "log": str(bench_dir / ".contract-runs" / "logs" / f"{path.stem}.log")}
+            else:
+                needs_run.append(path)
+        with cf.ThreadPoolExecutor(max(1, args.jobs)) as ex:
+            exits = dict(zip(needs_run, ex.map(lambda p: _empty_world_exit(todo[p].get("test") or [], empty), needs_run)))
+        for path, code in exits.items():
+            if code != 0:
+                todo[path]["qualified"] = {"by": "empty-world", "emptied": 1, "exit": code, "at": now}
+            else:
+                unproven.append(path.stem)
+    for path, defn in todo.items():
+        if "qualified" in defn:
+            path.write_text(json.dumps(defn, indent=2) + "\n")
+    print(f"QUALIFIED {len(todo) - len(unproven)} of {len(todo)} contract(s)"
+          + (f"; never seen to fail: {', '.join(unproven[:20])}" if unproven else ""), flush=True)
+    return 1 if unproven else 0
+
+
 def cmd_score(args: argparse.Namespace) -> int:
     bench_dir = Path(args.bench_dir).resolve()
     cr_path = bench_dir / ".contract-runs" / "check-results.json"
@@ -1742,6 +1793,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--scratch-script", default=None)
     p_init.add_argument("--scratch-root", default="/tmp")
     p_init.add_argument("--no-nonsense", action="store_true", help="No nonsense-value twin for search sites")
+    p_q = sub.add_parser("qualify", help="Record how each generated contract was seen to fail (drive-contract's qualified)")
+    p_q.add_argument("--bench-dir", required=True)
+    p_q.add_argument("--jobs", type=int, default=8, help="Empty-world runs at once")
+    p_q.add_argument("--again", action="store_true", help="Qualify contracts already qualified too")
+    p_q.set_defaults(func=cmd_qualify)
     p_init.add_argument("--actions", action="store_true", help="Each site's further actions too (ACTIONS): an item's own page, a next page or a section, and a third value")
     p_init.add_argument("--solver", choices=("keychain", "env", "node", "none"), default="keychain",
                         help="Captcha solver for each node: the owner's key from the Keychain (default), the caller's "

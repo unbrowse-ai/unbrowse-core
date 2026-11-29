@@ -1,0 +1,26 @@
+{
+  "claim": "No answer of the whole top-1k benchmark is confidently wrong, and every passing warm answered without the browser; every contract ran",
+  "test": [
+    "python3",
+    ".contracts/verify_top1k_zero_cw.py"
+  ],
+  "requires": [
+    "top1k-every-contract-passes"
+  ],
+  "uses_evidence_from": [
+    "top1k-every-contract-passes"
+  ],
+  "on": [
+    "contract.tick"
+  ],
+  "role": "agentic",
+  "against": "5a72b468",
+  "verifier_inputs": [
+    ".contracts/verify_top1k_zero_cw.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T08:28:13.401737+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

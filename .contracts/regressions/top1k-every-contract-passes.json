@@ -1,0 +1,26 @@
+{
+  "claim": "Every contract of the whole top-1k benchmark passes on its latest run: cold learns a route, warm answers browserlessly and faster than its cold, nonsense finds nothing; a site's wall set aside, never passed",
+  "test": [
+    "python3",
+    ".contracts/verify_top1k_all_pass.py"
+  ],
+  "requires": [
+    "top1k-contracts-generated"
+  ],
+  "uses_evidence_from": [
+    "top1k-contracts-generated"
+  ],
+  "on": [
+    "contract.tick"
+  ],
+  "role": "execution",
+  "against": "5a72b468",
+  "verifier_inputs": [
+    ".contracts/verify_top1k_all_pass.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T08:28:11.838807+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
