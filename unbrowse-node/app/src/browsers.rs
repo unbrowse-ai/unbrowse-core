@@ -611,14 +611,26 @@ pub enum Need {
 
 /// The parts `need` lacks now: `program`, `chromium`.
 pub fn lacking(need: Need) -> Vec<&'static str> {
+    lacking_from(need, need == Need::Hands && crate::browse::binary().is_err(), current().is_some(), given().is_some())
+}
+
+/// What `need` lacks, from what the node has: its browser program, a Chromium of its own, a browser it was handed.
+fn lacking_from(need: Need, no_program: bool, chromium: bool, _given: bool) -> Vec<&'static str> {
     let mut out = Vec::new();
-    if need == Need::Hands && crate::browse::binary().is_err() {
+    if no_program {
         out.push("program");
     }
-    if current().is_none() {
+    if !chromium {
         out.push("chromium");
     }
     out
+}
+
+/// The DevTools address of a browser the node is handed (`UNBROWSE_CDP`), which its walks work in instead of launching
+/// one: any browser that speaks DevTools, run by whoever runs the node. Empty is none: the scratch sets it on every run,
+/// and an empty string is no browser's address.
+pub fn given() -> Option<String> {
+    std::env::var("UNBROWSE_CDP").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// The browser as agents see it: `installing` while the node fetches it, else `present` when it can browse by hand
@@ -1030,6 +1042,16 @@ mod addon_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A walk works in the browser the node is handed (`UNBROWSE_CDP`), so a node with no Chromium of its own but a
+    /// browser at a DevTools address lacks nothing to walk; browsing by hand still needs the program and a Chromium.
+    #[test]
+    fn a_browser_the_node_is_handed_is_one_to_walk_in() {
+        assert!(lacking_from(Need::Walk, false, false, true).is_empty(), "a walk lacks nothing with a browser handed to it");
+        assert!(lacking_from(Need::Confirm, false, false, true).is_empty(), "a confirming walk lacks nothing either");
+        assert_eq!(lacking_from(Need::Walk, false, false, false), vec!["chromium"], "and lacks a Chromium without one");
+        assert_eq!(lacking_from(Need::Hands, true, false, true), vec!["program", "chromium"], "hands still need their own");
+    }
 
     /// A test is given no browser unless it names one: whatever is installed on the machine it runs on, a call's heal,
     /// a walled step, a sign-in or the agent's hands find none to launch.
