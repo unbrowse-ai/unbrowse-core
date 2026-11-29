@@ -662,7 +662,7 @@ def judged_outcome(res, verdict, meta):
     return "right"
 
 
-def twin_outcome(res, cold):
+def twin_outcome(res, cold, *, paired_routes=None):
     """A warm twin's outcome once its cold ask's is final. A twin is read against what its cold ask learned, so one whose
     cold ask did not come out right has nothing to match: a wall there sets the pair aside, an infrastructure fault
     reruns it, and any other cold outcome makes the twin a fail it did not choose, never a confident wrong answer of its
@@ -681,7 +681,7 @@ def twin_outcome(res, cold):
                 count = cold["chrome_launches"]
                 res["fail_reason"] = f"expected one Chrome launch in the paired cold ask, saw {count if count is not None else 'missing evidence'}"
                 return "honest_fail"
-            saved = route_evidence(cold.get("trace") or [], cold=True)
+            saved = set(saved_routes(cold) if paired_routes is None else paired_routes)
             replayed = route_evidence(res.get("trace") or [], cold=False)
             if not replayed or replayed - saved:
                 res["fail_reason"] = "warm replay did not use a route saved by its cold ask"
@@ -799,11 +799,13 @@ class NodeWatch:
             return self.running.pop(tid, 0), tid in self.killed
 
 
-def run_one(task, args, watch=None):
+def run_one(task, args, watch=None, *, paired_routes=None):
     t0 = time.time()
     if watch:
         watch.start(task["id"])
-    saved = saved_routes(load_results(args.out).get(task["after"])) if task.get("after") else None
+    after = task.get("after")
+    cold = load_results(args.out).get(after) if after else None
+    saved = (saved_routes(cold) if paired_routes is None else paired_routes) if after else None
     lines, err, timed_out = run_model([args.claude] + client_argv(args, task, args.mcp, saved=saved), args.timeout)
     res = client_result(task, args, lines, err, timed_out, time.time() - t0)
     if watch:
@@ -814,10 +816,9 @@ def run_one(task, args, watch=None):
             return res
     res["outcome"] = first_outcome(res)
     if res["outcome"] is None:
-        cold = load_results(args.out).get(task["after"]) if task.get("after") else None
         res["outcome"] = judged_outcome(res, *judge_one(args, task, res, cold))
-    if task.get("after"):
-        res["outcome"] = twin_outcome(res, load_results(args.out).get(task["after"]))
+    if after:
+        res["outcome"] = twin_outcome(res, cold, paired_routes=saved)
     write_result(res, args.out)
     stop_on_credential_refusal(res)
     return res

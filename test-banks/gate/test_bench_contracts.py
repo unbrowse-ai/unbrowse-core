@@ -353,6 +353,8 @@ class NativeBenchTests(unittest.TestCase):
                 out["answer"] = {"status": "answered", "items": ["Plans — jar:currentURLplans/"]}
             if site.split("@")[0] in names("FAIL") and not none and ("@" not in site or os.environ.get("FAIL_ACTIONS")):
                 out.update(outcome="honest_fail", judge={"why": "no data"})
+            if tid in names("INFRA"):
+                out.update(outcome="infra", fail_reason="off_node: connected search tool")
             if site in names("WALL") and not warm and not none:
                 out.update(outcome="set_aside", judge={"wall_kind": "bot"},
                            answer={"status": "gate", "gate": {"kind": "bot", "evidence": "a reCAPTCHA"}})
@@ -400,6 +402,30 @@ class NativeBenchTests(unittest.TestCase):
                 self.assertEqual(len(calls.read_text().splitlines()), 3)
                 self.assertEqual(self._results(bench)["top1k-a-example-cold"]["status"], "FAIL")
                 self.assertEqual(self._results(bench)["top1k-a-example-warm"]["status"], "BLOCKED")
+
+    def test_resume_retries_infra_without_repeat_of_settled_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench = root / "bench"
+            runner = self._runner(root)
+            bank = self._bank(root, ["a.example", "b.example", "c.example", "d.example"])
+            self.assertEqual(bench_contracts.main([
+                "init", "--bench-dir", str(bench), "--bank", str(bank), "--no-nonsense",
+            ]), 0)
+            self._run(bench, runner, INFRA="top1k:a.example,top1k:b.example#warm", FAIL="c.example")
+            invoked = bench / "invoked.log"
+            before = len(invoked.read_text().splitlines())
+            with patch.dict(os.environ, {"BENCH_FAKE_RUNNER": str(runner)}):
+                self.assertEqual(bench_contracts.main([
+                    "run", "--bench-dir", str(bench), "--workers", "1", "--per", "1", "--resume",
+                ]), 0)
+            self.assertEqual(invoked.read_text().splitlines()[before:], [
+                "top1k:a.example", "top1k:a.example#warm", "top1k:b.example", "top1k:b.example#warm",
+            ])
+            results = self._results(bench)
+            self.assertEqual(results["top1k-a-example-warm"]["status"], "PASS")
+            self.assertEqual(results["top1k-b-example-warm"]["status"], "PASS")
+            self.assertEqual(results["top1k-c-example-cold"]["status"], "FAIL")
 
     def test_a_warm_run_no_faster_than_its_cold_run_fails(self) -> None:
         task = {"id": "top1k:a.example#warm", "after": "top1k:a.example"}
@@ -756,6 +782,63 @@ class NativeBenchTests(unittest.TestCase):
         finally:
             srv.shutdown()
         self.assertTrue(seen and seen[0][0].startswith("/v1/routes") and seen[0][1] == "Bearer tok", seen)
+
+    def test_async_cold_route_evidence_is_shared_with_its_warm(self) -> None:
+        from test_run_gate import FAKE, judged
+
+        for learned in (False, True):
+            with self.subTest(learned=learned), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bench = root / "bench"
+                client = root / "claude"
+                client.write_text(FAKE)
+                client.chmod(0o755)
+                calls = root / "calls.jsonl"
+                mcp = root / "mcp.json"
+                mcp.write_text("{}")
+                self.assertEqual(bench_contracts.main([
+                    "init", "--bench-dir", str(bench), "--bank", str(self._bank(root, ["a.example"])),
+                    "--mcp-config", str(mcp), "--claude", str(client), "--solver", "none",
+                ]), 0)
+
+                def routes(_mcp, _site, wait_s=0, *, exclude=()):
+                    held = ["prior-route"]
+                    if calls.exists() and learned:
+                        held.append("learned-on-close")
+                    return [route for route in held if route not in exclude]
+
+                cold = ["exec", "--bench-dir", str(bench), "--task-id", "top1k:a.example"]
+                warm = [*cold[:-1], "top1k:a.example#warm"]
+                answer = {"status": "answered", "items": ["a record"]}
+                with patch.object(bench_contracts, "routes_on_node", side_effect=routes), patch.dict(os.environ, {
+                    "FAKE_LOG": str(calls), "FAKE_JUDGE": judged(True),
+                    "FAKE_CLIENT": json.dumps({"tool_text": '{"how":"page"}', "answer": answer, "sleep": 0.4}),
+                }):
+                    self.assertEqual(bench_contracts.main(cold), 0 if learned else 1,
+                                     "a route already present does not establish a cold learn")
+                    if learned:
+                        evidence = json.loads((bench / "evidence" / "top1k-a-example-cold.json").read_text())
+                        self.assertEqual(evidence["saved_routes"], ["learned-on-close"])
+                        for route, browser, expected in (
+                            ("learned-on-close", False, 0), ("prior-route", False, 1), ("learned-on-close", True, 1),
+                        ):
+                            os.environ["FAKE_CLIENT"] = json.dumps({
+                                "tool_text": json.dumps({
+                                    "how": "called",
+                                    "result": {"ok": True, "route_id": route, "browser": browser},
+                                }),
+                                "answer": answer,
+                            })
+                            self.assertEqual(bench_contracts.main(warm), expected)
+                        evidence = json.loads((bench / "evidence" / "top1k-a-example-warm.json").read_text())
+                        self.assertIn("browser: true", evidence["warm_browser"])
+                        self.assertFalse(evidence["key1_ok"], "the node's browser fallback fails the warm")
+                        prompts = [json.loads(line)["prompt"] for line in calls.read_text().splitlines()
+                                   if "This warm task" in line]
+                        self.assertTrue(prompts)
+                        for prompt in prompts:
+                            self.assertIn("`learned-on-close`", prompt)
+                            self.assertNotIn("`prior-route`", prompt)
 
     def test_a_nonsense_twin_is_held_to_what_the_site_itself_shows_for_the_word(self) -> None:
         twin = {"id": "top1k:shop.example#none", "after": "top1k:shop.example", "kind": "search", "phase": "warm",
