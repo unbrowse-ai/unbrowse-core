@@ -1,0 +1,22 @@
+{
+  "claim": "A section opened from the menu takes its one address piece as the route's input, and a route with no input says the one page it answers for",
+  "test": [
+    "sh",
+    ".contracts/verify_section_routes.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/learn.rs",
+    "unbrowse-node/app/src/api/call.rs",
+    "unbrowse-node/crates/learn/src/controls.rs",
+    ".contracts/verify_section_routes.sh"
+  ],
+  "verifier_inputs": [
+    ".contracts/verify_section_routes.sh"
+  ],
+  "qualified": {
+    "at": "2026-11-29T09:42:55.003967+00:00",
+    "by": "control",
+    "control": "sed -i '' 's/    if pieces == 0 || (pieces == 1 \\&\\& page.query_pairs().next().is_some()) {/    if pieces <= 1 {/' unbrowse-node/app/src/learn.rs",
+    "exit": 101
+  }
+}
