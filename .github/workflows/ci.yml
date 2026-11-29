@@ -438,10 +438,10 @@ jobs:
           key: agent-browser-chrome-${{ runner.os }}-${{ hashFiles('unbrowse-browser/cli/Cargo.lock') }}
           restore-keys: agent-browser-chrome-${{ runner.os }}-
       # The learner's end-to-end tests drive the real browser through a test shop; without a build they fail, never
-      # skip. The browser fetches Chrome for Testing when the runner has no Chrome.
+      # skip. Reuse Chrome for Testing from the cache or install it when missing.
       - name: Build the browser
         working-directory: unbrowse-browser/cli
-        run: cargo build --locked && ./target/debug/agent-browser install
+        run: cargo build --locked && ./target/debug/agent-browser install --prefer-cache
       - run: cargo test --workspace --locked
       # The owner's live view of a page, in a real browser (UNB-208 W03): it follows the page to another site.
       - name: Test the live view, in a real browser

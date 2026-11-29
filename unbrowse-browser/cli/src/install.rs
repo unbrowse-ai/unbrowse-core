@@ -468,7 +468,7 @@ fn extract_zip(bytes: Vec<u8>, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_install(with_deps: bool) {
+pub fn run_install(with_deps: bool, prefer_cache: bool) {
     if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         eprintln!(
             "{} Chrome for Testing does not provide Linux ARM64 builds.",
@@ -493,6 +493,17 @@ pub fn run_install(with_deps: bool) {
             );
             println!("  agent-browser install --with-deps");
             println!();
+        }
+    }
+
+    if prefer_cache {
+        if let Some(bin) = find_installed_chrome().filter(|bin| bin.is_file()) {
+            println!(
+                "{} Using cached Chrome at {}",
+                color::success_indicator(),
+                bin.display()
+            );
+            return;
         }
     }
 
