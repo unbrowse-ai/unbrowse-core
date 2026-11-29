@@ -611,8 +611,8 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "GET",
         path: "/v1/routes/{id}/inspect",
         renamed: &[("id", "route_id")],
-        description: "A route's makeup, before you call or change it: steps; each field's at (its place in the request, as unbrowse_judge links name it), class and source (input, constant, earlier answer, session, recipe, generated program, page code, browser); where scripts and programs come from; steps that need a browser; carried scripts; its description. Nothing called or paid; no values, only class and source.",
-        schema: || json!({ "type": "object", "properties": { "route_id": { "type": "string", "description": "From unbrowse_do, unbrowse_call or unbrowse_walk." } }, "required": ["route_id"] }),
+        description: "A route's makeup, before you call or change it: steps; each field's at (its place in the request, as unbrowse_judge links name it), class and source (input, constant, earlier answer, session, recipe, generated program, page code, browser); where scripts and programs come from; steps that need a browser; carried scripts; its description. Pass step 0 to inspect the answer or a numbered source step to expand it. Nothing called or paid; no values, only class and source.",
+        schema: || json!({ "type": "object", "properties": { "route_id": { "type": "string", "description": "From unbrowse_do, unbrowse_call or unbrowse_walk." }, "step": { "type": "integer", "minimum": 0, "description": "Zero for the answer or the one-based number of a source step." }, "at": { "type": "string", "description": "Within that step, select one request field by its at coordinate." } }, "required": ["route_id"] }),
         returns: || json!({
             "type": "object",
             "properties": {
@@ -627,7 +627,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         }),
         sdk: &["inspect"],
         cli: "inspect",
-        run: |_, _, args| plainly(async move { do_inspect(text_arg(&args, "route_id")) }),
+        run: |_, _, args| plainly(async move { inspect_view(&args) }),
     },
     Primitive {
         tool: "unbrowse_judge",
@@ -649,6 +649,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                     "items": { "type": "object", "properties": { "step": { "type": "integer", "description": "From 1, as unbrowse_inspect numbers it." }, "at": { "type": "string", "description": "unbrowse_inspect's at (header:x-request-id, json:/variables/id)." }, "is": { "type": "string" } }, "required": ["step", "at", "is"] },
                     "description": "Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Kept only if the walk and the site both answer, with word too, and word gets its own answer; else unchanged, the error says why. Alone, with verdict right; never on a write."
                 },
+                "capture": { "type": "string", "description": "The capture returned by the cold unbrowse_do. With links, verify using precisely that retained walk." },
                 "word": { "type": "string", "description": "With links: another value the site surely answers there; default the one already asked." },
                 "writes": { "type": "boolean", "description": "true: calling changes the site whatever its method (even a GET): a write from then on, held to write rules, never called to read. false undoes it." },
                 "bounty": { "type": "integer" },

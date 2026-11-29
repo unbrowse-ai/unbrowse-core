@@ -30,6 +30,7 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
         }
     };
     let mut steps = Vec::new();
+    let mut parents = vec![Vec::new(); route.graph.steps.len()];
     for (n, s) in route.graph.steps.iter().enumerate() {
         let fields: Vec<Value> = s
             .fields
@@ -39,7 +40,16 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
                 match &f.class {
                     Class::Input { name, secret, optional, .. } => v["input"] = json!({ "name": name, "secret": secret, "optional": optional }),
                     Class::Minted { name } => v["name"] = json!(name),
-                    Class::Derived { origin } => v["from_exchange"] = json!(origin.exchange),
+                    Class::Derived { origin } => {
+                        v["from_exchange"] = json!(origin.exchange);
+                        if let Some(source) = route.graph.steps[..n].iter().position(|s| s.exchange == origin.exchange) {
+                            parents[n].push(source);
+                            v["source"] = json!({ "step": source + 1 });
+                            if let unbrowse_learn::provenance::At::Json { pointer } = &origin.at {
+                                v["source"]["pointer"] = json!(pointer);
+                            }
+                        }
+                    }
                     Class::Script { producer } => v["producer"] = json!({ "script": producer.script, "at": producer.at }),
                     Class::Recipe { recipe } => v["recipe"] = json!({ "algo": recipe.algo, "parts": recipe.parts.len() }),
                     Class::Generated { program, evidence } => {
@@ -52,11 +62,30 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
                 v
             })
             .collect();
-        steps.push(json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "page_signed": s.is_page_signed(), "fields": fields, "page_producers": s.page_producers.iter().map(|p| json!({ "loc": p.loc, "at": learn::place_of(&p.loc), "producer": p.producer })).collect::<Vec<_>>() }));
+        let mut described = json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "page_signed": s.is_page_signed(), "fields": fields, "page_producers": s.page_producers.iter().map(|p| json!({ "loc": p.loc, "at": learn::place_of(&p.loc), "producer": p.producer })).collect::<Vec<_>>() });
+        if !route.write && s.method == "GET" {
+            if let Some(shape) = s.response_shape.as_ref() {
+                // A response shape merges array elements into one example. Paths name fields, never their values.
+                let pointers: Vec<_> = unbrowse_learn::slots::json_leaves(shape).into_iter().map(|(path, _)| path)
+                    .filter(|path| !path.is_empty() && path.len() <= 160 && path.split('/').skip(1).all(|part|
+                        part == "0" || (!part.is_empty() && part.len() <= 32 && part.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'-'))))
+                    .take(128).collect();
+                described["response_fields"] = json!(pointers);
+            }
+        }
+        steps.push(described);
+    }
+    let mut needed = std::collections::BTreeSet::new();
+    let mut pending = parents.len().checked_sub(1).into_iter().collect::<Vec<_>>();
+    while let Some(step) = pending.pop() {
+        if needed.insert(step + 1) {
+            pending.extend(parents[step].iter().copied());
+        }
     }
     Ok(said_to_an_agent(&kept, json!({
         "route": {
             "id": route.id,
+            "answer_steps": needed,
             "site": route.site,
             "what": route.what,
             "method": route.method,
@@ -73,6 +102,33 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
         "steps": steps,
         "describe": route.graph.describe(),
     })))
+}
+
+/// Select one request field or step after the usual agent-visible redaction. Zero selects the answer.
+pub(super) fn inspect_view(args: &Value) -> Result<Value, Fail> {
+    let mut report = do_inspect(text_arg(args, "route_id"))?;
+    let Some(raw) = args.get("step") else {
+        if args.get("at").is_some() {
+            return Err((StatusCode::BAD_REQUEST, "choose a step to inspect its field".into()));
+        }
+        return Ok(report);
+    };
+    let selected = raw.as_u64().or_else(|| raw.as_str()?.parse().ok())
+        .ok_or((StatusCode::BAD_REQUEST, "step must be zero for the answer or a positive step number".into()))?;
+    let steps = report["steps"].as_array_mut().expect("inspect returns a list of steps");
+    let n = if selected == 0 { steps.len() as u64 } else { selected };
+    let mut step = steps.iter().find(|s| s["step"].as_u64() == Some(n)).cloned()
+        .ok_or((StatusCode::BAD_REQUEST, "no such step on this route".into()))?;
+    if let Some(at) = args.get("at").and_then(Value::as_str) {
+        let fields = step["fields"].as_array_mut().expect("inspect returns a list of fields");
+        fields.retain(|f| f["at"].as_str() == Some(at));
+        if fields.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "no such request field on this step".into()));
+        }
+    }
+    report["steps"] = json!([step]);
+    report["describe"] = json!(format!("Step {n}. A field's source.step can be inspected in turn."));
+    Ok(report)
 }
 
 /// The longest a caller waits for the node's second look at a site before its own ask goes ahead.

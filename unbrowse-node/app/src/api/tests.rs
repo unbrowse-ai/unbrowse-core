@@ -6922,3 +6922,69 @@ fn steve_qa_a_place_id_the_site_listed_is_never_said_as_the_session() {
     let _ = std::fs::remove_dir_all(&home);
     assert!(heard.contains(&link), "UNB-300: a listed place's id was said as the session: {heard}");
 }
+
+#[test]
+fn inspect_traces_an_item_id_to_its_list_step() {
+    let home = store::scratch_home("inspect-item-dependency");
+    store::use_home(&home);
+    let mut route = route("second", "shop.example", "read an item", &[]);
+    let mut listing = step_of("GET", "https://shop.example/list", json!([]));
+    listing["exchange"] = json!(17);
+    listing["response_shape"] = json!({"items":[{"id":"number"}]});
+    let mut detail = step_of("GET", "https://shop.example/items?id=2", json!([{
+        "loc":{"in":"query","key":"id"},"class":"derived",
+        "origin":{"exchange":17,"url":"https://shop.example/list","at":{"from":"json","pointer":"/items/1/id"}}
+    }]));
+    detail["exchange"] = json!(26);
+    route.graph = serde_json::from_value(json!({"provisional":false,"steps":[listing,detail]})).unwrap();
+    store::save_route(&route).unwrap();
+    let answer = super::call::inspect_view(&json!({"route_id":route.id,"step":0,"at":"query:id"})).unwrap();
+    assert_eq!(answer["steps"].as_array().unwrap().len(), 1);
+    let source_step = &answer["steps"][0]["fields"][0]["source"]["step"];
+    let listing = super::call::inspect_view(&json!({"route_id":route.id,"step":source_step})).unwrap();
+    assert_eq!(listing["steps"][0]["step"], 1);
+    assert!(super::call::inspect_view(&json!({"route_id":route.id,"step":72})).is_err());
+    let inspected = super::call::do_inspect(route.id).unwrap();
+    assert_eq!(inspected["steps"][0]["response_fields"], json!(["/items/0/id"]));
+    assert_eq!(inspected["steps"][1]["fields"][0]["source"], json!({"step":1,"pointer":"/items/1/id"}), "the detail input names the actual upstream field");
+    assert_eq!(inspected["route"]["answer_steps"], json!([1,2]), "the answer traces back to the list");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn a_plain_json_cold_keeps_its_evidence_for_judgment() {
+    let (home, rt, node, agent, _) = node_and_site("plain-judge-capture", vec![]);
+    let port = a_site_answering_by_its_request(|_| (200, r#"{"items":[{"id":11,"title":"First story"},{"id":22,"title":"Second story"}]}"#.into()));
+    let url = format!("http://127.0.0.1:{port}/items.json");
+    let ask = DoBody { goal: "read the items".into(), url, inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
+    let reply = rt.block_on(do_goal(&node, &agent, ask)).unwrap();
+    let id = reply["route"]["id"].as_str().expect("a route learned from JSON");
+    let capture = reply["capture"].as_str().expect("the cold returns its retained capture");
+    let walks = node.walks.0.locked();
+    assert_eq!(walks[capture].trace.exchanges.len(), 1, "the judge gets the original response");
+    assert_eq!(walks[capture].trace.exchanges[0].own_json().unwrap()["items"][1]["id"], 22);
+    assert!(store::load_route(id).is_some());
+    drop(walks);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn the_agent_can_verify_a_changed_public_binding_on_its_own_cold_capture() {
+    let (home, rt, node, agent, _) = node_and_site("retained-public-binding", vec![]);
+    let port = a_site_answering_by_its_request(|target| {
+        let q = target.split("q=").nth(1).unwrap_or("").split(['&', ' ']).next().unwrap_or("");
+        let title = if q == "lamps" { "brass lamp" } else { "oak desk" };
+        (200, json!({"items":(0..8).map(|n| json!({"id":n,"title":format!("{title} {q} number {n}")})).collect::<Vec<_>>()}).to_string())
+    });
+    let url = format!("http://127.0.0.1:{port}/items?q=lamps&category=stories");
+    let ask = DoBody { goal: "search the items for lamps".into(), url, inputs: HashMap::new(), session: String::new(),
+        browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let cold = rt.block_on(do_goal(&node, &agent, ask)).unwrap();
+    let capture = cold["capture"].as_str().expect("the cold's capture");
+    let mut proposal = json!({"route_id":cold["route"]["id"],"capture":"expired","word":"desks","links":[{"step":1,"at":"query:category","is":"fixed"}]});
+    assert!(rt.block_on(judge::do_wire(&node, &agent, &proposal)).unwrap_err().1.contains("no longer holds"));
+    proposal["capture"] = json!(capture);
+    let applied = rt.block_on(judge::do_wire(&node, &agent, &proposal)).unwrap();
+    assert!(applied["next"].as_str().unwrap().contains("wired 1 value"), "{applied}");
+    let _ = std::fs::remove_dir_all(home);
+}

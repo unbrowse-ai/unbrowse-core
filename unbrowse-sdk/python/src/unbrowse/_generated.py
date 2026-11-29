@@ -510,6 +510,7 @@ class _DoResultCalledRequired(TypedDict):
 
 class DoResultCalled(_DoResultCalledRequired, total=False):
     picked_by: str
+    capture: str
     learned_routes: List[str]
     outcome: Outcome
     outcome_from: str
@@ -795,9 +796,16 @@ class ImportSessionResult(TypedDict):
     cookies: int
 
 
-class InspectArgs(TypedDict):
+class _InspectArgsRequired(TypedDict):
     route_id: str
     """From unbrowse_do, unbrowse_call or unbrowse_walk."""
+
+
+class InspectArgs(_InspectArgsRequired, total=False):
+    step: int
+    """Zero for the answer or the one-based number of a source step."""
+    at: str
+    """Within that step, select one request field by its at coordinate."""
 
 
 class InspectResult(TypedDict):
@@ -826,6 +834,8 @@ class JudgeArgs(_JudgeArgsRequired, total=False):
     fields: List[str]
     links: List[JudgeArgsLinksItem]
     """Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Kept only if the walk and the site both answer, with word too, and word gets its own answer; else unchanged, the error says why. Alone, with verdict right; never on a write."""
+    capture: str
+    """The capture returned by the cold unbrowse_do. With links, verify using precisely that retained walk."""
     word: str
     """With links: another value the site surely answers there; default the one already asked."""
     writes: bool
@@ -1868,8 +1878,8 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["browser", "fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
-    "unbrowse_inspect": {"tool": "unbrowse_inspect", "method": "GET", "path": "/v1/routes/{id}/inspect", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["route_id"], "required": ["route_id"], "sdk": ["inspect"], "cli": "inspect"},
-    "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
+    "unbrowse_inspect": {"tool": "unbrowse_inspect", "method": "GET", "path": "/v1/routes/{id}/inspect", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["at", "route_id", "step"], "required": ["route_id"], "sdk": ["inspect"], "cli": "inspect"},
+    "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "capture", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_whoami": {"tool": "unbrowse_whoami", "method": "GET", "path": "/v1/whoami", "renamed": [], "args": [], "required": [], "sdk": ["whoami"], "cli": "whoami"},
     "unbrowse_setup": {"tool": "unbrowse_setup", "method": "POST", "path": "/v1/setup", "renamed": [], "args": ["do", "host"], "required": [], "sdk": ["setup"], "cli": "setup"},
     "unbrowse_report": {"tool": "unbrowse_report", "method": "POST", "path": "/v1/report", "renamed": [], "args": ["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], "required": ["kind", "summary", "expected", "got"], "sdk": ["report"], "cli": "report"},

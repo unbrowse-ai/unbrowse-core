@@ -1,0 +1,24 @@
+{
+  "claim": "An agent submits a real change to a retained public read: an expired capture fails and the correct capture permits the binding only after the site answers a changed input.",
+  "test": [
+    "sh",
+    ".contracts/verify_second_item_node.sh",
+    "the_agent_can_verify_a_changed_public_binding_on_its_own_cold_capture"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/api/judge.rs",
+    "unbrowse-node/app/src/learn/links.rs",
+    "unbrowse-node/app/src/api/tests.rs"
+  ],
+  "role": "agentic",
+  "against": "d5fcb8e1",
+  "verifier_inputs": [
+    "unbrowse-node/app/src/api/tests.rs"
+  ],
+  "qualified": {
+    "at": "2026-11-29T13:54:52.290721+00:00",
+    "by": "control",
+    "control": "sed -i '' 's/walks_for_capture(walks, \\&route, capture)/walks_for_capture(walks, \\&route, None)/' unbrowse-node/app/src/learn/links.rs",
+    "exit": 1
+  }
+}

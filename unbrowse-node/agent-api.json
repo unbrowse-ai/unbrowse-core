@@ -1278,6 +1278,9 @@
             "picked_by": {
               "type": "string"
             },
+            "capture": {
+              "type": "string"
+            },
             "learned_routes": {
               "type": "array",
               "items": {
@@ -6121,7 +6124,7 @@
     },
     {
       "tool": "unbrowse_inspect",
-      "description": "A route's makeup, before you call or change it: steps; each field's at (its place in the request, as unbrowse_judge links name it), class and source (input, constant, earlier answer, session, recipe, generated program, page code, browser); where scripts and programs come from; steps that need a browser; carried scripts; its description. Nothing called or paid; no values, only class and source.",
+      "description": "A route's makeup, before you call or change it: steps; each field's at (its place in the request, as unbrowse_judge links name it), class and source (input, constant, earlier answer, session, recipe, generated program, page code, browser); where scripts and programs come from; steps that need a browser; carried scripts; its description. Pass step 0 to inspect the answer or a numbered source step to expand it. Nothing called or paid; no values, only class and source.",
       "method": "GET",
       "path": "/v1/routes/{id}/inspect",
       "renamed": [
@@ -6131,7 +6134,9 @@
         }
       ],
       "args": [
-        "route_id"
+        "at",
+        "route_id",
+        "step"
       ],
       "required": [
         "route_id"
@@ -6146,6 +6151,15 @@
           "route_id": {
             "type": "string",
             "description": "From unbrowse_do, unbrowse_call or unbrowse_walk."
+          },
+          "step": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Zero for the answer or the one-based number of a source step."
+          },
+          "at": {
+            "type": "string",
+            "description": "Within that step, select one request field by its at coordinate."
           }
         },
         "required": [
@@ -6210,6 +6224,7 @@
       ],
       "args": [
         "bounty",
+        "capture",
         "entry",
         "fields",
         "links",
@@ -6282,6 +6297,10 @@
               ]
             },
             "description": "Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Kept only if the walk and the site both answer, with word too, and word gets its own answer; else unchanged, the error says why. Alone, with verdict right; never on a write."
+          },
+          "capture": {
+            "type": "string",
+            "description": "The capture returned by the cold unbrowse_do. With links, verify using precisely that retained walk."
           },
           "word": {
             "type": "string",

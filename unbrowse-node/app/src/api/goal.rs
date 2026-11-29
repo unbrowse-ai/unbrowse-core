@@ -405,7 +405,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     // A url that answers with data itself is its own route, learned with no browser; a refusal is said as the site
     // said it, and one the browser can't change ends here.
     super::asks::phase("plain");
-    let (plain, refusal) = match learn_plain(&a.name, &url, &goal).await {
+    let (plain, capture) = learn_plain(node, &a.name, &url, &goal).await;
+    let (plain, refusal) = match plain {
         learn::Plain::Route(route) => (Some(Ok((route, "the page itself, a plain request"))), None),
         learn::Plain::Refused(why) => return Err(Failed::new(StatusCode::BAD_GATEWAY, why, Said::new(Outcome::Refused, "plain.refused"))),
         learn::Plain::Page(refusal) => (None, refusal),
@@ -566,6 +567,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 let _ = store::retire_route_for(&old.id, &route.id);
             }
             let mut reply = json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) });
+            if let Some(id) = walked.as_ref().or(capture.as_ref()) {
+                reply["capture"] = json!(id);
+            }
             if !companions.is_empty() {
                 reply["learned_routes"] = json!(companions);
             }
@@ -1977,9 +1981,15 @@ pub(super) fn route_can_reuse_for_url(route: &store::Route, url: &str) -> bool {
 }
 
 /// What a plain request for `url` says (`learn::learn_plain`): a route when the page answers with data itself.
-pub(super) async fn learn_plain(who: &str, url: &str, goal: &str) -> learn::Plain {
-    let (who, url, goal) = (who.to_string(), url.to_string(), goal.to_string());
-    tokio::task::spawn_blocking(move || learn::learn_plain(&url, &goal, &who)).await.unwrap_or(learn::Plain::Page(None))
+pub(super) async fn learn_plain(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> (learn::Plain, Option<String>) {
+    let (node, who, url, goal) = (node.clone(), who.to_string(), url.to_string(), goal.to_string());
+    tokio::task::spawn_blocking(move || {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let capture = format!("plain-{}-{}", learn::walk_id(&url), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let plain = learn::plain_with_capture(&url, &goal, &who, Some((&node.walks, &capture)));
+        let held = matches!(plain, learn::Plain::Route(_)).then_some(capture);
+        (plain, held)
+    }).await.unwrap_or((learn::Plain::Page(None), None))
 }
 
 /// Learns the call on `url` that answers `goal`: the node's browser walks the page once, and the call is kept.

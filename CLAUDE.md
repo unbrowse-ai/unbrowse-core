@@ -31,6 +31,8 @@ family: stale daemons, environment captured at launch, sessions that survive
 their own relaunch, frame targets that miss their setup. Linking the engine
 removes the class rather than patching instances.
 
+Public GET routes learned directly from JSON retain their original read in the node’s bounded walk store. Pass the cold reply’s `capture` when submitting `unbrowse_judge` links to check that particular read. In `unbrowse_inspect`, `route.answer_steps` and each derived field’s `source.step` use one-based route steps. Pass `step: 0` to start at the answer and `at` to focus on one request field. JSON sources include their pointer. Response field paths describe the saved shape, whose arrays use a representative element.
+
 ## The pipeline
 
 ```
