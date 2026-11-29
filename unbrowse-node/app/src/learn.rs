@@ -4770,7 +4770,18 @@ fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String], goal: &str
     goal::holding(&serde_json::Value::Null, fields, asked)
 }
 
-/// Whether `e`, a call to another site, is about a thing the page asked for links to on that site: a link of the
+/// The picked call's next repeat in the flow: the same call asked again as the reader scrolled or turned the page. The
+/// route is read from the flow up to the pick, so the pages after it never reach the builder; this one says how the
+/// call reads on (`what_the_page_took`, `paging::read`: the next call sent what the first answer handed over, or the
+/// next number from where the first started). One, not the scroll: a learn holds the browsing it reads once
+/// (`a_learn_holds_the_browsing_it_reads_once`).
+fn next_repeat(trace: &Trace, index: usize, in_flow: &impl Fn(usize) -> bool) -> Option<usize> {
+    let picked = trace.exchanges.get(index)?;
+    let repeat = |e: &Exchange| e.method == picked.method && e.url.host_str() == picked.url.host_str() && e.url.path() == picked.url.path() && e.url != picked.url && (200..300).contains(&e.status);
+    (index + 1..trace.exchanges.len()).find(|&i| in_flow(i) && repeat(&trace.exchanges[i]))
+}
+
+/// Whether `e`, a call to another site, is about a thing the page asked for links to on that site: a link of the/// Whether `e`, a call to another site, is about a thing the page asked for links to on that site: a link of the
 /// page's own document goes to `e`'s site, and `e`'s path carries that link's whole path (`github.com/psf/requests`,
 /// and `api.github.com/repos/psf/requests`). Two pieces at least, so a link to a site's front page or one section names
 /// nothing in particular.
@@ -7982,6 +7993,12 @@ fn learn_from_flow(
     let addressed = addressed_values(&session.trace);
     let on_load = (0..session.trace.exchanges.len()).any(|i| asked_again_with_what_was_typed(&session.trace.exchanges[i], target, &typed, &addressed) && sent_by_a_page_since_loaded(session, i, until));
     let mut route = route_of(&upto, last, goal.unwrap_or_default(), &page, on_load, &session.probes, &[], None)?;
+    // The pages the reader turned after the pick say how the route reads on: its next repeat, read as any repeat.
+    if route.paging.is_none() {
+        if let Some(j) = next_repeat(trace, index, &in_flow) {
+            what_the_page_took(&mut route, &Trace { exchanges: vec![target.clone(), trace.exchanges[j].clone()], inputs: Vec::new() });
+        }
+    }
     // What the owner's session gave the page (typed, selected, or chosen by a click): a shared route carries none of it.
     route.given = session.actions.iter().filter(|a| within(a.t) && a.gives_a_value()).filter_map(|a| a.field.clone().or_else(|| a.selector.clone())).collect();
     // The owner's own session gave them, not a caller's word: the route is held to the fragment guard's sources.
@@ -8548,6 +8565,25 @@ mod tests {
     /// (`api.github.com/repos/psf/requests`). Picked as "the call that fills the page", the route sent the caller's
     /// package into the repository's address under the first package's owner: every other package was a 404. A call to
     /// the site a link of the page goes to, whose path carries that link's whole path, is about the linked thing.
+
+    /// The walk that exposed it: a game search scrolled to its next pages, then closed for "list the first 5 results
+    /// on its second page". Each page is the same search call with the token the answer before it handed over
+    /// (`pageToken`, from `nextPageToken`). The route was read from the flow up to the call picked, the first page's, so
+    /// the pages after it were never seen and it was kept with no way on. The pick's next repeat says how it reads on.
+    #[test]
+    fn a_flow_reads_on_as_the_picked_calls_next_repeat_says() {
+        let url = "https://www.games.example/discover/?Keyword=adopt";
+        let page1 = walked("GET", "https://apis.games.example/search-api/omni-search?searchQuery=adopt&pageToken=", r#"{"searchResults":[{"name":"Adopt Me!"},{"name":"Raise a Family"},{"name":"Adopt a Baby"}],"nextPageToken":"eyJzdGFydCI6NDB9"}"#, false);
+        let page2 = walked("GET", "https://apis.games.example/search-api/omni-search?searchQuery=adopt&pageToken=eyJzdGFydCI6NDB9", r#"{"searchResults":[{"name":"Save a Pet"},{"name":"My Daycare"},{"name":"Pet Store"}],"nextPageToken":"eyJzdGFydCI6ODB9"}"#, false);
+        let beacon = walked("GET", "https://ads.games.example/v1/beacon?event=scroll", r#"{"ok":true}"#, false);
+        let trace = Trace { exchanges: vec![page1.clone(), beacon, page2], inputs: vec![Input::new("Keyword", "adopt")] };
+        assert_eq!(next_repeat(&trace, 0, &|_| true), Some(2), "the pick's own call asked again, past what else came after it");
+        let mut route = route_of(&Trace { exchanges: vec![page1.clone()], inputs: walk_inputs(url, &[], &[]) }, 0, "search games", url, true, &[], &[], None).unwrap();
+        assert_eq!(route.paging, None, "read up to the pick alone, it has no way on");
+        what_the_page_took(&mut route, &Trace { exchanges: vec![page1, trace.exchanges[2].clone()], inputs: Vec::new() });
+        assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Token { input: "pageToken".into(), from: "/nextPageToken".into() }));
+    }
+
     #[test]
     fn a_call_about_a_thing_the_page_links_to_on_another_site_is_not_the_page() {
         let goal = "On pkgs.example, search pkgs.example for \"requests\", open the first result it lists, and read that result's own page: give its title, its address, and the main facts that page shows about it (such as a price, a date, an author, a rating or a description, where it shows one).";
