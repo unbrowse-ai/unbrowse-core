@@ -94,10 +94,7 @@ pub fn fields(goal: &str) -> Vec<Field> {
     let goal_words = || goal.split(|c: char| !c.is_alphanumeric());
     let release = goal_words().any(|w| matches!(w, "latest" | "current" | "published" | "release"));
     let release_tag = release && goal_words().any(|w| matches!(w, "image" | "release" | "version"));
-    // A clause runs to the next comma, semicolon, bracket or full stop: "and its price or date where it shows one"
-    // qualifies its own price and date, never the link an earlier clause asked for.
-    for clause in tail.split([',', ';', '(', ')', '.']) {
-        let optional = ONLY_WHERE_SHOWN.iter().any(|q| clause.contains(q));
+    for (clause, optional) in clauses(tail) {
         for w in clause.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3 && !JOINS.contains(w)) {
             match out.iter_mut().find(|f| f.word == w) {
                 // Asked for plainly anywhere, a field is required.
@@ -116,7 +113,43 @@ pub fn fields(goal: &str) -> Vec<Field> {
     out
 }
 
-/// Whether a goal asks for one thing (`get the price of a coin`, `get a crate's details`) rather than a list (`search
+/// The words that start a list of examples: what follows names kinds of thing, none of which is asked for in particular.
+const EXAMPLES: [&str; 3] = ["such as", "for example", "e.g."];
+
+/// A goal's clauses, each with whether what it asks for is optional. A group runs to the next bracket, semicolon or
+/// full stop; a clause, to the next comma within it. A clause that carries a qualifier (`ONLY_WHERE_SHOWN`: "and its
+/// price or date where it shows one") qualifies its own fields, never the link an earlier clause asked for. A qualifier
+/// in a clause of its own, with no field of its own ("…, a rating or a description, where it shows one"), closes the
+/// list before it: every clause of its group up to there. What follows "such as" in a group names examples.
+fn clauses(tail: &str) -> Vec<(&str, bool)> {
+    let mut out: Vec<(&str, bool)> = Vec::new();
+    for group in tail.split([';', '(', ')', '.']) {
+        let start = out.len();
+        let mut examples = false;
+        for clause in group.split(',') {
+            let qualified = ONLY_WHERE_SHOWN.iter().any(|q| clause.contains(q));
+            let bare = ONLY_WHERE_SHOWN.iter().fold(clause.to_string(), |c, q| c.replace(q, " "));
+            let bare = bare.split(|c: char| !c.is_alphanumeric()).all(|w| w.chars().count() < 3 || JOINS.contains(&w));
+            if qualified && bare {
+                for c in &mut out[start..] {
+                    c.1 = true;
+                }
+                continue;
+            }
+            match EXAMPLES.iter().filter_map(|e| clause.find(e).map(|at| (at, e.len()))).min() {
+                Some((at, len)) if !examples => {
+                    out.push((&clause[..at], qualified));
+                    out.push((&clause[at + len..], true));
+                    examples = true;
+                }
+                _ => out.push((clause, qualified || examples)),
+            }
+        }
+    }
+    out
+}
+
+/// Whether a goal asks for one thing (`get the price of a coin`, `get a crate's details`) rather than a list (`search/// Whether a goal asks for one thing (`get the price of a coin`, `get a crate's details`) rather than a list (`search
 /// stories`, `list open markets`): it never asks for a list or for all of something.
 pub fn wants_one(goal: &str) -> bool {
     let words: Vec<String> = goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
@@ -922,6 +955,28 @@ mod tests {
             let fields = fields(goal);
             assert!(!holding_for_goal(&answer, &fields, &["plugins".into()], goal).has_shapes(), "{goal}: a plainly asked field is required");
         }
+    }
+
+    /// A qualifier closing a list, in a clause of its own (`such as a price, a date, an author, a rating or a
+    /// description, where it shows one`), qualifies the whole list it closes; and a list of examples (`such as …`) asks
+    /// for none of them in particular. The walk that exposed it: a game's own page, read for "its title, its address,
+    /// and the main facts that page shows about it (such as a price, a date, …, where it shows one)", whose calls hold
+    /// a name, a creator and a description and no price or date, all three refused for "no price or date".
+    #[test]
+    fn a_qualifier_closing_a_list_qualifies_the_whole_list() {
+        let goal = "On roblox.com, search Roblox games for \"adopt\", open the first result it lists, and read that result's own page: give its title, its address, and the main facts that page shows about it (such as a price, a date, an author, a rating or a description, where it shows one).";
+        let asked = fields(goal);
+        let optional = |w: &str| asked.iter().find(|f| f.word == w).map(|f| f.optional);
+        assert_eq!((optional("price"), optional("date"), optional("author")), (Some(true), Some(true), Some(true)), "{asked:?}");
+        assert_eq!(optional("title"), Some(false), "a field named before the list is asked for plainly");
+        let game = serde_json::json!({"data":[{"id":383310974,"rootPlaceId":920587237,"name":"Adopt Me!","description":"Raise pets and design your home","creator":{"name":"Uplift Games"},"playing":201442,"visits":46000000000u64}]});
+        let holding = holding_for_goal(&game, &asked, &[], goal);
+        assert!(holding.has_shapes(), "{holding:?}");
+        // Examples alone, with no qualifier, are still examples.
+        let examples = fields("open the first result and give its title and facts such as a price, a date or a rating");
+        assert!(examples.iter().filter(|f| ["price", "date"].contains(&f.word.as_str())).all(|f| f.optional), "{examples:?}");
+        // A list with no qualifier and no "such as" is asked for plainly.
+        assert!(fields("open the first result and give its title, its price and its date").iter().filter(|f| f.word == "price").all(|f| !f.optional));
     }
 
     #[test]
