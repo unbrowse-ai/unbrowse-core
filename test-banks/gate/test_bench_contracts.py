@@ -872,7 +872,8 @@ class NativeBenchTests(unittest.TestCase):
 
     def test_a_nonsense_twin_is_held_to_what_the_site_itself_shows_for_the_word(self) -> None:
         twin = {"id": "top1k:shop.example#none", "after": "top1k:shop.example", "kind": "search", "phase": "warm",
-                "value": "zzqxvkwj", "url": "https://shop.example/s?q=zzqxvkwj", "task": "search for zzqxvkwj", "check": "none:zzqxvkwj"}
+                "value": "zzqxvkwj", "url": "https://shop.example/s?q=zzqxvkwj",
+                "task": "Search for zzqxvkwj and give the title and link for each result.", "check": "none:zzqxvkwj"}
         served = {"outcome": "confidently_wrong", "needed_hands": False, "phase": "warm",
                   "answer": {"status": "answered", "items": ["Pricing - /plans", "KV - /kv"]}}
         asked, judged = [], []
@@ -895,6 +896,8 @@ class NativeBenchTests(unittest.TestCase):
         self.assertEqual(out["outcome"], "right", out)
         self.assertEqual(out["site_said"], ["Pricing - /plans", "KV - /kv"])
         self.assertNotIn("after", asked[0], "the site is asked as a cold read, with its browser")
+        self.assertIn("List only the titles", asked[0]["task"])
+        self.assertIn("zzqxvkwj", asked[0]["task"])
         self.assertIn("Pricing - /plans", judged[0], "judged against the site's own records")
 
         asked.clear(); judged.clear()

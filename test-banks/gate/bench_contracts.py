@@ -177,8 +177,13 @@ def held_to_the_site(twin: dict, res: dict, site_read, judge) -> dict:
     if res.get("outcome") != "confidently_wrong" or not answer.get("items"):
         return res
     site_task = {k: v for k, v in twin.items() if k != "after"}
-    site_task.update(id=twin["id"] + "-site", phase="cold", site_reference=True,
-                     check=f'count>=1:result the site itself shows for "{twin.get("value", "")}", each with its name or title')
+    query = twin.get("value", "")
+    site_task.update(
+        id=twin["id"] + "-site", phase="cold", site_reference=True,
+        task=f'Search the site for "{query}". List only the titles of up to five results that the site '
+             'shows for that query, in its order. If the site shows no results, report the evidence.',
+        check=f'count>=1:result the site itself shows for "{query}", each with its name or title',
+    )
     said = site_read(site_task) or {}
     if said.get("outcome") != "right" or not said.get("browsed"):
         return res
