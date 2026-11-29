@@ -1,0 +1,20 @@
+{
+  "claim": "A record's text that opens with the looked-for value (a search snippet's date) is among the call's default fields",
+  "test": [
+    "sh",
+    ".contracts/verify_snippet_dates.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/fields.rs",
+    ".contracts/verify_snippet_dates.sh"
+  ],
+  "verifier_inputs": [
+    ".contracts/verify_snippet_dates.sh"
+  ],
+  "qualified": {
+    "at": "2026-11-29T06:56:57.897994+00:00",
+    "by": "control",
+    "control": "sed -i '' 's/            if keep.is_empty() || !wanted.iter().any(|w| w.shape == shape) || keep.iter().any(|p| has_look(p)) {/            if true || keep.is_empty() || !wanted.iter().any(|w| w.shape == shape) || keep.iter().any(|p| has_look(p)) {/' unbrowse-node/crates/learn/src/fields.rs",
+    "exit": 101
+  }
+}
