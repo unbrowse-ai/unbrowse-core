@@ -907,7 +907,8 @@ def _links_to(key: str) -> bool:
 def reply_audit(res: dict) -> list[str]:
     """What a task's replies hand back that no caller can use: a `jar:` or `vault:` placeholder where a value belongs
     (in the agent's answer, or in a link the node returned), and a page read's link that is not a full http(s) address.
-    A node reply listing the vault's own references (`unbrowse_logins`) is what that tool is for, and is not read."""
+    A node reply listing the vault's own references (`unbrowse_logins`), or describing a route's steps with their holes
+    (`unbrowse_inspect`), is what that tool is for, and is not read."""
     found: list[str] = []
     answer = res.get("answer")
     said = json.dumps(answer, ensure_ascii=False) if answer is not None else ""
@@ -931,7 +932,7 @@ def reply_audit(res: dict) -> list[str]:
 
     for step in res.get("trace") or []:
         tool = str(step.get("tool") or "")
-        if step.get("is_error") or not run_gate.is_unbrowse_tool(tool) or tool.endswith("unbrowse_logins"):
+        if step.get("is_error") or not run_gate.is_unbrowse_tool(tool) or tool.endswith(("unbrowse_logins", "unbrowse_inspect")):
             continue
         try:
             walk(json.loads(step.get("result") or "null"))
