@@ -1,0 +1,26 @@
+{
+  "claim": "On a fresh scratch node built from this branch, a cookie the site set reads back as its vault reference; passed back in an address of its own site the site receives the value; toward another site or over http the call is refused, unsent",
+  "test": [
+    "python3",
+    ".contracts/verify_vault_refs_live.py"
+  ],
+  "requires": [
+    "vault-refs-unit"
+  ],
+  "uses_evidence_from": [
+    "vault-refs-unit"
+  ],
+  "inputs": [
+    ".contracts/verify_vault_refs_live.py"
+  ],
+  "role": "execution",
+  "against": "5e549a6e",
+  "verifier_inputs": [
+    ".contracts/verify_vault_refs_live.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T00:54:44.869221+00:00",
+    "by": "unqualified",
+    "reason": "seen red on the staging-based build (wt-top1k-fixes 1d4fbd09a): 'BROKEN the cookie read back as {\"sid\": \"{session}\"}, not as a vault reference'"
+  }
+}

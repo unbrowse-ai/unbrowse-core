@@ -1,0 +1,26 @@
+{
+  "claim": "An agent driving the node through its own tools reads held values as references and uses them through the node: the agent's own browse calls carry the reference, the node fills it, and the site answers with what the value unlocks",
+  "test": [
+    "python3",
+    ".contracts/verify_vault_refs_live.py"
+  ],
+  "requires": [
+    "vault-refs-live"
+  ],
+  "uses_evidence_from": [
+    "vault-refs-live"
+  ],
+  "inputs": [
+    ".contracts/verify_vault_refs_live.py"
+  ],
+  "role": "agentic",
+  "against": "5e549a6e",
+  "verifier_inputs": [
+    ".contracts/verify_vault_refs_live.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T00:54:45.248428+00:00",
+    "by": "unqualified",
+    "reason": "the same live check, driven call by call as an agent drives it: red on the staging-based build as above"
+  }
+}
