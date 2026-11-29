@@ -171,9 +171,8 @@ def held_to_the_site(twin: dict, res: dict, site_read, judge) -> dict:
     right answer serves nothing, but a site whose own search shows records for any word (a vector search, fallback
     picks) answers the word with records, and a route that serves those is the site's answer, not the route's echo.
     So where the twin served records, the site is asked for the same word in its own page (`site_read`, a cold read
-    with its browser) and the twin is judged again (`judge`, the model) against the records the site showed. Where the
-    site shows none, the records are the route's own, and the first verdict stands. A twin that served nothing asks
-    nothing. The site's answer is the judge; no script decides what is right."""
+    with its browser). A passing reference read can supply records for the model to judge the twin against. The first
+    verdict stands when the reference fails or supplies no records. A twin that served nothing asks nothing."""
     answer = res.get("answer") if isinstance(res.get("answer"), dict) else {}
     if res.get("outcome") != "confidently_wrong" or not answer.get("items"):
         return res
@@ -181,6 +180,8 @@ def held_to_the_site(twin: dict, res: dict, site_read, judge) -> dict:
     site_task.update(id=twin["id"] + "-site", phase="cold",
                      check=f'count>=1:result the site itself shows for "{twin.get("value", "")}", each with its name or title')
     said = site_read(site_task) or {}
+    if said.get("outcome") != "right":
+        return res
     shown = (said.get("answer") or {}).get("items") or [] if isinstance(said.get("answer"), dict) else []
     res["site_said"] = shown
     if not shown:
