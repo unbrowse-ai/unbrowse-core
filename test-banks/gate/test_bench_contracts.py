@@ -632,6 +632,14 @@ class NativeBenchTests(unittest.TestCase):
                   "result": json.dumps({"logins": [{"ref": "vault:a.example:me"}]})}
         self.assertTrue(bench_contracts._evaluate_result(task, dict(clean, trace=[walk, logins]))[0],
                         "the vault's own references are what unbrowse_logins is for")
+        # A route described by unbrowse_inspect shows its steps with their holes: that is the tool's purpose, and no
+        # caller is handed the template as a link. The smoke run that exposed it: roblox.com's third value and nonsense
+        # twins, whose agents inspected the search route (`…searchQuery={searchQuery}…`), failed the audit.
+        inspect = {"tool": "mcp__unbrowse__unbrowse_inspect", "input": {"route_id": "r1"}, "is_error": False,
+                   "result": json.dumps({"route": {"path": "/search-api/omni-search?searchQuery={searchQuery}"},
+                                         "steps": [{"url": "https://apis.a.example/search-api/omni-search?searchQuery={searchQuery}"}]})}
+        self.assertTrue(bench_contracts._evaluate_result(task, dict(clean, trace=[walk, inspect]))[0],
+                        "a route's own steps, as unbrowse_inspect describes them, carry their holes")
 
     def test_a_floor_site_is_rechecked_later_through_the_ratchet(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
