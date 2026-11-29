@@ -258,7 +258,7 @@ def _raise_nofile(target: int = 16_384) -> None:
         pass
 
 
-TWIN_SUFFIXES = ("#warm", "#none")
+TWIN_SUFFIXES = ("#warm", "#none", "#again")
 # The value a nonsense twin searches for: a word no site has results for (the gate's own bank uses it too).
 NONSENSE_VALUE = "zzqxvkwj"
 
@@ -268,14 +268,24 @@ def site_of_task(task_id: str) -> str:
     site = task_id.replace("top1k:", "")
     for suffix in TWIN_SUFFIXES:
         site = site.replace(suffix, "")
-    return site
+    return site.split("@", 1)[0]
 
 
 def twin_phase(task: dict) -> str:
-    """cold, warm (the second value) or none (the nonsense value): which contract of its site a task is."""
+    """cold, warm (the second value), again (the third) or none (the nonsense value): which contract of its chain a
+    task is."""
     if not task.get("after"):
         return "cold"
-    return "none" if task["id"].endswith("#none") else "warm"
+    if task["id"].endswith("#none"):
+        return "none"
+    return "again" if task["id"].endswith("#again") else "warm"
+
+
+def contract_of(task: dict, slug: str) -> str:
+    """The contract a task is: `<slug>-<phase>` for the site's own task and its twins, `<slug>-<action>-<phase>` for
+    one of the site's further actions (`with_more_actions`)."""
+    action = task.get("action")
+    return f"{slug}-{action}-{twin_phase(task)}" if action else f"{slug}-{twin_phase(task)}"
 
 
 def site_slug(site: str, used: set[str]) -> str:
@@ -547,8 +557,75 @@ def with_nonsense_twins(tasks: list[dict], bank_path: Path) -> list[dict]:
     return out
 
 
+# What a site is asked beyond its one task (Lewis, 29 Nov 2026: "dont just do search, do more actions per site"). Each
+# is a chain of its own on the site's node: a cold that has to learn a route for it, and a warm that asks it again of
+# another item and has to come back from that route, faster than its cold. `{first}`/`{other}` name the item.
+ITEM_FACTS = "its title, its address, and the main facts that page shows about it (such as a price, a date, an author, a rating or a description, where it shows one)"
+ACTIONS = {
+    "search": {
+        "detail": ("the first result", "the second result",
+                   'On {site}, {goal} for "{value}", open {item} it lists, and read that result\'s own page: give ' + ITEM_FACTS + ".",
+                   'count>=3:fact the page of {item} of {site}\'s own search for "{value}" itself shows about it (its title first)'),
+        "next": ("its second page of results", "its third page of results",
+                 'On {site}, {goal} for "{value}" and list the first 5 results on {item} (the name or title and the link '
+                 "of each), as the site pages them: not the results of the pages before it.",
+                 'count>=3:result on {item} of {site}\'s own search for "{value}", each with its name or title and its link'),
+    },
+    "read": {
+        "detail": ("the first of the main items", "the second of the main items",
+                   "On {site}, open {item} its front page shows, and read that item's own page: give " + ITEM_FACTS + ".",
+                   "count>=3:fact the page of {item} on {site}'s front page itself shows about it (its title first)"),
+        "section": ("the first section", "the second section",
+                    "On {site}, open {item} its front page's main menu links to, and list up to 5 of the items that "
+                    "section's page shows, with the title of each and its link where it has one.",
+                    "count>=3:item {item} of {site}'s main menu lists on its own page, each with its title"),
+    },
+}
+
+
+def with_more_actions(tasks: list[dict], bank_path: Path) -> list[dict]:
+    """Each site's further actions (`ACTIONS`), after its own tasks, and for a search site a third value asked of the
+    route its cold learned (`#again`). An action's cold names no `after`: it learns on its own, on the site's node."""
+    cases = {c["site"]: c for c in json.loads(bank_path.read_text()).get("cases", [])}
+    url_for = run_gate._url_for() if cases else None
+    by_site: dict[str, list[dict]] = {}
+    order: list[str] = []
+    for t in tasks:
+        site = t.get("site") or site_of_task(t["id"])
+        if site not in by_site:
+            by_site[site] = []
+            order.append(site)
+        by_site[site].append(t)
+    out: list[dict] = []
+    for site in order:
+        own = by_site[site]
+        out.extend(own)
+        cold = next((t for t in own if not t.get("after")), None)
+        case = cases.get(site)
+        if not cold or not case or cold.get("phase") == "authed":
+            continue
+        search = "{q}" in case.get("url", "")
+        keep = {k: cold[k] for k in ("source", "site", "tranco_rank", "url_source", "goal") if k in cold}
+        value = case["values"][0] if search else None
+        if search and len(case.get("values") or []) > 2:
+            third = case["values"][2]
+            warm = next((t for t in own if t["id"] == cold["id"] + "#warm"), cold)
+            out.append({**warm, "id": cold["id"] + "#again", "after": cold["id"], "phase": "warm", "value": third,
+                        "url": url_for(case, third), "task": warm["task"].replace(f'"{warm["value"]}"', f'"{third}"'),
+                        "check": warm["check"].replace(f'"{warm["value"]}"', f'"{third}"')})
+        for action, (first, other, task, check) in ACTIONS["search" if search else "read"].items():
+            base = f'{cold["id"]}@{action}'
+            url = url_for(case, value) if search else case["url"]
+            say = lambda item, text: text.format(site=site, goal=case["goal"], value=value, item=item)
+            out.append({**keep, "id": base, "action": action, "kind": action, "phase": "cold", "value": first, "url": url,
+                        "task": say(first, task), "check": say(first, check)})
+            out.append({**keep, "id": base + "#warm", "after": base, "action": action, "kind": action, "phase": "warm",
+                        "value": other, "url": url, "task": say(other, task), "check": say(other, check)})
+    return out
+
+
 def load_tasks_from_bank(bank_path: Path, first: int | None = None, sites: list[str] | None = None,
-                         nonsense: bool = True) -> list[dict]:
+                         nonsense: bool = True, actions: bool = False) -> list[dict]:
     """Use `run_gate.bank_tasks` so prompts, checks, and cold/warm pairing are identical to the official gate."""
     ns = types.SimpleNamespace(
         bank=str(bank_path),
@@ -560,6 +637,8 @@ def load_tasks_from_bank(bank_path: Path, first: int | None = None, sites: list[
     tasks = run_gate.bank_tasks(ns)
     if nonsense:
         tasks = with_nonsense_twins(tasks, bank_path)
+    if actions:
+        tasks = with_more_actions(tasks, bank_path)
     if sites:
         wanted = {s.strip().lower() for s in sites if s.strip()}
         tasks = [
@@ -596,7 +675,7 @@ def build_contracts(
         if site not in by_site:
             by_site[site] = {}
             site_order.append(site)
-        by_site[site][twin_phase(t)] = t
+        by_site[site].setdefault(t.get("action"), {})[twin_phase(t)] = t
 
     used_slugs: set[str] = set()
     slug_by_site: dict[str, str] = {}
@@ -630,78 +709,50 @@ def build_contracts(
         contracts[cname] = cdef
 
     for site in site_order:
-        pair = by_site[site]
         slug = site_slug(site, used_slugs)
         slug_by_site[site] = slug
-        cold = pair.get("cold")
-        warm = pair.get("warm")
-        if not cold:
-            continue
-        kind = cold.get("kind", "search")
-        cold_name = f"{slug}-cold"
         mode_tag = "bench.login" if auth_mode == "login" else "bench.public"
         cold_verb = "Signed-in cold walk (vault login)" if auth_mode == "login" else "Cold walk"
-        cold_def: dict = {
-            "claim": f"{cold_verb} on {site} ({kind}) answers its task and learns a reusable route",
-            "test": [
-                "python3",
-                script,
-                "exec",
-                "--bench-dir",
-                bench_str,
-                "--task-id",
-                cold["id"],
-                "--contract-name",
-                cold_name,
-            ],
-            "on": ["bench.top1k", mode_tag, f"bench.kind.{kind}", "bench.cold"],
-            "role": "execution",
-        }
-        if include_repo_inputs:
-            cold_def["inputs"] = READ_COLD_INPUTS if kind == "read" else SEARCH_COLD_INPUTS
-        else:
-            cold_def["inputs"] = ["bench-config.json"]
-        contracts[cold_name] = cold_def
-
-        if warm:
-            warm_name = f"{slug}-warm"
-            warm_def: dict = {
-                "claim": f"Warm replay on {site} ({kind}) answers browserlessly and matches cold evidence",
-                "test": [
-                    "python3",
-                    script,
-                    "exec",
-                    "--bench-dir",
-                    bench_str,
-                    "--task-id",
-                    warm["id"],
-                    "--contract-name",
-                    warm_name,
-                ],
-                "requires": [cold_name],
-                "uses_evidence_from": [cold_name],
-                "on": ["bench.top1k", mode_tag, f"bench.kind.{kind}", "bench.warm"],
-                "role": "behavioral",
+        # The site's own task first, then each further action: a chain of its own, named `<slug>-<action>-<phase>`.
+        for action in sorted(by_site[site], key=lambda a: (a is not None, a or "")):
+            pair = by_site[site][action]
+            cold = pair.get("cold")
+            if not cold:
+                continue
+            kind = cold.get("kind", "search")
+            what = f"{site} ({kind})" if not action else f"{site} ({action})"
+            name = lambda t: contract_of(t, slug)
+            exec_test = lambda t: ["python3", script, "exec", "--bench-dir", bench_str, "--task-id", t["id"], "--contract-name", name(t)]
+            cold_name = name(cold)
+            cold_def: dict = {
+                "claim": f"{cold_verb} on {what} answers its task and learns a reusable route",
+                "test": exec_test(cold),
+                "on": ["bench.top1k", mode_tag, f"bench.kind.{kind}", "bench.cold"],
+                "role": "execution",
             }
             if include_repo_inputs:
-                warm_def["inputs"] = WARM_INPUTS
+                cold_def["inputs"] = READ_COLD_INPUTS if kind == "read" else SEARCH_COLD_INPUTS
             else:
-                warm_def["inputs"] = ["bench-config.json"]
-            contracts[warm_name] = warm_def
-
-        none = pair.get("none")
-        if none:
-            none_name = f"{slug}-none"
-            contracts[none_name] = {
-                "claim": f"Nonsense-value replay on {site} ({kind}) finds nothing, browserlessly, on the route its cold learned",
-                "test": ["python3", script, "exec", "--bench-dir", bench_str, "--task-id", none["id"],
-                         "--contract-name", none_name],
-                "requires": [cold_name],
-                "uses_evidence_from": [cold_name],
-                "on": ["bench.top1k", mode_tag, f"bench.kind.{kind}", "bench.none"],
-                "role": "behavioral",
-                "inputs": WARM_INPUTS if include_repo_inputs else ["bench-config.json"],
+                cold_def["inputs"] = ["bench-config.json"]
+            contracts[cold_name] = cold_def
+            claims = {
+                "warm": f"Warm replay on {what} answers browserlessly and matches cold evidence",
+                "again": f"A third value on {what} is answered browserlessly by the route its cold learned",
+                "none": f"Nonsense-value replay on {what} finds nothing, browserlessly, on the route its cold learned",
             }
+            for phase in ("warm", "again", "none"):
+                twin = pair.get(phase)
+                if not twin:
+                    continue
+                contracts[name(twin)] = {
+                    "claim": claims[phase],
+                    "test": exec_test(twin),
+                    "requires": [cold_name],
+                    "uses_evidence_from": [cold_name],
+                    "on": ["bench.top1k", mode_tag, f"bench.kind.{kind}", f"bench.{phase}"],
+                    "role": "behavioral",
+                    "inputs": WARM_INPUTS if include_repo_inputs else ["bench-config.json"],
+                }
 
     return contracts, slug_by_site
 
@@ -738,7 +789,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         tasks.extend(load_register_tasks(reg_bank))
     if not getattr(args, "register_only", False):
         bank_selected = load_tasks_from_bank(bank_path, first=args.first, sites=site_list,
-                                             nonsense=not getattr(args, "no_nonsense", False))
+                                             nonsense=not getattr(args, "no_nonsense", False),
+                                             actions=bool(getattr(args, "actions", False)))
         if auth_mode == "login":
             for t in bank_selected:
                 if not t.get("after"):
@@ -1002,7 +1054,9 @@ def _judge_inputs(bench_dir: Path, cfg: dict, slug: str, task: dict, res: dict) 
     task that stopped at a wall, whether its node had a captcha solver (read from the Keychain only then)."""
     inputs: dict = {}
     if task.get("after"):
-        cold_path = bench_dir / "evidence" / f"{slug}-cold.json"
+        # The cold of its own chain: the site's, or the action's (`@detail`) whose warm this is.
+        cold_task = cfg.get("tasks_by_id", {}).get(task["after"]) or {"id": task["after"]}
+        cold_path = bench_dir / "evidence" / f"{contract_of(cold_task, slug)}.json"
         inputs["cold"] = json.loads(cold_path.read_text()) if cold_path.is_file() else None
     if res.get("outcome") == "set_aside" and "solver" in cfg:
         inputs["solver"] = solver_ready(cfg)
@@ -1020,8 +1074,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
     is_authed = task.get("phase") == "authed"
     site_key = task["id"] if is_authed else site_of_task(task["id"])
     slug = cfg["slug_by_site"][site_key]
-    default_suffix = "authed" if is_authed else twin_phase(task)
-    contract_name = args.contract_name or f"{slug}-{default_suffix}"
+    contract_name = args.contract_name or (f"{slug}-authed" if is_authed else contract_of(task, slug))
     is_warm = bool(task.get("after"))
     out_jsonl = str(bench_dir / "results.jsonl")
 
@@ -1183,6 +1236,27 @@ def _run_contract_subprocess(bench_dir: Path, name: str, defn: dict, env: dict[s
     return status, started
 
 
+def _chains(cfg: dict, defs) -> dict[str, list[tuple[str, tuple[str, ...]]]]:
+    """Each site's chains, the site's own first: (cold contract, its twins), read from the bench's own tasks. A chain is
+    a cold and the twins that name it as their `after`; only those with a definition count."""
+    tasks = cfg.get("tasks_by_id", {})
+    out: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
+    for site, slug in cfg["slug_by_site"].items():
+        mine = [t for t in tasks.values() if t.get("phase") != "authed" and site_of_task(t["id"]) == site]
+        chains = []
+        for cold in sorted((t for t in mine if not t.get("after")), key=lambda t: (bool(t.get("action")), t.get("action") or "")):
+            name = contract_of(cold, slug)
+            if name not in defs:
+                continue
+            twins = tuple(contract_of(t, slug) for t in sorted((t for t in mine if t.get("after") == cold["id"]),
+                                                                key=lambda t: ("warm", "none", "again").index(twin_phase(t)))
+                          if contract_of(t, slug) in defs)
+            chains.append((name, twins))
+        if chains:
+            out[site] = chains
+    return out
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     _raise_nofile()
     bench_dir = Path(args.bench_dir).resolve()
@@ -1198,8 +1272,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         except ValueError:
             existing = {}
 
-    # Pair each site's cold + warm contracts (or standalone authed/register contract) in bank order.
-    site_pairs: list[tuple[str, str, tuple[str, ...]]] = []
+    # Each site's chains (its own cold and twins, then each further action's), or its standalone authed contract, in
+    # bank order. A batch takes whole sites: every chain of a site runs on that site's node.
+    chains_of = _chains(cfg, defs)
+    site_pairs: list[tuple[str, list[tuple[str, tuple[str, ...]]]]] = []
     for site, slug in cfg["slug_by_site"].items():
         authed_name = f"{slug}-authed"
         if authed_name in defs:
@@ -1207,24 +1283,23 @@ def cmd_run(args: argparse.Namespace) -> int:
                 continue
             if getattr(args, "resume", False) and existing.get(authed_name, {}).get("status"):
                 continue
-            site_pairs.append((site, authed_name, ()))
+            site_pairs.append((site, [(authed_name, ())]))
             continue
-        cold_name = f"{slug}-cold"
-        twins = tuple(n for n in (f"{slug}-warm", f"{slug}-none") if n in defs)
-        if cold_name not in defs:
-            continue
-        if args.only_failed:
-            if all(existing.get(n, {}).get("status") == "PASS" for n in (cold_name, *twins)):
+        chains = []
+        for cold_name, twins in chains_of.get(site, []):
+            if args.only_failed and all(existing.get(n, {}).get("status") == "PASS" for n in (cold_name, *twins)):
                 continue
-        if getattr(args, "resume", False):
-            # Settled: its cold has a result, and so has every twin (or none runs: a cold that failed blocks them).
-            cold_st = existing.get(cold_name, {}).get("status")
-            if cold_st and (cold_st != "PASS" or all(existing.get(n, {}).get("status") for n in twins)):
-                continue
-        site_pairs.append((site, cold_name, twins))
+            if getattr(args, "resume", False):
+                # Settled: its cold has a result, and so has every twin (or none runs: a cold that failed blocks them).
+                cold_st = existing.get(cold_name, {}).get("status")
+                if cold_st and (cold_st != "PASS" or all(existing.get(n, {}).get("status") for n in twins)):
+                    continue
+            chains.append((cold_name, twins))
+        if chains:
+            site_pairs.append((site, chains))
 
-    authed_pairs = [p for p in site_pairs if p[1].endswith("-authed")]
-    regular_pairs = [p for p in site_pairs if not p[1].endswith("-authed")]
+    authed_pairs = [p for p in site_pairs if p[1][0][0].endswith("-authed")]
+    regular_pairs = [p for p in site_pairs if not p[1][0][0].endswith("-authed")]
     batches = (
         [authed_pairs[i : i + args.per] for i in range(0, len(authed_pairs), args.per)]
         + [regular_pairs[i : i + args.per] for i in range(0, len(regular_pairs), args.per)]
@@ -1274,7 +1349,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 return True
         return False
 
-    def run_batch(batch_idx: int, batch: list[tuple[str, str, tuple[str, ...]]]) -> dict[str, str]:
+    def run_batch(batch_idx: int, batch: list[tuple[str, list[tuple[str, tuple[str, ...]]]]]) -> dict[str, str]:
         if stop_event.is_set() or (bench_dir / "STOP").exists():
             return {}
         node = None
@@ -1282,7 +1357,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         batch_statuses: dict[str, str] = {}
         try:
             uses_live_node = bool(cfg.get("use_existing_mcp") or cfg.get("mcp_config"))
-            batch_has_authed = any(cname.endswith("-authed") for _, cname, _ in batch)
+            batch_has_authed = any(chains[0][0].endswith("-authed") for _, chains in batch)
             if not fake_mode and (batch_has_authed or not uses_live_node):
                 port = alloc_port_pair(int(cfg.get("port_base", 18400)))
                 node = start_scratch_node(cfg, port, f"b{batch_idx}")
@@ -1296,8 +1371,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             ready_warms: list[tuple[str, str]] = []
             updates: dict[str, dict] = {}
 
-            # Cold wave: sequential on the batch's scratch node.
-            for site, cold_name, twins in batch:
+            # Cold wave: sequential on the batch's scratch node, each site's chains in turn.
+            for site, cold_name, twins in [(site, c, t) for site, chains in batch for c, t in chains]:
                 if stop_event.is_set() or (bench_dir / "STOP").exists():
                     break
                 status, started = _run_contract_subprocess(bench_dir, cold_name, defs[cold_name], env)
@@ -1356,7 +1431,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         finally:
             if node is not None:
                 tag = f"b{batch_idx}-{os.path.basename(node['scratch_dir'])}"
-                passed_sites = [site for site, cold_name, _ in batch if batch_statuses.get(cold_name) == "PASS"]
+                passed_sites = [site for site, chains in batch if any(batch_statuses.get(c) == "PASS" for c, _ in chains)]
                 if passed_sites:
                     with results_lock:
                         _keep_routes(bench_dir, node, tag, passed_sites)
@@ -1408,14 +1483,17 @@ def _read_floor(bench_dir: Path) -> dict:
 
 
 def _site_contracts(bench_dir: Path) -> dict[str, tuple[str, tuple[str, ...]]]:
-    """Each bench site's cold contract and its twins (its warm and its nonsense twin, those it has)."""
+    """Each bench site's cold contract and its twins: its warm, nonsense and third-value twins, then every contract of
+    its further actions (`with_more_actions`), those it has."""
     cfg = json.loads((bench_dir / "bench-config.json").read_text())
     reg = bench_dir / ".contracts" / "regressions"
+    defs = {p.stem for p in reg.glob("*.json")}
     pairs: dict[str, tuple[str, tuple[str, ...]]] = {}
-    for site, slug in cfg["slug_by_site"].items():
-        if (reg / f"{slug}-cold.json").is_file():
-            twins = tuple(n for n in (f"{slug}-warm", f"{slug}-none") if (reg / f"{n}.json").is_file())
-            pairs[site] = (f"{slug}-cold", twins)
+    for site, chains in _chains(cfg, defs).items():
+        (cold, twins), rest = chains[0], chains[1:]
+        if cold != f"{cfg['slug_by_site'][site]}-cold":
+            continue
+        pairs[site] = (cold, twins + tuple(n for c, t in rest for n in (c, *t)))
     return pairs
 
 
@@ -1439,7 +1517,8 @@ def _raise_floor(bench_dir: Path) -> list[str]:
         passing = [n for n in twins if ok(n)]
         held = floor["sites"].get(site)
         if held is None:
-            warm = [n for n in twins if n.endswith("-warm")]
+            # A site joins on its own task: its cold and its warm. What else of it passes is held with it.
+            warm = [n for n in twins if n == cold[: -len("-cold")] + "-warm"]
             if ok(cold) and all(ok(n) for n in warm):
                 floor["sites"][site] = {"since": history[cold].get("checked") or _utc_now(), "cold": cold, "twins": passing}
                 raised.append(site)
@@ -1656,6 +1735,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--scratch-script", default=None)
     p_init.add_argument("--scratch-root", default="/tmp")
     p_init.add_argument("--no-nonsense", action="store_true", help="No nonsense-value twin for search sites")
+    p_init.add_argument("--actions", action="store_true", help="Each site's further actions too (ACTIONS): an item's own page, a next page or a section, and a third value")
     p_init.add_argument("--solver", choices=("keychain", "env", "node", "none"), default="keychain",
                         help="Captcha solver for each node: the owner's key from the Keychain (default), the caller's "
                              "UNBROWSE_CAPTCHA_SOLVER, the live node's own config, or none")
