@@ -1,0 +1,24 @@
+{
+  "claim": "The whole top-1k benchmark is contracts: every task the bank makes (each site's own task, its warm, nonsense and third-value twins, its item, next-page or section actions) is a qualified contract of the bench, and the verdict code they run can fail each way it says",
+  "test": [
+    "python3",
+    ".contracts/verify_top1k_generated.py"
+  ],
+  "inputs": [
+    "test-banks/gate/bench_contracts.py",
+    "test-banks/gate/run_gate.py",
+    "test-banks/popular-sites/top-1000.json",
+    ".contracts/verify_top1k_generated.py"
+  ],
+  "role": "source",
+  "against": "5a72b468",
+  "verifier_inputs": [
+    ".contracts/verify_top1k_generated.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T08:26:18.023086+00:00",
+    "by": "control",
+    "control": "python3 -c \"p='test-banks/gate/bench_contracts.py';s=open(p).read();a='    for site in order:\\n        own = by_site[site]';open(p,'w').write(s.replace(a,'    return tasks\\n'+a))\"",
+    "exit": 1
+  }
+}
