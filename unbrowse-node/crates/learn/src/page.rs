@@ -60,7 +60,19 @@ thread_local! {
     static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether a page read keeps one link per anchor, what it says and where it goes, rather than one per address
+/// (`UNBROWSE_LINKS_PER_ANCHOR=1`, an experiment off by default: docs/REQUIREMENTS.md, 29 Nov 2026).
+fn links_per_anchor() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UNBROWSE_LINKS_PER_ANCHOR").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn read_once(body: &str, base: &url::Url) -> Value {
+    read_once_as(body, base, links_per_anchor())
+}
+
+/// [`read_once`], keeping one link per anchor (`per_anchor`: what it says and where it goes) or one per address.
+fn read_once_as(body: &str, base: &url::Url, per_anchor: bool) -> Value {
     #[cfg(test)]
     PARSES.with(|n| n.set(n.get() + 1));
     let doc = Html::parse_document(body);
@@ -134,7 +146,10 @@ fn read_once(body: &str, base: &url::Url) -> Value {
         // inside the anchor, and that is no part of its name.
         let label = squash(&a.descendants().filter(|n| !skipped.contains(&n.id())).filter_map(|n| n.value().as_text().map(|t| t.to_string())).collect::<Vec<_>>().join(" "));
         let Some(href) = a.value().attr("href").and_then(|h| base.join(h).ok()) else { continue };
-        if label.is_empty() || !matches!(href.scheme(), "http" | "https") || !seen.insert(href.as_str().to_owned()) {
+        // One per address, the first text it is given; or, per anchor, what each says and where it goes, so news items
+        // that each link one page keep their links, and an exact repeat is still one.
+        let key = if per_anchor { format!("{label}\u{0}{}", href.as_str()) } else { href.as_str().to_owned() };
+        if label.is_empty() || !matches!(href.scheme(), "http" | "https") || !seen.insert(key) {
             continue;
         }
         links.push(json!({ "text": label, "url": href.as_str() }));
@@ -782,6 +797,30 @@ mod tests {
         assert_eq!(reply, empty);
         assert!(crate::answer::lists_nothing(&reply, &["desk"]));
         assert!(crate::replay::answers_like(&crate::graph::shape(&first), &crate::graph::shape(&empty)));
+    }
+
+    /// The walk that exposed it: nginx.org's front page lists each release under its date, every one linking the same
+    /// download page (`nginx-1.30.8`, `nginx-1.30.7`, …). One link per address kept the first and dropped the rest, and
+    /// a warm read handed the agent the news with no link for the later entries, which its cold read had. With
+    /// `UNBROWSE_LINKS_PER_ANCHOR=1` an anchor is what it says and where it goes: two that say different things to one
+    /// address are two links, and an exact repeat (a menu drawn twice) is still one. Off, one link per address stands.
+    #[test]
+    fn with_the_flag_two_anchors_saying_different_things_to_one_address_are_two_links() {
+        let html = r#"<html><body><main>
+            <p>2026-11-23 <a href="/en/download.html">nginx-1.30.8</a> stable released</p>
+            <p>2026-11-18 <a href="/en/download.html">nginx-1.30.7</a> stable released</p>
+            <a href="/en/download.html">nginx-1.30.7</a>
+            <a href="/packages/x">x</a><a href="/packages/x">Read more</a>
+            </main></body></html>"#;
+        let base = url::Url::parse("https://nginx.example/").unwrap();
+        let said = |v: &Value| v["links"].as_array().unwrap().iter().map(|l| format!("{} {}", l["text"].as_str().unwrap(), l["url"].as_str().unwrap())).collect::<Vec<_>>();
+        assert_eq!(said(&read_once_as(html, &base, true)), [
+            "nginx-1.30.8 https://nginx.example/en/download.html",
+            "nginx-1.30.7 https://nginx.example/en/download.html",
+            "x https://nginx.example/packages/x",
+            "Read more https://nginx.example/packages/x",
+        ]);
+        assert_eq!(said(&read_once_as(html, &base, false)), ["nginx-1.30.8 https://nginx.example/en/download.html", "x https://nginx.example/packages/x"], "off: one link per address");
     }
 
     #[test]
