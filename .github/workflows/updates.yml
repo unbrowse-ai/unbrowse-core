@@ -194,7 +194,7 @@ jobs:
     name: Update metadata
     needs: package
     if: github.ref == 'refs/heads/staging'
-    runs-on: boat-small
+    runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: read
