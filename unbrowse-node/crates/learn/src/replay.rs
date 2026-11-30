@@ -459,6 +459,23 @@ pub fn values_it_lacks(said: &str, inputs: &HashMap<String, String>) -> Vec<Stri
     values
 }
 
+/// The caller's inputs that `step` is held to carrying: every value in `inputs`, except an input that `step` itself
+/// does not take and that another step of `graph` already holds at its walked default (unchanged from the walk, so
+/// `step`'s walked request already reflects it). A caller-changed value is always checked.
+fn values_for_step(graph: &Graph, step: &Step, inputs: &HashMap<String, String>) -> HashMap<String, String> {
+    let step_takes = |name: &str| {
+        step.held.iter().any(|h| h.input == name)
+            || step.fields.iter().any(|f| matches!(&f.class, Class::Input { name: n, .. } if n == name))
+    };
+    let walked_elsewhere = |name: &str, val: &str| {
+        graph.steps.iter().filter(|s| s.exchange != step.exchange).any(|s| {
+            s.held.iter().any(|h| h.input == name && h.sits == val)
+                || s.fields.iter().any(|f| matches!(&f.class, Class::Input { name: n, default: Some(was), .. } if n == name && was == val))
+        })
+    };
+    inputs.iter().filter(|(k, v)| step_takes(k) || !walked_elsewhere(k, v)).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 /// What a successful HTTP replay did.
 #[derive(Debug)]
 pub struct HttpReplay {
@@ -1087,7 +1104,8 @@ fn run_steps(
                     }
                     // A request that lost a value of the caller's on the way — the page computes it, so its place went
                     // unsent — asks the site another value, and its answer is that value's: nothing is sent.
-                    if let Some(value) = values_it_lacks(&what_it_says(req.url.as_str(), req.body.as_deref()), inputs).first() {
+                    let checked = values_for_step(graph, step, inputs);
+                    if let Some(value) = values_it_lacks(&what_it_says(req.url.as_str(), req.body.as_deref()), &checked).first() {
                         eprintln!("   [replay] step {} {} does not carry {value:?}: the page's code makes it, so nothing is sent", n, req.url.path());
                         return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
                     }
@@ -2612,6 +2630,76 @@ mod tests {
             "a request that lost the caller's value is never sent"
         );
         assert!(lost.seen.borrow().is_empty(), "nothing was sent: {:?}", lost.seen.borrow());
+    }
+
+    /// A page-signed read step that never carried an earlier step's walked default (e.g. a page tab `f=live` that the
+    /// site's JS mapped to `product=Latest` in the API query) still runs browserless when `f` stays at its walked
+    /// default, and still refuses (going to the browser) when the caller asks for another value (`f=top`).
+    #[test]
+    fn a_plain_read_ignores_another_steps_unchanged_default_but_refuses_a_new_value() {
+        use std::cell::RefCell;
+        struct Site {
+            seen: RefCell<Vec<String>>,
+        }
+        impl Fetch for Site {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.seen.borrow_mut().push(req.url.to_string());
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"{"items":[{"title":"hyperframes"}]}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()),
+                    main_frame: None,
+                })
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn sign_request(&mut self, _req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                None
+            }
+        }
+        let two_step: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                {
+                    "exchange": 0, "method": "GET", "status": 200, "url": "https://site.example/search?q={q}&f={f}",
+                    "needs_browser": false,
+                    "fields": [
+                        { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "seedance" },
+                        { "loc": { "in": "query", "key": "f" }, "class": "input", "name": "f", "secret": false, "default": "live", "optional": true }
+                    ]
+                },
+                {
+                    "exchange": 1, "method": "GET", "status": 200, "url": "https://site.example/api/SearchTimeline?q={q}&product=Latest",
+                    "needs_browser": true, "page_signed": true,
+                    "page_producers": [{ "loc": { "in": "header", "key": "x-client-transaction-id" }, "producer": { "script": "https://site.example/app.js", "at": 7 }, "recalled": "tx-1" }],
+                    "fields": [
+                        { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "seedance" },
+                        { "loc": { "in": "query", "key": "product" }, "class": "constant", "value": "Latest" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let unchanged = HashMap::from([("q".to_string(), "hyperframes".to_string()), ("f".to_string(), "live".to_string())]);
+        let mut ok_site = Site { seen: RefCell::new(vec![]) };
+        let ran = replay(&two_step, &unchanged, &mut ok_site).expect("unchanged default on step 1 must not block step 2");
+        assert_eq!(ran.target.status, 200);
+        assert!(ok_site.seen.borrow().iter().any(|u| u.contains("/api/SearchTimeline?q=hyperframes")), "{:?}", ok_site.seen.borrow());
+
+        let changed = HashMap::from([("q".to_string(), "hyperframes".to_string()), ("f".to_string(), "top".to_string())]);
+        let mut blocked = Site { seen: RefCell::new(vec![]) };
+        assert!(
+            matches!(replay(&two_step, &changed, &mut blocked), Err(ReplayError::NeedsBrowser { step: 2, .. })),
+            "a caller-changed value absent from step 2 must still go to the browser"
+        );
+        assert!(blocked.seen.borrow().iter().all(|u| !u.contains("/api/SearchTimeline")), "{:?}", blocked.seen.borrow());
     }
 
     /// A refusal from a wall the route knows is said as a door, with the class and what earns a credential: not the
