@@ -220,6 +220,22 @@ class QaWorkflowTest(unittest.TestCase):
         pr_report = WORKFLOW.with_name("pr-report.yml").read_text()
         self.assertIn("github.event.workflow_run.event == 'pull_request'", pr_report)
 
+    def test_window_mcp_check_clicks_current_vault_sidebar_label(self):
+        # Regression: PR #1058 renamed the .vault sidebar label from "Vault" to "Logins & Cards" while pr-check.yml
+        # and qa.yml kept clicking "Vault", failing MCP check (no model) with TextNotFound on every PR (e.g. #1044, #914).
+        app_zig = (WORKFLOW.parents[2] / "unbrowse-node/window/src/app.zig").read_text()
+        screens = re.search(r"pub const Screen = enum \{([^}]+)\};", app_zig)
+        labels = re.search(r"pub const screen_labels = \[_\]\[\]const u8\{([^}]+)\};", app_zig)
+        self.assertIsNotNone(screens)
+        self.assertIsNotNone(labels)
+        screen_names = [s.strip() for s in screens.group(1).split(",") if s.strip()]
+        label_names = re.findall(r'"([^"]+)"', labels.group(1))
+        vault_label = label_names[screen_names.index("vault")]
+        for name in ("pr-check.yml", "qa.yml"):
+            wf_text = WORKFLOW.with_name(name).read_text()
+            self.assertIn(f"click:{vault_label};live:2", wf_text, f"{name} must click current .vault label {vault_label!r}")
+            self.assertNotIn("click:Vault;live:2", wf_text, f"{name} still clicks old Vault label")
+
 
 class OnePlaceJobTest(unittest.TestCase):
     """QA's place job places the parallel slice on Boat and hands it to gate-bank.yml."""

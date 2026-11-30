@@ -320,7 +320,7 @@ jobs:
           # Claude on the web, whose Not now ends on You're set, and Open Unbrowse opens the node. A node with an app
           # connected already skips all of it.
           clicked=fail
-          for script in "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Vault;live:2"; do
+          for script in "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" "click:Logins & Cards;live:2"; do
             python3 -I .github/qa/qa_tools.py --picture "$shots/window-vault.png" "$script" >> "$RUNNER_TEMP/check/window.log" 2>&1 && { clicked=pass; break; }
           done
           size=$(wc -c < "$shots/window.png" 2>/dev/null || echo 0)
@@ -331,7 +331,7 @@ jobs:
             echo "| --- | --- | --- |"
             echo "| opens on this node and draws | $drew | window.png, $size bytes |"
             echo "| Get started shows its terms, then Agree and continue asks the owner to sign in | $opened | window-first-run.png |"
-            echo "| opened again: the AI apps, ChatGPT and Claude and You're set if they show, then Vault shows the Vault screen | $clicked | window-vault.png |"
+            echo "| opened again: the AI apps, ChatGPT and Claude and You're set if they show, then Logins & Cards shows the Vault screen | $clicked | window-vault.png |"
           } > "$RUNNER_TEMP/check/window.md"
           cat "$RUNNER_TEMP/check/window.md" "$RUNNER_TEMP/check/window.log"
           [ "$drew" = pass ] && [ "$opened" = pass ] && [ "$clicked" = pass ]
