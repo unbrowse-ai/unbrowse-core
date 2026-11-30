@@ -68,7 +68,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$HEAD_SHA" --event push --wait 10800
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          check_sha="$HEAD_SHA"
+          case "$HEAD_REF" in
+            release/*-promote)
+              source_branch="${HEAD_REF%-promote}"
+              source_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$source_branch" --jq .object.sha)
+              source_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$source_sha" --jq .tree.sha)
+              head_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$HEAD_SHA" --jq .tree.sha)
+              if [ "$source_tree" != "$head_tree" ]; then
+                echo "::error::$HEAD_REF tree ($head_tree) does not match $source_branch tree ($source_tree)"
+                exit 1
+              fi
+              check_sha="$source_sha"
+              ;;
+          esac
+          python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$check_sha" --event push --wait 10800
       # The tree of the release branch, which is what the squash-merge into main ships and the tag releases.
       - env:
           GH_TOKEN: ${{ github.token }}
