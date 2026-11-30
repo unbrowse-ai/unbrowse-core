@@ -514,20 +514,27 @@ def _reread(rereads, res):
 
 
 def action_breakdown_line(bank_ids, bank_tasks, results):
-    """Per-action-type pass counts across GET reads, registration/login (auth), and SaaS POST actions."""
+    """Per-action-type pass counts across GET reads, registration/login (auth), and SaaS POST cold + warm actions."""
     by_id = {t["id"]: t for t in (bank_tasks or [])}
-    totals = {"get": 0, "auth": 0, "post": 0}
-    passed = {"get": 0, "auth": 0, "post": 0}
+    order = ("get", "auth", "post_cold", "post_warm")
+    totals = {k: 0 for k in order}
+    passed = {k: 0 for k in order}
     for tid in bank_ids:
         t = by_id.get(tid) or {}
         phase = t.get("phase", "cold")
-        kind = t.get("action_type") or ("post" if phase == "post" else ("auth" if phase == "authed" else "get"))
-        if kind not in totals:
+        atype = t.get("action_type")
+        if phase == "post":
+            kind = "post_cold"
+        elif phase == "warm" and atype == "post":
+            kind = "post_warm"
+        elif atype == "auth" or phase == "authed":
+            kind = "auth"
+        else:
             kind = "get"
         totals[kind] += 1
         if (results.get(tid) or {}).get("outcome") == "right":
             passed[kind] += 1
-    return "  action types: " + ", ".join(f"{k} {passed[k]}/{totals[k]}" for k in ("get", "auth", "post"))
+    return "  action types: " + ", ".join(f"{k} {passed[k]}/{totals[k]}" for k in order)
 
 
 def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=None):
