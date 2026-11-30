@@ -19,8 +19,6 @@ MAC = ["self-hosted", "macOS", "ARM64", "lewis-mbp"]
 LINUX = ["self-hosted", "linux", "x64"]
 NOW = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
 REPO = "o/r"
-CORE = "unbrowse-ai/unbrowse-core"
-PUBLIC = "unbrowse-ai/unbrowse"
 
 
 def ago(minutes):
@@ -182,58 +180,9 @@ class TheSliceRunsOnlyOnLewissMac(unittest.TestCase):
         self.assertEqual(placed, {"slice": MAC, "qa1": pj.FALLBACK["mac"]})
 
     def test_main_refuses_when_no_own_mac_is_set_or_it_is_not_self_hosted(self):
-        # In unbrowse-core (or with no repository named), so the gate can never drop silently.
-        for repo in [CORE, None]:
-            for own in ["", json.dumps("macos-15"), json.dumps(["macos-15"])]:
-                env = {"OWN_MAC": own, "GITHUB_OUTPUT": os.devnull}
-                if repo:
-                    env["GITHUB_REPOSITORY"] = repo
-                with self.subTest(repo=repo, own=own), self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
-                    pj.main(["slice=mac-only"], env)
-
-
-class ThePublicMirrorSkipsTheSlice(unittest.TestCase):
-    """The public mirror (unbrowse-ai/unbrowse) syncs a tree core already gated and cannot reach lewis-mbp, so it has
-    no own Mac: its sync pull request #238 (run 46133074358) failed placement with "none is set here: None". There the
-    slice is skipped with a notice, never run on a hosted Mac; in core a missing Mac still fails loudly."""
-
-    def test_core_with_no_own_mac_fails(self):
-        out = io.StringIO()
-        with self.assertRaises(SystemExit), redirect_stdout(out):
-            pj.main(["slice=mac-only", "qa1=mac"], {"GITHUB_REPOSITORY": CORE, "GITHUB_OUTPUT": os.devnull})
-        self.assertIn("::error::", out.getvalue())
-
-    def test_another_repo_with_no_own_mac_skips_the_slice(self):
-        env = {"GITHUB_REPOSITORY": PUBLIC}
-        placed, out, summary = Main.run_main(self, ["slice=mac-only", "qa1=mac", "skills=linux"], env)
-        self.assertIsNone(placed["slice"])
-        self.assertEqual(placed["qa1"], pj.FALLBACK["mac"])
-        self.assertIn("slice=\n", out, "an empty output, which the slice job's `if` reads as skipped")
-        self.assertIn("gate slice skipped: this repo has no own Mac; the same tree was gated in unbrowse-ai/unbrowse-core", summary)
-
-    def test_the_skip_is_said_as_a_notice(self):
-        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()) as said:
-            pj.main(["slice=mac-only"], {"GITHUB_REPOSITORY": PUBLIC, "GITHUB_OUTPUT": os.path.join(d, "o")})
-        self.assertIn("::notice::gate slice skipped", said.getvalue())
-
-    def test_core_with_a_mac_gets_the_self_hosted_labels(self):
-        placed, out, _ = Main.run_main(self, ["slice=mac-only"], {"GITHUB_REPOSITORY": CORE, "OWN_MAC": json.dumps(MAC)})
-        self.assertEqual(placed["slice"], MAC)
-        self.assertIn(f"slice={json.dumps(MAC)}", out)
-
-    def test_another_repo_with_a_mac_still_runs_it_there_and_never_on_a_hosted_one(self):
-        placed, _, _ = Main.run_main(self, ["slice=mac-only"], {"GITHUB_REPOSITORY": PUBLIC, "OWN_MAC": json.dumps(MAC)})
-        self.assertEqual(placed["slice"], MAC)
-        for own in [json.dumps("macos-15"), json.dumps(["macos-15"])]:
-            with self.subTest(own=own):
-                placed, _, _ = Main.run_main(self, ["slice=mac-only"], {"GITHUB_REPOSITORY": PUBLIC, "OWN_MAC": own})
-                self.assertIsNone(placed["slice"])
-
-    def test_a_fork_is_refused_on_any_repo(self):
-        for repo in [CORE, PUBLIC]:
-            with self.subTest(repo=repo), self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
-                pj.main(["slice=mac-only"], {"GITHUB_REPOSITORY": repo, "FORK": "true", "OWN_MAC": json.dumps(MAC),
-                                             "GITHUB_OUTPUT": os.devnull})
+        for own in ["", json.dumps("macos-15"), json.dumps(["macos-15"])]:
+            with self.subTest(own=own), self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
+                pj.main(["slice=mac-only"], {"GITHUB_REPOSITORY": REPO, "OWN_MAC": own, "GITHUB_OUTPUT": os.devnull})
 
 
 class Main(unittest.TestCase):

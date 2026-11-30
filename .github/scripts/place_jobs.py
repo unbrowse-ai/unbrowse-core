@@ -32,10 +32,7 @@ not, and waits for it: GitHub queues a job for a self-hosted runner until one ta
 centre's address) Ticketmaster and Carousell refuse the slice's tasks and its gate says PROMOTION_REFUSED (PR #945, run
 46116646462); on lewis-mbp it passes (run 46117099629). It takes the Mac's free slot first, so no other agent job of
 the run queues beside it there. With no OWN_MAC, one that is not self-hosted, or a fork's pull request, it is refused
-(the place step fails, saying why): it never goes to a hosted machine. Outside GATED_IN (the public mirror, which syncs
-a tree core already gated and cannot reach lewis-mbp) a missing own Mac skips the job instead: its output is empty,
-which the job's `if` reads as skipped, and the step says so in a notice. In GATED_IN, or with no repository named, it
-still fails, so the gate can never drop silently.
+(the place step fails, saying why): it never goes to a hosted machine.
 """
 
 import concurrent.futures
@@ -48,9 +45,6 @@ from datetime import datetime, timezone
 FALLBACK = {"mac": "boat", "linux": "boat"}
 # A job that runs on Lewis's Mac and nowhere else, never a hosted fallback: the gate bank's slice (Lewis, 28 Nov 2026).
 MAC_ONLY = "mac-only"
-# The repository whose gate the slice is. Anywhere else (the public mirror) a mac-only job with no own Mac is skipped.
-GATED_IN = "unbrowse-ai/unbrowse-core"
-SKIPPED = f"gate slice skipped: this repo has no own Mac; the same tree was gated in {GATED_IN}"
 DEFAULT_SLOTS = {"mac": 1, "linux": 4}
 MAX_RUNS_READ = 40
 # Workflows that only ever run on hosted runners: skipping their `/jobs` queries cuts API calls per placement.
@@ -161,9 +155,8 @@ def pool_state(pool, get, repo, this_run, now, runner_token_get=None, slots=None
     return free, f"{slots} slots, {running} running, {waiting} waiting (no runner token: online not known)"
 
 
-def place(requests, pools, states, fork, repo=GATED_IN):
-    """[(job, kind)] -> {job: runs-on}, {job: why}. Free slots go to the jobs in the order asked. A mac-only job with no
-    own Mac is None (skipped) outside GATED_IN, and refused in it."""
+def place(requests, pools, states, fork):
+    """[(job, kind)] -> {job: runs-on}, {job: why}. Free slots go to the jobs in the order asked."""
     free = {kind: state[0] for kind, state in states.items()}
     placed, why = {}, {}
     for job, kind in requests:
@@ -172,9 +165,6 @@ def place(requests, pools, states, fork, repo=GATED_IN):
             if fork:
                 raise ValueError(f"{job} runs only on Lewis's Mac, and a fork's pull request never runs there")
             if not own or "self-hosted" not in {label.lower() for label in own}:
-                if repo != GATED_IN:
-                    placed[job], why[job] = None, f"{SKIPPED} (this is {repo})"
-                    continue
                 raise ValueError(f"{job} runs only on Lewis's Mac (OWN_MAC, the self-hosted labels of vars.MAC_RUNNER), "
                                  f"and none is set here: {own!r}")
             mac = pools.get("mac")
@@ -257,23 +247,17 @@ def main(argv, env):
         print(f"::warning::Could not read the local runners ({type(error).__name__}: {error}); every job goes to its hosted fallback")
         pools, states = {}, {}
     try:
-        placed, why = place(requests, dict(pools, **{MAC_ONLY: own_mac}), states, fork,
-                            env.get("GITHUB_REPOSITORY") or GATED_IN)
+        placed, why = place(requests, dict(pools, **{MAC_ONLY: own_mac}), states, fork)
     except ValueError as error:
         print(f"::error::{error}")
         raise SystemExit(1) from error
-    for job, _ in requests:
-        if placed[job] is None:
-            print(f"::notice::{why[job]}")
     out = env.get("GITHUB_OUTPUT")
-    # A skipped job's output is empty: its `if` reads that, and its runs-on is never read.
-    lines = [f"{job}={'' if placed[job] is None else json.dumps(placed[job])}" for job, _ in requests]
+    lines = [f"{job}={json.dumps(placed[job])}" for job, _ in requests]
     if out:
         with open(out, "a") as fh:
             fh.write("\n".join(lines) + "\n")
     summary = ["### Where the agent jobs run", "", "| job | runner | why |", "|---|---|---|"]
-    summary += [f"| {job} | {'skipped' if placed[job] is None else '`' + json.dumps(placed[job]) + '`'} | {why[job]} |"
-                for job, _ in requests]
+    summary += [f"| {job} | `{json.dumps(placed[job])}` | {why[job]} |" for job, _ in requests]
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a") as fh:
             fh.write("\n".join(summary) + "\n")
