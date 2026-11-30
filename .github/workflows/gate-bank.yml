@@ -117,6 +117,7 @@ permissions: {}
 # Model calls use ChatGPT subscription OAuth through agent_cli.py.
 env:
   AGENT_AUTH: chatgpt
+  AGENT_EMPTY_WORKSPACE: "1"
 
 jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a GitHub-hosted
