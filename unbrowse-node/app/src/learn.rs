@@ -4607,15 +4607,49 @@ fn page_gone(trace: &Trace) -> Option<String> {
 }
 
 /// Where the site sent the page instead, naming it to come back to. A site may answer the page first and move it on
-/// from a script, so the page it ended on is the one that counts.
+/// from a script (including a client-side SPA `pushState` recorded in `visited`), so the page it ended on is the one
+/// that counts.
 fn page_detoured(trace: &Trace, url: &str) -> Option<String> {
+    page_detoured_with(trace, url, None)
+}
+
+fn page_detoured_with(trace: &Trace, url: &str, visited: Option<&[String]>) -> Option<String> {
     let asked = url::Url::parse(url).ok()?;
-    let last = main_pages(trace).next_back()?;
-    if unbrowse_learn::answer::detour(&asked, &last.url) {
-        return Some(format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall), so no route was kept", last.url.path()));
+    let last = main_pages(trace).next_back();
+    if let Some(last) = last {
+        if unbrowse_learn::answer::detour(&asked, &last.url) {
+            return Some(format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall), so no route was kept", last.url.path()));
+        }
+        // Or to another page that asks for a password, naming nothing: the page is for someone signed in.
+        if unbrowse_learn::answer::sent_to_sign_in(&asked, last) {
+            return Some(format!("the site sent the page to {} instead, which asks for a password: the page is for someone signed in. Sign in first (drive that page, or call the route that signs in), then ask again", last.url.path()));
+        }
+        if unbrowse_learn::answer::sign_in_detour(&asked, &last.url) {
+            return Some(format!("the site sent the page to {} instead, which is a sign-in page: the page is for someone signed in. Sign in first, then ask again", last.url.path()));
+        }
     }
-    // Or to another page that asks for a password, naming nothing: the page is for someone signed in.
-    unbrowse_learn::answer::sent_to_sign_in(&asked, last).then(|| format!("the site sent the page to {} instead, which asks for a password: the page is for someone signed in. Sign in first (drive that page, or call the route that signs in), then ask again", last.url.path()))
+    // Client-side SPA redirects (`history.pushState` / router navigation) never emit a second main-document HTTP
+    // response, so scan `visited` for a same-site detour or sign-in address, ignoring trailing subframes/workers
+    // (including same-host challenge frames or service workers).
+    if let Some(landed) = visited.and_then(|addrs| {
+        addrs.iter().rev().find_map(|raw| {
+            url::Url::parse(raw).ok().filter(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && asked.host_str().zip(u.host_str()).is_some_and(|(a, b)| unbrowse_learn::identity::same_site(a, b))
+                    && (unbrowse_learn::answer::detour(&asked, u)
+                        || last.is_some_and(|m| unbrowse_learn::answer::detour(&m.url, u))
+                        || unbrowse_learn::answer::sign_in_detour(&asked, u))
+            })
+        })
+    }) {
+        if unbrowse_learn::answer::detour(&asked, &landed) || last.is_some_and(|m| unbrowse_learn::answer::detour(&m.url, &landed)) {
+            return Some(format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall), so no route was kept", landed.path()));
+        }
+        if unbrowse_learn::answer::sign_in_detour(&asked, &landed) {
+            return Some(format!("the site sent the page to {} instead, which is a sign-in page: the page is for someone signed in. Sign in first, then ask again", landed.path()));
+        }
+    }
+    None
 }
 
 /// Where the site turned the value asked away: the walk ended on another page than the one asked, whose address
@@ -4652,10 +4686,15 @@ fn page_turned_away(trace: &Trace, url: &str) -> Option<String> {
 /// Why a walk didn't reach the page asked for, as what comes next: a page the site says isn't there has nothing to
 /// drive, a sign-in or a wall it was sent to is what hands are for, and a value the site turned away to another page
 /// is one it has nothing for.
+#[cfg(test)]
 fn page_unreached(trace: &Trace, url: &str) -> Option<Unlearned> {
+    page_unreached_with(trace, url, None)
+}
+
+fn page_unreached_with(trace: &Trace, url: &str, visited: Option<&[String]>) -> Option<Unlearned> {
     page_gone(trace)
         .map(Unlearned::Gone)
-        .or_else(|| page_detoured(trace, url).map(|why| stood_in_the_way(trace, url, Unlearned::Hands(why))))
+        .or_else(|| page_detoured_with(trace, url, visited).map(|why| stood_in_the_way(trace, url, Unlearned::Hands(why))))
         .or_else(|| page_turned_away(trace, url).map(|why| turned_to_a_check(trace).unwrap_or(Unlearned::Elsewhere(why))))
 }
 
@@ -6228,7 +6267,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // taken in and the page walked again, so the owner isn't asked for what their browser already holds.
     if !experiment && node.is_some() {
         let sent = walks.0.locked().get(&view.walk).and_then(|w| {
-            page_detoured(&w.trace, url)
+            page_detoured_with(&w.trace, url, w.addresses.as_deref())
                 .or_else(|| walk_met_a_clearable_check(&w.trace, &site).then(|| "the site's check turned the page's own ask away".to_string()))
         });
         // Only on the owner's yes, asked in the node's window and naming who the walk is for (`import::owner_lets`).
@@ -6304,8 +6343,9 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     let mut proposed = second.as_ref().and_then(|second| trial::proposed_answer(walks, &view, url, goal, second));
     let (route, by) = loop {
         let guard = walks.0.locked();
-        let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
-        if let Some(why) = page_unreached(trace, url) {
+        let w = guard.get(&view.walk).ok_or("the walk vanished")?;
+        let trace = &w.trace;
+        if let Some(why) = page_unreached_with(trace, url, w.addresses.as_deref()) {
             return Err(why);
         }
         // A call an agent rejected for this page, or renamed as something else, is no candidate (`rejected_calls`).
@@ -11800,6 +11840,83 @@ mod tests {
         assert!(why.is_some_and(|w| w.contains("asks for a password") && w.contains("Sign in first")));
         let page = walked("GET", "https://club.example/about", "<html><body><p>About the club</p></body></html>", true);
         assert_eq!(page_detoured(&Trace { exchanges: vec![page], inputs: Vec::new() }, url), None);
+    }
+
+    /// A signed-out SPA that serves an HTML shell and client-side redirects (`history.pushState`) to `/login` or
+    /// `/dashboard/sign-in?returnTo=...` must be detected as a sign-in detour so auxiliary metadata/status XHRs
+    /// (like `version.json` or `/dashboard/api/status-page`) are never kept as routes.
+    #[test]
+    fn a_client_side_spa_redirect_to_sign_in_is_not_learned_from_auxiliary_xhr() {
+        let _home = store::scratch_home("spa-sign-in-detour");
+        // Case 1: SPA shell at `/` client-side navigates to `/login` while fetching build metadata.
+        let url1 = "https://dash.app.example/";
+        let shell1 = walked("GET", url1, "<html><body><div id=\"root\"></div></body></html>", true);
+        let meta = walked("GET", "https://dash.app.example/version.json", r#"{"branch":"main","commit":"abc123","dashVersion":"42","env":"production"}"#, false);
+        let walks1 = Walks::default();
+        let id1 = walk_id(url1);
+        keep_walk(&mut walks1.0.locked(), id1.clone(), Walk {
+            url: url1.into(),
+            trace: Arc::new(Trace { exchanges: vec![shell1, meta], inputs: Vec::new() }),
+            probes: Vec::new(),
+            recording: None,
+            at: std::time::Instant::now(),
+            addresses: Some(vec![
+                url1.into(),
+                "https://dash.app.example/login".into(),
+                "https://dash.app.example/sw.js".into(),
+                "https://challenges.app.example/widget/frame".into(),
+            ]),
+        });
+        let res1 = pick_and_keep(&walks1, url1, "List domains or zones in dashboard", "You", &id1, &|_| {}, None, true);
+        assert!(
+            matches!(res1, Err(Unlearned::SignIn(..)) | Err(Unlearned::Hands(_))),
+            "SPA redirect to /login must not learn version.json, got: {:?}",
+            res1.map(|(r, _)| r.path)
+        );
+
+        // Case 2: 307 to `/dashboard/organizations` then SPA pushState to `/dashboard/sign-in?returnTo=%2Forganizations`
+        // while fetching an auxiliary status-page JSON.
+        let url2 = "https://cloud.app.example/dashboard/projects";
+        let shell2 = walked("GET", "https://cloud.app.example/dashboard/organizations", "<html><body><div id=\"__next\"></div></body></html>", true);
+        let status = walked("GET", "https://cloud.app.example/dashboard/api/status-page", r#"{"scheduled_maintenances":[{"id":"1","name":"Scheduled maintenance: pooler","status":"maintenance_scheduled"},{"id":"2","name":"Scheduled maintenance: edge","status":"maintenance_scheduled"}]}"#, false);
+        let walks2 = Walks::default();
+        let id2 = walk_id(url2);
+        keep_walk(&mut walks2.0.locked(), id2.clone(), Walk {
+            url: url2.into(),
+            trace: Arc::new(Trace { exchanges: vec![shell2, status], inputs: Vec::new() }),
+            probes: Vec::new(),
+            recording: None,
+            at: std::time::Instant::now(),
+            addresses: Some(vec![
+                url2.into(),
+                "https://cloud.app.example/dashboard/organizations".into(),
+                "https://cloud.app.example/dashboard/sign-in?returnTo=%2Forganizations".into(),
+                "https://widget.thirdparty.example/embed".into(),
+            ]),
+        });
+        let res2 = pick_and_keep(&walks2, url2, "List projects on dashboard", "You", &id2, &|_| {}, None, true);
+        assert!(
+            matches!(res2, Err(Unlearned::SignIn(..)) | Err(Unlearned::Hands(_))),
+            "SPA redirect to /dashboard/sign-in must not learn status-page, got: {:?}",
+            res2.map(|(r, _)| r.path)
+        );
+
+        // Case 3: normal SPA navigation (not to a sign-in path) must still be allowed.
+        let url3 = "https://dash.app.example/";
+        let shell3 = walked("GET", url3, "<html><body><div id=\"root\"></div></body></html>", true);
+        let items = walked("GET", "https://dash.app.example/api/projects", r#"{"projects":[{"id":"p1","name":"Alpha"},{"id":"p2","name":"Beta"}]}"#, false);
+        let walks3 = Walks::default();
+        let id3 = walk_id(url3);
+        keep_walk(&mut walks3.0.locked(), id3.clone(), Walk {
+            url: url3.into(),
+            trace: Arc::new(Trace { exchanges: vec![shell3, items], inputs: Vec::new() }),
+            probes: Vec::new(),
+            recording: None,
+            at: std::time::Instant::now(),
+            addresses: Some(vec![url3.into(), "https://dash.app.example/projects".into()]),
+        });
+        let res3 = pick_and_keep(&walks3, url3, "List projects on dashboard", "You", &id3, &|_| {}, None, true);
+        assert!(res3.is_ok(), "normal SPA route to /projects should still learn: {:?}", res3.err());
     }
 
     /// The rule's pick for `goal` from a walk of `url` that saw `exchanges`, as `pick_and_keep` makes it.
