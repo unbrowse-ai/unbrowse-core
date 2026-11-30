@@ -73,7 +73,8 @@ jobs:
             [ "$(grep -c '^f ' listed.txt || true)" -ge "$CHANGED" ] || complete=false
             cut -c3- listed.txt > changed.txt
           fi
-          python3 -I .github/scripts/ci-scope.py --event "$EVENT" --complete "$complete" < changed.txt 2> why.txt >> "$GITHUB_OUTPUT"
+          python3 -I .github/scripts/ci-scope.py --event "$EVENT" --complete "$complete" \
+            --jobs engine node elsewhere window < changed.txt 2> why.txt >> "$GITHUB_OUTPUT"
           cat why.txt
           { echo "### What this change reaches"; sed 's/^/- /' why.txt; } >> "$GITHUB_STEP_SUMMARY"
 
