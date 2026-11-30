@@ -1007,7 +1007,7 @@ jobs:
     if: >-
       ${{ !cancelled() && !failure() && needs.version.outputs.version != '' &&
       (github.repository != 'unbrowse-ai/unbrowse' || toJSON(github.event.repository.private) != 'false' || inputs.dry_run == true) }}
-    runs-on: boat-small
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     env: &package_environment
@@ -1076,7 +1076,7 @@ jobs:
     if: >-
       ${{ !cancelled() && !failure() && needs.version.outputs.version != '' && inputs.dry_run != true &&
       github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false' }}
-    runs-on: boat-small
+    runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: read
@@ -1116,7 +1116,7 @@ jobs:
       ${{ !cancelled() && github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false' &&
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.next_to != '' ||
       needs.npm.result == 'success' && needs.version.outputs.channel == 'production' && inputs.dry_run != true) }}
-    runs-on: boat-small
+    runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: read
