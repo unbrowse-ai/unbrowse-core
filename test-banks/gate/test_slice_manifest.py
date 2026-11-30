@@ -15,12 +15,12 @@ class SliceManifest(unittest.TestCase):
         bank = json.loads((HERE / "bank.json").read_text())
         tasks = {task["id"]: task for task in bank["tasks"]}
         ids = set(manifest["ids"])
-        self.assertEqual(len(manifest["ids"]), 20)
-        self.assertEqual(len(ids), 20)
+        self.assertEqual(len(manifest["ids"]), 22)
+        self.assertEqual(len(ids), 22)
         self.assertEqual(ids, set(manifest["reference"]["verdicts"]))
 
         selected = [tasks[task_id] for task_id in manifest["ids"]]
-        self.assertEqual({task.get("phase", "cold") for task in selected}, {"cold", "warm", "authed"})
+        self.assertEqual({task.get("phase", "cold") for task in selected}, {"cold", "warm", "authed", "post"})
         for suffix in ("", "#warm", "#none"):
             listing = tasks["criteria:carousell.sg" + suffix]
             self.assertEqual(parse_qs(urlsplit(listing["url"]).query).get("tab"), ["marketplace"])

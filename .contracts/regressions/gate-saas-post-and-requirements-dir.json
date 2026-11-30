@@ -1,0 +1,24 @@
+{
+  "claim": "Bench gates exercise and report GET reads, registration/login (auth), and SaaS POST actions, and docs/requirements/ avoids PR conflicts while staying excluded from the public mirror",
+  "test": [
+    "python3",
+    ".github/scripts/test/test_gate_saas_post.py"
+  ],
+  "inputs": [
+    "test-banks/gate/slice.json",
+    "test-banks/gate/bank.json",
+    "test-banks/gate/prompt-post.md",
+    "test-banks/gate/run_gate.py",
+    ".github/scripts/promotion_gate.py",
+    ".github/public-tree-exclude",
+    "docs/requirements/README.md"
+  ],
+  "verifier_inputs": [
+    ".github/scripts/test/test_gate_saas_post.py"
+  ],
+  "qualified": {
+    "at": "2026-11-30T16:40:44.970707+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

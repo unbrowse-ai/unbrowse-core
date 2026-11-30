@@ -513,6 +513,23 @@ def _reread(rereads, res):
     return None
 
 
+def action_breakdown_line(bank_ids, bank_tasks, results):
+    """Per-action-type pass counts across GET reads, registration/login (auth), and SaaS POST actions."""
+    by_id = {t["id"]: t for t in (bank_tasks or [])}
+    totals = {"get": 0, "auth": 0, "post": 0}
+    passed = {"get": 0, "auth": 0, "post": 0}
+    for tid in bank_ids:
+        t = by_id.get(tid) or {}
+        phase = t.get("phase", "cold")
+        kind = t.get("action_type") or ("post" if phase == "post" else ("auth" if phase == "authed" else "get"))
+        if kind not in totals:
+            kind = "get"
+        totals[kind] += 1
+        if (results.get(tid) or {}).get("outcome") == "right":
+            passed[kind] += 1
+    return "  action types: " + ", ".join(f"{k} {passed[k]}/{totals[k]}" for k in ("get", "auth", "post"))
+
+
 def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=None):
     """Returns (problems, stats). results: id -> result (or a list, the last per id winning); baseline: promoted.json's
     shape. known: id -> ticket, the tasks bank.json marks expected to fail (`known`): a bug someone saw and nobody has
@@ -826,6 +843,7 @@ def cmd_check(a):
         lines.append(f"task bank ({'slice of ' if a.slice else ''}{len(bank_ids)} tasks, baseline "
                      f"{baseline.get('build') or 'none'}, floor {baseline.get('pass_count')}):")
         lines.append("  " + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in stats.items()))
+        lines.append(action_breakdown_line(bank_ids, bank_tasks, results))
     for line in lines:
         print(line)
     for p in problems:

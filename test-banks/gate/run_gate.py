@@ -79,6 +79,8 @@ with open(os.path.join(HERE, "prompt.md")) as _f:
 # the slice tests cold, warm and authed calls on sites with heavy anti-bot); the plain prompt forbids an account.
 with open(os.path.join(HERE, "prompt-authed.md")) as _f:
     PROMPT_AUTHED = _f.read()
+with open(os.path.join(HERE, "prompt-post.md")) as _f:
+    PROMPT_POST = _f.read()
 with open(os.path.join(HERE, "judge.md")) as _f:
     JUDGE = _f.read()
 # A warm twin is judged against its cold twin's answer, not its check alone (judge-warm.md).
@@ -587,7 +589,7 @@ def first_outcome(res):
     """The outcome the client's run alone settles, or None when the answer goes to the judge."""
     ans, calls = res.get("answer"), res.get("trace") or []
     unb = [c for c in calls if c["tool"].startswith("mcp__unbrowse")]
-    res["needed_hands"] = res.get("phase") == "authed" or any(
+    res["needed_hands"] = res.get("phase") in ("authed", "post") or any(
         c["tool"].endswith("unbrowse_do") and (c.get("said") or reply_says(c.get("result") or ""))["hands"]
         for c in unb
     )
@@ -647,7 +649,7 @@ def judged_outcome(res, verdict, meta):
         return "infra"
     if not verdict["meets_check"]:
         return "confidently_wrong"
-    if (res.get("phase") == "authed" or res["needed_hands"]) and verdict.get("finished") is not True:
+    if (res.get("phase") in ("authed", "post") or res["needed_hands"]) and verdict.get("finished") is not True:
         return "unfinished"
     # A warm ask the route did not answer is a failure whatever it answered (Lewis, 25 Nov 2026: "needs the browser =
     # fail"): the cold ask learned a route, and a new value must be called on it, no browser.
@@ -691,9 +693,10 @@ def client_argv(args, task, mcp, *, paired_cold=False, saved=None):
     for `warm-args` to fill once that ask has run."""
     phase = task.get("phase")
     # Some practice forms store usernames in a 20-character column. Keep all 64 random bits.
-    signup_name = "ubqa" + secrets.token_hex(8) if phase == "authed" else ""
+    signup_name = "ubqa" + secrets.token_hex(8) if phase in ("authed", "post") else ""
     cold_rules = PAIRED_COLD_RULES if paired_cold else COLD_RULES
-    prompt = (PROMPT_AUTHED if phase == "authed" else PROMPT).format(
+    tmpl = PROMPT_POST if phase == "post" else (PROMPT_AUTHED if phase == "authed" else PROMPT)
+    prompt = tmpl.format(
         task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]),
         today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps,
         phase_rules=(WARM_RULES if saved is None else WARM_RULES.replace(SAVED_SLOT, saved_line(saved)))

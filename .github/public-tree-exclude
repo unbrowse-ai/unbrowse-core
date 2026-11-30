@@ -14,6 +14,7 @@ unbrowse-tab
 # Internal ledgers and the agents' and CI's process docs (Lewis 2026-11-27: "scrub public repo on CI for unnecessary
 # docs like REQUIREMENTS.md").
 docs/REQUIREMENTS.md
+docs/requirements/
 docs/REBUILD.md
 docs/ROADMAP.md
 docs/SPEC-STATUS.md
