@@ -15,8 +15,8 @@ class SliceManifest(unittest.TestCase):
         bank = json.loads((HERE / "bank.json").read_text())
         tasks = {task["id"]: task for task in bank["tasks"]}
         ids = set(manifest["ids"])
-        self.assertEqual(len(manifest["ids"]), 22)
-        self.assertEqual(len(ids), 22)
+        self.assertEqual(len(manifest["ids"]), 24)
+        self.assertEqual(len(ids), 24)
         self.assertEqual(ids, set(manifest["reference"]["verdicts"]))
 
         selected = [tasks[task_id] for task_id in manifest["ids"]]
@@ -29,4 +29,4 @@ class SliceManifest(unittest.TestCase):
                 self.assertNotIn("known", task)
                 if task.get("phase") == "warm":
                     self.assertIn(task["after"], ids)
-                    self.assertEqual(tasks[task["after"]].get("phase", "cold"), "cold")
+                    self.assertIn(tasks[task["after"]].get("phase", "cold"), {"cold", "post"})

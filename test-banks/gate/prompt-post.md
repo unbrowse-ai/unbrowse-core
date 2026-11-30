@@ -11,6 +11,7 @@ Rules:
 - Use the test username `{signup_name}` when signup asks for a username and the address `{signup_name}@mailinator.com` when it asks for an email. If the site sends a confirmation code, read only this test account's public inbox at `https://www.mailinator.com/v4/public/inboxes.jsp?to={signup_name}` with the node's tools.
 - For a public test site, use synthetic test values for required demo profile fields and skip optional subscriptions.
 - Perform the requested POST action (such as creating a note or opening a demo account) on the signed-in test account, then verify the server-persisted result on the page (title, category, or server-assigned ID/account number). A form submission without verifying the created record does not count.
+- Once you have verified the created record, close the tab with `unbrowse_browse` (`do: ["close"]`, with the browser site and the full Task text as `goal`) so the node learns and saves the POST route for the warm replay twin. Close only after you have collected the verified evidence.
 - For an answered result, include the verified created record in `items` with all requested fields together in that entry.
 - Never spend real money, message real people, or perform any write action outside the single test SaaS action named in the task.
 - If a bot check or CAPTCHA stops you, pass it through the node itself: `unbrowse_challenge` until it no longer asks. Report a gate only when the node could not pass it, or the site asks for a phone number or anything else you do not have.
