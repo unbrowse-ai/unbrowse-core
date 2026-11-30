@@ -61,8 +61,8 @@ SAME_REPO_GUARD = "(github.event_name != 'pull_request' || github.event.pull_req
 # A placed job reads its place job's output, by name, or (a matrix of shards, UNB-235) by a name made of a prefix and
 # each matrix row's value: `needs.place.outputs[format('qa{0}', matrix.shard)]` reads qa1, qa2, ...
 PLACED = re.compile(r"^\$\{\{ fromJSON\(needs\.place\.outputs(?:\.(\w+)|\[format\('(\w+)\{0\}', matrix\.(\w+)\)\])\) \}\}$")
-# Hosted machines: Sengi's and GitHub's (no Blacksmith since 28 Nov 2026). Every other job (build, unit, lint, coverage) runs on one of these.
-HOSTED = re.compile(r"^(sengi-(basic|premium)-[248]-ubuntu-2404|ubuntu-[\d.]+(-arm)?|macos-[\d.]+|windows-\d{4})$")
+# Hosted machines: Boat's VMs and GitHub's (no Sengi or Blacksmith since 30 Nov 2026). Every other job (build, unit, lint, coverage) runs on one of these.
+HOSTED = re.compile(r"^(boat(-(small|large|xlarge))?(/[^\s]+)*|ubuntu-[\d.]+(-arm)?|macos-[\d.]+|windows-\d{4})$")
 # Environments holding the keys that sign what users install, or publish it.
 SHIP_ENVIRONMENTS = {"release", "targets-cosign"}
 # Workflows whose builds users install (release.yml: the programs, the installers and the Mac app; updates.yml: the
@@ -936,7 +936,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         for cond in ("always()", "github.ref == 'refs/heads/staging'", "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'",
                      "github.event_name != 'workflow_dispatch'"):
             self.assertFalse(_by_hand_on_the_pool({"if": cond}, ["self-hosted", "Linux", "X64", "steam-machine"]), cond)
-        self.assertFalse(_by_hand_on_the_pool({"if": "github.event_name == 'workflow_dispatch'"}, "sengi-basic-2-ubuntu-2404"))
+        self.assertFalse(_by_hand_on_the_pool({"if": "github.event_name == 'workflow_dispatch'"}, "boat-small"))
 
     def test_every_agent_job_is_placed(self):
         # The agent and simulation jobs (a model, a simulated user, the task bank) are the ones that may use Lewis's
@@ -1028,7 +1028,7 @@ class WorkflowSecurityTest(unittest.TestCase):
             "an environment": text.replace("    name: Journey coverage\n", "    name: Journey coverage\n    environment: pr-agent-checks\n", 1),
             "a write permission": text.replace("permissions:\n      contents: read", "permissions:\n      contents: write", 1),
             "a saved cache": text.replace("actions/cache/restore@", "actions/cache@", 1),
-            "Lewis's machine": text.replace("runs-on: sengi-basic-2-ubuntu-2404", "runs-on: [self-hosted, linux, x64]", 1),
+            "Lewis's machine": text.replace("runs-on: boat-small", "runs-on: [self-hosted, linux, x64]", 1),
             "the head": text.replace("DRAFT: ${{ github.event.pull_request.draft }}", "DRAFT: ${{ github.event.pull_request.head.ref }}"),
             "a kept token": text.replace("persist-credentials: false", "persist-credentials: true", 1),
         }
@@ -1036,33 +1036,38 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertNotEqual(bad, text, f"the {what} plant changed nothing")
             self.assertTrue(_credential_free_problems(yaml.safe_load(bad), bad), f"{what} went unnoticed")
 
-    def test_linux_x64_runs_on_sengi_and_nothing_runs_on_blacksmith(self):
-        # Lewis, 27 Nov 2026: "switch from blacksmith to sengi on unb core n public". Sengi runs Ubuntu 24.04 on x64
-        # only. Lewis, 28 Nov 2026: "remove blacksmith": its macOS, Windows and arm64 jobs moved to GitHub's own
-        # machines (macos-15, windows-2025, ubuntu-22.04-arm), and an agent job the Mac cannot take falls back to
-        # macos-15. The pool is told apart by its runners' names (steam-machine-N): Sengi's names are random, so the
-        # old "self-hosted and not blacksmith-" test would have read a Sengi job as the pool.
+    def test_linux_x64_runs_on_boat_and_nothing_runs_on_sengi_or_blacksmith(self):
+        # Lewis, 30 Nov 2026: "lets run on boat ci cd". Boat runs Linux x64 VMs (boat-small, boat, boat-large,
+        # boat-xlarge); macOS, Windows and arm64 stay on GitHub's own machines (macos-15, windows-2025,
+        # ubuntu-22.04-arm), and an agent job the Mac cannot take falls back to macos-15. The pool is told apart by
+        # its runners' names (steam-machine-N).
         import importlib.util
         spec = importlib.util.spec_from_file_location("place_jobs", ROOT / ".github/scripts/place_jobs.py")
         place_jobs = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(place_jobs)
-        self.assertTrue(place_jobs.FALLBACK["linux"].startswith("sengi-"), place_jobs.FALLBACK)
+        self.assertTrue(place_jobs.FALLBACK["linux"] == "boat" or place_jobs.FALLBACK["linux"].startswith("boat-"), place_jobs.FALLBACK)
         self.assertEqual(place_jobs.FALLBACK["mac"], "macos-15", place_jobs.FALLBACK)
-        on_blacksmith, name_tests, sengi = [], [], 0
+        on_old, name_tests, boat = [], [], 0
         for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             text = path.read_text()
             if "startsWith(runner.name, 'blacksmith-')" in text:
                 name_tests.append(path.name)
             if re.search(r"blacksmith-\d+vcpu", text):
-                on_blacksmith.append(f"{path.name}: names a Blacksmith runner")
+                on_old.append(f"{path.name}: names a Blacksmith runner")
+            if re.search(r"sengi-(basic|premium)-\d+-ubuntu-\d+", text):
+                on_old.append(f"{path.name}: names a Sengi runner")
             for name, job in (yaml.safe_load(text).get("jobs") or {}).items():
                 for runner in _runners(job):
-                    sengi += str(runner).startswith("sengi-")
-        self.assertEqual(on_blacksmith, [], "a job still runs on Blacksmith")
+                    r = str(runner)
+                    boat += (r == "boat" or r.startswith("boat-"))
+        self.assertEqual(on_old, [], "a job still runs on Sengi or Blacksmith")
         self.assertEqual(name_tests, [], "a step tells the pool apart by a Blacksmith runner name")
-        self.assertGreater(sengi, 0)
+        self.assertGreater(boat, 0)
         lint = (ROOT / ".github/actionlint.yaml").read_text()
         self.assertNotIn("blacksmith-", lint, "actionlint still lists a Blacksmith label")
+        self.assertNotIn("sengi-", lint, "actionlint still lists a Sengi label")
+        for label in ("boat-small", "boat", "boat-large", "boat-xlarge"):
+            self.assertIn(label, lint, f"actionlint missing Boat label {label}")
 
     def test_pr_check_runs_the_same_steps_as_the_checks_it_stands_for(self):
         # Copies drift; these can't. The MCP check builds as pr-agent-checks.yml's `build` does, step for step, and the

@@ -127,7 +127,7 @@ jobs:
   # top1k are placed as before.
   place:
     name: Where the agent jobs run
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: read
@@ -689,7 +689,7 @@ jobs:
     needs: [place, bank]
     if: ${{ !cancelled() && needs.place.outputs.scope == 'top1k' }}
     name: Gate bank (top1k, every shard)
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 10
     permissions:
       contents: read
