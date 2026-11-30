@@ -499,7 +499,7 @@ pub fn check_listing_text(route_id: &str, description: &str) -> Result<(), Strin
         if text.is_empty() {
             continue;
         }
-        if let Err(_) = leaks(text.as_bytes()) {
+        if leaks(text.as_bytes()).is_err() {
             return Err(refuse(format!("{what} carries personal data or a credential. Nothing was listed; edit it and list again")));
         }
     }
