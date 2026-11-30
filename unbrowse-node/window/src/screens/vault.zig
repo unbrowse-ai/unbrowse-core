@@ -41,12 +41,6 @@ const session_cols = [_]look.Col{
     .{ .name = "", .w = 220, .end = true },
 };
 
-const session_cols_simple = [_]look.Col{
-    .{ .name = "Site" },
-    .{ .name = "Last refreshed", .w = 110, .end = true },
-    .{ .name = "", .w = 220, .end = true },
-};
-
 const card_cols = [_]look.Col{
     .{ .name = "Card", .w = 150 },
     .{ .name = "Ending", .w = 100 },
@@ -76,13 +70,10 @@ pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const x = look.x(c);
     {
-        const h = look.header(c, "Logins & Cards", if (a.advanced()) "Agents get a reference to a login, never its value. Sessions stay on this node; passwords stay in your Keychain or are derived and never stored." else "Your passwords and cards stay on your computer. AI apps can sign in for you without ever seeing them.");
+        const h = look.header(c, "Vault", "Agents get a reference to a login, never its value. Sessions stay on this node; passwords stay in your Keychain or are derived and never stored.");
         defer h.end();
         if (look.secondary(c, "Import passwords", .{ .size = .md })) a.open(.import_logins);
-        if (look.primary(c, "Add login", .{ .size = .md })) {
-            a.open(.add_login);
-            a.login_kind = 1;
-        }
+        if (look.primary(c, "Add login", .{ .size = .md })) a.open(.add_login);
     }
     const logins = a.store.list(.vault_list);
     if (logins.len > 0) look.search(c, "logins-search", &a.logins_query, &a.logins_page, "Search logins by site or account", null);
@@ -97,7 +88,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         defer t.end();
         if (logins.len == 0) {
             look.rule(c);
-            look.empty(c, if (a.advanced()) "No logins yet. A derived password is made for each site from your vault key and is never stored anywhere." else "No logins yet. Save a login here and your AI apps can sign in without ever seeing your password.");
+            look.empty(c, "No logins yet. A derived password is made for each site from your vault key and is never stored anywhere.");
         } else if (listed.len == 0) {
             look.rule(c);
             look.empty(c, c.print("No login matches \u{201C}{s}\u{201D}.", .{query}));
@@ -163,12 +154,10 @@ pub fn view(a: *App, c: *ui.Context) void {
                 a.target2.set(l.account);
                 a.login_kind = @intFromBool(l.code);
             }
-            if (a.advanced()) {
-                if (derived and look.ghost(c, "Rotate", .{})) {
-                    a.open(.rotate_login);
-                    a.target.set(l.site);
-                    a.target2.set(l.account);
-                }
+            if (derived and look.ghost(c, "Rotate", .{})) {
+                a.open(.rotate_login);
+                a.target.set(l.site);
+                a.target2.set(l.account);
             }
             if (look.ghost(c, "Remove", .{})) {
                 a.open(.remove_login);
@@ -184,33 +173,32 @@ pub fn view(a: *App, c: *ui.Context) void {
     const srows = look.pageRows(&a.sessions_page, sessions.len);
     defer look.pager(c, "sessions-pages", &a.sessions_page, srows, sessions.len);
     var import_clicked = false;
-    const scols: []const look.Col = if (a.advanced()) &session_cols else &session_cols_simple;
-    const t = look.tableHeadAction(c, "Signed-in sites", fmt.count(fa, @floatFromInt(sessions.len)), scols, "Import a site's session", &import_clicked);
+    const t = look.tableHeadAction(c, "Live sessions on this node", fmt.count(fa, @floatFromInt(sessions.len)), &session_cols, "Import a site's session", &import_clicked);
     defer t.end();
     if (import_clicked) a.open(.import_session);
     if (sessions.len == 0) {
         look.rule(c);
-        return look.empty(c, "No signed-in sites yet. Sign in on a site and it stays ready here.");
+        return look.empty(c, "No live sessions. The first call to a site walks it once and keeps the session here.");
     }
     for (sessions[srows.from..srows.to]) |s| {
         const tr = look.tableRow(c, s.host, false);
         defer tr.end();
         {
-            const cell = look.cellBox(c, scols[0]);
+            const cell = look.cellBox(c, session_cols[0]);
             defer cell.end();
             look.label(c, s.host);
         }
-        if (a.advanced()) {
+        {
             const cell = look.cellBox(c, session_cols[1]);
             defer cell.end();
             look.figure(c, fmt.count(fa, s.cookies), false);
         }
         {
-            const cell = look.cellBox(c, if (a.advanced()) session_cols[2] else session_cols_simple[1]);
+            const cell = look.cellBox(c, session_cols[2]);
             defer cell.end();
             look.figure(c, fmt.ago(fa, s.updated, a.now), false);
         }
-        const cell = look.cellBox(c, if (a.advanced()) session_cols[3] else session_cols_simple[2]);
+        const cell = look.cellBox(c, session_cols[3]);
         defer cell.end();
         if (look.secondary(c, c.print("Sign out of {s}", .{s.host}), .{ .size = .xs })) {
             a.open(.forget_session);
@@ -424,16 +412,14 @@ fn footer(c: *ui.Context) ui.Div {
 
 fn addLogin(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
-    const stored = !a.advanced() or a.login_kind == 1;
+    const stored = a.login_kind == 1;
     const d = kit.dialog(c, "addlogin", &a.dialog_open, .{
         .title = "Add a login",
         .description = if (stored) "For an account you already have: the password goes into your Keychain." else "For a new or reset account: the password is made from your vault key, the site and a counter. Nothing is stored.",
         .ok = "",
         .cancel = "",
     }) orelse return;
-    if (a.advanced()) {
-        _ = kit.tabs(c, &.{ "Derived password", "Saved password" }, &a.login_kind, .{ .variant = .segmented, .size = .sm });
-    }
+    _ = kit.tabs(c, &.{ "Derived password", "Stored password" }, &a.login_kind, .{ .variant = .segmented, .size = .sm });
     {
         const f = look.field(c, "Site", .{});
         _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .placeholder = "github.com" });
