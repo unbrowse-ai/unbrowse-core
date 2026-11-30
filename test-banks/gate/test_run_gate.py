@@ -119,6 +119,46 @@ class Fixture(unittest.TestCase):
 
 
 
+class ObservedLinks(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.event = "https://www.ticketweb.com/event/declan-j-donovan-valley-bar-tickets/14441154"
+        self.venue = "https://www.ticketweb.com/venue/valley-bar-phoenix-az/462065"
+        self.label = "Find Tickets DECLAN J DONOVAN, Phoenix, AZ Valley Bar 4/1/27, 7:30 PM On partner site"
+        self.links = [{"text": self.label, "url": self.event}, {"text": "Valley Bar", "url": self.venue}]
+
+    def resolve(self, ref, links):
+        source = json.dumps({"ok": True, "data": {"prefix": "x" * 9000, "links": links, "suffix": "x" * 9000}})
+        item = {"description": "DECLAN J DONOVAN at Valley Bar", "link_from": ref}
+        return self.run_bank({"tool_text": source, "answer": dict(ANSWERED, items=[item])})["u6:t1"]
+
+    def test_event_link_comes_from_the_event_anchor(self):
+        row = self.resolve({"text": self.label, "id": "14441154"}, self.links)
+        self.assertEqual(row["answer"]["items"], ["DECLAN J DONOVAN at Valley Bar — " + self.event])
+        self.assertEqual(row["outcome"], "right")
+
+    def test_an_event_cannot_take_its_venues_id(self):
+        row = self.resolve({"text": self.label, "id": "462065"}, self.links)
+        self.assertNotEqual(row["outcome"], "right")
+        self.assertIn("link", row.get("fail_reason", ""))
+
+    def test_a_label_with_two_addresses_requires_disambiguation(self):
+        links = self.links + [{"text": self.label, "url": "https://other.example/event/12"}]
+        self.assertNotEqual(self.resolve({"text": self.label}, links)["outcome"], "right")
+
+    def test_shared_label_can_use_a_whole_id_but_not_a_prefix(self):
+        links = self.links + [{"text": self.label, "url": "https://other.example/event/144411540"}]
+        row = self.resolve({"text": self.label, "id": "14441154"}, links)
+        self.assertEqual(row["link_evidence"], [{"item": 1, "text": self.label, "url": self.event}])
+        self.assertFalse(run_gate.url_contains_id(self.event, "1444115"))
+        self.assertFalse(run_gate.url_contains_id(self.event + "?venue=4620650", "462065"))
+
+    def test_query_id_matches_the_whole_decoded_value_and_preserves_the_href(self):
+        href = "https://other.example/show?id=A%2FB&lang=en#details"
+        row = self.resolve({"text": self.label, "id": "A/B"}, [{"text": self.label, "url": href}])
+        self.assertEqual(row["answer"]["items"], ["DECLAN J DONOVAN at Valley Bar — " + href])
+
+
 class Runner(Fixture):
     def test_an_answer_the_judge_finds_meets_its_check_is_right(self):
         res = self.run_bank({"tool_text": "rows", "answer": ANSWERED})
@@ -161,6 +201,15 @@ class Runner(Fixture):
         res = run_gate.load_results(str(self.out))["u6:t1"]
         self.assertEqual(res["outcome"], "infra")
         self.assertTrue(res["fail_reason"].startswith("credential: "), res["fail_reason"])
+
+    def test_codex_usage_limit_stops_the_bank_after_one_client(self):
+        refusal = "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again later."
+        with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
+            self.run_bank({"tool_text": "rows", "final": refusal}, ids="u6:t1,u6:t2")
+        rows = run_gate.load_results(str(self.out))
+        self.assertEqual(set(rows), {"u6:t1"})
+        self.assertEqual(rows["u6:t1"]["outcome"], "infra")
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 1)
 
     def test_a_spent_credential_stops_the_run_instead_of_writing_a_thousand_errors(self):
         with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
@@ -274,6 +323,23 @@ class Runner(Fixture):
         self.assertIsNone(run_gate.first_outcome(res), res.get("fail_reason"))
         res["trace"].append({"tool": "WebFetch", "result": "<html>"})
         self.assertEqual((run_gate.first_outcome(res), res["fail_reason"]), ("infra", "off_node: WebFetch"))
+
+    def test_codex_list_of_unbrowse_ui_metadata_does_not_supply_an_answer(self):
+        descriptor = {"server": "unbrowse", "uri": "ui://unbrowse/answer.html", "name": "answer",
+                      "title": "Unbrowse answer", "mimeType": "text/html;profile=mcp-app"}
+        tool = "mcp__codex__list_mcp_resources"
+        discovery = {"tool": tool, "input": {}, "result": json.dumps({"resources": [descriptor]})}
+        node = {"tool": "mcp__unbrowse__unbrowse_browse", "result": "Title on the page"}
+        def verdict(*trace):
+            return run_gate.first_outcome({"answer": ANSWERED, "trace": trace})
+        self.assertIsNone(verdict(discovery, node), "the node's own UI metadata should reach the judge")
+        self.assertEqual(verdict(discovery), "infra", "discovery alone cannot answer")
+        for bad in (dict(discovery, tool="mcp__codex__read_mcp_resource"),
+                    dict(discovery, input={"server": "other"}),
+                    dict(discovery, result='{"resources":[]} broken'),
+                    dict(discovery, result=json.dumps({"resources": [descriptor, dict(descriptor, server="other")]})),
+                    dict(discovery, result=json.dumps({"resources": [dict(descriptor, text="page content")]}))):
+            self.assertEqual(verdict(bad, node), "infra", bad)
 
     def test_keys_in_a_tool_reply_never_reach_the_results(self):
         self.run_bank({"tool_text": "token unb_abcdefghijklmnop here", "answer": ANSWERED})
