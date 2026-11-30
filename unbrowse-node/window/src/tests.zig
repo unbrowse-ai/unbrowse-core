@@ -3300,3 +3300,36 @@ test "with payments not open the badge shows the count and no dead top-up" {
     try std.testing.expectError(error.TextNotFound, t.clickText("$0.00  Top up"));
     try std.testing.expectEqualStrings("", a.store.lastLog());
 }
+
+test "simple mode screens render cleanly without protocol jargon" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, settings_basic);
+    a.finish_due = false;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Make money sharing your APIs"));
+    try std.testing.expect(t.hasText("Advanced mode"));
+    try std.testing.expect(!t.hasText("Join the peer network"));
+    snap(&t, "simple-settings");
+
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Balance"));
+    try std.testing.expect(!t.hasText("Already have USDC?"));
+    snap(&t, "simple-money");
+
+    a.go(.vault);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Logins & Cards"));
+    try std.testing.expect(t.hasText("Signed-in sites"));
+    try std.testing.expect(!t.hasText("Cookies"));
+    snap(&t, "simple-vault");
+}
