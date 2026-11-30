@@ -614,13 +614,15 @@ pub fn lacking(need: Need) -> Vec<&'static str> {
     lacking_from(need, need == Need::Hands && crate::browse::binary().is_err(), current().is_some(), given().is_some())
 }
 
-/// What `need` lacks, from what the node has: its browser program, a Chromium of its own, a browser it was handed.
-fn lacking_from(need: Need, no_program: bool, chromium: bool, _given: bool) -> Vec<&'static str> {
+/// What `need` lacks, from what the node has: its browser program, a Chromium of its own, a browser it was handed. A
+/// walk (and the walk that confirms a route) works in a browser the node is handed, whatever browser it is; browsing
+/// by hand drives a Chromium with the program, so it still needs both of its own.
+fn lacking_from(need: Need, no_program: bool, chromium: bool, given: bool) -> Vec<&'static str> {
     let mut out = Vec::new();
     if no_program {
         out.push("program");
     }
-    if !chromium {
+    if !chromium && !(given && need != Need::Hands) {
         out.push("chromium");
     }
     out
