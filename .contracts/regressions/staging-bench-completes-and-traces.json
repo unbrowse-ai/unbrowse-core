@@ -1,0 +1,22 @@
+{
+  "claim": "Staging CI/Coverage/QA runs do not cancel in-flight staging runs, gate-bank records durable bench/<scope> commit status, and bench_history.py traces the last green bench commit",
+  "test": [
+    "python3",
+    ".github/scripts/test/test_staging_bench_trace.py"
+  ],
+  "inputs": [
+    ".github/workflows/qa.yml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/coverage.yml",
+    ".github/workflows/gate-bank.yml",
+    ".github/scripts/bench_history.py"
+  ],
+  "verifier_inputs": [
+    ".github/scripts/test/test_staging_bench_trace.py"
+  ],
+  "qualified": {
+    "at": "2026-11-30T16:29:51.792062+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

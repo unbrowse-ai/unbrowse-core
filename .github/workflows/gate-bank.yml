@@ -770,3 +770,47 @@ jobs:
       conclusion: ${{ (contains(needs.*.result, 'failure') && 'failure') || (contains(needs.*.result, 'cancelled') && 'cancelled') || 'success' }}
     secrets:
       DASHBOARD_INGEST_KEY: ${{ secrets.DASHBOARD_INGEST_KEY }}
+
+  # Durable per-commit bench badge (`bench/<scope>`) on trusted branches so `bench_history.py` and GitHub commit
+  # history always show which commit last passed each bench tier, with a direct link to the run.
+  record-bench:
+    name: Record bench status (${{ needs.place.outputs.scope }})
+    needs: [place, bank, top1k]
+    if: >-
+      always() && !cancelled() &&
+      (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) &&
+      (needs.bank.result == 'success' || needs.bank.result == 'failure' || needs.top1k.result == 'success' || needs.top1k.result == 'failure')
+    runs-on: boat-small
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Post bench/<scope> commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          SCOPE: ${{ needs.place.outputs.scope }}
+          BANK_RESULT: ${{ needs.bank.result }}
+          TOP1K_RESULT: ${{ needs.top1k.result }}
+        run: |
+          if [ "$SCOPE" = "top1k" ]; then
+            outcome="$TOP1K_RESULT"
+          else
+            outcome="$BANK_RESULT"
+          fi
+          if [ "$outcome" = "success" ]; then
+            state="success"
+            desc="Gate bank ($SCOPE) passed in run $RUN_ID"
+          else
+            state="failure"
+            desc="Gate bank ($SCOPE) $outcome in run $RUN_ID"
+          fi
+          gh api -X POST "repos/$REPO/statuses/$SHA" \
+            -f state="$state" \
+            -f context="bench/$SCOPE" \
+            -f description="$desc" \
+            -f target_url="https://github.com/$REPO/actions/runs/$RUN_ID" >/dev/null
+          echo "BENCH_STATUS_RECORDED context=bench/$SCOPE state=$state sha=${SHA::10} run=$RUN_ID"
