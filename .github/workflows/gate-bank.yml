@@ -191,11 +191,9 @@ jobs:
           else
             python3 -I .github/scripts/place_jobs.py bank=mac
           fi
-  # An empty place: a slice in a repository with no own Mac outside unbrowse-ai/unbrowse-core (the public mirror, whose
-  # tree core already gated), skipped with the place job's notice. In core a slice with no Mac fails placement instead.
   bank:
     needs: place
-    if: (github.event_name != 'schedule' || github.ref == 'refs/heads/staging') && needs.place.outputs.bank != ''
+    if: github.event_name != 'schedule' || github.ref == 'refs/heads/staging'
     name: Gate bank (${{ matrix.shard.label }})
     runs-on: ${{ fromJSON(needs.place.outputs.bank) }}
     timeout-minutes: 300

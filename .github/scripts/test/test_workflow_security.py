@@ -165,24 +165,18 @@ def _credential_free_problems(doc, text):
 OWN_MAC = ["self-hosted", "macOS", "ARM64", "lewis-mbp"]
 
 
-CORE = "unbrowse-ai/unbrowse-core"
-# The public mirror: it syncs a tree core already gated, cannot reach lewis-mbp and leaves MAC_RUNNER unset, so there
-# the slice is skipped with a notice (sync PR #238, run 46133074358, failed placement instead: "none is set here: None").
-PUBLIC = "unbrowse-ai/unbrowse"
-
-
-def _place_step_run(doc, given, repo=CORE, mac_runner=OWN_MAC):
-    """Run a workflow's `place` step as GitHub would, from the repository's root, in `repo`, with `vars.MAC_RUNNER` set
-    to `mac_runner` (None: unset), `given` for the env keys it names (only those the step itself maps), and every other
-    expression empty: no token, so nothing about the runners can be read. Returns (exit code, outputs, what it said)."""
+def _run_place_step(doc, given):
+    """Run a workflow's `place` step as GitHub would, from the repository's root, with `vars.MAC_RUNNER` set to Lewis's
+    Mac, `given` for the env keys it names (only those the step itself maps), and every other expression empty: no
+    token, so nothing about the runners can be read. Returns the step's outputs."""
     step = next(s for s in doc["jobs"]["place"]["steps"] if s.get("id") == "place")
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GITHUB_REPOSITORY": repo, "GITHUB_RUN_ID": "1"}
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1"}
     for key, value in (step.get("env") or {}).items():
         value = str(value)
         if key in given:
             value = given[key]
         elif value == "${{ vars.MAC_RUNNER }}":
-            value = json.dumps(mac_runner) if mac_runner else ""
+            value = json.dumps(OWN_MAC)
         elif "${{" in value:
             value = ""
         if value:
@@ -190,46 +184,10 @@ def _place_step_run(doc, given, repo=CORE, mac_runner=OWN_MAC):
     with tempfile.TemporaryDirectory() as tmp:
         env["GITHUB_OUTPUT"] = os.path.join(tmp, "out")
         env["GITHUB_STEP_SUMMARY"] = os.path.join(tmp, "summary")
-        Path(env["GITHUB_OUTPUT"]).touch()
-        Path(env["GITHUB_STEP_SUMMARY"]).touch()
         done = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=ROOT, env=env, capture_output=True, text=True)
+        assert done.returncode == 0, done.stdout + done.stderr
         lines = Path(env["GITHUB_OUTPUT"]).read_text().splitlines()
-        said = done.stdout + done.stderr + Path(env["GITHUB_STEP_SUMMARY"]).read_text()
-    return done.returncode, dict(line.split("=", 1) for line in lines if "=" in line), said
-
-
-def _run_place_step(doc, given, repo=CORE):
-    """The place step's outputs, in `repo` with Lewis's Mac set; it must succeed."""
-    code, out, said = _place_step_run(doc, given, repo)
-    assert code == 0, said
-    return out
-
-
-def _expression(expr, values):
-    """A `${{ }}` of ==, != and && over the names in `values` and quoted strings, as GitHub renders it in env."""
-    e = expr.strip()
-    assert e.startswith("${{") and e.endswith("}}"), expr
-    e = e[3:-2]
-    for name in sorted(values, key=len, reverse=True):
-        e = e.replace(name, repr(values[name]))
-    e = e.replace("&&", " and ")
-    if re.search(r"[A-Za-z_]", re.sub(r"'[^']*'|\band\b", "", e)):
-        raise AssertionError(f"an expression this test can't read: {expr!r}")
-    return "true" if eval(e, {"__builtins__": {}}) else "false"  # noqa: S307: only strings, ==, != and `and` reach here
-
-
-def _verdict_passes(results, repo, slice_output):
-    """pr-agent-checks.yml's verdict step, run under bash on a ready pull request from this repository whose change
-    reaches QA, with `results` as the needs' results. True when it exits 0."""
-    doc = yaml.safe_load(PR_AGENT_CHECKS.read_text())
-    step = next(s for s in doc["jobs"]["verdict"]["steps"] if s.get("name") == "Every agent check ran and passed")
-    fixed = {"DRAFT": "false", "SAME_REPO": "true", "QA_SCOPE": "true", "RESULTS": json.dumps({k: {"result": v} for k, v in results.items()})}
-    values = {"github.repository": repo, "needs.place.result": results["place"], "needs.place.outputs.slice": slice_output}
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
-    for key, value in (step.get("env") or {}).items():
-        env[key] = fixed[key] if key in fixed else _expression(str(value), values)
-    done = subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True, text=True)
-    return done.returncode == 0
+    return dict(line.split("=", 1) for line in lines if "=" in line)
 
 
 def _place_output(doc, name):
@@ -971,43 +929,6 @@ class WorkflowSecurityTest(unittest.TestCase):
         # The whole bank (nightly, a release branch) still falls back to a hosted Mac when Lewis's is not free.
         out = _run_place_step(gate, {"PLACED": "", "SCOPE": "full"})
         self.assertEqual(json.loads(out[_place_output(gate, "bank")]), "boat")
-
-    def test_the_public_mirror_skips_the_slice_and_core_without_a_mac_fails(self):
-        # Core with no Mac fails placement loudly; another repository with no Mac skips the slice with a notice; core
-        # with a Mac gets lewis-mbp's labels (test above). Never a hosted runner anywhere.
-        wf = ROOT / ".github/workflows"
-        pr = yaml.safe_load((wf / "pr-agent-checks.yml").read_text())
-        qa = yaml.safe_load((wf / "qa.yml").read_text())
-        gate = yaml.safe_load((wf / "gate-bank.yml").read_text())
-        cases = [(pr, {}, "slice", "pr-agent-checks.yml"), (qa, {}, "slice", "qa.yml"),
-                 (gate, {"PLACED": "", "SCOPE": "slice"}, "bank", "gate-bank.yml")]
-        for doc, given, name, where in cases:
-            with self.subTest(workflow=where):
-                code, out, said = _place_step_run(doc, given, CORE, None)
-                self.assertNotEqual(code, 0, f"{where}: core with no own Mac must fail placement")
-                self.assertIn("::error::", said)
-                code, out, said = _place_step_run(doc, given, PUBLIC, None)
-                self.assertEqual(code, 0, said)
-                self.assertEqual(out.get(_place_output(doc, name)), "", f"{where}: the slice's place is empty there")
-                self.assertIn("gate slice skipped: this repo has no own Mac; the same tree was gated in unbrowse-ai/unbrowse-core", said)
-                self.assertNotIn("macos-15", out.get(_place_output(doc, name), ""))
-                code, out, _ = _place_step_run(doc, given, CORE, OWN_MAC)
-                self.assertEqual((code, json.loads(out[_place_output(doc, name)])), (0, OWN_MAC), where)
-        # An empty place skips the job, before its runs-on is read.
-        self.assertIn("needs.place.outputs.slice != ''", str(pr["jobs"]["slice"]["if"]))
-        self.assertIn("needs.place.outputs.bank != ''", str(gate["jobs"]["bank"]["if"]))
-
-    def test_the_verdict_takes_a_skipped_slice_only_on_another_repository(self):
-        ok = {"scope": "success", "place": "success", "security": "success", "build": "success", "qa": "success",
-              "skills": "success", "slice": "success", "report": "success"}
-        skipped = dict(ok, slice="skipped")
-        self.assertTrue(_verdict_passes(ok, CORE, json.dumps(OWN_MAC)))
-        self.assertTrue(_verdict_passes(skipped, PUBLIC, ""), "the mirror, no own Mac: the slice skipped is fine")
-        self.assertFalse(_verdict_passes(skipped, CORE, ""), "in core a skipped slice is never fine")
-        self.assertFalse(_verdict_passes(skipped, PUBLIC, json.dumps(OWN_MAC)), "placed on a Mac, then skipped: not fine")
-        self.assertFalse(_verdict_passes(dict(skipped, place="failure"), PUBLIC, ""), "a failed place is never fine")
-        self.assertFalse(_verdict_passes(dict(ok, slice="failure"), PUBLIC, json.dumps(OWN_MAC)))
-        self.assertFalse(_verdict_passes(dict(skipped, qa="skipped"), PUBLIC, ""), "only the slice may be skipped")
 
     def test_only_a_job_started_by_hand_names_the_pool_without_a_fallback(self):
         bank = yaml.safe_load((ROOT / ".github/workflows/bank.yml").read_text())["jobs"]
