@@ -19,7 +19,7 @@ const Res = types.Res;
 /// The window opens on Agents (screens/access.zig): connecting an agent, on this Mac or on the web, is the first thing an
 /// owner does and the thing they come back to.
 pub const Screen = enum { access, node, live, hands, routes, wallet, vault, activity, board, settings };
-pub const screen_labels = [_][]const u8{ "Agents", "Node", "Live", "Browser", "My routes", "Money", "Vault", "Activity", "Leaderboard", "Settings" };
+pub const screen_labels = [_][]const u8{ "Agents", "Node", "Live", "Browser", "My routes", "Money", "Logins & Cards", "Activity", "Leaderboard", "Settings" };
 
 pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, rotate_login, forget_session, open_link, card_limit, add_card, remove_card, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw };
@@ -34,6 +34,14 @@ pub fn cashedOut(answer: []const u8) []const u8 {
     const t = std.mem.trim(u8, answer, ws);
     const none = t.len >= 2 and t[0] == '[' and t[t.len - 1] == ']' and std.mem.trim(u8, t[1 .. t.len - 1], ws).len == 0;
     return if (none) "Nothing was waiting to cash out." else "Sent.";
+}
+
+/// How long an agent's ask stays in a note: until it stops waiting (`expires_at`, seconds since the epoch), at least
+/// ten seconds and at most fifteen minutes (a clock not read yet, or an ask that says no end).
+pub fn askNoteSeconds(ask: ?types.HandsAsk, now: f64) f32 {
+    const k = ask orelse return 10;
+    if (now <= 0 or k.expires_at <= now) return 10;
+    return @floatCast(@min(@max(k.expires_at - now, 10), 15 * 60));
 }
 
 pub const App = struct {
@@ -75,7 +83,7 @@ pub const App = struct {
     auto_fee: bool = false,
     /// The dialog's fields, reused by each dialog.
     fields: [6]ui.TextBuffer = @splat(.{}),
-    login_kind: usize = 0,
+    login_kind: usize = 1,
     /// The last action's error, shown where it was asked for.
     err: Text = .{},
     run: ?Run = null,
@@ -228,7 +236,9 @@ pub const App = struct {
 
     // ---- what each screen reads ----
 
-    const always = [_]Res{ .node_info, .identity, .settings, .chain_status };
+    // `money` rides along: the top bar's balance badge is on every screen, and a top-up that lands must reach it
+    // without the owner opening Money.
+    const always = [_]Res{ .node_info, .identity, .settings, .chain_status, .money };
 
     fn wants(s: Screen) []const Res {
         return switch (s) {
@@ -487,6 +497,15 @@ pub const App = struct {
         a.event(name, data, scratch);
     }
 
+    /// Lets go of the notes of an agent's ask on `site` ("… needs you on `site`"): the ask is over.
+    fn askOver(a: *App, site: []const u8) void {
+        for (a.toaster.items.items) |*e| {
+            const t = e.toast.title;
+            const on = " needs you on ";
+            if (t.len > on.len + site.len and std.mem.endsWith(u8, t, site) and std.mem.endsWith(u8, t[0 .. t.len - site.len], on)) e.leaving = true;
+        }
+    }
+
     pub fn event(a: *App, name: []const u8, data: []const u8, scratch: std.mem.Allocator) void {
         const is = struct {
             fn f(x: []const u8, y: []const u8) bool {
@@ -518,9 +537,14 @@ pub const App = struct {
             if (is(ev.kind, "ask")) {
                 const why = if (ev.ask) |k| k.why else "";
                 const who = if (ev.ask) |k| k.agent else "An agent";
-                a.toaster.push(.{ .status = .info, .title = std.fmt.allocPrint(scratch, "{s} needs you on {s}", .{ who, ev.site }) catch "An agent needs you", .message = why, .duration = 10 });
+                // The note stays as long as the ask waits (`expires_at`), never under ten seconds: an owner who looks
+                // away for a moment still finds the agent waiting on them, on any screen, the first-run one included.
+                a.toaster.push(.{ .status = .info, .title = std.fmt.allocPrint(scratch, "{s} needs you on {s}", .{ who, ev.site }) catch "An agent needs you", .message = why, .duration = askNoteSeconds(ev.ask, a.now) });
                 if (a.screen == .hands) a.watch(ev.site) else a.choose(ev.site);
                 a.forward();
+            } else if (is(ev.kind, "lapsed") or is(ev.kind, "held")) {
+                // The ask is over (no one answered, or the owner took the page): its note goes.
+                a.askOver(ev.site);
             }
         } else if (is(name, "browser")) {
             a.store.fetch(.browsers);

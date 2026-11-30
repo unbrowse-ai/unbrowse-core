@@ -182,6 +182,9 @@ pub const CallResult = struct {
     records: ?f64 = null,
     bounties: ?BountyAsks = null,
     browser: bool = false,
+    route_id: []const u8 = "",
+    replaced: []const u8 = "",
+    learned_again: []const u8 = "",
     outcome: Outcome = "",
     outcome_from: []const u8 = "",
     next: ?Next = null,
@@ -941,6 +944,7 @@ pub const Settings = struct {
     passkeys: bool = false,
     passkeys_never: []const []const u8 = &.{},
     chain: []const u8 = "",
+    chain_chosen: bool = false,
     max_fetch_usdc: f64 = 0,
     deposit_floor_usdc: f64 = 0,
     coin_dev_buy_bps: f64 = 0,
@@ -1123,6 +1127,7 @@ pub const Whoami = struct {
     node: []const u8 = "",
     browser: BrowserState = "",
     browser_fetch: bool = false,
+    call_browser: bool = false,
     owner: OwnerReach = "",
 };
 

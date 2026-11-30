@@ -27,12 +27,12 @@ pub fn view(a: *App, c: *ui.Context) void {
             };
             break :blk n;
         } else 0;
-        const p = look.panel(c, "On this Mac", if (found == 1) "1 agent found" else c.print("{d} agents found", .{found}));
+        const p = look.panel(c, "On this Mac", if (a.clients() == null) "Looking\u{2026}" else if (found == 1) "1 agent found" else c.print("{d} agents found", .{found}));
         defer p.end();
         look.panelBody(c);
         const b = look.pad(c);
         defer b.end();
-        look.body(c, "Connect adds the node to each agent you leave ticked, and keeps each file as it was beside it: Undo puts them back.");
+        look.body(c, "Connect adds Unbrowse to each app you leave ticked, and keeps its settings file as it was, beside it: Undo puts them back.");
         {
             const sheet = ui.div(c).column().wFull().minW(0).border(look.x(c).hair).rounded(8).clip();
             defer sheet.end();
@@ -51,6 +51,13 @@ pub fn view(a: *App, c: *ui.Context) void {
         cloud.view(a, c);
     }
     sites(a, c);
+    // The keys, what each spent, and how another program connects are the advanced screens' (`App.advanced`); the basic
+    // screen says what a call can cost in a line.
+    if (!a.advanced()) {
+        const max = if (a.store.get(.settings)) |s| s.max_fetch_usdc else 0.05;
+        look.small(c, if (max > 0) c.print("Some sites charge for an answer. Unbrowse pays it from your balance, at most ${d} an answer, and each app has a daily limit (Money).", .{max}) else "Unbrowse uses only free answers and your own: paying for an answer is off (Settings).");
+        return;
+    }
     // The keys themselves, with what each spent today: add one, or revoke one.
     {
         const max = if (a.store.get(.settings)) |s| s.max_fetch_usdc else 0.05;
@@ -106,6 +113,7 @@ fn stepName(id: []const u8) []const u8 {
         .{ "terms", "Terms" },
         .{ "sign_in", "Signed in" },
         .{ "apps", "Agent apps" },
+        .{ "tools", "Skill and commands" },
         .{ "web", "ChatGPT and Claude" },
         .{ "sites", "Sites" },
         .{ "first_call", "First call" },
@@ -123,7 +131,7 @@ fn sites(a: *App, c: *ui.Context) void {
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
-    look.body(c, "Name a site you're signed in to in Chrome, Brave, Edge or another Chromium browser. The node takes that one site's sign-in, so your agents work there as you.");
+    look.body(c, "Name a site you're signed in to in Chrome, Brave, or Edge. Unbrowse copies that one site's sign-in, so your agents work there as you.");
     {
         const r = ui.div(c).row().wFull().gap(8).itemsCenter();
         defer r.end();

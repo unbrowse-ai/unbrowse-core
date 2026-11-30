@@ -128,7 +128,7 @@ class BuildOnce(unittest.TestCase):
         self.assertTrue(unpacks_checked([download, good.replace("needs.build.outputs.digest", "github.sha")], "qa-node-build", digest))
 
     def test_a_node_unpacked_on_another_runner_is_told_where_its_browser_is(self):
-        # Built on Blacksmith (/Users/runner), unpacked on Lewis's Mac (/Users/owner/actions-runner): the debug
+        # Built on Blacksmith (/Users/runner), unpacked on a person's Mac (/Users/<owner>/actions-runner): the debug
         # node's built-in browser path was the build machine's, so Claude QA's browser checks came back
         # "blocked: browser_missing" (9 of 27) with a passing verdict, staging QA 44917313753.
         for name in ("qa.yml", "pr-agent-checks.yml", "gate-bank.yml", "bank.yml"):

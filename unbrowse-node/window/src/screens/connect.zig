@@ -97,7 +97,8 @@ pub fn buttons(a: *App, c: *ui.Context) void {
     const r = ui.div(c).row().wFull().gap(8).itemsCenter();
     defer r.end();
     if (connectButton(a, c)) a.sendConnect();
-    if (look.secondary(c, "Undo", .{ .loading = a.store.isBusy("agent_connect_undo") })) a.undoConnect();
+    // Undo puts back what Connect changed: with nothing connected, there is nothing to put back.
+    if (look.secondary(c, "Undo", .{ .disabled = !anyConnected(a), .loading = a.store.isBusy("agent_connect_undo") })) a.undoConnect();
     if (a.connect_undone.len > 0) look.small(c, undoneWords(a, c));
 }
 
