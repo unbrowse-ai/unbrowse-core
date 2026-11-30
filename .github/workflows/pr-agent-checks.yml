@@ -67,7 +67,9 @@ jobs:
           cat why.txt
           { echo "### What this change reaches"; sed 's/^/- /' why.txt; } >> "$GITHUB_STEP_SUMMARY"
 
-  # Places the parallel gate slice shards on Boat VMs so all 5 shards run side by side and reuse the Linux build.
+  # Places the residential-IP slice shard on Lewis's Mac (`mac-only`) and the 4 datacenter slice shards on Boat VMs so
+  # all 5 shards run in parallel (3 sites per shard, per=1). On the public mirror (no own Mac), `slice` is empty and
+  # the slice skips cleanly (#1036).
   place:
     name: Where the agent jobs run
     needs: scope
@@ -79,6 +81,7 @@ jobs:
       contents: read
     outputs:
       slice: ${{ steps.place.outputs.slice }}
+      shards: ${{ steps.shards.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,9 +89,31 @@ jobs:
           sparse-checkout: .github/scripts/place_jobs.py
           sparse-checkout-cone-mode: false
       - id: place
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWN_MAC: ${{ vars.MAC_RUNNER }}
+          MAC_POOL: ${{ vars.MAC_RUNNER }}
+          LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
+        run: python3 -I .github/scripts/place_jobs.py slice=mac-only
+      - id: shards
+        env:
+          MAC_SLICE: ${{ steps.place.outputs.slice }}
         run: |
-          python3 -I -c 'import json; print("slice=" + json.dumps("boat"))' | tee -a "$GITHUB_OUTPUT"
-          echo "slice: boat (5 parallel shards, reusing Linux build)" >> "$GITHUB_STEP_SUMMARY"
+          python3 -I -c '
+          import json, os
+          mac_raw = os.environ.get("MAC_SLICE", "").strip()
+          if not mac_raw:
+              shards = []
+          else:
+              mac = json.loads(mac_raw)
+              shards = [
+                  {"i": i, "n": 4, "part": "datacenter", "tag": f"{i}of4", "label": f"shard {i}/4", "runs_on": "boat"}
+                  for i in range(4)
+              ] + [
+                  {"i": 0, "n": 1, "part": "residential", "tag": "residential", "label": "residential", "runs_on": mac}
+              ]
+          print("shards=" + json.dumps(shards))
+          ' | tee -a "$GITHUB_OUTPUT"
 
   # The credential's rules, checked on this pull request's own workflows before any job that holds it starts: a pull
   # request that breaks them never reaches the credential here (its change to the test is in the diff for review).
@@ -182,23 +207,79 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-  # gate-bank.yml's slice, sharded across 5 parallel Boat VMs (3 sites per shard, per=1 so all 15 sites run in parallel
-  # on fresh scratch nodes) on the Linux build above.
+  # Native macOS build for the residential-IP slice shard on Lewis's Mac; runs in parallel with the Linux build and
+  # holds no secret so the shard itself never compiles alongside model credentials.
+  build-mac:
+    name: Build the node once (macOS)
+    needs: [scope, place]
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && ((needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') && needs.place.outputs.slice != '')
+    runs-on: ${{ fromJSON(needs.place.outputs.slice) }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            unbrowse-node/target
+            unbrowse-browser/cli/target
+          key: gate-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            gate-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-
+            gate-${{ runner.os }}-rust-1.99.1-
+      - name: Build the node and its browser
+        run: |
+          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
+      - name: Pack the build
+        id: pack
+        run: |
+          tar -cf "$RUNNER_TEMP/node-build.tar" \
+            unbrowse-node/target/debug/unbrowse-node unbrowse-node/target/debug/unb \
+            unbrowse-browser/cli/target/debug/agent-browser
+          digest=$(shasum -a 256 "$RUNNER_TEMP/node-build.tar" | cut -d' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          ls -l "$RUNNER_TEMP/node-build.tar"
+          echo "sha256 $digest"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-node-build-mac
+          path: ${{ runner.temp }}/node-build.tar
+          retention-days: 3
+          if-no-files-found: error
+
+  # gate-bank.yml's slice, sharded across 4 parallel Boat VMs (12 datacenter-friendly sites, reusing the Linux build)
+  # plus 1 Lewis Mac shard (3 residential-IP sites, reusing the macOS build). Every shard runs per=1 so all 15 sites
+  # run on dedicated fresh scratch nodes.
   slice:
-    name: Gate bank (slice, shard ${{ matrix.shard.i }}/${{ matrix.shard.n }})
-    needs: [scope, place, security, build]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
+    name: Gate bank (slice, ${{ matrix.shard.label }})
+    needs: [scope, place, security, build, build-mac]
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && ((needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') && needs.place.outputs.slice != '')
     environment: pr-agent-checks
     strategy:
       fail-fast: false
       matrix:
-        shard:
-          - { i: 0, n: 5 }
-          - { i: 1, n: 5 }
-          - { i: 2, n: 5 }
-          - { i: 3, n: 5 }
-          - { i: 4, n: 5 }
-    runs-on: ${{ fromJSON(needs.place.outputs.slice) }}
+        shard: ${{ fromJSON(needs.place.outputs.shards) }}
+    runs-on: ${{ matrix.shard.runs_on }}
     timeout-minutes: 40
     permissions:
       contents: read
@@ -206,6 +287,7 @@ jobs:
       # The bank passes Claude-style arguments through the wrapper to OpenCode.
       CLAUDE_BIN: ${{ github.workspace }}/.github/scripts/agent_cli.py
       SCOPE: slice
+      SLICE_PART: ${{ matrix.shard.part }}
       SHARD: ${{ matrix.shard.i }}/${{ matrix.shard.n }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -226,16 +308,33 @@ jobs:
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - if: runner.os == 'Linux'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pr-node-build
           path: ${{ runner.temp }}/node-build
       - name: Unpack the build this run made
+        if: runner.os == 'Linux'
         env:
           DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
+          browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
+          test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
+          echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
+      - if: runner.os != 'Linux'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-node-build-mac
+          path: ${{ runner.temp }}/node-build-mac
+      - name: Unpack the macOS build this run made
+        if: runner.os != 'Linux'
+        env:
+          DIGEST: ${{ needs.build-mac.outputs.digest }}
+        run: |
+          echo "$DIGEST  $RUNNER_TEMP/node-build-mac/node-build.tar" | shasum -a 256 -c -
+          tar -xf "$RUNNER_TEMP/node-build-mac/node-build.tar"
           browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
           test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
           echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
@@ -245,7 +344,6 @@ jobs:
       - name: Start the scratch nodes and write the clients' runs
         env:
           SCOPE: slice
-          UNBROWSE_PROXY: ${{ secrets.UNBROWSE_PROXY }}
         run: sh test-banks/gate/start-rounds.sh "$GATE/runs" n 17810
       - name: The clients, cold
         env:
@@ -365,7 +463,7 @@ jobs:
         id: verdict
         if: ${{ !cancelled() }}
         env:
-          SHARD_I: ${{ matrix.shard.i }}
+          SHARD_TAG: ${{ matrix.shard.tag }}
         run: |
           tree=$(git rev-parse 'HEAD^{tree}')
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
@@ -375,22 +473,28 @@ jobs:
             rnum=${round##*-}
             log="$RUNNER_TEMP/n${rnum}/node.log"
             if [ -f "$log" ]; then
-              awk '/^eye /' "$log" > "$GATE/node-xray/s${SHARD_I}-round-${rnum}.log"
+              awk '/^eye /' "$log" > "$GATE/node-xray/s${SHARD_TAG}-round-${rnum}.log"
             fi
             if [ -f "$round/warm/chrome-launches.txt" ]; then
-              mkdir -p "$GATE/warm-launches/round-s${SHARD_I}-${rnum}/warm"
-              cp "$round/warm/chrome-launches.txt" "$GATE/warm-launches/round-s${SHARD_I}-${rnum}/warm/chrome-launches.txt"
+              mkdir -p "$GATE/warm-launches/round-s${SHARD_TAG}-${rnum}/warm"
+              cp "$round/warm/chrome-launches.txt" "$GATE/warm-launches/round-s${SHARD_TAG}-${rnum}/warm/chrome-launches.txt"
             fi
           done
           python3 -I test-banks/gate/run_gate.py collect --require-cold-browser --dir "$GATE/runs" --out "$GATE/results.jsonl"
-          python3 -I test-banks/gate/run_gate.py score --out "$GATE/results.jsonl" --slice test-banks/gate/slice.json --shard "$SHARD" --md "$GATE/score.md" > /dev/null
-          { echo "### Gate bank (slice, shard $SHARD), tree \`$tree\`"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
-          [ -s "$GATE/results.jsonl" ] || { echo "::error title=Gate bank (slice) ran nothing::shard $SHARD has no result"; exit 1; }
-          echo "SLICE_SHARD_OK shard=$SHARD tree=${tree::12}"
+          if [ "$SLICE_PART" = residential ]; then
+            part_flags="--residential-only"
+          else
+            part_flags="--exclude-residential --shard $SHARD"
+          fi
+          # shellcheck disable=SC2086
+          python3 -I test-banks/gate/run_gate.py score --out "$GATE/results.jsonl" --slice test-banks/gate/slice.json $part_flags --md "$GATE/score.md" > /dev/null
+          { echo "### Gate bank (slice, $SHARD_TAG), tree \`$tree\`"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
+          [ -s "$GATE/results.jsonl" ] || { echo "::error title=Gate bank (slice) ran nothing::shard $SHARD_TAG has no result"; exit 1; }
+          echo "SLICE_SHARD_OK shard=$SHARD_TAG tree=${tree::12}"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pr-slice-shard-${{ steps.verdict.outputs.tree || github.sha }}-${{ matrix.shard.i }}of${{ matrix.shard.n }}
+          name: pr-slice-shard-${{ steps.verdict.outputs.tree || github.sha }}-${{ matrix.shard.tag }}
           path: |
             ${{ env.GATE }}/results.jsonl
             ${{ env.GATE }}/score.md
@@ -399,12 +503,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Merges all 5 parallel slice shards on boat-small (no secrets), runs promotion_gate + browser-verdict, and uploads
-  # `gate-bank-slice-<tree>` for qa.yml's passed_on_pr.py lookup.
+  # Merges all 5 parallel slice shards (4 Boat + 1 residential Mac) on boat-small (no secrets), runs promotion_gate +
+  # browser-verdict, and uploads `gate-bank-slice-<tree>` for qa.yml's passed_on_pr.py lookup.
   slice-verdict:
     name: Gate bank (slice)
-    needs: [scope, slice]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
+    needs: [scope, place, slice]
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && ((needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') && needs.place.outputs.slice != '')
     runs-on: boat-small
     timeout-minutes: 10
     permissions:
@@ -417,7 +521,7 @@ jobs:
         run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: pr-slice-shard-${{ steps.verdict.outputs.tree }}-*of5
+          pattern: pr-slice-shard-${{ steps.verdict.outputs.tree }}-*
           path: ${{ runner.temp }}/shards
       - name: The gate's verdict
         run: |
@@ -462,7 +566,7 @@ jobs:
   # ready pull request from a branch of this repository. It holds no secret and no permission.
   verdict:
     name: PR agent checks
-    needs: [scope, place, security, build, slice, slice-verdict]
+    needs: [scope, place, security, build, build-mac, slice, slice-verdict]
     if: always()
     # It runs for a fork's pull request too (to be red), so it runs on a hosted machine, never one of Lewis's (UNB-166).
     runs-on: boat-small
@@ -474,13 +578,16 @@ jobs:
           DRAFT: ${{ github.event.pull_request.draft }}
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           QA_SCOPE: ${{ needs.scope.outputs.qa }}
+          SLICE_SKIPPED: ${{ github.repository != 'unbrowse-ai/unbrowse-core' && needs.place.result == 'success' && needs.place.outputs.slice == '' }}
           RESULTS: ${{ toJSON(needs) }}
         run: |
           if [ "$DRAFT" != false ]; then echo "::error::A draft: the agent checks run when it is marked ready for review"; exit 1; fi
           if [ "$SAME_REPO" != true ]; then echo "::error::From a fork: the agent checks run only on a branch of this repository; push its commits to one"; exit 1; fi
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           if [ "$QA_SCOPE" = false ]; then
-            echo "$RESULTS" | jq -e 'length == 6 and .scope.result == "success" and .security.result == "success" and (to_entries | all(.value.result == "success" or .value.result == "skipped"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
+            echo "$RESULTS" | jq -e 'length == 7 and .scope.result == "success" and .security.result == "success" and (to_entries | all(.value.result == "success" or .value.result == "skipped"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
+          elif [ "$SLICE_SKIPPED" = true ]; then
+            echo "$RESULTS" | jq -e 'length == 7 and .scope.result == "success" and .place.result == "success" and .security.result == "success" and .build.result == "success" and ."build-mac".result == "skipped" and .slice.result == "skipped" and ."slice-verdict".result == "skipped"' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
           else
-            echo "$RESULTS" | jq -e 'length == 6 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
+            echo "$RESULTS" | jq -e 'length == 7 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
           fi

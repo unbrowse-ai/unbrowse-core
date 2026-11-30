@@ -250,8 +250,9 @@ class OnePlaceJobTest(unittest.TestCase):
         gate = WORKFLOW.with_name("gate-bank.yml").read_text().split("\n  place:\n", 1)[1].split("\n  build-linux:\n", 1)[0]
         self.assertIn("PLACED: ${{ inputs.runs_on }}", gate)
         self.assertIn('echo "bank=$PLACED" >> "$GITHUB_OUTPUT"', gate)
+        self.assertIn("python3 -I .github/scripts/place_jobs.py bank=mac-only\n", gate)
         self.assertIn("python3 -I .github/scripts/place_jobs.py bank=mac\n", gate)
-        self.assertIn('print("bank=" + json.dumps("boat"))', gate)
+        self.assertIn('"runs_on": "boat"', gate)
 
     def test_only_the_nightly_run_uses_the_mac(self):
         # A push has 15 minutes; the Mac took 9 min 36 s to download the build on dispatch 44948600956.

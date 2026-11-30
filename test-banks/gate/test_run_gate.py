@@ -993,6 +993,47 @@ class Phases(unittest.TestCase):
         warm = {"phase": "warm", "outcome": "right", "trace": [call("unbrowse_do", json.dumps(goal))]}
         self.assertEqual(run_gate.twin_outcome(warm, cold), "honest_fail")
 
+    def test_cold_browse_close_timeout_recovers_saved_route_from_unbrowse_search_for_same_site(self):
+        cold_trace = [
+            dict(call("unbrowse_browse", '{"site":"carousell.sg","output":"✓ open"}'),
+                 input={"site": "www.carousell.sg", "do": ["open", "https://www.carousell.sg/search/nintendo%20switch"]}),
+            dict(call("unbrowse_browse", 'MCP tool "unbrowse_browse" on server "unbrowse" failed: Request timed out'),
+                 is_error=True, input={"site": "www.carousell.sg", "do": ["close"]}),
+            dict(call("unbrowse_browse", '{"site":"carousell.sg","output":"✓ Browser closed"}'),
+                 input={"site": "www.carousell.sg", "do": ["close"]}),
+            call("unbrowse_search", json.dumps({"routes": [
+                {"id": "3d96b6c9d992103f", "site": "www.carousell.sg", "yours": True},
+                {"id": "other-site-route", "site": "www.lazada.sg", "yours": True},
+                {"id": "remote-route", "site": "www.carousell.sg", "yours": False},
+            ]})),
+        ]
+        cold = {"outcome": "right", "chrome_launches": 1, "trace": cold_trace}
+        self.assertEqual(run_gate.saved_routes(cold), ["3d96b6c9d992103f"])
+        warm = {"phase": "warm", "outcome": "right", "trace": [
+            call("unbrowse_do", '{"how":"called","route":{"id":"3d96b6c9d992103f"},"result":{"ok":true,"browser":false}}'),
+        ]}
+        self.assertEqual(run_gate.twin_outcome(warm, cold), "right")
+        other_warm = {"phase": "warm", "outcome": "right", "trace": [
+            call("unbrowse_do", '{"how":"called","route":{"id":"other-site-route"},"result":{"ok":true,"browser":false}}'),
+        ]}
+        self.assertEqual(run_gate.twin_outcome(other_warm, cold), "honest_fail")
+
+    def test_hybrid_slice_partitions_all_20_tasks_across_residential_and_four_datacenter_shards(self):
+        from types import SimpleNamespace
+        slice_path = os.path.join(os.path.dirname(run_gate.__file__), "slice.json")
+        bank_path = os.path.join(os.path.dirname(run_gate.__file__), "bank.json")
+        all_ids = [t["id"] for t in run_gate.bank_tasks(SimpleNamespace(bank=bank_path, slice=slice_path, shard="0/1"))]
+        res_ids = [t["id"] for t in run_gate.bank_tasks(SimpleNamespace(bank=bank_path, slice=slice_path, shard="0/1", residential_only=True))]
+        dc_ids = []
+        for i in range(4):
+            dc_ids.extend(t["id"] for t in run_gate.bank_tasks(
+                SimpleNamespace(bank=bank_path, slice=slice_path, shard=f"{i}/4", exclude_residential=True)))
+        self.assertEqual(len(res_ids), 6)
+        self.assertEqual(len(dc_ids), 14)
+        self.assertEqual(len(res_ids) + len(dc_ids), len(all_ids))
+        self.assertEqual(set(res_ids) | set(dc_ids), set(all_ids))
+        self.assertEqual(set(res_ids) & set(dc_ids), set())
+
     def test_collect_reads_each_cold_asks_chrome_launch_count(self):
         from tempfile import TemporaryDirectory
         from pathlib import Path

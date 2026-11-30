@@ -22,6 +22,11 @@
   "phases:expandtesting-notes#authed",
   "phases:parabank#authed"
  ],
+ "residential": [
+  "criteria:carousell.sg",
+  "criteria:ticketmaster.com",
+  "phases:parabank#authed"
+ ],
  "reference": {
   "build": "staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet); the phase tasks: staging 804627cd (25 Nov 2026, debug), driven by hand one site at a time, the data read: booking.com cold learned with the browser (Tokyo hotels with yen prices), its warm twin called the same route with no browser (Osaka hotels with prices); Lazada's warm twin met its punish page (set aside); IMDb and Hacker News: PR #927 f73e0194b, QA runs 45459644193 and 45459913864, right in both. The Expand Testing Notes authenticated case was right in PR gate run 45741959787. Ticketmaster cold and warm both passed together in PR gate run 45765337915 on 26 Nov 2026. The warm twin also returned the site's ordered events from the cold route by ID with browser false on the 885eb4fce PR build driven through MCP. Carousell's warm iPad mini search returned the site's listings, prices and links from the cold Nintendo Switch route with browser false on the 779f60e5d build from PR agent checks 45748554390, driven through MCP on 26 Nov 2026. Automation Exercise signup visibly showed the fresh test username in the header on the same build driven through MCP on 26 Nov 2026. ParaBank confirmed creation, signed in under the newly registered synthetic name, and showed an account number and balance in Accounts Overview on the same build driven through MCP on 26 Nov 2026. The Carousell no-results case on the same hosted build returned the requested query, empty listing arrays, zero results, pending false and no error through the same cold route, using a browserless MCP replay with those fields requested explicitly. The explicit Marketplace URLs were then verified on 792cf17e7 on 26 Nov 2026. Nintendo Switch, iPad mini and the zero-results query used route 3d96b6c9d992103f, one Chrome launch total and browser false on both warm calls.",
   "verdicts": {

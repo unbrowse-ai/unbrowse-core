@@ -50,7 +50,8 @@ def may_run_on_the_mac(text):
         # A matrix of shards reads `outputs[format('qa{0}', matrix.shard)]`: any qa<n> placed on the Mac (UNB-235).
         shard = re.search(r"needs\.place\.outputs\[format\('(\w+)\{0\}'", j["runs_on"])
         if "MAC_RUNNER" in j["runs_on"] or (out and out.group(1) in placed) or (
-                shard and any(re.fullmatch(re.escape(shard.group(1)) + r"\d+", name) for name in placed)):
+                shard and any(re.fullmatch(re.escape(shard.group(1)) + r"\d+", name) for name in placed)) or (
+                "matrix.shard.runs_on" in j["runs_on"] and placed):
             found.add(job)
     return found
 
