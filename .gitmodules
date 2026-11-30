@@ -1,0 +1,3 @@
+[submodule "unbrowse-tab"]
+	path = unbrowse-tab
+	url = https://github.com/unbrowse-ai/unbrowse-tab.git
