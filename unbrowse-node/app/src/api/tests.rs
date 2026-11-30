@@ -4711,9 +4711,14 @@ fn an_ask_id_collects_its_kept_answer() {
     let (unknown, _) = do_over_mcp(&rt, &node, &headers, 5, json!({ "ask": "ask_0000000000000000" }));
     assert_eq!((unknown["outcome"].as_str(), unknown["outcome_from"].as_str()), (Some("bad_request"), Some("ask")), "{unknown}");
     assert!(unknown["error"].as_str().unwrap().contains("5 minutes"), "{unknown}");
-    super::asks::forget_kept(std::time::Instant::now() + super::asks::KEPT);
-    let (gone, _) = do_over_mcp(&rt, &node, &headers, 6, json!({ "ask": id }));
+    let (fresh, _) = do_over_mcp(&rt, &node, &headers, 6, json!({ "goal": "count the items", "url": page, "wait_ms": 3000 }));
+    assert_eq!(fresh["outcome"], "answered", "{fresh}");
+    let fresh_id = fresh["ask"].as_str().expect("the fresh ask");
+    super::asks::tests::age_kept_answer(&id);
+    let (gone, _) = do_over_mcp(&rt, &node, &headers, 7, json!({ "ask": id }));
     assert_eq!(gone["outcome"], "bad_request", "let go after KEPT: {gone}");
+    let (kept, _) = do_over_mcp(&rt, &node, &headers, 8, json!({ "ask": fresh_id }));
+    assert_eq!(kept["result"], fresh["result"], "a fresh answer stays collectible: {kept}");
     assert_eq!(super::asks::KEPT, std::time::Duration::from_secs(300));
     let _ = std::fs::remove_dir_all(&home);
 }
