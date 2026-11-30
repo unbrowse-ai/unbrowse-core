@@ -286,6 +286,7 @@ jobs:
       - name: Start the node
         env:
           AGENT_BROWSER_FILE_ROOT: ${{ github.workspace }}/qa-shots
+          UNBROWSE_PROXY: ${{ secrets.UNBROWSE_PROXY }}
         run: mkdir -p qa-shots && sh .github/qa/start-node.sh unbrowse-node/target/debug/unbrowse-node "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unbrowse"
       # The owner's surfaces for the agent: the terminal and the window (qa_tools.py), copied to the temp folder first,
       # where the agent can't Write, so nothing the agent writes in the work tree is ever run (as in qa.yml).
@@ -311,6 +312,8 @@ jobs:
         id: choice-setup
         if: matrix.choice
         continue-on-error: true
+        env:
+          UNBROWSE_PROXY: ${{ secrets.UNBROWSE_PROXY }}
         run: |
           scratch="$RUNNER_TEMP/tc"
           PORT=17820 sh test-banks/popular-sites/scratch-node.sh "$scratch"
@@ -596,6 +599,7 @@ jobs:
       - name: Start the scratch nodes and write the clients' runs
         env:
           SCOPE: slice
+          UNBROWSE_PROXY: ${{ secrets.UNBROWSE_PROXY }}
         run: sh test-banks/gate/start-rounds.sh "$GATE/runs" n 17810
       - name: The clients, cold
         env:

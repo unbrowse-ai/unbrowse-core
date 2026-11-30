@@ -1,0 +1,21 @@
+{
+  "claim": "CI bench and QA workflows forward optional secrets.UNBROWSE_PROXY through scratch-node.sh and start-node.sh without hardcoding proxy credentials and while passing workflow security checks.",
+  "test": [
+    "sh",
+    "-c",
+    "python3 .github/scripts/test/test_ci_proxy_wiring.py && python3 .github/scripts/test/test_workflow_security.py"
+  ],
+  "inputs": [
+    "test-banks/popular-sites/scratch-node.sh",
+    ".github/workflows/gate-bank.yml",
+    ".github/workflows/qa.yml",
+    ".github/workflows/gate-1k.yml",
+    ".github/workflows/pr-agent-checks.yml",
+    ".github/scripts/test/test_ci_proxy_wiring.py"
+  ],
+  "qualified": {
+    "at": "2026-11-30T17:08:57.899073+00:00",
+    "by": "pre-work",
+    "exit": 127
+  }
+}

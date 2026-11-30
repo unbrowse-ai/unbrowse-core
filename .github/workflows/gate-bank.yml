@@ -77,6 +77,8 @@ on:
         required: false
       RUNNER_READ_TOKEN:
         required: false
+      UNBROWSE_PROXY:
+        required: false
   schedule:
     - cron: '47 18 * * *'
   workflow_dispatch:
@@ -353,6 +355,8 @@ jobs:
         run: sh .github/qa/stop-left-nodes.sh
       # 17810 is where the search starts. A node already answering there is left alone. 7788 is never used.
       - name: Start the scratch nodes and write the clients' runs
+        env:
+          UNBROWSE_PROXY: ${{ secrets.UNBROWSE_PROXY }}
         run: sh test-banks/gate/start-rounds.sh "$GATE/runs" n 17810
 
       # The credential is here and in the judges' step alone. Each run is the locked CLI on its argument file, three at
@@ -504,6 +508,8 @@ jobs:
       # 18810 is where the search starts. A node already answering there is left alone. 7788 is never used.
       - name: Start the scratch nodes again and write the clients' runs
         if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
+        env:
+          UNBROWSE_PROXY: ${{ secrets.UNBROWSE_PROXY }}
         run: sh test-banks/gate/start-rounds.sh "$GATE/again" a 18810 --again "$GATE/again.ids"
 
       - name: The clients, cold, again
