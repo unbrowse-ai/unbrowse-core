@@ -54,26 +54,26 @@ Cargo features, all off by default (`unbrowse-node/app/Cargo.toml`):
 `unbrowse-ai/unbrowse` for published artifacts. Core's repository variables apply to its own build runs.
 
 ```yaml
-UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-testnet' }}
+UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-mainnet' }}
 UNBROWSE_SITE: ${{ vars.UNBROWSE_SITE }}
 UNBROWSE_SHARE_DEFAULT: ${{ vars.UNBROWSE_SHARE_DEFAULT }}
 ```
 
 and reads one more, `MACOS_NOTARIZED` (`true` changes the release notes' Mac text).
 
-| Variable | Core setting on 30 October 2026 | Public release setting |
+| Variable | Core setting on 30 November 2026 | Public release setting |
 |---|---|---|
 | `UNBROWSE_SITE` | the landing Worker's `workers.dev` address | the landing site, until it serves at unbrowse.ai (§5) |
-| `UNBROWSE_DEFAULT_CHAIN` | unset: releases now start on `arc-testnet`, the workflow's fallback | unset or `arc-testnet` for the testnet launch, `arc-mainnet` for mainnet |
+| `UNBROWSE_DEFAULT_CHAIN` | `arc-mainnet` (and `release.yml`'s fallback is `arc-mainnet`) | `arc-mainnet` for mainnet, `arc-testnet` for a testnet release |
 | `UNBROWSE_SHARE_DEFAULT` | unset, so `used` | `used` unless decided otherwise |
 
 ```sh
-gh variable set UNBROWSE_DEFAULT_CHAIN --repo unbrowse-ai/unbrowse --body arc-testnet
+gh variable set UNBROWSE_DEFAULT_CHAIN --repo unbrowse-ai/unbrowse --body arc-mainnet
 gh variable set UNBROWSE_SITE --repo unbrowse-ai/unbrowse --body "https://unbrowse-landing.<account>.workers.dev"
 gh variable list --repo unbrowse-ai/unbrowse
 ```
 
-The example selects testnet. For a mainnet release, set `UNBROWSE_DEFAULT_CHAIN` to `arc-mainnet` and confirm
+The example selects mainnet. For a testnet release, set `UNBROWSE_DEFAULT_CHAIN` to `arc-testnet`; always confirm
 the public repository's site and signing environment before tagging.
 
 `UNBROWSE_SITE` matters while unbrowse.ai is still the centralised app: a node built without it tries
@@ -746,15 +746,14 @@ Leave the centralised app's own routes on the zone alone.
 
 ## 6. CI
 
-Every workflow is in [`.github/workflows/`](../.github/workflows). Linux x64 jobs run on Sengi; macOS, Windows and
-Linux arm64 jobs on GitHub's own machines (`macos-15`, `windows-2025`, `ubuntu-22.04-arm`), and npm publishing on
-GitHub's `ubuntu-24.04`. The agent jobs (a model, a simulated user or the task bank: Claude QA, the MCP check, skill
-triggers, the gate bank and its slice, Bank, Code review, PR Steward, SDK polish) may run on Lewis's own runners instead: see
-**Agent jobs on Lewis's runners** below.
+Every workflow is in [`.github/workflows/`](../.github/workflows). Core's `ci.yml` runs on Gitea. The Steam Machine
+serves its Linux labels and Lewis's Mac serves `macos-15`. GitHub workflows use Sengi for Linux x64 and GitHub's own
+runners for macOS, Windows, Linux arm64 and npm publishing. See **Agent jobs on Lewis's runners** for placement of
+Claude QA, MCP checks, skill triggers, the task bank and its slice, code review, PR Steward and SDK polish.
 
 | Workflow | Trigger | Jobs and runners |
 |---|---|---|
-| `ci.yml` (CI) | push to `main`, `staging` or `release/**`, pull requests, by hand | the small jobs (`scope`, `papers`, `sdk-python` 3.9 and 3.13, the route-coin spec) on `sengi-basic-2-ubuntu-2404`; `sdk-typescript` and `short` on `sengi-premium-2-ubuntu-2404`; `engine` on `sengi-premium-4-ubuntu-2404`; `settlement` on `sengi-premium-8-ubuntu-2404`; `node`, `lint` and `window` on `macos-15`; `elsewhere` on `sengi-premium-4-ubuntu-2404` and `windows-2025` |
+| `ci.yml` (CI) | push to `main`, `staging` or `release/**`, pull requests, by hand | `scope`, `scripts`, `sdk-python` (3.9 and 3.13) and the conditional `lint-fix` job use `sengi-basic-2-ubuntu-2404`. `sdk-typescript` and `short` use `sengi-premium-2-ubuntu-2404`. `engine` and the Linux build use `sengi-premium-4-ubuntu-2404`. `node`, `lint` and `window` use `macos-15`. |
 | `release.yml` (Release) | CI passing on a push to `staging` or `release/**`, a pushed `vX.Y.Z` tag, by hand | §2 |
 | `main-source-guard.yml` | pull requests into `main` or `release/**` | fails one into `main` from anything but `release/*`, and one into a release branch not titled `fix:` |
 | `coverage.yml` (Coverage) | pull requests into `staging`, `release/**` or `main`; pushes to `staging` and `release/**`; by hand | line coverage per part: `rust-node` on `sengi-premium-8-ubuntu-2404`, `rust-browser` on `sengi-premium-4-ubuntu-2404`, the SDKs and the contracts (reported apart) on `sengi-premium-2-ubuntu-2404` and `sengi-basic-2-ubuntu-2404`; posts one comment on a pull request and never blocks it; keeps `coverage-summary-<tree>` for the promotion gate |
@@ -966,7 +965,7 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 3. Put the printed file in `unbrowse-node/app/networks/arc-testnet.json`; commit through a pull request.
 4. Landing: `npm run deploy`; nothing on it names the deployment.
 5. In `unbrowse-ai/unbrowse`, verify that `UNBROWSE_SITE` names the landing URL and `UNBROWSE_DEFAULT_CHAIN`
-   is unset or `arc-testnet` for this testnet release (§1).
+   is explicitly set to `arc-testnet` for this testnet release (leaving it unset now builds `arc-mainnet`, §1).
 6. Release (§2). Check npm took it (§10).
 7. On a fresh machine: install, learn and call a route with no account, then `unbrowse-node sign-in`, send the node
    the few cents `unbrowse-node wallet` asks for, and see the identity register and a route list.
