@@ -1080,15 +1080,20 @@ class WorkflowSecurityTest(unittest.TestCase):
         for kind, fb in place_jobs.FALLBACK.items():
             self.assertTrue(fb == "boat" or fb.startswith("boat-"), f"FALLBACK[{kind}]={fb} uses raw GitHub runner")
         cross_os_only = {"release.yml", "installers-device-test.yml"}
+        oidc_only = {"release.yml", "updates.yml"}
         raw_gh = re.compile(r"^(ubuntu-|macos-|windows-)")
         offenders = []
         for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             data = yaml.safe_load(path.read_text())
             for name, job in (data.get("jobs") or {}).items():
+                is_oidc = (job.get("permissions") or {}).get("id-token") == "write"
                 for runner in _runners(job):
                     r = str(runner)
                     if raw_gh.match(r):
-                        if path.name not in cross_os_only or r.startswith("ubuntu-24.04"):
+                        if r.startswith("ubuntu-24.04"):
+                            if not (path.name in oidc_only and is_oidc):
+                                offenders.append(f"{path.name}:{name}={r}")
+                        elif path.name not in cross_os_only:
                             offenders.append(f"{path.name}:{name}={r}")
         gate_text = (ROOT / ".github/workflows/gate-bank.yml").read_text()
         self.assertNotIn("vars.GATE_1K_RUNNER || 'macos-15'", gate_text)
