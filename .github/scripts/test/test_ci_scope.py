@@ -80,9 +80,11 @@ class ScopeTest(unittest.TestCase):
     def test_every_long_job_in_ci_yml_is_gated_with_a_fallback(self):
         jobs = yaml.safe_load(CI.read_text())["jobs"]
         outputs = jobs["scope"]["outputs"]
-        self.assertEqual(set(outputs), set(module.JOBS) | {f"{job}-key" for job in module.READS})
+        # The contracts' tests and the spec left pull-request CI (Lewis, 30 Nov 2026): ci-scope.py still answers for
+        # them, for coverage.yml, and ci.yml reads the rest.
+        self.assertEqual(set(outputs), set(module.JOBS) - {"settlement", "spec"})
         gated = {name: job for name, job in jobs.items() if "needs.scope" in str(job.get("if", ""))}
-        self.assertEqual(set(gated), {"settlement", "coins-spec", "engine", "node", "lint", "elsewhere", "window"})
+        self.assertEqual(set(gated), {"engine", "node", "lint", "elsewhere", "window"})
         # The node's lint runs exactly when its tests do (UNB-235: beside them, not before them).
         self.assertEqual(gated["lint"]["if"], gated["node"]["if"])
         for name, job in gated.items():
@@ -90,8 +92,6 @@ class ScopeTest(unittest.TestCase):
             # A scope job that failed runs the long job rather than leaving it out.
             self.assertIn("needs.scope.result != 'success'", job["if"], name)
             self.assertIn("!cancelled()", job["if"], name)
-        self.assertIn("needs.scope.outputs.spec == 'true'", jobs["coins-spec"]["if"])
-        self.assertIn("needs.scope.outputs.settlement == 'true'", jobs["settlement"]["if"])
 
     def test_every_part_of_coverage_yml_is_gated_with_a_fallback(self):
         jobs = yaml.safe_load(COVERAGE.read_text())["jobs"]
@@ -199,22 +199,11 @@ class PassedTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 module.key("spec", tmp)
 
-    def test_ci_yml_records_a_pass_only_after_the_job_passed_and_reads_none_on_a_manual_run(self):
+    def test_ci_yml_reads_and_records_no_pass_now_the_jobs_that_kept_them_left(self):
         jobs = yaml.safe_load(CI.read_text())["jobs"]
-        restores = [s for s in jobs["scope"]["steps"] if "actions/cache/restore@" in str(s.get("uses", ""))]
-        self.assertEqual({s["with"]["key"] for s in restores},
-                         {"passed-settlement-${{ steps.keys.outputs.settlement-key }}", "passed-spec-${{ steps.keys.outputs.spec-key }}"})
-        for step in restores:
-            self.assertIn("github.event_name != 'workflow_dispatch'", step["if"])
-        # The save is the job's last step, so GitHub skips it when any step before it failed; no `always()` on it.
-        for name, key in (("settlement", "settlement"), ("coins-spec-all", "spec")):
-            last = jobs[name]["steps"][-1]
-            self.assertIn("actions/cache/save@", last["uses"], name)
-            self.assertEqual(last["with"], {"path": f"passed/{key}", "key": f"passed-{key}-${{{{ needs.scope.outputs.{key}-key }}}}"}, name)
-            self.assertNotIn("always()", str(last.get("if", "")), name)
-            self.assertNotIn("failure()", str(last.get("if", "")), name)
-        self.assertIn("needs.coins-spec.result == 'success'", jobs["coins-spec-all"]["steps"][-1]["if"])
-
+        caches = [s for job in jobs.values() for s in job.get("steps", []) if "passed/" in str(s.get("with", {}).get("path", ""))]
+        self.assertEqual(caches, [])
+        self.assertNotIn("--passed", "\n".join(str(s.get("run", "")) for s in jobs["scope"]["steps"]))
 
 class QaScopeTest(unittest.TestCase):
     def test_non_runtime_folders_only_skip_pr_qa(self):
