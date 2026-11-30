@@ -61,7 +61,7 @@ Windows keeps the commands in the installer's own folder: nothing adds it to the
 | Need | Why | Without it |
 |---|---|---|
 | A Chromium browser, and the browser program | only to learn a page or browse one: the node walks and browses in a Chromium (`app/src/browsers.rs`): the one chosen in Settings, else the Chrome for Testing it downloaded, else Chrome, else any other Chromium browser installed | search, calls and the owner's commands work; a goal that needs the browser fetches it first (`fetch_browser`) or answers `browser_missing` ([the-browser.md](../guides/the-browser.md)) |
-| Foundry's Anvil at `~/.foundry/bin/anvil` | only for test mode: the local devnet, which a build from source runs on by default, is an Anvil the node starts (`chain.rs` `start_devnet`) | the node says "Anvil isn't installed (~/.foundry/bin/anvil); run foundryup"; a release runs on Arc mainnet and doesn't need it |
+| Foundry's Anvil at `~/.foundry/bin/anvil` | only for test mode: the local devnet, which a build from source runs on by default, is an Anvil the node starts (`chain.rs` `start_devnet`) | the node says "Anvil isn't installed (~/.foundry/bin/anvil); run foundryup"; a release runs on Arc testnet and doesn't need it |
 | GTK 4, or 3 | the window, on Linux | the node runs; only the window doesn't open ([TROUBLESHOOTING.md](../TROUBLESHOOTING.md#the-window-doesnt-open-linux)) |
 
 A browser counts as Chromium by what the program is, never by a list of names: it opens web links and carries
