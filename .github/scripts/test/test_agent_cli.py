@@ -363,7 +363,8 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             cfg = json.loads((d / "config.json").read_text())
             self.assertEqual(cfg["mcp"], {"servers": {"unbrowse": {"type": "local", "command": ["/x/unb", "mcp"],
-                                                                   "environment": {"K": "V"}, "enabled": True}}})
+                                                                   "environment": {"K": "V"}, "enabled": True,
+                                                                   "timeout": 30000}}})
 
     def test_the_stream_carries_the_tool_events_and_the_init_the_readers_need(self):
         """run_gate.py, tool_choice.py and skill_trigger.py read Claude-shaped events: assistant tool_use, user
