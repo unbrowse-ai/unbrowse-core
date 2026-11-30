@@ -70,7 +70,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$HEAD_SHA" --event push --wait 10800
       # The cleaning phase on what this would ship (UNB-307): public's own head commit, or in core the public tree of
-      # this merge. Its record is read by the gate below; a refusal is the gate's to report.
+      # this merge. A refusal stops the job. The gate below checks the successful clean record.
       - name: The tree is clean for public
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -81,7 +81,7 @@ jobs:
           else
             rev=HEAD && of=--public-of
           fi
-          python3 -I .github/scripts/public_clean.py commit "$rev" $of --record "$RUNNER_TEMP/promotion/clean.txt" || true
+          python3 -I .github/scripts/public_clean.py commit "$rev" $of --record "$RUNNER_TEMP/promotion/clean.txt"
       # The tree of the release branch, which is what the squash-merge into main ships and the tag releases.
       # The public tag's gate reads the core benchmark. This PR check remains credential-free.
       - env:
@@ -93,5 +93,7 @@ jobs:
           stage=""
           [ "$GITHUB_REPOSITORY" = unbrowse-ai/unbrowse ] && stage=--pre-tag
           sh .github/scripts/promotion-gate.sh "$tree" "$RUNNER_TEMP/promotion" ${stage:+"$stage"} || status=$?
-          cat "$RUNNER_TEMP/promotion/verdict.md" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$RUNNER_TEMP/promotion/verdict.md" ]; then
+            cat "$RUNNER_TEMP/promotion/verdict.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
           exit "$status"

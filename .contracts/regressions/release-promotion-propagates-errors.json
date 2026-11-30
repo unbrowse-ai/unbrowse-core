@@ -1,0 +1,25 @@
+{
+  "claim": "An artifact lookup error or a failed public cleaner stops promotion and returns a nonzero status",
+  "test": [
+    "uv",
+    "run",
+    "--no-project",
+    "--with",
+    "pyyaml",
+    "python3",
+    "-I",
+    ".github/scripts/test/test_cut_rc.py",
+    "ThePromotionGateFindsCoresVerdict.test_an_artifact_api_failure_stops_promotion",
+    "ThePromotionGateFindsCoresVerdict.test_the_release_pr_stops_when_the_cleaner_fails"
+  ],
+  "inputs": [
+    ".github/scripts/promotion-gate.sh",
+    ".github/workflows/promotion-gate.yml",
+    ".github/scripts/test/test_cut_rc.py"
+  ],
+  "qualified": {
+    "at": "2026-11-30T08:01:23.203965+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
