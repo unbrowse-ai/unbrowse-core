@@ -31,6 +31,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -255,6 +256,65 @@ def draw_card(card, title, said, answer):
     return card.as_uri()
 
 
+CHROME_HEADLESS_FLAGS = (
+    "--headless=new",
+    "--disable-gpu",
+    "--hide-scrollbars",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-component-update",
+    "--disable-extensions",
+    "--metrics-recording-only",
+    "--use-mock-keychain",
+)
+
+
+def _stop_process_group(proc):
+    if proc.poll() is not None:
+        return
+    for sig, wait_s in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 2.0)):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            try:
+                proc.send_signal(sig)
+            except OSError:
+                return
+        try:
+            proc.wait(timeout=wait_s)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _run_chrome_screenshot(command, screenshot, timeout=60):
+    """Run headless Chrome and stop it promptly once a complete PNG lands (Chrome on macOS can hang on exit)."""
+    proc = subprocess.Popen(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return
+            if is_png(screenshot, complete=True):
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    _stop_process_group(proc)
+                return
+            time.sleep(0.1)
+        _stop_process_group(proc)
+        raise subprocess.TimeoutExpired(command, timeout)
+    finally:
+        _stop_process_group(proc)
+
+
 def chrome_shot(chrome, url, target, profile):
     """A picture of `url` in Chrome for Testing, headless, on a profile of its own (nothing signed in)."""
     if not (chrome and url):
@@ -267,13 +327,13 @@ def chrome_shot(chrome, url, target, profile):
     with tempfile.TemporaryDirectory(dir=target.parent) as folder:
         for attempt in range(2):
             screenshot = Path(folder) / f"{attempt}.png"
+            command = [
+                chrome, *CHROME_HEADLESS_FLAGS, "--window-size=1280,900",
+                *unsandboxed, f"--user-data-dir={profile}", f"--screenshot={screenshot}", url,
+            ]
             try:
-                subprocess.run(
-                    [chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--window-size=1280,900",
-                     *unsandboxed, f"--user-data-dir={profile}", f"--screenshot={screenshot}", url],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90, check=False,
-                )  # fmt: skip
-            except subprocess.TimeoutExpired:
+                _run_chrome_screenshot(command, screenshot, timeout=60)
+            except (subprocess.TimeoutExpired, OSError):
                 # Chrome can finish writing the screenshot before it gets stuck exiting.
                 pass
             if is_png(screenshot, complete=True):
