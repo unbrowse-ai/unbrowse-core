@@ -158,6 +158,21 @@ class ObservedLinks(Fixture):
         row = self.resolve({"text": self.label, "id": "A/B"}, [{"text": self.label, "url": href}])
         self.assertEqual(row["answer"]["items"], ["DECLAN J DONOVAN at Valley Bar — " + href])
 
+    def test_same_resource_path_with_different_tracking_queries_resolves_without_disambiguation(self):
+        # Run 46473326070 (phases:booking.com#warm): follow-up call returned the same hotel page with a new srpvid.
+        a = "https://www.booking.com/hotel/jp/candeo-osaka-the-tower.html?srpvid=aaa111&ucfs=1"
+        b = "https://www.booking.com/hotel/jp/candeo-osaka-the-tower.html?srpvid=bbb222&ucfs=1"
+        row = self.resolve({"text": self.label}, [{"text": self.label, "url": a}, {"text": self.label, "url": b}])
+        self.assertEqual(row["outcome"], "right")
+        self.assertEqual(row["answer"]["items"], ["DECLAN J DONOVAN at Valley Bar — " + a])
+
+    def test_same_path_with_different_identity_query_params_still_requires_disambiguation(self):
+        q1 = "https://other.example/hotel/view.html?id=101"
+        q2 = "https://other.example/hotel/view.html?id=202"
+        row = self.resolve({"text": self.label}, [{"text": self.label, "url": q1}, {"text": self.label, "url": q2}])
+        self.assertNotEqual(row["outcome"], "right")
+        self.assertIn("link", row.get("fail_reason", ""))
+
 
 class Runner(Fixture):
     def test_an_answer_the_judge_finds_meets_its_check_is_right(self):

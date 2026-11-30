@@ -717,6 +717,34 @@ def url_contains_id(url, identifier):
             or any(value == identifier for _, value in parse_qsl(parts.query)))
 
 
+_IDENTITY_QUERY_KEYS = frozenset({"id", "item", "item_id", "product", "product_id", "event", "event_id", "listing", "listing_id", "sku", "pid", "hotel_id", "property_id"})
+
+
+def _same_canonical_resource(urls):
+    """True when multiple observed hrefs for the same anchor label point to the exact same specific resource path
+    (e.g. a hotel page re-fetched across two calls with different per-request tracking params like `srpvid`), with no
+    conflicting identity query param."""
+    if len(urls) < 2:
+        return False
+    parsed = []
+    for url in urls:
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return False
+        segments = [seg for seg in parts.path.split("/") if seg]
+        if len(segments) < 2 and not parts.path.lower().endswith(".html"):
+            return False
+        parsed.append(parts)
+    first = parsed[0]
+    base = (first.scheme.lower(), first.netloc.lower(), first.path)
+    if any((p.scheme.lower(), p.netloc.lower(), p.path) != base for p in parsed[1:]):
+        return False
+    id_vals = lambda p: tuple(sorted((k.lower(), v) for k, v in parse_qsl(p.query) if k.lower() in _IDENTITY_QUERY_KEYS))
+    first_ids = id_vals(first)
+    return all(id_vals(p) == first_ids for p in parsed[1:])
+
+
 def resolve_item_links(answer, anchors):
     """Materialize link references atomically. Leave the model's raw answer available in final_text."""
     if not isinstance(answer, dict) or answer.get("status") != "answered" or not isinstance(answer.get("items"), list):
@@ -735,9 +763,12 @@ def resolve_item_links(answer, anchors):
         if "id" in ref:
             identifier = ref["id"]
             urls = {url for url in urls if isinstance(identifier, str) and identifier and url_contains_id(url, identifier)}
-        if len(urls) != 1:
+        if len(urls) == 1:
+            url = next(iter(urls))
+        elif _same_canonical_resource(urls):
+            url = sorted(urls)[0]
+        else:
             return {"link_error": f"link reference on item {index} matched {len(urls)} observed URLs"}
-        url = next(iter(urls))
         items.append(f"{description} — {url}")
         evidence.append({"item": index, "text": label, "url": url})
     if evidence:

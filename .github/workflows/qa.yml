@@ -450,6 +450,7 @@ jobs:
       - name: Start the node
         env:
           AGENT_BROWSER_FILE_ROOT: ${{ github.workspace }}/qa-shots
+          UNBROWSE_PROXY: ${{ secrets.UNBROWSE_PROXY }}
         run: mkdir -p qa-shots && sh .github/qa/start-node.sh unbrowse-node/target/debug/unbrowse-node "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unbrowse"
 
       # The owner's surfaces for the agent: the terminal and the window (qa_tools.py). What they run is copied to the
@@ -483,6 +484,8 @@ jobs:
         id: choice-setup
         if: matrix.choice
         continue-on-error: true
+        env:
+          UNBROWSE_PROXY: ${{ secrets.UNBROWSE_PROXY }}
         run: |
           scratch="$RUNNER_TEMP/tc"
           PORT=17820 sh test-banks/popular-sites/scratch-node.sh "$scratch"
@@ -799,6 +802,7 @@ jobs:
       OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
       OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
       RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
+      UNBROWSE_PROXY: ${{ secrets.UNBROWSE_PROXY }}
 
   # The run's summary, from a job that holds no secret and only reads: a fresh checkout of the pushed commit's scripts
   # reads what the agent left (its report, verdict, screenshots and cost) as data, pictures every check (the agent's own
