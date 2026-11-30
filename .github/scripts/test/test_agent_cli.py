@@ -570,6 +570,20 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
             self.assertEqual(disabled.read_text(), "0")
 
+    def test_gate_cli_does_not_run_in_the_checkout(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d).resolve()
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            (d / "AGENTS.md").write_text("Use an unrelated project skill.\n")
+            env = self.env(d, AGENT_EMPTY_WORKSPACE="1")
+            got = run(env, ["-p", "x", "--output-format", "json", "--strict-mcp-config"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            child = pathlib.Path((d / "cwd.txt").read_text().strip()).resolve()
+            self.assertNotEqual(child, d, "the gate must keep project instructions out of the agent's cwd")
+            self.assertFalse(child.exists(), "the isolated workspace is removed when the agent exits")
+            workflow = (SCRIPT.parents[1] / "workflows" / "gate-bank.yml").read_text()
+            self.assertIn('AGENT_EMPTY_WORKSPACE: "1"', workflow)
+
     def test_runs_side_by_side_on_a_cold_store_all_start(self):
         """opencode 2.4.1 sets up its data store on its first start; a second start on the same cold store meanwhile
         dies with "Standalone server exited before reporting readiness" (measured: four at once on a fresh home, three
