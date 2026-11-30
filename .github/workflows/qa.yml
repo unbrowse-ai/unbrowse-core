@@ -166,7 +166,7 @@ jobs:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'push' || needs.passed.outputs.hit != 'true')
     # A plain build, no agent: on a hosted Mac (#787), so the one Mac slot stays for an agent job. Lewis's Mac and
     # GitHub's macos-15 are both Apple-silicon macOS, so the archive runs on whichever the place job picks.
-    runs-on: macos-15
+    runs-on: boat-large
     timeout-minutes: 45
     permissions:
       contents: read

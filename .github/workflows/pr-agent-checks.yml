@@ -139,7 +139,7 @@ jobs:
     name: Build the node once
     needs: scope
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
-    runs-on: macos-15
+    runs-on: boat-large
     timeout-minutes: 45
     permissions:
       contents: read
