@@ -69,7 +69,7 @@ test "a newcomer's sidebar lists the basic screens, and the advanced ones come w
     defer t.deinit();
     a.go(.access);
     t.settle(1);
-    for ([_][]const u8{ "Agents", "Money", "Vault", "Settings" }) |shown| try std.testing.expect(t.hasText(shown));
+    for ([_][]const u8{ "Agents", "Money", "Logins & Cards", "Settings" }) |shown| try std.testing.expect(t.hasText(shown));
     for ([_][]const u8{ "Node", "Live", "My routes", "Activity", "Leaderboard", "Browser" }) |hidden| try std.testing.expect(!t.hasText(hidden));
     snap(&t, "test-sidebar-basic");
     // A screen's shortcut still opens it, and it is listed while it shows.
@@ -81,7 +81,7 @@ test "a newcomer's sidebar lists the basic screens, and the advanced ones come w
     try std.testing.expect(std.mem.containsAtLeast(u8, a.store.lastLog(), 1, "\"advanced\":true"));
     a.go(.settings);
     t.settle(1);
-    try std.testing.expect(t.hasText("Show advanced screens"));
+    try std.testing.expect(t.hasText("Advanced mode"));
     a.store.put(.settings, canned[1][1]);
     t.settle(1);
     for ([_][]const u8{ "Node", "Live", "My routes", "Activity", "Leaderboard" }) |shown| try std.testing.expect(t.hasText(shown));
@@ -1214,7 +1214,7 @@ test "Browser with no browser open says how one opens" {
     try t.clickText("Browser");
     t.settle(1);
     try std.testing.expect(a.screen == .hands);
-    try std.testing.expect(t.containsText("A site's browser opens when an agent browses it"));
+    try std.testing.expect(t.containsText("A site's browser opens when an AI app needs you to sign in or pass a check."));
 }
 
 test "every screen renders" {
