@@ -20,7 +20,7 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 BUILT_ONCE = {
     "qa.yml": [("build", "qa-node-build", {"check", "qa"})],
     "bank.yml": [("build", "bank-node-build", {"writes"}), ("build-linux", "bank-node-build-linux", {"hard-sites", "top-sites"})],
-    "pr-agent-checks.yml": [("build", "pr-node-build", {"qa", "slice"})],
+    "pr-agent-checks.yml": [("build", "pr-node-build", {"slice"})],
 }
 
 
@@ -98,20 +98,21 @@ class BuildOnce(unittest.TestCase):
                     self.assertNotRegex(body, r"actions/cache/save@|actions/cache@|Swatinem/rust-cache@")
 
     def test_the_gate_bank_runs_the_callers_build_or_builds_for_itself(self):
-        # qa.yml hands its build's digest to the slice; on its own (a release branch, nightly, by hand) gate-bank.yml
-        # has no digest and builds. `inputs.build_digest` is null on every event but QA's call, and null is false.
+        # qa.yml hands its build's digest to the slice; standalone sharded slice/top1k shares build-linux; unsharded
+        # full bank or non-Linux builds locally.
         qa = read("qa.yml")
         self.assertIn("build", needs(qa, "bank"))
         self.assertIn("      build_digest: ${{ needs.build.outputs.digest }}\n", qa.split("\n  bank:\n", 1)[1].split("\n  report:\n", 1)[0])
         gate = read("gate-bank.yml")
         self.assertRegex(gate.split("\njobs:\n", 1)[0], r"(?m)^      build_digest:\n(?:        .*\n)*?        default: \"\"\n")
         steps = jobs(gate)["bank"]["steps"]
-        self.assertEqual(unpacks_checked(steps, "qa-node-build", "${{ inputs.build_digest }}"), [])
-        given, built = "inputs.build_digest && runner.os == 'Linux'", "!inputs.build_digest || runner.os != 'Linux'"
+        self.assertEqual(unpacks_checked(steps, "${{ inputs.build_digest && 'qa-node-build' || 'gate-node-build' }}", "${{ inputs.build_digest || needs.build-linux.outputs.digest }}"), [])
+        given = "(inputs.build_digest || needs.build-linux.outputs.digest) && runner.os == 'Linux'"
+        built = "(!inputs.build_digest && !needs.build-linux.outputs.digest) || runner.os != 'Linux'"
         for step in steps:
             body = code(step)
             if "qa-node-build" in body or "tar -xf" in body:
-                self.assertIn(given, step, "the caller's build is used only when a digest came with it")
+                self.assertIn(given, step, "the caller's or shared build is used only when a digest came with it")
             if re.search(r"cargo build|rust-toolchain@|actions/cache/|apply-tls-patch", body):
                 self.assertIn(built, step, "the job builds only when no digest came")
         self.assertTrue(any("cargo build" in code(s) for s in steps), "gate-bank.yml can still build for itself")
