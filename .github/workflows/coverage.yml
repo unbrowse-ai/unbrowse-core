@@ -269,6 +269,10 @@ jobs:
       - name: ffmpeg for the CLI's recording tests
         if: matrix.part == 'cli' && steps.part-cache.outputs.cache-hit != 'true'
         run: command -v ffmpeg || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg > /dev/null; }
+      # Headed browser walk tests (mint_challenge.rs) auto-start Xvfb on headless Linux VMs.
+      - name: Xvfb for headed browser tests
+        if: matrix.part == 'core' && steps.part-cache.outputs.cache-hit != 'true'
+        run: command -v Xvfb || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xvfb > /dev/null; }
       - name: Engine tests, measured
         if: matrix.part == 'core' && steps.part-cache.outputs.cache-hit != 'true'
         working-directory: unbrowse-node/crates/browser
@@ -415,31 +419,38 @@ jobs:
       - name: Coverage input key
         id: cov-key
         working-directory: ${{ github.workspace }}
-        run: echo "key=$(git ls-tree -r HEAD -- unbrowse-settlement .github/workflows/coverage.yml | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
+        run: |
+          if [ ! -d unbrowse-settlement ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "present=true" >> "$GITHUB_OUTPUT"
+          echo "key=$(git ls-tree -r HEAD -- unbrowse-settlement .github/workflows/coverage.yml | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
       - name: Restore cached coverage for unchanged contracts
         id: part-cache
-        if: github.event_name != 'workflow_dispatch'
+        if: steps.cov-key.outputs.present == 'true' && github.event_name != 'workflow_dispatch'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/cov
           key: cov-part-settlement-${{ runner.os }}-${{ env.FOUNDRY_VERSION }}-${{ steps.cov-key.outputs.key }}
       - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
-        if: steps.part-cache.outputs.cache-hit != 'true'
+        if: steps.cov-key.outputs.present == 'true' && steps.part-cache.outputs.cache-hit != 'true'
         with:
           version: ${{ env.FOUNDRY_VERSION }}
       - name: Tests, measured
-        if: steps.part-cache.outputs.cache-hit != 'true'
+        if: steps.cov-key.outputs.present == 'true' && steps.part-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
           forge coverage --ir-minimum --report lcov --report-file "$RUNNER_TEMP/cov/settlement.info" > "$RUNNER_TEMP/cov/settlement.log" 2>&1 || echo "::warning::forge coverage reported failures (coverage-mode artefacts are known): see the log"
           tail -n 5 "$RUNNER_TEMP/cov/settlement.log"
       - name: Save coverage cache on push
-        if: github.event_name == 'push' && steps.part-cache.outputs.cache-hit != 'true'
+        if: steps.cov-key.outputs.present == 'true' && github.event_name == 'push' && steps.part-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/cov
           key: cov-part-settlement-${{ runner.os }}-${{ env.FOUNDRY_VERSION }}-${{ steps.cov-key.outputs.key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.cov-key.outputs.present == 'true'
         with:
           name: cov-settlement
           path: ${{ runner.temp }}/cov/

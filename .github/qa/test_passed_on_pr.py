@@ -122,16 +122,16 @@ class Find(unittest.TestCase):
 
 class WhatItReads(unittest.TestCase):
     def test_the_pull_request_run_keeps_its_slice_under_the_tree_it_ran_on(self):
-        # The name passed_on_pr.py looks for is the one pr-agent-checks.yml's slice job gives, from the merge commit's
-        # own tree; a run that never reached its verdict falls back to the commit's sha, which is no tree's name.
+        # The name passed_on_pr.py looks for is the one pr-agent-checks.yml's slice-verdict job gives, from the merge
+        # commit's own tree; a run that never reached its verdict falls back to the commit's sha, which is no tree's name.
         workflow = (Path(__file__).resolve().parents[1] / "workflows/pr-agent-checks.yml").read_text()
-        slice_job = workflow.split("\n  slice:\n", 1)[1].split("\n  report:\n", 1)[0]
-        self.assertIn("tree=$(git rev-parse 'HEAD^{tree}')\n          echo \"tree=$tree\" >> \"$GITHUB_OUTPUT\"", slice_job)
-        self.assertIn("name: gate-bank-slice-${{ steps.verdict.outputs.tree || github.sha }}", slice_job)
+        slice_verdict = workflow.split("\n  slice-verdict:\n", 1)[1].split("\n  verdict:\n", 1)[0]
+        self.assertIn("echo \"tree=$(git rev-parse 'HEAD^{tree}')\" >> \"$GITHUB_OUTPUT\"", slice_verdict)
+        self.assertIn("name: gate-bank-slice-${{ steps.verdict.outputs.tree || github.sha }}", slice_verdict)
         self.assertEqual(pp.WORKFLOW, ".github/workflows/pr-agent-checks.yml")
         # Its last job is green only when every agent check passed (or was explicitly scoped out with scope+security
         # passing, in which case slice never runs and no gate-bank-slice-<tree> artifact exists to match).
-        self.assertIn('length == 8 and (to_entries | all(.value.result == "success"))', workflow)
+        self.assertIn('length == 7 and (to_entries | all(.value.result == "success"))', workflow)
 
 
 class Main(unittest.TestCase):

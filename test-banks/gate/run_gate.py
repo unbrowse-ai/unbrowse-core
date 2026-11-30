@@ -260,16 +260,22 @@ def reply_says(text, anchors=None):
         route_id = route.get("id")
     learned = reply.get("learned")
     companions = reply.get("learned_routes")
+    routes = reply.get("routes")
     return {"how": [mode for mode in modes if isinstance(mode, str)],
             "browser": any(part.get("browser") is True for part in parts),
             "hands": any(part.get("how") == "browse" or part.get("outcome") == "needs_hands" for part in parts)
                      or any(HANDS.search(note) for note in notes if isinstance(note, str)),
+            "site": reply.get("site") if isinstance(reply.get("site"), str) else None,
             "route": route_id if isinstance(route_id, str) else None,
             "page_routes": [page["route_id"] for page in page_replies
                             if page.get("how") == "called" and isinstance(page.get("route_id"), str)
                             and (page.get("ok") is True or page.get("outcome") == "answered_empty")],
             "learned": [row["route_id"] for row in learned if isinstance(row, dict) and isinstance(row.get("route_id"), str)]
                        if isinstance(learned, list) else [],
+            "search_yours": [(row["id"], row["site"]) for row in routes
+                             if isinstance(row, dict) and row.get("yours") is True
+                             and isinstance(row.get("id"), str) and isinstance(row.get("site"), str)]
+                            if isinstance(routes, list) else [],
             "companions": [route for route in companions if isinstance(route, str)] if isinstance(companions, list) else [],
             "answered_empty": reply.get("outcome") == "answered_empty",
             "ok": meta[-1].get("ok") is True}
@@ -302,16 +308,35 @@ def warm_browser(calls):
     return "; ".join(dict.fromkeys(why))
 
 
+def _same_site(a, b):
+    a = a.strip().lower().removeprefix("www.")
+    b = b.strip().lower().removeprefix("www.")
+    return bool(a and b) and (a == b or a.endswith("." + b) or b.endswith("." + a))
+
+
 def route_evidence(trace, *, cold):
     """Saved cold route IDs or successful warm replay route IDs, from complete node metadata."""
     seen = set()
+    browsed_sites = set()
     for call in trace:
         tool = call.get("tool", "")
-        if call.get("is_error") or not tool.startswith("mcp__unbrowse"):
+        if not tool.startswith("mcp__unbrowse"):
             continue
         said = call.get("said") or reply_says(call.get("result") or "")
         if cold and tool.endswith("unbrowse_browse"):
+            args = call.get("input")
+            if isinstance(args, dict) and isinstance(args.get("site"), str):
+                browsed_sites.add(args["site"])
+            if isinstance(said.get("site"), str):
+                browsed_sites.add(said["site"])
+        if call.get("is_error"):
+            continue
+        if cold and tool.endswith("unbrowse_browse"):
             seen.update(said.get("learned") or ())
+        if cold and tool.endswith("unbrowse_search") and browsed_sites:
+            for rid, rsite in said.get("search_yours") or ():
+                if any(_same_site(rsite, site) for site in browsed_sites):
+                    seen.add(rid)
         if tool.endswith("unbrowse_walk") and cold and said.get("route"):
             seen.add(said["route"])
         how = "learned" if cold else "called"
@@ -717,6 +742,34 @@ def url_contains_id(url, identifier):
             or any(value == identifier for _, value in parse_qsl(parts.query)))
 
 
+_IDENTITY_QUERY_KEYS = frozenset({"id", "item", "item_id", "product", "product_id", "event", "event_id", "listing", "listing_id", "sku", "pid", "hotel_id", "property_id"})
+
+
+def _same_canonical_resource(urls):
+    """True when multiple observed hrefs for the same anchor label point to the exact same specific resource path
+    (e.g. a hotel page re-fetched across two calls with different per-request tracking params like `srpvid`), with no
+    conflicting identity query param."""
+    if len(urls) < 2:
+        return False
+    parsed = []
+    for url in urls:
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return False
+        segments = [seg for seg in parts.path.split("/") if seg]
+        if len(segments) < 2 and not parts.path.lower().endswith(".html"):
+            return False
+        parsed.append(parts)
+    first = parsed[0]
+    base = (first.scheme.lower(), first.netloc.lower(), first.path)
+    if any((p.scheme.lower(), p.netloc.lower(), p.path) != base for p in parsed[1:]):
+        return False
+    id_vals = lambda p: tuple(sorted((k.lower(), v) for k, v in parse_qsl(p.query) if k.lower() in _IDENTITY_QUERY_KEYS))
+    first_ids = id_vals(first)
+    return all(id_vals(p) == first_ids for p in parsed[1:])
+
+
 def resolve_item_links(answer, anchors):
     """Materialize link references atomically. Leave the model's raw answer available in final_text."""
     if not isinstance(answer, dict) or answer.get("status") != "answered" or not isinstance(answer.get("items"), list):
@@ -735,9 +788,12 @@ def resolve_item_links(answer, anchors):
         if "id" in ref:
             identifier = ref["id"]
             urls = {url for url in urls if isinstance(identifier, str) and identifier and url_contains_id(url, identifier)}
-        if len(urls) != 1:
+        if len(urls) == 1:
+            url = next(iter(urls))
+        elif _same_canonical_resource(urls):
+            url = sorted(urls)[0]
+        else:
             return {"link_error": f"link reference on item {index} matched {len(urls)} observed URLs"}
-        url = next(iter(urls))
         items.append(f"{description} — {url}")
         evidence.append({"item": index, "text": label, "url": url})
     if evidence:
@@ -1174,13 +1230,19 @@ def pick_sites(tasks, first=None, shard="0/1"):
 
 def bank_tasks(args):
     tasks = load_bank(args.bank)
-    ids = None
+    ids, residential = None, set()
     if getattr(args, "slice", None):
         with open(args.slice) as f:
-            ids = set(json.load(f)["ids"])
+            slice_doc = json.load(f)
+        ids = set(slice_doc["ids"])
+        residential = set(slice_doc.get("residential") or ())
     elif getattr(args, "ids", None):
         ids = set(args.ids.split(","))
     tasks = [t for t in tasks if ids is None or t["id"] in ids]
+    if getattr(args, "residential_only", False):
+        tasks = [t for t in tasks if (t.get("after") or t["id"]) in residential]
+    elif getattr(args, "exclude_residential", False):
+        tasks = [t for t in tasks if (t.get("after") or t["id"]) not in residential]
     return pick_sites(tasks, getattr(args, "first", None), getattr(args, "shard", None) or "0/1")
 
 
@@ -1343,6 +1405,8 @@ def main(argv=None):
                        help="a bank (its tasks) or a site list (its cases, made into tasks: --bank " + TOP1K + ")")
         p.add_argument("--first", type=int, help="only the first N sites, in the bank's order")
         p.add_argument("--shard", default="0/1", help="i/n: only the sites at positions i, i+n, ... (i from 0)")
+        p.add_argument("--residential-only", action="store_true", help="only the residential-IP sites listed in --slice")
+        p.add_argument("--exclude-residential", action="store_true", help="exclude the residential-IP sites listed in --slice")
     for p in (r, pr, jd, co):
         p.add_argument("--claude", default="claude")
         p.add_argument("--model", default="sonnet")

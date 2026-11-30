@@ -13,7 +13,30 @@ runs=$1 nodes=$2 port=$3
 shift 3
 mkdir -p "$GATE"
 case "$SCOPE" in
-  slice) set -- "$@" --slice test-banks/gate/slice.json; per=6 ;;
+  slice)
+    set -- "$@" --slice test-banks/gate/slice.json
+    case "${SLICE_PART:-}" in
+      residential)
+        set -- "$@" --residential-only
+        per=1
+        ;;
+      datacenter)
+        set -- "$@" --exclude-residential
+        if [ -n "${SHARD:-}" ] && [ "$SHARD" != "0/1" ]; then
+          set -- "$@" --shard "$SHARD"
+        fi
+        per=1
+        ;;
+      *)
+        if [ -n "${SHARD:-}" ] && [ "$SHARD" != "0/1" ]; then
+          set -- "$@" --shard "$SHARD"
+          per=1
+        else
+          per=3
+        fi
+        ;;
+    esac
+    ;;
   top1k) set -- "$@" --bank test-banks/popular-sites/top-1000.json --shard "$SHARD" ${SITES:+--first "$SITES"}; per=12 ;;
   *) per=12 ;;
 esac

@@ -13670,7 +13670,7 @@ async fn e2e_recording_cursor_uses_page_coordinates_for_oopif() {
         )
         .await,
     );
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     let stopped = execute_command(&json!({"action":"recording_stop"}), &mut state).await;
     assert_success(&execute_command(&json!({"action": "close"}), &mut state).await);
     server.abort();

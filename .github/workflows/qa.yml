@@ -112,19 +112,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
-          # A push (and a run by hand, which measures one) has 15 minutes (UNB-235), and Lewis's Mac can't promise them:
-          # on dispatch 44948600956 it took 9 min 36 s to download the build (42 to 54 s before, 7 to 11 s on
-          # Blacksmith) and ran shard 4 in 430 s against Blacksmith's 295 to 335 s. So only the nightly run uses it.
           MAC_POOL: ${{ github.event_name == 'schedule' && vars.MAC_RUNNER || '' }}
-          # The gate bank's slice runs on Lewis's Mac on every event, and only there (Lewis, 28 Nov 2026: "run slices
-          # only on my Mac"): a hosted Mac's data-centre address is refused by sites the slice asks (run 46116646462).
           OWN_MAC: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-        # One Mac takes one job, the gate bank's slice (`mac-only`: always the Mac, waiting for it when busy); the Claude
-        # QA shards and the MCP check go to hosted Macs at once, side by side, rather than queueing behind each other on
-        # it. The slice's place is handed to gate-bank.yml (runs_on), whose own place job can't see this run's jobs
-        # (UNB-235), and which puts a slice on the Mac whatever it is handed.
-        run: python3 -I .github/scripts/place_jobs.py slice=mac-only qa4=mac qa1=mac qa2=mac qa3=mac check=mac skills=linux
+        # Parallel gate slice runs on Boat VMs (5 shards, reusing the Linux build); Claude QA, MCP check and skills are
+        # placed for nightly/main/manual runs.
+        run: |
+          python3 -I .github/scripts/place_jobs.py qa4=mac qa1=mac qa2=mac qa3=mac check=mac skills=linux
+          python3 -I -c 'import json; print("slice=" + json.dumps("boat"))' | tee -a "$GITHUB_OUTPUT"
 
   # A push to staging whose tree already passed these checks on its pull request does not run them again (UNB-166,
   # Lewis, 21 Nov 2026): pr-agent-checks.yml ran the MCP check, Claude QA and the slice on the pull request's merge
@@ -251,7 +246,7 @@ jobs:
   check:
     name: MCP check (no model)
     needs: [place, build]
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && github.ref == 'refs/heads/staging')
     runs-on: ${{ fromJSON(needs.place.outputs.check) }}
     timeout-minutes: 45
     permissions:
@@ -325,7 +320,7 @@ jobs:
           # Claude on the web, whose Not now ends on You're set, and Open Unbrowse opens the node. A node with an app
           # connected already skips all of it.
           clicked=fail
-          for script in "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Vault;live:2"; do
+          for script in "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" "click:Logins & Cards;live:2"; do
             python3 -I .github/qa/qa_tools.py --picture "$shots/window-vault.png" "$script" >> "$RUNNER_TEMP/check/window.log" 2>&1 && { clicked=pass; break; }
           done
           size=$(wc -c < "$shots/window.png" 2>/dev/null || echo 0)
@@ -336,7 +331,7 @@ jobs:
             echo "| --- | --- | --- |"
             echo "| opens on this node and draws | $drew | window.png, $size bytes |"
             echo "| Get started shows its terms, then Agree and continue asks the owner to sign in | $opened | window-first-run.png |"
-            echo "| opened again: the AI apps, ChatGPT and Claude and You're set if they show, then Vault shows the Vault screen | $clicked | window-vault.png |"
+            echo "| opened again: the AI apps, ChatGPT and Claude and You're set if they show, then Logins & Cards shows the Vault screen | $clicked | window-vault.png |"
           } > "$RUNNER_TEMP/check/window.md"
           cat "$RUNNER_TEMP/check/window.md" "$RUNNER_TEMP/check/window.log"
           [ "$drew" = pass ] && [ "$opened" = pass ] && [ "$clicked" = pass ]
@@ -386,7 +381,7 @@ jobs:
   qa:
     name: Claude QA (${{ matrix.shard }})
     needs: [place, build]
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'workflow_dispatch' || inputs.model)
+    if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && github.ref == 'refs/heads/staging')) && (github.event_name != 'workflow_dispatch' || inputs.model)
     strategy:
       fail-fast: false
       matrix:
@@ -455,6 +450,7 @@ jobs:
       - name: Start the node
         env:
           AGENT_BROWSER_FILE_ROOT: ${{ github.workspace }}/qa-shots
+          UNBROWSE_PROXY: ${{ secrets.UNBROWSE_PROXY }}
         run: mkdir -p qa-shots && sh .github/qa/start-node.sh unbrowse-node/target/debug/unbrowse-node "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unbrowse"
 
       # The owner's surfaces for the agent: the terminal and the window (qa_tools.py). What they run is copied to the
@@ -488,6 +484,8 @@ jobs:
         id: choice-setup
         if: matrix.choice
         continue-on-error: true
+        env:
+          UNBROWSE_PROXY: ${{ secrets.UNBROWSE_PROXY }}
         run: |
           scratch="$RUNNER_TEMP/tc"
           PORT=17820 sh test-banks/popular-sites/scratch-node.sh "$scratch"
@@ -640,7 +638,7 @@ jobs:
   skills:
     needs: place
     name: Skill triggers
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'workflow_dispatch' || inputs.model)
+    if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && github.ref == 'refs/heads/staging')) && (github.event_name != 'workflow_dispatch' || inputs.model)
     runs-on: ${{ fromJSON(needs.place.outputs.skills) }}
     timeout-minutes: 25
     permissions:
@@ -784,8 +782,7 @@ jobs:
         run: |
           { echo "## Journey coverage"; echo; cat "$RUNNER_TEMP/coverage/coverage.md" 2>/dev/null || echo "**Journey coverage: didn't finish.** See its step's log."; } >> "$GITHUB_STEP_SUMMARY"
 
-  # The task gate's slice on the pushed commit (gate-bank.yml, which runs it alone only for release branches, nightly
-  # and by hand), so its verdict is in this run's report beside the journeys.
+  # The task gate's slice on the pushed commit, sharded across 5 parallel Boat VMs reusing qa.yml's Linux build.
   bank:
     name: Gate bank
     needs: [place, build]
@@ -798,12 +795,14 @@ jobs:
     uses: ./.github/workflows/gate-bank.yml
     with:
       scope: slice
+      shards: "5"
       build_digest: ${{ needs.build.outputs.digest }}
       runs_on: ${{ needs.place.outputs.slice }}
     secrets:
       OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
       OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
       RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
+      UNBROWSE_PROXY: ${{ secrets.UNBROWSE_PROXY }}
 
   # The run's summary, from a job that holds no secret and only reads: a fresh checkout of the pushed commit's scripts
   # reads what the agent left (its report, verdict, screenshots and cost) as data, pictures every check (the agent's own
@@ -920,10 +919,12 @@ jobs:
           echo "QA_OK checks=$(jq '.checks | length' "$qa/qa-verdict.json") shards=$(jq '.shards | length' "$qa/qa-verdict.json") sha=${GITHUB_SHA::8}"
 
   # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red.
+  # `!cancelled()` prevents a cancelled staging run from holding the concurrency group in `pending` behind a queued
+  # dashboard job while a newer staging commit waits.
   dashboard:
     needs: [passed, check, qa, skills, coverage, bank, report]
     # Not for a push whose checks were skipped as already passed: that run measured nothing to post.
-    if: always() && (github.event_name != 'push' || needs.passed.outputs.hit != 'true')
+    if: always() && !cancelled() && (github.event_name != 'push' || needs.passed.outputs.hit != 'true')
     permissions:
       actions: read
       contents: read
@@ -932,38 +933,3 @@ jobs:
       conclusion: ${{ (contains(needs.*.result, 'failure') && 'failure') || (contains(needs.*.result, 'cancelled') && 'cancelled') || 'success' }}
     secrets:
       DASHBOARD_INGEST_KEY: ${{ secrets.DASHBOARD_INGEST_KEY }}
-
-  # 100 bench (full gate bank): runs on staging only after the slice gate (`bank`) succeeds.
-  bank-full:
-    name: Gate bank (100 bench)
-    needs: [build, bank]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
-    permissions:
-      actions: read
-      contents: read
-    uses: ./.github/workflows/gate-bank.yml
-    with:
-      scope: full
-      build_digest: ${{ needs.build.outputs.digest }}
-    secrets:
-      OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-      OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
-      RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
-
-  # 1000 bench (top1k): runs on staging only after the 100 bench (`bank-full`) succeeds.
-  bank-1k:
-    name: Gate bank (1000 bench)
-    needs: [build, bank-full]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
-    permissions:
-      actions: read
-      contents: read
-    uses: ./.github/workflows/gate-bank.yml
-    with:
-      scope: top1k
-      shards: "25"
-      build_digest: ${{ needs.build.outputs.digest }}
-    secrets:
-      OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-      OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
-      RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}

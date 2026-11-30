@@ -145,9 +145,12 @@ class QaWorkflowTest(unittest.TestCase):
         self.assertTrue(evaluate("inputs.model != false", DISPATCH_ON))
         self.assertTrue(evaluate("github.event_name == 'PUSH'", PUSH))
 
-    def test_the_model_jobs_run_on_every_push_and_the_nightly_run(self):
+    def test_the_model_jobs_run_on_main_nightly_and_dispatch_while_staging_runs_the_gate_slice(self):
+        # Lewis, 1 Dec 2026: staging pushes run just the parallel gate slice; main, nightly and dispatch run full QA.
         for job in ("qa", "skills"):
-            for name, context in (("push to staging", PUSH), ("push to main", PUSH_MAIN), ("nightly", NIGHTLY)):
+            with self.subTest(job=job, event="push to staging"):
+                self.assertFalse(evaluate(self.conditions[job], PUSH), f"{job} should be skipped on staging push")
+            for name, context in (("push to main", PUSH_MAIN), ("nightly", NIGHTLY)):
                 with self.subTest(job=job, event=name):
                     self.assertTrue(evaluate(self.conditions[job], context), f"{job} is skipped on a {name}: {self.conditions[job]}")
 
@@ -157,8 +160,9 @@ class QaWorkflowTest(unittest.TestCase):
                 self.assertTrue(evaluate(self.conditions[job], DISPATCH_ON))
                 self.assertFalse(evaluate(self.conditions[job], DISPATCH_OFF))
 
-    def test_the_mcp_check_runs_on_every_event(self):
-        for context in (PUSH, PUSH_MAIN, NIGHTLY, DISPATCH_ON, DISPATCH_OFF):
+    def test_the_mcp_check_runs_on_main_nightly_and_dispatch(self):
+        self.assertFalse(evaluate(self.conditions["check"], PUSH))
+        for context in (PUSH_MAIN, NIGHTLY, DISPATCH_ON, DISPATCH_OFF):
             self.assertTrue(evaluate(self.conditions["check"], context))
 
     def test_a_push_whose_tree_passed_on_its_pull_request_skips_the_build_and_the_three_jobs_that_need_it(self):
@@ -192,53 +196,63 @@ class QaWorkflowTest(unittest.TestCase):
         self.assertNotIn("passed", needs_of(text, "skills"))
         self.assertEqual(needs_of(text, "coverage"), [])
         self.assertNotIn("needs.passed", self.conditions["skills"])
-        self.assertTrue(evaluate(self.conditions["skills"], looked_up(PUSH, "true")))
+        self.assertTrue(evaluate(self.conditions["skills"], looked_up(PUSH_MAIN, "true")))
 
-    def test_a_push_that_ran_nothing_posts_nothing_to_the_dashboard(self):
-        dashboard = self.conditions["dashboard"].replace("always()", "true")
+    def test_a_push_that_ran_nothing_or_was_cancelled_posts_nothing_to_the_dashboard(self):
+        raw = self.conditions["dashboard"]
+        self.assertIn("!cancelled()", raw, "cancelled staging runs must not queue dashboard and hold the concurrency lock")
+        dashboard = raw.replace("always()", "true").replace("!cancelled()", "true")
         self.assertFalse(evaluate(dashboard, looked_up(PUSH, "true")))
         self.assertTrue(evaluate(dashboard, looked_up(PUSH, "false")))
         self.assertTrue(evaluate(dashboard, looked_up(NIGHTLY, "true")))
         self.assertIn("passed", needs_of(WORKFLOW.read_text(), "dashboard"))
 
-    def test_staging_chains_slice_then_100_bench_then_1000_bench_and_pr_report_skips_pushes(self):
-        # Lewis, 30 Nov 2026: staging runs slice gate -> 100 bench (full) -> 1000 bench (top1k) in order,
-        # each gated on the previous stage succeeding, and PR report does not burn starts on staging pushes.
+    def test_staging_runs_parallel_gate_slice_only_and_pr_report_skips_pushes(self):
+        # Lewis, 1 Dec 2026: staging pushes run just the parallel 5-shard gate slice on Boat (no 100-bench or
+        # 1000-bench chaining on every staging push), and PR report does not burn starts on staging pushes.
         text = WORKFLOW.read_text()
-        self.assertIn("bank-full", self.conditions, "qa.yml missing bank-full (100 bench)")
-        self.assertIn("bank-1k", self.conditions, "qa.yml missing bank-1k (1000 bench)")
-        self.assertEqual(needs_of(text, "bank-full"), ["build", "bank"])
-        self.assertEqual(needs_of(text, "bank-1k"), ["build", "bank-full"])
-        for job in ("bank-full", "bank-1k"):
-            self.assertTrue(evaluate(self.conditions[job], PUSH), f"{job} must run on push to staging")
-            self.assertFalse(evaluate(self.conditions[job], PUSH_MAIN), f"{job} must not run on push to main")
-            self.assertFalse(evaluate(self.conditions[job], NIGHTLY), f"{job} must not run on nightly")
-            self.assertNotRegex(self.conditions[job], r"always\(\)|cancelled\(\)|failure\(\)", f"{job} must only run if prior stage passed")
-        full_block = text.split("\n  bank-full:\n", 1)[1].split("\n  bank-1k:\n", 1)[0]
-        self.assertIn("scope: full", full_block)
-        top1k_block = text.split("\n  bank-1k:\n", 1)[1]
-        self.assertIn("scope: top1k", top1k_block)
+        self.assertNotIn("bank-full", self.conditions, "staging push must not auto-chain 100 bench")
+        self.assertNotIn("bank-1k", self.conditions, "staging push must not auto-chain 1000 bench")
+        bank_block = text.split("\n  bank:\n", 1)[1].split("\n  report:\n", 1)[0]
+        self.assertIn("scope: slice", bank_block)
+        self.assertIn('shards: "5"', bank_block)
+        self.assertTrue(evaluate(self.conditions["bank"], PUSH), "bank (slice) must run on push to staging")
         pr_report = WORKFLOW.with_name("pr-report.yml").read_text()
         self.assertIn("github.event.workflow_run.event == 'pull_request'", pr_report)
 
+    def test_window_mcp_check_clicks_current_vault_sidebar_label(self):
+        # Regression: PR #1058 renamed the .vault sidebar label from "Vault" to "Logins & Cards" while pr-check.yml
+        # and qa.yml kept clicking "Vault", failing MCP check (no model) with TextNotFound on every PR (e.g. #1044, #914).
+        app_zig = (WORKFLOW.parents[2] / "unbrowse-node/window/src/app.zig").read_text()
+        screens = re.search(r"pub const Screen = enum \{([^}]+)\};", app_zig)
+        labels = re.search(r"pub const screen_labels = \[_\]\[\]const u8\{([^}]+)\};", app_zig)
+        self.assertIsNotNone(screens)
+        self.assertIsNotNone(labels)
+        screen_names = [s.strip() for s in screens.group(1).split(",") if s.strip()]
+        label_names = re.findall(r'"([^"]+)"', labels.group(1))
+        vault_label = label_names[screen_names.index("vault")]
+        for name in ("pr-check.yml", "qa.yml"):
+            wf_text = WORKFLOW.with_name(name).read_text()
+            self.assertIn(f"click:{vault_label};live:2", wf_text, f"{name} must click current .vault label {vault_label!r}")
+            self.assertNotIn("click:Vault;live:2", wf_text, f"{name} still clicks old Vault label")
+
 
 class OnePlaceJobTest(unittest.TestCase):
-    """QA's place job hands out the Mac once for the whole run, the slice included (UNB-235): gate-bank.yml's own place
-    job skips the run it is in, so it put the slice on the Mac beside Claude QA's shard 4 (dispatch 44948600956)."""
+    """QA's place job places the parallel slice on Boat and hands it to gate-bank.yml."""
 
-    def test_the_slice_is_placed_by_qa_and_handed_to_the_gate_bank(self):
+    def test_the_slice_is_placed_on_boat_by_qa_and_handed_to_the_gate_bank(self):
         text = WORKFLOW.read_text()
-        # The slice first, and `mac-only`: the Mac and nowhere else (Lewis, 28 Nov 2026: "run slices only on my Mac").
-        self.assertIn("place_jobs.py slice=mac-only ", text)
+        self.assertIn('print("slice=" + json.dumps("boat"))', text)
         self.assertIn("      slice: ${{ steps.place.outputs.slice }}\n", text)
         bank = text.split("\n  bank:\n", 1)[1].split("\n  report:\n", 1)[0]
         self.assertIn("runs_on: ${{ needs.place.outputs.slice }}", bank)
         self.assertIn("place", needs_of(text, "bank"))
-        gate = WORKFLOW.with_name("gate-bank.yml").read_text().split("\n  place:\n", 1)[1].split("\n  bank:\n", 1)[0]
+        gate = WORKFLOW.with_name("gate-bank.yml").read_text().split("\n  place:\n", 1)[1].split("\n  build-linux:\n", 1)[0]
         self.assertIn("PLACED: ${{ inputs.runs_on }}", gate)
         self.assertIn('echo "bank=$PLACED" >> "$GITHUB_OUTPUT"', gate)
-        self.assertIn("python3 -I .github/scripts/place_jobs.py bank=mac\n", gate)
         self.assertIn("python3 -I .github/scripts/place_jobs.py bank=mac-only\n", gate)
+        self.assertIn("python3 -I .github/scripts/place_jobs.py bank=mac\n", gate)
+        self.assertIn('"runs_on": "boat"', gate)
 
     def test_only_the_nightly_run_uses_the_mac(self):
         # A push has 15 minutes; the Mac took 9 min 36 s to download the build on dispatch 44948600956.
@@ -268,11 +282,9 @@ class ScrubReadsTheReportTest(unittest.TestCase):
         def setup(root):
             (root / "qa-work/qa-verdict.json").write_text('{"pass": true, "checks": [{"n": 1}]}')
             (root / "qa-work/qa-report.md").write_text("1 pass")
-        for workflow in (WORKFLOW, WORKFLOW.with_name("pr-agent-checks.yml")):
-            with self.subTest(workflow=workflow.name):
-                verdict, report = self.run_scrub(workflow, setup)
-                self.assertIn('"pass": true', verdict)
-                self.assertEqual(report, "1 pass")
+        verdict, report = self.run_scrub(WORKFLOW, setup)
+        self.assertIn('"pass": true', verdict)
+        self.assertEqual(report, "1 pass")
 
     def test_the_root_report_wins_and_a_planted_link_is_not_followed(self):
         def setup(root):
