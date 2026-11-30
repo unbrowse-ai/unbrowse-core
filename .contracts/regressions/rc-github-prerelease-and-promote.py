@@ -44,6 +44,8 @@ else:
         errors.append("promote-rc.yml must accept release_branch and merge_and_tag inputs")
     if "gh pr create" not in prom_text or "git tag" not in prom_text:
         errors.append("promote-rc.yml must open a release/* -> main PR and tag vX.Y.Z on main to trigger release.yml")
+    if "git commit-tree" not in prom_text or "-promote" not in prom_text:
+        errors.append("promote-rc.yml must build a conflict-free 1-commit release/*-promote branch on top of origin/main via git commit-tree")
 
 for test_file in [
     "test_pinned_actions.py",
