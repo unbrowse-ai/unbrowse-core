@@ -245,6 +245,7 @@ jobs:
       - name: Start the scratch nodes and write the clients' runs
         env:
           SCOPE: slice
+          UNBROWSE_PROXY: ${{ secrets.UNBROWSE_PROXY }}
         run: sh test-banks/gate/start-rounds.sh "$GATE/runs" n 17810
       - name: The clients, cold
         env:

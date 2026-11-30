@@ -81,7 +81,7 @@ command -v python3 >/dev/null || fail "python3 isn't in /usr/bin"
 # command where installers put them, which the node looks in although a GUI app's PATH doesn't reach it.
 mkdir -p "$HOME/.local/bin"
 for p in claude-desktop cursor codex; do printf '#!/bin/sh\n' > "$HOME/.local/bin/$p"; chmod +x "$HOME/.local/bin/$p"; done
-mkdir -p "$HOME/.claude" "$HOME/.hermes/skills"
+mkdir -p "$HOME/.claude" "$HOME/.hermes/skills" "$HOME/.kiro/skills"
 printf '{"numStartups": 2, "mcpServers": {"github": {"command": "gh-mcp"}}}\n' > "$HOME/.claude.json"
 if [ "$(uname -s)" = Darwin ]; then desktop="$HOME/Library/Application Support/Claude"; else desktop="$HOME/.config/Claude"; fi
 mkdir -p "$desktop"
@@ -170,8 +170,12 @@ every = {x["id"]: x for x in json.load(open(sys.argv[1]))["clients"]}
 four = ["claude_code", "claude_desktop", "codex", "cursor"]
 c = {k: every[k] for k in four}
 assert all(x["found"] and not x["connected"] for x in c.values()), c
-# A client with only its settings folder isn't installed: a skills sync makes ~/.hermes/skills with no Hermes.
-assert not every["hermes"]["found"], every["hermes"]
+# A client with only its settings folder isn't installed: a skills sync makes ~/.kiro/skills and ~/.hermes/skills
+# without installing them (some CI runners pre-install hermes in /usr/local/bin, so also check kiro).
+assert not every["kiro"]["found"], every["kiro"]
+import os
+if not any(os.path.isfile(os.path.join(d, "hermes")) for d in ("/usr/local/bin", "/usr/bin", "/bin", "/opt/homebrew/bin")):
+    assert not every["hermes"]["found"], every["hermes"]
 PY
 
 # The owner's click on Connect.
