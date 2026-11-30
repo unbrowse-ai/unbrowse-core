@@ -932,3 +932,38 @@ jobs:
       conclusion: ${{ (contains(needs.*.result, 'failure') && 'failure') || (contains(needs.*.result, 'cancelled') && 'cancelled') || 'success' }}
     secrets:
       DASHBOARD_INGEST_KEY: ${{ secrets.DASHBOARD_INGEST_KEY }}
+
+  # 100 bench (full gate bank): runs on staging only after the slice gate (`bank`) succeeds.
+  bank-full:
+    name: Gate bank (100 bench)
+    needs: [build, bank]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/gate-bank.yml
+    with:
+      scope: full
+      build_digest: ${{ needs.build.outputs.digest }}
+    secrets:
+      OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+      OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+      RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
+
+  # 1000 bench (top1k): runs on staging only after the 100 bench (`bank-full`) succeeds.
+  bank-1k:
+    name: Gate bank (1000 bench)
+    needs: [build, bank-full]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/gate-bank.yml
+    with:
+      scope: top1k
+      shards: "25"
+      build_digest: ${{ needs.build.outputs.digest }}
+    secrets:
+      OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+      OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+      RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
