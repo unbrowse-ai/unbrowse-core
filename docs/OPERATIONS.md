@@ -914,7 +914,7 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 3. Put the printed file in `unbrowse-node/app/networks/arc-testnet.json`; commit through a pull request.
 4. Landing: `npm run deploy`; nothing on it names the deployment.
 5. In `unbrowse-ai/unbrowse`, verify that `UNBROWSE_SITE` names the landing URL and `UNBROWSE_DEFAULT_CHAIN`
-   is unset or `arc-testnet` for this testnet release (§1).
+   is explicitly set to `arc-testnet` for this testnet release (leaving it unset now builds `arc-mainnet`, §1).
 6. Release (§2). Check npm took it (§10).
 7. On a fresh machine: install, learn and call a route with no account, then `unbrowse-node sign-in`, send the node
    the few cents `unbrowse-node wallet` asks for, and see the identity register and a route list.
