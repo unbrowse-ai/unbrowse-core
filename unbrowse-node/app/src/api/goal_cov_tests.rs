@@ -252,4 +252,10 @@ fn page_routes_matches_fitting_path_input_route_without_field_words() {
         page_routes(&routes, "book item AB102", "https://tracker.example/data/items/ab102").is_empty(),
         "a write goal must not match"
     );
+    let mut arrival = route.clone();
+    arrival.what = "Current flight arrival status".into();
+    assert!(
+        page_routes(&[arrival], "Current flight departure status", "https://tracker.example/data/items/ab102").is_empty(),
+        "distinct read sub-goals (arrival vs departure) must not match"
+    );
 }

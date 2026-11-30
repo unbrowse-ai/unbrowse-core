@@ -839,6 +839,24 @@ fn callable_by_an_agent_scrubs_held_query_value_from_step_url() {
     let s = &runs.graph.steps[0];
     let at = s.fields.iter().find_map(|f| match &f.class { unbrowse_learn::graph::Class::Constant { value, .. } => Some(value.clone()), _ => None }).unwrap();
     assert_eq!(unbrowse_learn::graph::swapped(&at, &s.held[0].sits, "estoppel"), "(estoppel)");
+
+    // Whole-occurrence scrubbing: "(archive) AND archived" replaces only standalone "archive", preserving "archived".
+    let word = "archive";
+    let fixed2 = json!({ "loc": { "in": "query", "key": "query" }, "class": "constant", "value": format!("({word}) AND archived") });
+    let mut step2 = step_of("GET", &format!("https://records.example/search?query=%28{word}%29+AND+archived"), json!([fixed2]));
+    step2["held"] = json!([{ "loc": { "in": "query", "key": "query" }, "input": "q", "sits": word, "written": "plain" }]);
+    let mut r2 = owners_route("held-query-url-whole", 1, word, json!([step2]));
+    r2.root = "https://records.example/form/search.html".into();
+    r2.read_by = Some(store::ReadBy::current());
+    r2.walk_without_fragment = true;
+    r2.page_made = Some(Vec::new());
+    let runs2 = r2.callable_by_an_agent().expect("whole-word held query value should scrub cleanly");
+    let s2 = &runs2.graph.steps[0];
+    let at2 = s2.fields.iter().find_map(|f| match &f.class { unbrowse_learn::graph::Class::Constant { value, .. } => Some(value.clone()), _ => None }).unwrap();
+    assert_eq!(at2, "({q}) AND archived", "must not corrupt substring 'archived' in field");
+    assert_eq!(unbrowse_learn::graph::swapped(&at2, &s2.held[0].sits, "estoppel"), "(estoppel) AND archived");
+    assert!(s2.url.contains("archived"), "must preserve 'archived' in step.url: {}", s2.url);
+    assert!(!s2.url.contains("{q}d"), "must not corrupt 'archived' into '{{q}}d' in step.url: {}", s2.url);
 }
 
 /// What the owner's session gave a page is found however the route keeps it, by the one reader of "carries"

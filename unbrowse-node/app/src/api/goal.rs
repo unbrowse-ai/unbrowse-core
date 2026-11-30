@@ -1341,8 +1341,9 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
     found.into_iter().map(|(_, r)| r).collect()
 }
 
-/// Whether two read goals share at least two content words (length >= 4, excluding generic verb/frame words), so a
-/// fitting path-template read route is reused even when neither goal names structured field words like "price".
+/// Whether two read goals have the same content words (at least two, length >= 4, excluding generic verb/frame words),
+/// so a fitting path-template read route is reused even when neither goal names structured field words like "price"
+/// without confusing distinct sub-goals like "arrival status" vs "departure status".
 fn shares_read_words(a: &str, b: &str) -> bool {
     const STOP: &[&str] = &["this", "that", "with", "from", "into", "list", "find", "show", "read", "page", "site", "first", "results", "current", "about", "what", "when", "where", "which", "their", "have", "been"];
     let words = |s: &str| -> std::collections::BTreeSet<String> {
@@ -1351,7 +1352,9 @@ fn shares_read_words(a: &str, b: &str) -> bool {
             .filter(|w| w.len() >= 4 && !STOP.contains(&w.as_str()))
             .collect()
     };
-    words(a).intersection(&words(b)).count() >= 2
+    let wa = words(a);
+    let wb = words(b);
+    wa.len() >= 2 && wa == wb
 }
 
 /// A document's GET must account for every requested query pair and send no extra ones. The browser reads fragment inputs.
