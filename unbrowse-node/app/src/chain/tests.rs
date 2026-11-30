@@ -1416,8 +1416,12 @@ fn a_network_with_no_measured_epoch_cant_be_deployed_on() {
     assert_eq!(epoch_blocks(net, Some(170_000)), Ok(170_000));
     assert!(epoch_blocks(net, None).unwrap_err().contains("epoch_blocks"));
     assert!(epoch_blocks(net, Some(0)).is_err(), "zero is none");
+    // Mainnet has been deployed on, so its file now carries the number that deploy was measured at, in the two places a
+    // node reads it: the file's own, and its deployment's (which a live node holds to, `usable`). The rule above is what
+    // the test is for — a network with no measured number can't be deployed on.
     let shipped: NetworkFile = serde_json::from_str(net.file).unwrap();
-    assert_eq!(shipped.epoch_blocks, None, "mainnet's is the owner's to measure");
+    assert_eq!(shipped.epoch_blocks, shipped.deployment.as_ref().map(|d| d.epoch_blocks), "the file's number is its deployment's");
+    assert!(shipped.epoch_blocks.is_some_and(|blocks| blocks > 0), "a network deployed on names the day of blocks it was measured at")
 }
 
 /// What the wallet says is left of the day is the blocks left, at a day's pace; never a rule, and never negative.
@@ -2200,6 +2204,31 @@ fn a_folder_moves_on_when_its_settlement_changes() {
     assert!(!kept.exists(), "another Settlement");
     let record: Deployment = store::read_json_opt(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT).unwrap();
     assert_eq!(record.settlement, Address::repeat_byte(2), "and the folder says whose it is now");
+}
+
+#[test]
+fn another_tests_live_chain_cannot_move_the_deployment_folder() {
+    let home = store::scratch_home("parallel-chain-folder");
+    let expected = home.join("devnet");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        store::scratch_home("parallel-live-chain");
+        set_live(Some(Live {
+            net: &arc::ARC_TESTNET,
+            rpc: arc::ARC_TESTNET.rpc.parse().unwrap(),
+        }));
+        ready_tx.send(dir()).unwrap();
+        let _ = read_rx.recv();
+        forget_live();
+    });
+    let live_folder = ready_rx.recv().unwrap();
+    let actual = dir();
+    read_tx.send(()).unwrap();
+    other.join().unwrap();
+
+    assert!(live_folder.ends_with(arc::ARC_TESTNET.name));
+    assert_eq!(actual, expected, "another test must not change this test's chain folder");
 }
 
 /// A receipt line written before a folder recorded its deployment (a node that ran before the record was kept) is
@@ -4039,4 +4068,121 @@ async fn a_node_the_gateway_refused_takes_it_again_once_it_answers() {
 
     let wrong = replying(200, r#"{"jsonrpc":"2.0","id":0,"result":"0x1"}"#.into()).await;
     assert!(retaken(&on_public, &format!("{wrong}/arc-testnet/pass")).await.is_none(), "an answer as another chain is never taken");
+}
+
+/// The owner's answer a test sets, put back to "no dialog" when the test ends: the test threads are reused, and a yes
+/// left behind answers the next test's question.
+struct Answering;
+impl Answering {
+    fn with(yes: Option<bool>) -> Self {
+        crate::owner_dialog::answer_in_test(yes);
+        Answering
+    }
+}
+impl Drop for Answering {
+    fn drop(&mut self) {
+        crate::owner_dialog::answer_in_test(None);
+    }
+}
+
+/// UNB-99, Lewis 25 Nov 2026 ("yes" to mainnet in the next release): a node saves the default chain it first started
+/// on (`chain: arc-testnet` for every node a testnet release set up), so the release that moves the default to Arc
+/// mainnet would leave all of them on testnet and split the network. A node whose owner never picked a chain is
+/// offered this build's, between live networks only; one whose owner picked stays where they put it.
+#[test]
+fn a_node_whose_owner_never_picked_a_chain_is_offered_the_builds_live_network() {
+    assert_eq!(super::build_moved("arc-testnet", false, "arc-mainnet"), Some("arc-mainnet"));
+    assert_eq!(super::build_moved("arc-testnet", true, "arc-mainnet"), None, "the owner picked testnet: it stays");
+    assert_eq!(super::build_moved("arc-testnet", false, "arc-testnet"), None, "the build's default is where it is");
+    assert_eq!(super::build_moved("arc-testnet", false, "devnet"), None, "a source build offers no network");
+    assert_eq!(super::build_moved("devnet", false, "arc-mainnet"), None, "a devnet is a developer's own");
+    assert_eq!(super::build_moved("arc-mainnet", false, "arc-testnet"), Some("arc-testnet"), "either way between live networks");
+    assert_eq!(super::build_moved("no-such-net", false, "arc-mainnet"), None, "a name the build doesn't know is left alone");
+}
+
+/// Moving to another chain moves where the node pays, with that chain's money ("chain", `store::SPENDING`): on mainnet
+/// a linked wallet's real USDC. So the node never moves on its own: it asks the owner, and moves only on their yes.
+#[tokio::test]
+async fn the_move_to_the_builds_network_waits_on_the_owners_yes() {
+    let _home = store::scratch_home("offer-build-chain");
+    let mut s = store::load_settings();
+    s.chain = "arc-testnet".into();
+    s.chain_chosen = false;
+    store::save_settings(&s).unwrap();
+
+    let _answering = Answering::with(Some(false));
+    let (said, moved) = super::offer_chain("arc-mainnet", None).await.expect("a testnet node is offered mainnet");
+    assert!(!moved && said.contains("unbrowse-node chain arc-mainnet"), "a no says the one command that moves it: {said}");
+    assert_eq!((store::load_settings().chain.as_str(), store::load_settings().chain_chosen), ("arc-testnet", false), "a no moves nothing");
+    let asked = crate::owner_dialog::asked_in_test();
+    assert!(asked.last().is_some_and(|q| q.contains("arc-mainnet") && q.contains("real USDC")), "{asked:?}");
+
+    let _answering = Answering::with(None);
+    let (_, moved) = super::offer_chain("arc-mainnet", None).await.expect("still offered");
+    assert!(!moved, "no dialog and no passphrase is no yes");
+    assert_eq!(store::load_settings().chain, "arc-testnet");
+
+    let _answering = Answering::with(Some(true));
+    let (said, moved) = super::offer_chain("arc-mainnet", None).await.expect("offered again");
+    assert!(moved && said.contains("unbrowse-node chain arc-testnet"), "a yes moves it and says how to go back: {said}");
+    let s = store::load_settings();
+    assert_eq!((s.chain.as_str(), s.chain_chosen), ("arc-mainnet", true));
+    assert!(super::offer_chain("arc-mainnet", None).await.is_none(), "moved: never offered again");
+}
+
+/// At start the offer is made only while the setting is what runs: `UNBROWSE_CHAIN` names the chain otherwise, and the
+/// owner isn't asked. On a yes the node says it must restart to run there.
+#[tokio::test]
+async fn the_offer_at_start_is_skipped_while_the_environment_names_the_chain() {
+    let _home = store::scratch_home("offer-on-start");
+    let mut s = store::load_settings();
+    s.chain = "arc-testnet".into();
+    store::save_settings(&s).unwrap();
+    let _answering = Answering::with(Some(true));
+    let before = crate::owner_dialog::asked_in_test().len();
+    assert!(!super::offer_on_start("arc-mainnet", Some("arc-testnet".into()), None).await);
+    assert_eq!(crate::owner_dialog::asked_in_test().len(), before, "the owner isn't asked");
+    assert_eq!(store::load_settings().chain, "arc-testnet");
+    assert!(super::offer_on_start("arc-mainnet", Some("  ".into()), None).await, "an empty UNBROWSE_CHAIN names nothing: offered, and moved on the yes");
+    assert!(!super::offer_on_start("arc-mainnet", None, None).await, "moved: nothing more to offer");
+}
+
+/// A yes whose setting can't be written moves nothing, and says so with the command that moves it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_yes_whose_setting_cant_be_written_moves_nothing_and_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let _home = store::scratch_home("offer-unwritable");
+    let mut s = store::load_settings();
+    s.chain = "arc-testnet".into();
+    store::save_settings(&s).unwrap();
+    let home = store::home();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let _answering = Answering::with(Some(true));
+    let offered = super::offer_chain("arc-mainnet", None).await;
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (said, moved) = offered.expect("offered");
+    assert!(!moved && said.contains("couldn't be written") && said.contains("unbrowse-node chain arc-mainnet"), "{said}");
+    assert_eq!(store::load_settings().chain, "arc-testnet");
+}
+
+/// A chain the owner names is chosen, from the shell or the window: no release offers to move it.
+#[test]
+fn a_chain_the_owner_names_is_chosen() {
+    let _home = store::scratch_home("chain-chosen");
+    assert!(!store::load_settings().chain_chosen, "a fresh node started on the build's default chose nothing");
+    super::pick("arc-testnet").unwrap();
+    let s = store::load_settings();
+    assert_eq!((s.chain.as_str(), s.chain_chosen), ("arc-testnet", true));
+    assert_eq!(super::build_moved(&s.chain, s.chain_chosen, "arc-mainnet"), None);
+}
+
+/// A settings file from before `chain_chosen` reads as a chain nobody picked.
+#[test]
+fn settings_from_before_the_choice_was_kept_read_as_unchosen() {
+    let mut v = serde_json::to_value(store::Settings::default()).unwrap();
+    v.as_object_mut().unwrap().remove("chain_chosen");
+    v["chain"] = serde_json::json!("arc-testnet");
+    let s: store::Settings = serde_json::from_value(v).unwrap();
+    assert_eq!((s.chain.as_str(), s.chain_chosen), ("arc-testnet", false));
 }

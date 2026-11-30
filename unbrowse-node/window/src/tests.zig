@@ -70,7 +70,7 @@ test "a newcomer's sidebar lists the basic screens, and the advanced ones come w
     defer t.deinit();
     a.go(.access);
     t.settle(1);
-    for ([_][]const u8{ "Agents", "Money", "Vault", "Settings" }) |shown| try std.testing.expect(t.hasText(shown));
+    for ([_][]const u8{ "Agents", "Money", "Logins & Cards", "Settings" }) |shown| try std.testing.expect(t.hasText(shown));
     for ([_][]const u8{ "Node", "Live", "My routes", "Activity", "Leaderboard", "Browser" }) |hidden| try std.testing.expect(!t.hasText(hidden));
     snap(&t, "test-sidebar-basic");
     // A screen's shortcut still opens it, and it is listed while it shows.
@@ -82,11 +82,51 @@ test "a newcomer's sidebar lists the basic screens, and the advanced ones come w
     try std.testing.expect(std.mem.containsAtLeast(u8, a.store.lastLog(), 1, "\"advanced\":true"));
     a.go(.settings);
     t.settle(1);
-    try std.testing.expect(t.hasText("Show advanced screens"));
+    try std.testing.expect(t.hasText("Advanced mode"));
     a.store.put(.settings, canned[1][1]);
     t.settle(1);
     for ([_][]const u8{ "Node", "Live", "My routes", "Activity", "Leaderboard" }) |shown| try std.testing.expect(t.hasText(shown));
     try std.testing.expect(!t.hasText("More screens"));
+}
+
+test "a newcomer's home says what Unbrowse does in plain words, and keeps keys, fees and addresses for the advanced screens" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, settings_basic);
+    a.store.put(.identity, "{\"address\":\"0x1234567890abcdef1234567890abcdef12345678\",\"created\":false}");
+    a.store.put(.remote_status, "{\"on\":true,\"url\":\"https://unbrowse.ai/p/x/mcp\",\"public\":false,\"keys\":[]}");
+    a.finish_due = false;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1600 });
+    defer t.deinit();
+    a.go(.access);
+    a.clients_known = false;
+    t.settle(1);
+    // Still looking: no count that the list under it contradicts.
+    try std.testing.expect(!t.containsText("0 agents found"));
+    // No route fees, vouchers, MCP or shell for a newcomer: one line on what an answer can cost.
+    try std.testing.expect(t.containsText("Some sites charge for an answer"));
+    for ([_][]const u8{ "contributor", "voucher", "unb mcp", "Any other agent", "this node", "This node", "The node" }) |w| {
+        if (t.containsText(w)) {
+            std.debug.print("a newcomer's home still says {s}\n", .{w});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(t.hasText("Your Unbrowse address"));
+    // The wallet's address isn't in the sidebar.
+    try std.testing.expect(!t.containsText("0x1234"));
+    // Nothing connected (the owner passed the apps step by): Undo has nothing to put back, and a click sends nothing.
+    a.connect_checked = true;
+    a.connect_dismissed = true;
+    putClients(a, "{\"clients\":[{\"id\":\"cursor\",\"name\":\"Cursor\",\"found\":true,\"connected\":false,\"path\":\"p\"}]}");
+    t.settle(1);
+    const before = a.store.lastLog();
+    t.clickText("Undo") catch {};
+    try std.testing.expectEqualStrings(before, a.store.lastLog());
+    snap(&t, "test-home-basic-words");
 }
 
 test "a new node's window chooses the basic screens once, and a node from before keeps them all" {
@@ -1104,6 +1144,36 @@ test "an agent's ask brings the owner to the page: clicks and keys on its pictur
     try std.testing.expectEqualStrings("hands_stop {}", a.store.lastLog());
 }
 
+test "an agent's ask stays in its note for as long as it waits, and goes when it lapses" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 860, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.now = 1000;
+    // The node's list of asks isn't read yet: only the note can say it.
+    a.store.put(.hands, "{\"browsers\":[],\"asks\":[],\"watching\":null}");
+    const ask = "{\"id\":\"ask-1\",\"site\":\"linkedin.com\",\"why\":\"sign in to LinkedIn\",\"agent\":\"Claude Code\",\"asked_at\":1000,\"expires_at\":1300}";
+    a.event("hands", "{\"kind\":\"ask\",\"site\":\"linkedin.com\",\"ask\":" ++ ask ++ "}", s);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Claude Code needs you on linkedin.com"));
+    // Twelve seconds on, the ask still waits, and its note is still there (it used to go after ten).
+    t.advance(12);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Claude Code needs you on linkedin.com"));
+    // No one answered: the node says it lapsed, and the note goes.
+    a.event("hands", "{\"kind\":\"lapsed\",\"site\":\"linkedin.com\"}", s);
+    t.advance(1);
+    t.settle(2);
+    try std.testing.expect(!t.hasText("Claude Code needs you on linkedin.com"));
+    // An ask whose end can't be read stays the ten seconds it always did.
+    try std.testing.expectEqual(@as(f32, 10), @import("app.zig").askNoteSeconds(null, 1000));
+    try std.testing.expectEqual(@as(f32, 10), @import("app.zig").askNoteSeconds(.{ .expires_at = 1300 }, 0));
+    try std.testing.expectEqual(@as(f32, 300), @import("app.zig").askNoteSeconds(.{ .expires_at = 1300 }, 1000));
+}
+
 test "an agent's ask for a login opens the vault's own form, never the agent's chat" {
     var t: ui.Tester = undefined;
     const a = try liveApp(1180, 860, &t);
@@ -1145,7 +1215,7 @@ test "Browser with no browser open says how one opens" {
     try t.clickText("Browser");
     t.settle(1);
     try std.testing.expect(a.screen == .hands);
-    try std.testing.expect(t.containsText("A site's browser opens when an agent browses it"));
+    try std.testing.expect(t.containsText("A site's browser opens when an AI app needs you to sign in or pass a check."));
 }
 
 test "every screen renders" {
@@ -2277,7 +2347,7 @@ fn count(t: *ui.Tester, name: []const u8, w: f32, h: f32) void {
     std.debug.print("UNB160-COUNT {s} words={d} blocks={d} controls={d}\n", .{ name, words, blocks, controls });
 }
 
-const money_funded = "{\"balance\":\"4.20\",\"available_to_spend\":\"4.20\",\"needed_to_start\":\"0.00\",\"payments\":\"open\"," ++
+const money_funded = "{\"balance\":\"4.20\",\"available_to_spend\":\"4.20\",\"needed_to_start\":\"0.00\",\"add_funds_url\":\"https://unbrowse.ai/fund/#node=0x1234567890abcdef1234567890abcdef12345678&chain=5042002&min=0.00&nonce=n2\",\"payments\":\"open\"," ++
     "\"parts\":{\"at_address\":\"0.40\",\"kept_for_fees\":\"0.05\",\"deposit\":\"3.80\",\"account_deposit\":null,\"signed\":\"0.12\"},\"agents\":[{\"index\":0,\"spent_today\":\"0.12\",\"pays_from\":\"node\"}],\"earnings\":{\"available\":\"0.00\",\"on_hold\":\"0.31\",\"security_hold\":\"0.00\"}}";
 
 const S = struct {
@@ -3170,4 +3240,97 @@ test "the last step of setting up gives the first thing to try, ready to copy" {
     try t.clickText("Open Unbrowse");
     t.settle(1);
     try std.testing.expect(t.hasText("Online"));
+}
+
+/// A balance with a top-up page: what a node on a live network or the devnet answers with while payments run.
+const money_top_up = "{\"balance\":\"4.20\",\"available_to_spend\":\"4.20\",\"needed_to_start\":\"0.00\",\"add_funds_url\":\"https://unbrowse.ai/fund/#node=0x1234567890abcdef1234567890abcdef12345678&chain=5042002&min=0.00&nonce=n3\",\"payments\":\"open\"," ++
+    "\"parts\":{\"at_address\":\"4.20\",\"kept_for_fees\":\"0.00\",\"deposit\":\"0.00\",\"account_deposit\":null,\"signed\":\"0.00\"},\"agents\":[],\"earnings\":{\"available\":\"0.00\"}}";
+
+/// The same after a top-up landed: the count the badge must show next.
+const money_topped = "{\"balance\":\"6.20\",\"available_to_spend\":\"6.20\",\"needed_to_start\":\"0.00\",\"add_funds_url\":\"https://unbrowse.ai/fund/#node=0x1234567890abcdef1234567890abcdef12345678&chain=5042002&min=0.00&nonce=n4\",\"payments\":\"open\"," ++
+    "\"parts\":{\"at_address\":\"6.20\",\"kept_for_fees\":\"0.00\",\"deposit\":\"0.00\",\"account_deposit\":null,\"signed\":\"0.00\"},\"agents\":[],\"earnings\":{\"available\":\"0.00\"}}";
+
+/// A live network whose Settlement isn't deployed: no payments, so no top-up page to link.
+const money_closed = "{\"balance\":\"0.00\",\"available_to_spend\":\"0.00\",\"needed_to_start\":\"0.00\",\"add_funds_url\":null,\"payments\":\"not_open\"," ++
+    "\"parts\":{\"at_address\":\"0.00\",\"kept_for_fees\":\"0.00\",\"deposit\":\"0.00\",\"account_deposit\":null,\"signed\":\"0.00\"},\"agents\":[],\"earnings\":{\"available\":\"0.00\"}}";
+
+test "the balance badge sits on every screen, tops up, and shows a top-up that lands" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.money, money_top_up);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    a.go(.node);
+    t.settle(1);
+    try std.testing.expect(t.hasText("$4.20  Top up"));
+    // Settings doesn't ask the node for money: the badge is there because the frame around every screen reads it.
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expect(t.hasText("$4.20  Top up"));
+    snap(&t, "test-credit-badge");
+    // One press is Money's Add funds, from wherever the owner stands.
+    try t.clickText("$4.20  Top up");
+    try std.testing.expectEqualStrings("add_funds {}", a.store.lastLog());
+    // A top-up that lands moves the badge without the owner leaving the screen.
+    a.store.put(.money, money_topped);
+    t.frame();
+    try std.testing.expect(t.hasText("$6.20  Top up"));
+    try std.testing.expect(!t.hasText("$4.20  Top up"));
+}
+
+test "with payments not open the badge shows the count and no dead top-up" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"https://rpc.testnet.arc.io\",\"deployment\":null,\"payments\":\"not_open\"}");
+    a.store.put(.money, money_closed);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    a.go(.routes);
+    t.settle(1);
+    try std.testing.expect(t.hasText("$0.00"));
+    try std.testing.expect(t.hasText("Payments not open yet"));
+    try std.testing.expect(!t.containsText("Top up"));
+    try std.testing.expectError(error.TextNotFound, t.clickText("$0.00  Top up"));
+    try std.testing.expectEqualStrings("", a.store.lastLog());
+}
+
+test "simple mode screens render cleanly without protocol jargon" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, settings_basic);
+    a.finish_due = false;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Make money sharing your APIs"));
+    try std.testing.expect(t.hasText("Advanced mode"));
+    try std.testing.expect(!t.hasText("Join the peer network"));
+    snap(&t, "simple-settings");
+
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Balance"));
+    try std.testing.expect(!t.hasText("Already have USDC?"));
+    snap(&t, "simple-money");
+
+    a.go(.vault);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Logins & Cards"));
+    try std.testing.expect(t.hasText("Signed-in sites"));
+    try std.testing.expect(!t.hasText("Cookies"));
+    snap(&t, "simple-vault");
 }

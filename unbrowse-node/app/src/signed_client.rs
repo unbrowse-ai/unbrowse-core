@@ -148,3 +148,7 @@ pub fn send(
     }
     Ok(Answer { status, headers, body })
 }
+
+#[cfg(test)]
+#[path = "signed_client_cov_tests.rs"]
+mod signed_client_cov_tests;

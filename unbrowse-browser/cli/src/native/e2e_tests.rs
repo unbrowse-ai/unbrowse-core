@@ -1916,6 +1916,120 @@ async fn e2e_stale_presentational_iframe_ref_recovers_for_read_and_hover() {
     assert_success(&execute_command(&json!({"action": "close"}), &mut state).await);
 }
 
+/// A page's own script takes away a cross-site frame (which holds another) and then asks the site for much, as a
+/// single-page app moving to its next step does, and the page's button still takes a click: a frame that is gone is no
+/// frame a click can reach, so the check before a click does not refuse it for having no session, however many of the
+/// browser's events came between.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_frame_the_page_took_away_does_not_refuse_a_click() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 4096];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let body = if request.starts_with("GET /outer ") {
+                    format!("<!doctype html><p>outer</p><iframe src='http://127.0.0.1:{port}/inner'></iframe>")
+                } else if request.starts_with("GET /inner ") {
+                    "<!doctype html><p>inner</p>".to_string()
+                } else if request.starts_with("GET /ping") {
+                    String::new()
+                } else {
+                    format!(
+                        "<!doctype html><iframe id='f' src='http://localhost:{port}/outer'></iframe>\
+                         <button onclick=\"document.title='clicked'\">Go on</button>\
+                         <script>window.moveOn=async()=>{{document.getElementById('f').remove();\
+                         for(let i=0;i<1500;i++){{await fetch('/ping?'+i).catch(()=>{{}});}}document.title='moved';}}</script>"
+                    )
+                };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({"id": "1", "action": "launch", "headless": true}), &mut state).await);
+    assert_success(&execute_command(&json!({"id": "2", "action": "navigate", "url": format!("http://127.0.0.1:{port}/")}), &mut state).await);
+    for _ in 0..40 {
+        let _ = execute_command(&json!({"id": "s", "action": "snapshot"}), &mut state).await;
+        if state.iframe_sessions.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(state.iframe_sessions.len() >= 2, "both cross-site frames attached: {:?}", state.iframe_sessions);
+    // The page moves on by itself, between two of the caller's commands: nothing reads the browser's events meanwhile.
+    let client = state.browser.as_ref().unwrap().client.clone();
+    let session = state.browser.as_ref().unwrap().active_session_id().unwrap().to_string();
+    client.send_command("Runtime.evaluate", Some(json!({"expression": "moveOn()"})), Some(&session)).await.unwrap();
+    for _ in 0..300 {
+        let title = client.send_command("Runtime.evaluate", Some(json!({"expression": "document.title", "returnByValue": true})), Some(&session)).await.unwrap_or_default();
+        if title["result"]["value"] == "moved" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let snapshot = execute_command(&json!({"id": "4", "action": "snapshot"}), &mut state).await;
+    assert_success(&snapshot);
+    let button = get_data(&snapshot)["refs"].as_object().unwrap().iter().find(|(_, n)| n["role"] == "button").map(|(r, _)| r.clone()).expect("the page's button");
+    let click = execute_command(&json!({"id": "5", "action": "click", "selector": format!("@{button}")}), &mut state).await;
+    assert_success(&click);
+    let title = execute_command(&json!({"id": "6", "action": "evaluate", "script": "document.title"}), &mut state).await;
+    assert_success(&title);
+    assert_eq!(get_data(&title)["result"], "clicked");
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+/// The other side of [`e2e_a_frame_the_page_took_away_does_not_refuse_a_click`]: a frame of another process that is still
+/// on the page, whose session no longer answers, is one a dispatch may reach, and the check that can't be armed there
+/// refuses, as it always did.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_frame_still_on_the_page_with_no_session_still_refuses_a_click() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 4096];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let body = if request.starts_with("GET /child ") {
+                    "<!doctype html><p>child</p>".to_string()
+                } else {
+                    format!("<!doctype html><iframe src='http://localhost:{port}/child'></iframe><button>Go on</button>")
+                };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({"id": "1", "action": "launch", "headless": true}), &mut state).await);
+    assert_success(&execute_command(&json!({"id": "2", "action": "navigate", "url": format!("http://127.0.0.1:{port}/")}), &mut state).await);
+    for _ in 0..40 {
+        let _ = execute_command(&json!({"id": "s", "action": "snapshot"}), &mut state).await;
+        if !state.iframe_sessions.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let held = state.iframe_sessions.clone();
+    let frame_session = held.values().next().expect("the cross-site frame attached").clone();
+    let client = state.browser.as_ref().unwrap().client.clone();
+    let session = state.browser.as_ref().unwrap().active_session_id().unwrap().to_string();
+    client.send_command("Target.detachFromTarget", Some(json!({"sessionId": frame_session})), Some(&session)).await.unwrap();
+    let armed = super::unbrowse::world::arm(&client, &session, &held).await;
+    assert!(armed.is_err(), "a frame still on the page with no session is not armed past: {armed:?}");
+    let _ = super::unbrowse::world::disarm(&client, &session, &held).await;
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_presentational_cross_origin_iframe_refs_support_fill_and_inputvalue() {
@@ -4583,133 +4697,66 @@ async fn e2e_state_management() {
 #[tokio::test]
 #[ignore]
 async fn e2e_save_state_cross_domain() {
+    let (origin_a, server_a) = start_raw_http_server(html_response("<p>A</p>")).await;
+    let (loopback_b, server_b) = start_raw_http_server(html_response("<p>B</p>")).await;
+    // Cookies are scoped to hosts, so two ports on the same IP would be insufficient.
+    let origin_b = loopback_b.replacen("127.0.0.1", "localhost", 1);
+    let fixtures = [
+        (&origin_a, "127.0.0.1", "cookie_a", "value_a", "key_a"),
+        (&origin_b, "localhost", "cookie_b", "value_b", "key_b"),
+    ];
     let mut state = DaemonState::new();
-
-    // Launch
-    let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    // Navigate to domain A and set cookie + localStorage
-    let resp = execute_command(
-        &json!({ "id": "2", "action": "navigate", "url": "https://httpbin.org/html" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({
-            "id": "3", "action": "cookies_set",
-            "name": "domainA_cookie", "value": "from_httpbin"
-        }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({
-            "id": "4", "action": "storage_set",
-            "type": "local", "key": "domainA_key", "value": "domainA_val"
-        }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    // Navigate to domain B and set cookie + localStorage
-    let resp = execute_command(
-        &json!({ "id": "5", "action": "navigate", "url": "https://example.com" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({
-            "id": "6", "action": "cookies_set",
-            "name": "domainB_cookie", "value": "from_example"
-        }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({
-            "id": "7", "action": "storage_set",
-            "type": "local", "key": "domainB_key", "value": "domainB_val"
-        }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    // Save state (currently on example.com)
-    let tmp_state = std::env::temp_dir()
-        .join("agent-browser-e2e-cross-domain-state.json")
-        .to_string_lossy()
-        .to_string();
-    let resp = execute_command(
-        &json!({ "id": "8", "action": "state_save", "path": &tmp_state }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    // Read and verify saved state
-    let saved = std::fs::read_to_string(&tmp_state).expect("State file should exist");
-    let state_data: serde_json::Value = serde_json::from_str(&saved).unwrap();
-
-    // Verify BOTH domain cookies are present
-    let cookies = state_data["cookies"].as_array().unwrap();
-    let has_domain_a = cookies.iter().any(|c| c["name"] == "domainA_cookie");
-    let has_domain_b = cookies.iter().any(|c| c["name"] == "domainB_cookie");
-    assert!(
-        has_domain_a,
-        "Should include cross-domain cookie from httpbin.org: {:?}",
-        cookies
+    assert_success(
+        &exec(
+            &json!({"id": "1", "action": "launch", "headless": true}),
+            &mut state,
+        )
+        .await,
     );
-    assert!(
-        has_domain_b,
-        "Should include cookie from example.com: {:?}",
-        cookies
-    );
+    for (origin, _, cookie, value, key) in fixtures {
+        for command in [
+            json!({"id": "2", "action": "navigate", "url": origin}),
+            json!({"id": "3", "action": "cookies_set", "name": cookie, "value": value}),
+            json!({"id": "4", "action": "storage_set", "type": "local", "key": key, "value": value}),
+        ] {
+            assert_success(&exec(&command, &mut state).await);
+        }
+    }
 
-    // Verify BOTH origins' localStorage are present
-    let origins = state_data["origins"].as_array().unwrap();
-    let has_origin_a = origins.iter().any(|o| {
-        o["origin"].as_str().is_some_and(|s| s.contains("httpbin"))
-            && o["localStorage"]
-                .as_array()
-                .is_some_and(|ls| ls.iter().any(|e| e["name"] == "domainA_key"))
-    });
-    let has_origin_b = origins.iter().any(|o| {
-        o["origin"].as_str().is_some_and(|s| s.contains("example"))
-            && o["localStorage"]
-                .as_array()
-                .is_some_and(|ls| ls.iter().any(|e| e["name"] == "domainB_key"))
-    });
-    assert!(
-        has_origin_a,
-        "Should include localStorage from httpbin.org origin: {:?}",
-        origins
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    assert_success(
+        &exec(
+            &json!({"id": "5", "action": "state_save", "path": path}),
+            &mut state,
+        )
+        .await,
     );
-    assert!(
-        has_origin_b,
-        "Should include localStorage from example.com origin: {:?}",
-        origins
-    );
+    assert_success(&exec(&json!({"id": "6", "action": "close"}), &mut state).await);
+    server_a.abort();
+    server_b.abort();
 
-    // Clean up
-    let _ = std::fs::remove_file(&tmp_state);
-
-    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
-    assert_success(&resp);
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let cookies = saved["cookies"].as_array().unwrap();
+    let origins = saved["origins"].as_array().unwrap();
+    for (origin, host, cookie, value, key) in fixtures {
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c["domain"] == host && c["name"] == cookie && c["value"] == value),
+            "missing {cookie} for {host}"
+        );
+        let stored = origins
+            .iter()
+            .find(|entry| entry["origin"] == origin.as_str())
+            .and_then(|entry| entry["localStorage"].as_array());
+        assert!(
+            stored.is_some_and(|items| items
+                .iter()
+                .any(|item| item["name"] == key && item["value"] == value)),
+            "missing {key} in local storage for {origin}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11963,6 +12010,59 @@ async fn e2e_tab_new_inherits_user_agent_and_headers() {
     .await;
     assert_success(&resp);
     assert_eq!(get_data(&resp)["result"], "ab-tab-new-test/1.0");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// A headless launch is still Chrome: no tab names the launch mode, in the
+/// request it sends or to the page's own script, and the client hints stay the
+/// browser's own. A site that refuses `HeadlessChrome` cuts the connection
+/// before any page, which is how the node's hands browser lost a booking site
+/// its walk could read.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_headless_tab_names_chrome_not_its_launch_mode() {
+    let (base_url, _server) = start_echo_server().await;
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    for (n, action) in [("2", "navigate"), ("3", "tab_new")] {
+        let resp = execute_command(
+            &json!({ "id": n, "action": action, "url": format!("{}/{action}", base_url) }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+
+        let resp = execute_command(
+            &json!({
+                "id": format!("{n}-read"), "action": "evaluate",
+                "script": "({ sent: JSON.parse(document.body.innerText).headers['User-Agent'], said: navigator.userAgent, brands: navigator.userAgentData.brands.map(b => b.brand) })",
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        let read = &get_data(&resp)["result"];
+        for key in ["sent", "said"] {
+            let ua = read[key].as_str().unwrap_or_default();
+            assert!(
+                ua.contains("Chrome/") && !ua.contains("HeadlessChrome"),
+                "{action}: the {key} user agent names the launch mode: {read}"
+            );
+        }
+        assert!(
+            read["brands"].as_array().is_some_and(|b| !b.is_empty()),
+            "{action}: the client hints were dropped with the launch mode: {read}"
+        );
+    }
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     assert_success(&resp);
