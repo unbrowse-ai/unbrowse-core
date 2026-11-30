@@ -64,7 +64,7 @@ jobs:
     name: MCP check (no model)
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') }}
-    runs-on: macos-15
+    runs-on: boat-large
     timeout-minutes: 45
     permissions:
       contents: read
@@ -150,7 +150,16 @@ jobs:
         continue-on-error: true
         run: |
           # The canary site is reached at a public https address (a node's browser never browses this machine).
-          command -v cloudflared > /dev/null || brew install cloudflared
+          if ! command -v cloudflared > /dev/null; then
+            if [ "$(uname -s)" = "Linux" ]; then
+              curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared"
+              chmod +x "$RUNNER_TEMP/cloudflared"
+              echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+              export PATH="$RUNNER_TEMP:$PATH"
+            else
+              brew install cloudflared
+            fi
+          fi
           python3 -I test-banks/attack/run_attack.py --node unbrowse-node/target/debug/unbrowse-node --unb "$UNB" \
             --browser "$UNBROWSE_BROWSER" --out "$RUNNER_TEMP/check/attack"
       - name: Skills against the node's tools
