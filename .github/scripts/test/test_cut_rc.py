@@ -396,7 +396,10 @@ import os, sys
 args = [arg for arg in sys.argv[1:] if arg != "--paginate"]
 open({str(log)!r}, "a").write(os.environ.get("GH_TOKEN", "") + " " + " ".join(args) + "\\n")
 url = args[1] if len(args) > 1 else ""
-if "/git/commits/" in url:
+if "actions/artifacts?name=coverage-summary-" in url and os.environ.get("FAIL_ARTIFACT_LIST") == "1":
+    print("fixture: artifact list failed", file=sys.stderr)
+    sys.exit(42)
+elif "/git/commits/" in url:
     print("9" * 40)
 elif "/git/trees/" in url:
     print({listing!r}, end="")
@@ -409,7 +412,7 @@ elif url.endswith("/zip") and "/77/" in url:
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
         return fake.parent, log, digest
 
-    def release_then_gate(self, core_token, *gate_args):
+    def release_then_gate(self, core_token, *gate_args, fail_artifact_list=False):
         """release.yml's core-bench step, then promotion-gate.sh with what it handed on, as public runs them."""
         doc = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
         job = doc["jobs"]["core-bench"]
@@ -433,6 +436,8 @@ elif url.endswith("/zip") and "/77/" in url:
             (out / "clean.txt").write_text("PUBLIC_CLEAN_OK tree=" + "9" * 40 + " files=3 findings=0\n")
             gate_env = {**env, "CORE_BENCH_DIR": str(work / "bench")}
             gate_env.pop("CORE_TOKEN")
+            if fail_artifact_list:
+                gate_env["FAIL_ARTIFACT_LIST"] = "1"
             r = subprocess.run(["sh", str(ROOT / ".github/scripts/promotion-gate.sh"), "9" * 40, str(out),
                                 *gate_args], cwd=ROOT,
                                env=gate_env, capture_output=True, text=True)
@@ -454,6 +459,25 @@ elif url.endswith("/zip") and "/77/" in url:
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(f"no gate-1k-src-{digest} from unbrowse-ai/unbrowse-core", r.stdout)
         self.assertNotIn("unbrowse-core/actions", log)
+
+    def test_an_artifact_api_failure_stops_promotion(self):
+        _, result, calls, _ = self.release_then_gate("", "--pre-tag", fail_artifact_list=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not list artifacts for unbrowse-ai/unbrowse", result.stderr)
+        self.assertNotIn("gate-bank-full-", calls)
+
+    def test_the_release_pr_stops_when_the_cleaner_fails(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/promotion-gate.yml").read_text())
+        step = next(s for s in workflow["jobs"]["release"]["steps"] if s.get("name") == "The tree is clean for public")
+        with tempfile.TemporaryDirectory() as tmp:
+            cleaner = pathlib.Path(tmp) / "python3"
+            cleaner.write_text('#!/bin/sh\necho "fixture: cleaner refused" >&2\nexit 42\n')
+            cleaner.chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "RUNNER_TEMP": tmp,
+                   "GITHUB_REPOSITORY": "unbrowse-ai/unbrowse-core"}
+            result = subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True, text=True)
+        self.assertIn("fixture: cleaner refused", result.stderr)
+        self.assertEqual(result.returncode, 42)
 
     def test_a_public_main_pull_request_checks_everything_the_tag_does_except_the_core_bench(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/promotion-gate.yml").read_text())

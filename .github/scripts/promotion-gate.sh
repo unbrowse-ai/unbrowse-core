@@ -34,8 +34,11 @@ fetch() { # fetch <repo> <artifact name> <token> [jq selector]
     echo "no token to read $1's artifacts: $2 is UNMEASURED"
     return 0
   fi
-  id=$(GH_TOKEN=$3 gh api "repos/$1/actions/artifacts?name=$2&per_page=100" \
-    --jq "${4:-[.artifacts[] | select(.expired | not)][0].id // empty}" || true)
+  if ! id=$(GH_TOKEN=$3 gh api "repos/$1/actions/artifacts?name=$2&per_page=100" \
+    --jq "${4:-[.artifacts[] | select(.expired | not)][0].id // empty}"); then
+    echo "could not list artifacts for $1: $2" >&2
+    return 1
+  fi
   if [ -z "$id" ]; then
     echo "no artifact $2 in $1: its part is UNMEASURED"
     return 0
