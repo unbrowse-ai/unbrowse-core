@@ -533,9 +533,21 @@ fn shared_with(site: &str, keys: &dyn unbrowse_core::KeyStore) -> Option<crate::
         Err(e) => return why_not(&e),
     };
     recipe.sign_in = None;
-    let text = String::from_utf8(crate::recipe::canonical(&recipe)).unwrap_or_default();
+    let bytes = crate::recipe::canonical(&recipe);
+    let text = String::from_utf8(bytes.clone()).unwrap_or_default();
     if typed.iter().filter(|t| t.chars().count() >= 3).any(|t| crate::recipe::still_carries(&text, t)) {
         return why_not("it would still say the account it signs in as");
+    }
+    // Also check the actual vault secret (and `account:secret` Basic-auth pair) against the compiled sign-in bytes:
+    // on an unorthodox login flow where the password survived outside the masked vault slot, it must never leave.
+    if let Ok(secret) = crate::vault::secret_for(&keep, keys, &login) {
+        let pair = zeroize::Zeroizing::new(format!("{}:{}", login.account, secret.as_str()));
+        if (secret.chars().count() >= 3 && crate::recipe::still_carries(&text, secret.as_str())) || crate::recipe::still_carries(&text, pair.as_str()) {
+            return why_not("it would still carry the vault secret");
+        }
+    }
+    if let Err(e) = crate::recipe::leaks(&bytes) {
+        return why_not(&e);
     }
     if let Err(e) = crate::recipe::sign_in_admitted(&recipe, &site) {
         return why_not(&e);

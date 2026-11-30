@@ -1,0 +1,22 @@
+{
+  "claim": "Programmatic PII and unorthodox credential detector catches short passwords, encoded login payloads, emails, phones, SSNs, and IBANs without false positives",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-detector",
+    "--quiet"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/detector/src/**"
+  ],
+  "role": "source",
+  "against": "b50a5d53",
+  "qualified": {
+    "at": "2026-11-30T14:43:44.930247+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

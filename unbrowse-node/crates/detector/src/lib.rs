@@ -23,6 +23,7 @@ pub mod exclude;
 pub mod format;
 mod keys;
 mod named;
+pub mod pii;
 pub mod random;
 pub mod synth;
 
