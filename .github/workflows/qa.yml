@@ -89,7 +89,7 @@ jobs:
   # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
   place:
     name: Where the agent jobs run
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: read
@@ -134,7 +134,7 @@ jobs:
   # never look. A plain job, on a hosted machine (#787).
   passed:
     name: Look up the pull request's run
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: read
@@ -166,7 +166,7 @@ jobs:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'push' || needs.passed.outputs.hit != 'true')
     # A plain build, no agent: on a hosted Mac (#787), so the one Mac slot stays for an agent job. Lewis's Mac and
     # GitHub's macos-15 are both Apple-silicon macOS, so the archive runs on whichever the place job picks.
-    runs-on: macos-15
+    runs-on: boat-large
     timeout-minutes: 45
     permissions:
       contents: read
@@ -750,7 +750,7 @@ jobs:
     name: Skill triggers, remembered
     needs: skills
     if: needs.skills.outputs.pass == 'true' && needs.skills.outputs.key != ''
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions: {}
     steps:
@@ -766,7 +766,7 @@ jobs:
   # model, no build, no secret.
   coverage:
     name: Journey coverage
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       contents: read
@@ -813,7 +813,7 @@ jobs:
     name: QA report
     needs: [check, qa, skills, coverage, bank]
     if: always() && needs.qa.result != 'skipped'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     permissions:
       contents: read
     steps:
@@ -932,3 +932,38 @@ jobs:
       conclusion: ${{ (contains(needs.*.result, 'failure') && 'failure') || (contains(needs.*.result, 'cancelled') && 'cancelled') || 'success' }}
     secrets:
       DASHBOARD_INGEST_KEY: ${{ secrets.DASHBOARD_INGEST_KEY }}
+
+  # 100 bench (full gate bank): runs on staging only after the slice gate (`bank`) succeeds.
+  bank-full:
+    name: Gate bank (100 bench)
+    needs: [build, bank]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/gate-bank.yml
+    with:
+      scope: full
+      build_digest: ${{ needs.build.outputs.digest }}
+    secrets:
+      OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+      OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+      RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
+
+  # 1000 bench (top1k): runs on staging only after the 100 bench (`bank-full`) succeeds.
+  bank-1k:
+    name: Gate bank (1000 bench)
+    needs: [build, bank-full]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/gate-bank.yml
+    with:
+      scope: top1k
+      shards: "25"
+      build_digest: ${{ needs.build.outputs.digest }}
+    secrets:
+      OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+      OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+      RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
