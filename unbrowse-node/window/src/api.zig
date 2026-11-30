@@ -51,6 +51,8 @@ pub const Net = struct {
     /// When nothing first answered since the node was last reached (seconds;
     /// 0 while it answers).
     down_since: std.atomic.Value(i64) = .init(0),
+    /// The window runs from a place that doesn't last (a disk image): it starts no node from there.
+    hold_node: bool = false,
 
     pub fn init(n: *Net, gpa: std.mem.Allocator, io: std.Io, home: []const u8, exe_dir: []const u8) !void {
         n.* = .{
@@ -142,6 +144,13 @@ pub const Net = struct {
                     n.io.sleep(.fromMilliseconds(250), .awake) catch {};
                     continue;
                 },
+                // The connection failed before anything was sent (a connect a signal interrupted, say): nothing reached
+                // the node, so it is asked again, a few times, without starting one.
+                error.NotSent => {
+                    if (!sendAgain(tries)) return said(a, 0, "Can't reach the node on this machine.");
+                    n.io.sleep(.fromMilliseconds(100), .awake) catch {};
+                    continue;
+                },
                 error.Failed => {
                     var r = said(a, 0, "The node's answer couldn't be read.");
                     r.unread = true;
@@ -155,7 +164,7 @@ pub const Net = struct {
         }
     }
 
-    fn postOnce(n: *Net, a: std.mem.Allocator, cmd: []const u8, body: []const u8) error{ Unreachable, Failed, NotTheNodes }!Reply {
+    fn postOnce(n: *Net, a: std.mem.Allocator, cmd: []const u8, body: []const u8) error{ Unreachable, NotSent, Failed, NotTheNodes }!Reply {
         var pbuf: [128]u8 = undefined;
         const path = std.fmt.bufPrint(&pbuf, "/owner/{s}", .{cmd}) catch return error.Failed;
         var tbuf: [256]u8 = undefined;
@@ -173,7 +182,7 @@ pub const Net = struct {
     /// request. Only a refused connection is `Unreachable`, so the caller tries
     /// again: a command that reached the node (a faucet, a payment) must never
     /// run twice.
-    fn exchange(n: *Net, a: std.mem.Allocator, method: std.http.Method, path: []const u8, body: ?[]const u8, token: []const u8) error{ Unreachable, Failed, NotTheNodes }!Reply {
+    fn exchange(n: *Net, a: std.mem.Allocator, method: std.http.Method, path: []const u8, body: ?[]const u8, token: []const u8) error{ Unreachable, NotSent, Failed, NotTheNodes }!Reply {
         var ubuf: [256]u8 = undefined;
         const uri = std.Uri.parse(n.url(&ubuf, path)) catch return error.Failed;
         var s: Signed = undefined;
@@ -186,7 +195,8 @@ pub const Net = struct {
             .extra_headers = &headers,
         }) catch |e| return switch (e) {
             error.ConnectionRefused => error.Unreachable,
-            else => error.Failed,
+            // Opening the connection failed and nothing was written: the request never reached the node.
+            else => error.NotSent,
         };
         defer req.deinit();
         if (body) |b| {
@@ -240,6 +250,7 @@ pub const Net = struct {
     /// node the window found running, and only once nothing has answered for
     /// a few seconds (`mayStart`).
     pub fn startNode(n: *Net) void {
+        if (n.hold_node) return;
         const now = std.Io.Clock.real.now(n.io).toSeconds();
         _ = n.down_since.cmpxchgStrong(0, now, .acq_rel, .acquire);
         if (!mayStart(n.found.load(.acquire), now - n.down_since.load(.acquire))) return;
@@ -253,9 +264,11 @@ pub const Net = struct {
         const exe = if (std.Io.Dir.cwd().access(n.io, beside, .{}) catch null) |_| beside else name;
         var lbuf: [600]u8 = undefined;
         const log = std.fmt.bufPrint(&lbuf, "{s}/node.log", .{n.dir}) catch return;
+        // A new account has no ~/.unbrowse yet: node.log goes in it, and a shell can't open a file in a folder that
+        // isn't there, so the node would never start.
+        std.Io.Dir.cwd().createDirPath(n.io, n.dir) catch {};
         if (windows) {
             // A child outlives its parent on Windows; it runs without a console window, this run's output in node.log.
-            std.Io.Dir.cwd().createDirPath(n.io, n.dir) catch {};
             const f = std.Io.Dir.cwd().createFile(n.io, log, .{}) catch return;
             defer f.close(n.io);
             _ = std.process.spawn(n.io, .{ .argv = &.{exe}, .stdin = .ignore, .stdout = .{ .file = f }, .stderr = .{ .file = f }, .create_no_window = true }) catch return;
@@ -686,4 +699,16 @@ test "a reply the window words itself can be wiped like one the node sent" {
     // What a finished job does to every reply; a body in the program's constants stops the window here.
     std.crypto.secureZero(u8, r.body);
     try std.testing.expect(std.mem.allEqual(u8, r.body, 0));
+}
+
+/// Whether a request that never reached the node is sent again after `tries` tries: three in all, then the owner is
+/// told the node can't be reached.
+fn sendAgain(tries: u32) bool {
+    return tries < 2;
+}
+
+test "a request that never reached the node is tried again, three times in all" {
+    try std.testing.expect(sendAgain(0));
+    try std.testing.expect(sendAgain(1));
+    try std.testing.expect(!sendAgain(2));
 }

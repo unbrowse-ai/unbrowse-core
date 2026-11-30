@@ -785,6 +785,15 @@
         "browser": {
           "type": "boolean"
         },
+        "route_id": {
+          "type": "string"
+        },
+        "replaced": {
+          "type": "string"
+        },
+        "learned_again": {
+          "type": "string"
+        },
         "outcome": {
           "$ref": "#/types/Outcome"
         },
@@ -1269,6 +1278,12 @@
             "picked_by": {
               "type": "string"
             },
+            "learned_routes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "outcome": {
               "$ref": "#/types/Outcome"
             },
@@ -1280,6 +1295,12 @@
             },
             "ask": {
               "type": "string"
+            },
+            "notes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "route_failed": {
               "$ref": "#/types/RouteFailure"
@@ -1758,6 +1779,31 @@
       ],
       "additionalProperties": false
     },
+    "ForPerson": {
+      "title": "ForPerson",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "link",
+            "dialog",
+            "app"
+          ]
+        },
+        "url": {
+          "type": "string"
+        },
+        "say": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "say"
+      ],
+      "additionalProperties": false
+    },
     "Funding": {
       "title": "Funding",
       "type": "object",
@@ -1951,6 +1997,22 @@
           "required": [
             "card",
             "merchant"
+          ],
+          "additionalProperties": false
+        },
+        "login": {
+          "type": "object",
+          "properties": {
+            "site": {
+              "type": "string"
+            },
+            "account": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "site",
+            "account"
           ],
           "additionalProperties": false
         }
@@ -3073,7 +3135,8 @@
             "unbrowse_call",
             "unbrowse_browse",
             "unbrowse_challenge",
-            "unbrowse_search"
+            "unbrowse_search",
+            "unbrowse_setup"
           ]
         },
         "args": {
@@ -3387,8 +3450,12 @@
           "type": "string",
           "enum": [
             "auto",
-            "manual"
+            "manual",
+            "phone"
           ]
+        },
+        "approve": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -3397,7 +3464,8 @@
         "account",
         "created",
         "used",
-        "how"
+        "how",
+        "approve"
       ],
       "additionalProperties": false
     },
@@ -3542,6 +3610,12 @@
             "null"
           ]
         },
+        "account_link": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "peer": {
           "type": [
             "string",
@@ -3560,6 +3634,7 @@
         "public",
         "gateway",
         "url",
+        "account_link",
         "peer",
         "keys"
       ],
@@ -3868,6 +3943,24 @@
               "items": {
                 "$ref": "#/types/RouteStep"
               }
+            },
+            "verdict": {
+              "type": "string",
+              "enum": [
+                "agreed",
+                "differed",
+                "failed",
+                "cannot-tell"
+              ]
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "was": {
+              "type": "string"
             }
           },
           "required": [
@@ -4229,6 +4322,12 @@
             "null"
           ]
         },
+        "advanced": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "peer_network": {
           "type": "boolean"
         },
@@ -4269,6 +4368,9 @@
         },
         "chain": {
           "type": "string"
+        },
+        "chain_chosen": {
+          "type": "boolean"
         },
         "max_fetch_usdc": {
           "type": "number"
@@ -4326,6 +4428,7 @@
         "share_preview_told",
         "private_network",
         "terms_accepted",
+        "advanced",
         "peer_network",
         "light",
         "serve_kept",
@@ -4336,6 +4439,7 @@
         "passkeys",
         "passkeys_never",
         "chain",
+        "chain_chosen",
         "max_fetch_usdc",
         "deposit_floor_usdc",
         "coin_dev_buy_bps",
@@ -4347,6 +4451,111 @@
         "bounty_auto",
         "keep_card_codes",
         "accept_bearer"
+      ],
+      "additionalProperties": false
+    },
+    "Setup": {
+      "title": "Setup",
+      "type": "object",
+      "properties": {
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/SetupStep"
+          }
+        },
+        "left": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "did": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "said": {
+          "type": "string"
+        },
+        "person": {
+          "anyOf": [
+            {
+              "$ref": "#/types/ForPerson"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "steps",
+        "left",
+        "did",
+        "ok",
+        "said",
+        "person"
+      ],
+      "additionalProperties": false
+    },
+    "SetupStatus": {
+      "title": "SetupStatus",
+      "type": "object",
+      "properties": {
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/SetupStep"
+          }
+        },
+        "left": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "steps",
+        "left"
+      ],
+      "additionalProperties": false
+    },
+    "SetupStep": {
+      "title": "SetupStep",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "done": {
+          "type": "boolean"
+        },
+        "optional": {
+          "type": "boolean"
+        },
+        "said": {
+          "type": "string"
+        },
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/types/Next"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "done",
+        "optional",
+        "said",
+        "next"
       ],
       "additionalProperties": false
     },
@@ -5213,6 +5422,9 @@
         "browser_fetch": {
           "type": "boolean"
         },
+        "call_browser": {
+          "type": "boolean"
+        },
         "owner": {
           "$ref": "#/types/OwnerReach"
         }
@@ -5291,7 +5503,7 @@
     },
     {
       "tool": "unbrowse_do",
-      "description": "A site's JSON for a goal: calls its route, or, with none yet, walks url (a page that does it) once in the browser and keeps the answering call as the route, so the goal then skips the browser. Search terms in the url query (https://example.com/?q=rust) become inputs; a new value is a new call. A route answers only its own page or call address, varying only at inputs; another item, host or query key is learned afresh, never given another page's data. Network routes go first (how: network; paid as unbrowse_call says, nothing to approve): a fee over the owner's per-fetch max, or over budget_usdc when given: network_skipped; a fee not paid (daily limit, balance): payment_refused, with what the owner can do. Needs clicks or typing: how: browse, page open (in session, if given) with a snapshot: go on in unbrowse_browse; the call your steps send becomes the route. Reply: result (ok, data, retry, ignored_inputs), how (called|network|learned|browse), route.also_sends (non-read steps before the answer, a POST: read before calling again), optional inputs (filter, sort, next page) with options; more may appear as a learned route tries its page's controls in the background. result.more: inputs for a list's next page; none: it ended. Another page of the kind: the same call with its url, answered in a fraction of a second; many: one call with pages. Check data against your goal: you can tell what the node can't. Wrong (empty, another thing, suggestions, wrong tab): unbrowse_judge, then ask again.",
+      "description": "A site's JSON for a goal: calls its route, or, with none yet, walks url (a page that does it) once in the browser and keeps the answering call as the route, so the goal then skips the browser. Search terms in the url query (https://example.com/?q=rust) become inputs; a new value is a new call. A route answers only its own page or call address, varying only at inputs; another item, host or query key is learned afresh, never given another page's data. Network routes go first (how: network; paid as unbrowse_call says, nothing to approve); a fee over the owner's per-fetch max or budget_usdc: network_skipped; one not paid (daily limit, balance): payment_refused, saying what the owner can do. Needs clicks or typing: how: browse, page open (in session, if given) with a snapshot: go on in unbrowse_browse; the call your steps send becomes the route. Reply: result (ok, data, retry, ignored_inputs), how (called|network|learned|browse), route.also_sends (non-read steps before the answer, a POST: read before calling again), optional inputs (filter, sort, next page) with options, more as a learned route tries its page's controls. result.more: inputs for a list's next page; none: it ended. Another page of the kind: the same call with its url, answered in a fraction of a second; many: one call with pages. Check data against your goal: you can tell what the node can't. Wrong (empty, another thing, suggestions, wrong tab): unbrowse_judge, then ask again.",
       "method": "POST",
       "path": "/v1/do",
       "renamed": [],
@@ -5369,7 +5581,7 @@
                 "url"
               ]
             },
-            "description": "Instead of url, max 100 (objects or url strings), side by side; a page's goal and inputs win. Reply how: pages: each page's how, ms, data or error, in order; fields once per route. A site's first page goes first; its route answers the rest. A how: browse page isn't opened: ask it alone. Past wait_ms (40 s unsaid), pages still learning are how: working, in pending. The batch's ask (in next) collects it all; each page's own ask, that page; unbrowse_do of that page alone joins its walk."
+            "description": "Instead of url, max 100 (objects or url strings), side by side; a page's goal and inputs win. Reply how: pages, each page's how, ms, data or error, in order. A site's first page goes first; its route answers the rest. A how: browse page isn't opened: ask it alone. Past wait_ms (40 s unsaid), pages still learning are in pending (how: working); the batch's ask (in next) collects all, a page's own ask that page."
           },
           "browser": {
             "type": "string",
@@ -5378,7 +5590,7 @@
               "if_present",
               "never"
             ],
-            "description": "auto (default): when needed, fetched if missing and the owner allows; if_present: only one present; never: routes, network routes, plain requests only. Missing: error and outcome browser_missing, saying what and how to get it; ruled out: that error, outcome browser_declined, declined: true, nothing to install, next: the call with browser auto."
+            "description": "auto (default): when needed, fetched if missing and the owner allows; if_present: only one present; never: routes, network routes, plain requests only. Missing: outcome browser_missing, saying how to get it; ruled out: outcome browser_declined, declined: true, next: the call with browser auto."
           },
           "budget_usdc": {
             "type": "number",
@@ -5532,7 +5744,7 @@
     },
     {
       "tool": "unbrowse_browse",
-      "description": "The node's browser by hand, only for unbrowse_do's how: browse; not to read a page it answered (called, learned) or one of that kind (unbrowse_do with its url calls the route). Use no other browser: every step is learned (named by goal), unasked. A call sending what you typed becomes a route when it lands; a page only read, when you leave. Replies list learned; opening with a goal a route does gives route_for_goal: call that, don't click. Your session's tab is yours alone; a popup, sign-in or 3-D Secure window it opens takes your commands until it closes; idle 30 min, it closes. Each site's browser (site; default the last used) keeps its logins. Password box: fill <ref> vault:<site>:<account> to sign in, vault:new:<site>:<account> to sign up (see unbrowse_logins). A person check: try yourself first with unbrowse_challenge. Owner needed (an existing account with no vault login, a two-step code, a check unbrowse_challenge couldn't pass): ask_owner <what you need> shows it in their window; waits 5 min (--timeout <seconds>, max 1800); owner: done|declined|no_answer, then it's yours, signed in; you never see what they type. unbrowse_whoami's owner says if ask_owner can reach them (off: refused at once; tell the user what you need). A click that changed nothing, or a landing on a sign-in, gives needs_owner: true, next: ask_owner, never done: ask, don't click again. Not done either: outcome gone (error status, site not reached), challenge (a person check; next: the unbrowse_challenge call). An eval's own requests (fetch, XHR) are never learned; only click, fill and press teach. To pay: fill the checkout's other fields, then the card: fill <ref> vault:card:<label>:number|expiry|name (:cvv only if unbrowse_logins lists it). The first card fill on a checkout page waits for the owner's yes (one per card and page); you never see the card. From that ask until the owner calls the checkout finished or dismissed, the site and its checkout's hosts are theirs: only get url, get title and close go there (anything else can run the page's code), no route reaches them, and closing the tab doesn't end it. While any checkout waits, every site is held so and no route runs (a GET can commit an order). So ask_owner \"submit the payment\": the owner checks the order and pays, typing a code the vault doesn't keep; their Done gives the site back. Fields in a frame (a hosted card form) get snapshot refs. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref|selector>|main (back to the page), wait, back, reload, eval [--timeout <ms>] <js> (30 s, max 300000), screenshot, ask_owner, close (your tab).",
+      "description": "The node's browser by hand, only for unbrowse_do's how: browse; not to read a page it answered (called, learned) or one of that kind (unbrowse_do with its url calls the route). Use no other browser: every step is learned (named by goal), unasked. A call sending what you typed becomes a route when it lands; a page only read, when you leave. Replies list learned; opening with a goal a route does gives route_for_goal: call that, don't click. Your session's tab is yours alone; a popup, sign-in or 3-D Secure window it opens takes your commands until it closes; idle 30 min, it closes. Each site's browser (site; default the last used) keeps its logins. Password box: fill <ref> vault:<site>:<account> to sign in (fills the account name, submits: click nothing), vault:new:<site>:<account> to sign up, vault:ask:<site>:<account> for an account the vault lacks (see unbrowse_logins). A person check: try yourself first with unbrowse_challenge. Owner needed (a two-step code, a check unbrowse_challenge couldn't pass): ask_owner <what you need> shows it in their window; waits 5 min (--timeout <seconds>, max 1800), replying within wait_ms or still_working (collect with unbrowse_do ask); owner: done|declined|no_answer, then it's yours, signed in; you never see what they type. unbrowse_whoami's owner says if ask_owner can reach them (off: refused at once; tell the user what you need). A click that changed nothing, or a landing on a sign-in, gives needs_owner: true, next: ask_owner, never done: ask, don't click again. Not done either: outcome gone (error status, site not reached), challenge (a person check; next: unbrowse_challenge). An eval's own requests (fetch, XHR) are never learned; only click, fill and press teach. To pay: fill the checkout's other fields, then the card: fill <ref> vault:card:<label>:number|expiry|name (:cvv only if unbrowse_logins lists it); the first card fill on a page waits for the owner's yes; you never see the card. Then ask_owner \"submit the payment\": the owner checks the order and pays. Until they finish or dismiss it, every site takes only get url, get title and close, no route runs, and closing the tab doesn't end it. A card form's frame fields get snapshot refs. do: one command, its words; one a call: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref|selector>|main (the page), wait, back, reload, eval [--timeout <ms>] <js> (30 s, max 300 s), screenshot, ask_owner, close (your tab).",
       "method": "POST",
       "path": "/v1/browse",
       "renamed": [],
@@ -5540,7 +5752,8 @@
         "do",
         "goal",
         "session",
-        "site"
+        "site",
+        "wait_ms"
       ],
       "required": [
         "do"
@@ -5568,6 +5781,10 @@
           "session": {
             "type": "string",
             "description": "One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client."
+          },
+          "wait_ms": {
+            "type": "integer",
+            "description": "ask_owner: ms before still_working; 45000 unsaid."
           }
         },
         "required": [
@@ -5580,7 +5797,7 @@
     },
     {
       "tool": "unbrowse_challenge",
-      "description": "Pass a person check by eye. Each reply: address, title, text (secrets the vault filled or the owner typed said by name), asks (does it still ask); a picture (image, w x h CSS px, also saved at that path) only of a page that asks and may hold no such secret (as unbrowse_browse's screenshot), else note says why. One step per call: look, click x y, drag x y to_x to_y, type text (into the focused field), press key, wait ms (default 1000, max 20000), done (you think it passed); x, y: CSS px of the picture. Go on until asks is false. site, session as in unbrowse_browse. For a check you can see (checkbox, image grid, slider, queue) when unbrowse_browse says the owner is needed; sign-ins and codes stay ask_owner.",
+      "description": "Pass a person check by eye. Each reply: address, title, text (secrets the vault filled or the owner typed said by name), asks (does it still ask); a picture (image, w x h CSS px, also saved at that path) only of a page that asks and may hold no such secret, else note says why. One step per call: look, click x y, drag x y to_x to_y, hold x y ms (10000 unsaid), type text (focused field), press key, wait ms (default 1000, max 20000), done (you think it passed), solve (the node ticks the page's own box first, then its solver answers a page that still asks: free, and inside a timer; try it first); x, y: CSS px of the picture. Go on until asks is false. site, session as in unbrowse_browse. For a check you can see (checkbox, image grid, slider, hold, queue) when unbrowse_browse says the owner is needed; sign-ins and codes stay ask_owner.",
       "method": "POST",
       "path": "/v1/challenge",
       "renamed": [],
@@ -5588,8 +5805,10 @@
         "action",
         "key",
         "ms",
+        "quick",
         "session",
         "site",
+        "steps",
         "text",
         "to_x",
         "to_y",
@@ -5613,10 +5832,12 @@
               "look",
               "click",
               "drag",
+              "hold",
               "type",
               "press",
               "wait",
-              "done"
+              "done",
+              "solve"
             ]
           },
           "url": {
@@ -5655,6 +5876,17 @@
           },
           "ms": {
             "type": "integer"
+          },
+          "quick": {
+            "type": "boolean",
+            "description": "A hand step (click/drag/type/press) with no picture or read after it, to beat a short timer when you hold the grid already; look afterwards."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Hand steps ({action,x,y,...}) landed in one go, no picture between: a grid's clicks and Confirm inside a short timer. Overrides action."
           }
         },
         "required": [
@@ -5750,7 +5982,7 @@
     },
     {
       "tool": "unbrowse_logins",
-      "description": "Vault logins and cards as refs, never a password, code or number: fill <ref> in unbrowse_browse and the node types it. Login: ref vault:<site>:<account>, code vault:code:<site>:<account> if the vault makes its two-step codes; from: login keychain for one saved in the owner's macOS login keychain (filled the same way; macOS may ask the owner once, then the vault keeps it). Card: label, last four, refs for number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only if the owner has the vault keep codes. New account, no login needed: on sign-up fill the password box (and its repeat) with vault:new:<site>:<account> (account: the username or email used); the node makes, types and keeps it, listed from then on. You never see or write a password (as the reply's sign_up says). Not listed for an existing account, or a card (only ever the owner's): ask the owner.",
+      "description": "Vault logins and cards as refs, never a password, code or number: fill <ref> in unbrowse_browse and the node types it. Login: ref vault:<site>:<account>, code vault:code:<site>:<account> if the vault makes its two-step codes; from: login keychain for one saved in the owner's macOS login keychain (filled the same way; macOS may ask the owner once, then the vault keeps it). Card: label, last four, refs for number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only if the owner has the vault keep codes. New account, no login needed: on sign-up fill the password box (and its repeat) with vault:new:<site>:<account> (account: the username or email used); the node makes, types and keeps it, listed from then on. You never see or write a password. Existing account not listed: fill vault:ask:<site>:<account> (the owner types it). A card: ask the owner.",
       "method": "GET",
       "path": "/v1/logins",
       "renamed": [],
@@ -5830,7 +6062,7 @@
     },
     {
       "tool": "unbrowse_call",
-      "description": "Call a route by id; the site's JSON at once. Only a call carrying a vault card waits, always, for the owner's yes (a route binds no amount or currency to its request; 5 min; a no is the error); they see the route and its non-secret inputs. Network routes (remote: true): the node fetches the body from a holder, pays the fee once itself, runs it here under the owner's session and reuses it free while it works; reply network: entry, server, cached. A fee over the owner's per-fetch max is refused, naming both, unpaid. A site that opted out (robots: a User-agent: Unbrowse group disallowing the path): 403 naming it, unpaid, not the route's failure. Inputs by the route's names, fields as in unbrowse_do; a file input is a path in the file root (~/.agent-browser/files, or AGENT_BROWSER_FILE_ROOT; relative from there), uploaded with a new upload id each call. Names no step sends aren't sent: ignored_inputs, beside the route's inputs. A failed write is never resent: read possible_commit; retry as_is (nothing reached the site), check_first (may have landed; look first), never (landed).",
+      "description": "Replay a route by id. Inputs use the route's names. Unused inputs appear in ignored_inputs. Fields as in unbrowse_do. Files use paths under AGENT_BROWSER_FILE_ROOT (default ~/.agent-browser/files) and a fresh upload id. A vault card requires the owner's confirmation of the route and non-secret inputs within 5 min. The node pays once per network route, runs with the owner's session and caches the body. The reply's network object gives entry, server and cached. Fees above the owner's limit and robots opt-outs are refused unpaid. Failed writes are never resent automatically. Read possible_commit and retry (as_is, check_first, never) before retrying.",
       "method": "POST",
       "path": "/v1/routes/{id}/call",
       "renamed": [
@@ -5840,6 +6072,7 @@
         }
       ],
       "args": [
+        "browser",
         "fields",
         "inputs",
         "route_id"
@@ -5862,6 +6095,14 @@
             "additionalProperties": {
               "type": "string"
             }
+          },
+          "browser": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "never"
+            ],
+            "description": "Use never for replay only. Default auto allows browser fallback."
           },
           "fields": {
             "type": "array",
@@ -6040,7 +6281,7 @@
                 "is"
               ]
             },
-            "description": "Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Checked on the route's walk and on the site, as walked and with word; kept only if both answer and word gets its own answer, else unchanged and the error says why. Alone, with verdict right; never on a write."
+            "description": "Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Kept only if the walk and the site both answer, with word too, and word gets its own answer; else unchanged, the error says why. Alone, with verdict right; never on a write."
           },
           "word": {
             "type": "string",
@@ -6094,8 +6335,46 @@
       }
     },
     {
+      "tool": "unbrowse_setup",
+      "description": "This node's setup, step by step (next). do: one step; the person says yes on their screen first. Hand them person, never a command.",
+      "method": "POST",
+      "path": "/v1/setup",
+      "renamed": [],
+      "args": [
+        "do",
+        "host"
+      ],
+      "required": [],
+      "sdk": [
+        "setup"
+      ],
+      "cli": "setup",
+      "input": {
+        "type": "object",
+        "properties": {
+          "do": {
+            "type": "string",
+            "enum": [
+              "accept_terms",
+              "sign_in",
+              "connect_apps",
+              "tools",
+              "web",
+              "connect_site"
+            ]
+          },
+          "host": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "$ref": "#/types/Setup"
+      }
+    },
+    {
       "tool": "unbrowse_report",
-      "description": "Report a problem with Unbrowse itself, once per problem, then carry on: once the owner sends it from their window, a public GitHub issue on unbrowse-ai/unbrowse; scrubbed first, the reply shows what it would send. kind: wrong_data (a result for another thing), false_success (ok: true with a block page, captcha, login wall, error or no data), failed (a call failed, or needed a workaround), slow (far too slow), confusing (an answer or error), other. Not for a site down or lacking what you want. No personal data: the problem, not the user's content. The node adds the route's shape (method, host, path, input names, never values) and your last error; give route_id if you have it. Reply report: waiting_for_owner (the owner sends it, or not), off (turned off), or refused; sent by the owner: sent, queued, already_sent or limited.",
+      "description": "Report a problem with Unbrowse itself, once per problem, then carry on: once the owner sends it from their window, a public GitHub issue on unbrowse-ai/unbrowse; scrubbed first, the reply shows what it would send. kind: wrong_data (a result for another thing), false_success (ok: true with a block page, captcha, login wall, error or no data), failed (a call failed, or needed a workaround), slow (far too slow), confusing (an answer or error), other. Not for a site down or lacking what you want. No personal data: the problem, not the user's content. The node adds the route's shape (method, host, path, input names, never values) and your last error; give route_id if you have it. Reply report: waiting_for_owner, off or refused.",
       "method": "POST",
       "path": "/v1/report",
       "renamed": [],
@@ -6263,6 +6542,199 @@
       "sdk": {
         "ts": "advanceDay",
         "py": "advance_day"
+      }
+    },
+    {
+      "command": "agent_clients",
+      "description": "The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, its config file, and when it last reached this node (`heard`, unix seconds, by the name it gives at MCP initialize).",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "clients": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "found": {
+                  "type": "boolean"
+                },
+                "connected": {
+                  "type": "boolean"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                },
+                "manual": {
+                  "type": "boolean"
+                },
+                "heard": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "found",
+                "connected",
+                "path"
+              ]
+            }
+          }
+        },
+        "required": [
+          "clients"
+        ]
+      },
+      "sdk": {
+        "ts": "agentClients",
+        "py": "agent_clients"
+      }
+    },
+    {
+      "command": "agent_connect",
+      "description": "Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "clients": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "claude_code",
+                "claude_desktop",
+                "cursor",
+                "codex",
+                "vscode",
+                "windsurf",
+                "devin",
+                "gemini_cli",
+                "antigravity",
+                "qwen_code",
+                "copilot_cli",
+                "factory_droid",
+                "kiro",
+                "warp",
+                "amp",
+                "opencode",
+                "kilo_code",
+                "augment",
+                "junie",
+                "cline",
+                "roo_code",
+                "lm_studio",
+                "hermes",
+                "openclaw",
+                "elizaos"
+              ]
+            }
+          }
+        },
+        "required": [
+          "clients"
+        ]
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "ok": {
+                  "type": "boolean"
+                },
+                "restart_needed": {
+                  "type": "boolean"
+                },
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "ok",
+                "restart_needed",
+                "error"
+              ]
+            }
+          }
+        },
+        "required": [
+          "results"
+        ]
+      },
+      "sdk": {
+        "ts": "connectAgents",
+        "py": "agent_connect"
+      }
+    },
+    {
+      "command": "agent_connect_undo",
+      "description": "Puts back every MCP client config the last agent_connect changed, and answers the files it restored.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "restored": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "path"
+              ]
+            }
+          }
+        },
+        "required": [
+          "restored"
+        ]
+      },
+      "sdk": {
+        "ts": "undoConnectAgents",
+        "py": "agent_connect_undo"
       }
     },
     {
@@ -7721,7 +8193,7 @@
     },
     {
       "command": "import_session",
-      "description": "Takes a site's cookies from the browser the node uses into the node's session for it, answering how many it kept.",
+      "description": "Takes a site's cookies from the owner's browsers on this machine (the Chromium browsers first, then Firefox and Safari, the first that holds the site's session kept whole) into the node's session for it, answering how many it kept.",
       "input": {
         "type": "object",
         "properties": {
@@ -8249,6 +8721,34 @@
       }
     },
     {
+      "command": "remote_link",
+      "description": "Links this node to the owner's Unbrowse account, so ChatGPT and Claude signed in to Unbrowse reach it with no address to paste: turns the address on if it is off, lets a sign-in ask, and opens the gateway's link page in the owner's browser (url, opened). The node asks the owner before it is linked.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "opened": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "url",
+          "opened"
+        ]
+      },
+      "sdk": {
+        "ts": "linkAccount",
+        "py": "remote_link"
+      }
+    },
+    {
       "command": "remote_revoke",
       "description": "Revokes every remote key for the gateway.",
       "input": {
@@ -8556,6 +9056,12 @@
                   "null"
                 ]
               },
+              "advanced": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "peer_network": {
                 "type": "boolean"
               },
@@ -8596,6 +9102,9 @@
               },
               "chain": {
                 "type": "string"
+              },
+              "chain_chosen": {
+                "type": "boolean"
               },
               "max_fetch_usdc": {
                 "type": "number"
@@ -8727,6 +9236,22 @@
       "sdk": {
         "ts": "settings",
         "py": "settings"
+      }
+    },
+    {
+      "command": "setup_status",
+      "description": "This node's setup as one list, the same an agent reads with unbrowse_setup: the terms, signing in, the agent apps on this machine, the address for ChatGPT and Claude on the web, the sites it holds a sign-in for, and whether an agent has called it. Each step: done, optional, a line saying where it stands, and the unbrowse_setup call that does it; left names the steps setup still needs.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/SetupStatus"
+      },
+      "sdk": {
+        "ts": "setupStatus",
+        "py": "setup_status"
       }
     },
     {

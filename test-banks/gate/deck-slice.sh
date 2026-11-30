@@ -2,7 +2,7 @@
 # The gate's short slice on a pull request to staging, run on the Deck by its hub (UNB-208, Lewis 17 Nov 23:14): the
 # model runs on the Deck's own Claude login, so no model key sits in a pull_request workflow. Each call takes one open
 # pull request into staging whose head has no `unb-208/task-slice` status yet (or SLICE_PR=<n>), builds that head
-# (debug: test-banks/popular-sites/scratch-node.sh takes no other), starts a scratch node on it, runs the six slice
+# (debug: test-banks/popular-sites/scratch-node.sh takes no other), starts a scratch node on it, runs the slice's
 # tasks through its MCP with the bank's runner and judge, and posts the gate's verdict as the commit status.
 #
 # The runner, judge, bank, slice, scratch-node script and gate come from HARNESS_REF (origin/staging), never from the
@@ -58,7 +58,7 @@ $prs
 EOF
 [ -n "$pr" ] || { say "no pull request waiting"; exit 0; }
 say "PR #$pr head $sha"
-status pending "Deck hub: building the head and running the 6-task slice"
+status pending "Deck hub: building the head and running the slice"
 
 out=$RUNS/$(printf %s "$sha" | cut -c1-12)
 rm -rf "$WORK" "$out"

@@ -6,7 +6,9 @@
 //! (`fill @e3 vault:github.com:me`), and the node types the password itself, only into a page of the login's own
 //! site; the walk record says the reference, never the password. A route learned from that typing keeps the
 //! reference as its secret input, so every later call signs in again from the vault. `vault:new:<site>:<account>`
-//! makes a login on the spot with a derived password, for signing up.
+//! makes a login on the spot with a derived password, for signing up. `vault:ask:<site>:<account>` is a login for an
+//! account that already exists: one the vault holds fills as `vault:<site>:<account>`, and one it doesn't is asked of
+//! the owner, who types it into the Unbrowse window, never into the agent's conversation (`vault.ask-owner`).
 //!
 //! A login can keep the key for its site's one-time codes too (two-step sign-in). `vault:code:<site>:<account>` names
 //! the code: the node makes it from the key when it types it, so an agent gets past both steps holding neither the
@@ -74,6 +76,10 @@ enum Slot {
     Password,
     Code,
     Card,
+    /// A site's sign-in as the node sends it with no browser (`setups::natively`): the requests the walk that signed in
+    /// with this login made, the account they name and the page's own words with them. Bound to its login, opened only
+    /// by the node's own call path, never listed, shown or shared.
+    SignIn,
 }
 
 impl Slot {
@@ -82,6 +88,7 @@ impl Slot {
             Slot::Password => "password",
             Slot::Code => "code",
             Slot::Card => "card",
+            Slot::SignIn => "sign-in",
         }
     }
 }
@@ -135,8 +142,13 @@ impl Keep {
     /// The secret, `None` when there is none: what `get` can't say, which is the difference between nothing kept and
     /// something kept that didn't read.
     fn find(&self, slot: Slot, site: &str, account: &str) -> Result<Option<Zeroizing<String>>, String> {
+        let all = store::read_json(&self.file, &unbrowse_files::VAULT_SEALED);
+        self.find_in(slot, site, account, &all)
+    }
+
+    fn find_in(&self, slot: Slot, site: &str, account: &str, all: &BTreeMap<String, String>) -> Result<Option<Zeroizing<String>>, String> {
         let name = sealed_name(slot, site, account);
-        let Some(b64) = store::read_json::<BTreeMap<String, String>>(&self.file, &unbrowse_files::VAULT_SEALED).get(&name).cloned() else {
+        let Some(b64) = all.get(&name) else {
             return Ok(None);
         };
         let damaged = || format!("the vault's {} for {account} on {site} is damaged", slot.label());
@@ -246,7 +258,33 @@ pub fn remove(keep: &Keep, site: &str, account: &str) -> Result<(), String> {
     store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
     keep.delete(Slot::Password, site, account);
     keep.delete(Slot::Code, site, account);
+    keep.delete(Slot::SignIn, site, account);
     Ok(())
+}
+
+/// Keeps `request`, the sign-in the walk made with the login `r` names (its requests as a graph, written as JSON),
+/// sealed beside the login's password and bound to it: the vault is the one place it is kept. A sign-in names the
+/// account and carries what the site's page handed the walk with it, so it is the owner's as the password is, and like
+/// the password it is opened only where the node sends it itself (`setups::natively`): no agent tool lists, reads or
+/// shares it. Only a login the vault holds keeps one, and removing the login removes it.
+pub fn keep_sign_in(keep: &Keep, r: &Ref, request: &str) -> Result<(), String> {
+    if r.new || r.code || !list().iter().any(|l| l.site == r.site && l.account == r.account) {
+        return Err(format!("{} isn't a login the vault holds, so it keeps no sign-in for it", r.name()));
+    }
+    keep.put(Slot::SignIn, &r.site, &r.account, request)
+}
+
+/// The sign-in kept for the login `r` names ([`keep_sign_in`]), `None` when there is none.
+pub fn sign_in(keep: &Keep, r: &Ref) -> Result<Option<Zeroizing<String>>, String> {
+    if !list().iter().any(|l| l.site == r.site && l.account == r.account) {
+        return Ok(None);
+    }
+    keep.find(Slot::SignIn, &r.site, &r.account)
+}
+
+/// Lets go of the sign-in kept for the login `r` names; the login stays.
+pub fn forget_sign_in(keep: &Keep, r: &Ref) {
+    keep.delete(Slot::SignIn, &r.site, &r.account);
 }
 
 /// Keeps the one-time code key for a login: the `otpauth://` address or the secret the site showed when two-step
@@ -737,7 +775,8 @@ impl Ref {
     /// [`fits_page`](Ref::fits_page) at fill time, where the page's full origin is known.
     pub fn fits(&self, host: &str) -> bool {
         let site = unbrowse_learn::identity::site_of(&self.site);
-        !site.is_empty() && unbrowse_learn::identity::site_of(host) == site
+        let there = unbrowse_learn::identity::site_of(host);
+        !site.is_empty() && (there == site || official_twins(&site, &there))
     }
 
     /// The port a port-scoped reference names (`example.org:2083` -> 2083), if any.
@@ -754,6 +793,28 @@ impl Ref {
         let Some(host) = u.host_str() else { return false };
         u.scheme() == "https" && self.fits(host) && self.port().is_none_or(|port| u.port() == Some(port))
     }
+}
+
+/// Sites one owner runs as one, a login of any of which the others take: a company's regional twins and its sign-in
+/// domain. Written by hand from what each publishes, never guessed from a shared name: a domain that only looks like
+/// one of these (`amazon.xyz`) is another site, and so is every site not listed.
+const OFFICIAL_SITES: &[&[&str]] = &[
+    &["amazon.com", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.it", "amazon.es", "amazon.ca", "amazon.co.jp", "amazon.com.au", "amazon.in", "amazon.sg"],
+    &["google.com", "youtube.com"],
+    &["microsoft.com", "live.com", "office.com", "microsoftonline.com"],
+    &["apple.com", "icloud.com"],
+];
+
+/// Whether sites `a` and `b` (registrable domains) are two of one official set.
+fn official_twins(a: &str, b: &str) -> bool {
+    OFFICIAL_SITES.iter().any(|set| set.contains(&a) && set.contains(&b))
+}
+
+/// The login a `vault:ask:<site>:<account>` reference names: one the agent fills as it would `vault:<site>:<account>`,
+/// and that the owner is asked to add, in their window, when the vault doesn't hold it. Never a new login or a code.
+pub fn ask_ref(s: &str) -> Option<Ref> {
+    let rest = s.trim().strip_prefix("vault:ask:")?;
+    Ref::parse(&format!("vault:{rest}")).filter(|r| !r.new && !r.code)
 }
 
 /// The secret `r` names, for the node to type or send itself: the login's password, or its one-time code as of now.
@@ -840,11 +901,79 @@ pub fn held_secret(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Option<Z
     }
 }
 
+/// Checks the full outbound payload, including response keys and listing metadata. A copied password can appear
+/// on any site. Read the local vault only, with no keychain lookup or prompt, and report no match details.
+pub(crate) fn route_sharing_guard(keys: &dyn KeyStore) -> Result<impl Fn(&str) -> bool, String> {
+    let unread = "the vault could not be checked for passwords, so the route cannot be shared";
+    let logins: Vec<Login> = store::read_json_strict(&path(), &unbrowse_files::VAULT).map_err(|_| unread)?;
+    let mut passwords = Vec::new();
+    if !logins.is_empty() {
+        passwords = sharing_passwords(keys, logins).map_err(|_| unread)?;
+    }
+    Ok(move |text: &str| !passwords.iter().any(|password| password.carries(text)))
+}
+
+fn sharing_passwords(keys: &dyn KeyStore, logins: Vec<Login>) -> Result<Vec<unbrowse_learn::trace::Written>, String> {
+    let keep = crate::vault_keep(Ok(keys))?;
+    let sealed: BTreeMap<String, String> = store::read_json_strict(&keep.file, &unbrowse_files::VAULT_SEALED)?;
+    let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+    let mut passwords = Vec::with_capacity(logins.len());
+    for login in logins {
+        let password = if login.kind == "derived" {
+            Some(derived(&root, &login.site, &login.account, login.counter, login.derivation))
+        } else {
+            keep.find_in(Slot::Password, &login.site, &login.account, &sealed)?
+        };
+        if let Some(password) = password {
+            passwords.push(unbrowse_learn::trace::Written::secret(&password));
+        }
+    }
+    Ok(passwords)
+}
+
+pub(crate) fn route_payload_is_safe(payload: &serde_json::Value, dynamic_keys: bool, safe: &impl Fn(&str) -> bool) -> bool {
+    use serde_json::Value;
+    match payload {
+        Value::String(text) => safe(text),
+        Value::Array(items) => items.iter().all(|item| route_payload_is_safe(item, dynamic_keys, safe)),
+        Value::Object(object) => object.iter().all(|(key, value)| {
+            (!dynamic_keys || safe(key))
+                && route_payload_is_safe(value, dynamic_keys || matches!(key.as_str(), "response" | "response_shape"), safe)
+        }),
+        _ => true,
+    }
+}
+
+pub(crate) fn listing_response_is_safe(response: Option<&serde_json::Value>, safe: &impl Fn(&str) -> bool) -> bool {
+    response.is_none_or(|response| route_payload_is_safe(response, true, safe))
+}
+
+pub(crate) fn check_route_sharing(keys: &dyn KeyStore, payload: &serde_json::Value, labels: &[&str]) -> Result<(), String> {
+    check_route_publication(keys, payload, labels, None)
+}
+
+pub(crate) fn check_route_publication(
+    keys: &dyn KeyStore,
+    payload: &serde_json::Value,
+    labels: &[&str],
+    response: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    let safe = route_sharing_guard(keys)?;
+    if route_payload_is_safe(payload, false, &safe)
+        && labels.iter().all(|text| safe(text))
+        && listing_response_is_safe(response, &safe)
+    {
+        Ok(())
+    } else {
+        Err("this route cannot be shared because its public data contains a vault password".into())
+    }
+}
+
 /// What an agent is told when it names a login the vault doesn't hold: it can make one itself where it is signing up,
-/// and how; only a login for an account that already exists is the owner's to add.
+/// and how, or ask the owner for one that already exists (`vault:ask:`), who types it in their window.
 fn missing(r: &Ref) -> String {
     format!(
-        "{name} isn't in the vault. To make this account new, on its sign-up page fill the password box with vault:new:{site}:{account}: the node makes the password, types it, and keeps the login once the site accepts the sign-up. If the account already exists, its login is the owner's to add, in the Unbrowse app (Vault).",
+        "{name} isn't in the vault. If the account already exists, fill the password box with vault:ask:{site}:{account} instead: the node asks the owner to type it in the Unbrowse window, keeps it in the vault and types it itself, and you never see it. To make this account new, on its sign-up page fill the password box with vault:new:{site}:{account}: the node makes the password, types it, and keeps the login once the site accepts the sign-up.",
         name = r.name(),
         site = r.site,
         account = r.account
@@ -1441,6 +1570,7 @@ mod tests {
         let said = secret_for(&keep, &keys, &Ref::parse("vault:new-shop.example:someone").unwrap()).unwrap_err();
         assert!(said.contains("vault:new:new-shop.example:someone"), "{said}");
         assert!(said.contains("sign-up") && said.contains("already exists"), "{said}");
+        assert!(said.contains("vault:ask:new-shop.example:someone"), "an existing account's login is asked of the owner: {said}");
         let named = Ref::parse("vault:new:new-shop.example:someone").unwrap();
         assert!(secret_for(&keep, &keys, &named).is_ok(), "the reference the error names makes the login's password");
     }
@@ -1864,6 +1994,20 @@ mod tests {
         assert_eq!(Ref::parse("vault:github.com:me").unwrap().port(), None);
     }
 
+    /// `vault:ask:` names the same login as `vault:`, for the owner to add when the vault lacks it: it fills as the
+    /// plain reference, and never asks for a new login or a code.
+    #[test]
+    fn an_ask_reference_names_the_login_it_asks_the_owner_for() {
+        let r = ask_ref("vault:ask:Ticketing.example:me@x.com").unwrap();
+        assert_eq!((r.site.as_str(), r.account.as_str(), r.new, r.code), ("ticketing.example", "me@x.com", false, false));
+        assert_eq!(r.name(), "vault:ticketing.example:me@x.com");
+        assert_eq!(ask_ref("vault:ask:example.org:2083:admin").map(|r| r.name()), Some("vault:example.org:2083:admin".into()));
+        assert_eq!(ask_ref("vault:ask:new:shop.example:me"), None, "a new login is the node's to make, not the owner's");
+        assert_eq!(ask_ref("vault:ask:code:shop.example:me"), None, "a code is filled from its key");
+        assert_eq!(ask_ref("vault:shop.example:me"), None);
+        assert_eq!(ask_ref("vault:ask:shop.example:"), None);
+    }
+
     /// A route whose steps are at `urls`, each taking the secret input `pw` (the last is the target).
     fn route_sending_pw(urls: &[&str], default: Option<&str>) -> store::Route {
         let steps: Vec<serde_json::Value> = urls
@@ -1885,6 +2029,60 @@ mod tests {
         let login = Login { site: "example.com".into(), account: "me".into(), kind: "derived".into(), counter: 0, created: 0, code: false, derivation: DERIVATION };
         store::write_json(&path(), &unbrowse_files::VAULT, &vec![login]).unwrap();
         keys
+    }
+
+    #[test]
+    fn sharing_matches_blank_secrets_without_masking_page_whitespace() {
+        use unbrowse_learn::trace::Written;
+        assert!(Written::secret(" ").carries("Search items"));
+        assert_eq!(Written::of(" ").replace_all("Search items", "hidden"), "Search items");
+    }
+
+    #[test]
+    fn sharing_matches_base64_with_its_original_case() {
+        let secret = unbrowse_learn::trace::Written::secret("x");
+        assert!(secret.carries("encoded: eA=="));
+        assert!(secret.carries("encoded: e%41%3d%3D"));
+        assert!(!secret.carries("Search items"));
+    }
+
+    #[test]
+    fn sharing_checks_the_bounded_response_before_publication() {
+        let keys = with_login();
+        let keep = crate::vault_keep(Ok(&keys)).unwrap();
+        add(&keep, "other.example", "owner", "stored", Some("object"), "test").unwrap();
+        let shape = serde_json::Value::Object((0..400).map(|i| (format!("field{i}"), serde_json::json!("int"))).collect());
+        let body = serde_json::json!({"response": &shape});
+        assert!(check_route_sharing(&keys, &body, &[]).is_ok());
+        let response = crate::listing::bounded_shape(Some(shape));
+        assert_eq!(response, Some(serde_json::json!("object")));
+        assert!(check_route_publication(&keys, &body, &[], response.as_ref()).is_err());
+    }
+
+    #[test]
+    fn sharing_refuses_vault_passwords_in_any_outbound_field() {
+        let keys = with_login();
+        let keep = crate::vault_keep(Ok(&keys)).unwrap();
+        let stored = "test-password / with symbols";
+        add(&keep, "other.example", "owner", "stored", Some(stored), "test").unwrap();
+        add(&keep, "other.example", "short", "stored", Some("q9"), "test").unwrap();
+        let derived = reveal(&keep, &keys, "example.com", "me").unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(stored);
+        add(&keep, "other.example", "schema", "stored", Some("site"), "test").unwrap();
+        add(&keep, "other.example", "unicode", "stored", Some("ΟΣ"), "test").unwrap();
+        let body = serde_json::json!({"site": "public.example", "response": { &encoded: "string" }});
+        let safe_body = serde_json::json!({"site": "public.example", "endpoint": "https://public.example/items"});
+        let schema_as_data = serde_json::json!({"sign_in": {"steps": [{"response_shape": {"site": "string"}}]}});
+        let description = format!("Search with {}", derived.as_str());
+        let refusal = "this route cannot be shared because its public data contains a vault password";
+        assert_eq!(check_route_sharing(&keys, &body, &[]).unwrap_err(), refusal);
+        assert_eq!(check_route_sharing(&keys, &schema_as_data, &[]).unwrap_err(), refusal);
+        for label in [description.as_str(), "https://public.example/aq9b", "Search ΟΣΑ"] {
+            assert_eq!(check_route_sharing(&keys, &safe_body, &[label]).unwrap_err(), refusal);
+        }
+        assert!(check_route_sharing(&keys, &safe_body, &["Search items"]).is_ok());
+        std::fs::write(&keep.file, "damaged").unwrap();
+        assert!(check_route_sharing(&keys, &safe_body, &["Search items"]).is_err());
     }
 
     fn given(v: &str) -> std::collections::HashMap<String, String> {
@@ -2151,6 +2349,31 @@ mod tests {
         // A plain login fills any page on its site, any port.
         let g = Ref::parse("vault:github.com:me").unwrap();
         assert!(g.fits_page("https://github.com/") && g.fits_page("https://api.github.com:8443/"));
+    }
+
+    /// A login saved for one of a site's official domains (a regional twin: amazon.com and amazon.co.uk) fills on the
+    /// site's other official domains, over https, at the fill and on a route's requests; a look-alike of either, or a
+    /// site that merely shares a word with it, still gets nothing.
+    #[test]
+    fn a_login_saved_for_one_official_domain_fills_on_the_sites_other_official_domains() {
+        let com = Ref::parse("vault:amazon.com:me").unwrap();
+        for twin in ["amazon.co.uk", "www.amazon.de", "smile.amazon.co.jp", "amazon.com.au"] {
+            assert!(com.fits(twin), "{twin} is an official Amazon domain");
+        }
+        assert!(com.fits_page("https://www.amazon.co.uk/ap/signin") && !com.fits_page("http://www.amazon.co.uk/ap/signin"), "https only, as on its own site");
+        let uk = Ref::parse("vault:amazon.co.uk:me").unwrap();
+        assert!(uk.fits("amazon.com") && uk.fits("amazon.de"), "the other way round too");
+        for fake in ["amazon.co.uk.evil.example", "amazon.xyz", "amazon-co-uk.com", "amazoon.com", "notamazon.de", "amazon.evil.example", "co.uk"] {
+            assert!(!com.fits(fake) && !uk.fits(fake), "{fake} is no official Amazon domain");
+        }
+        let google = Ref::parse("vault:google.com:me").unwrap();
+        assert!(google.fits("accounts.youtube.com") && !google.fits("youtube.com.evil.example"));
+        let github = Ref::parse("vault:github.com:me").unwrap();
+        assert!(!github.fits("amazon.com") && !com.fits("github.com"), "a family stays its own");
+        assert!(!github.fits("githubusercontent.com"), "a site outside every family has only its own site");
+
+        assert!(may_carry(&com, "https://www.amazon.co.uk/ap/signin") && may_carry(&com, "wss://smile.amazon.de/socket"), "a route's request to a twin");
+        assert!(!may_carry(&com, "https://www.amazon.co.uk.evil.example/ap/signin") && !may_carry(&com, "http://www.amazon.co.uk/"), "a look-alike's request, or one in the clear");
     }
 
     #[test]

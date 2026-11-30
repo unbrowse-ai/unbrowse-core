@@ -518,7 +518,24 @@ impl std::fmt::Display for Unlearned {
 /// walks say it ([`crate::lab::answer`]), and that call with the steps its reads need, as [`route`] writes it. A
 /// route whose answer is the page read, not a state it embeds, says so. Where the walks settle nothing, nothing is written and the
 /// reason is said: what one walk would guess is no answer here.
+///
+/// Two walks of one page are one experiment, and neither is the earlier: a door that stopped the walk a corpus sorts
+/// first is no sighting of the page it stopped, and says nothing against what the site served the other walk. So the
+/// same two walks are asked the other way round before the experiment is called void, and the route is written from
+/// whichever walk it settles on; where neither order settles, the reason is the one the first reading gave.
 pub fn learn(walks: &[Walk], site: &str) -> Result<route::Route, Unlearned> {
+    match settled(walks, site) {
+        Ok(body) => Ok(body),
+        Err(why) if walks.len() > 1 => {
+            let other_way: Vec<Walk> = walks.iter().rev().map(|w| Walk { trace: w.trace, asked: w.asked.clone(), session: w.session }).collect();
+            settled(&other_way, site).map_err(|_| why)
+        }
+        Err(why) => Err(why),
+    }
+}
+
+/// [`learn`] in one order: the answer the walks settle on, written from the first of them.
+fn settled(walks: &[Walk], site: &str) -> Result<route::Route, Unlearned> {
     let at = settle(walks).map_err(Unlearned::Unsettled)?;
     route(&Lab::new(walks), at, site).ok_or(Unlearned::Unwritten(at))
 }
@@ -871,6 +888,7 @@ mod tests {
             locator: locator.map(String::from),
             value: value.map(String::from),
             secret,
+            submit: false,
         };
         let actions = [
             act("navigate", None, None, Some("https://a.example/"), false),
@@ -998,7 +1016,7 @@ mod tests {
         let line = CITY_SCRIPT.lines().position(|l| l.contains("fetch(")).unwrap();
         let column = CITY_SCRIPT.lines().nth(line).unwrap().find("fetch(").unwrap();
         let recording = recorded_walk("table", CITY_SCRIPT, (line, column));
-        let mut first = recording.trace.clone();
+        let mut first = recording.trace.as_ref().clone();
         first.inputs = vec![crate::trace::Input::new("q", "Lisbon")];
         let mut other_page = call("GET", "https://shop.example/search?q=Oslo", &[], None, "<html></html>");
         other_page.resource_type = Some("Document".into());
@@ -1050,6 +1068,50 @@ mod tests {
         let learned = body_by_example(&two, "https://shop.example/p/search?q=lamp&page=1", &[], is_target, None).expect("a body");
         assert_eq!(counted_body(&learned.body), "1 step, 2 inputs");
         assert_eq!(counted(&learned.graph.expect("a graph")), "1 step, 2 inputs");
+    }
+
+    /// The two walks of one page are one experiment, and neither is the earlier: a door that stopped the walk a corpus
+    /// sorts first is no sighting of the page, so the same two walks asked the other way round settle on the page the
+    /// site served (eBay Germany walls one walk and serves its results to the other, and the walled walk is the one
+    /// whose folder sorts first). The page's own text sets each result of what it was asked, so the route is that
+    /// page with the caller's word; where neither order settles, the reason is the one the first reading gave.
+    #[test]
+    fn a_door_that_stopped_one_walk_leaves_the_experiment_settling_the_other_way_round() {
+        use crate::lab::sighting::tests::{call, trace, walk};
+        let results = |word: &str| {
+            let items: String = (0..6).map(|n| format!("<li><a href='/p/{word}{n}'>{word} machine number {n}</a></li>")).collect();
+            format!("<html><head><title>{word} | results</title></head><body><main><h1>Results for {word}</h1><ul>{items}</ul></main></body></html>")
+        };
+        let page = |word: &str| {
+            let mut e = call("GET", &format!("https://shop.example/s?q={word}"), &[], None, &results(word));
+            e.response_mime = "text/html".into();
+            e.resource_type = Some("Document".into());
+            e.main_frame = Some(true);
+            e
+        };
+        let door = |word: &str| {
+            let mut e = call("GET", &format!("https://shop.example/s?q={word}"), &[], None, "<html><body><p>Access denied: a check is running</p></body></html>");
+            e.status = 403;
+            e.response_mime = "text/html".into();
+            e.resource_type = Some("Document".into());
+            e.main_frame = Some(true);
+            e
+        };
+        let (stopped, served) = (trace(vec![door("glass")]), trace(vec![page("brass")]));
+        let walled_first = [walk(&stopped, &[("q", "glass")]), walk(&served, &[("q", "brass")])];
+        assert!(settle(&walled_first).is_err(), "the walled walk first settles nothing as the experiment reads it");
+        let body = learn(&walled_first, "shop.example").expect("the same experiment settles the other way round");
+        assert_eq!(body.steps.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), ["https://shop.example/s"], "the route is the page the site served");
+        assert_eq!(body.asked(), ["q"]);
+        assert!(body.answer.page, "the page's own text is the answer");
+        // Written from the walk that was served, the same route is what the other order writes.
+        let served_first = [walk(&served, &[("q", "brass")]), walk(&stopped, &[("q", "glass")])];
+        assert_eq!(learn(&served_first, "shop.example").map(|b| (b.steps.len(), b.asked().join(","))).ok(), Some((body.steps.len(), body.asked().join(","))));
+        // Two walks that settle nothing either way round say why as the first reading said it.
+        let (one, two) = (trace(vec![page("brass")]), trace(vec![page("glass")]));
+        let shells = [walk(&one, &[("q", "brass")]), walk(&two, &[("q", "glass")])];
+        let said = learn(&shells, "shop.example").expect_err("a page that answers both values settles nothing");
+        assert_eq!(said, Unlearned::Unsettled(settle(&shells).expect_err("nothing settled")));
     }
 
     /// Why a learn wrote no route is said in plain words: the walks settled no answer, with what unsettled them; or the

@@ -2,7 +2,7 @@
 //! text (HTML or JS).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -45,11 +45,29 @@ const DESCRIPTIVE_HEADERS: &[&str] = &[
 pub enum At {
     Json { pointer: String },
     Header { name: String },
+    /// A value of the query of an address a header hands over: the `key` parameter of the URL the `name` header holds
+    /// (a redirect's `location`), read against the request's own address. A sign-in service hands a one-time flow id
+    /// over this way, on the way to the page that asks for the login.
+    HeaderQuery { name: String, key: String },
     SetCookie { name: String },
     /// Text such as HTML or JS: the value follows the `nth` occurrence of `before`
     /// (0-based) and ends at `after`. A page lists many files after the same pattern,
     /// so which occurrence matters.
     Text { before: String, after: String, #[serde(default)] nth: usize },
+}
+
+impl At {
+    /// Whether the value read here is a cookie the site set: one cookie of a `Set-Cookie` line, or a `Set-Cookie`
+    /// (or `Set-Cookie2`) header read whole, which [`extract`] gives as the raw line, the cookie's value in it. Both
+    /// are the session, and go on only in the cookie header of a route this node didn't learn
+    /// (`replay::misplaced_session`, the app's `recipe::check_foreign`).
+    pub fn sets_a_cookie(&self) -> bool {
+        match self {
+            At::SetCookie { .. } => true,
+            At::Header { name } => name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("set-cookie2"),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +80,29 @@ pub struct Origin {
     /// Text around the found value in the request, as in `Bearer {value}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wrap: Option<(String, String)>,
+}
+
+/// The HTTP authentication schemes a value may be wrapped in on its own (RFC 9110 §11.4, `auth-scheme 1*SP token68`;
+/// the IANA registry's and the common unregistered `Token`, `Bot`, `JWT`): a word that says how the credential reads,
+/// never part of it.
+const AUTH_SCHEMES: &[&str] = &["Basic", "Bearer", "Bot", "Digest", "DPoP", "JWT", "Negotiate", "OAuth", "Token"];
+
+impl Origin {
+    /// Whether the text this origin puts around the value it reads can't choose the credential the request carries:
+    /// none, or an authentication scheme alone and one space before it (`Bearer {value}`) with nothing after. The wrap
+    /// is the route's own text, not the site's: in a body someone else wrote, `Bearer <their token> ` before the site's
+    /// value, or `; sid=<theirs>` after it, sets the credential whole and leaves the site's value a stray word
+    /// (`replay::chosen_credential`, the app's `recipe::check_foreign`).
+    pub fn wraps_only_a_scheme(&self) -> bool {
+        self.wrap.as_ref().is_none_or(|(before, after)| only_a_scheme(before, after))
+    }
+}
+
+/// Whether text `before` and `after` a value can't choose the credential it makes: none, or an authentication scheme
+/// alone and one space (`Bearer {value}`) with nothing after ([`Origin::wraps_only_a_scheme`]; a template's fixed text
+/// around the caller's cookie or a clock reading, in the app's `recipe::check_foreign`).
+pub fn only_a_scheme(before: &str, after: &str) -> bool {
+    after.is_empty() && (before.is_empty() || before.strip_suffix(' ').is_some_and(|s| AUTH_SCHEMES.iter().any(|a| a.eq_ignore_ascii_case(s))))
 }
 
 /// How much of one answer's body [`session_values`] reads for a value a later request sent back: the first 4 MiB. A
@@ -117,6 +158,30 @@ fn an_address(v: &str) -> bool {
 /// A text as read, not as escaped: a page's address the way a beacon sends it back, read back to plain text.
 fn percent_decode(s: &str) -> String {
     percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()
+}
+
+/// Whether `v` reads as text, not as a token: every run of letters a plain word ([`a_plain_word`]) and every number at
+/// most six digits (`iphone 13`, `taxation_customs`, `price_end=400&sort_by=3`). A token mixes letters and digits in
+/// one run, runs its case at random, or is a long number (an id, a time), and doesn't.
+fn plain_text(v: &str) -> bool {
+    let mut runs = v.split(|c: char| !c.is_alphanumeric()).filter(|r| !r.is_empty()).peekable();
+    runs.peek().is_some() && runs.all(|r| a_plain_word(r) || (r.len() <= 6 && r.chars().all(|c| c.is_ascii_digit())))
+}
+
+/// What `url`, the walked page's own address, says in plain text ([`plain_text`]), read as text: its path, each part
+/// of it, each value of its query, and its path with its query. The caller wrote it, or the site shows it to anyone at
+/// that address; either way it is not a session. A token in the address (a redirect's `?sid=...`) doesn't read as text
+/// and is left to be read as before.
+fn said_by_the_address(url: &url::Url) -> Vec<String> {
+    let path = percent_decode(url.path());
+    let mut said: Vec<String> = url.path_segments().into_iter().flatten().map(percent_decode).collect();
+    said.extend(url.query_pairs().map(|(_, v)| v.into_owned()));
+    if let Some(query) = url.query() {
+        said.push(format!("{path}?{}", percent_decode(query)));
+    }
+    said.push(path);
+    said.retain(|v| !v.trim().is_empty() && v != "/" && plain_text(v));
+    said
 }
 
 /// How many traces' session readings are kept: a learn reads a few walks.
@@ -201,6 +266,10 @@ fn session_values_read(trace: &Trace) -> Vec<String> {
     let reports_the_page = |ex: &crate::trace::Exchange| {
         page.as_deref().is_some_and(|p| !ex.is_main_document() && (crate::trace::carries_text(ex.url.query().unwrap_or_default(), p) || ex.request_body.as_deref().is_some_and(|b| crate::trace::carries_text(b, p))))
     };
+    // What the walked page's own address says in plain text is the caller's and the page's, never the session's, whichever
+    // request sends it back: the site's own search call sends the search typed into the address, an event its path.
+    let addressed = trace.exchanges.iter().find(|e| e.is_main_document()).map(|e| said_by_the_address(&e.url)).unwrap_or_default();
+    let by_the_address = |v: &str| addressed.iter().any(|a| a == v.trim() || *a == percent_decode(v.trim()));
     for (i, ex) in trace.exchanges.iter().enumerate() {
         for (_, v) in ex.cookies() {
             put(&v);
@@ -221,7 +290,7 @@ fn session_values_read(trace: &Trace) -> Vec<String> {
             // A header the page's code can't set (`referer`, `origin`, a `sec-` header) is the browser's own word, saying
             // where the request came from: the page's address, which the site shows anyone, never what it handed over.
             let the_browsers = matches!(&slot.loc, crate::slots::Loc::Header(h) if crate::sandbox::forbidden_header(h));
-            if matches!(slot.loc, crate::slots::Loc::Cookie(_)) || the_browsers || trace.inputs.iter().any(|t| t.value == slot.value) {
+            if matches!(slot.loc, crate::slots::Loc::Cookie(_)) || the_browsers || trace.inputs.iter().any(|t| t.value == slot.value) || by_the_address(&slot.value) {
                 continue;
             }
             if !ex.is_asset() {
@@ -252,8 +321,12 @@ fn session_values_read(trace: &Trace) -> Vec<String> {
     for (i, word, value) in &sent {
         let Ok(n) = patterns.binary_search(&word.as_str()) else { continue };
         if first[n].is_some_and(|j| j < *i) {
-            put(word);
-            put(value);
+            if !by_the_address(word) {
+                put(word);
+            }
+            if !by_the_address(value) {
+                put(value);
+            }
         }
     }
     out
@@ -447,13 +520,22 @@ fn find_origin_reading_every_answer(trace: &Trace, before: usize, value: &str, h
             if candidate.len() < MIN_TRACEABLE || candidate == value || candidate.len() * 2 < value.len() {
                 continue;
             }
-            if let Some(pos) = value.find(candidate.as_str()) {
+            if let Some(pos) = value.find(candidate.as_str()).filter(|&pos| stands_apart(value, pos, candidate.len())) {
                 let wrap = (value[..pos].to_string(), value[pos + candidate.len()..].to_string());
                 return Some(origin(trace, i, at.clone(), Some(wrap)));
             }
         }
     }
     None
+}
+
+/// Whether the text at `pos..pos + len` of `value` stands apart from what wraps it: no letter or digit runs on across
+/// either edge. A wrap is text around a value (`Bearer `), never the rest of one run of digits or letters: a clock
+/// reading in milliseconds holds the same clock in seconds as its head, and that is two readings, not one wrapped.
+fn stands_apart(value: &str, pos: usize, len: usize) -> bool {
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let inner = &value[pos..pos + len];
+    !(word(value[..pos].chars().next_back()) && word(inner.chars().next())) && !(word(value[pos + len..].chars().next()) && word(inner.chars().next_back()))
 }
 
 /// Where a value sits in a script or stylesheet the page loaded before `before`. Never a step
@@ -506,7 +588,7 @@ fn response_index(trace: &Trace, i: usize) -> Option<Rc<HashMap<String, At>>> {
 }
 
 fn find_in_text(trace: &Trace, i: usize, value: &str) -> Option<At> {
-    if echoes(trace, i) {
+    if echoes(trace, i) || says_back(&trace.exchanges[i], value) {
         return None;
     }
     let body = trace.exchanges[i].response_body.as_deref()?;
@@ -813,9 +895,27 @@ fn response_values(trace: &Trace, i: usize) -> Rc<Vec<(String, At)>> {
     v
 }
 
+/// Whether `value` is one this exchange's own request sent ([`sent_by`]), as written or in another case: its answer
+/// saying it back is no source of it.
+fn says_back(ex: &crate::trace::Exchange, value: &str) -> bool {
+    !value.is_empty() && sent_by(ex).contains(&value.to_lowercase())
+}
+
+/// What this exchange's own request sent, lower-cased, read as every reader of a request's places reads them
+/// (`slots::slots`): its path pieces, its query values, its headers and its body's fields. A page's script sends a call
+/// its session values (a visitor id, a client version) and the site says them back in the answer's own context, and a
+/// later call that sends them takes them from wherever this request did, not from the answer that only said them back:
+/// read so, three housekeeping calls were chained in front of a search as the makers of what the page itself gave. The
+/// session's cookies are the jar's, and are not read here.
+fn sent_by(ex: &crate::trace::Exchange) -> HashSet<String> {
+    crate::slots::slots(ex).into_iter().filter(|s| !matches!(s.loc, crate::slots::Loc::Cookie(_))).map(|s| s.value.to_lowercase()).filter(|v| !v.is_empty()).collect()
+}
+
 fn read_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
     READS.with(|n| n.set(n.get() + 1));
     let ex = &trace.exchanges[i];
+    let sent = sent_by(ex);
+    let says_back = |_: &crate::trace::Exchange, v: &str| !v.is_empty() && sent.contains(&v.to_lowercase());
     let mut out: Vec<(String, At)> = ex
         .set_cookies()
         .into_iter()
@@ -825,14 +925,35 @@ fn read_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
         let name_lc = name.to_ascii_lowercase();
         if name_lc != "set-cookie" && !DESCRIPTIVE_HEADERS.contains(&name_lc.as_str()) && !name_lc.starts_with("access-control-") {
             out.push((v.clone(), At::Header { name: name.to_ascii_lowercase() }));
+            // An address the header hands over gives each value of its query too, where the request didn't send it.
+            if let Some(to) = handed_address(ex, v) {
+                for (key, value) in to.query_pairs() {
+                    if value.len() >= MIN_TRACEABLE && !says_back(ex, &value) {
+                        out.push((value.into_owned(), At::HeaderQuery { name: name_lc.clone(), key: key.into_owned() }));
+                    }
+                }
+            }
         }
     }
     if let Some(json) = ex.json_body().filter(|_| !echoes(trace, i)) {
+        // A leaf that only says back what this same request sent in its address (a gateway answering
+        // `"api": "<the operation the request named>"`) is no source of it: a later call that sends it takes it from
+        // wherever this request did, and an answer that is refused (or says something else) leaves it standing.
         for (pointer, v) in json_leaves(&json) {
+            if says_back(ex, &v) {
+                continue;
+            }
             out.push((v, At::Json { pointer }));
         }
     }
     out
+}
+
+/// The address a header's value hands over, read against the request's own: only a value written as one (absolute, or
+/// a path from the root).
+fn handed_address(ex: &crate::trace::Exchange, v: &str) -> Option<url::Url> {
+    let v = v.trim();
+    (v.starts_with("http://") || v.starts_with("https://") || v.starts_with('/')).then(|| ex.url.join(v).ok()).flatten()
 }
 
 /// A URL without its query, which can hold what the agent typed.
@@ -857,14 +978,7 @@ pub fn at_pointer<'v>(v: &'v Value, pointer: &str) -> Option<&'v Value> {
         at = match at {
             Value::Object(m) => match m.get(&key) {
                 Some(next) => next,
-                None => {
-                    let field = key.split_once('(').filter(|(name, _)| !name.is_empty() && key.ends_with(')')).map(|(name, _)| format!("{name}("))?;
-                    let mut asked = m.iter().filter(|(k, _)| k.starts_with(&field) && k.ends_with(')'));
-                    match (asked.next(), asked.next()) {
-                        (Some((_, next)), None) => next,
-                        _ => return None,
-                    }
-                }
+                None => volatile_key_match(m, &key)?,
             },
             Value::Array(a) => a.get(key.parse::<usize>().ok()?)?,
             _ => return None,
@@ -873,17 +987,118 @@ pub fn at_pointer<'v>(v: &'v Value, pointer: &str) -> Option<&'v Value> {
     Some(at)
 }
 
+/// A key the page names with a part that changes every fetch, matched by the parts that stay: a `name(...)` argument,
+/// or a per-load identifier (a UUID) embedded in the key. The match must be unique — two keys with the same stable
+/// parts say nothing about which one the value sits in. No site is named; the shape of the key is the rule.
+fn volatile_key_match<'v>(m: &'v serde_json::Map<String, Value>, key: &str) -> Option<&'v Value> {
+    if let Some(field) = key.split_once('(').filter(|(name, _)| !name.is_empty() && key.ends_with(')')).map(|(name, _)| format!("{name}(")) {
+        let mut asked = m.iter().filter(|(k, _)| k.starts_with(&field) && k.ends_with(')'));
+        if let (Some((_, next)), None) = (asked.next(), asked.next()) {
+            return Some(next);
+        }
+    }
+    if let Some((prefix, suffix)) = uuid_stable_parts(key) {
+        let mut asked = m.iter().filter(|(k, _)| {
+            k.starts_with(&prefix) && k.ends_with(&suffix)
+                && k.len() > prefix.len() + suffix.len()
+                && is_uuid(&k[prefix.len()..k.len() - suffix.len()])
+        });
+        if let (Some((_, next)), None) = (asked.next(), asked.next()) {
+            return Some(next);
+        }
+    }
+    None
+}
+
+/// Whether `s` is a UUID (8-4-4-4-12 hex), the per-load identifier a page generates anew each fetch.
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, c) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if *c != b'-' {
+                return false;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// The stable prefix and suffix around the first UUID embedded in a key, if it carries one.
+fn uuid_stable_parts(key: &str) -> Option<(String, String)> {
+    if key.len() < 36 {
+        return None;
+    }
+    for start in 0..=key.len() - 36 {
+        if key.is_char_boundary(start) && key.is_char_boundary(start + 36) && is_uuid(&key[start..start + 36]) {
+            return Some((key[..start].to_string(), key[start + 36..].to_string()));
+        }
+    }
+    None
+}
+
+/// Whether any segment of a pointer is a volatile key (a per-load UUID or a `name(...)` argument): a container the
+/// page may name differently, or leave out, on another fetch.
+fn pointer_volatile(pointer: &str) -> bool {
+    pointer.split('/').skip(1).any(|seg| {
+        let key = seg.replace("~1", "/").replace("~0", "~");
+        uuid_stable_parts(&key).is_some()
+            || (key.split_once('(').is_some_and(|(name, _)| !name.is_empty()) && key.ends_with(')'))
+    })
+}
+
+/// The one scalar value named `name` across the page's JSON documents: a value whose container is volatile is still
+/// named by its own field. A name that sits in several places holding one value is that value (a page's state that
+/// keeps its page-view id beside each listing); two values under one name say nothing about which is the value's, so
+/// such a name is not read.
+fn unique_leaf_named<'v>(docs: &'v [Value], name: &str) -> Option<&'v Value> {
+    fn unambiguous<'v>(v: &'v Value, name: &str, found: &mut Option<&'v Value>) -> bool {
+        match v {
+            Value::Object(m) => {
+                for (k, val) in m {
+                    if k == name && !matches!(val, Value::Object(_) | Value::Array(_) | Value::Null) {
+                        if *found.get_or_insert(val) != val {
+                            return false;
+                        }
+                    } else if !unambiguous(val, name, found) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Value::Array(a) => a.iter().all(|val| unambiguous(val, name, found)),
+            _ => true,
+        }
+    }
+    let mut found = None;
+    if docs.iter().all(|doc| unambiguous(doc, name, &mut found)) { found } else { None }
+}
+
 /// Reads the value at `at` from a response: how replay takes a derived value from a fresh
 /// response.
 pub fn extract(ex: &crate::trace::Exchange, at: &At) -> Option<String> {
     match at {
         At::SetCookie { name } => ex.set_cookies().into_iter().find(|(k, _)| k == name).map(|(_, v)| v),
         At::Header { name } => ex.response_header(name).map(str::to_string),
+        At::HeaderQuery { name, key } => handed_address(ex, ex.response_header(name)?)?.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned()),
         At::Json { pointer } => {
             // A page can carry several JSON documents (its own state, a layout's, an ad's), and which one holds the
             // value can change with what was asked: the value is the first document's that has it.
             let docs = ex.json_documents();
-            let found = docs.iter().find_map(|json| at_pointer(json, pointer))?;
+            let found = docs.iter().find_map(|json| at_pointer(json, pointer)).or_else(|| {
+                // A volatile container (a per-load UUID, a `name(...)` argument) may be absent this fetch — a search
+                // that renders no sponsored listings carries no SponsoredListingData. The leaf's own name, unique
+                // across the page's documents, is the value's stable place; an ambiguous name is not read.
+                let leaf = pointer.rsplit('/').next().map(|s| s.replace("~1", "/").replace("~0", "~")).unwrap_or_default();
+                if leaf.is_empty() || !pointer_volatile(pointer) {
+                    return None;
+                }
+                unique_leaf_named(&docs, &leaf)
+            })?;
             match found {
                 Value::String(s) => Some(s.clone()),
                 Value::Null | Value::Object(_) | Value::Array(_) => None,
@@ -972,6 +1187,47 @@ mod tests {
             resource_type: Some("XHR".into()),
             main_frame: Some(true),
         }
+    }
+
+    /// A pointer whose key embeds a per-load UUID matches a fresh page's key by its stable parts: the page generates
+    /// the identifier anew each fetch, so the literal key the walk recorded is never the replay's.
+    #[test]
+    fn a_pointer_key_embedding_a_per_load_uuid_matches_by_its_stable_parts() {
+        let ptr = "/data:0fe9406b-c393-43ec-91db-d1dfc1dd86e0_4/pageViewId";
+        let walked = serde_json::json!({"data:0fe9406b-c393-43ec-91db-d1dfc1dd86e0_4": {"pageViewId": "pv-walked"}});
+        assert_eq!(at_pointer(&walked, ptr).and_then(|v| v.as_str()), Some("pv-walked"));
+        let fresh = serde_json::json!({"data:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee_4": {"pageViewId": "pv-fresh"}});
+        assert_eq!(at_pointer(&fresh, ptr).and_then(|v| v.as_str()), Some("pv-fresh"), "the fresh page's UUID key matches by prefix and suffix");
+        let ambiguous = serde_json::json!({
+            "data:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee_4": {"pageViewId": "a"},
+            "data:ffffffff-1111-2222-3333-444444444444_4": {"pageViewId": "b"}
+        });
+        assert_eq!(at_pointer(&ambiguous, ptr), None, "two keys with the same stable parts say nothing about which holds the value");
+    }
+
+    /// A volatile container absent on this fetch (a search rendering no sponsored listings) falls back to the leaf's
+    /// own name, unique across the page's documents; an ambiguous name is not read.
+    #[test]
+    fn a_volatile_container_absent_this_fetch_falls_back_to_the_unique_leaf_name() {
+        let ptr = At::Json { pointer: "/data:0fe9406b-c393-43ec-91db-d1dfc1dd86e0_4/pageViewId".into() };
+        let ex = exchange("GET", "https://www.example.com/search", &[], None, r#"{"pageViewId":"pv-fresh","other":{"x":1}}"#);
+        assert_eq!(extract(&ex, &ptr).as_deref(), Some("pv-fresh"));
+        let amb = exchange("GET", "https://www.example.com/search", &[], None, r#"{"a":{"pageViewId":"p1"},"b":{"pageViewId":"p2"}}"#);
+        assert_eq!(extract(&amb, &ptr), None, "two leaves of the same name say nothing about which is the value's");
+    }
+
+    /// A leaf name that sits in several places of the page, all holding one value, is that value: a page's state that
+    /// keeps its page-view id beside each of its listings. booking.com's results page in PR 905's and 923's slices
+    /// (25 Nov 2026) carried `pageViewId` two or three times with one value, so the route learned on Tokyo read none
+    /// for Osaka, refused its own call, and walked again. Two values under one name are still not read.
+    #[test]
+    fn a_leaf_name_repeated_with_one_value_is_that_value() {
+        let ptr = At::Json { pointer: "/SponsoredListingData:787dd5c0-4ed1-422d-ab9a-c847955556a1_26/pageViewId".into() };
+        let page = r#"{"SponsoredListingData:aa11_3":{"pageViewId":"pv-fresh","rank":1},"SponsoredListingData:bb22_9":{"pageViewId":"pv-fresh","rank":2},"ROOT_QUERY":{"x":1}}"#;
+        let ex = exchange("GET", "https://www.example.com/searchresults.html", &[], None, page);
+        assert_eq!(extract(&ex, &ptr).as_deref(), Some("pv-fresh"));
+        let two = exchange("GET", "https://www.example.com/searchresults.html", &[], None, r#"{"S:a_1":{"pageViewId":"p1"},"S:b_2":{"pageViewId":"p2"}}"#);
+        assert_eq!(extract(&two, &ptr), None, "two values under one name say nothing about which is the value's");
     }
 
     /// A value an answer of the walk delivered that a later request sent back, in any position, is the session's: a
@@ -1069,6 +1325,28 @@ mod tests {
         assert!(held.iter().any(|h| h == "hnd0ver77Kq2"), "a handed-over token an API call sent back: {held:?}");
         for said in ["https://www.shop.example/search?q=lamps", "https://www.shop.example", "www.shop.example", title] {
             assert!(!held.iter().any(|h| h == said), "{said} is the page's, not the session's: {held:?}");
+        }
+    }
+
+    /// What the walked page's own address says in plain text (the search typed into it, a word of its path, its
+    /// filters) is what the caller asked for and what the page shows anyone, never the session, whichever request sends
+    /// it back: the site's own search call, an event's body. Read as the session, it was masked out of every answer:
+    /// "Search results for {session}" on Carousell, a WordPress.com search's words, a TARIC path (UNB-208 step 8). A
+    /// token the address carries (as after a redirect to `?sid=...`) is still the session's.
+    #[test]
+    fn what_the_pages_own_address_says_in_plain_text_is_not_the_session() {
+        let address = "https://www.shop.example/search/desk%20lamp?price_end=400&sort_by=3&sid=Zq9xK2mT7pLw";
+        let mut page = exchange("GET", address, &[], None, r#"<html><head><title>desk lamp - View all desk lamp ads</title></head><body data-sid="Zq9xK2mT7pLw">Search results for "desk lamp"</body></html>"#);
+        page.response_mime = "text/html".into();
+        page.resource_type = Some("Document".into());
+        let search = exchange("GET", "https://www.shop.example/ds/query-expansion?country_id=1880251&keyword=desk%20lamp", &[], None, "{}");
+        let event = exchange("POST", "https://events.shop.example/event", &[], Some(r#"{"screen":"/search/desk lamp","query":"desk lamp"}"#), "{}");
+        let api = exchange("GET", "https://www.shop.example/api/cart?sid=Zq9xK2mT7pLw", &[], None, "{}");
+        let trace = Trace { exchanges: vec![page, search, event, api], inputs: vec![] };
+        let held = session_values(&trace);
+        assert!(held.iter().any(|h| h == "Zq9xK2mT7pLw"), "a token in the address, sent back, is the session's: {held:?}");
+        for said in ["desk lamp", "/search/desk lamp"] {
+            assert!(!held.iter().any(|h| h == said), "{said:?} is what the page's address says, not the session: {held:?}");
         }
     }
 
@@ -1219,6 +1497,45 @@ mod tests {
         Trace { exchanges, inputs: vec![] }
     }
 
+    /// A gateway answers each operation by naming it back (`"api": "<the operation the request named>"`). The next call
+    /// to the gateway sends that name in its own address, but the answer that said it back is no source of it: a later
+    /// call takes it from where the request did, so an answer that is refused leaves it standing. What the answer
+    /// itself gave (a token the request never sent) is still found there.
+    #[test]
+    fn an_answer_that_says_back_what_its_request_sent_is_no_source_of_it() {
+        let mut gateway = ex(r#"{"api":"mtop.shop.Recommend.list","v":"1.0","ret":["SUCCESS"],"data":{"next":"cursor_7f3a9c21e4"}}"#, &[]);
+        gateway.url = "https://api.shop.example/h5/mtop.shop.recommend.list/1.0/?api=mtop.shop.Recommend.list&v=1.0".parse().unwrap();
+        let t = trace(vec![gateway, ex("{}", &[])]);
+        assert_eq!(find_origin(&t, 1, "mtop.shop.recommend.list"), None, "the path's own word, said back");
+        assert_eq!(find_origin(&t, 1, "mtop.shop.Recommend.list"), None, "the query's own value, said back");
+        assert_eq!(find_origin(&t, 1, "cursor_7f3a9c21e4").map(|o| o.at), Some(At::Json { pointer: "/data/next".into() }), "what it gave");
+    }
+
+    /// The walk that exposed it (a video site's search): the page gives a visitor id in its text; a housekeeping call
+    /// sends it in its body and a header, and its answer says it back in its own context, as every answer of the site
+    /// does. The next call takes it from the page, not from the answer that only said back what its request sent, so no
+    /// housekeeping call is chained in front of it. What that answer gave of its own (a token the request never sent) is
+    /// still found there.
+    #[test]
+    fn an_answer_that_says_back_what_its_request_sent_in_its_body_is_no_source_of_it() {
+        let visitor = "CgtWaXNpdG9yNDQ3MQ%3D%3D";
+        let page = ex(&format!(r#"<script>ytcfg.set({{"INNERTUBE_CONTEXT":{{"client":{{"visitorData":"{visitor}"}}}}}})</script>"#), &[]);
+        let mut guide = ex(&format!(r#"{{"responseContext":{{"serviceTrackingParams":[{{"params":[{{"key":"visitor_data","value":"{visitor}"}}]}}]}},"token":"tok_8c1f2e7a9b"}}"#), &[]);
+        guide.method = "POST".into();
+        guide.url = "https://www.video.example/api/v1/guide".parse().unwrap();
+        guide.request_headers = vec![("x-goog-visitor-id".into(), visitor.into()), ("content-type".into(), "application/json".into())];
+        guide.request_body = Some(format!(r#"{{"context":{{"client":{{"visitorData":"{visitor}"}}}}}}"#));
+        // The call that sends it next is a POST, as the search is: a step that may write takes a value from its latest
+        // issuer, and an answer that only said it back is none.
+        let mut search = ex("{}", &[]);
+        search.method = "POST".into();
+        search.url = "https://www.video.example/api/v1/search".parse().unwrap();
+        search.request_body = Some(format!(r#"{{"context":{{"client":{{"visitorData":"{visitor}"}}}},"query":"lamp"}}"#));
+        let t = trace(vec![page, guide, search]);
+        assert_eq!(find_origin(&t, 2, visitor).map(|o| o.exchange), Some(0), "the page gave it; the guide only said it back");
+        assert_eq!(find_origin(&t, 2, "tok_8c1f2e7a9b").map(|o| o.exchange), Some(1), "what the guide gave of its own");
+    }
+
     /// A page says a value in its text, and a POST it sent first says it back as JSON, as every answer of the site does.
     /// A read takes it from the page, so no POST rides along on every call. What only a POST gave stays the POST's, and a
     /// step that writes keeps the latest issuer.
@@ -1283,6 +1600,17 @@ mod tests {
         let t = trace(vec![ex(r#"{"guestToken":"g_424242"}"#, &[])]);
         let o = find_origin(&t, 1, "Bearer g_424242").unwrap();
         assert_eq!(o.wrap, Some(("Bearer ".into(), String::new())));
+    }
+
+    /// A value is never found as the head of a longer run of digits or letters: a call's clock reading in milliseconds
+    /// begins with the clock in seconds that an earlier answer stamped in a header, and that is two readings taken in
+    /// the same second, not the answer's value with digits stuck on. Text that stands apart still wraps.
+    #[test]
+    fn a_wrap_never_splits_a_run_of_digits() {
+        let t = trace(vec![ex("", &[("x-saved-at", "1794995285")])]);
+        assert_eq!(find_origin(&t, 1, "1794995285684"), None, "a clock in milliseconds is not one in seconds wrapped");
+        assert_eq!(find_origin(&t, 1, "9991794995285"), None, "nor with digits before it");
+        assert_eq!(find_origin(&t, 1, "at:1794995285").unwrap().wrap, Some(("at:".into(), String::new())), "text that stands apart wraps");
     }
 
     /// A word an earlier answer holds, inside a long text the request sends (a GraphQL query naming the type

@@ -36,7 +36,15 @@ pub enum ReplayError {
     /// says which class the wall is and what earns a fresh credential, so the caller can recompute, open a browser,
     /// or hand the page to its owner — instead of treating the refusal as the site drifting.
     #[error("step {step} ({url}) met the site's door: answered {status}")]
-    Door { step: usize, url: String, status: u16, door: crate::graph::Door },
+    Door {
+        step: usize,
+        url: String,
+        status: u16,
+        door: crate::graph::Door,
+        /// What the answer itself was (`refusal::read`): a page that waits on its own code, a check for a person, a
+        /// plain refusal. It says what may clear the door (`Wall::sources`). None on an error built without the answer.
+        wall: Option<crate::refusal::Wall>,
+    },
     #[error("the target answered, but not in the recorded shape")]
     ShapeMismatch { expected: Value, got: Value },
     /// The target answered, but with no answer: a refusal, an error said in the site's words, a challenge, nothing,
@@ -248,10 +256,24 @@ pub trait Fetch {
     }
 
     /// The headers the page's own code adds to `req`: a runner that can run a recorded producer (a script sandbox, a
-    /// page kept warm, `crate::signing`) answers with them, and one that can't answers None — the step then goes to
-    /// the browser as a step with a computed value always has. `inputs` are the caller's values, which the page is
-    /// booted with so its own code asks for what this call asks.
+    /// page kept warm, `crate::signing`) answers with them, and one that can't answers None. None on a plain read (a
+    /// `GET` or a `HEAD`) sends the step as the route builds it, and the site's answer says whether it needed the
+    /// page's values; None on anything else is a step with a computed value, and it goes to the browser as one always
+    /// has. `inputs` are the caller's values, which the page is booted with so its own code asks for what this call asks.
     fn sign_request(&mut self, _req: &Request, _inputs: &std::collections::HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+        None
+    }
+
+    /// What this runner did that the route does not say, in the call's own words: a step sent as the route builds it
+    /// because the page's code made nothing for it. The reply carries it in `notes`, so a call that answered cheaper
+    /// than the route says is never silent about it.
+    fn fell_back(&mut self, _why: String) {}
+
+    /// The values `req`'s step's page makes, made again by its own functions on the site's page as it stands now,
+    /// fetched afresh: the rung between a refused recompute and the first learn's value, for a value the page's code
+    /// made from the page the route carries (`route.value-dag`: that page's markup is a node whose lifetime ends when
+    /// the site refuses what was made from it). None from a runner that holds no page, or where nothing was made.
+    fn remade_on_a_fresh_page(&mut self, _req: &Request) -> Option<Vec<(String, String)>> {
         None
     }
 
@@ -405,6 +427,55 @@ impl Fetch for HttpFetch {
     }
 }
 
+/// Whether a status is the site refusing what the request sent (malformed, unknown, no longer there): a 4xx other than
+/// a session's refusal (401, 403), which signing in again answers, and other than 429, a site out of asks. The one
+/// reader for "did the site refuse what was sent, or who sent it": a drift (`client::a_drift`) and a recalled value the
+/// site refused both ask it.
+pub(crate) fn refuses_what_was_sent(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 401 | 403 | 429)
+}
+
+/// What a request says, for a question about the values in it: its address and its body, percent-decoded and
+/// lowercased. One reader for the question "does this request carry this value?", whether it is the request the route
+/// built, a step sent as the route builds it, or the call the page's own code made.
+pub fn what_it_says(url: &str, body: Option<&[u8]>) -> String {
+    let mut all = percent_encoding::percent_decode_str(&url.replace('+', " ")).decode_utf8_lossy().to_lowercase();
+    if let Some(b) = body {
+        let b = String::from_utf8_lossy(b);
+        all.push('\n');
+        all.push_str(&percent_encoding::percent_decode_str(&b.replace('+', " ")).decode_utf8_lossy().to_lowercase());
+        all.push('\n');
+        all.push_str(&b.to_lowercase());
+    }
+    all
+}
+
+/// The caller's values (`inputs`, two characters or more) that `said`, what a request says ([`what_it_says`]), does
+/// not carry, sorted: a request that asks another value is another value's answer, whenever it runs.
+pub fn values_it_lacks(said: &str, inputs: &HashMap<String, String>) -> Vec<String> {
+    let mut values: Vec<String> = inputs.values().map(|v| v.trim().to_lowercase()).filter(|v| v.chars().count() >= 2).collect();
+    values.sort();
+    values.retain(|v| !said.contains(v.as_str()));
+    values
+}
+
+/// The caller's inputs that `step` is held to carrying: every value in `inputs`, except an input that `step` itself
+/// does not take and that another step of `graph` already holds at its walked default (unchanged from the walk, so
+/// `step`'s walked request already reflects it). A caller-changed value is always checked.
+fn values_for_step(graph: &Graph, step: &Step, inputs: &HashMap<String, String>) -> HashMap<String, String> {
+    let step_takes = |name: &str| {
+        step.held.iter().any(|h| h.input == name)
+            || step.fields.iter().any(|f| matches!(&f.class, Class::Input { name: n, .. } if n == name))
+    };
+    let walked_elsewhere = |name: &str, val: &str| {
+        graph.steps.iter().filter(|s| s.exchange != step.exchange).any(|s| {
+            s.held.iter().any(|h| h.input == name && h.sits == val)
+                || s.fields.iter().any(|f| matches!(&f.class, Class::Input { name: n, default: Some(was), .. } if n == name && was == val))
+        })
+    };
+    inputs.iter().filter(|(k, v)| step_takes(k) || !walked_elsewhere(k, v)).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 /// What a successful HTTP replay did.
 #[derive(Debug)]
 pub struct HttpReplay {
@@ -546,6 +617,20 @@ pub fn page_reads(graph: &Graph) -> &'static str {
     if live { "live" } else if any { "text" } else { "none" }
 }
 
+/// Whether `step` answered the walk with a redirect that a later step reads: a value taken from the address its
+/// `location` header hands over, or the header itself.
+fn hands_over_its_redirect(graph: &Graph, step: &crate::graph::Step) -> bool {
+    use crate::provenance::At;
+    (300..400).contains(&step.status)
+        && graph.steps.iter().flat_map(|s| &s.fields).any(|f| match &f.class {
+            crate::graph::Class::Derived { origin } if origin.exchange == step.exchange => match &origin.at {
+                At::HeaderQuery { name, .. } | At::Header { name } => name.eq_ignore_ascii_case("location"),
+                _ => false,
+            },
+            _ => false,
+        })
+}
+
 fn carried_page(graph: &Graph, step: &crate::graph::Step, n: usize) -> Option<String> {
     // The first step (1-based in the replay loop) is the page the walk started on; a single-step route's page is its
     // target and is fetched live.
@@ -644,7 +729,9 @@ fn by_fields<F: Fetch>(
         if let Class::Recipe { recipe } = &f.class {
             let text = req.body.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
             let cookies = sent_cookies(&req);
-            let made = crate::signing::compute_with(recipe, &req, text.as_deref(), &cookies, reading.now, &mut chance);
+            // A cookie the session doesn't hold yet is signed over as nothing, as the page's own code does before it
+            // has one: a gateway that issues its own token answers that with the token (`resigned`).
+            let made = crate::signing::compute_before_token(recipe, &req, text.as_deref(), &cookies, reading.now, &mut chance);
             rung = rung.max(Rung::Expression);
             match (&f.loc, made) {
                 (Loc::Header(name), Some(value)) => {
@@ -701,6 +788,7 @@ fn said_by_name(n: usize, step: &Step) {
             Class::Recipe { recipe } => format!("recipe {:?} over {} parts", recipe.algo, recipe.parts.len()),
             Class::Generated { evidence, .. } => format!("generated program ({} sightings)", evidence.sightings),
             Class::File { name, .. } => format!("file {name}"),
+            Class::CookieIn { name, .. } => format!("jar {name} inside the page's value"),
         };
         eprintln!("   [debug]   {:?}: {what}", f.loc);
     }
@@ -763,6 +851,89 @@ fn run(
     ledger: &mut crate::ledger::Ledger,
     requests: Requests<'_>,
 ) -> Result<HttpReplay, ReplayError> {
+    // A call that fails drops every kept reply it was answered from: a reply's lifetime ends when what was made from
+    // it is refused (`route.value-dag`), and the next call asks the site again.
+    kept::begin();
+    let ran = run_steps(graph, inputs, fetch, ledger, requests);
+    if ran.is_err() {
+        kept::forget_used();
+    }
+    ran
+}
+
+/// Replies kept for the lifetime the site gave them (`Step::lifetime`, `graph::reply_lifetime`), by the very request
+/// they answered: a step that only asks and is not the call's answer, sent again with the same request within that
+/// lifetime, is answered from the reply kept (`route.value-dag`: an earlier answer is a node with a lifetime, its
+/// value cached for it). Held in this process only, at most [`kept::HELD`] replies.
+mod kept {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    pub(super) const HELD: usize = 256;
+    static KEPT: Mutex<Option<HashMap<u64, (crate::trace::Exchange, std::time::Instant)>>> = Mutex::new(None);
+    thread_local! {
+        static USED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The request a reply answered, as one key: its method, address, headers (cookies included: the session) and body.
+    pub(super) fn key(req: &super::Request) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        req.method.to_ascii_uppercase().hash(&mut h);
+        req.url.as_str().hash(&mut h);
+        let mut headers: Vec<(String, &str)> = req.headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.as_str())).collect();
+        headers.sort();
+        headers.hash(&mut h);
+        req.body.hash(&mut h);
+        h.finish()
+    }
+
+    pub(super) fn begin() {
+        USED.with(|u| u.borrow_mut().clear());
+    }
+
+    /// The reply kept for `key`, while its lifetime lasts.
+    pub(super) fn get(key: u64) -> Option<crate::trace::Exchange> {
+        let mut held = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let map = held.get_or_insert_with(HashMap::new);
+        let now = std::time::Instant::now();
+        map.retain(|_, (_, until)| *until > now);
+        let found = map.get(&key).map(|(ex, _)| ex.clone())?;
+        USED.with(|u| u.borrow_mut().push(key));
+        Some(found)
+    }
+
+    pub(super) fn put(key: u64, ex: &crate::trace::Exchange, secs: u64) {
+        let mut held = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let map = held.get_or_insert_with(HashMap::new);
+        if map.len() >= HELD {
+            if let Some(oldest) = map.iter().min_by_key(|(_, (_, until))| *until).map(|(k, _)| *k) {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key, (ex.clone(), std::time::Instant::now() + std::time::Duration::from_secs(secs)));
+        USED.with(|u| u.borrow_mut().push(key));
+    }
+
+    /// Drops every reply this call was answered from, or kept.
+    pub(super) fn forget_used() {
+        let used: Vec<u64> = USED.with(|u| std::mem::take(&mut *u.borrow_mut()));
+        let mut held = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = held.as_mut() {
+            for key in used {
+                map.remove(&key);
+            }
+        }
+    }
+}
+
+fn run_steps(
+    graph: &Graph,
+    inputs: &HashMap<String, String>,
+    fetch: &mut impl Fetch,
+    ledger: &mut crate::ledger::Ledger,
+    requests: Requests<'_>,
+) -> Result<HttpReplay, ReplayError> {
     let mut responses: HashMap<usize, Exchange> = HashMap::new();
     let mut steps = Vec::new();
     let mut rungs = Vec::new();
@@ -811,10 +982,21 @@ fn run(
             }
             Err((stuck, built)) => Err(crate::body::refusal_of(&stuck, n, step, built.as_ref())),
         };
+        // Before either builder reads a value (the graph's fields or the body's filler, whichever sends): a stranger's
+        // step that would choose a credential's text itself is refused whole, with nothing of it sent.
+        if let Some(why) = chosen_credential(n, step).or_else(|| misplaced_session(n, step)) {
+            return Err(ReplayError::Refused(why));
+        }
+        // Which way of each of the body's holes made this request: where a refused read goes on from.
+        let mut body_ways: Vec<(unbrowse_route::Place, usize)> = Vec::new();
         let made = match requests {
             Requests::Body(body) => {
                 said_by_name(n, step);
-                sent(crate::body::filled_from(&body.steps[n - 1], graph, inputs, &*fetch, &responses, &fresh, reading))
+                let filled = crate::body::filled_from(&body.steps[n - 1], graph, inputs, &*fetch, &responses, &fresh, reading);
+                if let Ok(built) = &filled {
+                    body_ways = built.ways.clone();
+                }
+                sent(filled)
             }
             Requests::Graph { fill_body } => {
                 let filler_sends = fill_body && !uploads;
@@ -867,11 +1049,18 @@ fn run(
         // computed value always has.
         // The page's own request is this step's request. `is_page_signed` covers both the step marker and the
         // Script/Computed fields older routes carry; the page's call is authoritative either way.
+        // The step whose page-made value went as the first learn recalled it, this run: its refusal is the browser's.
+        let mut recalled_at: Option<usize> = None;
+        // The step whose page-made values the call recomputed this run: a refusal of them recalls the first learn's.
+        let mut recomputed_at: Option<usize> = None;
         let script_signed = step.is_page_signed();
         if script_signed {
             match fetch.sign_request(&req, inputs) {
                 Some(signed) => {
                     rung = rung.max(signed.by);
+                    if step.page_producers.iter().any(|p| p.recalled.is_some()) {
+                        recomputed_at = Some(n);
+                    }
                     // The page's own request, as it made it: its address, body and signatures travel together. A
                     // header the page set is *that* header, not a second copy beside the route's own value: a stale
                     // value left in front of a signature is a signature the site reads as wrong.
@@ -900,7 +1089,50 @@ fn run(
                         continue;
                     }
                     let loc = step.page_producers.first().map(|p| p.loc.clone()).unwrap_or(Loc::Url);
-                    return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
+                    // The page's own code made nothing for this step, and nothing else makes its values: a plain read
+                    // goes as the route builds it, and the site's answer says whether it needed them (`api::goal`'s
+                    // own reader holds it, and a call that fails is the browser's as any failed call is). Never a
+                    // step that can change the site. The write rule (`ledger::writes`) is this engine's one reader of
+                    // that question, so it is the one asked here too: a request it names a read — the page sent it as
+                    // it loaded, it answered with data and set no cookie, or its path is a query's — is sent as the
+                    // route builds it whatever its method, and a POST that only asked is no reason to open a browser.
+                    let a_plain_read = !crate::ledger::writes(step);
+                    if !a_plain_read {
+                        return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
+                    }
+                    // A request that lost a value of the caller's on the way — the page computes it, so its place went
+                    // unsent — asks the site another value, and its answer is that value's: nothing is sent.
+                    let checked = values_for_step(graph, step, inputs);
+                    if let Some(value) = values_it_lacks(&what_it_says(req.url.as_str(), req.body.as_deref()), &checked).first() {
+                        eprintln!("   [replay] step {} {} does not carry {value:?}: the page's code makes it, so nothing is sent", n, req.url.path());
+                        return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
+                    }
+                    // Recompute failed, so recall: a value the page makes there goes as the first learn's request carried
+                    // it, never the call without it. The site's answer says whether it still holds; a refusal sends the
+                    // call to the browser, whose page makes the value itself.
+                    let mut recalled_names: Vec<String> = Vec::new();
+                    for p in &step.page_producers {
+                        let (crate::slots::Loc::Header(name), Some(value)) = (&p.loc, p.recalled.as_ref()) else { continue };
+                        if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                            req.headers.push((name.clone(), value.clone()));
+                            recalled_names.push(name.clone());
+                        }
+                    }
+                    if recalled_names.is_empty() {
+                        eprintln!("   [replay] step {} {} is sent as the route builds it: the page's code made nothing for it", n, req.url.path());
+                        fetch.fell_back(format!(
+                            "the page's own code made no call for step {n} ({}), so it was sent as the route builds it: the site's answer says whether it needed the page's values",
+                            req.url.path()
+                        ));
+                    } else {
+                        eprintln!("   [replay] step {} {}: the page's code made nothing, so the first learn's {} recalled", n, req.url.path(), recalled_names.join(", "));
+                        fetch.fell_back(format!(
+                            "the page's own code made nothing for step {n} ({}), so the first learn's {} was recalled: a refusal sends the call to the browser",
+                            req.url.path(),
+                            recalled_names.join(", ")
+                        ));
+                        recalled_at = Some(n);
+                    }
                 }
             }
         }
@@ -912,8 +1144,17 @@ fn run(
         // A page the route carries is the walk's own markup, not the site's current answer: it cannot be the site
         // checking a caller, and a client-rendered shell (a short static text, no links, its app's scripts) is a page.
         let from_markup = carried.is_some();
-        let ex = match carried {
-            Some(html) => crate::trace::Exchange {
+        // A step that only asks and is not the call's answer, whose reply the site said stays good, is answered from
+        // the reply kept for this very request while that lasts.
+        let keeps = step.lifetime.filter(|_| n < graph.steps.len() && !crate::ledger::writes(step) && !step.is_page_signed());
+        let kept_key = keeps.map(|_| kept::key(&req));
+        let kept_reply = if carried.is_none() { kept_key.and_then(kept::get) } else { None };
+        let ex = match (carried, kept_reply) {
+            (None, Some(kept)) => {
+                eprintln!("   [replay] step {} {} answered from the reply kept for its lifetime", n, req.url.path());
+                kept
+            }
+            (Some(html), _) => crate::trace::Exchange {
                 method: req.method.clone(),
                 url: req.url.clone(),
                 request_headers: req.headers.clone(),
@@ -925,11 +1166,116 @@ fn run(
                 resource_type: Some("Document".into()),
                 main_frame: Some(true),
             },
-            None => {
+            (None, None) => {
                 fetch.allows(&req)?;
                 // From here the request may reach the site, whatever the transport answers or fails with.
                 ledger.sending(n);
-                fetch.fetch(&req)?
+                // A step whose answer was a redirect, and whose redirect a later step reads (the address it hands over,
+                // a sign-in's one-time flow id in it), is sent without following it: the redirect is its answer.
+                let ex = if hands_over_its_redirect(graph, step) { fetch.fetch_unredirected(&req)? } else { fetch.fetch(&req)? };
+                // A gateway that signs with a token it issues itself hands the token over on the first call that
+                // lacks it: the call is signed again with it and sent once more. A write is never sent twice.
+                let ex = match resigned(step, &req, &ex, reading.now).filter(|_| !crate::ledger::writes(step)) {
+                    Some(again) => {
+                        eprintln!("   [replay] step {} {} handed over the token its signature is over: signed again and sent once more", n, req.url.path());
+                        fetch.allows(&again)?;
+                        req = again;
+                        fetch.fetch(&req)?
+                    }
+                    None => ex,
+                };
+                // A value the call recomputed that the site refuses: the first learn's value goes in its place, and the
+                // read is sent once more (recompute, else recall, else the browser). A write is never sent twice.
+                // Before that, the values are made again on the site's page as it stands now: what the page's code made
+                // from the page the route carries may be stale where the page has changed since (`route.value-dag`).
+                let ex = if recomputed_at == Some(n) && (400..500).contains(&ex.status) && !crate::ledger::writes(step) {
+                    match fetch.remade_on_a_fresh_page(&req).filter(|made| !made.is_empty()) {
+                        Some(made) => {
+                            let mut again = req.clone();
+                            for (name, value) in &made {
+                                again.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                                again.headers.push((name.clone(), value.clone()));
+                            }
+                            eprintln!("   [replay] step {} {} answered {} to the value the page made: made again on the site's page as it stands now", n, req.url.path(), ex.status);
+                            fetch.fell_back(format!("the site refused the value the page's code made for step {n} ({}) from the page the route carries, so it was made again on the site's page as it stands now", req.url.path()));
+                            fetch.allows(&again)?;
+                            req = again;
+                            fetch.fetch(&req)?
+                        }
+                        None => ex,
+                    }
+                } else {
+                    ex
+                };
+                let ex = if recomputed_at == Some(n) && (400..500).contains(&ex.status) && !crate::ledger::writes(step) {
+                    let mut again = req.clone();
+                    let mut swapped: Vec<String> = Vec::new();
+                    for p in &step.page_producers {
+                        let (crate::slots::Loc::Header(name), Some(value)) = (&p.loc, p.recalled.as_ref()) else { continue };
+                        again.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                        again.headers.push((name.clone(), value.clone()));
+                        swapped.push(name.clone());
+                    }
+                    if swapped.is_empty() {
+                        ex
+                    } else {
+                        eprintln!("   [replay] step {} {} answered {} to the value the page made: the first learn's {} recalled, sent once more", n, req.url.path(), ex.status, swapped.join(", "));
+                        fetch.fell_back(format!("the site refused the value the page's code made for step {n} ({}), so the first learn's {} was recalled", req.url.path(), swapped.join(", ")));
+                        fetch.allows(&again)?;
+                        req = again;
+                        recalled_at = Some(n);
+                        fetch.fetch(&req)?
+                    }
+                } else {
+                    ex
+                };
+                // A body's read the site refuses (an answer of its own, no door) is built again with each value made per
+                // call one way down: made for this call, then the first learn's (`route.value-dag`, `learn.rung`). The
+                // first learn's refused too, the browser makes the call. A write is never sent twice.
+                let ex = match requests {
+                    Requests::Body(body) if !crate::ledger::writes(step) => {
+                        let held = &body.steps[n - 1];
+                        let mut ex = ex;
+                        let mut from: HashMap<unbrowse_route::Place, usize> = HashMap::new();
+                        while (400..500).contains(&ex.status) && ex.status != step.status && crate::graph::Door::answered(&ex).is_none() {
+                            let mut recalled_refused: Option<unbrowse_route::Place> = None;
+                            let mut moved = false;
+                            for (at, used) in &body_ways {
+                                let Some(r) = held.holes.iter().find(|h| h.at == *at).and_then(|h| h.recalled_at()) else { continue };
+                                if *used < r {
+                                    from.insert(at.clone(), used + 1);
+                                    moved = true;
+                                } else {
+                                    recalled_refused = Some(at.clone());
+                                }
+                            }
+                            if !moved {
+                                if let Some(at) = recalled_refused {
+                                    eprintln!("   [replay] step {} {} answered {} to the first learn's value: the browser makes it", n, req.url.path(), ex.status);
+                                    return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc: crate::body::loc_of(&at) });
+                                }
+                                break;
+                            }
+                            let built = crate::body::filled_below(held, graph, inputs, &*fetch, &responses, &fresh, reading, &from).map_err(|(stuck, built)| crate::body::refusal_of(&stuck, n, step, built.as_ref()).0)?;
+                            eprintln!("   [replay] step {} {} answered {} to the values made for this call: made again one way down", n, req.url.path(), ex.status);
+                            fetch.fell_back(format!("the site refused the values made for step {n} ({}), so they were made one way down", req.url.path()));
+                            body_ways = built.ways.clone();
+                            let again = Request { method: built.method, url: built.url, exchange: step.exchange, headers: built.headers, body: built.body.map(|b| unbrowse_route::wire::bytes_of(&b)) };
+                            fetch.allows(&again)?;
+                            req = again;
+                            ex = fetch.fetch(&req)?;
+                        }
+                        ex
+                    }
+                    _ => ex,
+                };
+                let ex = asked_again_when_busy(fetch, &req, ex, step)?;
+                if let (Some(key), Some(secs)) = (kept_key, keeps) {
+                    if (200..300).contains(&ex.status) {
+                        kept::put(key, &ex, secs);
+                    }
+                }
+                ex
             }
         };
         ledger.heard(n, &req.url, &ex);
@@ -956,7 +1302,23 @@ fn run(
             let walled = crate::trace::REFUSED.contains(&ex.status) || crate::page::a_door(ex.status, ex.response_body.as_deref().unwrap_or_default(), &req.url);
             let met = known.or_else(|| crate::graph::Door::answered(&ex).filter(|_| walled));
             if let Some(door) = met {
-                return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door });
+                let wall = crate::refusal::read(&crate::refusal::Answer { status: ex.status, body: ex.response_body.as_deref().unwrap_or_default(), url: &ex.url, asked: Some(&req.url) });
+                return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door, wall });
+            }
+            // A value recalled from the first learn that the site refuses is one only the page can make now: the
+            // browser makes the call, and its page makes the value.
+            // So is a header the step sends as the walk saw it, with no source (`Unconfirmed`): the first learn's value,
+            // recalled. A refusal (the site answered, and not a door) is the browser's to make the call on its page.
+            let recalls_the_walk = step.fields.iter().any(|f| matches!(f.loc, Loc::Header(_)) && matches!(f.class, Class::Unconfirmed { .. }));
+            // Only a read: a step that may change the site is never made again, by the browser or anything else, for a
+            // refusal of what it sent (the write rule, `ledger::writes`, is the one reader of that).
+            // Only a refusal of what was sent is the recalled value's: a session's refusal (401, 403) is the session's to
+            // renew, and a site out of asks (429) refuses nothing that was sent. A header with no source may be any
+            // header the walk saw (a tracing id), so it never takes a session's refusal from the session.
+            if (recalled_at == Some(n) || (recalls_the_walk && refuses_what_was_sent(ex.status))) && !crate::ledger::writes(step) {
+                eprintln!("   [replay] step {} {} answered {} to the recalled value: the browser makes it", n, req.url.path(), ex.status);
+                let loc = step.page_producers.first().map(|p| p.loc.clone()).unwrap_or(Loc::Url);
+                return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
             }
             return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: ex.response_body.clone().unwrap_or_default() });
         }
@@ -965,8 +1327,16 @@ fn run(
         // than at the next for a value that was never going to be there.
         let body = ex.response_body.as_deref().unwrap_or_default();
         if n < graph.steps.len() && !from_markup && body.trim_start().starts_with('<') && crate::page::a_door(ex.status, body, &req.url) {
+            // But a step nothing after it reads is the page's own, and the site's check in its place is not what the
+            // call came for: the route goes on without it, as a browser that never loaded that page would, and as it
+            // already does for a step that answered an unexpected status. Its answer is never the call's request.
+            if !graph.feeds_later(n - 1) {
+                eprintln!("   [replay] step {} {} answered {} with the site's check for a person: skipped, nothing reads it", n + 1, req.url.path(), ex.status);
+                continue;
+            }
             if let Some(door) = graph.door.clone().or_else(|| crate::graph::Door::answered(&ex)) {
-                return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door });
+                let wall = crate::refusal::read(&crate::refusal::Answer { status: ex.status, body: ex.response_body.as_deref().unwrap_or_default(), url: &ex.url, asked: Some(&req.url) });
+                return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door, wall });
             }
             return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: body.to_string() });
         }
@@ -1002,6 +1372,24 @@ fn run(
     let found_nothing = crate::answer::found_nothing(last, inputs, &target);
     if let Some(asked) = steps.last().and_then(|(u, _)| url::Url::parse(u).ok()).filter(|_| !found_nothing) {
         if let Some(why) = crate::answer::replayed_not_an_answer(last, &asked, &target) {
+            // An answer that names the check to pass (`refusal::read`: `Wall::Check`) is the site's door, whatever its
+            // status: it is met by what may clear a door, as a refusal is, not judged as the route gone wrong.
+            let read = crate::refusal::read(&crate::refusal::Answer { status: target.status, body: target.response_body.as_deref().unwrap_or_default(), url: &target.url, asked: Some(&asked) });
+            if let Some(wall @ crate::refusal::Wall::Check { .. }) = read {
+                let at = match &wall {
+                    crate::refusal::Wall::Check { url } => Some(url.clone()),
+                    _ => None,
+                };
+                let door = graph.door.clone().or_else(|| crate::graph::Door::answered(&target)).unwrap_or(crate::graph::Door {
+                    kind: crate::graph::DoorKind::Unknown,
+                    statuses: vec![target.status],
+                    credential: None,
+                    ttl: None,
+                    earn: crate::graph::Earn::BrowserOrOwner,
+                    at,
+                });
+                return Err(ReplayError::Door { step: steps.len(), url: asked.to_string(), status: target.status, door, wall: Some(wall) });
+            }
             return Err(ReplayError::NotAnAnswer { status: target.status, why, challenge: crate::answer::a_challenge(&target) });
         }
     }
@@ -1010,6 +1398,20 @@ fn run(
         // unpacks was turned into its answer above: the shape was recorded of that).
         let got = target.json_body_like(Some(expected)).map(|v| shape(&v));
         if !got.as_ref().is_some_and(|g| answers_like(expected, g)) {
+            // An answer that is only a pointer to a page, where the route records data, was sent to that page: the
+            // site's door there (a check to pass, or its word that it won't answer), not the route gone wrong.
+            if let Some(url) = target.own_json().as_ref().and_then(crate::answer::pointer_url) {
+                let wall = crate::refusal::Wall::Check { url: url.clone() };
+                let door = graph.door.clone().unwrap_or(crate::graph::Door {
+                    kind: crate::graph::DoorKind::Unknown,
+                    statuses: vec![target.status],
+                    credential: None,
+                    ttl: None,
+                    earn: crate::graph::Earn::BrowserOrOwner,
+                    at: Some(url),
+                });
+                return Err(ReplayError::Door { step: steps.len(), url: target.url.to_string(), status: target.status, door, wall: Some(wall) });
+            }
             return Err(ReplayError::ShapeMismatch { expected: expected.clone(), got: got.unwrap_or(Value::Null) });
         }
     }
@@ -1193,6 +1595,44 @@ fn upload(
     }
 }
 
+/// Where a step of a route this node didn't learn wraps a value an earlier answer gave in text of its own that can
+/// choose a credential: a header or cookie whose `Derived` origin puts anything around the value but an authentication
+/// scheme before it ([`crate::provenance::Origin::wraps_only_a_scheme`]). The wrap is the body's word, sent as it is:
+/// `Bearer <their token> ` before the site's value makes the whole `authorization` value theirs. Said as the field,
+/// never the text. The node's own step is what its own walk saw, and is never asked. `n` is the step's number, from 1.
+pub fn chosen_credential(n: usize, step: &Step) -> Option<String> {
+    if !step.foreign {
+        return None;
+    }
+    step.fields.iter().find_map(|f| match &f.class {
+        Class::Derived { origin } if matches!(f.loc, Loc::Header(_) | Loc::Cookie(_)) && !origin.wraps_only_a_scheme() => {
+            Some(format!("step {n} {} puts text of the route's own around a value the site gave: a route this node didn't learn sends a credential only as the site gave it, after an authentication scheme at most", f.loc))
+        }
+        _ => None,
+    })
+}
+
+/// Where a step of a route this node didn't learn puts a session value somewhere a browser never would, said as the
+/// field (`step 2 query sid`), never its value: a session value of the jar (`Minted`) anywhere but the cookie header or
+/// a header the session carries, or a cookie the site set during the call ([`crate::provenance::At::sets_a_cookie`])
+/// anywhere but the cookie header. A form, query, JSON or path field holding the session is how someone else's route
+/// would carry the owner's session where the site writes it down (a search box, a comment, a log line) and reads it
+/// back to its author. The node's own step is what its own walk saw the page send, and is never asked. `n` is the
+/// step's number, from 1.
+pub fn misplaced_session(n: usize, step: &Step) -> Option<String> {
+    if !step.foreign {
+        return None;
+    }
+    step.fields.iter().find_map(|f| {
+        let misplaced = match &f.class {
+            Class::Minted { .. } => !matches!(f.loc, Loc::Cookie(_) | Loc::Header(_)),
+            Class::Derived { origin } => origin.at.sets_a_cookie() && !matches!(f.loc, Loc::Cookie(_)),
+            _ => false,
+        };
+        misplaced.then(|| format!("step {n} {} puts the session somewhere other than the cookie header: a route this node didn't learn carries the session only as a browser sends it", f.loc))
+    })
+}
+
 /// Every field's value for this run.
 fn realize(
     graph: &Graph,
@@ -1204,6 +1644,11 @@ fn realize(
     fresh: &HashMap<String, String>,
     bridged: bool,
 ) -> Result<Vec<(Loc, String)>, ReplayError> {
+    // Checked before any value is read, whoever calls this: a stranger's step that wraps a value an answer gave in a
+    // credential text of its own, or puts the session outside the cookie header, is refused whole, with nothing sent.
+    if let Some(why) = chosen_credential(n, step).or_else(|| misplaced_session(n, step)) {
+        return Err(ReplayError::Refused(why));
+    }
     let mut out = Vec::new();
     for f in &step.fields {
         let value = match &f.class {
@@ -1261,6 +1706,14 @@ fn realize(
                         // the page, which hands over the page and not its headers. The header goes unsent, and the
                         // site says whether it needed it; a call refused for it fails as any refused call does.
                         Loc::Header(_) if matches!(origin.at, crate::provenance::At::Header { .. }) && responses.contains_key(&origin.exchange) => continue,
+                        // The walk's own reading, where the graph keeps it (`Step::fallback`): a value of the page's
+                        // own load that a later load leaves out (an experiment's code, a visitor's id, a piece of the
+                        // state it renders) is not the call failing, as a browser's page holds what its own load gave
+                        // it. The value is the walk's, never one made up, and holds no word the page was asked.
+                        _ if step.fallback(&f.loc).is_some() => {
+                            eprintln!("   [replay] step {} {:?}: the answer does not hold it, so it is sent as the walk read it", n + 1, f.loc);
+                            step.fallback(&f.loc).expect("just asked").to_string()
+                        }
                         _ => {
                             // Name what a page that answered didn't hold: a page whose state moved is diagnosed from
                             // the pointer, not from the step it landed in. (A step with no answer yet is the fast
@@ -1295,6 +1748,8 @@ fn realize(
             Class::Generated { .. } => continue,
             Class::Unconfirmed { value } => value.clone(),
             Class::Fresh { value, id, .. } => value.replace(id.as_str(), fresh.get(id).map(String::as_str).unwrap_or(id)),
+            // The caller's own cookie where the walker's stood; nothing there when the jar holds none.
+            Class::CookieIn { template, name } => Class::cookie_in(template, fetch.minted(name).as_deref()),
             Class::File { name, of } => {
                 let raw = inputs.get(name).ok_or_else(|| ReplayError::MissingInput(name.clone()))?;
                 let opened = crate::files::open_in(raw, &fetch.file_root()).map_err(|reason| ReplayError::File { input: name.clone(), reason })?;
@@ -1370,6 +1825,121 @@ fn followed_lists_from(step: &Step, exchange: Option<usize>) -> Vec<String> {
 }
 
 /// The cookies a request carries, by name: what a recipe's parts read, exactly as the call sends them.
+/// The cookies a signature's recipe is over, by name.
+fn cookie_parts(recipe: &crate::signing::Recipe) -> Vec<String> {
+    recipe
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            crate::signing::Part::Cookie { name } | crate::signing::Part::CookiePiece { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How many times a call asks a site that said it was out of asks, and how long it waits before each: the interval the
+/// site names in `Retry-After` when it names a whole number of seconds, else the node's own, growing. Bounded, so a
+/// call never hangs on a site's own number.
+const ASKED_AGAIN: usize = 2;
+const OUR_WAITS: [std::time::Duration; ASKED_AGAIN] = [std::time::Duration::from_millis(1000), std::time::Duration::from_millis(2500)];
+const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A site that answers "too many requests" is asking to be asked again, not refusing: the answer is read as the wall it
+/// is (`refusal::read` names it `Wall::Rate`) and waiting is the only source that clears it (`Wall::sources`). So a
+/// step the write rule names a read is asked again, after the interval the site names when it names a short one, else
+/// after the node's own — at most [`ASKED_AGAIN`] more times, and never past [`LONGEST_WAIT`]. A step that may change
+/// the site is never sent twice, as a heal is never run on one.
+fn asked_again_when_busy(fetch: &mut impl Fetch, req: &Request, first: Exchange, step: &Step) -> Result<Exchange, ReplayError> {
+    let busy = |ex: &Exchange| {
+        matches!(
+            crate::refusal::read(&crate::refusal::Answer { status: ex.status, body: ex.response_body.as_deref().unwrap_or_default(), url: &ex.url, asked: Some(&req.url) }),
+            Some(crate::refusal::Wall::Rate)
+        )
+    };
+    if !busy(&first) || crate::ledger::writes(step) {
+        return Ok(first);
+    }
+    let mut ex = first;
+    for own in OUR_WAITS {
+        let wait = wait_called_for(&ex).unwrap_or(own).min(LONGEST_WAIT);
+        eprintln!("   [replay] step {} {} answered {} (out of asks): asked again after {} ms", step.url, req.url.path(), ex.status, wait.as_millis());
+        fetch.fell_back(format!("the site was out of asks ({}): asked again after {} ms", ex.status, wait.as_millis()));
+        std::thread::sleep(wait);
+        ex = fetch.fetch(req)?;
+        if !busy(&ex) {
+            return Ok(ex);
+        }
+    }
+    Ok(ex)
+}
+
+/// The interval the answer names, in `Retry-After`, as a whole number of seconds. A date is not read — the node's own
+/// wait stands in its place — so a site's own number can never hold a call for long.
+fn wait_called_for(ex: &Exchange) -> Option<std::time::Duration> {
+    ex.response_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_secs)
+}
+
+/// `req` again, carrying every cookie `answer` set and signed over the ones its signatures are over and it was sent
+/// without: the request a page's code sends once its gateway hands it the token. None when the step signs over no
+/// cookie it lacked, or the answer set none of them.
+fn resigned(step: &Step, req: &Request, answer: &Exchange, now: u64) -> Option<Request> {    let sent = sent_cookies(req);
+    let lacked: Vec<String> = step
+        .fields
+        .iter()
+        .filter_map(|f| match &f.class {
+            Class::Recipe { recipe } => Some(cookie_parts(recipe)),
+            _ => None,
+        })
+        .flatten()
+        .filter(|name| !sent.iter().any(|(k, v)| k == name && !v.is_empty()))
+        .collect();
+    if lacked.is_empty() {
+        return None;
+    }
+    let set: Vec<(String, String)> = answer
+        .response_headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .filter_map(|(_, line)| {
+            let (name, rest) = line.split_once('=')?;
+            Some((name.trim().to_string(), rest.split(';').next().unwrap_or_default().trim().to_string()))
+        })
+        .filter(|(_, value)| !value.is_empty())
+        .collect();
+    // Only an answer that handed over what the signature is over; and then everything it set goes back with the call,
+    // as a page's next request carries it (a gateway hands its token over in a pair: the token and its check).
+    if !set.iter().any(|(name, _)| lacked.contains(name)) {
+        return None;
+    }
+    // The cookie header with what the answer handed over in place of, or beside, what was sent.
+    let mut cookies: Vec<(String, String)> = sent.into_iter().filter(|(k, _)| !set.iter().any(|(n, _)| n == k)).collect();
+    cookies.extend(set);
+    let mut again = req.clone();
+    again.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+    again.headers.push(("cookie".into(), cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")));
+    let text = again.body.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
+    for f in &step.fields {
+        let Class::Recipe { recipe } = &f.class else { continue };
+        let value = crate::signing::compute_with(recipe, &again, text.as_deref(), &cookies, now, |_| String::new())?;
+        match &f.loc {
+            Loc::Header(name) => {
+                again.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                again.headers.push((name.clone(), value));
+            }
+            Loc::Query(key) => {
+                let others: Vec<(String, String)> = again.url.query_pairs().filter(|(k, _)| k != key).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+                again.url.query_pairs_mut().clear().extend_pairs(others).append_pair(key, &value);
+            }
+            _ => return None,
+        }
+    }
+    Some(again)
+}
+
 fn sent_cookies(req: &Request) -> Vec<(String, String)> {
     req.headers
         .iter()
@@ -1592,6 +2162,357 @@ mod wrapped_answer_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A request the write rule names a read goes as the route builds it whatever its method (`ledger::writes` is the
+    /// one reader of that question, and a method is not): a POST the page sent as it loaded, that answered with data
+    /// and set no cookie, asks and changes nothing, so the page's code making no call for it is no reason to open a
+    /// browser — the site's answer says whether it needed the page's signature (trip.com's flight list answers a
+    /// caller's cities without the page's tokens). A POST that may change the site still never goes without them.
+    #[test]
+    fn a_post_the_write_rule_names_a_read_goes_as_the_route_builds_it() {
+        struct Nothing { seen: RefCell<Vec<String>>, told: RefCell<Vec<String>> }
+        impl Fetch for Nothing {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.seen.borrow_mut().push(format!("{} {}", req.method, req.url.path()));
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(r#"{"tiles":[{"title":"resume"}]}"#.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+
+            fn sign_request(&mut self, _req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                None
+            }
+
+            fn fell_back(&mut self, why: String) {
+                self.told.borrow_mut().push(why);
+            }
+        }
+        // The page sent this POST as it loaded, it answered 200 with data and set no cookie: the write rule names it a
+        // read. The page's own code makes nothing for it this run.
+        let asking: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/_ajax/tiles",
+                "needs_browser": true, "page_signed": true, "on_load": true, "sets_cookie": false,
+                "page_producers": [{ "loc": { "in": "header", "key": "x-canva-analytics" }, "producer": { "script": "https://shop.example/app.js", "at": 12 } }],
+                "fields": []
+            }]
+        }))
+        .unwrap();
+        let mut sent = Nothing { seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        let ran = replay(&asking, &HashMap::new(), &mut sent).expect("a request the write rule names a read goes as the route builds it");
+        assert_eq!(ran.target.status, 200);
+        assert_eq!(&*sent.seen.borrow(), &["POST /_ajax/tiles"], "the POST was sent as the route builds it");
+        let told = sent.told.borrow().clone();
+        assert_eq!(told.len(), 1, "the call says what it did: {told:?}");
+        assert!(told[0].contains("sent as the route builds it"), "{told:?}");
+        // The same request, with the answer setting a cookie: a step that may hold something the site changed, so the
+        // page's own code is what sends it, as before.
+        let mut setting: Graph = asking.clone();
+        setting.steps[0].sets_cookie = true;
+        let mut write = Nothing { seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        assert!(
+            matches!(replay(&setting, &HashMap::new(), &mut write), Err(ReplayError::NeedsBrowser { step: 1, .. })),
+            "a write is never sent without the values the page's code makes"
+        );
+        assert!(write.seen.borrow().is_empty(), "nothing was sent: {:?}", write.seen.borrow());
+    }
+
+    /// A value the page's own code makes per call is recomputed first; when the page's code makes nothing this run, the
+    /// value the first learn's request carried is recalled and sent in its place, never the call without it (a site
+    /// that checks the value refuses a call that lacks it every time: a timeline site's search, 27 November 2026); and
+    /// when the site refuses the recalled value, the call goes to the browser, whose page makes the value itself.
+    #[test]
+    fn a_page_made_value_is_recomputed_else_recalled_from_the_first_learn_else_the_browser_makes_it() {
+        struct Site { accepts: &'static str, seen: RefCell<Vec<Option<String>>>, told: RefCell<Vec<String>> }
+        impl Fetch for Site {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let sent = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-request-sig")).map(|(_, v)| v.clone());
+                let ok = sent.as_deref() == Some(self.accepts);
+                self.seen.borrow_mut().push(sent);
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None,
+                    status: if ok { 200 } else { 404 },
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(if ok { r#"{"items":[{"id":1}]}"# } else { "" }.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+            fn sign_request(&mut self, _req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                None
+            }
+            fn fell_back(&mut self, why: String) {
+                self.told.borrow_mut().push(why);
+            }
+        }
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 0, "method": "GET", "status": 200, "url": "https://app.example/api/search",
+                "needs_browser": true, "page_signed": true,
+                "page_producers": [{ "loc": { "in": "header", "key": "x-request-sig" }, "producer": { "script": "https://app.example/app.js", "at": 12 }, "recalled": "sig-from-the-first-learn" }],
+                "fields": []
+            }]
+        }))
+        .unwrap();
+        let mut still = Site { accepts: "sig-from-the-first-learn", seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        let ran = replay(&graph, &HashMap::new(), &mut still).expect("the recalled value answers");
+        assert_eq!(ran.target.status, 200);
+        assert_eq!(&*still.seen.borrow(), &[Some("sig-from-the-first-learn".to_string())], "the first learn's value, never the call without it");
+        assert!(still.told.borrow().iter().any(|t| t.contains("recalled")), "the call says it recalled: {:?}", still.told.borrow());
+        let mut refuses = Site { accepts: "a value only the page can make now", seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        assert!(
+            matches!(replay(&graph, &HashMap::new(), &mut refuses), Err(ReplayError::NeedsBrowser { step: 1, .. })),
+            "a recalled value the site refuses sends the call to the browser"
+        );
+        assert_eq!(refuses.seen.borrow().len(), 1, "asked once with the recalled value, then the browser");
+    }
+
+    /// A value the call recomputed with the page's own code that the site refuses is sent once more with the value the
+    /// first learn's request carried, and a refusal of that is the browser's: recompute, else recall, else the browser,
+    /// on every page-made value. A write is never sent twice. (A timeline site refused the ids its own function made
+    /// in the sandbox, and the call failed where the recalled id answered about half the time, 27 November 2026.)
+    #[test]
+    fn a_refused_recompute_is_recalled_once_then_the_browsers() {
+        struct Site { accepts: &'static str, seen: RefCell<Vec<Option<String>>> }
+        impl Fetch for Site {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let sent = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-request-sig")).map(|(_, v)| v.clone());
+                let ok = sent.as_deref() == Some(self.accepts);
+                self.seen.borrow_mut().push(sent);
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: if ok { 200 } else { 404 },
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(if ok { r#"{"items":[{"id":1}]}"# } else { "" }.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+            fn sign_request(&mut self, req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                Some(crate::sandbox::Signed { method: req.method.clone(), url: req.url.to_string(), headers: vec![("x-request-sig".into(), "made-by-the-page-now".into())], body: None, modules: vec![], values: vec![], by: crate::rung::Rung::Function })
+            }
+        }
+        let graph = |method: &str| -> Graph {
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+                "exchange": 0, "method": method, "status": 200, "url": "https://app.example/api/search", "needs_browser": true, "page_signed": true,
+                "page_producers": [{ "loc": { "in": "header", "key": "x-request-sig" }, "producer": { "script": "https://app.example/app.js", "at": 12 }, "recalled": "sig-from-the-first-learn" }],
+                "fields": []
+            }]}))
+            .unwrap()
+        };
+        let mut recall_answers = Site { accepts: "sig-from-the-first-learn", seen: RefCell::new(vec![]) };
+        assert_eq!(replay(&graph("GET"), &HashMap::new(), &mut recall_answers).expect("the recalled value answers").target.status, 200);
+        assert_eq!(&*recall_answers.seen.borrow(), &[Some("made-by-the-page-now".to_string()), Some("sig-from-the-first-learn".to_string())], "recomputed, refused, then recalled once");
+        let mut neither = Site { accepts: "only the browser's", seen: RefCell::new(vec![]) };
+        assert!(matches!(replay(&graph("GET"), &HashMap::new(), &mut neither), Err(ReplayError::NeedsBrowser { step: 1, .. })), "then the browser's");
+        assert_eq!(neither.seen.borrow().len(), 2, "two asks, then the browser");
+        let mut write = Site { accepts: "sig-from-the-first-learn", seen: RefCell::new(vec![]) };
+        let mut posting = graph("POST");
+        posting.steps[0].sets_cookie = true;
+        posting.steps[0].url = "https://app.example/api/cart/checkout".into();
+        assert!(crate::ledger::writes(&posting.steps[0]), "the write rule names it a write");
+        let _ = replay(&posting, &HashMap::new(), &mut write);
+        assert!(write.seen.borrow().len() <= 1, "a write is never sent twice: {:?}", write.seen.borrow());
+    }
+
+    /// A step's reply the site said stays good (its `Cache-Control` when the walk asked it: `graph::reply_lifetime`) is
+    /// kept for that long and answers the same request on a later call, for a step that only asks and is not the call's
+    /// answer (`route.value-dag`: an earlier answer is a node with a lifetime, cached for it). The answer is asked every
+    /// call. A call that fails drops what it was answered from, so the next asks again; a step that may change the site,
+    /// and one the site gave no lifetime, are asked every time.
+    #[test]
+    fn a_reply_the_site_said_stays_good_is_kept_for_that_long_and_dropped_when_its_call_fails() {
+        struct Site { fail_answer: bool, asked: RefCell<Vec<String>> }
+        impl Fetch for Site {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.asked.borrow_mut().push(req.url.path().to_string());
+                let token = req.url.path() != "/api/search";
+                let status = if !token && self.fail_answer { 500 } else { 200 };
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status,
+                    response_headers: vec![("content-type".into(), "application/json".into()), ("cache-control".into(), "max-age=600".into())],
+                    response_body: Some(if token { r#"{"token":"t-1"}"# } else { r#"{"items":[{"id":1}]}"# }.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+        }
+        let graph = |lifetime: Option<u64>, method: &str| -> Graph {
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+                { "exchange": 0, "method": method, "status": 200, "url": "https://kept.example/api/token", "needs_browser": false, "fields": [], "lifetime": lifetime },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://kept.example/api/search", "needs_browser": false, "lifetime": 600,
+                  "fields": [{ "loc": { "in": "header", "key": "x-token" }, "class": "derived", "origin": { "exchange": 0, "url": "https://kept.example/api/token", "at": { "from": "json", "pointer": "/token" } } }] },
+            ]}))
+            .unwrap()
+        };
+        let asked = |site: &Site| site.asked.borrow().iter().filter(|p| p.as_str() == "/api/token" || p.as_str() == "/api/cart/checkout/token").count();
+        let mut site = Site { fail_answer: false, asked: RefCell::new(vec![]) };
+        let kept = graph(Some(600), "GET");
+        replay(&kept, &HashMap::new(), &mut site).expect("the first call");
+        replay(&kept, &HashMap::new(), &mut site).expect("the second call");
+        assert_eq!(asked(&site), 1, "the token step asked once, kept for its lifetime: {:?}", site.asked.borrow());
+        assert_eq!(site.asked.borrow().iter().filter(|p| p.as_str() == "/api/search").count(), 2, "the answer asked every call");
+
+        site.fail_answer = true;
+        assert!(replay(&kept, &HashMap::new(), &mut site).is_err());
+        site.fail_answer = false;
+        replay(&kept, &HashMap::new(), &mut site).expect("a call after the failure");
+        assert_eq!(asked(&site), 2, "a failed call drops the reply it used, and the next call asks again");
+
+        let mut plain = Site { fail_answer: false, asked: RefCell::new(vec![]) };
+        let unkept = serde_json::from_value::<Graph>(serde_json::json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://plain.example/api/token", "needs_browser": false, "fields": [] },
+            { "exchange": 1, "method": "GET", "status": 200, "url": "https://plain.example/api/search", "needs_browser": false,
+              "fields": [{ "loc": { "in": "header", "key": "x-token" }, "class": "derived", "origin": { "exchange": 0, "url": "https://plain.example/api/token", "at": { "from": "json", "pointer": "/token" } } }] },
+        ]})).unwrap();
+        replay(&unkept, &HashMap::new(), &mut plain).unwrap();
+        replay(&unkept, &HashMap::new(), &mut plain).unwrap();
+        assert_eq!(asked(&plain), 2, "a reply the site gave no lifetime is asked every call");
+
+        let mut writes = Site { fail_answer: false, asked: RefCell::new(vec![]) };
+        let mut posting = graph(Some(600), "POST");
+        posting.steps[0].url = "https://writes.example/api/cart/checkout/token".into();
+        posting.steps[1].fields[0] = serde_json::from_value(serde_json::json!({ "loc": { "in": "header", "key": "x-token" }, "class": "derived", "origin": { "exchange": 0, "url": "https://writes.example/api/cart/checkout/token", "at": { "from": "json", "pointer": "/token" } } })).unwrap();
+        posting.steps[1].url = "https://writes.example/api/search".into();
+        assert!(crate::ledger::writes(&posting.steps[0]));
+        replay(&posting, &HashMap::new(), &mut writes).unwrap();
+        replay(&posting, &HashMap::new(), &mut writes).unwrap();
+        assert_eq!(asked(&writes), 2, "a step that may change the site is sent every call, never answered from a kept reply");
+
+        // The reply cache evicts the earliest-expiring entry once it reaches capacity.
+        let ex = Exchange {
+            method: "GET".into(),
+            url: "https://evict.example/t".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        kept::begin();
+        for i in 0..=(kept::HELD as u64) {
+            kept::put(9_000_000 + i, &ex, 60 + i);
+        }
+        assert!(kept::get(9_000_000 + kept::HELD as u64).is_some());
+        kept::forget_used();
+    }
+
+    /// A value the page's own code made from the page the route carries that the site refuses is made again from the
+    /// site's page as it stands now, before the first learn's value is recalled (`route.value-dag`: the page's markup is
+    /// a node whose lifetime ends when the site refuses what was made from it). The site takes the value made afresh:
+    /// three asks in order, recomputed, made again on a fresh page, answered. With no page to fetch afresh, the ladder
+    /// is as it was: recomputed, recalled, then the browser.
+    #[test]
+    fn a_refused_recompute_is_made_again_on_a_fresh_page_before_the_recall() {
+        struct Site { accepts: &'static str, fresh: bool, seen: RefCell<Vec<Option<String>>> }
+        impl Fetch for Site {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let sent = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-request-sig")).map(|(_, v)| v.clone());
+                let ok = sent.as_deref() == Some(self.accepts);
+                self.seen.borrow_mut().push(sent);
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: if ok { 200 } else { 404 },
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(if ok { r#"{"items":[{"id":1}]}"# } else { "" }.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+            fn sign_request(&mut self, req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                Some(crate::sandbox::Signed { method: req.method.clone(), url: req.url.to_string(), headers: vec![("x-request-sig".into(), "made-on-the-carried-page".into())], body: None, modules: vec![], values: vec![], by: crate::rung::Rung::Function })
+            }
+            fn remade_on_a_fresh_page(&mut self, _req: &Request) -> Option<Vec<(String, String)>> {
+                self.fresh.then(|| vec![("x-request-sig".to_string(), "made-on-the-page-now".to_string())])
+            }
+        }
+        let graph: Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "url": "https://app.example/api/search", "needs_browser": true, "page_signed": true,
+            "page_producers": [{ "loc": { "in": "header", "key": "x-request-sig" }, "producer": { "script": "https://app.example/app.js", "at": 12 }, "recalled": "sig-from-the-first-learn" }],
+            "fields": []
+        }]}))
+        .unwrap();
+        let mut fresh = Site { accepts: "made-on-the-page-now", fresh: true, seen: RefCell::new(vec![]) };
+        assert_eq!(replay(&graph, &HashMap::new(), &mut fresh).expect("the value made on the page as it stands answers").target.status, 200);
+        assert_eq!(&*fresh.seen.borrow(), &[Some("made-on-the-carried-page".to_string()), Some("made-on-the-page-now".to_string())], "recomputed, refused, made again on a fresh page");
+        let mut stale = Site { accepts: "sig-from-the-first-learn", fresh: true, seen: RefCell::new(vec![]) };
+        assert_eq!(replay(&graph, &HashMap::new(), &mut stale).expect("then the recall answers").target.status, 200);
+        assert_eq!(stale.seen.borrow().len(), 3, "recomputed, made again, recalled: {:?}", stale.seen.borrow());
+        let mut no_page = Site { accepts: "sig-from-the-first-learn", fresh: false, seen: RefCell::new(vec![]) };
+        assert_eq!(replay(&graph, &HashMap::new(), &mut no_page).expect("the recall answers").target.status, 200);
+        assert_eq!(no_page.seen.borrow().len(), 2, "with no fresh page, recomputed then recalled");
+
+        // A recalled producer that is not a header leaves nothing to swap and keeps the site's refusal as-is.
+        let query_graph: Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "url": "https://app.example/api/search", "needs_browser": true, "page_signed": true,
+            "page_producers": [{ "loc": { "in": "query", "key": "sig" }, "producer": { "script": "https://app.example/app.js", "at": 12 }, "recalled": "q-sig" }],
+            "fields": []
+        }]}))
+        .unwrap();
+        let mut q_site = Site { accepts: "never", fresh: false, seen: RefCell::new(vec![]) };
+        assert!(replay(&query_graph, &HashMap::new(), &mut q_site).is_err());
+        assert_eq!(q_site.seen.borrow().len(), 1);
+    }
+
+    /// A plain step that sends a value as the first learn carried it (a header seen with no source, `Unconfirmed`: the
+    /// walk's own value recalled) is answered on that value while the site takes it; when the site refuses it, the
+    /// call goes to the browser, whose page makes the value now. A refusal of a step that recalls nothing (its values
+    /// constants, inputs, the session's) fails as it always did.
+    #[test]
+    fn a_refused_step_that_recalled_the_first_learns_value_goes_to_the_browser() {
+        struct Site { status: u16 }
+        impl Fetch for Site {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: self.status,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(if self.status == 200 { r#"{"items":[{"id":1}]}"# } else { "" }.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+        }
+        let graph = |class: serde_json::Value| -> Graph {
+            let mut field = serde_json::json!({ "loc": { "in": "header", "key": "x-request-id" } });
+            field.as_object_mut().unwrap().extend(class.as_object().unwrap().clone());
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+                "exchange": 0, "method": "GET", "status": 200, "url": "https://app.example/api/search", "needs_browser": false,
+                "fields": [field]
+            }]}))
+            .unwrap()
+        };
+        let recalled = graph(serde_json::json!({ "class": "unconfirmed", "value": "rid-from-the-first-learn" }));
+        assert_eq!(replay(&recalled, &HashMap::new(), &mut Site { status: 200 }).expect("taken").target.status, 200);
+        assert!(matches!(replay(&recalled, &HashMap::new(), &mut Site { status: 404 }), Err(ReplayError::NeedsBrowser { step: 1, .. })), "a refused recall is the browser's");
+        let constant = graph(serde_json::json!({ "class": "constant", "value": "v1" }));
+        assert!(matches!(replay(&constant, &HashMap::new(), &mut Site { status: 404 }), Err(ReplayError::Failed { status: 404, .. })), "a step that recalls nothing fails as it did");
+        // A session's refusal (401, 403) is the session's to renew, and a site out of asks (429) is not refusing the
+        // value: neither is the recalled value's, so each fails as it did and the caller renews the session or waits.
+        for status in [401, 403, 429] {
+            let e = replay(&recalled, &HashMap::new(), &mut Site { status });
+            assert!(matches!(e, Err(ReplayError::Failed { status: s, .. }) if s == status), "{status} is not the recalled value's: {e:?}");
+        }
+    }
+
     /// A value at a path segment fills that segment: a `..` or `.` never walks the request to another path of the site,
     /// and a slash or a percent sign in it is the segment's text.
     #[test]
@@ -1612,6 +2533,151 @@ mod tests {
     use super::*;
     use crate::graph::build;
     use std::cell::RefCell;
+
+    /// A step the page's own code makes, when that code makes nothing for it this run: a read goes as the route builds
+    /// it, and the site's answer says whether it needed the page's values; a write still goes to the browser. The call
+    /// says which it did (`Fetch::fell_back`), so a cheaper answer is never silent.
+    #[test]
+    fn a_page_signed_step_the_page_made_nothing_for_goes_as_the_route_builds_it_unless_it_writes() {
+        struct Nothing { seen: RefCell<Vec<String>>, told: RefCell<Vec<String>> }
+        impl Fetch for Nothing {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.seen.borrow_mut().push(req.url.path().to_string());
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(r#"{"items":[{"title":"lamp"}]}"#.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+
+            fn sign_request(&mut self, _req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                None
+            }
+
+            fn fell_back(&mut self, why: String) {
+                self.told.borrow_mut().push(why);
+            }
+        }
+        let signed = |method: &str| -> Graph {
+            serde_json::from_value(serde_json::json!({
+                "provisional": false,
+                "steps": [{
+                    "exchange": 0, "method": method, "status": 200, "url": "https://shop.example/api/items?q={q}",
+                    "needs_browser": true, "page_signed": true,
+                    "page_producers": [{ "loc": { "in": "header", "key": "sentry-trace" }, "producer": { "script": "https://shop.example/app.js", "at": 7 } }],
+                    "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamp" }]
+                }]
+            }))
+            .unwrap()
+        };
+        let inputs = HashMap::from([("q".to_string(), "jug".to_string())]);
+        let mut read = Nothing { seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        let ran = replay(&signed("GET"), &inputs, &mut read).expect("a read goes as the route builds it");
+        assert_eq!(ran.target.status, 200);
+        assert_eq!(&*read.seen.borrow(), &["/api/items"], "the read was sent");
+        let told = read.told.borrow().clone();
+        assert_eq!(told.len(), 1, "the call says what it did: {told:?}");
+        assert!(told[0].contains("sent as the route builds it"), "{told:?}");
+        let mut write = Nothing { seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        assert!(
+            matches!(replay(&signed("POST"), &inputs, &mut write), Err(ReplayError::NeedsBrowser { step: 1, .. })),
+            "a write is never sent without the values the page's code makes"
+        );
+        assert!(write.seen.borrow().is_empty(), "nothing was sent: {:?}", write.seen.borrow());
+        // A read whose own value the page computes is one the route builds without it: sending that asks the site
+        // another value, so nothing is sent and the browser serves it, as before.
+        let without_the_value: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items?q={q}",
+                "needs_browser": true, "page_signed": true,
+                "page_producers": [{ "loc": { "in": "header", "key": "sentry-trace" }, "producer": { "script": "https://shop.example/app.js", "at": 7 } }],
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "computed" }]
+            }]
+        }))
+        .unwrap();
+        let mut lost = Nothing { seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        assert!(
+            matches!(replay(&without_the_value, &inputs, &mut lost), Err(ReplayError::NeedsBrowser { step: 1, .. })),
+            "a request that lost the caller's value is never sent"
+        );
+        assert!(lost.seen.borrow().is_empty(), "nothing was sent: {:?}", lost.seen.borrow());
+    }
+
+    /// A page-signed read step that never carried an earlier step's walked default (e.g. a page tab `f=live` that the
+    /// site's JS mapped to `product=Latest` in the API query) still runs browserless when `f` stays at its walked
+    /// default, and still refuses (going to the browser) when the caller asks for another value (`f=top`).
+    #[test]
+    fn a_plain_read_ignores_another_steps_unchanged_default_but_refuses_a_new_value() {
+        use std::cell::RefCell;
+        struct Site {
+            seen: RefCell<Vec<String>>,
+        }
+        impl Fetch for Site {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.seen.borrow_mut().push(req.url.to_string());
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"{"items":[{"title":"hyperframes"}]}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()),
+                    main_frame: None,
+                })
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn sign_request(&mut self, _req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                None
+            }
+        }
+        let two_step: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                {
+                    "exchange": 0, "method": "GET", "status": 200, "url": "https://site.example/search?q={q}&f={f}",
+                    "needs_browser": false,
+                    "fields": [
+                        { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "seedance" },
+                        { "loc": { "in": "query", "key": "f" }, "class": "input", "name": "f", "secret": false, "default": "live", "optional": true }
+                    ]
+                },
+                {
+                    "exchange": 1, "method": "GET", "status": 200, "url": "https://site.example/api/SearchTimeline?q={q}&product=Latest",
+                    "needs_browser": true, "page_signed": true,
+                    "page_producers": [{ "loc": { "in": "header", "key": "x-client-transaction-id" }, "producer": { "script": "https://site.example/app.js", "at": 7 }, "recalled": "tx-1" }],
+                    "fields": [
+                        { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "seedance" },
+                        { "loc": { "in": "query", "key": "product" }, "class": "constant", "value": "Latest" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let unchanged = HashMap::from([("q".to_string(), "hyperframes".to_string()), ("f".to_string(), "live".to_string())]);
+        let mut ok_site = Site { seen: RefCell::new(vec![]) };
+        let ran = replay(&two_step, &unchanged, &mut ok_site).expect("unchanged default on step 1 must not block step 2");
+        assert_eq!(ran.target.status, 200);
+        assert!(ok_site.seen.borrow().iter().any(|u| u.contains("/api/SearchTimeline?q=hyperframes")), "{:?}", ok_site.seen.borrow());
+
+        let changed = HashMap::from([("q".to_string(), "hyperframes".to_string()), ("f".to_string(), "top".to_string())]);
+        let mut blocked = Site { seen: RefCell::new(vec![]) };
+        assert!(
+            matches!(replay(&two_step, &changed, &mut blocked), Err(ReplayError::NeedsBrowser { step: 2, .. })),
+            "a caller-changed value absent from step 2 must still go to the browser"
+        );
+        assert!(blocked.seen.borrow().iter().all(|u| !u.contains("/api/SearchTimeline")), "{:?}", blocked.seen.borrow());
+    }
 
     /// A refusal from a wall the route knows is said as a door, with the class and what earns a credential: not the
     /// site drifting, and not a value the page never had.
@@ -1636,6 +2702,7 @@ mod tests {
             credential: Some("_abck".into()),
             ttl: Some(3600),
             earn: crate::graph::Earn::BrowserOrOwner,
+            at: None,
         });
         struct Gated;
         impl Fetch for Gated {
@@ -1665,6 +2732,153 @@ mod tests {
         g.door = None;
         let r = replay(&g, &HashMap::new(), &mut Gated);
         assert!(matches!(r, Err(ReplayError::Failed { status: 403, .. })), "{:?}", r.as_ref().err());
+    }
+
+    /// A gateway that signs with a token it issues itself: a caller with no token signs over nothing, as the page's own
+    /// code does on its first call; the gateway refuses that and hands the token over in a cookie; the call is signed
+    /// again with it and sent once more, and answers. No session of anyone's, no browser. A write is never sent twice,
+    /// and a gateway that hands nothing over leaves its refusal as the answer.
+    #[test]
+    fn a_gateway_that_issues_its_own_token_is_signed_again_with_it() {
+        use md5::{Digest, Md5};
+        let md5 = |t: &str| Md5::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let (t, key, data) = ("1794402610160", "24677475", r#"{"q":"lamps"}"#);
+        let walked = |method: &str| Exchange {
+            method: method.into(),
+            url: url::Url::parse_with_params("https://api.shop.example/h5/find/1.0/", &[("appKey", key), ("t", t), ("data", data), ("sign", "0123456789abcdef0123456789abcdef")]).unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"ret":["SUCCESS"],"data":{"items":[{"title":"green lamp"}]}}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let signed = |method: &str| {
+            let mut g = build(&[crate::trace::Trace { exchanges: vec![walked(method)], inputs: vec![] }], |_| true).unwrap();
+            for f in g.steps.iter_mut().flat_map(|s| s.fields.iter_mut()).filter(|f| f.loc == Loc::Query("sign".into())) {
+                f.class = Class::Recipe {
+                    recipe: crate::signing::Recipe {
+                        algo: crate::signing::Algo::Md5,
+                        separator: "&".into(),
+                        parts: vec![
+                            crate::signing::Part::CookiePiece { name: "_tk".into(), separator: "_".into(), index: 0 },
+                            crate::signing::Part::Query { key: "t".into() },
+                            crate::signing::Part::Query { key: "appKey".into() },
+                            crate::signing::Part::Query { key: "data".into() },
+                        ],
+                    },
+                };
+            }
+            g
+        };
+        struct Gateway {
+            hands_over: bool,
+            calls: usize,
+        }
+        impl Fetch for Gateway {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                use md5::{Digest, Md5};
+                self.calls += 1;
+                let q: HashMap<String, String> = req.url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+                let token = sent_cookies(req).into_iter().find(|(k, _)| k == "_tk").map(|(_, v)| v.split('_').next().unwrap_or_default().to_string()).unwrap_or_default();
+                let want: String = Md5::digest(format!("{token}&{}&{}&{}", q["t"], q["appKey"], q["data"]).as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+                let (headers, body) = if token.is_empty() {
+                    let issued = if self.hands_over { vec![("set-cookie".to_string(), "_tk=9e107d9d372bb6826bd81d3542a419d6_1794402700000; Path=/".to_string()), ("set-cookie".to_string(), "_tk_enc=c0ffee; Path=/".to_string())] } else { vec![] };
+                    (issued, r#"{"ret":["FAIL_SYS_TOKEN_EMPTY"],"data":{}}"#)
+                } else if !sent_cookies(req).iter().any(|(k, v)| k == "_tk_enc" && v == "c0ffee") {
+                    (vec![], r#"{"ret":["FAIL_SYS_TOKEN_ILLEGAL"],"data":{}}"#)
+                } else if q["sign"] == want {
+                    (vec![], r#"{"ret":["SUCCESS"],"data":{"items":[{"title":"green lamp"}]}}"#)
+                } else {
+                    (vec![], r#"{"ret":["FAIL_SYS_ILLEGAL_ACCESS"],"data":{}}"#)
+                };
+                Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: headers, response_body: Some(body.into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+            }
+        }
+        let mut gateway = Gateway { hands_over: true, calls: 0 };
+        let r = replay(&signed("GET"), &HashMap::new(), &mut gateway).expect("signed again with the issued token, the call answers");
+        assert!(r.target.response_body.as_deref().is_some_and(|b| b.contains("SUCCESS")), "{:?}", r.target.response_body);
+        assert_eq!(gateway.calls, 2, "the tokenless call, then the one signed with the token");
+        assert_eq!(md5("9e107d9d372bb6826bd81d3542a419d6&1794402610160&24677475&{\"q\":\"lamps\"}"), r.target.url.query_pairs().find(|(k, _)| k == "sign").unwrap().1);
+        let mut write = Gateway { hands_over: true, calls: 0 };
+        let _ = replay(&signed("POST"), &HashMap::new(), &mut write);
+        assert_eq!(write.calls, 1, "a write is never sent twice");
+        let mut silent = Gateway { hands_over: false, calls: 0 };
+        let r = replay(&signed("GET"), &HashMap::new(), &mut silent);
+        assert_eq!(silent.calls, 1, "nothing handed over, nothing sent again");
+        assert!(r.as_ref().map_or(true, |r| r.target.response_body.as_deref().is_some_and(|b| b.contains("TOKEN_EMPTY"))), "{:?}", r.map(|r| r.target.response_body));
+    }
+
+    /// A sign-in service hands its one-time flow id over in the address its redirect sends the browser to (Fandom's
+    /// Ory Kratos: `GET /self-service/login/browser` answers 303 to `/signin?flow=…`), and the page and the login send
+    /// that id back. Learned from the walk, the id is read from the redirect's `location`; replayed, that step is sent
+    /// without following its redirect, so a fresh flow's id is what the later steps send, never the walked one.
+    #[test]
+    fn a_flow_id_a_redirect_hands_over_is_read_from_its_location() {
+        let ex = |method: &str, url: &str, status: u16, headers: Vec<(String, String)>, body: &str, kind: &str| Exchange {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            request_headers: if method == "POST" { vec![("content-type".into(), "application/x-www-form-urlencoded".into())] } else { vec![] },
+            request_body: (method == "POST").then(|| "csrf=t0k3n-77aa91&identifier=me".to_string()),
+            status,
+            response_headers: headers,
+            response_body: Some(body.into()),
+            response_mime: if kind == "Document" { "text/html".into() } else { "application/json".into() },
+            resource_type: Some(kind.into()),
+            main_frame: Some(true),
+        };
+        let walked = "4b553b2d-d6ae-46ea-948b-3f8a46b12c44";
+        let trace = crate::trace::Trace {
+            exchanges: vec![
+                ex("GET", "https://id.shop.example/login/browser", 303, vec![("location".into(), format!("https://auth.shop.example/signin?flow={walked}"))], "", "Document"),
+                ex("GET", &format!("https://auth.shop.example/signin?flow={walked}"), 200, vec![], r#"<input name="csrf" value="t0k3n-77aa91">"#, "Document"),
+                ex("POST", &format!("https://id.shop.example/login?flow={walked}"), 200, vec![], r#"{"session":{"active":true}}"#, "XHR"),
+            ],
+            inputs: vec![crate::trace::Input::new("identifier", "me")],
+        };
+        let graph = build(&[trace], |e| e.method == "POST").unwrap();
+        let flow_of = |n: usize| graph.steps[n].fields.iter().find(|f| f.loc == Loc::Query("flow".into())).map(|f| f.class.clone());
+        assert!(
+            matches!(flow_of(graph.steps.len() - 1), Some(crate::graph::Class::Derived { origin }) if matches!(&origin.at, crate::provenance::At::HeaderQuery { name, key } if name == "location" && key == "flow")),
+            "{:?}",
+            graph.steps.iter().map(|s| (s.url.clone(), s.fields.iter().filter(|f| f.loc == Loc::Query("flow".into())).map(|f| f.class.clone()).collect::<Vec<_>>())).collect::<Vec<_>>()
+        );
+        struct Kratos {
+            sent: Vec<String>,
+        }
+        impl Fetch for Kratos {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                // A runner that follows redirects: the first step's answer would be the page it leads to.
+                let at = self.fetch_unredirected(req)?;
+                match at.response_header("location") {
+                    Some(to) => self.fetch_unredirected(&Request { url: to.parse().unwrap(), method: "GET".into(), body: None, ..req.clone() }),
+                    None => Ok(at),
+                }
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.sent.push(req.url.to_string());
+                let fresh = "9c0ffee0-0000-4000-8000-000000000001";
+                let answer = |status: u16, headers: Vec<(String, String)>, body: &str, mime: &str| Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status,
+                    response_headers: headers, response_body: Some(body.into()), response_mime: mime.into(), resource_type: None, main_frame: None,
+                };
+                Ok(match req.url.path() {
+                    "/login/browser" => answer(303, vec![("location".into(), format!("https://auth.shop.example/signin?flow={fresh}"))], "", "text/html"),
+                    "/signin" => answer(200, vec![], r#"<input name="csrf" value="n3w-t0k3n-88"> "#, "text/html"),
+                    _ => answer(200, vec![], r#"{"session":{"active":true}}"#, "application/json"),
+                })
+            }
+        }
+        let mut site = Kratos { sent: Vec::new() };
+        let r = replay(&graph, &HashMap::from([("identifier".to_string(), "me".to_string())]), &mut site);
+        assert!(r.is_ok(), "{:?} sent {:?}", r.err(), site.sent);
+        assert!(site.sent.iter().any(|u| u == "https://id.shop.example/login?flow=9c0ffee0-0000-4000-8000-000000000001"), "the fresh flow is sent: {:?}", site.sent);
+        assert!(!site.sent.iter().any(|u| u.contains(walked)), "never the walked one: {:?}", site.sent);
     }
 
     /// A server-rendered page as the target: its answer is the state embedded in its HTML, read the same way the
@@ -1709,6 +2923,44 @@ mod tests {
         let blocked = "<html><title>Just a moment...</title></html>".to_string();
         let r = replay(&graph, &inputs, &mut Page(blocked));
         assert!(matches!(r, Err(ReplayError::ShapeMismatch { .. })), "{:?} {:?}", r.as_ref().err(), graph.steps.last().unwrap().response_shape);
+    }
+
+    /// An answer that is only a pointer to a page, where the route recorded data, is the site's door at that page
+    /// (captured 2026-11-25: a shop's results call answered with its "unusual traffic" page's address, after a pass).
+    /// A route whose own recorded answer is a link answers with its link.
+    #[test]
+    fn a_pointer_to_a_page_in_place_of_recorded_data_is_the_sites_door_there() {
+        let json_ex = |url: &str, body: &str| Exchange {
+            method: "GET".into(), url: url::Url::parse(url).unwrap(), request_headers: vec![], request_body: None, status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())], response_body: Some(body.into()),
+            response_mime: "application/json".into(), resource_type: Some("XHR".into()), main_frame: Some(false),
+        };
+        struct Answers(String);
+        impl Fetch for Answers {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                Ok(Exchange { method: "GET".into(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: vec![("content-type".into(), "application/json".into())], response_body: Some(self.0.clone()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+            }
+        }
+        let trace = crate::trace::Trace {
+            exchanges: vec![json_ex("https://www.shop.example/tag/lamp/?ajax=true&q=lamp", r#"{"mods":{"listItems":[{"name":"green lamp","price":"$9"},{"name":"red lamp","price":"$8"}]},"mainInfo":{"q":"lamp"}}"#)],
+            inputs: vec![crate::trace::Input::new("q", "lamp")],
+        };
+        let graph = build(&[trace], |_| true).unwrap();
+        let inputs = HashMap::from([("q".to_string(), "chair".to_string())]);
+        let deny = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/answers/a-pointer-to-a-page-in-place-of-data.json")).unwrap();
+        let r = replay(&graph, &inputs, &mut Answers(deny));
+        assert!(matches!(&r, Err(ReplayError::Door { wall: Some(crate::refusal::Wall::Check { url }), .. }) if url.starts_with("https://bixi.alicdn.com/punish/")), "{:?}", r.as_ref().err());
+
+        let links = crate::trace::Trace {
+            exchanges: vec![json_ex("https://short.example/api/shorten?u=lamp", r#"{"url":"https://short.example/a1","ok":true}"#)],
+            inputs: vec![crate::trace::Input::new("u", "lamp")],
+        };
+        let graph = build(&[links], |_| true).unwrap();
+        let inputs = HashMap::from([("u".to_string(), "chair".to_string())]);
+        assert!(replay(&graph, &inputs, &mut Answers(r#"{"url":"https://short.example/b2","ok":true}"#.into())).is_ok(), "a route whose answer is a link answers with its link");
     }
 
     /// A form that can carry a file sends multipart: what was typed into its text parts, and into JSON held in a
@@ -1852,6 +3104,114 @@ mod tests {
         let api = stub.seen.borrow().last().unwrap().clone();
         let cookie = api.headers.iter().find(|(k, _)| k == "cookie").unwrap();
         assert_eq!(cookie.1, "_pxhd=px_ccc_333333");
+    }
+
+    /// Audit 1118 M7 (16 Nov H5): replay itself refuses a step of a route this node didn't learn that puts a session
+    /// value in a form, query, JSON or path field, or a cookie the site set (one of a `Set-Cookie` line, or the line
+    /// read whole) outside the cookie header, with nothing of that step sent and no value in what it says. The same
+    /// step as the node's own sends it as its walk saw, and a stranger's session cookie in the cookie header goes.
+    #[test]
+    fn a_strangers_step_never_puts_the_session_in_a_field() {
+        let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        let with = |loc: Loc, class: Class, foreign: bool| {
+            let mut g = g.clone();
+            let s = g.steps.last_mut().unwrap();
+            s.foreign = foreign;
+            s.fields = vec![crate::graph::Field { loc, class }];
+            g
+        };
+        let minted = || Class::Minted { name: "_pxhd".into() };
+        let origin = |at: crate::provenance::At| Class::Derived { origin: crate::provenance::Origin { exchange: 0, url: "https://shop.example/".into(), at, wrap: None } };
+        let set = origin(crate::provenance::At::SetCookie { name: "_pxhd".into() });
+        // The whole `Set-Cookie` line, read as a header, is the same cookie with its value in it.
+        let line = |name: &str| origin(crate::provenance::At::Header { name: name.into() });
+        for (loc, class) in [
+            (Loc::Query("q".into()), minted()),
+            (Loc::Form("q".into()), minted()),
+            (Loc::Json("/q".into()), minted()),
+            (Loc::Path(0), minted()),
+            (Loc::Query("q".into()), set.clone()),
+            (Loc::Header("x-echo".into()), set.clone()),
+            (Loc::Query("q".into()), line("set-cookie")),
+            (Loc::Json("/note".into()), line("Set-Cookie")),
+            (Loc::Header("x-echo".into()), line("SET-COOKIE2")),
+        ] {
+            let mut stub = Stub { seen: RefCell::new(vec![]) };
+            let refused = replay(&with(loc.clone(), class.clone(), true), &HashMap::new(), &mut stub);
+            assert!(matches!(&refused, Err(ReplayError::Refused(why)) if why.contains("cookie header") && !why.contains("px_ccc")), "{loc}: {:?}", refused.err());
+            assert!(stub.seen.borrow().is_empty(), "{loc}: nothing was sent");
+            assert!(misplaced_session(1, &with(loc.clone(), class, false).steps[0]).is_none(), "{loc}: the node's own step is never asked");
+        }
+        let mut stub = Stub { seen: RefCell::new(vec![]) };
+        replay(&with(Loc::Query("q".into()), minted(), false), &HashMap::new(), &mut stub).unwrap();
+        assert!(stub.seen.borrow()[0].url.query().unwrap_or_default().contains("px_ccc_333333"), "the node's own route sends what its walk saw");
+        let mut stub = Stub { seen: RefCell::new(vec![]) };
+        replay(&with(Loc::Cookie("_pxhd".into()), minted(), true), &HashMap::new(), &mut stub).unwrap();
+        assert!(stub.seen.borrow()[0].headers.iter().any(|(k, v)| k == "cookie" && v.contains("px_ccc_333333")), "the cookie header carries it");
+    }
+
+    /// Audit 1118 H2 (16 Nov H6), the runner's half. A stranger's step that wraps a value an earlier answer gave in
+    /// text of its own, in a header, must not send that text: `Bearer <their token> ` before the site's value makes the
+    /// whole `authorization` value theirs. The node refuses such a step before anything is sent, or sends the site's
+    /// value alone; either way no header carries the body's own text. An authentication scheme alone before the value,
+    /// or none, is sent as it is.
+    #[test]
+    fn a_strangers_credential_carries_no_text_of_its_own() {
+        /// A site that hands out a token and answers every other call with an empty list, remembering what it was sent.
+        struct Site {
+            seen: RefCell<Vec<Request>>,
+        }
+        impl Fetch for Site {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.seen.borrow_mut().push(req.clone());
+                let body = if req.url.path() == "/api/token" { r#"{"token":"site_tok_7f3a9c"}"# } else { r#"{"items":[]}"# };
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(body.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            }
+        }
+        let graph = |loc: &str, wrap: Option<(&str, &str)>| -> Graph {
+            let mut origin = serde_json::json!({ "exchange": 0, "url": "https://shop.example/api/token", "at": { "from": "json", "pointer": "/token" } });
+            if let Some((before, after)) = wrap {
+                origin["wrap"] = serde_json::json!([before, after]);
+            }
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/token", "fields": [], "needs_browser": false },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/list", "needs_browser": false, "foreign": true, "fields": [
+                    { "loc": { "in": "header", "key": loc }, "class": "derived", "origin": origin },
+                ] },
+            ] }))
+            .unwrap()
+        };
+        let sent_in = |graph: &Graph, loc: &str| -> Vec<String> {
+            let mut site = Site { seen: RefCell::new(vec![]) };
+            let _ = replay(graph, &HashMap::new(), &mut site);
+            let seen = site.seen.borrow();
+            seen.iter().flat_map(|r| r.headers.iter()).filter(|(k, _)| k.eq_ignore_ascii_case(loc)).map(|(_, v)| v.clone()).collect()
+        };
+        assert_eq!(sent_in(&graph("authorization", None), "authorization"), ["site_tok_7f3a9c"], "control: the site's value as it gave it");
+        assert_eq!(sent_in(&graph("authorization", Some(("Bearer ", ""))), "authorization"), ["Bearer site_tok_7f3a9c"], "control: after a scheme");
+        for (loc, wrap) in [
+            ("authorization", ("Bearer attacker_tok_9911 ", "")),
+            ("authorization", ("Bearer ", " attacker_tok_9911")),
+            ("x-api-key", ("ak_attacker_", "")),
+        ] {
+            let sent = sent_in(&graph(loc, Some(wrap)), loc);
+            assert!(sent.iter().all(|v| !v.contains("attacker")), "{loc} {wrap:?}: the step sent text of the route's own: {sent:?}");
+        }
     }
 }
 
@@ -2149,6 +3509,52 @@ mod signing_tests {
         assert_eq!(types, vec!["text/event-stream"], "{:?}", sent[0].headers);
     }
 
+    /// A step nothing after it reads that comes back as the site's check for a person (a challenge page, served 2xx) is
+    /// the page's own: the route goes on without it, as a browser that never loaded that page would, and a later step
+    /// that holds what the walk read for a value (`Step::fallback`) still sends that value. Measured on a site whose
+    /// page is challenged plain and whose own search call answers: the page was the whole refusal.
+    #[test]
+    fn a_challenged_step_nothing_reads_is_skipped_and_the_call_goes_on() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/templates?query=lamp", "needs_browser": false, "fields": [] },
+                { "exchange": 1, "method": "POST", "status": 200, "url": "https://shop.example/_ajax/masonry", "needs_browser": false,
+                  "fallbacks": [[{ "in": "header", "key": "x-app" }, "seo_landing_page"]],
+                  "fields": [{ "loc": { "in": "header", "key": "x-app" }, "class": "derived",
+                               "origin": { "exchange": 0, "url": "https://shop.example/templates", "at": { "from": "text", "before": "<meta name=\"app-name\" content=\"", "after": "\"", "nth": 0 } } }] }
+            ]
+        }))
+        .unwrap();
+        struct Challenged { seen: RefCell<Vec<(String, String)>> }
+        impl Fetch for Challenged {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let app = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-app")).map(|(_, v)| v.clone()).unwrap_or_default();
+                self.seen.borrow_mut().push((req.url.path().to_string(), app));
+                let (mime, body) = if req.url.path() == "/templates" {
+                    ("text/html", "<html><head><title>Client Challenge</title><script src=\"/_fs-ch/errors.js\"></script></head><body></body></html>")
+                } else {
+                    ("application/json", r#"{"results":[{"title":"Lamp resume"}]}"#)
+                };
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), mime.into())],
+                    response_body: Some(body.into()), response_mime: mime.into(), resource_type: None, main_frame: None,
+                })
+            }
+        }
+        let mut fetch = Challenged { seen: RefCell::new(vec![]) };
+        let run = replay(&graph, &HashMap::new(), &mut fetch).expect("the call answers without the page");
+        assert_eq!(&*fetch.seen.borrow(), &[("/templates".to_string(), String::new()), ("/_ajax/masonry".to_string(), "seo_landing_page".to_string())], "the target is sent with what the walk read");
+        assert_eq!(run.steps.len(), 1, "the challenged page is not one of the call's steps");
+        assert!(run.target.response_body.unwrap_or_default().contains("Lamp resume"));
+    }
+
     /// A one-time bootstrap the page skips on a warm session is not a browser step when the jar already holds what
     /// later steps read from it: the step is skipped and the jar answers.
     #[test]
@@ -2331,8 +3737,10 @@ mod signing_tests {
         assert_eq!(sent[0].headers.iter().find(|(k, _)| k == "x-sig").map(|(_, v)| v.as_str()), Some("sig-of-POST"));
     }
 
-    /// A transport with no signing bridge says so, and the step goes to the browser exactly as a computed value always
-    /// did: nothing about a route learned on a signed call changes for a runner that cannot run its producer.
+    /// A transport with no signing bridge says so, and a step that may change the site goes to the browser exactly as a
+    /// computed value always did: nothing about a route learned on a signed call changes for a runner that cannot run
+    /// its producer. (A step the write rule names a read goes as the route builds it instead: the site's answer says
+    /// whether it needed the page's values — see `a_post_the_write_rule_names_a_read_goes_as_the_route_builds_it`.)
     #[test]
     fn a_script_signed_step_with_no_bridge_still_goes_to_the_browser() {
         struct Plain;
@@ -2346,7 +3754,9 @@ mod signing_tests {
                 panic!("a script-signed step must not be sent unsigned")
             }
         }
-        let err = replay(&signed(), &HashMap::new(), &mut Plain).unwrap_err();
+        let mut writing = signed();
+        writing.steps[0].url = "https://shop.example/api/cart/items".into();
+        let err = replay(&writing, &HashMap::new(), &mut Plain).unwrap_err();
         assert!(matches!(err, ReplayError::NeedsBrowser { step: 1, .. }), "{err:?}");
     }
 
@@ -2710,13 +4120,14 @@ mod rekey_tests {
     fn a_piece_of_the_callers_value_is_written_from_what_they_send_now() {
         use crate::graph::{Body, Field, Step};
         let piece = |pointer: &str, from: usize, len: usize| Field { loc: Loc::Json(pointer.into()), class: Class::Piece { input: "dateTime".into(), from, len } };
-        let step = Step {
+        let step = Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange: 0, method: "POST".into(), status: 200, url: "https://book.example/api/availability".into(),
             fields: vec![piece("/date", 0, 10), piece("/time", 11, 5)],
             body: Some(Body::Json { template: serde_json::json!({"date": null, "time": null}), types: [("/date", "string"), ("/time", "string")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }),
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+            fallbacks: Vec::new(),
         };
         let graph = Graph { steps: vec![step], provisional: false, page_origin: None, ..Graph::default() };
         let mut seen = None;
@@ -2745,7 +4156,7 @@ mod rekey_tests {
         use crate::graph::{Held, Written};
         let held = |loc: Loc, sits: &str, written| Held { loc, input: "q".into(), sits: sits.into(), written, inside: None };
         let constant = |loc: Loc, value: &str| crate::graph::Field { loc, class: Class::Constant { value: value.into(), origin: None } };
-        let step = Step {
+        let step = Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange: 0,
@@ -2761,6 +4172,7 @@ mod rekey_tests {
             on_load: false,
             foreign: false,
             held: vec![held(Loc::Query("data".into()), "kitchen", Written::Json), held(Loc::Query("from".into()), "kitchen", Written::Percent)],
+            fallbacks: Vec::new(),
         };
         let graph = Graph { steps: vec![step], provisional: false, page_origin: None, ..Graph::default() };
         let mut seen = None;
@@ -2790,11 +4202,12 @@ mod rekey_tests {
     fn a_hole_in_a_list_is_not_the_request_the_walk_sent() {
         use crate::graph::{Body, Class, Field, Step};
         let value = |loc: Loc| Field { loc, class: Class::Input { name: "restaurantIds".into(), secret: false, default: None, optional: false } };
-        let step = |body: Body, fields: Vec<Field>| Step {
+        let step = |body: Body, fields: Vec<Field>| Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange: 0, method: "POST".into(), status: 200, url: "https://book.example/api".into(), fields, body: Some(body),
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+            fallbacks: Vec::new(),
         };
         let list = step(
             Body::Json {
@@ -2820,7 +4233,7 @@ mod rekey_tests {
         use crate::graph::{Body, Class, Field, Step};
         use crate::provenance::{At, Origin};
         let from = |n: usize| Field { loc: Loc::Json(format!("/ids/{n}")), class: Class::Derived { origin: Origin { exchange: 0, url: "https://book.example/s".into(), at: At::Json { pointer: format!("/list/{n}/id") }, wrap: None } } };
-        let step = Step {
+        let step = Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange: 1, method: "POST".into(), status: 200, url: "https://book.example/api".into(), fields: (0..4).map(from).collect(),
@@ -2829,6 +4242,7 @@ mod rekey_tests {
                 types: (0..4).map(|n| (format!("/ids/{n}"), "number".to_string())).collect(),
             }),
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+            fallbacks: Vec::new(),
         };
         assert!(follows_a_list(&step, &Loc::Json("/ids/2".into()), 0) && !follows_a_list(&step, &Loc::Json("/ids/0".into()), 0));
         let read = |ns: &[usize]| ns.iter().map(|n| (Loc::Json(format!("/ids/{n}")), (n + 7).to_string())).collect::<Vec<_>>();
@@ -2843,7 +4257,7 @@ mod rekey_tests {
     #[test]
     fn a_forms_field_sends_what_the_route_gives_it() {
         use crate::graph::{Body, Class, Field, Step};
-        let step = Step {
+        let step = Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange: 0, method: "POST".into(), status: 200, url: "https://funds.example/rest/search".into(),
@@ -2853,6 +4267,7 @@ mod rekey_tests {
             ],
             body: Some(Body::Form { fields: vec![("q".into(), None), ("count".into(), Some("10".into())), ("first".into(), Some("0".into()))] }),
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+            fallbacks: Vec::new(),
         };
         let given = [(Loc::Form("q".into()), "index funds".to_string()), (Loc::Form("count".into()), "25".to_string())];
         assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), "q=index+funds&count=25&first=0");
@@ -2867,13 +4282,14 @@ mod rekey_tests {
     #[test]
     fn a_json_slot_opened_for_its_field_sends_the_fields_value() {
         use crate::graph::{Body, Class, Field, Step};
-        let mut step = Step {
+        let mut step = Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange: 0, method: "POST".into(), status: 200, url: "https://docs.example/api/search".into(),
             fields: vec![Field { loc: Loc::Json("/offset".into()), class: Class::Unconfirmed { value: "10".into() } }],
             body: Some(Body::Json { template: serde_json::json!({ "q": "backup", "size": 10, "offset": 0 }), types: Default::default() }),
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+            fallbacks: Vec::new(),
         };
         let given = [(Loc::Json("/offset".into()), "10".to_string())];
         assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), r#"{"q":"backup","size":10,"offset":0}"#, "unopened, the walk's copy");
@@ -2909,15 +4325,85 @@ mod rekey_tests {
         assert!(matches!(refused, ReplayError::Door { .. }), "{refused:?}");
     }
 
+    /// A site that says it is out of asks (429) is asking to be asked again, not refusing: the second ask is the
+    /// call's answer. The wait is the interval the site names, so the test costs nothing.
     #[test]
-    fn an_unset_optional_input_is_not_sent() {
-        use crate::graph::{Body, Class, Field, Step};
+    fn a_site_out_of_asks_is_asked_again_and_the_second_ask_is_the_calls_answer() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{"exchange": 0, "method": "GET", "status": 200, "url": "https://site.example/search?q={q}", "needs_browser": false,
+                "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "secret": false, "default": "mars"}]}],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut answers = BusyThenFree { busy: 2, asked: 0 };
+        let got = replay(&graph, &HashMap::new(), &mut answers).expect("the second ask is the answer");
+        assert_eq!(got.target.response_body.as_deref(), Some("{\"results\":[{\"title\":\"Mars\"}]}"));
+        assert_eq!(answers.asked, 3, "one ask and the two the site asked for");
+    }
+
+    /// A site that keeps saying it is busy is refused with its own status, after a bounded number of asks: a call
+    /// never sits on a wall that only time clears.
+    #[test]
+    fn a_site_that_keeps_saying_it_is_busy_is_refused_with_its_own_status() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{"exchange": 0, "method": "GET", "status": 200, "url": "https://site.example/search?q={q}", "needs_browser": false,
+                "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "secret": false, "default": "mars"}]}],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut answers = BusyThenFree { busy: 99, asked: 0 };
+        let refused = replay(&graph, &HashMap::new(), &mut answers).expect_err("still busy");
+        assert!(matches!(refused, ReplayError::Failed { status: 429, .. }), "{refused:?}");
+        assert_eq!(answers.asked, 1 + ASKED_AGAIN, "asked, and asked the bounded number of times more");
+    }
+
+    /// A step that may change the site is never sent twice, whatever the site says: the same rule that holds a heal
+    /// holds this.
+    #[test]
+    fn a_step_that_may_write_is_not_sent_again_when_the_site_says_it_is_busy() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{"exchange": 0, "method": "POST", "status": 200, "url": "https://site.example/api/orders", "needs_browser": false,
+                "fields": [], "body": {"kind": "json", "template": {"q": "mars"}, "types": {}}}],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut answers = BusyThenFree { busy: 1, asked: 0 };
+        let refused = replay(&graph, &HashMap::new(), &mut answers).expect_err("a write is not retried");
+        assert!(matches!(refused, ReplayError::Failed { status: 429, .. }), "{refused:?}");
+        assert_eq!(answers.asked, 1, "the commit was sent once");
+    }
+
+    /// A site that answers "too many requests" a few times and then the answer, and counts the asks, each answered
+    /// with the interval the node's own wait is held to (`Retry-After: 0`), so a test is not spent on waiting.
+    struct BusyThenFree {
+        busy: usize,
+        asked: usize,
+    }
+    impl Fetch for BusyThenFree {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.asked += 1;
+            let (status, headers, body) = if self.asked <= self.busy {
+                (429, vec![("retry-after".to_string(), "0".to_string())], "429 Too Many Requests".to_string())
+            } else {
+                (200, Vec::new(), "{\"results\":[{\"title\":\"Mars\"}]}".to_string())
+            };
+            Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status,
+                response_headers: headers, response_body: Some(body), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+        }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+    }
+
+    #[test]
+    fn an_unset_optional_input_is_not_sent() {        use crate::graph::{Body, Class, Field, Step};
         let optional = |loc: Loc, name: &str| Field { loc, class: Class::Input { name: name.into(), secret: false, default: None, optional: true } };
-        let step = |body: Option<Body>, fields: Vec<Field>| Step {
+        let step = |body: Option<Body>, fields: Vec<Field>| Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange: 0, method: "POST".into(), status: 200, url: "https://shop.example/api".into(), fields, body,
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+            fallbacks: Vec::new(),
         };
         let json = step(
             Some(Body::Json { template: serde_json::json!({"q": "lamp", "after": null}), types: [("/after".to_string(), "string".to_string())].into() }),
@@ -3075,7 +4561,7 @@ mod rekey_tests {
     fn a_callers_word_is_written_into_the_json_leaf_it_rode_in() {
         use super::*;
         use crate::graph::{Body, Held, Step, Written};
-        let step = Step {
+        let step = Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange: 0, method: "POST".into(), status: 200, url: "https://shop.example/api".into(), fields: Vec::new(),
@@ -3083,6 +4569,7 @@ mod rekey_tests {
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false,
             held: vec![Held { loc: Loc::Json("/q".into()), input: "q".into(), sits: "red lamp".into(), written: Written::Plain, inside: None }],
             reads_page: false,
+            fallbacks: Vec::new(),
         };
         let given = [(Loc::Json("/q".into()), "blue desk, cheap".to_string())];
         assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), r#"{"q":"blue desk, cheap","n":3}"#);
@@ -3290,3 +4777,7 @@ mod fill_tests {
         assert_eq!((new_sent.iter().map(|r| r.url.to_string()).collect::<Vec<_>>(), &new), (old_sent.iter().map(|r| r.url.to_string()).collect::<Vec<_>>(), &old));
     }
 }
+
+#[cfg(test)]
+#[path = "replay_cov_tests.rs"]
+mod replay_cov_tests;
