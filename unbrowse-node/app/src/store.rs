@@ -800,6 +800,55 @@ impl Route {
                         took = true;
                     }
                 }
+                if let Loc::Query(ref key) = loc {
+                    if let Some((head, query)) = step.url.split_once('?') {
+                        let mut changed = false;
+                        let rebuilt: Vec<String> = query
+                            .split('&')
+                            .map(|pair| {
+                                let Some((k, raw_v)) = pair.split_once('=') else { return pair.to_string() };
+                                let dk = percent_encoding::percent_decode_str(&k.replace('+', " ")).decode_utf8_lossy().into_owned();
+                                if dk != key.as_str() {
+                                    return pair.to_string();
+                                }
+                                let dv = percent_encoding::percent_decode_str(&raw_v.replace('+', " ")).decode_utf8_lossy().into_owned();
+                                if !dv.contains(&sits) {
+                                    return pair.to_string();
+                                }
+                                changed = true;
+                                let replaced = dv
+                                    .split(&sits)
+                                    .map(|part| url::form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>())
+                                    .collect::<Vec<_>>()
+                                    .join(&mark);
+                                format!("{k}={replaced}")
+                            })
+                            .collect();
+                        if changed {
+                            step.url = format!("{head}?{}", rebuilt.join("&"));
+                            took = true;
+                        }
+                    }
+                }
+                if let Loc::Path(idx) = loc {
+                    let (head, tail) = match step.url.split_once('?') {
+                        Some((h, q)) => (h, Some(q)),
+                        None => (step.url.as_str(), None),
+                    };
+                    let mut segs: Vec<String> = head.split('/').map(String::from).collect();
+                    // `scheme://host/seg0/seg1/...` puts path segment `idx` at `idx + 3`.
+                    if let Some(seg) = segs.get_mut(idx + 3) {
+                        let dv = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
+                        if dv.contains(&sits) {
+                            *seg = dv.replace(&sits, &mark);
+                            step.url = match tail {
+                                Some(q) => format!("{}?{q}", segs.join("/")),
+                                None => segs.join("/"),
+                            };
+                            took = true;
+                        }
+                    }
+                }
                 if took {
                     step.held[i].sits = mark;
                 }
