@@ -67,6 +67,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -211,7 +212,7 @@ TRACE_RESULT_LIMIT = 8_000
 JUDGE_TRACE_LIMIT = 20_000
 
 
-def reply_says(text):
+def reply_says(text, anchors=None):
     """What one node reply says about how it was answered: its `how`s, whether the browser ran, whether the page needs
     hands. Read from the whole reply before the trace cuts it: the node writes `browser` last, and
     a fresh verifier of #935 (25 Nov 2026) found a 6 KB warm reply that used the browser scored right."""
@@ -227,6 +228,22 @@ def reply_says(text):
     pages = reply.get("pages")
     page_replies = [page for page in pages if isinstance(page, dict)] if how == "pages" and isinstance(pages, list) else []
     parts = meta + page_replies
+    if anchors is not None and not reply.get("error") and reply.get("ok") is not False:
+        for part in parts:
+            data = part.get("data")
+            if part.get("ok") is False or part.get("error") or not isinstance(data, dict):
+                continue
+            links = data.get("links")
+            if not isinstance(links, list):
+                continue
+            for anchor in links:
+                if not isinstance(anchor, dict):
+                    continue
+                label, url = anchor.get("text"), anchor.get("url")
+                if not isinstance(label, str) or not label or not isinstance(url, str):
+                    continue
+                if url.startswith(("https://", "http://")) and not (SECRET.search(label) or SECRET.search(url)):
+                    anchors.setdefault(label, set()).add(url)
     modes = [how]
     if page_replies:
         modes = []
@@ -422,7 +439,7 @@ def limit_evidence(text, limit):
     return text[:first] + gap + text[-(kept - first):]
 
 
-def parse_stream(lines):
+def parse_stream(lines, anchors=None):
     calls, pending, final, meta = [], {}, None, {}
     for line in lines:
         try:
@@ -441,8 +458,10 @@ def parse_stream(lines):
                     content = b.get("content")
                     text = content if isinstance(content, str) else " ".join(
                         x.get("text", "") for x in (content or []) if isinstance(x, dict))
-                    c.update(is_error=bool(b.get("is_error")), result=trace_excerpt(text),
-                             said=reply_says(text))
+                    is_error = bool(b.get("is_error"))
+                    read = c["tool"] in ("mcp__unbrowse__unbrowse_do", "mcp__unbrowse__unbrowse_call")
+                    c.update(is_error=is_error, result=trace_excerpt(text),
+                             said=reply_says(text, anchors if read and not is_error else None))
                     calls.append(c)
         elif ev.get("type") == "result":
             final = ev.get("result") or ""
@@ -509,9 +528,12 @@ def judge_prompt(task, res, cold=None):
     """The judge's ask. A warm twin (`after`) is also shown its cold twin's task and answer: it is right only if the cold
     answer was, this one matches it in kind, and its records changed with the value. A twin whose cold run left no
     answer is judged against nothing, and says so."""
+    seen = judge_evidence(res["trace"]) or "(no tool results)"
+    if res.get("link_evidence"):
+        seen += "\nObserved anchors selected for the listed items: " + json.dumps(res["link_evidence"])
     text = JUDGE.format(task=taskmod.fill_dates(task["task"]), url=taskmod.fill_dates(task["url"]), check=task["check"],
                         check_words=describe_check(task["check"]), answer=json.dumps(res["answer"], indent=1),
-                        seen=judge_evidence(res["trace"]) or "(no tool results)",
+                        seen=seen,
                         needed_hands="yes" if res["needed_hands"] else "no")
     if task.get("after"):
         text += (JUDGE_WARM_READ if task.get("kind") == "read" else JUDGE_WARM).format(cold_task=taskmod.fill_dates((cold or {}).get("task_text") or task["after"]),
@@ -579,6 +601,9 @@ def first_outcome(res):
             # congestion is not the next lane's verdict.
             res["fail_reason"] = f"rate_limited: {limited}"
             return "infra"
+        return "error"
+    if res.get("link_error"):
+        res["fail_reason"] = res["link_error"]
         return "error"
     if ans["status"] == "gate":
         return "set_aside"
@@ -662,8 +687,50 @@ def judge_argv(args, task, res, cold=None):
     return claude_cmd(args, judge_prompt(task, res, cold), JUDGE_SYSTEM, args.judge_model)[1:]
 
 
+def url_contains_id(url, identifier):
+    """An ID occupies a whole path segment or query value in the observed href."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return (any(unquote(piece) == identifier for piece in parts.path.split("/"))
+            or any(value == identifier for _, value in parse_qsl(parts.query)))
+
+
+def resolve_item_links(answer, anchors):
+    """Materialize link references atomically. Leave the model's raw answer available in final_text."""
+    if not isinstance(answer, dict) or answer.get("status") != "answered" or not isinstance(answer.get("items"), list):
+        return {}
+    items, evidence = [], []
+    for index, item in enumerate(answer["items"], 1):
+        if not isinstance(item, dict) or "link_from" not in item:
+            items.append(item)
+            continue
+        ref, description = item["link_from"], item.get("description")
+        if (not isinstance(ref, dict) or ref.keys() - {"text", "id"} or not isinstance(ref.get("text"), str)
+                or not isinstance(description, str) or not description.strip()):
+            return {"link_error": f"invalid link reference on item {index}"}
+        label = ref["text"]
+        urls = anchors.get(label, set())
+        if "id" in ref:
+            identifier = ref["id"]
+            urls = {url for url in urls if isinstance(identifier, str) and identifier and url_contains_id(url, identifier)}
+        if len(urls) != 1:
+            return {"link_error": f"link reference on item {index} matched {len(urls)} observed URLs"}
+        url = next(iter(urls))
+        items.append(f"{description} — {url}")
+        evidence.append({"item": index, "text": label, "url": url})
+    if evidence:
+        answer["items"] = items
+        return {"link_evidence": evidence}
+    return {}
+
+
 def client_result(task, args, lines, err, timed_out, wall_s):
-    calls, final, meta = parse_stream(lines)
+    anchors = {}
+    calls, final, meta = parse_stream(lines, anchors)
+    answer = last_json(final)
+    link_result = resolve_item_links(answer, anchors)
     if wall_s is None and meta.get("duration_ms"):
         wall_s = meta["duration_ms"] / 1000
     return {"id": task["id"], "source": task["source"], "phase": task.get("phase", "cold"), "after": task.get("after"),
@@ -673,7 +740,7 @@ def client_result(task, args, lines, err, timed_out, wall_s):
             "model_ran": (meta.get("agent_cli") or {}).get("model"),
             "judge_model": args.judge_model, "node_build": args.build, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "wall_s": round(wall_s or 0, 1), "timed_out": timed_out, "meta": meta,
-            "task_text": task.get("task", ""), "final_text": SECRET.sub("[REDACTED]", final or "")[-4000:], "answer": last_json(final),
+            "task_text": task.get("task", ""), "final_text": SECRET.sub("[REDACTED]", final or "")[-4000:], "answer": answer, **link_result,
             "stderr": SECRET.sub("[REDACTED]", err or ""), "tool_calls": len(calls), "trace": calls}
 
 
