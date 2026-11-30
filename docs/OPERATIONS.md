@@ -694,15 +694,14 @@ Leave the centralised app's own routes on the zone alone.
 
 ## 6. CI
 
-Every workflow is in [`.github/workflows/`](../.github/workflows). Linux x64 jobs run on Sengi; macOS, Windows and
-Linux arm64 jobs on GitHub's own machines (`macos-15`, `windows-2025`, `ubuntu-22.04-arm`), and npm publishing on
-GitHub's `ubuntu-24.04`. The agent jobs (a model, a simulated user or the task bank: Claude QA, the MCP check, skill
-triggers, the gate bank and its slice, Bank, Code review, PR Steward, SDK polish) may run on Lewis's own runners instead: see
-**Agent jobs on Lewis's runners** below.
+Every workflow is in [`.github/workflows/`](../.github/workflows). Core's `ci.yml` runs on Gitea. The Steam Machine
+serves its Linux labels and Lewis's Mac serves `macos-15`. GitHub workflows use Sengi for Linux x64 and GitHub's own
+runners for macOS, Windows, Linux arm64 and npm publishing. See **Agent jobs on Lewis's runners** for placement of
+Claude QA, MCP checks, skill triggers, the task bank and its slice, code review, PR Steward and SDK polish.
 
 | Workflow | Trigger | Jobs and runners |
 |---|---|---|
-| `ci.yml` (CI) | push to `main`, `staging` or `release/**`, pull requests, by hand | the small jobs (`scope`, `papers`, `sdk-python` 3.9 and 3.13, the route-coin spec) on `sengi-basic-2-ubuntu-2404`; `sdk-typescript` and `short` on `sengi-premium-2-ubuntu-2404`; `engine` on `sengi-premium-4-ubuntu-2404`; `settlement` on `sengi-premium-8-ubuntu-2404`; `node`, `lint` and `window` on `macos-15`; `elsewhere` on `sengi-premium-4-ubuntu-2404` and `windows-2025` |
+| `ci.yml` (CI) | push to `main`, `staging` or `release/**`, pull requests, by hand | `scope`, `scripts`, `sdk-python` (3.9 and 3.13) and the conditional `lint-fix` job use `sengi-basic-2-ubuntu-2404`. `sdk-typescript` and `short` use `sengi-premium-2-ubuntu-2404`. `engine` and the Linux build use `sengi-premium-4-ubuntu-2404`. `node`, `lint` and `window` use `macos-15`. |
 | `release.yml` (Release) | CI passing on a push to `staging` or `release/**`, a pushed `vX.Y.Z` tag, by hand | §2 |
 | `main-source-guard.yml` | pull requests into `main` or `release/**` | fails one into `main` from anything but `release/*`, and one into a release branch not titled `fix:` |
 | `coverage.yml` (Coverage) | pull requests into `staging`, `release/**` or `main`; pushes to `staging` and `release/**`; by hand | line coverage per part: `rust-node` on `sengi-premium-8-ubuntu-2404`, `rust-browser` on `sengi-premium-4-ubuntu-2404`, the SDKs and the contracts (reported apart) on `sengi-premium-2-ubuntu-2404` and `sengi-basic-2-ubuntu-2404`; posts one comment on a pull request and never blocks it; keeps `coverage-summary-<tree>` for the promotion gate |
