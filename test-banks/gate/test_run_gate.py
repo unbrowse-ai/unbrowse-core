@@ -2070,6 +2070,17 @@ class ATakenPort(unittest.TestCase):
         self.assertNotIn("17810 + r", start)
         self.assertNotIn("none.jsonl", start)
 
+    def test_sharded_slice_uses_one_site_per_round_for_parallel_execution(self):
+        port = self.free_port(10)
+        done = self.start(port, SCOPE="slice", SHARD="0/5")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        runs = self.gate / "runs"
+        rounds = sorted(d.name for d in runs.iterdir() if d.is_dir() and d.name.startswith("round-"))
+        self.assertEqual(len(rounds), 3, f"15 slice sites across 5 shards -> 3 sites in shard 0/5 with per=1: {rounds}")
+        for r in rounds:
+            cold_args = list((runs / r).glob("*.args"))
+            self.assertEqual(len(cold_args), 1, f"{r} must run 1 cold site so all 3 sites run concurrently")
+
 
 if __name__ == "__main__":
     unittest.main()
