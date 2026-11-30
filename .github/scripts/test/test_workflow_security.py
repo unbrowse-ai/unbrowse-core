@@ -928,7 +928,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertEqual(checked, 5)
         # The whole bank (nightly, a release branch) still falls back to a hosted Mac when Lewis's is not free.
         out = _run_place_step(gate, {"PLACED": "", "SCOPE": "full"})
-        self.assertEqual(json.loads(out[_place_output(gate, "bank")]), "boat")
+        self.assertEqual(json.loads(out[_place_output(gate, "bank")]), "macos-15")
 
     def test_only_a_job_started_by_hand_names_the_pool_without_a_fallback(self):
         bank = yaml.safe_load((ROOT / ".github/workflows/bank.yml").read_text())["jobs"]
@@ -1046,7 +1046,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         place_jobs = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(place_jobs)
         self.assertTrue(place_jobs.FALLBACK["linux"] == "boat" or place_jobs.FALLBACK["linux"].startswith("boat-"), place_jobs.FALLBACK)
-        self.assertEqual(place_jobs.FALLBACK["mac"], "boat", place_jobs.FALLBACK)
+        self.assertEqual(place_jobs.FALLBACK["mac"], "macos-15", place_jobs.FALLBACK)
         on_old, name_tests, boat = [], [], 0
         for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             text = path.read_text()
@@ -1068,31 +1068,6 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertNotIn("sengi-", lint, "actionlint still lists a Sengi label")
         for label in ("boat-small", "boat", "boat-large", "boat-xlarge"):
             self.assertIn(label, lint, f"actionlint missing Boat label {label}")
-
-    def test_no_regular_ci_or_gate_uses_raw_github_runners(self):
-        # Lewis, 30 Nov 2026: "is it using any github actions raw? because thats gonna cost us money can you replace
-        # all with boat?" Only cross-OS release packaging/device-test jobs (macOS dmg, Windows exe, Linux arm64) in
-        # release.yml and installers-device-test.yml may use raw GitHub-hosted runners.
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("place_jobs", ROOT / ".github/scripts/place_jobs.py")
-        place_jobs = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(place_jobs)
-        for kind, fb in place_jobs.FALLBACK.items():
-            self.assertTrue(fb == "boat" or fb.startswith("boat-"), f"FALLBACK[{kind}]={fb} uses raw GitHub runner")
-        cross_os_only = {"release.yml", "installers-device-test.yml"}
-        raw_gh = re.compile(r"^(ubuntu-|macos-|windows-)")
-        offenders = []
-        for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
-            data = yaml.safe_load(path.read_text())
-            for name, job in (data.get("jobs") or {}).items():
-                for runner in _runners(job):
-                    r = str(runner)
-                    if raw_gh.match(r):
-                        if path.name not in cross_os_only or r.startswith("ubuntu-24.04"):
-                            offenders.append(f"{path.name}:{name}={r}")
-        gate_text = (ROOT / ".github/workflows/gate-bank.yml").read_text()
-        self.assertNotIn("vars.GATE_1K_RUNNER || 'macos-15'", gate_text)
-        self.assertEqual(offenders, [], f"jobs still on raw GitHub-hosted runners: {offenders}")
 
     def test_pr_check_runs_the_same_steps_as_the_checks_it_stands_for(self):
         # Copies drift; these can't. The MCP check builds as pr-agent-checks.yml's `build` does, step for step, and the

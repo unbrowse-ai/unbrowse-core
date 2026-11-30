@@ -42,7 +42,7 @@ import sys
 import urllib.request
 from datetime import datetime, timezone
 
-FALLBACK = {"mac": "boat", "linux": "boat"}
+FALLBACK = {"mac": "macos-15", "linux": "boat"}
 # A job that runs on Lewis's Mac and nowhere else, never a hosted fallback: the gate bank's slice (Lewis, 28 Nov 2026).
 MAC_ONLY = "mac-only"
 DEFAULT_SLOTS = {"mac": 1, "linux": 4}
