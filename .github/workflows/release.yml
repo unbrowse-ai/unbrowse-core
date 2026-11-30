@@ -849,22 +849,14 @@ jobs:
           path: updates/*.tgz
           if-no-files-found: error
 
-  # The GitHub release comes last, once npm (or verify-packages on private core) has verified everything.
-  # Production (`vX.Y.Z` tag on main) publishes a `--latest` release; pre-production (`release/X.Y` RC) publishes a
-  # `--prerelease` carrying every built installer (macOS DMG, Windows setup, Linux deb/tar) so RCs are downloadable
-  # directly from GitHub Releases without stealing `latest` from production.
+  # The GitHub release comes last, once npm has everything: its notes tell people to `npm install -g unbrowse`, so
+  # nothing says a release exists that npm doesn't have. Production's alone: a prerelease's programs are this run's
+  # artifacts. It carries every installer (the disk image, the Windows setup, the Linux packages), each of which the
+  # device test above installed on a fresh machine of its kind.
   release:
     name: Release
-    needs: [version, programs, platforms, installers, installer-device-test, sdks, pack-updates, sign-artifacts, npm, verify-packages]
-    if: >-
-      ${{ always() && !cancelled() && inputs.dry_run != true &&
-      needs.version.result == 'success' && needs.programs.result == 'success' &&
-      needs.platforms.result == 'success' && needs.installers.result == 'success' &&
-      needs.installer-device-test.result == 'success' && needs.sdks.result == 'success' &&
-      (needs.pack-updates.result == 'success' || needs.pack-updates.result == 'skipped') &&
-      needs.sign-artifacts.result == 'success' &&
-      ((needs.version.outputs.channel == 'production' && needs.npm.result == 'success') ||
-       (needs.version.outputs.channel == 'pre-production' && (needs.npm.result == 'success' || needs.verify-packages.result == 'success'))) }}
+    needs: [version, programs, platforms, installers, installer-device-test, sdks, pack-updates, sign-artifacts, npm]
+    if: ${{ !cancelled() && !failure() && needs.npm.result == 'success' && needs.version.outputs.channel == 'production' && inputs.dry_run != true }}
     runs-on: boat-small
     permissions:
       contents: write
@@ -917,7 +909,6 @@ jobs:
         env:
           NOTARIZED: ${{ vars.MACOS_NOTARIZED }}
           CHANNEL: ${{ needs.version.outputs.channel }}
-          SHA: ${{ needs.version.outputs.sha }}
           ALLOW_UNNOTARIZED: ${{ vars.MACOS_ALLOW_UNNOTARIZED }}
         run: |
           # A production Mac app is notarized, or package-macos.sh stopped the release (unless MACOS_ALLOW_UNNOTARIZED
@@ -982,23 +973,13 @@ jobs:
           goal first needs a browser and there's none. It needs Foundry's Anvil (\`foundryup\`).
 
           EOF
-          if [ "$CHANNEL" = production ]; then
-            gh release create "v$VERSION" * \
-              --repo "$GITHUB_REPOSITORY" \
-              --verify-tag \
-              --title "v$VERSION" \
-              --notes-file "$RUNNER_TEMP/notes.md" \
-              --generate-notes \
-              --latest
-          else
-            gh release create "v$VERSION" * \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$SHA" \
-              --title "v$VERSION (RC)" \
-              --notes-file "$RUNNER_TEMP/notes.md" \
-              --generate-notes \
-              --prerelease
-          fi
+          gh release create "v$VERSION" * \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "v$VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --generate-notes \
+            --latest
 
   # Check the uploaded artifact set and its signed inventory on builds that stop before publication.
   verify-packages:
