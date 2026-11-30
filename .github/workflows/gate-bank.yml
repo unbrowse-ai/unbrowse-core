@@ -191,9 +191,62 @@ jobs:
           else
             python3 -I .github/scripts/place_jobs.py bank=mac
           fi
-  bank:
+  # Build unbrowse-node, unb, and agent-browser ONCE for all top1k Linux shards instead of compiling Rust N times.
+  build-top1k:
     needs: place
-    if: github.event_name != 'schedule' || github.ref == 'refs/heads/staging'
+    if: ${{ needs.place.outputs.scope == 'top1k' && !inputs.build_digest && inputs.node_ref == '' && startsWith(needs.place.outputs.runner, 'boat') }}
+    name: Build node once for top1k shards
+    runs-on: boat-large
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: gate-top1k
+          workspaces: |
+            unbrowse-node -> target
+            unbrowse-browser/cli -> target
+      - name: Build the node and its browser once
+        run: |
+          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
+      - name: Pack node-build.tar and record SHA-256
+        id: pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/node-build"
+          tar -cf "$RUNNER_TEMP/node-build/node-build.tar" \
+            unbrowse-browser/cli/target/debug/agent-browser \
+            unbrowse-node/target/debug/unbrowse-node \
+            unbrowse-node/target/debug/unb
+          digest=$(shasum -a 256 "$RUNNER_TEMP/node-build/node-build.tar" | awk '{print $1}')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-node-build
+          path: ${{ runner.temp }}/node-build/node-build.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  bank:
+    needs: [place, build-top1k]
+    if: ${{ always() && !cancelled() && needs.place.result == 'success' && (needs.build-top1k.result == 'success' || needs.build-top1k.result == 'skipped') && (github.event_name != 'schedule' || github.ref == 'refs/heads/staging') }}
     name: Gate bank (${{ matrix.shard.label }})
     runs-on: ${{ fromJSON(needs.place.outputs.bank) }}
     timeout-minutes: 300
@@ -270,18 +323,17 @@ jobs:
         run: |
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
-      # Called by QA with the build its run made: checked against the SHA-256 QA's build job gave, then unpacked, and
-      # nothing is built here. A push has no inputs and a run by hand has no build_digest: both are null, which is
-      # false, so `!inputs.build_digest` is true exactly when this job must build.
-      - if: ${{ inputs.build_digest }}
+      # Called by QA with the build its run made, or by top1k with the shared build-top1k job's artifact: checked against
+      # the SHA-256 the build job gave, then unpacked, and nothing is built here.
+      - if: ${{ (inputs.build_digest || needs.build-top1k.outputs.digest) && runner.os == 'Linux' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: qa-node-build
+          name: ${{ inputs.build_digest && 'qa-node-build' || 'gate-node-build' }}
           path: ${{ runner.temp }}/node-build
       - name: Unpack the build the calling run made
-        if: ${{ inputs.build_digest }}
+        if: ${{ (inputs.build_digest || needs.build-top1k.outputs.digest) && runner.os == 'Linux' }}
         env:
-          DIGEST: ${{ inputs.build_digest }}
+          DIGEST: ${{ inputs.build_digest || needs.build-top1k.outputs.digest }}
         run: |
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
@@ -291,23 +343,23 @@ jobs:
           browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
           test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
           echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
-      # On its own (a release branch, nightly, by hand) it builds the node itself.
-      - if: ${{ !inputs.build_digest }}
+      # On its own (a release branch, nightly, by hand) without a shared Linux build, it builds the node itself.
+      - if: ${{ (!inputs.build_digest && !needs.build-top1k.outputs.digest) || runner.os != 'Linux' }}
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
-      - if: ${{ !inputs.build_digest }}
+      - if: ${{ (!inputs.build_digest && !needs.build-top1k.outputs.digest) || runner.os != 'Linux' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: vendor
         with:
           path: unbrowse-node/vendor
           key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
-      - if: ${{ !inputs.build_digest && steps.vendor.outputs.cache-hit != 'true' }}
+      - if: ${{ ((!inputs.build_digest && !needs.build-top1k.outputs.digest) || runner.os != 'Linux') && steps.vendor.outputs.cache-hit != 'true' }}
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
       # Restored, and saved straight after the build, before any node or model runs: a cache this job saves holds only
       # what the build made. Its own key: no other workflow restores it.
-      - if: ${{ !inputs.build_digest }}
+      - if: ${{ (!inputs.build_digest && !needs.build-top1k.outputs.digest) || runner.os != 'Linux' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: build-cache
         with:
@@ -320,7 +372,7 @@ jobs:
           key: gate-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}
           restore-keys: gate-${{ runner.os }}-rust-1.99.1-
       - name: Build the node and its browser
-        if: ${{ !inputs.build_digest }}
+        if: ${{ (!inputs.build_digest && !needs.build-top1k.outputs.digest) || runner.os != 'Linux' }}
         run: |
           cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
           cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
@@ -335,7 +387,7 @@ jobs:
         env:
           NODE_REF: ${{ inputs.node_ref }}
       - name: Save the build's folders before anything else runs
-        if: ${{ !inputs.build_digest && steps.build-cache.outputs.cache-hit != 'true' }}
+        if: ${{ ((!inputs.build_digest && !needs.build-top1k.outputs.digest) || runner.os != 'Linux') && steps.build-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
