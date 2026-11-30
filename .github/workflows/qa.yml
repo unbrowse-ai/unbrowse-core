@@ -89,7 +89,7 @@ jobs:
   # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
   place:
     name: Where the agent jobs run
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: read
@@ -134,7 +134,7 @@ jobs:
   # never look. A plain job, on a hosted machine (#787).
   passed:
     name: Look up the pull request's run
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: read
@@ -750,7 +750,7 @@ jobs:
     name: Skill triggers, remembered
     needs: skills
     if: needs.skills.outputs.pass == 'true' && needs.skills.outputs.key != ''
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions: {}
     steps:
@@ -766,7 +766,7 @@ jobs:
   # model, no build, no secret.
   coverage:
     name: Journey coverage
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       contents: read
@@ -813,7 +813,7 @@ jobs:
     name: QA report
     needs: [check, qa, skills, coverage, bank]
     if: always() && needs.qa.result != 'skipped'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     permissions:
       contents: read
     steps:

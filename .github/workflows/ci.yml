@@ -38,7 +38,7 @@ jobs:
       pull-requests: read
     name: What this change reaches
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     outputs:
       engine: ${{ steps.scope.outputs.engine }}
       node: ${{ steps.scope.outputs.node }}
@@ -87,7 +87,7 @@ jobs:
     # trigger a pull request can fire, so no pull request's code ever runs in it.
     name: Workflow and script checks
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,7 +142,7 @@ jobs:
       contents: read
     name: SDK (TypeScript)
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: sengi-premium-2-ubuntu-2404
+    runs-on: boat
     defaults:
       run:
         working-directory: unbrowse-sdk/typescript
@@ -174,7 +174,7 @@ jobs:
       contents: read
     name: Short checks
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: sengi-premium-2-ubuntu-2404
+    runs-on: boat
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -259,7 +259,7 @@ jobs:
       contents: read
     name: SDK (Python ${{ matrix.python }})
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     strategy:
       matrix:
         python: ["3.9.25", "3.13.18"]
@@ -297,7 +297,7 @@ jobs:
     # tests run once (UNB-166). It runs for what coverage.yml doesn't see: a push to main, a manual run, and a pull
     # request into any other branch.
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true') && !((github.event_name == 'push' && github.ref != 'refs/heads/main') || (github.event_name == 'pull_request' && (github.base_ref == 'staging' || github.base_ref == 'main' || startsWith(github.base_ref, 'release/'))))) }}
-    runs-on: sengi-premium-4-ubuntu-2404
+    runs-on: boat
     # One part since the fork's module became a subset of the CLI's own run (#773): the second half ran
     # `cargo test -- "unbrowse::"`, tests the step "Test the CLI" already runs. The matrix stays for the check's name.
     strategy:
@@ -522,7 +522,7 @@ jobs:
     name: Lint fixed on the branch
     needs: lint
     if: ${{ always() && needs.lint.result == 'failure' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -573,7 +573,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: Linux, runner: sengi-premium-4-ubuntu-2404 }
+          - { os: Linux, runner: boat }
     runs-on: ${{ matrix.runner }}
     env:
       AGENT_BROWSER_NO_SANDBOX: "1"
