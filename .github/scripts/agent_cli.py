@@ -491,6 +491,10 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
         home = tempfile.mkdtemp(prefix="agent-cli-home-")
         env["HOME"] = home
         env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+        if env.get("AGENT_EMPTY_WORKSPACE") == "1":
+            # CI reads the bank's argument files from the checkout. Give its agents
+            # the same empty working directory as the local bank runner.
+            workspace = tempfile.mkdtemp(prefix="workspace-", dir=home)
     tokens_cap = args["tokens"]
     turns_cap = args["max_turns"]
     started = time.time()
