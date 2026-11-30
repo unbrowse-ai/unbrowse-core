@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { secp256k1 } from "@noble/curves/secp256k1";
 import { keccak_256 } from "@noble/hashes/sha3";
+import * as gate from "../src/gate.js";
 import { passMessage, signerOf, readPass, refusal, privyUser, MAX_PASS_AHEAD_S } from "../src/gate.js";
 
 // Foundry's first test account, a public key pair, and a pass it signed with `cast wallet sign` (standard EIP-191).
@@ -89,4 +90,18 @@ test("a refusal is kept for seconds, a membership for minutes", async () => {
   assert.equal(cachedMember({ at: 0, yes: false }, 60_000), undefined, "a minute later the refusal is long gone");
   assert.equal(cachedMember({ at: 0, yes: true }, 60_000), true, "a member is still a member a minute later");
   assert.equal(cachedMember({ at: 0, yes: true }, MEMBER_TTL_MS), undefined);
+});
+
+test("a batch costs one unit of the rate limit per call", async () => {
+  const spent = [];
+  const limiter = (room) => ({ limit: async ({ key }) => (spent.push(key), { success: spent.length <= room }) });
+  assert.equal(typeof gate.withinRate, "function");
+  const calls = Array.from({ length: gate.MAX_BATCH }, (_, i) => ({ id: i }));
+  assert.equal(await gate.withinRate(limiter(600), "0xnode", calls), true);
+  assert.equal(spent.length, gate.MAX_BATCH, "one unit a call, not one a request");
+  assert.deepEqual([...new Set(spent)], ["0xnode"]);
+  spent.length = 0;
+  assert.equal(await gate.withinRate(limiter(49), "0xnode", calls), false, "a batch the limit can't cover is refused");
+  spent.length = 0;
+  assert.equal(await gate.withinRate(limiter(5), "0xnode", [{ id: 1 }]), true, "a single call costs one");
 });

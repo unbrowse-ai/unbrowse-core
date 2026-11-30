@@ -2,8 +2,15 @@
 //! mcp --peer`) asks this node over `/unbrowse/mcp/1` (`unbrowse_net::mcp`), and each ask is run through the node's own
 //! door: `signed_door` checks the signature, takes the nonce once and signs the answer, as at 127.0.0.1.
 //!
+//! - Shut until the owner opens it: only a key made for the peer network (`unbrowse-node remote peer key`, its
+//!   `gateway` `remote::PEER_NETWORK`) opens the node this way, and a node has none until its owner makes one. An agent's
+//!   key for this machine (`unb connect`, the window's Agent access) opens nothing here: the ask runs as one that came
+//!   over the peer network (`remote::over_peer_network`), which the door (`signed::token_for`) and each tool
+//!   (`api::agent`) hold to.
 //! - Only `POST /mcp`, and only signed: never a bearer token, and never the owner's token (the door here knows none), so
 //!   what the peer network reaches is what an agent's MCP reaches, no more.
+//! - Each tool call through it is in the owner's activity as one over the peer network, with the key's name and the
+//!   peer that asked, never as a call on this machine.
 //! - The authority signed for is this node's own, `<peer id>.p2p` (`unbrowse_net::mcp_authority`), put on every ask
 //!   whatever it says, so a request signed for another node, or for a door on a machine, doesn't verify here.
 //! - A remote key (one made for a gateway, `gateway.remote-key`) opens nothing here, as at the door (`token_for`).
@@ -21,6 +28,7 @@ use super::*;
 /// This node's answer to asks over the peer network: its MCP route behind its own door.
 #[derive(Clone)]
 pub(crate) struct Direct {
+    node: Arc<Node>,
     router: Router,
     host: String,
 }
@@ -35,12 +43,19 @@ impl Direct {
         let router = Router::new()
             .route("/mcp", post(mcp))
             .layer(axum::middleware::from_fn(counted))
-            .with_state(node)
+            .with_state(node.clone())
             .layer(axum::middleware::from_fn_with_state(door, signed::signed_door));
-        Direct { router, host: unbrowse_net::mcp_authority(me) }
+        Direct { node, router, host: unbrowse_net::mcp_authority(me) }
     }
 
-    pub(crate) async fn answer(&self, ask: McpAsk) -> McpAnswer {
+    /// The live key made for the peer network whose signing key is `key` (hex), if any.
+    fn peer_key(&self, key: &str) -> Option<agents::Agent> {
+        let root = unbrowse_core::RootKey::load(self.node.keys.as_ref()).ok()?;
+        let key = key.trim().trim_start_matches("0x").to_ascii_lowercase();
+        crate::remote::peer_keys().into_iter().find(|a| agents::constant_time_eq(&hex::encode(unbrowse_core::token_key(&agents::token_of(&root, a))), &key))
+    }
+
+    pub(crate) async fn answer(&self, from: PeerId, ask: McpAsk) -> McpAnswer {
         if ask.method != "POST" || ask.target != "/mcp" {
             return McpAnswer::refused(404, "over the peer network a node takes POST /mcp only");
         }
@@ -51,6 +66,21 @@ impl Direct {
         if !has(sig::KEY) {
             return McpAnswer::refused(401, "over the peer network a node takes signed requests only: sign it with your agent key (unb, the SDKs)");
         }
+        // Shut unless the owner made a key for the peer network; open, only to such a key.
+        if crate::remote::peer_keys().is_empty() {
+            return McpAnswer::refused(403, crate::remote::PEER_MCP_OFF);
+        }
+        if !self.node.unlocked() {
+            return McpAnswer::refused(503, &self.node.locked_because());
+        }
+        let key = ask.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(sig::KEY)).map(|(_, v)| v.clone()).unwrap_or_default();
+        let Some(agent) = self.peer_key(&key) else {
+            return McpAnswer::refused(401, crate::remote::NOT_A_PEER_KEY);
+        };
+        let called = serde_json::from_slice::<Value>(&ask.body)
+            .ok()
+            .filter(|m| m.get("method").and_then(Value::as_str) == Some("tools/call"))
+            .map(|m| m.pointer("/params/name").and_then(Value::as_str).unwrap_or("a tool").chars().take(80).collect::<String>());
         let mut req = axum::http::Request::builder().method("POST").uri("/mcp");
         for (k, v) in &ask.headers {
             if !SET_HERE.iter().any(|s| k.eq_ignore_ascii_case(s)) {
@@ -59,8 +89,22 @@ impl Direct {
         }
         let req = req.header("host", &self.host).header("accept", "application/json").body(Body::from(ask.body));
         let Ok(req) = req else { return McpAnswer::refused(400, "headers that aren't headers") };
-        let Ok(res) = self.router.clone().oneshot(req).await;
+        let Ok(res) = crate::remote::over_peer_network(self.router.clone().oneshot(req)).await;
         let status = res.status().as_u16();
+        if let (Some(tool), true) = (called, res.status().is_success()) {
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who: agent.name.clone(),
+                site: "Remote, over the peer network".into(),
+                what: format!("Called {tool} over the peer network"),
+                kind: "call".into(),
+                result: "done".into(),
+                ms: None,
+                unb: None,
+                tx: None,
+                note: Some(format!("From peer {from}")),
+            });
+        }
         let headers = res.headers().iter().filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string()))).take(unbrowse_net::mcp::MAX_MCP_HEADERS).collect();
         match axum::body::to_bytes(res.into_body(), unbrowse_net::MAX_MCP_ANSWER_BYTES).await {
             Ok(body) => McpAnswer { status, headers, body: body.to_vec() },
@@ -70,9 +114,9 @@ impl Direct {
 }
 
 impl unbrowse_net::Mcp for Direct {
-    fn answer(&self, _: PeerId, ask: McpAsk) -> futures_util::future::BoxFuture<'static, McpAnswer> {
+    fn answer(&self, from: PeerId, ask: McpAsk) -> futures_util::future::BoxFuture<'static, McpAnswer> {
         let me = self.clone();
-        Box::pin(async move { me.answer(ask).await })
+        Box::pin(async move { me.answer(from, ask).await })
     }
 }
 
@@ -152,8 +196,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
         store::use_home(&home);
         let node = node();
-        let (agent, _) = agents::create(node.keys.as_ref(), "direct", 1.0, 30, 7788).unwrap();
-        let token = agents::token_of(&unbrowse_core::RootKey::load(node.keys.as_ref()).unwrap(), &agent);
+        let (_, token) = agents::create_for_gateway(node.keys.as_ref(), "direct", 1.0, 30, crate::remote::PEER_NETWORK).unwrap();
         rt.block_on(async move {
             let (net, me, addrs) = serving(&node).await;
             let said = tokio::task::spawn_blocking(move || {
@@ -193,9 +236,11 @@ mod tests {
         (McpAsk { method: "POST".into(), target: "/mcp".into(), headers, body }, s.nonce)
     }
 
-    /// Two swarms on loopback: a client that only asks, and a node that takes MCP over the peer network. The node's
-    /// agent key, signing for this node, gets the node's own tools in an answer the node signed; a request signed for
-    /// another node, a bad signature, a bearer token and a remote key made for a gateway are each refused.
+    /// Two swarms on loopback: a client that only asks, and a node that takes MCP over the peer network. Until the
+    /// owner makes a key for the peer network the door is shut, even to the node's own agent key. Then that key,
+    /// signing for this node, gets the node's own tools in an answer the node signed; a request signed for another
+    /// node, a bad signature, a bearer token, an agent key for this machine and a remote key made for a gateway are each
+    /// refused, and a tool call through it is in the owner's activity as one over the peer network.
     #[test]
     fn a_signed_mcp_request_over_the_peer_network_is_answered_by_the_nodes_own_door() {
         let home = store::scratch_home("direct-mcp");
@@ -203,14 +248,22 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
         store::use_home(&home);
         let node = node();
-        let (agent, _) = agents::create(node.keys.as_ref(), "direct", 1.0, 30, 7788).unwrap();
-        let token = agents::token_of(&unbrowse_core::RootKey::load(node.keys.as_ref()).unwrap(), &agent);
+        let (agent, _) = agents::create(node.keys.as_ref(), "local", 1.0, 30, 7788).unwrap();
+        let local = agents::token_of(&unbrowse_core::RootKey::load(node.keys.as_ref()).unwrap(), &agent);
         let (_, remote) = agents::create_for_gateway(node.keys.as_ref(), "remote", 1.0, 30, "unbrowse.ai").unwrap();
+        let keys = node.clone();
         rt.block_on(async move {
             let (net, me, addrs) = serving(&node).await;
             let client = unbrowse_net::McpClient::start().unwrap();
             let authority = unbrowse_net::mcp_authority(&me);
 
+            // No key made for the peer network yet: the door is shut, to the node's own agent key too.
+            let (ask, _) = signed_ask(&local, &authority);
+            let a = client.ask(me, addrs.clone(), ask).await.unwrap();
+            assert_eq!(a.status, 403, "{}", String::from_utf8_lossy(&a.body));
+            assert!(String::from_utf8_lossy(&a.body).contains("making a peer key"), "says how the owner opens it");
+
+            let (_, token) = agents::create_for_gateway(keys.keys.as_ref(), "peer", 1.0, 30, crate::remote::PEER_NETWORK).unwrap();
             let (ask, nonce) = signed_ask(&token, &authority);
             let a = client.ask(me, addrs.clone(), ask).await.unwrap();
             assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
@@ -239,6 +292,20 @@ mod tests {
             // A remote key, signed properly: it opens the node only through its gateway.
             let (ask, _) = signed_ask(&remote, &authority);
             assert_eq!(client.ask(me, vec![], ask).await.unwrap().status, 401);
+            // The node's agent key for this machine, signed properly: it opens the node only at its own door.
+            let (ask, _) = signed_ask(&local, &authority);
+            assert_eq!(client.ask(me, vec![], ask).await.unwrap().status, 401);
+            // A tool call is the owner's to see, as one over the peer network from the peer that asked.
+            let body = serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "no_such_tool", "arguments": {} } })).unwrap();
+            let s = crate::signed_client::sign(&token, "POST", &authority, "/mcp", &body);
+            let mut headers: Vec<(String, String)> = s.headers.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            headers.push(("content-type".into(), "application/json".into()));
+            let a = client.ask(me, vec![], McpAsk { method: "POST".into(), target: "/mcp".into(), headers, body }).await.unwrap();
+            assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+            let logged = store::read_activity(20).into_iter().find(|e| e.what.contains("no_such_tool")).expect("the call is in the activity");
+            assert_eq!(logged.who, "peer");
+            assert_eq!(logged.site, "Remote, over the peer network");
+            assert!(logged.note.as_deref().is_some_and(|n| n.starts_with("From peer ")), "{:?}", logged.note);
             // Anything but POST /mcp.
             let (mut ask, _) = signed_ask(&token, &authority);
             ask.target = "/owner/settings".into();
@@ -249,3 +316,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 }
+
+#[cfg(test)]
+#[path = "direct_cov_tests.rs"]
+mod direct_cov_tests;

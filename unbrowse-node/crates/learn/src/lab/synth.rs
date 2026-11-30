@@ -260,7 +260,7 @@ fn sent_but(e: &Exchange, loc: &Loc) -> route::Built {
     if !cookies.is_empty() {
         headers.push(("cookie".into(), cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")));
     }
-    route::Built { method: e.method.clone(), url, headers, body: e.request_body.clone(), made: Vec::new() }
+    route::Built { method: e.method.clone(), url, headers, body: e.request_body.clone(), made: Vec::new(), ways: Vec::new() }
 }
 
 /// `value` with each reading of the clock near `now` struck out for what it is: `{ms}` for milliseconds, `{s}` for
@@ -305,6 +305,11 @@ fn key_of(loc: &Loc) -> Option<&str> {
 
 fn way(expr: Expr) -> Way {
     Way { rung: 0, expr }
+}
+
+/// Whether a value holds a word the page was asked, whole: a caller's word never rides another call as the walk's.
+fn holds_a_word(value: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| !w.trim().is_empty() && crate::trace::carries_whole(value, w))
 }
 
 impl<'a> Lab<'a> {
@@ -1232,7 +1237,16 @@ impl<'a> Lab<'a> {
                 // What each walk's page kept in its storage, moved with it: the storage's.
                 out.push(hole(Kind::Session, vec![way(expr)], None));
             } else if let Some(expr) = kept(self.read(&seen, &values).into_iter().collect()) {
-                out.push(hole(Kind::Read, vec![way(expr)], None));
+                // The read, and what the walk read there where a later reply does not hold the place. A value of the
+                // page's own load (an experiment's code, a visitor's id, a piece of the state it renders) is a thing
+                // the page made for that load, not a thing the site is asked: a fresh load that omits it is no reason
+                // to stop the call, as a browser's page holds what its own load gave it. Nothing stands in for a
+                // value that holds the word the page was asked: that word never rides a call as the walk's.
+                let mut ways = vec![way(expr)];
+                if !holds_a_word(values[0], &self.walks[first.walk].words()) {
+                    ways.push(way(Expr::text(values[0])));
+                }
+                out.push(hole(Kind::Read, ways, None));
             } else if let Some(expr) = kept(self.clock(&seen, &values).into_iter().collect()) {
                 out.push(hole(Kind::Clock, vec![way(expr)], None));
             } else if seen.len() == 1 {
@@ -2203,4 +2217,57 @@ pub(crate) mod tests {
         let place: crate::lab::propose::Proposer = std::rc::Rc::new(|_| Some(serde_json::json!({ "kind": "place" })));
         assert_eq!(kind(Lab::new(&walks).with_proposer(Some(place))), Some(route::meaning::Kind::Place));
     }
+
+    /// A value the walk read from an earlier reply is sent as the walk read it where a later reply does not hold the
+    /// place: an experiment's code, a visitor's id, a piece of the state a page renders for its own load. A fresh load
+    /// that omits it is no reason to stop the call — the browser would have had the page's own load too — and the
+    /// value that stands in is a value the walk really sent, not a made-up one.
+    #[test]
+    fn a_value_a_fresh_reply_does_not_hold_is_sent_as_the_walk_read_it() {
+        let mut page = call("GET", "https://shop.example/flights?dcity=sha", &[], None, r#"<html><script>var abt="M:63,251031_IBU_lppg:A;M:62,4c7d21ab:"</script></html>"#);
+        page.response_mime = "text/html".into();
+        let walked = trace(vec![
+            page,
+            call("POST", "https://shop.example/api/search", &[], Some(r#"{"abt":"4c7d21ab"}"#), r#"{"flights":[{"from":"Shanghai"}]}"#),
+        ]);
+        let walks = [walk(&walked, &[("dcity", "sha")])];
+        let lab = Lab::new(&walks);
+        let holes = lab.holes(1);
+        let abt = at(&holes, &Loc::Json("/abt".into()));
+        assert_eq!(abt.kind, Kind::Read, "{:?}", abt.ways);
+        assert!(matches!(the_way(abt), Expr::Read { .. }), "{:?}", abt.ways);
+        assert_eq!(abt.ways.len(), 2, "the read, then what the walk read there: {:?}", abt.ways);
+        assert_eq!(&abt.ways[1].expr, &Expr::text("4c7d21ab"));
+        // Filled against a reply that no longer holds the place (the world reads no value there), the call is made
+        // with the walk's own reading rather than stopped.
+        let step = crate::lab::compile::step(&lab, 1).expect("a step");
+        struct Fresh;
+        impl route::World for Fresh {
+            fn slot(&self, n: &str) -> Option<String> { (n == "dcity").then(|| "sha".to_string()) }
+            fn cookie(&self, _: &str) -> Option<String> { None }
+            fn read(&self, _: &str, _: &route::At) -> Option<String> { None }
+            fn answered(&self, _: &str) -> bool { false }
+            fn fresh(&mut self, id: &str, _: route::Clock) -> String { id.into() }
+            fn now_ms(&self) -> u64 { 0 }
+            fn digits(&mut self, n: usize) -> String { "0".repeat(n) }
+            fn file(&self, _: &str, _: route::FileFact) -> Result<String, String> { Err(String::new()) }
+            fn same_site(&self, _: &str, _: &str) -> bool { true }
+        }
+        let built = route::fill::request(&step, &mut Fresh).expect("it builds without the place");
+        assert_eq!(built.body.as_deref(), Some(r#"{"abt":"4c7d21ab"}"#), "the walk's reading, not a stopped call");
+    }
+
+    /// A value that holds a word the page was asked is the caller's, and no value of the walk's stands in for it: a
+    /// call never asks the site for the word the walk asked.
+    #[test]
+    fn a_value_holding_the_word_the_page_was_asked_is_never_the_walks_to_send() {
+        assert!(holds_a_word("/search/pins/?q=garden&rs=typed", &["garden"]));
+        assert!(holds_a_word("sha-1234", &["sha"]), "a word inside a value's own words is the word");
+        assert!(!holds_a_word("4c7d21ab", &["sha"]));
+        assert!(!holds_a_word("gardenia", &["garden"]), "a longer word that merely starts alike is not the word");
+    }
 }
+
+#[cfg(test)]
+#[path = "synth_tests.rs"]
+mod synth_tests;

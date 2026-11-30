@@ -4,11 +4,7 @@ What a node pays for, who signs it, what it costs, and where a fee goes once an 
 running a node and an operator running a network. Every gas figure here was measured unless it says otherwise, and
 the last section says how.
 
-The contracts are [`unbrowse-settlement/src/lean/`](../unbrowse-settlement/src/lean) (`LeanSettlement.sol`, the
-listings, the domain proofs, the stand-in pool `Pool.sol` and the test tokens) and
-[`unbrowse-settlement/src/coins/`](../unbrowse-settlement/src/coins) (the route coins, their stakes, the fetch's buy
-and the bounties). Each one's functions, events and invariants are in the
-[contracts reference](../unbrowse-settlement/README.md). The node's side is [`unbrowse-node/app/src/`](../unbrowse-node/app/src):
+The compiled contract interfaces the node interacts with live in [`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts) (`LeanSettlement`, `Listings`, `Domains`, `RouteCoins`, `CoinStakes`, `CoinFetch`, `CoinBounties`). For the plain-English overview of route staking, earning from routes, and bounties, read [Payments, Staking & UNB](concepts/payments-and-unb.md) first. The node's side is [`unbrowse-node/app/src/`](../unbrowse-node/app/src):
 `chain/` (every Settlement write), `erc8004.rs` (the identity), `listing.rs` (listing roots), `peers.rs` (joining
 the network, holding) and `main.rs` (the owner commands and the background loop). The map of the whole system is
 [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -184,9 +180,9 @@ exactly the amount it is about to take.
 
 | Action | Call | Gas | Token | When |
 |---|---|---:|---|---|
-| Launch a listing's coin with its first buy | `RouteCoins.launch(entry, unb, …)` | about 309,000 (forge) | the buy, UNB | The node, when its listing is credited, with 1% of the wallet's UNB by default (`coin_dev_buy`; 0 turns it off); or the owner (`coin_launch`). Only the entry's credited contributor launches a coin; a bounty never does |
-| Buy a coin | `RouteCoins.buy` | about 103,000 median (forge) | UNB; 1% fee, and a snipe tax in a coin's first 5 minutes | Owner only (`coin_buy`). A fetch's own buy needs nothing from the owner |
-| Sell a coin | `RouteCoins.sell` | | UNB back, less 1% | Owner only (`coin_sell`); staked coins are asked back first |
+| Launch a listing's coin with its first buy | `RouteCoins.launch(entry, unb, …)` | about 309,000 (forge) | the buy, UNB | The node, when its listing is credited, with 1% of the wallet's UNB by default (`coin_dev_buy`; 0 turns it off); or the owner (`coin_launch`), on their yes in the node's window. Only the entry's credited contributor launches a coin; a bounty never does |
+| Buy a coin | `RouteCoins.buy` | about 103,000 median (forge) | UNB; 1% fee, and a snipe tax in a coin's first 5 minutes | Owner only (`coin_buy`), on their yes in the node's window each time. A fetch's own buy needs nothing from the owner |
+| Sell a coin | `RouteCoins.sell` | | UNB back, less 1% | Owner only (`coin_sell`), on their yes in the node's window each time; staked coins are asked back first |
 | Stake coins | `CoinStakes.stake(coin, amount, delay)` | | | Owner (`coin_stake`); a lot per exit delay, 24 hours unless named. They earn from the next epoch close, once the wallet has checked the entry |
 | Set the delay a fetch's coins are staked with | `CoinStakes.setFetchDelay` | | | Owner (`coin_fetch_delay`); 24 hours until set |
 | Ask coins back | `CoinStakes.requestUnstake(coin, delay, amount)` | | | Owner (`coin_unstake`). They stop earning and counting at once and return after that lot's own delay |

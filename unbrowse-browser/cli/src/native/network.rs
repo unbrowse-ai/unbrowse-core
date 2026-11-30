@@ -162,6 +162,7 @@ pub async fn install_domain_filter_script(
     client: &CdpClient,
     session_id: &str,
     allowed_domains: &[String],
+    paused_before_document: bool,
 ) -> Result<(), String> {
     if allowed_domains.is_empty() {
         return Ok(());
@@ -177,7 +178,13 @@ pub async fn install_domain_filter_script(
         )
         .await?;
 
-    install_domain_filter_runtime_script(client, session_id, allowed_domains).await?;
+    install_domain_filter_runtime_script(
+        client,
+        session_id,
+        allowed_domains,
+        paused_before_document,
+    )
+    .await?;
 
     Ok(())
 }
@@ -186,11 +193,18 @@ async fn install_domain_filter_runtime_script(
     client: &CdpClient,
     session_id: &str,
     allowed_domains: &[String],
+    paused_before_document: bool,
 ) -> Result<(), String> {
     if allowed_domains.is_empty() {
         return Ok(());
     }
 
+    // An auto-attached target is paused before its first document, so it
+    // has no context to patch; the new-document script above covers it.
+    // Chrome 157 holds `Runtime.evaluate` there until one exists (#2700).
+    if paused_before_document {
+        return Ok(());
+    }
     let script = domain_filter_script(allowed_domains);
     let evaluation = client
         .send_command(
@@ -462,9 +476,11 @@ pub async fn install_domain_filter(
     session_id: &str,
     allowed_domains: &[String],
     handle_auth_requests: bool,
+    paused_before_document: bool,
 ) -> Result<(), String> {
     install_domain_filter_fetch(client, session_id, handle_auth_requests).await?;
-    install_domain_filter_script(client, session_id, allowed_domains).await?;
+    install_domain_filter_script(client, session_id, allowed_domains, paused_before_document)
+        .await?;
     Ok(())
 }
 
@@ -625,6 +641,11 @@ impl EventTracker {
         self.console_entries.clear();
     }
 
+    /// Removes all captured page errors.
+    pub fn clear_errors(&mut self) {
+        self.error_entries.clear();
+    }
+
     pub fn get_console_json(&self) -> Value {
         let messages: Vec<Value> = self
             .console_entries
@@ -662,6 +683,94 @@ impl EventTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn install_script_with_runtime_error(
+        message: &'static str,
+        paused_before_document: bool,
+    ) -> Result<(), String> {
+        install_script_recording_methods(message, paused_before_document)
+            .await
+            .0
+    }
+
+    async fn install_script_recording_methods(
+        message: &'static str,
+        paused_before_document: bool,
+    ) -> (Result<(), String>, Vec<String>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = methods.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                seen.lock()
+                    .unwrap()
+                    .push(request["method"].as_str().unwrap_or("").to_string());
+                let mut response = json!({ "id": request["id"] });
+                if request["method"] == "Runtime.evaluate" {
+                    response["error"] = json!({ "code": -32000, "message": message });
+                } else {
+                    response["result"] = json!({ "identifier": "1" });
+                }
+                ws.send(Message::Text(response.to_string())).await.unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let result = install_domain_filter_script(
+            &client,
+            "session",
+            &["example.com".to_string()],
+            paused_before_document,
+        )
+        .await;
+        drop(client);
+        server.abort();
+        let methods = methods.lock().unwrap().clone();
+        (result, methods)
+    }
+
+    // Chrome 157 holds `Runtime.evaluate` on a target paused before its first document until a context exists, and
+    // none exists before it resumes: each cross-origin iframe timed out after 10 s under --allowed-domains (Chrome 156
+    // answered "Cannot find default execution context" at once). Upstream agent-browser #2700.
+    #[tokio::test]
+    async fn domain_filter_script_does_not_evaluate_in_a_paused_target() {
+        let (result, methods) =
+            install_script_recording_methods("Execution context was destroyed.", true).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(methods, ["Page.addScriptToEvaluateOnNewDocument"]);
+    }
+
+    #[tokio::test]
+    async fn domain_filter_script_fails_closed_without_a_context_on_live_targets() {
+        let error =
+            install_script_with_runtime_error("Cannot find default execution context", false)
+                .await
+                .unwrap_err();
+        assert!(
+            error.contains("Cannot find default execution context"),
+            "{}",
+            error
+        );
+    }
+
+    #[tokio::test]
+    async fn domain_filter_script_fails_closed_on_other_runtime_errors() {
+        let error = install_script_with_runtime_error("Execution context was destroyed.", false)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("Execution context was destroyed"),
+            "{}",
+            error
+        );
+    }
 
     #[test]
     fn test_domain_filter_exact() {

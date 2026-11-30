@@ -253,10 +253,22 @@ impl ServedListings {
     }
 }
 
+fn local_listing_is_safe(listing: &Listing, safe: &impl Fn(&str) -> bool) -> bool {
+    let signed = listing.signed.as_ref()
+        .and_then(|proof| proof.get("listing"))
+        .and_then(|listing| serde_json::from_value::<listing::SignedListing>(listing.clone()).ok());
+    signed.is_some_and(|signed| {
+        [listing.site.as_str(), listing.description.as_str(), &signed.route_id, &signed.site, &signed.terms.description]
+            .into_iter().all(safe)
+            && crate::vault::listing_response_is_safe(signed.terms.response.as_ref(), safe)
+    })
+}
+
 impl Listings for ServedListings {
     async fn site(&self, site: &str) -> Vec<Listing> {
         let Ok(me) = chain::owner_address(self.0.keys.as_ref()) else { return vec![] };
         let mut out: Vec<Listing> = self.own(me).await.into_iter().filter(|l| l.site == site).collect();
+        let own_count = out.len();
         // When holding is on, also serve the routes this node holds for others (§6 serving role), each as its
         // contributor signed it: a seeker keeps only signed listings, so a held route whose listing this node hasn't
         // checked itself isn't offered.
@@ -280,6 +292,12 @@ impl Listings for ServedListings {
                 out.push(l);
             }
         }
+        let foreign = out.split_off(own_count);
+        if !out.is_empty() {
+            let safe = crate::vault::route_sharing_guard(self.0.keys.as_ref());
+            out.retain(|listing| safe.as_ref().is_ok_and(|safe| local_listing_is_safe(listing, safe)));
+        }
+        out.extend(foreign);
         out
     }
 }
@@ -736,7 +754,7 @@ fn median(mut xs: Vec<f64>) -> Option<f64> {
 /// enough distinct identities answered to catch one leaving listings out.
 pub async fn find_signed(node: &Node, query: &str) -> Option<(Vec<listing::Verified>, bool)> {
     let net = node.net.get()?;
-    let site = query.split_whitespace().find_map(|w| unbrowse_net::site_of(w.trim_matches(|c: char| ",;()\"'".contains(c))).filter(|_| w.contains('.')))?;
+    let site = looked_up_site(query)?;
     let found = net.find(&site).await.ok()?;
     let me = chain::owner_address(node.keys.as_ref()).ok();
     // The wallet this node lists under (`listing::lister`): its own, since a granted key signs no listing (issue #184).
@@ -754,6 +772,12 @@ pub async fn find_signed(node: &Node, query: &str) -> Option<(Vec<listing::Verif
         }
     }
     Some((out, found.checked))
+}
+
+/// The site a lookup asks the peer network for: the first word of `query` that names one. What is asked goes to
+/// strangers, so it is only ever a site anyone can look up (audit 1118 M17).
+fn looked_up_site(query: &str) -> Option<String> {
+    query.split_whitespace().find_map(|w| unbrowse_net::public_site_of(w.trim_matches(|c: char| ",;()\"'".contains(c))).filter(|_| w.contains('.')))
 }
 
 /// The same listings as routes an agent is shown: the description stays the contributor's words, quoted (R2.25).
@@ -777,6 +801,51 @@ pub async fn find(node: &Node, query: &str) -> Option<(Vec<network::NetworkRoute
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_checks_listing_content_without_matching_generated_terms() {
+        use serde_json::json;
+
+        let mut signed = listing::SignedListing {
+            route_id: "route-1".into(),
+            site: "shop.example".into(),
+            content_id: "sha256:body".into(),
+            agent_id: "1".into(),
+            version: 1,
+            supersedes: None,
+            terms: listing::Terms {
+                description: "Search items".into(),
+                response: Some(json!({"items": [{"name": "string"}]})),
+                price: listing::Price::default(),
+            },
+            sig: "fixture".into(),
+        };
+        let mut listing = Listing {
+            entry_id: "entry-1".into(),
+            site: signed.site.clone(),
+            description: signed.terms.description.clone(),
+            contributor: "owner".into(),
+            fee: 0.05,
+            signed: Some(json!({"listing": &signed})),
+        };
+        let safe = |text: &str| !text.contains("USDC");
+        assert!(local_listing_is_safe(&listing, &safe));
+        signed.terms.response = Some(json!({"items": [{"USDC": "string"}]}));
+        listing.signed = Some(json!({"listing": signed}));
+        assert!(!local_listing_is_safe(&listing, &safe));
+    }
+
+    /// Audit 1118 M17: a lookup tells peer-network strangers the site it asks about, so a page under a name no public
+    /// registry hands out (an intranet's, a home network's, a reserved one) is never asked of them; a public site is.
+    #[test]
+    fn a_private_name_is_never_asked_of_strangers() {
+        for private in ["https://wiki.corp.internal/runbooks", "read http://nas.lan/share", "printer.local", "https://jira.intranet/browse/X-1", "https://app.example/"] {
+            assert_eq!(looked_up_site(private), None, "{private}: asked of the peer network");
+        }
+        for (public, site) in [("search flights on https://example.com/", "example.com"), ("https://www.example.co.uk/flights?from=SIN", "example.co.uk"), ("search items on localtest.me", "localtest.me")] {
+            assert_eq!(looked_up_site(public).as_deref(), Some(site), "{public}");
+        }
+    }
 
     #[test]
     fn the_peer_port_stays_the_same_across_starts() {

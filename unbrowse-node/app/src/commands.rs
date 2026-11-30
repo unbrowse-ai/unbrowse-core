@@ -76,6 +76,11 @@ fn tx() -> Value {
     s()
 }
 
+/// One MCP client as `agent_clients` answers it (`connect::Status`).
+fn client_status() -> Value {
+    json!({ "type": "object", "properties": { "id": s(), "name": s(), "found": yes(), "connected": yes(), "path": s(), "note": s(), "manual": yes(), "heard": num() }, "required": ["id", "name", "found", "connected", "path"] })
+}
+
 /// The arguments of the commands that name a login.
 fn login() -> Value {
     args(json!({ "site": s(), "account": s() }), &["site", "account"])
@@ -140,9 +145,19 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             number("per_payment"), number("per_day"), said("card"),
             // The site as the limit is kept, its registrable domain, which covers every host under it: not the text sent.
             a.get("site").and_then(Value::as_str).and_then(|s| crate::vault::limit_site(s).ok()).unwrap_or_else(|| "?".into()).chars().take(120).collect::<String>())),
-        "agent_set_cap" => Some(format!("Something on this computer is asking Unbrowse to let agent key {} spend up to {} USDC an epoch. {only}", number("index"), number("cap_usdc"))),
+        "agent_set_cap" => Some(format!("Something on this computer is asking Unbrowse to let agent key {} spend up to ${} a day. {only}", number("index"), number("cap_usdc"))),
+        // Connecting a client hands it the node's first agent: its token goes into the owner-only grant that
+        // `unb mcp --agent first` reads. Asked only when that grant isn't there yet, and not while the root key sits in a
+        // plain file this user can read anyway (as `hand_out_token` does).
+        "agent_connect" => connect_needs_yes().map(|agent| {
+            let names: Vec<String> = a.get("clients").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(|id| crate::connect::Client::from_id(id).map(|c| c.name().to_string()).unwrap_or_else(|| id.chars().take(40).collect())).collect();
+            format!(
+                "Something on this computer is asking Unbrowse to connect {} to Unbrowse as \"{agent}\", so it can browse and spend within that app's daily limit. {only}",
+                if names.is_empty() { "an MCP client".to_string() } else { names.join(", ") }
+            )
+        }),
         "agent_create" => Some(format!(
-            "Something on this computer is asking Unbrowse to make a new agent key, \"{}\", that may spend up to {} USDC an epoch for {} days, and to hand back its token. {only}",
+            "Something on this computer is asking Unbrowse to make a new agent key, \"{}\", that may spend up to ${} a day for {} days, and to hand back its token. {only}",
             said("name").chars().take(60).collect::<String>(),
             number(if a.get("cap_usdc").is_some_and(|v| !v.is_null()) { "cap_usdc" } else { "cap_unb" }),
             number("days")
@@ -155,6 +170,22 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             "Something on this computer is asking Unbrowse to send {} USDC from this node's wallet to:\n\n{}\n\nCheck it is your own wallet's address, as your wallet shows it: USDC sent can't be taken back. {only}",
             number("amount"),
             said("to")
+        )),
+        // A coin bought, sold or launched spends or parts with the wallet's own value, as a send does (audit 1118 M11).
+        "coin_buy" => Some(format!(
+            "Something on this computer is asking Unbrowse to buy the route coin of entry {} with {} UNB from this node's wallet. A buy can't be undone. {only}",
+            said("entry"),
+            number("unb")
+        )),
+        "coin_sell" => Some(format!(
+            "Something on this computer is asking Unbrowse to sell {} of this node's coins of entry {} for UNB, at the price the coin's curve gives now. {only}",
+            number("coins"),
+            said("entry")
+        )),
+        "coin_launch" => Some(format!(
+            "Something on this computer is asking Unbrowse to launch the route coin of entry {} with a first buy of {} UNB from this node's wallet. It can't be undone. {only}",
+            said("entry"),
+            number("unb")
         )),
         // Confirming spends the bounty's UNB on a coin, half of it staked for the entry's contributor: the owner's word.
         "bounty_confirm" => Some(format!(
@@ -178,16 +209,16 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         )),
         // Letting the owner SDK approve card payments is a yes given once for many payments; going back asks nothing.
         "payment_approver" if a.get("approver").and_then(Value::as_str) == Some("sdk") => Some(format!(
-            "Something on this computer is asking Unbrowse to let a program holding the owner token approve card payments without this dialog: one that asks you on another device, such as the daemon hub's Telegram bot. Each payment is still asked and logged, one at a time, but any program running as you on this computer could then approve one an agent waits on. `unbrowse-node vault card approver dialog` turns it off. {only}"
+            "Something on this computer is asking Unbrowse to let a program holding the owner token approve card payments without this dialog: one that asks you on another device. Each payment is still asked and logged, one at a time, but any program running as you on this computer could then approve one an agent waits on. `unbrowse-node vault card approver dialog` turns it off. {only}"
         )),
         // Letting a device away from the machine answer sign-in and code asks is asked once; turning it off asks nothing.
         // A remote key lets an agent anywhere use this node through the gateway, browser and logins included.
         "remote_key_create" => Some(format!(
-            "Something on this computer is asking Unbrowse to make a remote key: whoever holds it can use this node from anywhere through its gateway, browser and logins included, spending up to {} USDC a day for {} days. {only}",
+            "Something on this computer is asking Unbrowse to make a remote key: whoever holds it can use this node from anywhere through its gateway, browser and logins included, spending up to ${} a day for {} days. {only}",
             crate::remote::KEY_CAP_USDC, crate::remote::KEY_DAYS
         )),
         "remote_answers" if a.get("on").and_then(Value::as_bool) == Some(true) => Some(format!(
-            "Something on this computer is asking Unbrowse to let a program holding the owner token answer agents' sign-in and code asks from another device, such as the daemon hub's Telegram bot: a code you send there is typed into the page, never shown to the agent. Any program running as you on this computer could then answer an ask that waits. `remote_answers` off turns it back. {only}"
+            "Something on this computer is asking Unbrowse to let a program holding the owner token answer agents' sign-in and code asks from another device: a code you send there is typed into the page, never shown to the agent. Any program running as you on this computer could then answer an ask that waits. `remote_answers` off turns it back. {only}"
         )),
         // The two commands that set what `save_settings` asks about one at a time ask the same.
         "bounty_auto" if a.get("on").and_then(Value::as_bool) == Some(true) && !store::load_settings().bounty_auto => {
@@ -573,6 +604,58 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
                 out(agent_create(node, arg(a, "name")?, cap, arg(a, "days")?).await?)
             })
         },
+    },
+    OwnerCommand {
+        name: "remote_link",
+        description: "Links this node to the owner's Unbrowse account, so ChatGPT and Claude signed in to Unbrowse reach it with no address to paste: turns the address on if it is off, lets a sign-in ask, and opens the gateway's link page in the owner's browser (url, opened). The node asks the owner before it is linked.",
+        input: none,
+        returns: || json!({ "type": "object", "properties": { "url": s(), "opened": yes() }, "required": ["url", "opened"] }),
+        sdk_ts: "linkAccount",
+        sdk_py: "remote_link",
+        run: |_, _| Box::pin(async move { out(tokio::task::spawn_blocking(crate::remote::link_account).await.map_err(|e| e.to_string())??) }),
+    },
+    OwnerCommand {
+        name: "setup_status",
+        description: "This node's setup as one list, the same an agent reads with unbrowse_setup: the terms, signing in, the agent apps on this machine, the address for ChatGPT and Claude on the web, the sites it holds a sign-in for, and whether an agent has called it. Each step: done, optional, a line saying where it stands, and the unbrowse_setup call that does it; left names the steps setup still needs.",
+        input: none,
+        returns: || r("SetupStatus"),
+        sdk_ts: "setupStatus",
+        sdk_py: "setup_status",
+        run: |node, _| Box::pin(async move { out(crate::setup::status(node)) }),
+    },
+    OwnerCommand {
+        name: "agent_clients",
+        description: "The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, its config file, and when it last reached this node (`heard`, unix seconds, by the name it gives at MCP initialize).",
+        input: none,
+        returns: || json!({ "type": "object", "properties": { "clients": { "type": "array", "items": client_status() } }, "required": ["clients"] }),
+        sdk_ts: "agentClients",
+        sdk_py: "agent_clients",
+        run: |node, _| Box::pin(async move { out(agent_clients(node)) }),
+    },
+    OwnerCommand {
+        name: "agent_connect",
+        description: "Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it.",
+        input: || args(json!({ "clients": { "type": "array", "items": { "type": "string", "enum": crate::connect::ALL.map(|c| c.id()) } } }), &["clients"]),
+        returns: || {
+            json!({ "type": "object", "properties": { "results": { "type": "array", "items": { "type": "object",
+                "properties": { "id": s(), "name": s(), "ok": yes(), "restart_needed": yes(), "error": { "type": ["string", "null"] } },
+                "required": ["id", "name", "ok", "restart_needed", "error"] } } }, "required": ["results"] })
+        },
+        sdk_ts: "connectAgents",
+        sdk_py: "agent_connect",
+        run: |node, a| Box::pin(async move { out(agent_connect(node, arg(a, "clients")?).await?) }),
+    },
+    OwnerCommand {
+        name: "agent_connect_undo",
+        description: "Puts back every MCP client config the last agent_connect changed, and answers the files it restored.",
+        input: none,
+        returns: || {
+            json!({ "type": "object", "properties": { "restored": { "type": "array", "items": { "type": "object",
+                "properties": { "id": s(), "name": s(), "path": s() }, "required": ["id", "name", "path"] } } }, "required": ["restored"] })
+        },
+        sdk_ts: "undoConnectAgents",
+        sdk_py: "agent_connect_undo",
+        run: |_, _| Box::pin(async move { out(agent_connect_undo().await?) }),
     },
     OwnerCommand {
         name: "agent_revoke",
@@ -1539,7 +1622,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "import_session",
-        description: "Takes a site's cookies from the browser the node uses into the node's session for it, answering how many it kept.",
+        description: "Takes a site's cookies from the owner's browsers on this machine (the Chromium browsers first, then Firefox and Safari, the first that holds the site's session kept whole) into the node's session for it, answering how many it kept.",
         input: || args(json!({ "host": s() }), &["host"]),
         returns: || json!({ "type": "object", "properties": { "cookies": { "type": "integer" } }, "required": ["cookies"], "additionalProperties": false }),
         sdk_ts: "importSession",
@@ -1663,6 +1746,19 @@ mod tests {
         assert_eq!(crate::vault::limit_site("checkout.pay.shop.co.uk").unwrap(), "shop.co.uk");
     }
 
+    /// Audit 1118 M11: a coin bought, sold or launched spends or parts with the wallet's own value, as `wallet_send`
+    /// does, so it goes only on the owner's yes, and the question says what and how much.
+    #[test]
+    fn a_coin_buy_sell_or_launch_goes_only_on_the_owners_yes() {
+        let entry = format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(7));
+        let buy = asks_the_owner("coin_buy", &json!({ "entry": entry, "unb": 12.5 })).expect("a buy is asked");
+        assert!(buy.contains(&entry) && buy.contains("12.5"), "{buy}");
+        let launch = asks_the_owner("coin_launch", &json!({ "entry": entry, "unb": 4 })).expect("a launch is asked");
+        assert!(launch.contains(&entry) && launch.contains('4'), "{launch}");
+        let sell = asks_the_owner("coin_sell", &json!({ "entry": entry, "coins": 9 })).expect("a sale is asked");
+        assert!(sell.contains(&entry) && sell.contains('9'), "{sell}");
+    }
+
     #[test]
     fn the_node_asks_the_owner_for_exactly_the_commands_that_hand_out_a_secret_a_key_or_more_to_spend() {
         let _home = store::scratch_home("asked-invariant");
@@ -1670,11 +1766,11 @@ mod tests {
         raised["max_fetch_usdc"] = json!(store::load_settings().max_fetch_usdc + 1.0);
         let every = json!({ "index": 1, "cap_usdc": 20.0, "site": "a.example", "account": "me", "words": "w", "backup": "b", "passphrase": "p",
             "name": "n", "days": 7, "owner": "0x0000000000000000000000000000000000000001", "nonce": "00", "signature": "00", "settings": raised, "id": 1, "report": 1,
-            "entry": format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(1)), "unb": 50.0, "bps": store::COIN_DEV_BUY_BPS + 50 });
+            "entry": format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(1)), "unb": 50.0, "coins": 3.0, "bps": store::COIN_DEV_BUY_BPS + 50 });
         let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
         asked.sort_unstable();
         let want = [
-            "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_dev_buy", "import_session", "link_wallet", "passkey_remove", "remote_key_create",
+            "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_buy", "coin_dev_buy", "coin_launch", "coin_sell", "import_session", "link_wallet", "passkey_remove", "remote_key_create",
             "report_send",
             "save_settings", "vault_card_remove", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];
@@ -1795,7 +1891,13 @@ mod tests {
     /// `returns` says. The rest are named in `UNEXERCISED`, with why, so a new command is put in one list or the other.
     #[test]
     fn what_each_command_answers_is_what_its_schema_says() {
+        // `hands_stop` below would stop the picture `hands::tests` keeps running.
+        let _one = crate::hands::WATCH_FOR_TEST.locked();
         const UNEXERCISED: &[(&str, &str)] = &[
+            ("remote_link", "turns the remote on and opens the owner's browser at the gateway's link page: remote.rs tests it with no browser (link_account_opens_the_page_that_names_the_node)"),
+            ("agent_clients", "reads the owner's real MCP client configs: connect.rs tests it on a made-up home, scripts/install-e2e.sh against a running node"),
+            ("agent_connect", "starts `unb mcp` and writes client configs: connect.rs tests (connect_writes_each_client_and_keeps_everything_else) and scripts/install-e2e.sh"),
+            ("agent_connect_undo", "puts back what agent_connect wrote: connect.rs tests (undo_puts_every_file_back) and scripts/install-e2e.sh"),
             ("hands_answer", "types into a live page: needs a waiting ask and a browser; a_code_from_another_device_answers_only_a_waiting_sign_in_ask covers its refusals"),
             ("card_limit", "needs a card in the vault; vault.rs tests it"),
             ("report_send", "needs a report waiting and a relay: report.rs tests it (an_agent_report_waits_for_the_owner_before_it_is_sent)"),
@@ -1898,6 +2000,7 @@ mod tests {
         let passphrase = ["a long ", "pass", "phrase"].concat();
         let backup = rt.block_on(owner(&node, "wallet_export", json!({ "passphrase": passphrase }))).ok().unwrap()["backup"].clone();
         let exercised: Vec<(&str, Value)> = vec![
+            ("setup_status", json!({})),
             ("open_link", json!({ "link": "unbrowse://example.com" })),
             ("reports_waiting", json!({})),
             ("checkout_holds", json!({})),
@@ -2601,4 +2704,44 @@ mod tests {
             assert_eq!(waiting.await.unwrap(), hands::Answer::Declined);
         });
     }
+
+    /// The owner is shown the writes the node keeps (each by what it is and what it moved, and a hint only where the chain
+    /// was read), none when none is kept; and a rank asked of entries that aren't entries is answered with none, with
+    /// nothing read.
+    #[test]
+    fn the_owner_is_shown_the_writes_the_node_keeps_and_ranks_for_no_entries_come_back_empty() {
+        let home = store::scratch_home("owner-kept-shown");
+        let (rt, node) = scratch_node(&home);
+        let run = |cmd: &str, a: Value| match rt.block_on(owner(&node, cmd, a)) {
+            Ok(v) => v,
+            Err(OwnerError::Failed(m)) => panic!("{cmd}: {m}"),
+            Err(OwnerError::Unknown) => panic!("{cmd} is unknown"),
+        };
+        assert_eq!(run("chain_kept", json!({})), json!([]), "nothing is kept");
+        crate::inflight::keep_for_test(crate::inflight::Sending {
+            key: "deposit".into(),
+            what: "the deposit".into(),
+            signer: alloy::primitives::Address::ZERO,
+            nonce: 7,
+            tx: alloy::primitives::B256::repeat_byte(4),
+            raw: alloy::primitives::Bytes::new(),
+            at: 11,
+            amount: 5.0,
+            book: None,
+            others: Vec::new(),
+            told: false,
+            watch: None,
+        });
+        let kept = run("chain_kept", json!({}));
+        let t = types();
+        let c = OWNER_COMMANDS.iter().find(|c| c.name == "chain_kept").unwrap();
+        check(&(c.returns)(), &kept, &t).unwrap_or_else(|e| panic!("chain_kept answered {kept}: {e}"));
+        assert_eq!((kept[0]["key"].as_str(), kept[0]["nonce"].as_u64(), kept[0]["amount"].as_f64(), kept[0]["changed"].clone()), (Some("deposit"), Some(7), Some(5.0), Value::Null), "{kept}");
+        assert_eq!(kept.as_array().map(Vec::len), Some(1));
+        assert_eq!(run("coin_rank", json!({ "entries": ["not an entry", " "] })), json!({}), "an id that isn't one names no rank");
+    }
 }
+
+#[cfg(test)]
+#[path = "commands_cov_tests.rs"]
+mod commands_cov_tests;

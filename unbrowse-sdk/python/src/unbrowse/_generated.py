@@ -79,6 +79,46 @@ class Agent(_AgentRequired, total=False):
     """The gateway a remote key opens the node through (its host); none for a key of the node's own door."""
 
 
+class AgentClientsResult(TypedDict):
+    clients: List[AgentClientsResultClientsItem]
+
+
+class _AgentClientsResultClientsItemRequired(TypedDict):
+    id: str
+    name: str
+    found: bool
+    connected: bool
+    path: str
+
+
+class AgentClientsResultClientsItem(_AgentClientsResultClientsItemRequired, total=False):
+    note: str
+    manual: bool
+    heard: float
+
+
+class AgentConnectResult(TypedDict):
+    results: List[AgentConnectResultResultsItem]
+
+
+class AgentConnectResultResultsItem(TypedDict):
+    id: str
+    name: str
+    ok: bool
+    restart_needed: bool
+    error: Optional[str]
+
+
+class AgentConnectUndoResult(TypedDict):
+    restored: List[AgentConnectUndoResultRestoredItem]
+
+
+class AgentConnectUndoResultRestoredItem(TypedDict):
+    id: str
+    name: str
+    path: str
+
+
 class AgentSpend(TypedDict):
     index: int
     spent: float
@@ -165,6 +205,8 @@ class BrowseArgs(_BrowseArgsRequired, total=False):
     goal: str
     session: str
     """One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client."""
+    wait_ms: int
+    """ask_owner: ms before still_working; 45000 unsaid."""
 
 
 class _BrowseReplyRequired(TypedDict):
@@ -209,6 +251,8 @@ class _CallArgsRequired(TypedDict):
 
 class CallArgs(_CallArgsRequired, total=False):
     inputs: Dict[str, str]
+    browser: Literal["auto", "never"]
+    """Use never for replay only. Default auto allows browser fallback."""
     fields: List[str]
 
 
@@ -236,6 +280,9 @@ class CallResult(_CallResultRequired, total=False):
     """How many records the answer holds where a confirming browse saw this route's records, read on the answer whole before the reply chose its fields or cut it: 0 is the site finding nothing, null an answer without that place. Absent where no place was seen."""
     bounties: BountyAsks
     browser: bool
+    route_id: str
+    replaced: str
+    learned_again: str
     outcome: Outcome
     outcome_from: str
     next: Next
@@ -295,7 +342,7 @@ class ChainStatus(TypedDict):
 
 
 class _ChallengeArgsRequired(TypedDict):
-    action: Literal["look", "click", "drag", "type", "press", "wait", "done"]
+    action: Literal["look", "click", "drag", "hold", "type", "press", "wait", "done", "solve"]
 
 
 class ChallengeArgs(_ChallengeArgsRequired, total=False):
@@ -310,6 +357,10 @@ class ChallengeArgs(_ChallengeArgsRequired, total=False):
     text: str
     key: Literal["Enter", "Tab", "Escape", "Backspace"]
     ms: int
+    quick: bool
+    """A hand step (click/drag/type/press) with no picture or read after it, to beat a short timer when you hold the grid already; look afterwards."""
+    steps: List[Dict[str, Any]]
+    """Hand steps ({action,x,y,...}) landed in one go, no picture between: a grid's clicks and Confirm inside a short timer. Overrides action."""
 
 
 class _ChallengeReplyRequired(TypedDict):
@@ -416,9 +467,9 @@ class DoArgs(TypedDict, total=False):
     fields: List[str]
     """Extra paths from result.fields.more (items[].rating; a list or object brings all of it), or ["*"]. Default: the goal's fields and each record's name. Ask only for what you need."""
     pages: List[DoArgsPagesItem]
-    """Instead of url, max 100 (objects or url strings), side by side; a page's goal and inputs win. Reply how: pages: each page's how, ms, data or error, in order; fields once per route. A site's first page goes first; its route answers the rest. A how: browse page isn't opened: ask it alone. Past wait_ms (40 s unsaid), pages still learning are how: working, in pending. The batch's ask (in next) collects it all; each page's own ask, that page; unbrowse_do of that page alone joins its walk."""
+    """Instead of url, max 100 (objects or url strings), side by side; a page's goal and inputs win. Reply how: pages, each page's how, ms, data or error, in order. A site's first page goes first; its route answers the rest. A how: browse page isn't opened: ask it alone. Past wait_ms (40 s unsaid), pages still learning are in pending (how: working); the batch's ask (in next) collects all, a page's own ask that page."""
     browser: Literal["auto", "if_present", "never"]
-    """auto (default): when needed, fetched if missing and the owner allows; if_present: only one present; never: routes, network routes, plain requests only. Missing: error and outcome browser_missing, saying what and how to get it; ruled out: that error, outcome browser_declined, declined: true, nothing to install, next: the call with browser auto."""
+    """auto (default): when needed, fetched if missing and the owner allows; if_present: only one present; never: routes, network routes, plain requests only. Missing: outcome browser_missing, saying how to get it; ruled out: outcome browser_declined, declined: true, next: the call with browser auto."""
     budget_usdc: float
     """USDC this task pays at most to fetch one network route (e.g. 0.01); a fee over it is passed over (network_skipped). Only lowers the owner's max."""
 
@@ -459,10 +510,12 @@ class _DoResultCalledRequired(TypedDict):
 
 class DoResultCalled(_DoResultCalledRequired, total=False):
     picked_by: str
+    learned_routes: List[str]
     outcome: Outcome
     outcome_from: str
     next: Next
     ask: str
+    notes: List[str]
     route_failed: RouteFailure
     network_skipped: NetworkSkipped
     network_offers: NetworkOffers
@@ -581,6 +634,15 @@ class FirstBuy(TypedDict):
     at: int
 
 
+class _ForPersonRequired(TypedDict):
+    kind: Literal["link", "dialog", "app"]
+    say: str
+
+
+class ForPerson(_ForPersonRequired, total=False):
+    url: str
+
+
 class Funding(TypedDict):
     live: Optional[str]
     short: Optional[GasShort]
@@ -629,6 +691,12 @@ class _HandsAskRequired(TypedDict):
 
 class HandsAsk(_HandsAskRequired, total=False):
     pay: HandsAskPay
+    login: HandsAskLogin
+
+
+class HandsAskLogin(TypedDict):
+    site: str
+    account: str
 
 
 class _HandsAskPayRequired(TypedDict):
@@ -757,7 +825,7 @@ class JudgeArgs(_JudgeArgsRequired, total=False):
     what: str
     fields: List[str]
     links: List[JudgeArgsLinksItem]
-    """Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Checked on the route's walk and on the site, as walked and with word; kept only if both answer and word gets its own answer, else unchanged and the error says why. Alone, with verdict right; never on a write."""
+    """Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Kept only if the walk and the site both answer, with word too, and word gets its own answer; else unchanged, the error says why. Alone, with verdict right; never on a write."""
     word: str
     """With links: another value the site surely answers there; default the one already asked."""
     writes: bool
@@ -994,7 +1062,7 @@ class NewRemoteKey(TypedDict):
 
 
 class Next(TypedDict):
-    tool: Literal["unbrowse_do", "unbrowse_call", "unbrowse_browse", "unbrowse_challenge", "unbrowse_search"]
+    tool: Literal["unbrowse_do", "unbrowse_call", "unbrowse_browse", "unbrowse_challenge", "unbrowse_search", "unbrowse_setup"]
     args: Dict[str, Any]
 
 
@@ -1093,7 +1161,8 @@ class Passkey(TypedDict):
     account: str
     created: int
     used: Optional[int]
-    how: Literal["auto", "manual"]
+    how: Literal["auto", "manual", "phone"]
+    approve: bool
 
 
 class PasskeyArmed(TypedDict):
@@ -1140,6 +1209,7 @@ class Remote(TypedDict):
     public: bool
     gateway: str
     url: Optional[str]
+    account_link: Optional[str]
     peer: Optional[str]
     keys: List[Agent]
 
@@ -1150,6 +1220,11 @@ class _RemoteAnswersResultRequired(TypedDict):
 
 class RemoteAnswersResult(_RemoteAnswersResultRequired, total=False):
     since: int
+
+
+class RemoteLinkResult(TypedDict):
+    url: str
+    opened: bool
 
 
 class _ReportArgsRequired(TypedDict):
@@ -1261,6 +1336,9 @@ class _Route1Required(TypedDict):
 class Route1(_Route1Required, total=False):
     link: str
     also_sends: List[RouteStep]
+    verdict: Literal["agreed", "differed", "failed", "cannot-tell"]
+    why: Optional[str]
+    was: str
 
 
 class _Route2Required(TypedDict):
@@ -1359,6 +1437,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     list_per_day: Optional[int]
     private_network: bool
     terms_accepted: Optional[str]
+    advanced: Optional[bool]
     peer_network: bool
     light: bool
     serve_kept: bool
@@ -1369,6 +1448,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     passkeys: bool
     passkeys_never: List[str]
     chain: str
+    chain_chosen: bool
     max_fetch_usdc: float
     deposit_floor_usdc: float
     coin_dev_buy_bps: int
@@ -1417,6 +1497,7 @@ class _SettingsRequired(TypedDict):
     share_preview_told: Optional[int]
     private_network: bool
     terms_accepted: Optional[str]
+    advanced: Optional[bool]
     peer_network: bool
     light: bool
     serve_kept: bool
@@ -1427,6 +1508,7 @@ class _SettingsRequired(TypedDict):
     passkeys: bool
     passkeys_never: List[str]
     chain: str
+    chain_chosen: bool
     max_fetch_usdc: float
     deposit_floor_usdc: float
     coin_dev_buy_bps: int
@@ -1443,6 +1525,33 @@ class _SettingsRequired(TypedDict):
 class Settings(_SettingsRequired, total=False):
     list_per_day: int
     check_rpc: Optional[str]
+
+
+class Setup(TypedDict):
+    steps: List[SetupStep]
+    left: List[str]
+    did: str
+    ok: bool
+    said: str
+    person: Optional[ForPerson]
+
+
+class SetupArgs(TypedDict, total=False):
+    do: Literal["accept_terms", "sign_in", "connect_apps", "tools", "web", "connect_site"]
+    host: str
+
+
+class SetupStatus(TypedDict):
+    steps: List[SetupStep]
+    left: List[str]
+
+
+class SetupStep(TypedDict):
+    id: str
+    done: bool
+    optional: bool
+    said: str
+    next: Optional[Next]
 
 
 class ShareBlockedLocked(TypedDict):
@@ -1704,6 +1813,7 @@ class _WhoamiRequired(TypedDict):
 class Whoami(_WhoamiRequired, total=False):
     browser: BrowserState
     browser_fetch: bool
+    call_browser: bool
     owner: OwnerReach
 
 
@@ -1752,15 +1862,16 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_search": {"tool": "unbrowse_search", "method": "GET", "path": "/v1/routes", "renamed": [{"http": "q", "tool": "query"}], "args": ["query"], "required": [], "sdk": ["search"], "cli": "search"},
     "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["ask", "browser", "budget_usdc", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], "required": [], "sdk": ["do"], "cli": "do"},
     "unbrowse_walk": {"tool": "unbrowse_walk", "method": "POST", "path": "/v1/walk", "renamed": [], "args": ["goal", "pick", "session", "url", "what"], "required": ["url"], "sdk": ["walk"], "cli": "walk"},
-    "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
-    "unbrowse_challenge": {"tool": "unbrowse_challenge", "method": "POST", "path": "/v1/challenge", "renamed": [], "args": ["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], "required": ["action"], "sdk": ["challenge"], "cli": "challenge"},
+    "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site", "wait_ms"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
+    "unbrowse_challenge": {"tool": "unbrowse_challenge", "method": "POST", "path": "/v1/challenge", "renamed": [], "args": ["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], "required": ["action"], "sdk": ["challenge"], "cli": "challenge"},
     "unbrowse_observe": {"tool": "unbrowse_observe", "method": "POST", "path": "/v1/observe", "renamed": [], "args": ["goal", "session", "site"], "required": [], "sdk": ["observe"], "cli": "observe"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
-    "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
+    "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["browser", "fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
     "unbrowse_inspect": {"tool": "unbrowse_inspect", "method": "GET", "path": "/v1/routes/{id}/inspect", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["route_id"], "required": ["route_id"], "sdk": ["inspect"], "cli": "inspect"},
     "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_whoami": {"tool": "unbrowse_whoami", "method": "GET", "path": "/v1/whoami", "renamed": [], "args": [], "required": [], "sdk": ["whoami"], "cli": "whoami"},
+    "unbrowse_setup": {"tool": "unbrowse_setup", "method": "POST", "path": "/v1/setup", "renamed": [], "args": ["do", "host"], "required": [], "sdk": ["setup"], "cli": "setup"},
     "unbrowse_report": {"tool": "unbrowse_report", "method": "POST", "path": "/v1/report", "renamed": [], "args": ["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], "required": ["kind", "summary", "expected", "got"], "sdk": ["report"], "cli": "report"},
 }
 
@@ -1818,6 +1929,18 @@ class OwnerCommands:
     def advance_day(self) -> None:
         """Moves the devnet's clock one epoch forward."""
         return self.command("advance_day")
+
+    def agent_clients(self) -> AgentClientsResult:
+        """The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, its config file, and when it last reached this node (`heard`, unix seconds, by the name it gives at MCP initialize)."""
+        return self.command("agent_clients")
+
+    def agent_connect(self, clients: List[Literal["claude_code", "claude_desktop", "cursor", "codex", "vscode", "windsurf", "devin", "gemini_cli", "antigravity", "qwen_code", "copilot_cli", "factory_droid", "kiro", "warp", "amp", "opencode", "kilo_code", "augment", "junie", "cline", "roo_code", "lm_studio", "hermes", "openclaw", "elizaos"]]) -> AgentConnectResult:
+        """Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it."""
+        return self.command("agent_connect", {"clients": clients})
+
+    def agent_connect_undo(self) -> AgentConnectUndoResult:
+        """Puts back every MCP client config the last agent_connect changed, and answers the files it restored."""
+        return self.command("agent_connect_undo")
 
     def agent_create(self, name: str, cap_usdc: float, days: int, cap_unb: Optional[float] = None) -> NewAgent:
         """Makes an agent key with its cap an epoch in USDC and its lifetime in days, authorises it on the chain, and answers its setup once."""
@@ -2048,7 +2171,7 @@ class OwnerCommands:
         return self.command("identity")
 
     def import_session(self, host: str) -> ImportSessionResult:
-        """Takes a site's cookies from the browser the node uses into the node's session for it, answering how many it kept."""
+        """Takes a site's cookies from the owner's browsers on this machine (the Chromium browsers first, then Firefox and Safari, the first that holds the site's session kept whole) into the node's session for it, answering how many it kept."""
         return self.command("import_session", {"host": host})
 
     def keep_card_codes(self, on: Optional[bool] = None) -> CardCodes:
@@ -2135,6 +2258,10 @@ class OwnerCommands:
         """Makes a remote key for the gateway, which opens this node only through it, and answers its token once with how an MCP client uses it."""
         return self.command("remote_key_create", _args({}, name=name))
 
+    def remote_link(self) -> RemoteLinkResult:
+        """Links this node to the owner's Unbrowse account, so ChatGPT and Claude signed in to Unbrowse reach it with no address to paste: turns the address on if it is off, lets a sign-in ask, and opens the gateway's link page in the owner's browser (url, opened). The node asks the owner before it is linked."""
+        return self.command("remote_link")
+
     def remote_revoke(self) -> Remote:
         """Revokes every remote key for the gateway."""
         return self.command("remote_revoke")
@@ -2190,6 +2317,10 @@ class OwnerCommands:
     def settings(self) -> Settings:
         """The owner's settings."""
         return self.command("settings")
+
+    def setup_status(self) -> SetupStatus:
+        """This node's setup as one list, the same an agent reads with unbrowse_setup: the terms, signing in, the agent apps on this machine, the address for ChatGPT and Claude on the web, the sites it holds a sign-in for, and whether an agent has called it. Each step: done, optional, a line saying where it stands, and the unbrowse_setup call that does it; left names the steps setup still needs."""
+        return self.command("setup_status")
 
     def share_approve(self) -> None:
         """The owner has looked at the routes waiting to be shared and lets the first listing go now, rather than a day after the node told them (R2.8)."""
