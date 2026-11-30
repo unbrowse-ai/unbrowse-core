@@ -739,9 +739,13 @@ There is no hosted fallback, and no probe that sends it elsewhere. When the Mac 
 for it (up to GitHub's 24 hours for a queued job; `timeout-minutes` counts only once it starts). A slice that waits holds
 its pull request's `PR agent checks` open. That is the trade-off: slices queue for one machine, and slicing is slower
 and stays strict. The slice takes the Mac's free slot before the Claude QA shards, so they go to hosted Macs at once
-rather than queue beside it. With no self-hosted `MAC_RUNNER` (the public repository), or on a fork's pull request, the
-place step fails and says why. It does not fall back. The whole bank, top1k and every other agent job are placed as
-above.
+rather than queue beside it. With no self-hosted `MAC_RUNNER` in unbrowse-core, or on a fork's pull request, the place
+step fails and says why, so the gate can never drop silently. It does not fall back. On any other repository with no own
+Mac (the public mirror unbrowse-ai/unbrowse, which syncs a tree core already gated and cannot reach lewis-mbp, so its
+sync pull request #238 failed placement in run 46133074358), the slice is skipped instead. The place output is empty,
+the place step gives a notice ("gate slice skipped: this repo has no own Mac; the same tree was gated in
+unbrowse-ai/unbrowse-core"), and the verdict of `PR agent checks` accepts that one skip there and nowhere else. The
+whole bank, top1k and every other agent job are placed as above.
 
 What each CI job tests is in [TESTING.md](TESTING.md).
 
