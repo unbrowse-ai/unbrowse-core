@@ -11512,11 +11512,16 @@ mod tests {
         assert!(step.fields.iter().any(|f| f.loc == unbrowse_learn::Loc::Query("placement".into()) && matches!(&f.class, unbrowse_learn::graph::Class::Constant { value, .. } if value == "8842190117")), "{:?}", step.fields);
         assert!(!step.fields.iter().any(|f| matches!(f.class, unbrowse_learn::graph::Class::Derived { .. })), "a plain step reads no earlier reply");
         assert_eq!(by.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["q"]);
+        let but_when = |route: &str| {
+            let mut v: serde_json::Value = serde_json::from_str(route).unwrap();
+            v.as_object_mut().unwrap().remove("learned_at");
+            v
+        };
         let off = serde_json::to_string(&route_of_by(&first, 2, "search the shop", root, true, &[], &history, None, false).unwrap()).unwrap();
         if let Some(every) = as_every_caller_gets(&first, 2, root, &history) {
-            assert_eq!(off, every, "with the switch off, the route is the one every caller gets");
+            assert_eq!(but_when(&off), but_when(&every), "with the switch off, the route is the one every caller gets");
         }
-        assert_ne!(off, serde_json::to_string(&by).unwrap(), "the switch is what changed the route");
+        assert_ne!(but_when(&off), but_when(&serde_json::to_string(&by).unwrap()), "the switch is what changed the route");
     }
 
     /// A page whose call the learner cannot say as a graph (a leaf of its body read from an earlier reply, which a
