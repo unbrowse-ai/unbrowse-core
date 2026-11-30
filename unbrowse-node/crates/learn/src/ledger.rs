@@ -374,7 +374,7 @@ mod tests {
     use crate::graph::{Body, Step};
 
     fn step(n: usize, method: &str, url: &str, sets_cookie: bool) -> Step {
-        Step {
+        Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange: n,
@@ -390,6 +390,7 @@ mod tests {
             foreign: false,
             held: Vec::new(),
             reads_page: false,
+            fallbacks: Vec::new(),
         }
     }
 

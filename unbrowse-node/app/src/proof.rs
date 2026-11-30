@@ -225,8 +225,10 @@ async fn read_block(url: &Url, number: serde_json::Value, full: bool, cap: usize
 
 /// Proves the node's transaction `ours`, mined in block `number` per its receipt, against what the node's RPC
 /// (`chain::url`) serves of that block (and, when the owner names one, what a second RPC says its hash is), every answer
-/// read through `fetch`'s bound. An error is an answer that contradicts itself or the second RPC: the writes stop
-/// (`rpc::halt`).
+/// read through `fetch`'s bound. An error is either an RPC that didn't answer (a timeout, a refused connection, a rate
+/// limit past its retries), which stops nothing, or an answer that contradicts itself or the second RPC, which has
+/// stopped every write (`rpc::halt`) where it was found, here or in `rpc::second_agrees_on_block` and `anchor`. A
+/// caller never halts on the error itself (UNB-171).
 pub async fn prove_on<P: Provider>(p: &P, ours: B256, number: u64, signed: Option<(u128, u128)>) -> Result<Inclusion, String> {
     let url = crate::chain::url();
     let chain = p.get_chain_id().await.map_err(|e| e.to_string())?;
@@ -363,3 +365,7 @@ mod tests {
         assert!(prove(&header, B256::repeat_byte(1), &txs, &receipts, me, None).is_err(), "a block of another hash");
     }
 }
+
+#[cfg(test)]
+#[path = "proof_cov_tests.rs"]
+mod proof_cov_tests;

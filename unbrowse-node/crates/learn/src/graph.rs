@@ -83,6 +83,45 @@ pub enum Class {
     Fresh { value: String, id: String, clock: crate::fresh::Clock },
     /// A fact about the file the caller passes as input `name` (its size, its file name), read from that file.
     File { name: String, of: crate::upload::FileFact },
+    /// A longer value the page's code wrote a session cookie into (a visitor id inside a JSON parameter): `template` is
+    /// the value with [`COOKIE_IN`] where the cookie's value stood. Every call writes the caller's own cookie `name`
+    /// there, and nothing where its jar holds none, as a page's code with no id yet does. The walker's own id never
+    /// rides in the route.
+    CookieIn { template: String, name: String },
+}
+
+/// The most a kept reply is kept for, whatever the site says.
+pub const LIFETIME_MAX: u64 = 3600;
+
+/// How long a reply stays good, as the site said when it answered: `Cache-Control`'s `max-age` (or `s-maxage`),
+/// else `Expires` against the answer's `Date`; never for a reply the site says not to keep (`no-store`, `no-cache`), nor
+/// for a failed one, and never past [`LIFETIME_MAX`]. None: the site gave the reply no lifetime.
+pub fn reply_lifetime(ex: &Exchange) -> Option<u64> {
+    if !(200..300).contains(&ex.status) {
+        return None;
+    }
+    let cache = ex.response_header("cache-control").unwrap_or_default().to_ascii_lowercase();
+    let directives: Vec<&str> = cache.split(',').map(str::trim).collect();
+    if directives.iter().any(|d| *d == "no-store" || *d == "no-cache" || d.starts_with("max-age=0")) {
+        return None;
+    }
+    let max_age = directives.iter().filter_map(|d| d.strip_prefix("s-maxage=").or_else(|| d.strip_prefix("max-age="))).filter_map(|v| v.trim_matches('"').parse::<u64>().ok()).max();
+    let secs = max_age.or_else(|| {
+        let expires = crate::fresh::http_date(ex.response_header("expires")?)?;
+        let date = crate::fresh::http_date(ex.response_header("date")?)?;
+        u64::try_from(expires - date).ok()
+    })?;
+    (secs > 0).then_some(secs.min(LIFETIME_MAX))
+}
+
+/// Where a session cookie's value stands in a [`Class::CookieIn`] template.
+pub const COOKIE_IN: &str = "{cookie}";
+
+impl Class {
+    /// A `CookieIn` template written for a call: the cookie's value where it stood, nothing where none is held.
+    pub fn cookie_in(template: &str, value: Option<&str>) -> String {
+        template.replace(COOKIE_IN, value.unwrap_or_default())
+    }
 }
 
 impl Step {
@@ -110,6 +149,51 @@ pub struct PageProducer {
     pub loc: Loc,
     /// The page's code that writes it.
     pub producer: crate::signing::Producer,
+    /// The value the first learn's request carried there: what a call recalls when the page's code makes nothing this
+    /// run, before the browser makes it (recompute, else recall, else the browser). Never a reason to skip the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recalled: Option<String>,
+    /// The page's own function that makes the value, as data (`route.value-dag`, R2.7): the module and export of the
+    /// page's own scripts and its arguments as edges to the call's own fields. The engine writes the program that calls
+    /// it (`slice::render`) and runs it on the booted page: the recompute a page whose UI never reaches the call still
+    /// has. Kept only when it ran on the walk's page; the site's answer judges each value it makes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<PageFunction>,
+}
+
+/// A function of the page's own scripts, as data: the module its bundle keys it by, the name that module exports it
+/// under, and what it is called with. No code: the engine writes the call (`slice::render`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageFunction {
+    /// The module's id as the bundle keys it (`265390`, or a quoted name).
+    pub module: String,
+    pub export: String,
+    pub args: Vec<Arg>,
+}
+
+/// One argument of a page function: an edge to a field of the call being made, or a literal the write site wrote.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum Arg {
+    Call { field: CallField },
+    Literal { value: String },
+}
+
+/// A field of the call being made, as a page function's argument reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallField {
+    /// The scheme and host (`https://app.example`).
+    Origin,
+    /// The host alone.
+    Host,
+    Path,
+    Method,
+    Url,
+    /// The query, with its `?`.
+    Search,
+    Body,
+    Headers,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -163,6 +247,27 @@ pub struct Step {
     /// site's menu, its settings). That shape still says a later page is this page, but the script is never the answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reads_page: bool,
+    /// What the walk read for a value this step takes from an earlier reply, by the place the value fills: the value
+    /// a call sends where a fresh answer does not hold the place (`Step::fallback`). A page's own load is what a
+    /// browser would have had too, so a value of that load the site leaves out of a later answer (an experiment's
+    /// code, a visitor's id, a piece of the state a page renders) is not the call failing. Only a value the walk
+    /// really read, never one made up, and only one that holds no word the page was asked: a caller's word is never
+    /// sent as the walk's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<(Loc, String)>,
+    /// Seconds the step's reply stays good for the same request, as the site said when the walk asked it (its
+    /// `Cache-Control` or `Expires`: `reply_lifetime`). A call that sends the same request within it is answered from
+    /// the reply it kept, for a step that only asks and is not the call's answer (`route.value-dag`: an earlier answer
+    /// is a node with a lifetime). None: asked on every call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<u64>,
+}
+
+impl Step {
+    /// What the walk read for the value this step sends at `loc`, where a fresh answer does not hold its place.
+    pub fn fallback(&self, loc: &Loc) -> Option<&str> {
+        self.fallbacks.iter().find(|(at, _)| at == loc).map(|(_, value)| value.as_str())
+    }
 }
 
 /// A caller's value sitting inside a longer value of a request: where, whose, and as what text.
@@ -470,6 +575,51 @@ pub struct Graph {
     /// (`body::to_graph`), for a step the body asks for as a page.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visited: Vec<usize>,
+    /// Where `scripts`, `api` and `page_html` were left when this graph was read without them (`set_apart`): the
+    /// route file they are still in. Never written: a graph that runs or is saved takes them back first (`rejoined`).
+    #[serde(skip)]
+    pub apart: Option<std::sync::Arc<std::path::PathBuf>>,
+}
+
+/// What a graph read without its page's code is given back from: the route file at the path, read whole. The node
+/// sets it once (`set_rejoin`); with none set a graph read apart stays without them.
+pub type Rejoin = fn(&std::path::Path) -> Option<Graph>;
+static REJOIN: std::sync::OnceLock<Rejoin> = std::sync::OnceLock::new();
+
+/// Sets how a graph read apart is given its page's code back (`Graph::rejoined`). The first setting holds.
+pub fn set_rejoin(f: Rejoin) {
+    let _ = REJOIN.set(f);
+}
+
+impl Graph {
+    /// Leaves out the page's code a route carries for its signing bridge (`scripts`, the answers the page read and the
+    /// page itself), noting that they are still in the route file at `at`. They are most of a route's bytes (megabytes
+    /// on a site that signs its calls), and nothing that lists, ranks or shows routes reads them: only running the
+    /// graph does. Whether anything was left out.
+    pub fn set_apart(&mut self, at: &std::path::Path) -> bool {
+        if self.scripts.is_empty() && self.api.is_empty() && self.page_html.is_none() {
+            return false;
+        }
+        self.scripts = Vec::new();
+        self.api = Vec::new();
+        self.page_html = None;
+        self.apart = Some(std::sync::Arc::new(at.to_path_buf()));
+        true
+    }
+
+    /// The page's code back on a graph read without it (`set_apart`), from its route file: what running the graph, or
+    /// keeping it again, needs. A graph read whole is left as it is. Whether the graph is whole after.
+    pub fn rejoined(&mut self) -> bool {
+        let Some(at) = self.apart.take() else { return true };
+        let Some(whole) = REJOIN.get().and_then(|f| f(&at)) else {
+            self.apart = Some(at);
+            return false;
+        };
+        self.scripts = whole.scripts;
+        self.api = whole.api;
+        self.page_html = whole.page_html;
+        true
+    }
 }
 
 /// The origin (scheme and host, and a port that isn't the scheme's) of `page`, if it is a web address.
@@ -488,6 +638,8 @@ pub enum DoorKind {
     Radware,
     DataDome,
     PerimeterX,
+    /// Vercel's Security Checkpoint: a 429 with a JS challenge that issues `_vcrcs` once a browser runs it.
+    Vercel,
     /// The site's own scripts check the caller, with a value this engine produces (`Class::Script`): no vendor's
     /// wall. A 403 from one of these is diagnosed by the replay's value provenance, not by a door's cookie.
     OwnSigning,
@@ -503,6 +655,7 @@ impl DoorKind {
             DoorKind::Radware => Some("reese84"),
             DoorKind::DataDome => Some("datadome"),
             DoorKind::PerimeterX => Some("_px3"),
+            DoorKind::Vercel => Some("_vcrcs"),
             DoorKind::OwnSigning | DoorKind::Unknown => None,
         }
     }
@@ -544,6 +697,11 @@ pub struct Door {
     pub ttl: Option<u64>,
     /// What earns a fresh one.
     pub earn: Earn,
+    /// Where the wall stood in the walk: the address whose answer was the door. The route never asks it over its own
+    /// wire (a door is passed by a page's code, not by a request), and it is kept as the step the node's engine runs
+    /// again when the pass must be earned again: the page at this address, let run, earns it as the walk's did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
 }
 
 fn refused() -> Vec<u16> {
@@ -558,10 +716,15 @@ impl Door {
         let gated = trace.exchanges.iter().find(|e| {
             let refused = e.is_refused() && e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site));
             let challenge = crate::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url);
-            (refused || challenge) && Door::kind_of(e).is_some()
+            (refused || challenge) && e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site))
         })?;
-        let kind = Door::kind_of(gated).or_else(|| trace.exchanges.iter().find_map(Door::kind_of))?;
-        Some(Door::classified(trace, kind))
+        // A check carries a vendor's mark or it doesn't. One that serves itself — a page that only runs its own code to
+        // let a caller in — has none, and is still a door: `Unknown`, earned by that code (`Earn::Recompute`, as the
+        // kind is not device-bound). A bare refusal carries no page to run, and stays the site's own answer.
+        let kind = Door::kind_of(gated)
+            .or_else(|| trace.exchanges.iter().find_map(Door::kind_of))
+            .or(if gated.is_refused() { None } else { Some(DoorKind::Unknown) })?;
+        Some(Door { at: Some(gated.url.to_string()), ..Door::classified(trace, kind) })
     }
 
     /// The wall one answer a call just got belongs to: the same classification, over the response alone. None when
@@ -591,7 +754,7 @@ impl Door {
             k if k.device_bound() => Earn::BrowserOrOwner,
             _ => Earn::Recompute,
         };
-        Door { kind, statuses: refused(), credential, ttl, earn }
+        Door { kind, statuses: refused(), credential, ttl, earn, at: None }
     }
 
     /// The door in a sentence, for a person or an agent reading why a call or a walk stopped: what the wall is, the
@@ -628,7 +791,7 @@ impl Door {
     }
 
     fn names_a_wall_cookie(name: &str) -> bool {
-        matches!(name, "cf_clearance" | "_abck" | "bm_sz" | "reese84" | "datadome" | "_px3" | "_px2")
+        matches!(name, "cf_clearance" | "_abck" | "bm_sz" | "reese84" | "datadome" | "_px3" | "_px2" | "_vcrcs")
     }
 
     /// The class of wall `ex` shows: its headers, its cookies, or the page it served. None when nothing marks a vendor.
@@ -653,6 +816,8 @@ impl Door {
             DoorKind::DataDome
         } else if named("_px3") || named("_px2") || says("px-captcha") {
             DoorKind::PerimeterX
+        } else if named("_vcrcs") || says("vercel security checkpoint") {
+            DoorKind::Vercel
         } else {
             return None;
         })
@@ -850,7 +1015,9 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
                     let bound = |loc: &Loc| fields.iter().any(|f| f.loc == *loc && matches!(f.class, Class::Input { .. }));
                     slots(ex).iter().filter(|s| !bound(&s.loc)).flat_map(|s| held_in(s, &a.inputs)).collect()
                 },
+                lifetime: reply_lifetime(ex),
                 fields,
+                fallbacks: Vec::new(),
             }
         })
         .collect();
@@ -981,12 +1148,18 @@ fn is_document(e: &Exchange) -> bool {
 }
 
 /// The pages the goal reads a value from: an identifier it sends that no API response before it carries, only a
-/// page's data on the goal's own site (an item's internal id, embedded in the item's page). Such a page is the
-/// route's to fetch; every other page stays the browser's.
+/// page's data on the goal's own site (an item's internal id, embedded in the item's page), or one a page's redirect
+/// hands over in the address it sends the browser to (a sign-in service's one-time flow id). The goal's own site, not
+/// its host: a sign-in's page on `auth.` hands over what the call to `services.` sends. Such a page is the route's to
+/// fetch; every other page stays the browser's.
 fn pages_read(t: &Trace, goal: usize) -> BTreeSet<usize> {
     let target = &t.exchanges[goal];
     let host = target.url.host_str();
-    let pages: Vec<usize> = (0..goal).filter(|&i| is_document(&t.exchanges[i]) && t.exchanges[i].url.host_str() == host).collect();
+    let on_site = |e: &Exchange| match (e.url.host_str(), host) {
+        (Some(h), Some(g)) => crate::identity::same_site(h, g),
+        _ => false,
+    };
+    let pages: Vec<usize> = (0..goal).filter(|&i| is_document(&t.exchanges[i]) && on_site(&t.exchanges[i])).collect();
     if pages.is_empty() {
         return BTreeSet::new();
     }
@@ -1003,7 +1176,7 @@ fn pages_read(t: &Trace, goal: usize) -> BTreeSet<usize> {
         .filter(|s| find_origin_on(&apis, apis.exchanges.len(), &s.value, host).is_none())
         .filter_map(|s| {
             each.iter()
-                .find(|(_, one)| find_origin_on(one, 1, &s.value, host).is_some_and(|o| matches!(o.at, At::Json { .. } | At::Text { .. })))
+                .find(|(_, one)| find_origin_on(one, 1, &s.value, host).is_some_and(|o| matches!(o.at, At::Json { .. } | At::Text { .. } | At::HeaderQuery { .. })))
                 .map(|(i, _)| *i)
         })
         .collect()
@@ -1528,21 +1701,145 @@ const MIN_ISSUED: usize = 16;
 /// was made for the visit, not kept from before it, and sent again later it is refused. It is the page's to make, so
 /// the step needs the page, and the jar never holds it.
 fn issued_this_visit(trace: &Trace, value: &str) -> bool {
-    value.chars().count() >= MIN_ISSUED && trace.exchanges.iter().any(|e| e.response_body.as_deref().is_some_and(|b| b.contains(value)))
+    value.chars().count() >= MIN_ISSUED && trace.exchanges.iter().any(|e| {
+        e.response_body.as_deref().is_some_and(|b| b.contains(value)) && !immutable_public_script(e)
+    })
 }
 
-/// Whether the walk kept the header `name` at `value` across its requests: it sent the header once, or some request
-/// repeated a value (session state: a token the session keeps, rotated now and then). One different on every request
-/// is the page's to compute, per call (a signature), and stays for a producer or a recipe to be fitted to.
+fn immutable_public_script(e: &Exchange) -> bool {
+    let script = match e.resource_type.as_deref() {
+        Some("Script") => true,
+        None | Some("Other") => {
+            let mime = e.response_mime.split(';').next().unwrap_or_default().trim();
+            ["application/javascript", "text/javascript", "application/ecmascript", "text/ecmascript"]
+                .iter().any(|kind| mime.eq_ignore_ascii_case(kind))
+        }
+        Some(_) => false,
+    };
+    if !script || !(200..300).contains(&e.status) ||
+        e.request_header("authorization").is_some() || e.request_header("cookie").is_some() ||
+        e.response_header("set-cookie").is_some() {
+        return false;
+    }
+    let cache = e.response_header("cache-control").unwrap_or_default().to_ascii_lowercase();
+    let directives = || cache.split(',').map(|part| part.trim().split('=').next().unwrap_or_default());
+    let vary = e.response_header("vary").unwrap_or_default().to_ascii_lowercase();
+    directives().any(|part| part == "immutable")
+        && !directives().any(|part| matches!(part, "private" | "no-store" | "no-cache"))
+        && vary.split(',').map(str::trim).all(|part| matches!(part, "" | "accept-encoding" | "origin"))
+}
+
+/// Whether the walk kept the header `name` at `value` across its requests: it sent the header once, or some value went
+/// out on two different calls (session state: a token the session keeps, rotated now and then). One different on every
+/// call is the page's to compute, per call (a signature), and stays for a producer or a recipe to be fitted to.
+///
+/// A sending is a call (method, URL, request body) and the value it carried: the same call seen twice with the same
+/// value is one sending. A page whose requests a service worker relays shows each one twice, the page's request and
+/// then the worker's, to the same address with the same body and headers; counted twice, every value the page signed
+/// anew would look repeated, and a per-call signature would be kept as the session's and sent stale on every later call.
 fn held_across(trace: &Trace, name: &str, value: &str) -> bool {
-    let (mut sent, mut values) = (0usize, std::collections::HashSet::new());
-    for s in trace.exchanges.iter().flat_map(slots) {
-        if matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name)) {
-            sent += 1;
-            values.insert(s.value);
+    let (sent, calls_of) = sendings(trace, name);
+    (sent == 1 || calls_of.values().any(|&n| n > 1)) && calls_of.contains_key(value)
+}
+
+/// The walk's sendings of the header `name`: how many there were, and on how many calls each value went out. A sending
+/// is a call (method, URL, request body) and the value it carried, so the same call seen twice with the same value (a
+/// service worker's relay of the page's own request) is one. The one reader for "was this value kept, or made anew"
+/// ([`held_across`], [`made_per_call`]).
+fn sendings(trace: &Trace, name: &str) -> (usize, HashMap<String, usize>) {
+    let mut seen: std::collections::HashSet<(&str, &str, Option<&str>, String)> = std::collections::HashSet::new();
+    for e in &trace.exchanges {
+        for s in slots(e) {
+            if matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name)) {
+                seen.insert((e.method.as_str(), e.url.as_str(), e.request_body.as_deref(), s.value));
+            }
         }
     }
-    (sent == 1 || values.len() < sent) && values.contains(value)
+    let mut calls_of: HashMap<String, usize> = HashMap::new();
+    for (_, _, _, v) in &seen {
+        *calls_of.entry(v.clone()).or_default() += 1;
+    }
+    (seen.len(), calls_of)
+}
+
+/// Whether the walk shows the page writing the header `name` anew on each call: sent on two calls at least, and no
+/// value went out on two different calls. Such a value is computed per call; a route that keeps one and sends it again
+/// sends a value the page would never have sent, and the site may refuse it.
+///
+/// A request's content type is never one: it says how that request's body is written (the classifier keeps each
+/// request's own), so two calls that send two kinds of body show two values without either being made per call.
+pub fn made_per_call(trace: &Trace, name: &str) -> bool {
+    if name.eq_ignore_ascii_case("content-type") {
+        return false;
+    }
+    let (sent, calls_of) = sendings(trace, name);
+    sent >= 2 && calls_of.values().all(|&n| n == 1)
+}
+
+/// The values a route sends that nothing on it makes again from inputs (`route.value-dag`): a value only the page's
+/// own code makes, with no function of the page's to call for it (a page producer without `call`, a `Computed` or
+/// `Script` field), and a header made anew on every call that is only ever recalled (`Unconfirmed`, with nothing that
+/// recomputes it). Each is `(step, place, why)`, the place as the x-ray writes one (`header:x-sig`).
+pub fn opaque_leaves(graph: &Graph, trace: &Trace) -> Vec<(usize, String, &'static str)> {
+    // One reader of where a value comes from: the way the route's body makes it (`body::sources`).
+    crate::body::opaque_leaves(graph, trace)
+}
+
+/// The headers a route keeps as one value although the walk shows the page writing them anew on every call: a field of
+/// one that is a constant or the session's, on a step a plain call makes (one the browser makes, the page writes
+/// itself). Each is `(step, header, class)`. Empty is the contract: whatever the walk shows made per call reaches the
+/// route recomputed (an input, a value from an earlier answer, the page's own producer, a recipe, a program, a fresh
+/// clock id), else recalled from the first learn (the walk's value, `Unconfirmed`, whose refusal the replay hands to
+/// the browser), never kept as the session's or as a constant.
+pub fn kept_though_made_per_call(graph: &Graph, trace: &Trace) -> Vec<(usize, String, &'static str)> {
+    let mut out = Vec::new();
+    for (i, step) in graph.steps.iter().enumerate() {
+        if step.needs_browser {
+            continue;
+        }
+        for f in &step.fields {
+            let Loc::Header(name) = &f.loc else { continue };
+            let class = match f.class {
+                Class::Constant { .. } => "a constant",
+                Class::Minted { .. } => "the session's",
+                _ => continue,
+            };
+            if made_per_call(trace, name) {
+                out.push((i, name.to_ascii_lowercase(), class));
+            }
+        }
+    }
+    out
+}
+
+/// A header the walk shows made anew on each call is never the route's to keep: wherever a field of one reads as the
+/// session's, a constant, or the walk's value sent again, it goes back to being a value seen with no source
+/// (`Unconfirmed`), which is what the signer looks for a producer, a recipe or a program for. Returns the headers it
+/// put back. Run before the signer: what it puts back is recomputed per call, never recalled.
+pub fn keep_per_call_values_for_a_producer(graph: &mut Graph, trace: &Trace) -> Vec<String> {
+    let mut put_back: Vec<String> = Vec::new();
+    for step in &mut graph.steps {
+        // The value put back is the one this step's own request carried, never another call's of the same name.
+        let own = trace.exchanges.get(step.exchange).map(slots).unwrap_or_default();
+        for f in &mut step.fields {
+            let Loc::Header(name) = &f.loc else { continue };
+            if !matches!(f.class, Class::Minted { .. } | Class::Constant { .. }) || !made_per_call(trace, name) {
+                continue;
+            }
+            let walked = own.iter().find(|s| matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name))).map(|s| s.value.clone());
+            let Some(value) = walked.or_else(|| match &f.class {
+                Class::Constant { value, .. } => Some(value.clone()),
+                _ => None,
+            }) else {
+                continue;
+            };
+            f.class = Class::Unconfirmed { value };
+            if !put_back.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                put_back.push(name.to_ascii_lowercase());
+            }
+        }
+    }
+    put_back
 }
 
 /// Whether the header `name`, which the call at `i` of `trace` sends as `value`, is the session's: the jar keeps it,
@@ -1569,8 +1866,13 @@ pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)
     for step in graph.steps.iter_mut() {
         let mut made = false;
         for f in step.fields.iter_mut() {
-            if let (Loc::Header(_), Class::Unconfirmed { value }) = (&f.loc, &f.class) {
-                if issued(value) {
+            if let (Loc::Header(name), Class::Unconfirmed { value }) = (&f.loc, &f.class) {
+                // A header that only describes the body or the answer wanted (a media type, a coding, a language list)
+                // is the call's own, the same on every call: neither a value the page made (a script may spell the same
+                // type) nor one its session holds. A second walk would find it fixed; one walk is enough to say so.
+                if crate::signing::says_what_the_body_is(name, value) {
+                    f.class = Class::Constant { value: value.clone(), origin: None };
+                } else if issued(value) {
                     f.class = Class::Computed;
                     made = true;
                 }
@@ -1679,6 +1981,85 @@ mod session_header_tests {
         assert!(matches!(field(&g), Some(Class::Minted { .. })));
     }
 
+    #[test]
+    fn a_bearer_from_an_immutable_public_script_stays_in_the_session() {
+        let bearer = "Bearer sample_application_token_12345";
+        let bundle = Exchange {
+            method: "GET".into(),
+            url: "https://static.example/app.js".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("cache-control".into(), "max-age=31536000, immutable".into()), ("vary".into(), "origin, Accept-Encoding".into())],
+            response_body: Some(format!("const credential = '{bearer}';")),
+            response_mime: "application/javascript".into(),
+            resource_type: Some("Script".into()),
+            main_frame: None,
+        };
+        let call = Exchange {
+            url: "https://app.example/api/saved".parse().unwrap(),
+            request_headers: vec![("authorization".into(), bearer.into())],
+            response_headers: vec![],
+            response_body: Some(r#"{"items":[{"id":1}]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            ..bundle.clone()
+        };
+        let mut trace = Trace { exchanges: vec![bundle, call], inputs: vec![] };
+        let unconfirmed = || {
+            let mut graph = build(&[Trace { exchanges: vec![trace.exchanges[1].clone()], inputs: vec![] }], |_| true).unwrap();
+            graph.steps[0].fields.iter_mut().find(|f| f.loc == Loc::Header("authorization".into())).unwrap().class = Class::Unconfirmed { value: bearer.into() };
+            graph
+        };
+        let (mut public, mut private, mut worker, mut data) = (unconfirmed(), unconfirmed(), unconfirmed(), unconfirmed());
+        assert_eq!(session_headers(&mut public, &trace), vec![("authorization".into(), bearer.into())]);
+        assert!(!serde_json::to_string(&public).unwrap().contains(bearer));
+        trace.exchanges[0].response_headers[0].1 = "private, immutable".into();
+        assert!(session_headers(&mut private, &trace).is_empty());
+        assert!(private.steps[0].needs_browser);
+
+        trace.exchanges[0].response_headers[0].1 = "max-age=31536000, immutable".into();
+        trace.exchanges[0].resource_type = Some("Other".into());
+        assert_eq!(session_headers(&mut worker, &trace), vec![("authorization".into(), bearer.into())]);
+        assert!(!worker.steps[0].needs_browser);
+        trace.exchanges[0].response_mime = "application/json".into();
+        assert!(session_headers(&mut data, &trace).is_empty());
+        assert!(data.steps[0].needs_browser);
+    }
+
+    /// A header that only says what the body is, spelled also in a script the page loaded, was not issued for the visit
+    /// and is not the session's: a media type is the same for every call, sent as the call sent it, and the step stays a
+    /// plain one.
+    #[test]
+    fn a_media_type_a_script_also_spells_was_not_issued_for_the_visit() {
+        let mime = "application/x-www-form-urlencoded";
+        let bundle = Exchange {
+            method: "GET".into(),
+            url: "https://cdn.example/app.js".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(format!(r#"function send(x){{x.setRequestHeader("content-type","{mime}")}}"#)),
+            response_mime: "application/javascript".into(),
+            resource_type: Some("Script".into()),
+            main_frame: None,
+        };
+        let call = Exchange { url: "https://api.example/h5/find/1.0/?q=lamps".parse().unwrap(), request_headers: vec![("content-type".into(), mime.into())], response_body: Some(r#"{"ret":["SUCCESS"]}"#.into()), response_mime: "application/json".into(), resource_type: Some("XHR".into()), ..bundle.clone() };
+        let trace = Trace { exchanges: vec![bundle, call], inputs: vec![] };
+        let mut g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/h5/find/1.0/").expect("a graph");
+        for f in g.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+            if matches!(&f.loc, Loc::Header(h) if h == "content-type") {
+                f.class = Class::Unconfirmed { value: mime.into() };
+            }
+        }
+        session_headers(&mut g, &trace);
+        let step = g.steps.last().unwrap();
+        let class = step.fields.iter().find(|f| matches!(&f.loc, Loc::Header(h) if h == "content-type")).map(|f| f.class.clone());
+        assert_eq!(class, Some(Class::Constant { value: mime.into(), origin: None }), "the call's own, as sent");
+        assert!(!step.needs_browser, "a plain call");
+    }
+
     /// A value the page kept in its storage under the same name a request sends is the session's too: the page read
     /// that storage, and the jar carries what it read. A name the page did not keep is still the page's.
     #[test]
@@ -1758,6 +2139,235 @@ mod session_header_tests {
         assert!(!text.contains("tok_dummy_123456"), "{text}");
         assert!(g.steps[0].fields.iter().any(|f| f.loc == Loc::Header("authorization".into()) && f.class == Class::Minted { name: "authorization".into() }));
         assert!(g.provisional, "what the value is, a second sighting still settles");
+    }
+
+    /// A page whose requests a service worker relays is seen sending each one twice: the page's own request, then
+    /// the worker's, to the same address with the same headers, moments later and from another target. That is one
+    /// sending of each value, not a value kept across requests. A header the page signs anew on every call (a
+    /// transaction id) stays the page's to compute, for a producer or a recipe, while a bearer the session keeps on
+    /// every call is still the session's. (The walk that exposed it: a timeline site's search, where 11 relayed calls
+    /// made 51 per-call values look held, so the route sent one stale id and the site refused it about half the time.)
+    #[test]
+    fn a_request_a_worker_relays_is_one_sending_not_a_value_kept() {
+        let bearer = "Bearer app_token_0123456789abcdef";
+        let call = |path: &str, sig: &str, by: &str| Exchange {
+            method: "GET".into(),
+            url: format!("https://app.example{path}").parse().unwrap(),
+            request_headers: vec![("authorization".into(), bearer.into()), ("x-request-sig".into(), sig.into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"data":{"items":[{"id":1}]}}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some(by.into()),
+            main_frame: None,
+        };
+        // Each call the page makes, and the worker's copy of the first two: the same address and the same values.
+        let sigs = ["k3Jq9vXtR5nB8yLpZ1dQ4sU6wJ0hC3eKmA2", "Tb7Hn1Lw4Qe8Rz0Yc6Vx2Ps5Mk9Df3Gj7Ua1", "Wq5Er8Ty2Ui6Op0As4Df7Gh1Jk3Lz9Xc5Vb2"];
+        let trace = Trace {
+            exchanges: vec![
+                call("/api/search?q=kettle", sigs[0], "XHR"),
+                call("/api/search?q=kettle", sigs[0], "Fetch"),
+                call("/api/sidebar", sigs[1], "XHR"),
+                call("/api/sidebar", sigs[1], "Fetch"),
+                call("/api/badges", sigs[2], "XHR"),
+            ],
+            inputs: vec![],
+        };
+        let mut g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/api/search").expect("a graph");
+        for f in g.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+            match &f.loc {
+                Loc::Header(h) if h == "x-request-sig" => f.class = Class::Unconfirmed { value: sigs[0].into() },
+                Loc::Header(h) if h == "authorization" => f.class = Class::Unconfirmed { value: bearer.into() },
+                _ => {}
+            }
+        }
+        let moved = session_headers(&mut g, &trace);
+        let class = |name: &str| g.steps.last().unwrap().fields.iter().find(|f| matches!(&f.loc, Loc::Header(h) if h == name)).map(|f| f.class.clone());
+        assert!(matches!(class("x-request-sig"), Some(Class::Unconfirmed { .. })), "a value new on every call is the page's, relayed or not: {:?}", class("x-request-sig"));
+        assert!(!moved.iter().any(|(k, _)| k == "x-request-sig"), "the jar never keeps it: {moved:?}");
+        assert!(matches!(class("authorization"), Some(Class::Minted { ref name }) if name == "authorization"), "the bearer every call sends is the session's: {:?}", class("authorization"));
+    }
+
+    /// Contract: a value the walk shows the page writing anew on every call is never the route's to keep. Whatever an
+    /// earlier pass read it as (the session's, a constant), it goes back to a value with no source, for the signer to
+    /// find what makes it; a value the page kept across calls (a bearer) stays the session's, and a header sent only
+    /// once says nothing about how it is made and is left as it was. (A kept per-call id is sent stale on every later
+    /// call: a timeline site refused its search about half the time for it, 27 November 2026.)
+    #[test]
+    fn a_value_made_anew_on_every_call_is_never_kept_whatever_it_was_read_as() {
+        let call = |path: &str, sig: &str, once: Option<&str>| Exchange {
+            method: "GET".into(),
+            url: format!("https://app.example{path}").parse().unwrap(),
+            request_headers: [("authorization", "Bearer app_token_0123456789abcdef"), ("x-request-sig", sig)]
+                .into_iter()
+                .chain(once.map(|v| ("x-once", v)))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"data":{"items":[{"id":1}]}}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let trace = Trace {
+            exchanges: vec![call("/api/badges", "Sig-one-aaaaaaaaaaaa", None), call("/api/sidebar", "Sig-two-bbbbbbbbbbbb", None), call("/api/search?q=kettle", "Sig-three-cccccccccc", Some("only-sent-here"))],
+            inputs: vec![],
+        };
+        for read_as in [Class::Minted { name: "x-request-sig".into() }, Class::Constant { value: "Sig-three-cccccccccc".into(), origin: None }] {
+            let mut g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/api/search").expect("a graph");
+            for f in g.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+                match &f.loc {
+                    Loc::Header(h) if h == "x-request-sig" => f.class = read_as.clone(),
+                    Loc::Header(h) if h == "authorization" => f.class = Class::Minted { name: "authorization".into() },
+                    Loc::Header(h) if h == "x-once" => f.class = Class::Constant { value: "only-sent-here".into(), origin: None },
+                    _ => {}
+                }
+            }
+            let put_back = keep_per_call_values_for_a_producer(&mut g, &trace);
+            let class = |name: &str| g.steps.last().unwrap().fields.iter().find(|f| matches!(&f.loc, Loc::Header(h) if h == name)).map(|f| f.class.clone());
+            assert!(matches!(class("x-request-sig"), Some(Class::Unconfirmed { .. })), "read as {read_as:?}, a per-call value is kept: {:?}", class("x-request-sig"));
+            assert_eq!(put_back, vec!["x-request-sig".to_string()]);
+            assert!(matches!(class("authorization"), Some(Class::Minted { .. })), "the bearer every call sends stays the session's: {:?}", class("authorization"));
+            assert!(matches!(class("x-once"), Some(Class::Constant { .. })), "one sending says nothing about how it is made: {:?}", class("x-once"));
+        }
+    }
+
+    /// A header put back for a producer keeps the value its own step's request carried, never another step's: a walk
+    /// whose JSON save and form search each send their own content type and their own per-call id has each step keep
+    /// its own. A request's content type says how its body is written: it is never a value the page makes per call,
+    /// whatever the other calls sent.
+    #[test]
+    fn a_value_put_back_for_a_producer_is_its_own_steps_value() {
+        let call = |path: &str, kind: &str, sig: &str| Exchange {
+            method: "POST".into(),
+            url: format!("https://app.example{path}").parse().unwrap(),
+            request_headers: vec![("content-type".into(), kind.into()), ("x-request-sig".into(), sig.into())],
+            request_body: Some("a=1".into()),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"data":{"items":[{"id":1}]}}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let trace = Trace {
+            exchanges: vec![call("/api/save", "application/json", "Sig-save-aaaaaaaaaaaa"), call("/api/search", "application/x-www-form-urlencoded", "Sig-search-bbbbbbbbbb")],
+            inputs: vec![],
+        };
+        let step = |exchange: usize, path: &str, kind: &str| -> serde_json::Value {
+            serde_json::json!({ "exchange": exchange, "method": "POST", "status": 200, "url": format!("https://app.example{path}"), "needs_browser": false, "fields": [
+                { "loc": { "in": "header", "key": "content-type" }, "class": "constant", "value": kind, "origin": null },
+                { "loc": { "in": "header", "key": "x-request-sig" }, "class": "minted", "name": "x-request-sig" }
+            ]})
+        };
+        let mut g: Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [step(0, "/api/save", "application/json"), step(1, "/api/search", "application/x-www-form-urlencoded")] })).unwrap();
+        let put_back = keep_per_call_values_for_a_producer(&mut g, &trace);
+        let class = |n: usize, name: &str| g.steps[n].fields.iter().find(|f| matches!(&f.loc, Loc::Header(h) if h == name)).map(|f| f.class.clone());
+        assert!(!made_per_call(&trace, "content-type"), "a content type is how the body is written, not a value made per call");
+        assert_eq!(class(0, "content-type"), Some(Class::Constant { value: "application/json".into(), origin: None }), "the JSON save keeps its own content type");
+        assert_eq!(class(1, "content-type"), Some(Class::Constant { value: "application/x-www-form-urlencoded".into(), origin: None }));
+        assert_eq!(class(0, "x-request-sig"), Some(Class::Unconfirmed { value: "Sig-save-aaaaaaaaaaaa".into() }), "the save's own id, not the search's");
+        assert_eq!(class(1, "x-request-sig"), Some(Class::Unconfirmed { value: "Sig-search-bbbbbbbbbb".into() }));
+        assert_eq!(put_back, vec!["x-request-sig".to_string()]);
+    }
+
+    /// An opaque leaf is a value a route sends that nothing on it makes again from inputs: a value only the page's own
+    /// code makes, with no function of the page's to call for it, or a value made anew on every call that is only ever
+    /// recalled. A page producer with its function, an input, a constant and the session's are sourced. Each is named
+    /// by its step and place, for the x-ray's `opaque-leaf` and the corpus's count.
+    #[test]
+    fn an_opaque_leaf_is_a_value_nothing_on_the_route_makes_again() {
+        let call = |sig: &str| Exchange {
+            method: "GET".into(), url: "https://app.example/api/search".parse().unwrap(),
+            request_headers: vec![("x-request-sig".into(), sig.into()), ("x-kept".into(), "same".into())], request_body: None, status: 200,
+            response_headers: vec![], response_body: Some(r#"{"items":[1]}"#.into()), response_mime: "application/json".into(), resource_type: Some("XHR".into()), main_frame: None,
+        };
+        let trace = Trace { exchanges: vec![call("s-one-aaaaaaaa"), call("s-two-bbbbbbbb")], inputs: vec![] };
+        let mut g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/api/search").expect("a graph");
+        let producer = crate::signing::Producer { script: "https://app.example/app.js".into(), at: 1, frame: false };
+        {
+            let step = g.steps.last_mut().unwrap();
+            for f in &mut step.fields {
+                match &f.loc {
+                    Loc::Header(h) if h == "x-request-sig" => f.class = Class::Unconfirmed { value: "s-two-bbbbbbbb".into() },
+                    Loc::Header(h) if h == "x-kept" => f.class = Class::Minted { name: "x-kept".into() },
+                    _ => {}
+                }
+            }
+            step.page_producers.push(PageProducer { loc: Loc::Header("x-page-made".into()), producer: producer.clone(), recalled: None, function: None });
+            step.page_producers.push(PageProducer { loc: Loc::Header("x-page-fn".into()), producer, recalled: None, function: Some(PageFunction { module: "1".into(), export: "a".into(), args: vec![Arg::Call { field: CallField::Path }] }) });
+        }
+        let leaves = opaque_leaves(&g, &trace);
+        let places: Vec<&str> = leaves.iter().map(|(_, p, _)| p.as_str()).collect();
+        assert!(places.contains(&"header:x-request-sig"), "a per-call value only ever recalled: {leaves:?}");
+        assert!(places.contains(&"header:x-page-made"), "the page's code alone makes it: {leaves:?}");
+        assert!(!places.contains(&"header:x-page-fn"), "the page's function makes it again: {leaves:?}");
+        assert!(!places.contains(&"header:x-kept"), "the session's value is sourced: {leaves:?}");
+    }
+
+    /// Contract, over generated walks: for any number of calls, any of them relayed by a worker (sent twice the same),
+    /// and any earlier reading of the header, a header whose value differs on every call the walk made is never left
+    /// as the session's or a constant after the route's passes (`session_headers`, then the per-call guard), and a
+    /// value sent the same on every call is never taken from the session. Five hundred walks from a fixed seed.
+    #[test]
+    fn no_generated_walk_leaves_a_per_call_value_kept() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let token = |n: u64| format!("t{n:016x}{:08x}", n.rotate_left(17) as u32);
+        for walk in 0..500u64 {
+            let calls = 2 + (next() % 7) as usize;
+            let kept = token(next());
+            let mut exchanges = Vec::new();
+            for i in 0..calls {
+                let ex = Exchange {
+                    method: "GET".into(),
+                    url: format!("https://app.example/api/{}?i={i}", if i + 1 == calls { "search" } else { "other" }).parse().unwrap(),
+                    request_headers: vec![("x-per-call".into(), token(next())), ("x-kept".into(), kept.clone())],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"{"data":{"items":[{"id":1}]}}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()),
+                    main_frame: None,
+                };
+                // A worker's relay of the page's own request: the same call, the same values.
+                if next() % 3 == 0 {
+                    exchanges.push(Exchange { resource_type: Some("Fetch".into()), ..ex.clone() });
+                }
+                exchanges.push(ex);
+            }
+            let trace = Trace { exchanges, inputs: vec![] };
+            let mut g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/api/search").expect("a graph");
+            let pick = next() % 3;
+            for f in g.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+                if let Loc::Header(h) = &f.loc {
+                    let value = trace.exchanges.last().and_then(|e| e.request_headers.iter().find(|(k, _)| k == h)).map(|(_, v)| v.clone()).unwrap_or_default();
+                    f.class = match pick {
+                        0 => Class::Unconfirmed { value },
+                        1 => Class::Minted { name: h.clone() },
+                        _ => Class::Constant { value, origin: None },
+                    };
+                }
+            }
+            let _ = session_headers(&mut g, &trace);
+            let _ = keep_per_call_values_for_a_producer(&mut g, &trace);
+            let class = |name: &str| g.steps.last().unwrap().fields.iter().find(|f| matches!(&f.loc, Loc::Header(h) if h == name)).map(|f| f.class.clone());
+            assert!(
+                !matches!(class("x-per-call"), Some(Class::Minted { .. } | Class::Constant { .. })),
+                "walk {walk} ({calls} calls, read as {pick}): a per-call value was kept: {:?}",
+                class("x-per-call")
+            );
+            assert!(made_per_call(&trace, "x-per-call") && !made_per_call(&trace, "x-kept"), "walk {walk}: the reader itself");
+        }
     }
 }
 
@@ -1875,6 +2485,11 @@ fn url_template(ex: &Exchange, fields: &[Field]) -> String {
                 )
         })
     };
+    // An address with no host and no path of pieces (`data:…`, which holds its own answer) is one opaque text: it has
+    // no place a caller fills, and rebuilt from a host and pieces it would be `data://`, its answer gone.
+    if ex.url.cannot_be_a_base() {
+        return ex.url.as_str().to_string();
+    }
     let mut url = format!("{}://{}", ex.url.scheme(), ex.url.host_str().unwrap_or_default());
     if let Some(port) = ex.url.port() {
         url.push_str(&format!(":{port}"));
@@ -2019,15 +2634,31 @@ impl Graph {
     /// A later step the page signs takes its whole request from the page, so it needs nothing from an earlier answer
     /// except a value in its address — that is how its call is found among the page's. When every later step that reads
     /// from `n` is one the page signs that way, `n`'s answer is not needed at all.
+    ///
+    /// A value the graph keeps what the walk read for (`Step::fallback`) is sent as the walk read it when a fresh
+    /// answer leaves it out, so a later step that holds one does not need `n`'s answer for it: the walk already said
+    /// what to send.
+    ///
+    /// A step the page signs takes its whole request from the page only where the page makes it. Where the page's code
+    /// makes no call and the step is a plain read (a GET or a HEAD, nothing written), the replay sends it as the route
+    /// builds it, and then every value the route puts in it — its query and its headers as much as its address — is one
+    /// the route has to source: a step the page makes whole is the one that takes nothing but an address value.
     pub fn feeds_later(&self, n: usize) -> bool {
         let Some(ex) = self.steps.get(n).map(|s| s.exchange) else { return false };
+        // A value read from an earlier answer (`Class::Derived`) is one the route must source wherever it sits — a
+        // header or a query as much as a path — unless the page makes the whole request (a page-signed step that is
+        // not a plain read) or the walk kept what to send (`Step::fallback`).
         let signed_by_page = |s: &Step| {
             self.page.is_some() && s.is_page_signed()
         };
+        let sent_as_built = |s: &Step| {
+            let method = s.method.to_ascii_uppercase();
+            (method == "GET" || method == "HEAD") && !crate::ledger::writes(s)
+        };
         self.steps.iter().skip(n + 1).any(|s| {
-            let reads = |f: &Field| matches!(&f.class, Class::Derived { origin } if origin.exchange == ex);
+            let reads = |f: &Field| matches!(&f.class, Class::Derived { origin } if origin.exchange == ex) && s.fallback(&f.loc).is_none();
             let reads_address = |f: &Field| reads(f) && matches!(f.loc, Loc::Path(_));
-            if signed_by_page(s) {
+            if signed_by_page(s) && !sent_as_built(s) {
                 s.fields.iter().any(reads_address)
             } else {
                 s.fields.iter().any(reads)
@@ -2056,6 +2687,7 @@ impl Graph {
                         let at = match &origin.at {
                             At::Json { pointer } => format!("JSON {pointer}"),
                             At::Header { name } => format!("header {name}"),
+                            At::HeaderQuery { name, key } => format!("{key} of the address header {name} hands over"),
                             At::SetCookie { name } => format!("Set-Cookie {name}"),
                             At::Text { before, .. } => format!("text after `{}`", before.trim()),
                         };
@@ -2065,6 +2697,7 @@ impl Graph {
                     Class::Computed => "computed by the page".into(),
                     Class::Script { producer } => format!("made by the page's code ({} @ {})", producer.script, producer.at),
                     Class::Recipe { recipe } => format!("made by a recipe ({:?} over {} parts, {})", recipe.algo, recipe.parts.len(), recipe.separator),
+                    Class::CookieIn { name, .. } => format!("the caller's cookie `{name}` written into the page's value"),
                     Class::Generated { evidence, .. } => format!("made by a generated program ({} sightings, proposed by {})", evidence.sightings, evidence.proposed_by),
                     Class::Minted { name } => format!("browser-minted `{name}` (from the node's session)"),
                     Class::Unconfirmed { value } => format!("provisional constant {value}: needs a second sighting"),
@@ -2087,6 +2720,61 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long a reply stays good is what the site said when it answered: `max-age` (or `s-maxage`), else `Expires`
+    /// against its `Date`; nothing for a reply it says not to keep, a failed one, or one with no word on it; never more
+    /// than an hour (`route.value-dag`: a node's lifetime measured from the walk).
+    #[test]
+    fn a_replys_lifetime_is_what_the_site_said_when_it_answered() {
+        let reply = |status: u16, headers: &[(&str, &str)]| Exchange {
+            method: "GET".into(), url: "https://shop.example/api/config".parse().unwrap(), request_headers: vec![], request_body: None, status,
+            response_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), response_body: Some("{}".into()),
+            response_mime: "application/json".into(), resource_type: Some("Fetch".into()), main_frame: None,
+        };
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "public, max-age=600")])), Some(600));
+        assert_eq!(reply_lifetime(&reply(200, &[("Cache-Control", "max-age=60, s-maxage=300")])), Some(300));
+        assert_eq!(reply_lifetime(&reply(200, &[("date", "Sat, 28 Nov 2026 02:00:00 GMT"), ("expires", "Sat, 28 Nov 2026 02:02:00 GMT")])), Some(120));
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "max-age=86400")])), Some(LIFETIME_MAX), "never more than an hour");
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "no-store, max-age=600")])), None);
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "private, no-cache")])), None);
+        assert_eq!(reply_lifetime(&reply(200, &[("cache-control", "max-age=0")])), None);
+        assert_eq!(reply_lifetime(&reply(500, &[("cache-control", "max-age=600")])), None, "a failed reply is kept for nothing");
+        assert_eq!(reply_lifetime(&reply(200, &[])), None, "a reply the site said nothing of is asked every call");
+    }
+
+    /// The door is kept as a step of the route: the address the wall stood at in the walk, which need not be the
+    /// page the walk began on. It is what the node's engine runs again to earn the pass; the route's own wire never
+    /// asks it, so it is no step of the chain.
+    #[test]
+    fn a_door_is_a_step_the_route_can_run_again() {
+        let answer = |url: &str, status: u16, headers: Vec<(&str, &str)>| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers: headers.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            response_body: Some("<html></html>".into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let walk = Trace {
+            exchanges: vec![
+                answer("https://shop.example/", 200, vec![]),
+                answer("https://shop.example/gate?to=%2Fsearch", 403, vec![("set-cookie", "_abck=abc; Path=/; Max-Age=3600")]),
+                answer("https://shop.example/search?q=lamp", 200, vec![]),
+            ],
+            inputs: vec![],
+        };
+        let door = Door::met(&walk, "shop.example").expect("a wall");
+        assert_eq!(door.at.as_deref(), Some("https://shop.example/gate?to=%2Fsearch"), "the address the wall stood at, not the walk's first page");
+        // It survives being written and read back, and a door kept before this was recorded reads with none.
+        let kept: Door = serde_json::from_value(serde_json::to_value(&door).unwrap()).unwrap();
+        assert_eq!(kept.at, door.at);
+        let old: Door = serde_json::from_value(serde_json::json!({"kind": "akamai", "earn": "browser_or_owner"})).unwrap();
+        assert_eq!(old.at, None);
+    }
 
     /// A wall is read from what it answered with, never from its host: the vendor's cookie, header or page names the
     /// class; the credential it issued is kept with the life its line gave; and a device-bound one is a browser's to
@@ -2123,6 +2811,8 @@ mod tests {
         let door = Door::met(&cloudflare, "shop.example").expect("a wall");
         assert_eq!(door.kind, DoorKind::Cloudflare);
 
+        assert_eq!(door.at.as_deref(), Some("https://shop.example/search?q=lamp"), "where the wall stood");
+
         // A refusal with no vendor's mark is the site's own rule: no door is claimed, and the values are what the
         // replay has to diagnose.
         let own = Trace { exchanges: vec![answer(403, vec![], "{\"error\":\"forbidden\"}")], inputs: vec![] };
@@ -2132,6 +2822,29 @@ mod tests {
         let answered = Door::answered(&answer(403, vec![("set-cookie", "reese84=t; Max-Age=60")], "")).expect("a wall");
         assert_eq!(answered.kind, DoorKind::Radware);
         assert_eq!(answered.ttl, Some(60));
+    }
+
+    /// Vercel's Security Checkpoint is a door: a 429 whose page says "Vercel Security Checkpoint" and whose line issues
+    /// `_vcrcs`, a device-bound credential a browser earns by running the challenge. Without it the replay's 429 is
+    /// read as the site's own rule and no door-pass runs.
+    #[test]
+    fn a_vercel_security_checkpoint_is_a_door() {
+        let ex = Exchange {
+            method: "GET".into(),
+            url: url::Url::parse("https://shop.example/").unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 429,
+            response_headers: vec![("set-cookie".into(), "_vcrcs=abc; Path=/; Max-Age=1800".into())],
+            response_body: Some("<html><title>Vercel Security Checkpoint</title>We're verifying your browser</html>".into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let door = Door::answered(&ex).expect("the Vercel checkpoint is a wall");
+        assert_eq!(door.kind, DoorKind::Vercel);
+        assert_eq!(door.credential.as_deref(), Some("_vcrcs"));
+        assert_eq!(door.earn, Earn::BrowserOrOwner, "a device-bound credential is a browser's");
     }
 
     /// A call is the page's own only when no step after it reads its answer: one a later step takes a value from is
@@ -2152,6 +2865,80 @@ mod tests {
         assert!(graph.feeds_later(0), "b reads its answer");
         assert!(!graph.feeds_later(1), "nothing after b reads it");
         assert!(!graph.feeds_later(2), "the target feeds nothing");
+    }
+
+    /// A value a later step reads from an earlier answer needs that answer wherever the value sits — a header as much
+    /// as a path — even when the later step is the page's own signed call. The signing bridge re-makes the page's
+    /// *computed* values, but a value read from the site's response (a tenant id, a business unit) comes from a call
+    /// the route must make: skip its source and the signed call has nothing to read.
+    #[test]
+    fn a_page_signed_step_that_reads_a_header_from_an_earlier_answer_still_needs_its_source() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "page": "https://shop.example/search?q={q}",
+            "steps": [
+                { "exchange": 4, "method": "GET", "status": 200, "url": "https://shop.example/api/bootstrap", "needs_browser": false, "fields": [] },
+                { "exchange": 5, "method": "GET", "status": 200, "url": "https://shop.example/api/search", "needs_browser": false, "page_signed": true,
+                  "fields": [{ "loc": { "in": "header", "key": "x-o-bu" }, "class": "derived",
+                               "origin": { "exchange": 4, "url": "https://shop.example/api/bootstrap", "at": { "from": "json", "pointer": "/bu" } } }] }
+            ],
+            "provisional": false
+        }))
+        .unwrap();
+        assert!(graph.feeds_later(0), "the signed search reads bootstrap's answer into a header; its source is not optional");
+        // A page-signed step that reads nothing from the source still leaves it the page's own.
+        let alone: Graph = serde_json::from_value(serde_json::json!({
+            "page": "https://shop.example/search?q={q}",
+            "steps": [
+                { "exchange": 4, "method": "GET", "status": 200, "url": "https://shop.example/api/bootstrap", "needs_browser": false, "fields": [] },
+                { "exchange": 5, "method": "GET", "status": 200, "url": "https://shop.example/api/search", "needs_browser": false, "page_signed": true, "fields": [] }
+            ],
+            "provisional": false
+        }))
+        .unwrap();
+        assert!(!alone.feeds_later(0), "nothing reads bootstrap's answer");
+    }
+
+    /// A step the page signs takes its whole request from the page only where the page makes it. A plain read (a GET,
+    /// nothing written) the page's code makes no call for is sent as the route builds it, so every value the route
+    /// puts in it — its query and its headers as much as its address — is one it has to source. A POST is the page's
+    /// whole, and only an address value keeps the earlier answer. Measured on a site whose search call is signed by
+    /// the page and sent plain: skipping the page left `source_url` out and the site answered "Invalid Resource
+    /// Request".
+    #[test]
+    fn a_page_signed_step_sent_as_built_needs_the_values_its_route_puts_in_it() {
+        let mut graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "page": "https://shop.example/search",
+            "steps": [
+                { "exchange": 4, "method": "GET", "status": 200, "url": "https://shop.example/search?q=lamp", "needs_browser": false, "fields": [] },
+                { "exchange": 5, "method": "GET", "status": 200, "url": "https://shop.example/api/find?src={src}", "page_signed": true, "needs_browser": true,
+                  "fields": [{ "loc": { "in": "query", "key": "src" }, "class": "derived",
+                               "origin": { "exchange": 4, "url": "https://shop.example/search?q=lamp", "at": { "from": "text", "before": "pinterest:/", "after": "\"", "nth": 0 } } }] }
+            ]
+        }))
+        .unwrap();
+        assert!(graph.feeds_later(0), "a page-signed GET sent as built needs what its route puts in it");
+        graph.steps[1].method = "POST".into();
+        assert!(!graph.feeds_later(0), "a page-signed POST takes its whole request from the page");
+    }
+
+    /// A later step that holds what the walk read for a value (`Step::fallback`) sends that value when a fresh answer
+    /// leaves the place out: it does not need the earlier answer, and the step that gave it is the page's own.
+    #[test]
+    fn a_value_the_walk_read_does_not_make_an_earlier_answer_needed() {
+        let mut graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [
+                { "exchange": 4, "method": "GET", "status": 200, "url": "https://shop.example/search?q=lamp", "needs_browser": false, "fields": [] },
+                { "exchange": 5, "method": "POST", "status": 200, "url": "https://shop.example/api/b", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "header", "key": "x-app" }, "class": "derived",
+                               "origin": { "exchange": 4, "url": "https://shop.example/search?q=lamp", "at": { "from": "text", "before": "<meta name=\"app-name\" content=\"", "after": "\"", "nth": 0 } } }] }
+            ],
+            "provisional": false
+        }))
+        .unwrap();
+        assert!(graph.feeds_later(0), "b reads the page's answer");
+        graph.steps[1].fallbacks = vec![(Loc::Header("x-app".into()), "seo_landing_page".into())];
+        assert!(!graph.feeds_later(0), "b holds what the walk read, so the page's answer is not needed");
     }
 
     /// A date and a time the call sends are pieces of the date-time the page was asked for: a call for another day
@@ -2699,6 +3486,48 @@ mod header_minted_tests {
         let field = g.steps[0].fields.iter().find(|f| f.loc == Loc::Header("csrf-token".into())).unwrap();
         assert_eq!(field.class, Class::Minted { name: "csrf-token".into() });
     }
+
+    /// X's service worker relays each XHR as a second Fetch exchange with the exact same URL and per-call
+    /// `x-client-transaction-id`. Counting both exchanges made `values.len() < sent` hold even though every distinct
+    /// request carried a fresh signature, misfiling the header as `Minted`.
+    #[test]
+    fn a_per_call_header_relayed_by_a_service_worker_is_not_minted() {
+        let req = |path: &str, tid: &str| Exchange {
+            method: "GET".into(),
+            url: format!("https://x.com{path}").parse().unwrap(),
+            request_headers: vec![("x-client-transaction-id".into(), tid.into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"data":{}}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let trace = Trace {
+            exchanges: vec![
+                // Request 1 + its service-worker relay
+                req("/i/api/graphql/abc/HomeTimeline", "tx_aaaa_11111111"),
+                req("/i/api/graphql/abc/HomeTimeline", "tx_aaaa_11111111"),
+                // Request 2 + its service-worker relay
+                req("/i/api/graphql/abc/SearchTimeline?q=rust", "tx_bbbb_22222222"),
+                req("/i/api/graphql/abc/SearchTimeline?q=rust", "tx_bbbb_22222222"),
+            ],
+            inputs: vec![],
+        };
+        let mut g = build(std::slice::from_ref(&trace), |e| e.url.path().contains("SearchTimeline")).unwrap();
+        let moved = session_headers(&mut g, &trace);
+        assert!(
+            !moved.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-client-transaction-id")),
+            "per-call header relayed by a service worker must not be filed as a session header: {moved:?}"
+        );
+        let field = g.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Header("x-client-transaction-id".into())).unwrap();
+        assert!(
+            !matches!(field.class, Class::Minted { .. }),
+            "per-call header must not be Minted, got {:?}",
+            field.class
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2805,6 +3634,15 @@ mod page_read_tests {
             resource_type: Some(if mime.starts_with("text/html") { "Document" } else { "Fetch" }.into()),
             main_frame: None,
         }
+    }
+
+    /// A `data:` address a page's script fetched holds its own answer, and is kept whole: it has no host or pieces to
+    /// write it again from (rebuilt so, it was `data://`, its answer gone). An address with a host is written as before.
+    #[test]
+    fn an_address_with_no_host_is_kept_whole() {
+        let packed = "data:application/json;base64,eyJxIjoibGFtcCJ9";
+        assert_eq!(url_template(&ex("GET", packed, "application/json", r#"{"q":"lamp"}"#, None), &[]), packed);
+        assert_eq!(url_template(&ex("GET", "https://shop.example/api/items?page=2", "application/json", "{}", None), &[]), "https://shop.example/api/items?page=2");
     }
 
     /// A page read as text keeps the shape of the JSON script it carries: that shape is what tells a later page from a
@@ -3012,7 +3850,7 @@ mod held_tests {
     }
 
     fn step(exchange: usize, method: &str, fields: Vec<Field>) -> Step {
-        Step {
+        Step { lifetime: None,
             page_signed: false,
             page_producers: Vec::new(),
             exchange,
@@ -3028,6 +3866,7 @@ mod held_tests {
             foreign: false,
             held: Vec::new(),
             reads_page: false,
+            fallbacks: Vec::new(),
         }
     }
 

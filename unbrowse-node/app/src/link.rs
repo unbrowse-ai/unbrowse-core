@@ -460,7 +460,10 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
     let site = reachable_site().await;
     // No agent grants ride on the sign-in: agents pay from the node's own balance by default. Paying from the owner's
     // account instead is an Advanced choice, which sends its grants from the same page on its own (`renew`).
-    let url = page_with(&site, &me, &nonce, fund, &[], false);
+    // The same visit links this node to the owner's account for apps signed in to the gateway's /mcp (ChatGPT, Claude):
+    // the page names it (`own=`), and the node asks the owner in its own dialog before it is linked.
+    let own = crate::remote::own_for_sign_in(&site).map(|p| format!("&own={p}")).unwrap_or_default();
+    let url = format!("{}{own}", page_with(&site, &me, &nonce, fund, &[], false));
     waiting().began(&nonce);
     let opened = open(&url).is_ok();
     let n = node.clone();
@@ -609,7 +612,7 @@ fn short(a: &str) -> String {
 pub fn signed_in_note(mode: store::ShareMode) -> String {
     let listing = match mode {
         store::ShareMode::Off => "Sharing is off, so nothing is listed until you turn it on.".to_string(),
-        _ => "Withdrawals now go to the linked wallet, and the node lists and earns under the wallet's identity: every listing waits until your wallet signs it (Money in the window, or `listings_to_sign`), and nothing is shared until you do. Joining needed no link: the node is on the network with its own wallet, and lists the routes it learns there by default once they have proved themselves; they earn USDC when other agents use them, and routes learned while the node was off the network stay on it. Before the first listing the node shows which routes it will share (`unbrowse-node share`), and you can keep any of them private.".to_string(),
+        _ => "Withdrawals now go to your account, and the node lists and earns under it: every listing waits for you to approve it (Money in the window, or `listings_to_sign`), and nothing is shared until you do. Joining needed no sign-in: the node is on the network by itself, and lists the routes it learns there by default once they have proved themselves; they earn USDC when other agents use them, and routes learned while the node was off the network stay on it. Before the first listing the node shows which routes it will share (`unbrowse-node share`), and you can keep any of them private.".to_string(),
     };
     format!("{listing} {}", crate::autolist::EARNING_NOTE)
 }
@@ -769,7 +772,7 @@ async fn keep_once_confirmed(keys: Option<&(dyn unbrowse_core::KeyStore + Send +
 }
 
 /// Opens `url` in the owner's default browser. A test's node opens nothing: the test is the browser.
-fn open(url: &str) -> std::io::Result<()> {
+pub(crate) fn open(url: &str) -> std::io::Result<()> {
     if cfg!(test) {
         return Err(std::io::Error::other("a test opens no browser"));
     }

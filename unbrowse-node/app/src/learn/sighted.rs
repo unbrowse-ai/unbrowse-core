@@ -90,6 +90,29 @@ pub struct Held {
     /// (a token, a time, a rotating strip beside them) never reaches. Empty for an answer that holds no list of records.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) query_records: Option<QueryRecords>,
+}
+
+/// The result list in a completed query entry, kept by mark without its argument values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct QueryRecords {
+    pub place: String,
+    argument: String,
+    other_arguments: String,
+    #[serde(default)]
+    titles: Vec<String>,
+}
+
+impl QueryRecords {
+    pub(super) fn changed_from(&self, before: &Self) -> bool {
+        if before.titles.is_empty() || self.place != before.place || self.argument != before.argument || self.other_arguments != before.other_arguments {
+            return false;
+        }
+        let old: std::collections::HashSet<_> = before.titles.iter().collect();
+        let changed: std::collections::HashSet<_> = self.titles.iter().filter(|r| !old.contains(r)).collect();
+        changed.len() >= 2 && changed.len() * 10 > self.titles.len()
+    }
 }
 
 /// What a confirming browse held the route's answer against.
@@ -179,7 +202,7 @@ pub fn asked(route: &crate::store::Route, given: &HashMap<String, String>) -> Ve
 pub fn held(route: &crate::store::Route, data: &serde_json::Value) -> Held {
     let place = route.heard.records_at.clone();
     let records = place.as_deref().and_then(|p| super::confirm::count_at(data, p));
-    Held { bytes: data.to_string().len(), records_at: place, records, lines: super::confirm::lines_of(data), marks: marks_of(data), said: said_of(data), named: None, rows: rows_of(data).unwrap_or_default() }
+    Held { bytes: data.to_string().len(), records_at: place, records, lines: super::confirm::lines_of(data), marks: marks_of(data), said: said_of(data), named: None, rows: rows_of(data).unwrap_or_default(), query_records: None }
 }
 
 /// An answer's own lines (`confirm::lines_said`) by mark, sorted, the lowest [`SAID`].
@@ -241,8 +264,16 @@ pub fn rows_of(data: &serde_json::Value) -> Option<Vec<String>> {
     let mut best = None;
     lists(&read, 0, &mut best);
     let records: Vec<&serde_json::Map<String, serde_json::Value>> = best?.iter().filter_map(serde_json::Value::as_object).collect();
+    let mut out = row_marks(&records);
+    out.sort();
+    Some(out)
+}
+
+/// Each of `records`' marks, in their order, as [`rows_of`] marks them: over its values, a field every record repeats
+/// and a reading of the clock left out.
+pub fn row_marks(records: &[&serde_json::Map<String, serde_json::Value>]) -> Vec<String> {
     let repeated = |k: &str, v: &serde_json::Value| records.iter().all(|r| r.get(k) == Some(v));
-    let mut out: Vec<String> = records
+    records
         .iter()
         .map(|r| {
             let mut values: Vec<String> = Vec::new();
@@ -254,9 +285,7 @@ pub fn rows_of(data: &serde_json::Value) -> Option<Vec<String>> {
             values.sort();
             mark(&values.join("\u{1f}"))
         })
-        .collect();
-    out.sort();
-    Some(out)
+        .collect()
 }
 
 /// The texts and numbers `v` holds, trimmed, a reading of the clock aside.
@@ -362,9 +391,116 @@ pub fn called(route: &crate::store::Route, given: &HashMap<String, String>, data
     let asked = asked(route, given);
     let since_load = since_load(&route.root, &asked);
     let values: Vec<String> = route.inputs.iter().filter(|i| !i.secret).filter_map(|i| given.get(&i.name).or(i.default.as_ref())).map(|v| v.trim().to_lowercase()).filter(|v| v.chars().count() >= 2).collect();
-    let answer = data.map(|d| Held { named: Some(names_its_value(d, &values)), ..held(route, d) });
+    let answer = data.map(|d| Held {
+        named: Some(names_its_value(d, &values)),
+        query_records: (ok && asked == self::asked(route, &HashMap::new()))
+            .then(|| query_records(route, d, &values)).flatten(),
+        ..held(route, d)
+    });
     let s = Sighting { at_ms: now_ms(), how: How::Call, asked, sent: Vec::new(), answer, walked: None, compared: None, ok, ms, rung, since_load };
     keep(&route.id, &s);
+}
+
+/// A completed cache entry explicitly binds its result list to a request: the argument object appears in both
+/// the key and the entry. Its own list must hold the goal's fields, independently of any other part of the page.
+pub(super) fn query_records(route: &crate::store::Route, data: &serde_json::Value, values: &[String]) -> Option<QueryRecords> {
+    use serde_json::Value;
+    use unbrowse_learn::goal;
+
+    fn entry(key: &str, value: &Value, goal_text: &str, fields: &[goal::Field], values: &[String]) -> Option<QueryRecords> {
+        let (operation, encoded) = key.split_once('(')?;
+        if operation.is_empty() || super::confirm::key_name(operation) != operation || value.get("status")?.as_str()? != "fulfilled" {
+            return None;
+        }
+        let args = value.get("originalArgs")?.as_object()?;
+        let encoded = serde_json::from_str::<Value>(encoded.strip_suffix(')')?).ok()?;
+        if encoded.as_object()? != args {
+            return None;
+        }
+        let mut matching = args.iter().filter(|(_, v)| {
+            v.as_str().is_some_and(|text| values.iter().any(|word| text.trim().eq_ignore_ascii_case(word.trim())))
+        });
+        let (argument, _) = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        let entry = value.as_object()?;
+        if entry.keys().any(|name| name != "data" && super::confirm::key_name(name) == "data") {
+            return None;
+        }
+        let data = entry.get("data")?.as_object()?;
+        let mut lists = data.iter().filter_map(|(name, list)| {
+            let items = list.as_array()?;
+            if items.len() < 2 || name.is_empty() || super::confirm::key_name(name) != name
+                || data.keys().any(|other| other != name && super::confirm::key_name(other) == name)
+            {
+                return None;
+            }
+            let holding = goal::holding_for_goal(list, fields, &[], goal_text);
+            (holding.has_shapes() && holding.has_record_fields(goal_text, fields) && holding.records == items.len())
+                .then_some((name, items))
+        });
+        let (name, items) = lists.next()?;
+        if lists.next().is_some() {
+            return None;
+        }
+        // Compare the records' own labels. A rotating id or a diagnostic value is no evidence the results changed.
+        let titles = items.iter().take(200).map(|row| {
+            ["title", "name"].into_iter().find_map(|key| row.get(key)?.as_str().filter(|s| !s.trim().is_empty()))
+                .map(|title| mark(&title.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()))
+        }).collect::<Option<Vec<_>>>()?;
+        let mut other_arguments = args.clone();
+        other_arguments.remove(argument);
+        let mut other_arguments = Value::Object(other_arguments);
+        other_arguments.sort_all_objects();
+        Some(QueryRecords {
+            place: format!("{operation}/data/{name}"),
+            argument: argument.clone(),
+            other_arguments: mark(&other_arguments.to_string()),
+            titles,
+        })
+    }
+
+    fn find(value: &Value, goal_text: &str, fields: &[goal::Field], values: &[String], path: &mut Vec<String>, found: &mut Vec<QueryRecords>) {
+        let Some(object) = value.as_object() else { return };
+        if path.len() >= 16 {
+            return;
+        }
+        let mut names = HashMap::new();
+        for key in object.keys() {
+            *names.entry(super::confirm::key_name(key)).or_insert(0) += 1;
+        }
+        for (key, child) in object {
+            let name = super::confirm::key_name(key);
+            if name.is_empty() || names.get(name) != Some(&1) {
+                continue;
+            }
+            if let Some(mut records) = entry(key, child, goal_text, fields, values) {
+                if !path.is_empty() {
+                    records.place = format!("{}/{}", path.join("/"), records.place);
+                }
+                found.push(records);
+            } else if child.is_object() {
+                path.push(name.to_string());
+                find(child, goal_text, fields, values, path, found);
+                path.pop();
+            }
+            if found.len() > 1 {
+                return;
+            }
+        }
+    }
+
+    if route.write || route.method != "GET" || values.is_empty() {
+        return None;
+    }
+    let fields = goal::fields(&route.what);
+    if !fields.iter().any(|field| field.shape != goal::Shape::Plain) {
+        return None;
+    }
+    let mut found = Vec::new();
+    find(data, &route.what, &fields, values, &mut Vec::new(), &mut found);
+    if found.len() == 1 { found.pop() } else { None }
 }
 
 /// Whether an answer names one of the values it was asked (`values`, lowercased): a line of its text holds one, or one of
@@ -471,5 +607,48 @@ mod tests {
         assert_eq!((kept[0].at_ms, kept[KEPT - 1].at_ms), (5, KEPT as u64 + 4));
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
 
+    /// A confirming browse keeps what it saw: the browser's walk's request by its parts (never their values), whether
+    /// the route's call answered, and how each answer held its records; a call that failed is kept as failed.
+    #[test]
+    fn a_confirming_browse_is_kept_with_the_walks_request_and_the_verdict() {
+        crate::store::scratch_home("sighted-confirmed");
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/search?q={q}", "needs_browser": false,
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamp", "optional": false }] }]
+        }))
+        .unwrap();
+        let route = crate::store::Route::from_graph("sighted-confirmed-route".into(), "search".into(), "https://shop.example/".into(), graph).unwrap();
+        let walk = Trace {
+            exchanges: vec![Exchange {
+                method: "GET".into(),
+                url: url::Url::parse("https://shop.example/api/search?q=kettle").unwrap(),
+                request_headers: vec![("x-app".into(), "web".into())],
+                request_body: None,
+                status: 200,
+                response_headers: Vec::new(),
+                response_body: Some("{}".into()),
+                response_mime: "application/json".into(),
+                resource_type: Some("XHR".into()),
+                main_frame: Some(true),
+            }],
+            inputs: Vec::new(),
+        };
+        let given = HashMap::from([("q".to_string(), "kettle".to_string())]);
+        let compared = Compared { call: Some(0), calls: 1, left_out: 0, ours: 3, theirs: 3, shared: 3, verdict: "agreed".into() };
+        let answer = serde_json::json!({ "results": [{ "title": "Brass kettle one" }, { "title": "Glass kettle two" }] });
+        confirmed(&route, &given, &walk, Some(0), Some(&answer), Some(&answer), compared.clone());
+        confirmed(&route, &given, &walk, None, None, None, Compared { call: None, verdict: "failed: 403".into(), ..compared.clone() });
+        let kept = of_route_in(&folder(), &route.id);
+        assert_eq!(kept.len(), 2);
+        let (agreed, failed) = (&kept[0], &kept[1]);
+        assert_eq!(agreed.how, How::Confirm);
+        assert!(agreed.ok && agreed.answer.is_some() && agreed.walked.is_some());
+        assert_eq!(agreed.sent.iter().map(|s| s.at.as_str()).collect::<Vec<_>>(), ["query:q", "header:x-app"], "the walk's request, by its parts");
+        assert_eq!(agreed.asked.iter().map(|s| s.at.as_str()).collect::<Vec<_>>(), ["input:q"]);
+        assert_eq!(agreed.compared.as_ref().map(|c| c.verdict.as_str()), Some("agreed"));
+        assert!(!serde_json::to_string(agreed).unwrap().contains("kettle"), "no value is kept");
+        assert!(!failed.ok && failed.answer.is_none() && failed.walked.is_none() && failed.sent.is_empty());
+    }
+}

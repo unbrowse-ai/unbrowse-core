@@ -4,6 +4,7 @@
 //! thread, and each asks for one frame.
 const std = @import("std");
 const nanoui = @import("nanoui");
+const handoff = @import("handoff.zig");
 const ui = nanoui.ui;
 const kit = nanoui.kit;
 const types = @import("types.zig");
@@ -12,10 +13,13 @@ const live = @import("live.zig");
 const burst_mod = @import("burst.zig");
 const picture_mod = @import("picture.zig");
 const hands_mod = @import("hands.zig");
+const move_to_apps = @import("screens/move_to_apps.zig");
 const Res = types.Res;
 
-pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
-pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes", "Money", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
+/// The window opens on Agents (screens/access.zig): connecting an agent, on this Mac or on the web, is the first thing an
+/// owner does and the thing they come back to.
+pub const Screen = enum { access, node, live, hands, routes, wallet, vault, activity, board, settings };
+pub const screen_labels = [_][]const u8{ "Agents", "Node", "Live", "Browser", "My routes", "Money", "Logins & Cards", "Activity", "Leaderboard", "Settings" };
 
 pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, rotate_login, forget_session, open_link, card_limit, add_card, remove_card, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw };
@@ -32,12 +36,20 @@ pub fn cashedOut(answer: []const u8) []const u8 {
     return if (none) "Nothing was waiting to cash out." else "Sent.";
 }
 
+/// How long an agent's ask stays in a note: until it stops waiting (`expires_at`, seconds since the epoch), at least
+/// ten seconds and at most fifteen minutes (a clock not read yet, or an ask that says no end).
+pub fn askNoteSeconds(ask: ?types.HandsAsk, now: f64) f32 {
+    const k = ask orelse return 10;
+    if (now <= 0 or k.expires_at <= now) return 10;
+    return @floatCast(@min(@max(k.expires_at - now, 10), 15 * 60));
+}
+
 pub const App = struct {
     gpa: std.mem.Allocator,
     io: ?std.Io,
     store: store_mod.Store,
     window: ?*nanoui.Window = null,
-    screen: Screen = .node,
+    screen: Screen = .access,
     /// The city's width last frame, in points: it is drawn to it (screens/city.zig).
     city_width: f32 = 720,
     /// Wall-clock seconds, read at the top of each frame.
@@ -71,7 +83,7 @@ pub const App = struct {
     auto_fee: bool = false,
     /// The dialog's fields, reused by each dialog.
     fields: [6]ui.TextBuffer = @splat(.{}),
-    login_kind: usize = 0,
+    login_kind: usize = 1,
     /// The last action's error, shown where it was asked for.
     err: Text = .{},
     run: ?Run = null,
@@ -125,6 +137,11 @@ pub const App = struct {
     /// settings (`seed`).
     dev_buy_field: ui.TextBuffer = .{},
     dev_buy_seen: Text = .{},
+    /// Agents: the site the owner types to connect (its sign-in taken from their own browser), and the one last sent.
+    site_field: ui.TextBuffer = .{},
+    site_sent: Text = .{},
+    /// Why the last site didn't connect, shown under the field that asked, never in another panel.
+    site_err: Text = .{},
     /// The Money screen's Advanced fold, and Settings' Security fold: closed until the owner opens them.
     money_advanced: bool = false,
     security_open: bool = false,
@@ -140,6 +157,47 @@ pub const App = struct {
     terms_tab: usize = 0,
     terms_asked: bool = false,
     keep_off: ?bool = null,
+    /// Setting up (screens/onboarding.zig): whether this node is new (it had never answered the terms when the window
+    /// first read it), the side the next step comes in from (1 going on, -1 going back), whether the owner is past the
+    /// Welcome step, whether the full terms are open, and whether the closing "You're set" step is due.
+    new_node: ?bool = null,
+    onboard_dir: f32 = 1,
+    welcomed: bool = false,
+    terms_open: bool = false,
+    finish_due: bool = false,
+    /// First-run sign-in (screens/sign_in.zig): due once a node that had never answered the terms is opened, until the
+    /// owner signs in or skips it; whether it has read the node's sign-in yet; the sign-in page when the node couldn't
+    /// open the browser itself.
+    sign_in_due: bool = false,
+    sign_in_asked: bool = false,
+    sign_in_page: ?[]u8 = null,
+
+    /// Connect your agents (screens/connect.zig). The clients the owner has unticked, by their place in the node's list.
+    connect_off: [32]bool = @splat(false),
+    /// What the last `agent_connect` and `agent_connect_undo` answered, kept in an arena of their own so the rows can
+    /// keep saying it after the answer's buffer is gone.
+    connect_arena: ?std.heap.ArenaAllocator = null,
+    connect_results: []const types.ConnectResult = &.{},
+    connect_undone: []const types.UndoneClient = &.{},
+    /// The owner has been through the Connect screen (Done or Skip). Remembered in a file of the node's folder, read once.
+    connect_dismissed: bool = false,
+    /// Which step of the first-run Connect screen is open: 0, the agents on this Mac; 1, ChatGPT and Claude on the web.
+    connect_step: u8 = 0,
+    /// The app whose steps the ChatGPT and Claude panel shows (screens/cloud.zig): 0 Claude, 1 ChatGPT.
+    cloud_tab: usize = 0,
+    connect_checked: bool = false,
+    /// The agent apps the node found (`agent_clients`), in an arena of their own, and whether it has answered yet.
+    clients_arena: ?std.heap.ArenaAllocator = null,
+    client_list: []const types.AgentClient = &.{},
+    clients_known: bool = false,
+
+    /// Where the window's own program runs from, and whether this is a Mac: a window run from the disk image is shown
+    /// only the Move to Applications screen (`mustMove`). Tests set `mac` to try it on any machine.
+    exe_dir: []const u8 = "",
+    mac: bool = @import("builtin").os.tag == .macos,
+    /// The copy to Applications is running, and why it failed when it did.
+    move_busy: bool = false,
+    move_err: Text = .{},
 
     pub fn init(a: *App, gpa: std.mem.Allocator, io: ?std.Io, net: ?*@import("api.zig").Net) void {
         a.* = .{
@@ -151,7 +209,10 @@ pub const App = struct {
             .hands_pic = .{ .gpa = gpa },
             .hands = undefined,
             .toaster = .{ .gpa = gpa },
+            .exe_dir = if (net) |n| n.exe_dir else "",
         };
+        // Nothing the window starts may run from a disk image that is about to be ejected.
+        if (net) |n| n.hold_node = a.mustMove() != null;
         a.hands = .{ .gpa = gpa, .store = &a.store, .redraw = .{ .ctx = a, .f = redraw } };
         a.store.hooks = .{ .ctx = a, .redraw = redraw, .event = onEvent, .done = onDone, .opened = onOpened };
     }
@@ -161,18 +222,23 @@ pub const App = struct {
         a.clearRun();
         a.wipe(&a.imported);
         a.wipe(&a.link);
+        a.wipe(&a.sign_in_page);
         a.eye.deinit();
         a.picture.deinit();
         a.hands_pic.deinit();
         a.hands.deinit();
         a.toaster.deinit();
+        if (a.connect_arena) |*arena| arena.deinit();
+        if (a.clients_arena) |*arena| arena.deinit();
         a.store.deinit();
         for (&a.fields) |*f| std.crypto.secureZero(u8, &f.buf);
     }
 
     // ---- what each screen reads ----
 
-    const always = [_]Res{ .node_info, .identity, .settings, .chain_status };
+    // `money` rides along: the top bar's balance badge is on every screen, and a top-up that lands must reach it
+    // without the owner opening Money.
+    const always = [_]Res{ .node_info, .identity, .settings, .chain_status, .money };
 
     fn wants(s: Screen) []const Res {
         return switch (s) {
@@ -181,7 +247,7 @@ pub const App = struct {
             .hands => &.{.hands},
             .routes => &.{ .routes, .routes_on_chain, .agents_list, .wallet, .share_status },
             .activity => &.{.activity},
-            .access => &.{ .agents_list, .money },
+            .access => &.{ .agents_list, .money, .remote_status, .setup_status, .sessions },
             .wallet => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .coin_holdings, .owner_nodes, .listings_to_sign },
             .vault => &.{ .sessions, .vault_list, .vault_cards, .card_limits },
             .board => &.{ .board, .entries, .wallet },
@@ -204,6 +270,7 @@ pub const App = struct {
         a.err.len = 0;
         if (s == .access) a.typed_from_ms = a.now_ms;
         for (wants(s)) |r| a.store.fetch(r);
+        if (s == .access) a.fetchClients();
         if (s == .live) {
             a.live_news = false;
             a.fetchPicture();
@@ -278,6 +345,15 @@ pub const App = struct {
         a.hands_offer.len = 0;
     }
 
+    /// The login an agent asked for (`vault:ask:`): the vault's own dialog, with its site and account filled in and the
+    /// password the owner's to type. The node answers the agent once the vault holds it.
+    pub fn askedLogin(a: *App, site: []const u8, account: []const u8) void {
+        a.open(.add_login);
+        a.login_kind = 1;
+        a.fields[0].set(site);
+        a.fields[1].set(account);
+    }
+
     /// The browser's newest picture, fetched while the Live screen is open.
     pub fn fetchPicture(a: *App) void {
         if (a.screen != .live) return;
@@ -326,7 +402,9 @@ pub const App = struct {
     /// Wipes the dialog's fields: they may have held a password, a card or a secret input.
     pub fn wipeFields(a: *App) void {
         for (&a.fields) |*f| {
-            std.crypto.secureZero(u8, f.buf[0..f.len]);
+            // Zero the whole buffer, not just the bytes that were used: a field's used length is gone after
+            // clear(), and any bytes past it (leftover or never initialised) must not leak a secret.
+            std.crypto.secureZero(u8, &f.buf);
             f.clear();
         }
     }
@@ -409,12 +487,23 @@ pub const App = struct {
         a.refresh();
         // Asks made while the window was away.
         a.store.fetch(.hands);
+        a.fetchClients();
         a.terms_asked = false;
+        a.sign_in_asked = false;
     }
 
     fn onEvent(ctx: *anyopaque, name: []const u8, data: []const u8, scratch: std.mem.Allocator) void {
         const a: *App = @ptrCast(@alignCast(ctx));
         a.event(name, data, scratch);
+    }
+
+    /// Lets go of the notes of an agent's ask on `site` ("… needs you on `site`"): the ask is over.
+    fn askOver(a: *App, site: []const u8) void {
+        for (a.toaster.items.items) |*e| {
+            const t = e.toast.title;
+            const on = " needs you on ";
+            if (t.len > on.len + site.len and std.mem.endsWith(u8, t, site) and std.mem.endsWith(u8, t[0 .. t.len - site.len], on)) e.leaving = true;
+        }
     }
 
     pub fn event(a: *App, name: []const u8, data: []const u8, scratch: std.mem.Allocator) void {
@@ -427,6 +516,8 @@ pub const App = struct {
             a.eye.lineDropped();
         } else if (is(name, "activity") or is(name, "tick")) {
             a.refresh();
+            // An app reaching the node says so in the activity log: the rows that say whether it has are asked again.
+            if (is(name, "activity") and a.screen == .access) a.fetchClients();
         } else if (is(name, "call")) {
             a.calls.apply(scratch, data);
             a.burst.apply(scratch, data);
@@ -446,9 +537,14 @@ pub const App = struct {
             if (is(ev.kind, "ask")) {
                 const why = if (ev.ask) |k| k.why else "";
                 const who = if (ev.ask) |k| k.agent else "An agent";
-                a.toaster.push(.{ .status = .info, .title = std.fmt.allocPrint(scratch, "{s} needs you on {s}", .{ who, ev.site }) catch "An agent needs you", .message = why, .duration = 10 });
+                // The note stays as long as the ask waits (`expires_at`), never under ten seconds: an owner who looks
+                // away for a moment still finds the agent waiting on them, on any screen, the first-run one included.
+                a.toaster.push(.{ .status = .info, .title = std.fmt.allocPrint(scratch, "{s} needs you on {s}", .{ who, ev.site }) catch "An agent needs you", .message = why, .duration = askNoteSeconds(ev.ask, a.now) });
                 if (a.screen == .hands) a.watch(ev.site) else a.choose(ev.site);
                 a.forward();
+            } else if (is(ev.kind, "lapsed") or is(ev.kind, "held")) {
+                // The ask is over (no one answered, or the owner took the page): its note goes.
+                a.askOver(ev.site);
             }
         } else if (is(name, "browser")) {
             a.store.fetch(.browsers);
@@ -467,6 +563,12 @@ pub const App = struct {
     pub fn done(a: *App, d: store_mod.Done) void {
         defer a.refresh();
         const mine = a.answersDialog(d);
+        // A node that can't list its agents (an older one) simply has no Connect screen: that is no error to show.
+        if (!d.ok and d.tag == .agent_clients) return;
+        if (!d.ok and d.tag == .site_connect) {
+            a.site_err.set(d.text);
+            return;
+        }
         if (!d.ok) {
             // A dialog that took its place isn't told of a failure that isn't its own; the owner still is.
             if (mine or !a.dialog_open) a.fail(d.text) else a.toaster.push(.{ .status = .danger, .title = "That didn't go through", .message = d.text, .duration = 10 });
@@ -475,11 +577,42 @@ pub const App = struct {
         if (mine) a.err.len = 0;
         switch (d.tag) {
             .generic, .settings => {},
+            .site_connect => {
+                a.site_err.len = 0;
+                // The toast holds only what outlives this answer: a fixed title, and the site kept in the window's own state.
+                a.toaster.push(.{ .status = .success, .title = "Site connected: your agents are signed in there as you", .message = a.site_sent.get(), .duration = 6 });
+                a.site_field.clear();
+                a.store.fetch(.sessions);
+                a.store.fetch(.setup_status);
+            },
+            .remote_link => {
+                a.toaster.push(.{ .status = .info, .title = "Sign in on the page that opened", .message = "Use the account you use with Unbrowse in ChatGPT or Claude. Unbrowse asks you here before it links.", .duration = 10 });
+                a.store.fetch(.remote_status);
+            },
             .cash_out => a.toaster.push(.{ .status = .success, .title = cashedOut(d.text), .duration = 4 }),
             .close => if (mine) a.close(),
             .card_limit => {
                 if (mine) a.close();
                 a.store.fetch(.card_limits);
+            },
+            .agent_clients => {
+                if (a.clients_arena) |*old| old.deinit();
+                a.clients_arena = .init(a.gpa);
+                const r = std.json.parseFromSliceLeaky(types.AgentClients, a.clients_arena.?.allocator(), d.text, types.parse_options) catch return;
+                a.client_list = r.clients;
+                a.clients_known = true;
+            },
+            .agent_connect => {
+                const r = a.keepConnectAnswer(types.ConnectAnswer, d.text) orelse return;
+                a.connect_results = r.results;
+                a.connect_undone = &.{};
+                a.fetchClients();
+            },
+            .agent_undo => {
+                const r = a.keepConnectAnswer(types.UndoAnswer, d.text) orelse return;
+                a.connect_results = &.{};
+                a.connect_undone = r.restored;
+                a.fetchClients();
             },
             .call_route => {
                 if (!mine) return;
@@ -523,6 +656,11 @@ pub const App = struct {
                 a.revealed = a.gpa.dupe(u8, v) catch null;
                 std.crypto.secureZero(u8, @constCast(v));
             },
+            .link_start => {
+                const r = std.json.parseFromSliceLeaky(types.LinkStart, d.arena, d.text, types.parse_options) catch return;
+                a.wipe(&a.sign_in_page);
+                if (!r.opened and r.url.len > 0) a.sign_in_page = a.gpa.dupe(u8, r.url) catch null;
+            },
             .open_link => {
                 if (!mine) return;
                 a.wipe(&a.link);
@@ -552,6 +690,208 @@ pub const App = struct {
             },
         }
     }
+
+    // ---- connecting agents ----
+
+    /// Asks the node which agent apps it finds on this Mac. It is not a resource of the store: an older node has no such
+    /// command, and its refusal is not an error to show.
+    pub fn fetchClients(a: *App) void {
+        a.store.actWith(.agent_clients, "agent_clients", "agent_clients", struct {}{});
+    }
+
+    /// The agent apps the node found, once it has said.
+    pub fn clients(a: *App) ?[]const types.AgentClient {
+        return if (a.clients_known) a.client_list else null;
+    }
+
+    /// Reads an answer of the connect commands into the arena that outlives it. A new answer replaces the last.
+    fn keepConnectAnswer(a: *App, comptime T: type, text: []const u8) ?T {
+        if (a.connect_arena) |*old| old.deinit();
+        a.connect_arena = .init(a.gpa);
+        a.connect_results = &.{};
+        a.connect_undone = &.{};
+        const r = std.json.parseFromSliceLeaky(T, a.connect_arena.?.allocator(), text, types.parse_options) catch {
+            a.fail("The node's answer couldn't be read.");
+            return null;
+        };
+        return r;
+    }
+
+    /// The result `agent_connect` gave for client `id`, if the last answer had one.
+    pub fn connectResult(a: *App, id: []const u8) ?types.ConnectResult {
+        for (a.connect_results) |r| if (std.mem.eql(u8, r.id, id)) return r;
+        return null;
+    }
+
+    /// Whether the owner still has to say no to connecting `i`th client of the node's list: ticked unless they untick it.
+    pub fn connectTicked(a: *App, i: usize) bool {
+        return i >= a.connect_off.len or !a.connect_off[i];
+    }
+
+    /// A client the owner can connect now: installed, not connected, and not done by the last answer.
+    pub fn connectable(a: *App, cl: types.AgentClient) bool {
+        if (!cl.found or cl.connected or cl.manual) return false;
+        if (a.connectResult(cl.id)) |r| if (r.ok) return false;
+        return true;
+    }
+
+    /// Sends the ticked clients to `agent_connect`.
+    pub fn sendConnect(a: *App) void {
+        var ids: [32][]const u8 = undefined;
+        var n: usize = 0;
+        for (a.client_list, 0..) |cl, i| {
+            if (n < ids.len and a.connectable(cl) and a.connectTicked(i)) {
+                ids[n] = cl.id;
+                n += 1;
+            }
+        }
+        if (n == 0) return;
+        a.err.len = 0;
+        a.store.actWith(.agent_connect, "agent_connect", "agent_connect", .{ .clients = ids[0..n] });
+    }
+
+    /// Puts every client back as it was before the node touched it.
+    pub fn undoConnect(a: *App) void {
+        a.err.len = 0;
+        a.store.actWith(.agent_undo, "agent_connect_undo", "agent_connect_undo", struct {}{});
+    }
+
+    /// Whether the Connect screen stands in front of the normal ones: the node's clients are known, none of them is
+    /// connected, and the owner hasn't been through it.
+    pub fn connectDue(a: *App) bool {
+        const cs = a.clients() orelse return false;
+        if (a.connectWasDismissed()) return false;
+        if (a.connect_step > 0) return true;
+        // What the button just did stays on screen until the owner says Done, though the client now counts as connected.
+        if (a.connect_results.len > 0) return true;
+        for (cs) |cl| if (cl.connected) return false;
+        return true;
+    }
+
+    fn markerPath(a: *App, buf: []u8) ?[]const u8 {
+        const net = a.store.net orelse return null;
+        return std.fmt.bufPrint(buf, "{s}/connect-seen", .{net.dir}) catch null;
+    }
+
+    fn connectWasDismissed(a: *App) bool {
+        if (!a.connect_checked) {
+            a.connect_checked = true;
+            var buf: [600]u8 = undefined;
+            if (a.markerPath(&buf)) |path| {
+                if (a.io) |io| {
+                    if (std.Io.Dir.cwd().access(io, path, .{})) |_| a.connect_dismissed = true else |_| {}
+                }
+            }
+        }
+        return a.connect_dismissed;
+    }
+
+    /// Past the agents on this Mac, on the first run: ChatGPT and Claude on the web come next.
+    pub fn nextConnectStep(a: *App) void {
+        a.onboard_dir = 1;
+        a.connect_step = 1;
+        a.err.len = 0;
+        a.store.fetch(.remote_status);
+    }
+
+    /// The owner is done with the Connect screen: it doesn't come back, whether or not they connected anything.
+    pub fn dismissConnect(a: *App) void {
+        a.onboard_dir = 1;
+        // Setting up closes on its last step, You're set, with the first thing to try.
+        a.finish_due = true;
+        a.connect_step = 0;
+        a.connect_checked = true;
+        a.connect_dismissed = true;
+        a.connect_results = &.{};
+        var buf: [600]u8 = undefined;
+        const path = a.markerPath(&buf) orelse return;
+        const io = a.io orelse return;
+        std.Io.Dir.cwd().createDirPath(io, a.store.net.?.dir) catch {};
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "1\n" }) catch {};
+    }
+
+    // ---- moving the app to Applications ----
+
+    /// The `.app` folder to copy to Applications when the window runs from a disk image or a quarantine copy; null on
+    /// anything but a Mac, and when it runs from a place that lasts.
+    pub fn mustMove(a: *App) ?[]const u8 {
+        if (!a.mac) return null;
+        return move_to_apps.decide(a.exe_dir);
+    }
+
+    /// Copies the app to Applications (to the owner's own Applications folder when that one can't be written), opens
+    /// the copy and quits this one. The copy takes a few seconds, so it runs apart from the frame.
+    pub fn moveToApplications(a: *App) void {
+        if (a.move_busy) return;
+        const from = a.mustMove() orelse return;
+        const io = a.io orelse return;
+        const net = a.store.net orelse return;
+        const job = a.gpa.create(MoveJob) catch return;
+        job.* = .{ .app = a, .io = io, .from = a.gpa.dupe(u8, from) catch {
+            a.gpa.destroy(job);
+            return;
+        }, .home = a.gpa.dupe(u8, std.fs.path.dirname(net.dir) orelse "") catch "" };
+        a.move_busy = true;
+        a.move_err.len = 0;
+        const t = std.Thread.spawn(.{ .stack_size = 1 << 20 }, MoveJob.run, .{job}) catch {
+            a.move_busy = false;
+            a.move_err.set("The copy couldn't start. Drag Unbrowse onto Applications yourself, then open it from there.");
+            a.gpa.free(job.from);
+            a.gpa.destroy(job);
+            return;
+        };
+        t.detach();
+    }
+
+    const MoveJob = struct {
+        app: *App,
+        io: std.Io,
+        from: []u8,
+        home: []u8,
+        failed: bool = false,
+
+        fn run(job: *MoveJob) void {
+            job.failed = !job.copyAndOpen();
+            handoff.toMain(job, finish);
+        }
+
+        fn copyAndOpen(job: *MoveJob) bool {
+            const gpa = job.app.gpa;
+            var dest: []const u8 = "/Applications/Unbrowse.app";
+            var mine: ?[]u8 = null;
+            defer if (mine) |m| gpa.free(m);
+            if (!job.runs(&.{ "/usr/bin/ditto", job.from, dest })) {
+                // /Applications isn't the owner's to write: their own Applications folder takes it.
+                const own = std.fmt.allocPrint(gpa, "{s}/Applications/Unbrowse.app", .{job.home}) catch return false;
+                mine = own;
+                dest = own;
+                std.Io.Dir.cwd().createDirPath(job.io, std.fs.path.dirname(own).?) catch return false;
+                if (!job.runs(&.{ "/usr/bin/ditto", job.from, dest })) return false;
+            }
+            // `-n`: a new instance of the copy. Without it macOS sees the same bundle id already running (this window,
+            // on the disk image) and only brings it forward, and this window then quits with nothing left open.
+            return job.runs(&.{ "/usr/bin/open", "-n", dest });
+        }
+
+        fn runs(job: *MoveJob, argv: []const []const u8) bool {
+            var child = std.process.spawn(job.io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return false;
+            const term = child.wait(job.io) catch return false;
+            return term == .exited and term.exited == 0;
+        }
+
+        fn finish(ctx: ?*anyopaque) callconv(.c) void {
+            const job: *MoveJob = @ptrCast(@alignCast(ctx));
+            const a = job.app;
+            a.move_busy = false;
+            if (job.failed) {
+                a.move_err.set("Unbrowse couldn't copy itself to Applications. Drag it onto Applications yourself, then open it from there.");
+                redraw(a);
+            } else if (a.window) |w| w.app.quit();
+            a.gpa.free(job.from);
+            a.gpa.free(job.home);
+            a.gpa.destroy(job);
+        }
+    };
 
     // ---- what the frame around the screens says ----
 
@@ -641,8 +981,107 @@ pub const App = struct {
         return if (a.store.get(.settings)) |s| !s.peer_network else false;
     }
 
+    /// Notes, once the node's settings are in, whether it is a new node: one that has never answered the terms. Only a new
+    /// node is welcomed, and taken through every step of setting up.
+    pub fn noteNewNode(a: *App) void {
+        if (a.new_node != null) return;
+        const s = a.store.get(.settings) orelse return;
+        a.new_node = s.terms_accepted == null;
+        // A new node's setting up always closes on You're set, whichever steps it had to take.
+        if (a.new_node.?) a.finish_due = true;
+        // And its owner starts on the basic screens, chosen once and kept by the node (`advanced`), so the next window
+        // opens the same. A node from before the choice keeps every screen it had.
+        if (a.new_node.? and s.advanced == null) a.saveSetting("advanced", .{ .bool = false });
+    }
+
+    /// Whether the window shows its advanced screens: the owner's choice in Settings; never chosen, as on a node from
+    /// before the choice, it does.
+    pub fn advanced(a: *App) bool {
+        const s = a.store.get(.settings) orelse return true;
+        return s.advanced orelse true;
+    }
+
+    /// Whether the sidebar lists screen `s`. The basic screens are the ones a newcomer comes back to: Agents (the apps
+    /// and the web address), Money, the Vault (logins and the sites connected) and Settings; the Browser comes and goes
+    /// with what it holds, an agent waiting on the owner or a page the owner has. With the advanced screens on, all of
+    /// them. Every screen still opens by its shortcut.
+    pub fn listed(a: *App, s: Screen) bool {
+        if (a.advanced()) return true;
+        return switch (s) {
+            .access, .wallet, .vault, .settings => true,
+            .hands => a.asks().len > 0 or a.holding() != null or a.screen == .hands,
+            else => a.screen == s,
+        };
+    }
+
+    /// Whether the Welcome step stands before the terms: a new node's owner who hasn't pressed Get started yet.
+    pub fn welcomeDue(a: *App) bool {
+        return (a.new_node orelse false) and !a.welcomed;
+    }
+
+    pub const Way = enum { forward, back };
+
+    /// A move between the steps of setting up that isn't the node's to decide: past Welcome, back to it, or back from
+    /// ChatGPT and Claude to the apps. The next step slides in from the side the owner is heading.
+    pub fn onboardGo(a: *App, way: Way, from: @import("screens/onboarding.zig").Step) void {
+        a.onboard_dir = if (way == .forward) 1 else -1;
+        a.err.len = 0;
+        switch (from) {
+            .welcome => a.welcomed = way == .forward,
+            .terms => if (way == .back) {
+                a.welcomed = false;
+            },
+            .web => if (way == .back) {
+                a.connect_step = 0;
+            },
+            else => {},
+        }
+    }
+
+    /// Past the closing step: the window as it is from now on, on Agents.
+    pub fn onboardFinish(a: *App) void {
+        a.finish_due = false;
+        a.onboard_dir = 1;
+        a.screen = .access;
+        a.refresh();
+    }
+
     pub fn acceptTerms(a: *App) void {
+        a.onboard_dir = 1;
+        // A node answering the terms for the first time is a new one: its owner is asked to sign in next.
+        if (a.store.get(.settings)) |s| if (s.terms_accepted == null) {
+            a.sign_in_due = true;
+        };
         a.store.actWith(.settings, "accept_terms", "accept_terms", .{ .keep_off = a.keepOff() });
+    }
+
+    /// Whether the first-run sign-in stands in front of the screens: due, the terms answered, and no wallet linked yet.
+    /// A wallet linked, here or by the node's own `sign-in`, ends it and says so.
+    pub fn signInDue(a: *App) bool {
+        if (!a.sign_in_due or a.termsDue()) return false;
+        const l = a.store.get(.link_status) orelse return true;
+        const owner = l.owner orelse return true;
+        a.sign_in_due = false;
+        a.wipe(&a.sign_in_page);
+        a.toaster.push(.{ .status = .success, .title = "Signed in", .message = owner, .duration = 6 });
+        return false;
+    }
+
+    /// Opens the sign-in page in the owner's browser; the node waits on it (`link_start`), and opens it anew if asked
+    /// again.
+    pub fn startSignIn(a: *App) void {
+        a.err.len = 0;
+        a.store.act(.link_start, "link_start", "link_start", "{}");
+    }
+
+    /// Past the first-run sign-in with nothing linked: the window as it is for any node with no wallet of the owner's.
+    pub fn skipSignIn(a: *App) void {
+        a.onboard_dir = 1;
+        a.sign_in_due = false;
+        a.wipe(&a.sign_in_page);
+        a.err.len = 0;
+        a.screen = .access;
+        a.refresh();
     }
 
     /// Saves one setting (`Store.patchSettings`).

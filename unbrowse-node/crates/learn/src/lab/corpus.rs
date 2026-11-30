@@ -32,7 +32,7 @@ impl crate::replay::Fetch for Answering<'_> {
         self.sent.push(format!("{} {} {:?} {:?}", req.method, req.url, req.headers, req.text()));
         let id = crate::body::step_id(req.exchange);
         let step = self.body.step(&id).ok_or_else(|| ReplayError::Transport(format!("no step {id} in the body")))?;
-        let built = unbrowse_route::Built { method: req.method.clone(), url: req.url.clone(), headers: req.headers.clone(), body: req.text().map(String::from), made: Vec::new() };
+        let built = unbrowse_route::Built { method: req.method.clone(), url: req.url.clone(), headers: req.headers.clone(), body: req.text().map(String::from), made: Vec::new(), ways: Vec::new() };
         match (Recorded { walk: self.walk }).ask(step, &built) {
             Said::Reply { at, reply } => {
                 self.heard.push((id, at));
@@ -595,3 +595,7 @@ fn what_shrinking_would_try_of_each_learned_body() {
     let tried: usize = by_kind.values().sum();
     println!("\n{learned} bodies learned; {tried} parts shrinking would try, by kind: {by_kind:?}; of their {headers} headers and {cookies} cookies, the browser's own, the body's framing and every cookie are never tried");
 }
+
+#[cfg(test)]
+#[path = "corpus_tests.rs"]
+mod corpus_tests;

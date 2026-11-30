@@ -684,6 +684,49 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual(problems(build_report(doc, {"a.test": {"classification": "pass", "note": "semantic matches, read by hand"}})), [])
 
 
+class CollectTests(unittest.TestCase):
+    """A reply that says the node is still working names an ask: the bank collects that ask's answer before it scores."""
+
+    def node(self, replies):
+        sent = []
+
+        class Reply:
+            def __init__(self, body):
+                self.status, self.body = 200, json.dumps(body).encode()
+
+            def read(self):
+                return self.body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def opener(request, timeout):
+            sent.append(json.loads(request.data))
+            return Reply(replies[len(sent) - 1])
+
+        return Node("http://127.0.0.1:17810", "t", opener=opener), sent
+
+    def test_a_working_reply_is_collected_by_its_ask(self):
+        answer = {"how": "learned", "result": {"ok": True, "data": {"items": ["kettle"]}}}
+        node, sent = self.node([{"how": "working", "ask": "a1", "phase": "walking"}, answer])
+        self.assertEqual(node.do("search", "https://shop.test/s?q=kettle"), (200, answer))
+        self.assertEqual(sent[1], {"ask": "a1", "wait_ms": run_bank.COLLECT_WAIT_MS})
+
+    def test_collecting_stops_after_its_limit(self):
+        working = {"how": "working", "ask": "a1", "phase": "walking"}
+        node, sent = self.node([working] * (run_bank.COLLECTS + 2))
+        self.assertEqual(node.do("search", "https://shop.test/s?q=kettle")[1]["how"], "working")
+        self.assertEqual(len(sent), 1 + run_bank.COLLECTS)
+
+    def test_an_answer_is_not_collected_again(self):
+        node, sent = self.node([{"how": "called", "result": {"ok": True, "data": {}}}])
+        node.do("search", "https://shop.test/s?q=kettle")
+        self.assertEqual(len(sent), 1)
+
+
 class SampleTests(unittest.TestCase):
     SITES = [{"domain": f"{c}{n}.test", "category": c, "market": "DE" if n == 9 else "GLOBAL", "tranco_rank": n} for c in ("a", "b") for n in range(10)]
 

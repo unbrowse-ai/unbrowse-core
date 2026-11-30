@@ -7,7 +7,9 @@ use super::*;
 /// is called and nothing is paid; no value is revealed, only its class and where it came from.
 pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
     use unbrowse_learn::graph::Class;
-    let kept = store::load_route(&route_id).ok_or((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()))?;
+    let mut kept = store::load_route(&route_id).ok_or((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()))?;
+    // What the route carries for its signing bridge is shown too: its page's code, read back from its file.
+    kept.graph.rejoined();
     // Shown as an agent is shown a kept route: nothing the owner's own session gave the page, whole or in an address.
     let route = kept.shown_to_an_agent();
     let class = |c: &Class| -> &'static str {
@@ -24,6 +26,7 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
             Class::Unconfirmed { .. } => "unconfirmed",
             Class::Fresh { .. } => "fresh",
             Class::File { .. } => "file",
+            Class::CookieIn { .. } => "cookie_in",
         }
     };
     let mut steps = Vec::new();
@@ -81,6 +84,31 @@ pub(super) fn waits_for_the_browser(route: &store::Route) -> bool {
     route.browser_assisted || route.graph.steps.iter().any(|s| s.is_page_signed() || s.needs_browser)
 }
 
+tokio::task_local! {
+    /// Whether the ask this task answers said `browser: never` ([`with_the_browser_shut`]).
+    static BROWSER_SHUT: bool;
+    /// The unprojected reply of the call that a goal is confirming.
+    static WHOLE_CALL: std::cell::Cell<Option<Arc<run::WholeAnswer>>>;
+}
+
+pub(super) fn with_call_answer<F: std::future::Future>(work: F) -> impl std::future::Future<Output = (F::Output, Option<Arc<run::WholeAnswer>>)> {
+    let work = Box::pin(work);
+    WHOLE_CALL.scope(std::cell::Cell::new(None), async move {
+        let reply = work.await;
+        (reply, WHOLE_CALL.with(std::cell::Cell::take))
+    })
+}
+
+/// `work`, every route call it makes holding to `shut`: an ask that said `browser: never` opens no browser for any
+/// call it makes (`run::with_the_browser_shut`), whichever path reaches the call.
+pub(crate) async fn with_the_browser_shut<F: std::future::Future>(shut: bool, work: F) -> F::Output {
+    BROWSER_SHUT.scope(shut, work).await
+}
+
+fn browser_shut() -> bool {
+    BROWSER_SHUT.try_with(|s| *s).unwrap_or(false)
+}
+
 /// A route called by an agent straight after it was learned: the node is still holding that route to a second walk,
 /// in the site's one browser. The call waits for the verdict, as a goal for the page does, so it runs the route
 /// that stood, and a repair it may need finds the browser free and not a page half loaded under another walk.
@@ -95,10 +123,14 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
         }
     }
     let asked = inputs.clone();
-    let mut called = do_call_fields(node, a, id.clone(), inputs, fields).await;
+    let (mut called, whole) = with_call_answer(do_call_fields(node, a, id.clone(), inputs, fields.clone())).await;
     // An answer that says the walked value and no word of the one this call gave answered the walk, whatever the
     // site's status says: handed back as ok, the caller reads another search's results as its own. A read only.
     if let (Ok(reply), Some(route)) = (called.as_mut(), store::load_route(&id).filter(|r| !r.write)) {
+        let whole_data = whole.as_ref().map(|answer| &answer.data);
+        let witnessed_zero = reply["records"].as_u64() == Some(0) && whole_data.is_some_and(|data| {
+            route.heard.records_at.as_deref().and_then(|place| learn::confirm::stable_list_at(data, place)).is_some()
+        });
         // A page that asks for a person, read back as the answer, is the site's check and not what was called for.
         let a_check = reply["data"].get("title").is_some() && reply["data"].get("text").and_then(Value::as_str).is_some_and(|t| t.chars().count() < 4000 && crate::challenge::wants_a_person(t));
         if reply["ok"].as_bool() == Some(true) && a_check {
@@ -106,7 +138,24 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
             reply["error"] = json!("the site answered with a page that asks for a person, not the page asked for");
             let page = json!({ "action": "look", "site": route.site, "url": route.root });
             crate::outcome::Said::new(crate::outcome::Outcome::Challenge, "call.asks_a_person").then("unbrowse_challenge", page).put(reply);
-        } else if reply["ok"].as_bool() == Some(true) && goal::answers_the_walk(&route, &asked, &reply["data"]) {
+        } else if reply["ok"].as_bool() == Some(true) && (witnessed_zero || goal::document_list_unready(reply, &route, &route.root)
+            && (reply["records"].is_null() || route.heard.document_records)) {
+            let ask = goal::Asked { url: &route.root, goal: &route.what, subject: &[], reworded: false, sibling: false, given: &asked };
+            if whole.as_deref().is_some_and(|answer| goal::native_empty_collection(reply, &route, &asked, answer)) {
+                crate::outcome::Said::new(crate::outcome::Outcome::AnsweredEmpty, "call.empty_collection").put(reply);
+            } else if let Some(mut empty) = whole.as_deref().and_then(|answer| {
+                goal::empty_page_reply(reply, &route, &ask, Some(answer), &fields, Some(goal::MISSING_RECORDS))
+            }) {
+                *reply = empty["result"].take();
+                crate::outcome::Said::new(crate::outcome::Outcome::AnsweredEmpty, "call.empty_page_search").put(reply);
+            } else {
+                reply["ok"] = json!(false);
+                reply["error"] = json!(goal::MISSING_RECORDS);
+                reply["data"] = Value::Null;
+                crate::outcome::Said::new(crate::outcome::Outcome::CallFailed, "call.missing_page_records").put(reply);
+            }
+        } else if reply["ok"].as_bool() == Some(true)
+            && goal::replay_answers_the_walk(&route, &asked, whole_data.unwrap_or(&reply["data"]), &reply["data"]) {
             reply["ok"] = json!(false);
             reply["error"] = json!("it answered what the route was learned on, not what this call asked: the value did not reach the site");
             crate::outcome::Said::new(crate::outcome::Outcome::CallFailed, "call.answers_the_walk").put(reply);
@@ -126,6 +175,11 @@ pub(crate) async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: Has
 /// The same, handing back `fields` of the answer besides the route's defaults (`*` for the whole of it).
 pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
     do_call_as_seen(node, a, id, inputs, fields, None).await
+}
+
+pub(super) async fn do_call_with_whole(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>) -> Result<(Value, Option<run::WholeAnswer>), Fail> {
+    let (reply, whole) = with_call_answer(do_call_fields(node, a, id, inputs, Vec::new())).await;
+    Ok((reply?, whole.map(Arc::unwrap_or_clone)))
 }
 
 /// The same, for a caller that chose the route by what it was when it looked (`seen_write`: whether it changed the
@@ -586,6 +640,10 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
         node.events.emit("activity", ());
         return Err((StatusCode::FORBIDDEN, why));
     }
+    // A route reads on over a secret never: its next page is worked out from the value sent, so a count over a code,
+    // a PIN or a card number the vault fills would hand back the secret plus one. Refused before the vault is opened
+    // or the owner is asked, with nothing sent.
+    pages_over_no_secret(&route, &inputs)?;
     let keys = node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let keep = crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let cards = vault::cards_in(&route, &inputs);
@@ -607,7 +665,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     let opener = node.clone();
     // A call that heals by walking its page again ends that walk on its ask's stop flag.
     let stop = super::mcp::ask_stop();
-    let r = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener))))
+    // An ask that said `browser: never` holds every call it makes to that, on the thread the call runs on.
+    let shut = browser_shut();
+    let r = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || run::with_the_browser_shut(shut, || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener)))))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)));
@@ -741,6 +801,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
             "ran_on": "this node, under its own session: the node that served the body never sees the call",
         });
     }
+    let _ = WHOLE_CALL.try_with(|slot| slot.set(r.whole));
     Ok(out)
 }
 
@@ -804,6 +865,19 @@ pub fn heal_frames(node: &Arc<Node>, route: &str) -> unbrowse_learn::screencast:
     node.walks.1.follow(&walk, move |note| events.emit("frame", note))
 }
 
+/// Refuses a call of a route that reads on to its next page with a secret: an input the route says is one, or one
+/// this call fills from the vault (a value naming a login, a code or a card), or whose default does. The next page is
+/// worked out from the value sent (`Paging::next`), so a count over it hands the secret back plus one.
+fn pages_over_no_secret(route: &store::Route, inputs: &HashMap<String, String>) -> Result<(), Fail> {
+    let Some(p) = &route.paging else { return Ok(()) };
+    let input = p.input();
+    let filled = inputs.get(input).or_else(|| route.inputs.iter().find(|i| i.name == input).and_then(|i| i.default.as_ref())).is_some_and(|v| vault::is_ref(v));
+    if p.over_secret(&route.graph) || filled {
+        return Err((StatusCode::FORBIDDEN, format!("this route reads on to its next page with {input}, a secret the vault fills: the next page would say it, so the call wasn't made and nothing reached the site. Give {input} a plain value, or use a route that reads on with a page number or a token the site hands over")));
+    }
+    Ok(())
+}
+
 /// A route's generic graph does not bind a charge amount and currency to the request it will send. Therefore every card
 /// route call asks the owner; a separate caller-supplied amount can never authorize it through a limit.
 async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route, inputs: &HashMap<String, String>, cards: &[vault::CardRef]) -> Result<(), Fail> {
@@ -822,6 +896,33 @@ async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit 1118 H4 (16 Nov H8): a call whose route reads on with a secret is refused before the vault is opened: an
+    /// input the route marks secret, or one the caller names a vault login, code or card for. A plain page number still
+    /// pages.
+    #[test]
+    fn a_call_never_reads_on_over_a_secret() {
+        let route = |secret: bool| {
+            let mut r = store::Route::from_graph("r".into(), "codes".into(), "https://bank.example/".into(), serde_json::from_value(serde_json::json!({
+                "provisional": false,
+                "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://bank.example/api/codes", "needs_browser": false, "sets_cookie": false, "fields": [
+                    { "loc": { "in": "query", "key": "pin" }, "class": "input", "name": "pin", "secret": secret },
+                ] }],
+            })).unwrap()).unwrap();
+            r.paging = Some(unbrowse_learn::paging::Paging::Count { input: "pin".into(), step: 1 });
+            r
+        };
+        let given = |v: &str| HashMap::from([("pin".to_string(), v.to_string())]);
+        let e = pages_over_no_secret(&route(true), &HashMap::new()).unwrap_err();
+        assert_eq!(e.0, StatusCode::FORBIDDEN);
+        assert!(e.1.contains("next page") && e.1.contains("nothing reached the site"), "{}", e.1);
+        assert!(pages_over_no_secret(&route(false), &given("vault:code:bank.example:me")).is_err(), "a vault code in a plain input");
+        assert!(pages_over_no_secret(&route(false), &given("vault:bank.example:me")).is_err(), "a vault login");
+        pages_over_no_secret(&route(false), &given("3")).unwrap();
+        let mut unpaged = route(true);
+        unpaged.paging = None;
+        pages_over_no_secret(&unpaged, &HashMap::new()).unwrap();
+    }
 
     /// A site that opts out for Unbrowse in its own /robots.txt is never called (R4.32): the call is refused before
     /// anything reaches the site, no line is written, the place the fetch took is given back, and nothing counts it a
@@ -1092,3 +1193,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 }
+
+#[cfg(test)]
+#[path = "call_cov_tests.rs"]
+mod call_cov_tests;
