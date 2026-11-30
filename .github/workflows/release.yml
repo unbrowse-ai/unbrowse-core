@@ -237,13 +237,13 @@ jobs:
       # The node reports its version from the workspace's; the tag is the only place it changes. The lockfile's
       # entries for the workspace's own crates follow it, so the build stays --locked to every other dependency.
       # What a fresh install starts with (app/src/build_config.rs), from the repository's variables. A release runs on
-      # Arc testnet unless UNBROWSE_DEFAULT_CHAIN names another (a local devnet needs Anvil, which an install doesn't
+      # Arc mainnet unless UNBROWSE_DEFAULT_CHAIN names another (a local devnet needs Anvil, which an install doesn't
       # have); its local use needs no chain at all until the owner signs in. The other variables, left unset, reach
       # the build empty, which is the build's own default.
       - name: Build the node and unb
         working-directory: unbrowse-node
         env:
-          UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-testnet' }}
+          UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-mainnet' }}
           UNBROWSE_SITE: ${{ vars.UNBROWSE_SITE }}
           UNBROWSE_SHARE_DEFAULT: ${{ vars.UNBROWSE_SHARE_DEFAULT }}
         run: |
