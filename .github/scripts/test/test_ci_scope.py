@@ -2,6 +2,7 @@
 says it can't read the change; everything else runs."""
 import importlib.util
 import io
+import os
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import subprocess
@@ -92,6 +93,24 @@ class ScopeTest(unittest.TestCase):
             # A scope job that failed runs the long job rather than leaving it out.
             self.assertIn("needs.scope.result != 'success'", job["if"], name)
             self.assertIn("!cancelled()", job["if"], name)
+
+    def test_ci_dispatch_reports_only_its_own_scope_outputs(self):
+        scope_job = yaml.safe_load(CI.read_text())["jobs"]["scope"]
+        step = next(step for step in scope_job["steps"] if step.get("id") == "scope")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / ".github/scripts/ci-scope.py"
+            script.parent.mkdir(parents=True)
+            script.symlink_to(SCRIPT.resolve())
+            outputs = root / "outputs"
+            summary = root / "summary"
+            subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, check=True,
+                           env={**os.environ, "EVENT": "workflow_dispatch", "GITHUB_OUTPUT": str(outputs),
+                                "GITHUB_STEP_SUMMARY": str(summary)}, capture_output=True, text=True)
+            expected = set(scope_job["outputs"])
+            self.assertEqual(set(outputs.read_text().splitlines()), {f"{job}=true" for job in expected})
+            summary_jobs = {line[2:].split(":", 1)[0] for line in summary.read_text().splitlines()[1:]}
+            self.assertEqual(summary_jobs, expected)
 
     def test_every_part_of_coverage_yml_is_gated_with_a_fallback(self):
         jobs = yaml.safe_load(COVERAGE.read_text())["jobs"]
