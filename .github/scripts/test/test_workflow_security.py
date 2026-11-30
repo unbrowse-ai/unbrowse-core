@@ -62,7 +62,7 @@ SAME_REPO_GUARD = "(github.event_name != 'pull_request' || github.event.pull_req
 # each matrix row's value: `needs.place.outputs[format('qa{0}', matrix.shard)]` reads qa1, qa2, ...
 PLACED = re.compile(r"^\$\{\{ fromJSON\(needs\.place\.outputs(?:\.(\w+)|\[format\('(\w+)\{0\}', matrix\.(\w+)\)\])\) \}\}$")
 # Hosted machines: Sengi's and GitHub's (no Blacksmith since 28 Nov 2026). Every other job (build, unit, lint, coverage) runs on one of these.
-HOSTED = re.compile(r"^(sengi-(basic|premium)-[248]-ubuntu-2404|ubuntu-[\d.]+(-arm)?|macos-[\d.]+|windows-\d{4})$")
+HOSTED = re.compile(r"^(boat(-(small|large|xlarge))?(/[^\s]+)*|sengi-(basic|premium)-[248]-ubuntu-2404|ubuntu-[\d.]+(-arm)?|macos-[\d.]+|windows-\d{4})$")
 # Environments holding the keys that sign what users install, or publish it.
 SHIP_ENVIRONMENTS = {"release", "targets-cosign"}
 # Workflows whose builds users install (release.yml: the programs, the installers and the Mac app; updates.yml: the
