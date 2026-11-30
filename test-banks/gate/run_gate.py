@@ -165,7 +165,8 @@ def saved_line(ids):
             + ", ".join(f"`{i}`" for i in ids) + ". These are the only routes this warm ask may replay.")
 
 
-SYSTEM = ("You are a careful web research agent in a benchmark. Follow the user's rules exactly and end "
+SYSTEM = ("You are a careful web research agent in a benchmark. Call Unbrowse tools directly through MCP. "
+          "Keep the Skill tool unused. Follow the user's rules exactly and end "
           "with the requested JSON block. If three attempts to access the same site fail with DNS, "
           "connection, or request-timeout errors, stop retrying that site. Changing its path, country, "
           "render mode or browsing tool does not reset those failures. Use another authoritative source "
