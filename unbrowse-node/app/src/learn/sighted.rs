@@ -113,6 +113,30 @@ impl QueryRecords {
         let changed: std::collections::HashSet<_> = self.titles.iter().filter(|r| !old.contains(r)).collect();
         changed.len() >= 2 && changed.len() * 10 > self.titles.len()
     }
+
+    /// Fallback when a route's first sighting predates `query_records` but kept `marks`: compare only titles within
+    /// the kept marks' hash window (up to `marks.last()` when truncated at `SAID`) so stale titles are never mistaken
+    /// for new ones.
+    pub(super) fn changed_from_marks(&self, marks: &[String]) -> bool {
+        let old: std::collections::HashSet<&str> = marks.iter().map(String::as_str).collect();
+        let cutoff = (marks.len() >= SAID).then(|| marks.last().map(String::as_str)).flatten();
+        let in_range: Vec<&str> = self.titles.iter().map(String::as_str)
+            .filter(|t| cutoff.is_none_or(|c| *t <= c))
+            .collect();
+        if in_range.is_empty() {
+            return false;
+        }
+        let changed: std::collections::HashSet<&str> = in_range.iter().copied().filter(|t| !old.contains(t)).collect();
+        if cutoff.is_some() {
+            !changed.is_empty() && changed.len() * 10 > in_range.len()
+        } else {
+            changed.len() >= 2 && changed.len() * 10 > in_range.len()
+        }
+    }
+
+    pub(super) fn has_titles(&self) -> bool {
+        self.titles.len() >= 2
+    }
 }
 
 /// What a confirming browse held the route's answer against.
