@@ -1,0 +1,32 @@
+{
+  "claim": "Sharing gates (recipe::of_route, setups::shared, listing::publish) refuse unorthodox login credentials, PII payloads, and PII descriptions while cleanly parameterizing multipart personal fields",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "pii_and_unorthodox_login",
+    "--quiet"
+  ],
+  "requires": [
+    "payloads-unorthodox-login-creden-source"
+  ],
+  "uses_evidence_from": [
+    "payloads-unorthodox-login-creden-source"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/detector/src/**",
+    "unbrowse-node/app/src/recipe.rs",
+    "unbrowse-node/app/src/setups.rs",
+    "unbrowse-node/app/src/listing.rs"
+  ],
+  "role": "behavioral",
+  "against": "b50a5d53",
+  "qualified": {
+    "at": "2026-11-30T14:44:08.472066+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

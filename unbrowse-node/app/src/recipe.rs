@@ -238,15 +238,19 @@ fn refuse(why: impl std::fmt::Display) -> String {
 fn identity_param(loc: &Loc, value: &str, url_template: &str) -> Option<String> {
     const PEOPLE: &[&str] = &["user", "account", "customer", "member", "profile", "cart", "tenant", "buyer", "seller", "uid"];
     let names_a_person = |key: &str| {
+        if unbrowse_detector::pii::is_credential_field(key) {
+            return false;
+        }
         let k: String = key.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-        PEOPLE.iter().any(|p| k.contains(p))
+        PEOPLE.iter().any(|p| k.contains(p)) || unbrowse_detector::pii::is_personal_field(key)
     };
     let digits = value.chars().any(|c| c.is_ascii_digit());
+    let personal_value = value.contains('@')
+        || unbrowse_detector::pii::is_personal_field(loc_name(loc)) && !value.trim().is_empty() && value.chars().count() <= 128;
     let id_like = !value.is_empty()
         && value.chars().count() <= 128
-        && !value.chars().any(char::is_whitespace)
         && !value.contains("://")
-        && (digits || value.chars().count() >= 10);
+        && (personal_value || (!value.chars().any(char::is_whitespace) && (digits || value.chars().count() >= 10)));
     if !id_like {
         return None;
     }
@@ -254,8 +258,12 @@ fn identity_param(loc: &Loc, value: &str, url_template: &str) -> Option<String> 
         // A header the browser writes by itself (`sec-fetch-user: ?1`) says how it asked, never whose account.
         Loc::Header(k) if unbrowse_learn::slots::is_carried_browser_header(&k.to_ascii_lowercase()) => None,
         Loc::Query(k) | Loc::Form(k) | Loc::Header(k) => names_a_person(k).then(|| k.clone()),
-        Loc::Json(pointer) | Loc::Part(_, pointer) => {
+        Loc::Json(pointer) => {
             let key = pointer.rsplit('/').next()?;
+            names_a_person(key).then(|| key.to_string())
+        }
+        Loc::Part(name, pointer) => {
+            let key = if pointer.is_empty() { name.as_str() } else { pointer.rsplit('/').next()? };
             names_a_person(key).then(|| key.to_string())
         }
         Loc::Path(i) => {
@@ -323,6 +331,27 @@ pub(crate) fn promote(url: &mut String, body: &mut Option<Body>, loc: &Loc, valu
                 }
             }
         }
+        Loc::Part(part_name, pointer) => {
+            if let Some(Body::Multipart { parts, .. }) = body.as_mut() {
+                if let Some(part) = parts.iter_mut().find(|p| &p.name == part_name) {
+                    if pointer.is_empty() {
+                        if part.text.as_deref() == Some(value) {
+                            part.text = None;
+                        }
+                    } else if let Some(json) = part.json.as_mut() {
+                        if let Some(slot) = json.pointer_mut(pointer).filter(|v| v.as_str() == Some(value)) {
+                            let kind = match slot {
+                                serde_json::Value::Number(_) => "number",
+                                serde_json::Value::Bool(_) => "bool",
+                                _ => "string",
+                            };
+                            *slot = serde_json::Value::Null;
+                            part.types.insert(pointer.clone(), kind.to_string());
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -380,22 +409,34 @@ fn loc_name(loc: &Loc) -> &str {
     match loc {
         Loc::Query(k) | Loc::Header(k) | Loc::Form(k) | Loc::Cookie(k) => k,
         Loc::Json(p) => p.rsplit('/').next().unwrap_or(p),
-        Loc::Part(n, _) => n,
+        Loc::Part(n, p) => {
+            if p.is_empty() {
+                n
+            } else {
+                p.rsplit('/').next().unwrap_or(n)
+            }
+        }
         Loc::Path(_) | Loc::Url => "",
     }
 }
 
 /// A fixed value the walk saw no public source for, refused wherever it sits (R2.2): anywhere (query, path, body,
-/// header) when the pinned detector reads it, alone and under its field's name, as a credential; and in a header other
-/// than HTTP's representation fields when it is shaped like a token. The reason names the place and the pattern, never
-/// the value. A random value under a plain name in a path or query (an id) is kept: on the measured routes that rule
-/// would have refused one recipe in five, none of them carrying a credential. `detect` off skips the detector's part:
-/// a served body's bytes are read whole by the detector before `check` (`share::fetch`), and the devnet drive's forced
-/// listing (`leak::may_list_leaks`) skips it on purpose.
+/// header) when the pinned detector reads it, alone and under its field's name, as a credential; when the PII scanner
+/// reads it as a password or unorthodox credential; and in a header other than HTTP's representation fields when it is
+/// shaped like a token. The reason names the place and the pattern, never the value. A random value under a plain name
+/// in a path or query (an id) is kept: on the measured routes that rule would have refused one recipe in five, none of
+/// them carrying a credential. `detect` off skips the detector's part: a served body's bytes are read whole by the
+/// detector before `check` (`share::fetch`), and the devnet drive's forced listing (`leak::may_list_leaks`) skips it on
+/// purpose.
 fn unsourced(at: &str, loc: &Loc, value: &str, detect: bool) -> Result<(), String> {
     if let Some(k) = unbrowse_detector::value_leaks(loc_name(loc), value.as_bytes()).filter(|_| detect) {
         let p = unbrowse_detector::pattern(k).map(|p| p.name).unwrap_or("a credential");
         return Err(refuse(format!("{at} carries a credential ({p}) the walk saw no public source for: it came from your session")));
+    }
+    if detect {
+        if let Some(hit) = unbrowse_detector::pii::value_is_pii(loc_name(loc), value).filter(|h| h.kind == unbrowse_detector::pii::Kind::Credential) {
+            return Err(refuse(format!("{at} carries {} the walk saw no public source for: it came from your session", hit.kind.label())));
+        }
     }
     if matches!(loc, Loc::Header(h) if !representation_field(h)) && token_shaped(value) {
         return Err(refuse(format!("{at} carries a token the walk saw no public source for: it came from your session")));
@@ -435,6 +476,7 @@ fn bare_root(root: &str) -> String {
 /// credential in the exact bytes that would be published (R6.36, prevent). The reason names the pattern and never the
 /// value.
 pub fn of_route(route: &store::Route) -> Result<Recipe, String> {
+    check_listing_text(&route.id, &route.what)?;
     let mut recipe = compile(route)?;
     // A route that needs a session carries the site's sign-in, with nothing of the owner's in it (`setups::shared`),
     // so a caller's node can sign in as its own owner and have what the owner has.
@@ -447,6 +489,21 @@ pub fn of_route(route: &store::Route) -> Result<Recipe, String> {
     leaks(&canonical(&recipe))?;
     split_card(&recipe)?;
     Ok(recipe)
+}
+
+/// Refuses a listing's public metadata (`route_id`, `description` / `route.what`) when it carries PII or a credential.
+/// Listings spread over gossip and index nodes before anyone fetches the body, so personal data in a description would
+/// leak publicly. Never repeats the matched value.
+pub fn check_listing_text(route_id: &str, description: &str) -> Result<(), String> {
+    for (what, text) in [("the route's description", description), ("the route's id", route_id)] {
+        if text.is_empty() {
+            continue;
+        }
+        if let Err(_) = leaks(text.as_bytes()) {
+            return Err(refuse(format!("{what} carries personal data or a credential. Nothing was listed; edit it and list again")));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a recipe one of whose steps carries a card number split across its fixed values (`card::split_across`):
@@ -476,11 +533,14 @@ pub fn leaks(bytes: &[u8]) -> Result<(), String> {
         return Err(format!("{LEAK_REFUSAL} found a card number in the body (a run of 13 to 19 digits that passes the card check digit). Nothing was listed; take it out of the route and list it again"));
     }
     let hits = unbrowse_detector::scan(bytes);
-    if hits.is_empty() {
-        return Ok(());
+    if !hits.is_empty() {
+        let names: Vec<String> = hits.iter().filter_map(|h| unbrowse_detector::pattern(h.pattern)).map(|p| format!("{} ({})", p.name, p.family)).collect();
+        return Err(format!("{LEAK_REFUSAL} ({}) found a credential in the body: {}. Nothing was listed; take it out of the route and list it again", unbrowse_detector::VERSION, names.join(", ")));
     }
-    let names: Vec<String> = hits.iter().filter_map(|h| unbrowse_detector::pattern(h.pattern)).map(|p| format!("{} ({})", p.name, p.family)).collect();
-    Err(format!("{LEAK_REFUSAL} ({}) found a credential in the body: {}. Nothing was listed; take it out of the route and list it again", unbrowse_detector::VERSION, names.join(", ")))
+    if let Some(hit) = unbrowse_detector::pii::find_anywhere(bytes) {
+        return Err(format!("{LEAK_REFUSAL} found {} in the body. Nothing was listed; take it out of the route and list it again", hit.kind.label()));
+    }
+    Ok(())
 }
 
 /// The recipe for `route`: everything a call needs, with every cookie, token, authorisation value, session value, value
@@ -507,6 +567,19 @@ fn owners_cookie_in(text: &str, decoded: &str, site: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether any saved vault account name for `site` still appears in `text` or `decoded` (raw or encoded).
+fn owners_vault_account_in(text: &str, decoded: &str, site: &str) -> bool {
+    const MIN_ACCOUNT: usize = 4;
+    let site = unbrowse_learn::identity::site_of(site.split(':').next().unwrap_or(site));
+    if site.is_empty() {
+        return false;
+    }
+    crate::vault::list()
+        .into_iter()
+        .filter(|l| unbrowse_learn::identity::site_of(&l.site) == site && l.account.chars().count() >= MIN_ACCOUNT)
+        .any(|l| still_carries(text, &l.account) || still_carries(decoded, &l.account))
 }
 
 pub fn compile(route: &store::Route) -> Result<Recipe, String> {
@@ -769,6 +842,11 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     // across the owner's own walks, which all carried the same one.
     if let Some(name) = owners_cookie_in(&text, &decoded, &route.site) {
         return Err(refuse(format!("the owner's cookie {name} for this site still appears in the route: what the site handed the owner's browser never leaves this node")));
+    }
+    // Any account name the owner keeps in their vault for this site appears nowhere either: even under an unorthodox
+    // key name (`u`, `x1`, `d`) or encoded in base64/percent, the owner's own login account never leaves this node.
+    if owners_vault_account_in(&text, &decoded, &route.site) {
+        return Err(refuse("the owner's saved account for this site still appears in the route: what the vault holds never leaves this node"));
     }
     // And a value the fragment carried appears nowhere at all, whatever its length: the body isn't listed rather than
     // trusting that a short one is a coincidence. Its format name is the only text not the route's own.
@@ -2793,5 +2871,80 @@ mod tests {
             let b = canonical(&r);
             assert!(recheck(&b, &content_id(&b), Egress::Own).is_err(), "{loc}: a served body with it is refused");
         }
+    }
+
+    /// Audit: unorthodox login routes carrying short passwords, Basic auth, GraphQL mutations, double-encoded JSON,
+    /// base64 payloads, or XML login bodies are refused before sharing, and the error never repeats the secret.
+    #[test]
+    fn pii_and_unorthodox_login_payloads_are_refused() {
+        let seen = serde_json::json!({ "exchange": 0, "url": "https://shop.example/login", "at": { "from": "text", "before": "v=\"", "after": "\"" } });
+        let post_json = |key: &str, value: &str, origin: Value| {
+            let mut s = step("https://shop.example/api/auth", serde_json::json!([
+                field(serde_json::json!({ "in": "json", "key": format!("/{key}") }), serde_json::json!({ "class": "constant", "value": value, "origin": origin })),
+            ]));
+            s["method"] = serde_json::json!("POST");
+            s["body"] = serde_json::json!({ "kind": "json", "template": { key: value }, "types": {} });
+            route_of(serde_json::json!([s]))
+        };
+        let cases = [
+            ("password", "hunter2", Value::Null),
+            ("pwd", "MyPass12!", Value::Null),
+            ("passphrase", "correct horse battery staple", Value::Null),
+            ("auth", "Basic YWxpY2VAY29ycC5jb206aHVudGVyMg==", Value::Null),
+            ("query", "mutation { login(email: \"alice@corp.com\", password: \"hunter2\") { ok } }", Value::Null),
+            ("payload", "{\"u\":\"alice@corp.com\",\"pwd\":\"MySecret12!\"}", Value::Null),
+            ("blob", "eyJ1c2VyIjoiYWxpY2VAY29ycC5jb20iLCJwYXNzIjoiaHVudGVyMiJ9", Value::Null),
+            ("xml", "<login><username>alice@corp.com</username><password>hunter2</password></login>", Value::Null),
+            // Even when the learner marked origin: Some(_) (e.g. site echoed user's email/phone on page)
+            ("note", "contact alice.smith@company.co.uk", seen.clone()),
+            ("memo", "reach me at +1-415-555-0199", seen.clone()),
+        ];
+        for (key, val, origin) in cases {
+            let r = post_json(key, val, origin);
+            let e = of_route(&r).expect_err(&format!("{key}={val} must be refused before sharing"));
+            assert!(!e.contains(val), "refusal for {key} must never repeat the secret/PII: {e}");
+        }
+        // Structured personal fields (e.g. `contact_email`) are programmatically promoted to caller params and blanked
+        // from the template, even when `origin` was `Some(_)`.
+        let promoted = of_route(&post_json("contact_email", "alice.smith@company.co.uk", seen)).expect("structured email field promotes cleanly");
+        let bytes = text(&promoted);
+        assert!(!bytes.contains("alice.smith@company.co.uk"), "promoted email must not remain in canonical recipe: {bytes}");
+        assert!(promoted.params.iter().any(|p| p.name == "contact_email" && p.default.is_none()));
+    }
+
+    /// Audit: promoting a personal field in a multipart body blanks it from the part's text and JSON template too.
+    #[test]
+    fn pii_and_unorthodox_login_multipart_promote_blanks_part() {
+        let mut s = step("https://shop.example/api/profile", serde_json::json!([
+            field(serde_json::json!({ "in": "part", "key": ["user_id", ""] }), serde_json::json!({ "class": "constant", "value": "user_99887766", "origin": null })),
+            field(serde_json::json!({ "in": "part", "key": ["meta", "/account_email"] }), serde_json::json!({ "class": "constant", "value": "alice@corp.com", "origin": null })),
+        ]));
+        s["method"] = serde_json::json!("POST");
+        s["body"] = serde_json::json!({
+            "kind": "multipart",
+            "boundary": "----WebKitFormBoundary7MA4YWxkTrZu0gW",
+            "parts": [
+                { "name": "user_id", "text": "user_99887766" },
+                { "name": "meta", "json": { "account_email": "alice@corp.com" }, "types": {} },
+            ]
+        });
+        let r = route_of(serde_json::json!([s]));
+        let compiled = of_route(&r).expect("personal multipart fields should promote cleanly to params without leaking");
+        let bytes = text(&compiled);
+        assert!(!bytes.contains("user_99887766"), "multipart text leaked: {bytes}");
+        assert!(!bytes.contains("alice@corp.com"), "multipart json leaked: {bytes}");
+    }
+
+    /// Audit: a route whose description (`route.what`) carries PII or credentials is refused before listing.
+    #[test]
+    fn pii_and_unorthodox_login_listing_description_is_checked() {
+        let mut r = route_of(serde_json::json!([step("https://shop.example/api/orders", serde_json::json!([]))]));
+        r.what = "Check orders for alice.smith@company.co.uk".into();
+        let e = of_route(&r).expect_err("listing description with email must be refused");
+        assert!(!e.contains("alice.smith@company.co.uk"), "refusal must not repeat email: {e}");
+
+        r.what = "Call +1-415-555-0199 support".into();
+        let e = of_route(&r).expect_err("listing description with phone must be refused");
+        assert!(!e.contains("415-555-0199"), "refusal must not repeat phone: {e}");
     }
 }

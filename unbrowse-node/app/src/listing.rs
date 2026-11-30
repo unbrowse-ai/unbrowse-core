@@ -1135,6 +1135,7 @@ fn next_listing(book: &Book, route_id: &str, content_id: &str, terms: &Terms, ag
 
 #[allow(clippy::too_many_arguments)] // Two callers, each `publish`'s own arguments and whether it lists again.
 async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str, route_id: &str, description: &str, recipe: &Recipe, fee: f64, again: bool) -> Result<Option<Proven>, String> {
+    recipe::check_listing_text(route_id, description)?;
     let d = chain.deployed()?;
     let domain = chain::domain(&d);
     let body = serde_json::to_value(recipe).map_err(|_| "the route body could not be serialized")?;
