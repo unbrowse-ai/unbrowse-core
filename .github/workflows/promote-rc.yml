@@ -34,6 +34,7 @@ jobs:
     name: Promote release candidate to main
     runs-on: boat-small
     permissions:
+      actions: read
       contents: write
       pull-requests: write
     steps:
@@ -104,17 +105,26 @@ jobs:
           fi
           echo "url=${pr_url}" >> "$GITHUB_OUTPUT"
           echo "PR ready: ${pr_url}" >> "$GITHUB_STEP_SUMMARY"
-      - name: Merge to main and push release tag
+      - name: Enforce promotion gates, merge to main, and push release tag
         if: ${{ inputs.merge_and_tag == true }}
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ steps.pr.outputs.url }}
+          RC_SHA: ${{ steps.plan.outputs.rc_sha }}
+          RC_TREE: ${{ steps.plan.outputs.rc_tree }}
           VERSION: ${{ steps.plan.outputs.version }}
         run: |
+          # Hard promotion gates: nothing merges to main unless every push workflow on release/X.Y (CI, Coverage,
+          # Gate bank, Gate 1k, Promotion gate) is green and promotion-gate.sh passes on that exact tree SHA.
+          python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$RC_SHA" --event push --wait 10800
+          status=0
+          sh .github/scripts/promotion-gate.sh "$RC_TREE" "$RUNNER_TEMP/promotion" || status=$?
+          cat "$RUNNER_TEMP/promotion/verdict.md" >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" = 0 ] || exit "$status"
           gh pr merge "$PR_URL" --repo "$GITHUB_REPOSITORY" --squash
           git fetch origin main
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "v${VERSION}" origin/main -m "Release v${VERSION}"
           git push origin "refs/tags/v${VERSION}"
-          echo "Merged and tagged \`v${VERSION}\` on \`main\`; \`release.yml\` will now publish the production GitHub Release." >> "$GITHUB_STEP_SUMMARY"
+          echo "Promotion gates passed, merged, and tagged \`v${VERSION}\` on \`main\`; \`release.yml\` will now publish the production GitHub Release." >> "$GITHUB_STEP_SUMMARY"

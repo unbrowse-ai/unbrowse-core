@@ -22,7 +22,7 @@ on:
       shards:
         description: how many jobs the 1,000 sites are dealt into, side by side
         type: string
-        default: "25"
+        default: "40"
 
 concurrency:
   group: gate-1k-${{ github.ref }}
@@ -41,7 +41,7 @@ jobs:
     uses: ./.github/workflows/gate-bank.yml
     with:
       scope: top1k
-      shards: ${{ inputs.shards || '25' }}
+      shards: ${{ inputs.shards || '40' }}
     secrets:
       OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
       OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
