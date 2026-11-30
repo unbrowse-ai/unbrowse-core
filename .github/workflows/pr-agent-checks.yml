@@ -54,7 +54,7 @@ jobs:
   scope:
     name: What this change reaches (agent checks)
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       contents: read
@@ -90,7 +90,7 @@ jobs:
     name: Where the agent jobs run
     needs: scope
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: read
@@ -125,7 +125,7 @@ jobs:
   security:
     name: Workflow security test
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 10
     permissions:
       contents: read
@@ -139,7 +139,7 @@ jobs:
     name: Build the node once
     needs: scope
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
-    runs-on: macos-15
+    runs-on: boat-large
     timeout-minutes: 45
     permissions:
       contents: read
@@ -546,10 +546,12 @@ jobs:
   # reference that is not right now ("changed" until a person re-reads that site by hand). Live sites change on their
   # own: a red slice is read site by site, with the same task on staging, before it is called this change's.
   # On Lewis's Mac only (the place job's `mac-only`), queued for it while it is busy: its timeout counts from the start.
+  # An empty place is a repository with no own Mac outside unbrowse-ai/unbrowse-core (the public mirror, whose tree core
+  # already gated): skipped there, with the place job's notice, and the verdict takes that skip. In core it never is.
   slice:
     name: Gate bank (slice)
     needs: [scope, place, security, build]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && ((needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') && needs.place.outputs.slice != '')
     environment: pr-agent-checks
     runs-on: ${{ fromJSON(needs.place.outputs.slice) }}
     timeout-minutes: 60
@@ -750,7 +752,7 @@ jobs:
     name: QA report
     needs: [scope, qa]
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (always() && needs.qa.result != 'skipped')
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 15
     permissions:
       contents: read
@@ -821,7 +823,7 @@ jobs:
     needs: [scope, place, security, build, qa, skills, slice, report]
     if: always()
     # It runs for a fork's pull request too (to be red), so it runs on a hosted machine, never one of Lewis's (UNB-166).
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions: {}
     steps:
@@ -831,10 +833,17 @@ jobs:
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           QA_SCOPE: ${{ needs.scope.outputs.qa }}
           RESULTS: ${{ toJSON(needs) }}
+          # The slice skipped because this repository has no own Mac: only outside unbrowse-ai/unbrowse-core, and only
+          # when the place job succeeded and placed it nowhere ("gate slice skipped" in its notice).
+          SLICE_SKIP_OK: ${{ github.repository != 'unbrowse-ai/unbrowse-core' && needs.place.result == 'success' && needs.place.outputs.slice == '' }}
         run: |
           if [ "$DRAFT" != false ]; then echo "::error::A draft: the agent checks run when it is marked ready for review"; exit 1; fi
           if [ "$SAME_REPO" != true ]; then echo "::error::From a fork: the agent checks run only on a branch of this repository; push its commits to one"; exit 1; fi
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if [ "$SLICE_SKIP_OK" = true ] && echo "$RESULTS" | jq -e '.slice.result == "skipped"' > /dev/null; then
+            echo "::notice::gate slice skipped: this repo has no own Mac; the same tree was gated in unbrowse-ai/unbrowse-core"
+            RESULTS=$(echo "$RESULTS" | jq -c '.slice.result = "success"')
+          fi
           if [ "$QA_SCOPE" = false ]; then
             echo "$RESULTS" | jq -e 'length == 8 and .scope.result == "success" and .security.result == "success" and (to_entries | all(.value.result == "success" or .value.result == "skipped"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
           else
