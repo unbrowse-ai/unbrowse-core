@@ -38,6 +38,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      statuses: write
     uses: ./.github/workflows/gate-bank.yml
     with:
       scope: top1k

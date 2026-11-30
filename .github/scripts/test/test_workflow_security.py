@@ -428,7 +428,8 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertRegex(qa, r"(?m)^  push:\n    branches: \[staging, main\]\n")
         self.assertNotIn("pull_request", qa.split("\njobs:")[0].split("\non:")[1])
         self.assertNotRegex(qa, r"(?m)^\s*pull_request(?:_target)?:")
-        self.assertIn("cancel-in-progress: true", qa)
+        # Never cancel in-flight staging/main QA+bench runs on rapid merges (30 Nov 2026).
+        self.assertIn("cancel-in-progress: false", qa)
         # It posts on no pull request, so no job of it holds a permission to: its report goes in the run's summary.
         self.assertNotIn("pull-requests: write", qa)
         self.assertNotIn("gh pr comment", qa)
