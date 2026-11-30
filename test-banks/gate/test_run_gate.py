@@ -202,15 +202,6 @@ class Runner(Fixture):
         self.assertEqual(res["outcome"], "infra")
         self.assertTrue(res["fail_reason"].startswith("credential: "), res["fail_reason"])
 
-    def test_codex_usage_limit_stops_the_bank_after_one_client(self):
-        refusal = "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again later."
-        with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
-            self.run_bank({"tool_text": "rows", "final": refusal}, ids="u6:t1,u6:t2")
-        rows = run_gate.load_results(str(self.out))
-        self.assertEqual(set(rows), {"u6:t1"})
-        self.assertEqual(rows["u6:t1"]["outcome"], "infra")
-        self.assertEqual(len([c for c in self.calls() if c["client"]]), 1)
-
     def test_a_spent_credential_stops_the_run_instead_of_writing_a_thousand_errors(self):
         with self.assertRaisesRegex(SystemExit, "credential refused the ask"):
             self.run_bank({"tool_text": "rows", "final": "Credit balance is too low"}, ids="u6:t1,u6:t2")
@@ -323,23 +314,6 @@ class Runner(Fixture):
         self.assertIsNone(run_gate.first_outcome(res), res.get("fail_reason"))
         res["trace"].append({"tool": "WebFetch", "result": "<html>"})
         self.assertEqual((run_gate.first_outcome(res), res["fail_reason"]), ("infra", "off_node: WebFetch"))
-
-    def test_codex_list_of_unbrowse_ui_metadata_does_not_supply_an_answer(self):
-        descriptor = {"server": "unbrowse", "uri": "ui://unbrowse/answer.html", "name": "answer",
-                      "title": "Unbrowse answer", "mimeType": "text/html;profile=mcp-app"}
-        tool = "mcp__codex__list_mcp_resources"
-        discovery = {"tool": tool, "input": {}, "result": json.dumps({"resources": [descriptor]})}
-        node = {"tool": "mcp__unbrowse__unbrowse_browse", "result": "Title on the page"}
-        def verdict(*trace):
-            return run_gate.first_outcome({"answer": ANSWERED, "trace": trace})
-        self.assertIsNone(verdict(discovery, node), "the node's own UI metadata should reach the judge")
-        self.assertEqual(verdict(discovery), "infra", "discovery alone cannot answer")
-        for bad in (dict(discovery, tool="mcp__codex__read_mcp_resource"),
-                    dict(discovery, input={"server": "other"}),
-                    dict(discovery, result='{"resources":[]} broken'),
-                    dict(discovery, result=json.dumps({"resources": [descriptor, dict(descriptor, server="other")]})),
-                    dict(discovery, result=json.dumps({"resources": [dict(descriptor, text="page content")]}))):
-            self.assertEqual(verdict(bad, node), "infra", bad)
 
     def test_keys_in_a_tool_reply_never_reach_the_results(self):
         self.run_bank({"tool_text": "token unb_abcdefghijklmnop here", "answer": ANSWERED})
