@@ -27,7 +27,7 @@ permissions: {}
 jobs:
   promote:
     name: Promote release candidate to main
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     permissions:
       contents: write
       pull-requests: write
