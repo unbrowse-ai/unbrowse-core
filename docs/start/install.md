@@ -121,15 +121,13 @@ yourself: `unbrowse-node agent-user install`, then `unbrowse-node agent-user run
 
 ## 5. Which chain it runs on
 
-A release runs on Arc testnet. A fresh install runs on the network its build names (`UNBROWSE_DEFAULT_CHAIN`,
-`app/src/build_config.rs` `default_chain`); a release names Arc testnet, and a build from source names none, so it
+A release runs on Arc mainnet. A fresh install runs on the network its build names (`UNBROWSE_DEFAULT_CHAIN`,
+`app/src/build_config.rs` `default_chain`); a release names Arc mainnet, and a build from source names none, so it
 runs on the local **devnet**, which the app shows as **Test mode**: an Anvil on `127.0.0.1:8546` with its state in
 `~/.unbrowse/devnet`, which forks Arc testnet and on which the node sets up its own test money and contracts.
 
-Payments aren't open on Arc testnet yet: neither Arc network file (`unbrowse-node/app/networks/arc-testnet.json`,
-`arc-mainnet.json`) names a deployment, so a node there learns and calls routes and joins the peer network, and the
-app says "Payments aren't open on this network yet"
-([TROUBLESHOOTING.md](../TROUBLESHOOTING.md#settlement-isnt-deployed-on-arc-testnet-yet)). `unbrowse-node chain <name>`
-moves a node. What things cost: [MONEY.md](../MONEY.md); the first steps of a new owner: [ONBOARDING.md](../ONBOARDING.md).
+Both Arc network files (`unbrowse-node/app/networks/arc-mainnet.json`, `arc-testnet.json`) carry live deployments;
+`unbrowse-node chain <name>` moves a node between networks. What things cost: [MONEY.md](../MONEY.md); the first steps
+of a new owner: [ONBOARDING.md](../ONBOARDING.md).
 
 Next: [Your first call](your-first-call.md).
