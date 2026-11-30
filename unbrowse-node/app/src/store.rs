@@ -788,16 +788,20 @@ impl Route {
                 let mut took = false;
                 for f in step.fields.iter_mut().filter(|f| f.loc == loc) {
                     if let Class::Constant { value, .. } | Class::Unconfirmed { value } = &mut f.class {
-                        if value.contains(&sits) {
-                            *value = value.replace(&sits, &mark);
+                        let next = unbrowse_learn::graph::swapped(value, &sits, &mark);
+                        if next != *value {
+                            *value = next;
                             took = true;
                         }
                     }
                 }
                 if let (Loc::Json(pointer), Some(unbrowse_learn::Body::Json { template, .. })) = (&loc, step.body.as_mut()) {
-                    if let Some(serde_json::Value::String(s)) = template.pointer_mut(pointer).filter(|v| v.as_str().is_some_and(|s| s.contains(&sits))) {
-                        *s = s.replace(&sits, &mark);
-                        took = true;
+                    if let Some(serde_json::Value::String(s)) = template.pointer_mut(pointer) {
+                        let next = unbrowse_learn::graph::swapped(s, &sits, &mark);
+                        if next != *s {
+                            *s = next;
+                            took = true;
+                        }
                     }
                 }
                 if let Loc::Query(ref key) = loc {
@@ -812,12 +816,13 @@ impl Route {
                                     return pair.to_string();
                                 }
                                 let dv = percent_encoding::percent_decode_str(&raw_v.replace('+', " ")).decode_utf8_lossy().into_owned();
-                                if !dv.contains(&sits) {
+                                let next = unbrowse_learn::graph::swapped(&dv, &sits, &mark);
+                                if next == dv {
                                     return pair.to_string();
                                 }
                                 changed = true;
-                                let replaced = dv
-                                    .split(&sits)
+                                let replaced = next
+                                    .split(&mark)
                                     .map(|part| url::form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>())
                                     .collect::<Vec<_>>()
                                     .join(&mark);
@@ -838,9 +843,10 @@ impl Route {
                     let mut segs: Vec<String> = head.split('/').map(String::from).collect();
                     // `scheme://host/seg0/seg1/...` puts path segment `idx` at `idx + 3`.
                     if let Some(seg) = segs.get_mut(idx + 3) {
-                        let dv = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
-                        if dv.contains(&sits) {
-                            *seg = dv.replace(&sits, &mark);
+                        let dv = percent_encoding::percent_decode_str(seg).decode_utf8_lossy().into_owned();
+                        let next = unbrowse_learn::graph::swapped(&dv, &sits, &mark);
+                        if next != dv {
+                            *seg = next;
                             step.url = match tail {
                                 Some(q) => format!("{}?{q}", segs.join("/")),
                                 None => segs.join("/"),

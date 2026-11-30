@@ -327,9 +327,9 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
                 // A route learned before `query_records` existed still holds the first sighting's marks: require
                 // the fulfilled query's titles to differ from those marks by the same threshold as `changed_from`.
                 None if !h.marks.is_empty() => current.changed_from_marks(&h.marks),
-                None => current.has_titles(),
+                None => false,
             },
-            None => current.has_titles(),
+            None => false,
         });
     if let Some(current) = changed_query {
         return Ok((Some(current.place), now[0].clone()));
@@ -2279,9 +2279,10 @@ mod tests {
         assert!(matches!(verdict, Err(Unlearned::Unwalkable(_))), "{:?}", verdict.map(|c| c.verdict));
     }
 
-    /// A route learned before `query_records` existed (its first sighting holds `marks`/`rows` with `query_records: None`,
-    /// or has no saved first sighting answer) still confirms a fulfilled query cache entry keyed by the new input when its
-    /// records differ from the first sighting, and still rejects stale records.
+    /// A route learned before `query_records` existed (its first sighting holds `marks`/`rows` with `query_records: None`)
+    /// still confirms a fulfilled query cache entry keyed by the new input when its records differ from the first sighting,
+    /// while rejecting stale records (including unchanged titles with double spaces) and rejecting unverified records when
+    /// no first sighting exists.
     #[test]
     fn confirms_fulfilled_query_records_when_first_sighting_lacks_query_records() {
         let home = store::scratch_home("calls-first-legacy-query-records");
@@ -2301,12 +2302,14 @@ mod tests {
                 "navigation": (0..300).map(|n| serde_json::json!({"title": format!("site navigation label {n}")})).collect::<Vec<_>>()
             })
         };
-        let old = ["Brass Recital", "Harp Quartet", "Riverside Revue", "Folk Weekend", "Piano Night"];
+        let old = ["Brass  Recital", "Harp  Quartet", "Riverside Revue", "Folk Weekend", "Piano Night"];
         let new = ["Modern Dance", "Fiddlers", "The Festival", "Singing Practice", "Stage Night"];
-        // Case 1: no first sighting answer saved at all (e.g. legacy route with failed first sighting).
-        let (place, said) = by_its_call(&route, &glass(), &page("glass", "fulfilled", &new))
-            .expect("fulfilled query_records for the new input should confirm even without a prior sighting");
-        assert_eq!((place.as_deref(), said.as_str()), (Some("state/queries/searchEvents/data/events"), "glass"));
+        // Case 1: no first sighting answer saved at all — without a baseline, titles that don't name the new input
+        // must NOT confirm (stale rows could otherwise pass under a new cache key).
+        assert!(
+            by_its_call(&route, &glass(), &page("glass", "fulfilled", &old)).is_err(),
+            "without a first sighting, stale rows that do not name the new value must be rejected"
+        );
         assert!(by_its_call(&route, &glass(), &page("glass", "pending", &new)).is_err(), "in-flight entry must still fail");
         assert!(by_its_call(&route, &glass(), &page("brass", "fulfilled", &new)).is_err(), "old query key must still fail");
 
@@ -2322,7 +2325,10 @@ mod tests {
         let (place, said) = by_its_call(&route, &glass(), &page("glass", "fulfilled", &new))
             .expect("legacy sighting without query_records should confirm when fulfilled titles changed");
         assert_eq!((place.as_deref(), said.as_str()), (Some("state/queries/searchEvents/data/events"), "glass"));
-        assert!(by_its_call(&route, &glass(), &page("glass", "fulfilled", &old)).is_err(), "stale titles must still be rejected");
+        assert!(
+            by_its_call(&route, &glass(), &page("glass", "fulfilled", &old)).is_err(),
+            "unchanged titles (including double-space titles) must be rejected against legacy marks"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 }
