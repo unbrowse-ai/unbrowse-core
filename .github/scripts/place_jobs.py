@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Where each agent job of this run goes: one of Lewis's own runners when one is free, else a hosted machine (UNB-166):
-Sengi for Linux, GitHub's macos-15 for macOS.
+Boat for Linux, GitHub's macos-15 for macOS.
 
     place_jobs.py qa=mac check=mac slice=mac skills=linux
 
@@ -42,7 +42,7 @@ import sys
 import urllib.request
 from datetime import datetime, timezone
 
-FALLBACK = {"mac": "macos-15", "linux": "sengi-premium-2-ubuntu-2404"}
+FALLBACK = {"mac": "macos-15", "linux": "boat"}
 # A job that runs on Lewis's Mac and nowhere else, never a hosted fallback: the gate bank's slice (Lewis, 28 Nov 2026).
 MAC_ONLY = "mac-only"
 DEFAULT_SLOTS = {"mac": 1, "linux": 4}
