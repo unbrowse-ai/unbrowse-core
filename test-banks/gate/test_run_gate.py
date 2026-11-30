@@ -310,7 +310,8 @@ class Runner(Fixture):
         args = [c for c in self.calls() if c["client"]][0]["args"]
         self.assertEqual(args[args.index("--allowedTools") + 1], "mcp__unbrowse")
         self.assertIn("--strict-mcp-config", args)
-        for tool in ("Bash", "WebFetch", "WebSearch", "Read", "Write"):
+        self.assertIn("Call Unbrowse tools directly through MCP", args[args.index("--system-prompt") + 1])
+        for tool in ("Bash", "WebFetch", "WebSearch", "Read", "Write", "Skill"):
             self.assertIn(tool, args[args.index("--disallowedTools") + 1].split(","))
 
 
