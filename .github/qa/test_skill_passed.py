@@ -115,27 +115,25 @@ class Workflows(unittest.TestCase):
         self.qa = (WORKFLOWS / "qa.yml").read_text()
         self.pr = (WORKFLOWS / "pr-agent-checks.yml").read_text()
 
-    def test_both_workflows_look_the_same_key_up_before_any_session(self):
-        for name, text in (("qa.yml", self.qa), ("pr-agent-checks.yml", self.pr)):
-            steps = jobs(text)["skills"]["steps"]
-            with self.subTest(workflow=name):
-                key = next(i for i, s in enumerate(steps) if "id: inputs" in s)
-                look = next(i for i, s in enumerate(steps) if "id: passed" in s)
-                self.assertIn(KEY_STEP, steps[key])
-                self.assertEqual(look, key + 1)
-                self.assertIn("uses: actions/cache/restore@", steps[look])
-                self.assertIn("path: .skill-triggers-passed", steps[look])
-                self.assertIn("key: ${{ steps.inputs.outputs.key }}", steps[look])
-                self.assertIn("lookup-only: true", steps[look])
-                self.assertNotIn("restore-keys", steps[look], "only an exact match is a pass")
-                preflight = [s for s in steps[1:key] if "name: Check the subscription OAuth grant" in s]
-                self.assertEqual(len(preflight), 1)
-                self.assertEqual(condition(preflight[0]), "")
-                self.assertEqual(preflight[0].strip().splitlines()[-1].strip(),
-                                 "run: python3 -I .github/scripts/agent_cli.py --check-subscription")
-                self.assertFalse(any(SPENDS.search(code(s)) for s in steps[1:key] if s not in preflight),
-                                 "nothing is spent before the lookup")
-                self.assertEqual(unguarded(steps), [])
+    def test_qa_workflow_looks_the_same_key_up_before_any_session(self):
+        steps = jobs(self.qa)["skills"]["steps"]
+        key = next(i for i, s in enumerate(steps) if "id: inputs" in s)
+        look = next(i for i, s in enumerate(steps) if "id: passed" in s)
+        self.assertIn(KEY_STEP, steps[key])
+        self.assertEqual(look, key + 1)
+        self.assertIn("uses: actions/cache/restore@", steps[look])
+        self.assertIn("path: .skill-triggers-passed", steps[look])
+        self.assertIn("key: ${{ steps.inputs.outputs.key }}", steps[look])
+        self.assertIn("lookup-only: true", steps[look])
+        self.assertNotIn("restore-keys", steps[look], "only an exact match is a pass")
+        preflight = [s for s in steps[1:key] if "name: Check the subscription OAuth grant" in s]
+        self.assertEqual(len(preflight), 1)
+        self.assertEqual(condition(preflight[0]), "")
+        self.assertEqual(preflight[0].strip().splitlines()[-1].strip(),
+                         "run: python3 -I .github/scripts/agent_cli.py --check-subscription")
+        self.assertFalse(any(SPENDS.search(code(s)) for s in steps[1:key] if s not in preflight),
+                         "nothing is spent before the lookup")
+        self.assertEqual(unguarded(steps), [])
 
     def test_the_guard_check_can_fail(self):
         steps = jobs(self.qa)["skills"]["steps"]

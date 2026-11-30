@@ -802,7 +802,7 @@ class WorkflowSecurityTest(unittest.TestCase):
                 if str(step.get("uses", "")).startswith("actions/checkout@"):
                     self.assertNotIn("ref", step.get("with") or {}, f"job {name} checks out a ref other than the merge commit")
                 self.assertFalse(str(step.get("uses", "")).startswith(("actions/cache/save@", "actions/cache@")), f"job {name} saves a cache")
-        self.assertEqual(with_secret, {"qa", "skills", "slice"}, "the model's jobs, and no other, hold the credential")
+        self.assertEqual(with_secret, {"slice"}, "only the gate slice job holds the model credential")
         # This test runs on the pull request's own workflows before any job holding the credential may start.
         security = jobs["security"]
         self.assertNotIn("secrets", str(security))
@@ -869,7 +869,7 @@ class WorkflowSecurityTest(unittest.TestCase):
 
     def test_pr_agent_checks_a_missing_credential_fails_rather_than_passes(self):
         jobs = self._pr_doc()["jobs"]
-        for name in ("qa", "skills"):
+        for name in ("slice",):
             steps = jobs[name]["steps"]
             auth = next(step for step in steps if step.get("name") == "Check the subscription OAuth grant")
             self.assertEqual(auth["run"], "python3 -I .github/scripts/agent_cli.py --check-subscription")
@@ -899,19 +899,15 @@ class WorkflowSecurityTest(unittest.TestCase):
                 cond = str(job.get("if", ""))
                 self.assertTrue(_opens_with(cond, SAME_REPO_GUARD) or _opens_with(cond, PR_GUARD), f"{where}: its `if` opens with the same-repository guard")
                 self.assertFalse(_runs_for_a_fork(cond), f"{where} runs for a fork's pull request")
-        # Three since pr-agent-checks.yml's copy of the MCP check went (22 Nov 2026): qa, skills and slice.
-        self.assertGreaterEqual(checked, 3, "the pull-request workflows' pool jobs were found")
+        # One placed pull-request job now that PR agent checks runs the parallel gate slice only (1 Dec 2026).
+        self.assertGreaterEqual(checked, 1, "the pull-request workflows' placed jobs were found")
 
     def test_no_job_waits_on_a_local_runner_without_a_fallback(self):
         # A job named for a local runner waits for ever when that runner is asleep, offline or busy, and the run never
         # ends: 0 of 43 pull requests into staging went green on the pool (20 to 21 Nov 2026, UNB-166). Every job runs
-        # on a hosted machine, or is placed by its workflow's `place` job, which falls back to a hosted machine. The
-        # gate bank's slice is placed too, but on Lewis's Mac with no fallback (`mac-only`; Lewis, 28 Nov 2026: "run
-        # slices only on my Mac"): test_the_gate_slice_runs_only_on_lewiss_mac_never_a_hosted_runner holds that.
+        # on a hosted machine, or is placed by its workflow's `place` job, which falls back to a hosted machine.
         # One exception: a job only a person starts by hand (its `if` opens with the workflow_dispatch guard) may
-        # name the pool's own labels. No pull request, push or deploy waits on it, so it holds nothing up, and a
-        # benchmark that must read from a home connection is what it is for (UNB-260, Lewis, 22 Nov 2026: the top
-        # 1,000 sites "on Lewis's own CI runners ... never on paid Blacksmith machines for the site reads").
+        # name the pool's own labels.
         placed, by_hand = 0, 0
         for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             if path.name in SHIPS_TO_USERS:
@@ -939,75 +935,39 @@ class WorkflowSecurityTest(unittest.TestCase):
                 place = jobs["place"]
                 self.assertRegex(str(place.get("runs-on")), HOSTED, f"{path.name}: the place job runs on a hosted machine")
                 self.assertEqual(place.get("permissions"), {"actions": "read", "contents": "read"}, f"{path.name}: place reads only")
-        self.assertGreaterEqual(placed, 11, "the placed agent jobs were found")
+        self.assertGreaterEqual(placed, 9, "the placed agent jobs were found")
 
-
-    def test_the_gate_slice_runs_only_on_lewiss_mac_never_a_hosted_runner(self):
-        # Each place step that hands out the slice, run as GitHub runs it with nothing about the runners readable (a
-        # Mac asleep, busy or unknown reads the same: the old placement sent the slice to macos-15 on all three).
+    def test_the_gate_slice_runs_in_parallel_shards_on_boat(self):
+        # Lewis, 1 Dec 2026: "optimise CI so that we just test the gate slice in parallel faster and then run it first".
         wf = ROOT / ".github/workflows"
-        checked = 0
-        # pr-agent-checks.yml: its own slice job.
-        doc = yaml.safe_load((wf / "pr-agent-checks.yml").read_text())
-        names = _placed_outputs(doc["jobs"]["slice"])
-        self.assertEqual(names, ["slice"], "the slice job reads its place job's slice output")
-        out = _run_place_step(doc, {})
-        self.assertEqual(json.loads(out[_place_output(doc, "slice")]), OWN_MAC, "pr-agent-checks.yml")
-        checked += 1
-        # qa.yml hands its slice to gate-bank.yml, which must put it on the Mac whatever a caller hands it.
+        pr = yaml.safe_load((wf / "pr-agent-checks.yml").read_text())
+        self.assertEqual(_placed_outputs(pr["jobs"]["slice"]), ["slice"])
+        shards = pr["jobs"]["slice"]["strategy"]["matrix"]["shard"]
+        self.assertEqual(len(shards), 5, "pr-agent-checks.yml shards slice across 5 parallel Boat VMs")
+        out = _run_place_step(pr, {})
+        self.assertEqual(json.loads(out[_place_output(pr, "slice")]), "boat", "pr-agent-checks.yml places slice on Boat")
+
         qa = yaml.safe_load((wf / "qa.yml").read_text())
-        handed = _run_place_step(qa, {})[_place_output(qa, "slice")]
-        self.assertEqual(json.loads(handed), OWN_MAC, "qa.yml's place job")
+        out_qa = _run_place_step(qa, {})
+        self.assertEqual(json.loads(out_qa[_place_output(qa, "slice")]), "boat", "qa.yml places slice on Boat")
+
         gate = yaml.safe_load((wf / "gate-bank.yml").read_text())
         self.assertEqual(_placed_outputs(gate["jobs"]["bank"]), ["bank"])
         steps = [s.get("id") for s in gate["jobs"]["place"]["steps"]]
         self.assertLess(steps.index("shards"), steps.index("place"), "the scope is known before the bank is placed")
-        for placed in [handed, json.dumps("macos-15"), json.dumps(["macos-15"]), ""]:
-            with self.subTest(runs_on=placed):
-                out = _run_place_step(gate, {"PLACED": placed, "SCOPE": "slice"})
-                self.assertEqual(json.loads(out[_place_output(gate, "bank")]), OWN_MAC, "gate-bank.yml, scope slice")
-                checked += 1
-        self.assertEqual(checked, 5)
-        # The whole bank (nightly, a release branch) still falls back to a hosted Mac when Lewis's is not free.
-        out = _run_place_step(gate, {"PLACED": "", "SCOPE": "full"})
-        self.assertEqual(json.loads(out[_place_output(gate, "bank")]), "boat")
+        out_gate = _run_place_step(gate, {"PLACED": "", "SCOPE": "slice"})
+        self.assertEqual(json.loads(out_gate[_place_output(gate, "bank")]), "boat", "gate-bank.yml places slice on Boat")
+        # The whole bank (nightly, a release branch) still falls back to Boat when Lewis's Mac is not free.
+        out_full = _run_place_step(gate, {"PLACED": "", "SCOPE": "full"})
+        self.assertEqual(json.loads(out_full[_place_output(gate, "bank")]), "boat")
 
-    def test_the_public_mirror_skips_the_slice_and_core_without_a_mac_fails(self):
-        # Core with no Mac fails placement loudly; another repository with no Mac skips the slice with a notice; core
-        # with a Mac gets lewis-mbp's labels (test above). Never a hosted runner anywhere.
-        wf = ROOT / ".github/workflows"
-        pr = yaml.safe_load((wf / "pr-agent-checks.yml").read_text())
-        qa = yaml.safe_load((wf / "qa.yml").read_text())
-        gate = yaml.safe_load((wf / "gate-bank.yml").read_text())
-        cases = [(pr, {}, "slice", "pr-agent-checks.yml"), (qa, {}, "slice", "qa.yml"),
-                 (gate, {"PLACED": "", "SCOPE": "slice"}, "bank", "gate-bank.yml")]
-        for doc, given, name, where in cases:
-            with self.subTest(workflow=where):
-                code, out, said = _place_step_run(doc, given, CORE, None)
-                self.assertNotEqual(code, 0, f"{where}: core with no own Mac must fail placement")
-                self.assertIn("::error::", said)
-                code, out, said = _place_step_run(doc, given, PUBLIC, None)
-                self.assertEqual(code, 0, said)
-                self.assertEqual(out.get(_place_output(doc, name)), "", f"{where}: the slice's place is empty there")
-                self.assertIn("gate slice skipped: this repo has no own Mac; the same tree was gated in unbrowse-ai/unbrowse-core", said)
-                self.assertNotIn("macos-15", out.get(_place_output(doc, name), ""))
-                code, out, _ = _place_step_run(doc, given, CORE, OWN_MAC)
-                self.assertEqual((code, json.loads(out[_place_output(doc, name)])), (0, OWN_MAC), where)
-        # An empty place skips the job, before its runs-on is read.
-        self.assertIn("needs.place.outputs.slice != ''", str(pr["jobs"]["slice"]["if"]))
-        self.assertIn("needs.place.outputs.bank != ''", str(gate["jobs"]["bank"]["if"]))
-
-    def test_the_verdict_takes_a_skipped_slice_only_on_another_repository(self):
-        ok = {"scope": "success", "place": "success", "security": "success", "build": "success", "qa": "success",
-              "skills": "success", "slice": "success", "report": "success"}
-        skipped = dict(ok, slice="skipped")
-        self.assertTrue(_verdict_passes(ok, CORE, json.dumps(OWN_MAC)))
-        self.assertTrue(_verdict_passes(skipped, PUBLIC, ""), "the mirror, no own Mac: the slice skipped is fine")
-        self.assertFalse(_verdict_passes(skipped, CORE, ""), "in core a skipped slice is never fine")
-        self.assertFalse(_verdict_passes(skipped, PUBLIC, json.dumps(OWN_MAC)), "placed on a Mac, then skipped: not fine")
-        self.assertFalse(_verdict_passes(dict(skipped, place="failure"), PUBLIC, ""), "a failed place is never fine")
-        self.assertFalse(_verdict_passes(dict(ok, slice="failure"), PUBLIC, json.dumps(OWN_MAC)))
-        self.assertFalse(_verdict_passes(dict(skipped, qa="skipped"), PUBLIC, ""), "only the slice may be skipped")
+    def test_the_verdict_requires_all_slice_jobs_to_succeed(self):
+        ok = {"scope": "success", "place": "success", "security": "success", "build": "success",
+              "slice": "success", "slice-verdict": "success"}
+        self.assertTrue(_verdict_passes(ok, CORE, json.dumps("boat")))
+        self.assertFalse(_verdict_passes(dict(ok, slice="skipped"), CORE, json.dumps("boat")))
+        self.assertFalse(_verdict_passes(dict(ok, slice="failure"), CORE, json.dumps("boat")))
+        self.assertFalse(_verdict_passes(dict(ok, **{"slice-verdict": "failure"}), CORE, json.dumps("boat")))
 
     def test_only_a_job_started_by_hand_names_the_pool_without_a_fallback(self):
         bank = yaml.safe_load((ROOT / ".github/workflows/bank.yml").read_text())["jobs"]
@@ -1018,10 +978,9 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertFalse(_by_hand_on_the_pool({"if": "github.event_name == 'workflow_dispatch'"}, "boat-small"))
 
     def test_every_agent_job_is_placed(self):
-        # The agent and simulation jobs (a model, a simulated user, the task bank) are the ones that may use Lewis's
-        # runners; build, unit, lint and coverage run on hosted machines, side by side.
+        # The agent and simulation jobs (a model, a simulated user, the task bank) are placed by each workflow's place job.
         agents = {
-            "pr-agent-checks.yml": {"qa", "skills", "slice"},
+            "pr-agent-checks.yml": {"slice"},
             "qa.yml": {"check", "qa", "skills"},
             "bank.yml": {"hard-sites", "writes"},
             "gate-bank.yml": {"bank"},
