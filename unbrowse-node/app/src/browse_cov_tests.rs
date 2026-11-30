@@ -170,20 +170,24 @@ fn settling_waits_for_the_site_to_go_quiet_and_stops_when_the_typing_went_out() 
     // wait ends a whole quiet after the last of them, not before.
     let writer = {
         let log = log.clone();
+        // Returns when the last request was written: the sleep after it can run long on a busy machine, and "the end
+        // less 100 ms" then fell after the last request (364 ms read as under a 400 ms quiet, Gitea run 40798).
         std::thread::spawn(move || {
             use std::io::Write;
+            let mut last = std::time::Instant::now();
             for _ in 0..10 {
                 let own = format!("{}\n", serde_json::json!({ "type": "exchange", "entry": { "request": { "method": "GET", "url": "https://www.settle.example/poll" } } }));
                 std::fs::OpenOptions::new().append(true).create(true).open(&log).unwrap().write_all(own.as_bytes()).unwrap();
+                last = std::time::Instant::now();
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            std::time::Instant::now()
+            last
         })
     };
     let start = std::time::Instant::now();
     settle(site, std::time::Duration::from_millis(400), std::time::Duration::from_secs(20));
     let returned = std::time::Instant::now();
-    let last_request = writer.join().unwrap() - std::time::Duration::from_millis(100);
+    let last_request = writer.join().unwrap();
     assert!(start.elapsed() >= std::time::Duration::from_millis(1000), "the site's traffic held the quiet off: {:?}", start.elapsed());
     assert!(returned.duration_since(last_request) >= std::time::Duration::from_millis(400), "a whole quiet after the last request: {:?}", returned.duration_since(last_request));
     // A bound that comes first ends it, whatever the site goes on doing.
