@@ -142,7 +142,7 @@ jobs:
       # The learner's end-to-end tests drive the real browser (ci.yml's node job does the same).
       - name: Build the browser
         working-directory: unbrowse-browser/cli
-        run: cargo build --locked && ./target/debug/agent-browser install
+        run: cargo build --locked && ./target/debug/agent-browser install --prefer-cache
       # The node's chain tests start an Anvil of their own (testchain::Anvil runs ~/.foundry/bin/anvil), so plain
       # `cargo test` skips them (`#[ignore = "needs Anvil"]`) and no job ran them: payments, share, peers, watchtower,
       # owner_nodes, erc8004 were measured without their own tests (UNB-208). The settlement job's Foundry, put where
