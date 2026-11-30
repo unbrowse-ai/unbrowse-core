@@ -1,0 +1,24 @@
+{
+  "claim": "promote-rc, promotion-gate, gate-bank, gate-1k, and coverage enforce hard gates, share top1k build across 40 shards, and pass all workflow security tests",
+  "test": [
+    "python3",
+    ".contracts/regressions/hard-promotion-gates-and-parallel-ci.py"
+  ],
+  "inputs": [
+    ".github/workflows/promote-rc.yml",
+    ".github/workflows/promotion-gate.yml",
+    ".github/workflows/gate-bank.yml",
+    ".github/workflows/gate-1k.yml",
+    ".github/workflows/coverage.yml"
+  ],
+  "role": "source",
+  "against": "e919e890",
+  "verifier_inputs": [
+    ".contracts/regressions/hard-promotion-gates-and-parallel-ci.py"
+  ],
+  "qualified": {
+    "at": "2026-11-30T15:42:32.229199+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
