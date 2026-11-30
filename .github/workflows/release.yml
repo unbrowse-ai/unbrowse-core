@@ -65,7 +65,7 @@ jobs:
       github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false' &&
       github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     permissions:
       actions: write
     steps:
@@ -92,7 +92,7 @@ jobs:
       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       (github.repository != 'unbrowse-ai/unbrowse' || toJSON(github.event.repository.private) != 'false')
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     outputs:
       version: ${{ steps.free.outputs.version }}
       sha: ${{ steps.next.outputs.sha }}
@@ -201,7 +201,7 @@ jobs:
         include:
           - { platform: darwin-arm64, runner: macos-15 }
           # Ubuntu 22.04's glibc (2.35) is the oldest a Linux machine needs; the wheels are tagged for it.
-          - { platform: linux-x64, runner: sengi-premium-4-ubuntu-2404 }
+          - { platform: linux-x64, runner: boat }
           - { platform: linux-arm64, runner: ubuntu-22.04-arm }
           - { platform: win32-x64, runner: windows-2025 }
     runs-on: ${{ matrix.runner }}
@@ -451,7 +451,7 @@ jobs:
       programs: ${{ steps.programs.outputs.programs }}
     needs: [version, programs, mac-sign, mac-install]
     if: needs.version.outputs.version != ''
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -503,7 +503,7 @@ jobs:
       installers: ${{ steps.files.outputs.installers }}
     needs: [version, platforms]
     if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || inputs.dry_run == true)
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -565,7 +565,7 @@ jobs:
     name: Sign the manifest
     needs: [version, platforms]
     if: needs.version.outputs.version != ''
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -606,7 +606,7 @@ jobs:
       files: ${{ steps.hashes.outputs.files }}
     needs: [version, platforms, sign-manifest]
     if: needs.version.outputs.version != ''
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -662,7 +662,7 @@ jobs:
     name: Sign package hashes
     needs: [version, sdks]
     if: needs.version.outputs.version != ''
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -696,7 +696,7 @@ jobs:
     needs: [version, sdks, sign-artifacts, platforms]
     # A staging build goes to npm's `staging` tag alone: no node updates to it.
     if: needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     environment: release
     outputs:
       targets_changed: ${{ steps.sign.outputs.targets_changed }}
@@ -770,7 +770,7 @@ jobs:
     name: Co-sign changed targets
     needs: [version, sign-updates, sdks, sign-artifacts]
     if: needs.sign-updates.outputs.cosign_required == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     environment: targets-cosign
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -814,7 +814,7 @@ jobs:
     outputs:
       updates: ${{ steps.updates.outputs.updates }}
     if: always() && needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging' && needs.sdks.result == 'success' && needs.sign-updates.result == 'success' && needs.sign-updates.outputs.published == 'true' && (needs.cosign-updates.result == 'success' || needs.cosign-updates.result == 'skipped')
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: boat-small
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -849,15 +849,23 @@ jobs:
           path: updates/*.tgz
           if-no-files-found: error
 
-  # The GitHub release comes last, once npm has everything: its notes tell people to `npm install -g unbrowse`, so
-  # nothing says a release exists that npm doesn't have. Production's alone: a prerelease's programs are this run's
-  # artifacts. It carries every installer (the disk image, the Windows setup, the Linux packages), each of which the
-  # device test above installed on a fresh machine of its kind.
+  # The GitHub release comes last, once npm (or verify-packages on private core) has verified everything.
+  # Production (`vX.Y.Z` tag on main) publishes a `--latest` release; pre-production (`release/X.Y` RC) publishes a
+  # `--prerelease` carrying every built installer (macOS DMG, Windows setup, Linux deb/tar) so RCs are downloadable
+  # directly from GitHub Releases without stealing `latest` from production.
   release:
     name: Release
-    needs: [version, programs, platforms, installers, installer-device-test, sdks, pack-updates, sign-artifacts, npm]
-    if: ${{ !cancelled() && !failure() && needs.npm.result == 'success' && needs.version.outputs.channel == 'production' && inputs.dry_run != true }}
-    runs-on: sengi-basic-2-ubuntu-2404
+    needs: [version, programs, platforms, installers, installer-device-test, sdks, pack-updates, sign-artifacts, npm, verify-packages]
+    if: >-
+      ${{ always() && !cancelled() && inputs.dry_run != true &&
+      needs.version.result == 'success' && needs.programs.result == 'success' &&
+      needs.platforms.result == 'success' && needs.installers.result == 'success' &&
+      needs.installer-device-test.result == 'success' && needs.sdks.result == 'success' &&
+      (needs.pack-updates.result == 'success' || needs.pack-updates.result == 'skipped') &&
+      needs.sign-artifacts.result == 'success' &&
+      ((needs.version.outputs.channel == 'production' && needs.npm.result == 'success') ||
+       (needs.version.outputs.channel == 'pre-production' && (needs.npm.result == 'success' || needs.verify-packages.result == 'success'))) }}
+    runs-on: boat-small
     permissions:
       contents: write
     env:
@@ -909,6 +917,7 @@ jobs:
         env:
           NOTARIZED: ${{ vars.MACOS_NOTARIZED }}
           CHANNEL: ${{ needs.version.outputs.channel }}
+          SHA: ${{ needs.version.outputs.sha }}
           ALLOW_UNNOTARIZED: ${{ vars.MACOS_ALLOW_UNNOTARIZED }}
         run: |
           # A production Mac app is notarized, or package-macos.sh stopped the release (unless MACOS_ALLOW_UNNOTARIZED
@@ -973,13 +982,23 @@ jobs:
           goal first needs a browser and there's none. It needs Foundry's Anvil (\`foundryup\`).
 
           EOF
-          gh release create "v$VERSION" * \
-            --repo "$GITHUB_REPOSITORY" \
-            --verify-tag \
-            --title "v$VERSION" \
-            --notes-file "$RUNNER_TEMP/notes.md" \
-            --generate-notes \
-            --latest
+          if [ "$CHANNEL" = production ]; then
+            gh release create "v$VERSION" * \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "v$VERSION" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
+              --generate-notes \
+              --latest
+          else
+            gh release create "v$VERSION" * \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$SHA" \
+              --title "v$VERSION (RC)" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
+              --generate-notes \
+              --prerelease
+          fi
 
   # Check the uploaded artifact set and its signed inventory on builds that stop before publication.
   verify-packages:
@@ -988,7 +1007,7 @@ jobs:
     if: >-
       ${{ !cancelled() && !failure() && needs.version.outputs.version != '' &&
       (github.repository != 'unbrowse-ai/unbrowse' || toJSON(github.event.repository.private) != 'false' || inputs.dry_run == true) }}
-    runs-on: ubuntu-24.04
+    runs-on: boat-small
     permissions:
       contents: read
     env: &package_environment

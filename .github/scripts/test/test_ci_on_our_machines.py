@@ -13,10 +13,10 @@ import yaml
 
 CI = pathlib.Path(__file__).resolve().parents[2] / "workflows" / "ci.yml"
 
-# The labels the Steam Machine's runner slots take (GITEA_DATA/core-ci/slot{1..4}/config.yaml) and the Mac's runner's.
-STEAM_MACHINE = {
-    "sengi-basic-2-ubuntu-2404", "sengi-premium-2-ubuntu-2404", "sengi-premium-4-ubuntu-2404",
-    "sengi-premium-8-ubuntu-2404", "ubuntu-24.04", "ubuntu-latest", "core-ci-linux",
+# Linux jobs run on Boat VMs (boat-small, boat, boat-large, boat-xlarge) or Ubuntu; macOS jobs run on macos-15.
+LINUX_RUNNERS = {
+    "boat-small", "boat", "boat-large", "boat-xlarge",
+    "ubuntu-24.04", "ubuntu-latest", "core-ci-linux",
 }
 MAC = {"macos-15", "core-ci-mac"}
 
@@ -36,7 +36,7 @@ class OurMachinesTest(unittest.TestCase):
     def test_every_job_runs_on_the_steam_machine_or_the_mac(self):
         for name, job in self.jobs.items():
             for runner in runners(job):
-                self.assertIn(runner, STEAM_MACHINE | MAC, f"{name} runs on {runner}, which neither machine takes")
+                self.assertIn(runner, LINUX_RUNNERS | MAC, f"{name} runs on {runner}, which is not a Boat/Linux or Mac runner")
 
     def test_the_contracts_the_spec_and_the_papers_copy_are_not_pull_request_checks(self):
         names = {str(job.get("name", key)) for key, job in self.jobs.items()}
