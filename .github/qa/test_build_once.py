@@ -20,7 +20,7 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 BUILT_ONCE = {
     "qa.yml": [("build", "qa-node-build", {"check", "qa"})],
     "bank.yml": [("build", "bank-node-build", {"writes"}), ("build-linux", "bank-node-build-linux", {"hard-sites", "top-sites"})],
-    "pr-agent-checks.yml": [("build", "pr-node-build", {"slice"})],
+    "pr-agent-checks.yml": [("build", "pr-node-build", {"slice"}), ("build-mac", "pr-node-build-mac", {"slice"})],
 }
 
 
@@ -49,7 +49,7 @@ def unpacks_checked(steps, artifact, digest):
             problems.append("the step after the download does not check the digest and unpack")
         elif after.index("shasum -a 256 -c") > after.index("tar -xf"):
             problems.append("the archive is unpacked before its digest is checked")
-        if any("node-build" in code(earlier) for earlier in steps[:i]):
+        if any("node-build" in code(earlier) and "actions/download-artifact@" not in earlier and "shasum -a 256 -c" not in earlier for earlier in steps[:i]):
             problems.append("a step touches the build before it is downloaded and checked")
     return problems
 

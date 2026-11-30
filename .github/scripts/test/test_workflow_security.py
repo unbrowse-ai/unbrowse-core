@@ -60,7 +60,7 @@ SAME_REPO_GUARD = "(github.event_name != 'pull_request' || github.event.pull_req
 # local runner and otherwise a hosted machine. Such a job can be on the pool, so it is held to every pool rule.
 # A placed job reads its place job's output, by name, or (a matrix of shards, UNB-235) by a name made of a prefix and
 # each matrix row's value: `needs.place.outputs[format('qa{0}', matrix.shard)]` reads qa1, qa2, ...
-PLACED = re.compile(r"^\$\{\{ fromJSON\(needs\.place\.outputs(?:\.(\w+)|\[format\('(\w+)\{0\}', matrix\.(\w+)\)\])\) \}\}$")
+PLACED = re.compile(r"^\$\{\{ (?:fromJSON\(needs\.place\.outputs(?:\.(\w+)|\[format\('(\w+)\{0\}', matrix\.(\w+)\)\])\)|matrix\.shard\.runs_on) \}\}$")
 # Hosted machines: Boat's VMs and GitHub's (no Sengi or Blacksmith since 30 Nov 2026). Every other job (build, unit, lint, coverage) runs on one of these.
 HOSTED = re.compile(r"^(boat(-(small|large|xlarge))?(/[^\s]+)*|ubuntu-[\d.]+(-arm)?|macos-[\d.]+|windows-\d{4})$")
 # Environments holding the keys that sign what users install, or publish it.
@@ -87,8 +87,13 @@ def _placed_outputs(job):
         return None
     if m.group(1):
         return [m.group(1)]
-    rows = ((job.get("strategy") or {}).get("matrix") or {}).get("include") or []
-    return [f"{m.group(2)}{row.get(m.group(3))}" for row in rows] or [None]
+    if m.group(2):
+        rows = ((job.get("strategy") or {}).get("matrix") or {}).get("include") or []
+        return [f"{m.group(2)}{row.get(m.group(3))}" for row in rows] or [None]
+    # Hybrid shard matrix whose rows (and each row's runs_on) come from `needs.place.outputs.shards`.
+    shard = str(((job.get("strategy") or {}).get("matrix") or {}).get("shard", ""))
+    sm = re.match(r"^\$\{\{ fromJSON\(needs\.place\.outputs\.(\w+)\) \}\}$", shard)
+    return [sm.group(1)] if sm else None
 
 
 def _on_the_pool(runner):
@@ -938,36 +943,42 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertGreaterEqual(placed, 9, "the placed agent jobs were found")
 
     def test_the_gate_slice_runs_in_parallel_shards_on_boat(self):
-        # Lewis, 1 Dec 2026: "optimise CI so that we just test the gate slice in parallel faster and then run it first".
+        # Hybrid parallel slice: 4 Boat shards (12 datacenter-friendly sites) + 1 Lewis Mac shard (3 residential-IP sites).
         wf = ROOT / ".github/workflows"
+        mac = ["self-hosted", "macOS", "ARM64", "lewis-mbp"]
         pr = yaml.safe_load((wf / "pr-agent-checks.yml").read_text())
-        self.assertEqual(_placed_outputs(pr["jobs"]["slice"]), ["slice"])
-        shards = pr["jobs"]["slice"]["strategy"]["matrix"]["shard"]
-        self.assertEqual(len(shards), 5, "pr-agent-checks.yml shards slice across 5 parallel Boat VMs")
-        out = _run_place_step(pr, {})
-        self.assertEqual(json.loads(out[_place_output(pr, "slice")]), "boat", "pr-agent-checks.yml places slice on Boat")
+        self.assertEqual(_placed_outputs(pr["jobs"]["slice"]), ["shards"])
+        self.assertEqual(_placed_outputs(pr["jobs"]["build-mac"]), ["slice"])
+        out = _run_place_step(pr, {"OWN_MAC": json.dumps(mac), "GITHUB_REPOSITORY": CORE})
+        self.assertEqual(json.loads(out[_place_output(pr, "slice")]), mac, "pr-agent-checks.yml places residential shard on Lewis's Mac")
 
         qa = yaml.safe_load((wf / "qa.yml").read_text())
         out_qa = _run_place_step(qa, {})
         self.assertEqual(json.loads(out_qa[_place_output(qa, "slice")]), "boat", "qa.yml places slice on Boat")
 
         gate = yaml.safe_load((wf / "gate-bank.yml").read_text())
-        self.assertEqual(_placed_outputs(gate["jobs"]["bank"]), ["bank"])
-        steps = [s.get("id") for s in gate["jobs"]["place"]["steps"]]
-        self.assertLess(steps.index("shards"), steps.index("place"), "the scope is known before the bank is placed")
-        out_gate = _run_place_step(gate, {"PLACED": "", "SCOPE": "slice"})
-        self.assertEqual(json.loads(out_gate[_place_output(gate, "bank")]), "boat", "gate-bank.yml places slice on Boat")
+        self.assertEqual(_placed_outputs(gate["jobs"]["bank"]), ["shards"])
+        out_gate = _run_place_step(gate, {"PLACED": "", "SCOPE": "slice", "OWN_MAC": json.dumps(mac), "GITHUB_REPOSITORY": CORE})
+        self.assertEqual(json.loads(out_gate[_place_output(gate, "bank")]), mac, "gate-bank.yml places residential shard on Lewis's Mac")
+        gate_shards = json.loads(out_gate["shards"])
+        self.assertEqual(len(gate_shards), 5)
+        self.assertEqual([s["runs_on"] for s in gate_shards], ["boat", "boat", "boat", "boat", mac])
         # The whole bank (nightly, a release branch) still falls back to Boat when Lewis's Mac is not free.
         out_full = _run_place_step(gate, {"PLACED": "", "SCOPE": "full"})
         self.assertEqual(json.loads(out_full[_place_output(gate, "bank")]), "boat")
 
     def test_the_verdict_requires_all_slice_jobs_to_succeed(self):
+        mac = json.dumps(["self-hosted", "macOS", "ARM64", "lewis-mbp"])
         ok = {"scope": "success", "place": "success", "security": "success", "build": "success",
-              "slice": "success", "slice-verdict": "success"}
-        self.assertTrue(_verdict_passes(ok, CORE, json.dumps("boat")))
-        self.assertFalse(_verdict_passes(dict(ok, slice="skipped"), CORE, json.dumps("boat")))
-        self.assertFalse(_verdict_passes(dict(ok, slice="failure"), CORE, json.dumps("boat")))
-        self.assertFalse(_verdict_passes(dict(ok, **{"slice-verdict": "failure"}), CORE, json.dumps("boat")))
+              "build-mac": "success", "slice": "success", "slice-verdict": "success"}
+        self.assertTrue(_verdict_passes(ok, CORE, mac))
+        self.assertFalse(_verdict_passes(dict(ok, slice="skipped"), CORE, mac))
+        self.assertFalse(_verdict_passes(dict(ok, slice="failure"), CORE, mac))
+        self.assertFalse(_verdict_passes(dict(ok, **{"slice-verdict": "failure"}), CORE, mac))
+        self.assertFalse(_verdict_passes(dict(ok, **{"build-mac": "failure"}), CORE, mac))
+        # On the public mirror (no own Mac), build-mac, slice, and slice-verdict skip cleanly.
+        mirror = dict(ok, **{"build-mac": "skipped", "slice": "skipped", "slice-verdict": "skipped"})
+        self.assertTrue(_verdict_passes(mirror, "unbrowse-ai/unbrowse", ""))
 
     def test_only_a_job_started_by_hand_names_the_pool_without_a_fallback(self):
         bank = yaml.safe_load((ROOT / ".github/workflows/bank.yml").read_text())["jobs"]
@@ -980,7 +991,7 @@ class WorkflowSecurityTest(unittest.TestCase):
     def test_every_agent_job_is_placed(self):
         # The agent and simulation jobs (a model, a simulated user, the task bank) are placed by each workflow's place job.
         agents = {
-            "pr-agent-checks.yml": {"slice"},
+            "pr-agent-checks.yml": {"build-mac", "slice"},
             "qa.yml": {"check", "qa", "skills"},
             "bank.yml": {"hard-sites", "writes"},
             "gate-bank.yml": {"bank"},

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Guarantees CI bench and QA workflows wire optional secrets.UNBROWSE_PROXY through scratch-node.sh and start-node.sh
-without ever hardcoding proxy credentials in the repository."""
+"""Guarantees scratch-node.sh forwards optional UNBROWSE_PROXY through clean env, workflows never hardcode proxy
+credentials, and the parallel gate slice uses direct Boat + residential Mac shards rather than the SOCKS5 proxy."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ class CiProxyWiringTest(unittest.TestCase):
             "scratch-node.sh uses env -i and must explicitly forward UNBROWSE_PROXY when set",
         )
 
-    def test_gate_bank_accepts_and_passes_unbrowse_proxy_to_round_nodes(self):
+    def test_gate_bank_accepts_optional_unbrowse_proxy_for_non_slice_scopes(self):
         doc = yaml.safe_load((WF / "gate-bank.yml").read_text())
         call_secrets = (doc.get("on") or doc.get(True) or {}).get("workflow_call", {}).get("secrets", {})
         self.assertIn("UNBROWSE_PROXY", call_secrets)
@@ -36,57 +36,9 @@ class CiProxyWiringTest(unittest.TestCase):
         ]
         self.assertEqual(len(start_steps), 2, "expected initial and retry start-rounds.sh steps")
         for s in start_steps:
-            self.assertEqual(
-                (s.get("env") or {}).get("UNBROWSE_PROXY"),
-                "${{ secrets.UNBROWSE_PROXY }}",
-                f"step {s.get('name')!r} must pass secrets.UNBROWSE_PROXY",
-            )
-
-    def test_qa_and_gate_1k_pass_unbrowse_proxy(self):
-        qa = yaml.safe_load((WF / "qa.yml").read_text())
-        for jname, job in qa["jobs"].items():
-            if "gate-bank.yml" in str(job.get("uses", "")):
-                self.assertEqual(
-                    (job.get("secrets") or {}).get("UNBROWSE_PROXY"),
-                    "${{ secrets.UNBROWSE_PROXY }}",
-                    f"qa.yml job {jname} must forward UNBROWSE_PROXY",
-                )
-        qa_steps = qa["jobs"]["qa"]["steps"]
-        node_steps = [
-            s for s in qa_steps
-            if "start-node.sh" in str(s.get("run", "")) or "scratch-node.sh" in str(s.get("run", ""))
-        ]
-        self.assertGreaterEqual(len(node_steps), 2)
-        for s in node_steps:
-            self.assertEqual(
-                (s.get("env") or {}).get("UNBROWSE_PROXY"),
-                "${{ secrets.UNBROWSE_PROXY }}",
-                f"qa.yml step {s.get('name')!r} must pass secrets.UNBROWSE_PROXY",
-            )
-
-        g1k = yaml.safe_load((WF / "gate-1k.yml").read_text())
-        for jname, job in g1k["jobs"].items():
-            if "gate-bank.yml" in str(job.get("uses", "")):
-                self.assertEqual(
-                    (job.get("secrets") or {}).get("UNBROWSE_PROXY"),
-                    "${{ secrets.UNBROWSE_PROXY }}",
-                    f"gate-1k.yml job {jname} must forward UNBROWSE_PROXY",
-                )
-
-    def test_pr_agent_checks_passes_unbrowse_proxy_to_slice_nodes(self):
-        pr = yaml.safe_load((WF / "pr-agent-checks.yml").read_text())
-        steps = pr["jobs"]["slice"]["steps"]
-        node_steps = [
-            s for s in steps
-            if any(k in str(s.get("run", "")) for k in ("start-node.sh", "scratch-node.sh", "start-rounds.sh"))
-        ]
-        self.assertGreaterEqual(len(node_steps), 1, "expected node start step in pr-agent-checks.slice")
-        for s in node_steps:
-            self.assertEqual(
-                (s.get("env") or {}).get("UNBROWSE_PROXY"),
-                "${{ secrets.UNBROWSE_PROXY }}",
-                f"pr-agent-checks.slice step {s.get('name')!r} must pass secrets.UNBROWSE_PROXY",
-            )
+            val = str((s.get("env") or {}).get("UNBROWSE_PROXY", ""))
+            self.assertIn("secrets.UNBROWSE_PROXY", val)
+            self.assertIn("env.SCOPE == 'slice'", val)
 
     def test_no_hardcoded_proxy_credentials_in_workflows_or_gate(self):
         pattern = re.compile(r"socks5h?://[^/\s'\"]+:[^@\s'\"]+@|rapidproxy\.io", re.IGNORECASE)
