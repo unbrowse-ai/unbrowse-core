@@ -54,26 +54,26 @@ Cargo features, all off by default (`unbrowse-node/app/Cargo.toml`):
 `unbrowse-ai/unbrowse` for published artifacts. Core's repository variables apply to its own build runs.
 
 ```yaml
-UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-testnet' }}
+UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-mainnet' }}
 UNBROWSE_SITE: ${{ vars.UNBROWSE_SITE }}
 UNBROWSE_SHARE_DEFAULT: ${{ vars.UNBROWSE_SHARE_DEFAULT }}
 ```
 
 and reads one more, `MACOS_NOTARIZED` (`true` changes the release notes' Mac text).
 
-| Variable | Core setting on 30 October 2026 | Public release setting |
+| Variable | Core setting on 30 November 2026 | Public release setting |
 |---|---|---|
 | `UNBROWSE_SITE` | the landing Worker's `workers.dev` address | the landing site, until it serves at unbrowse.ai (§5) |
-| `UNBROWSE_DEFAULT_CHAIN` | unset: releases now start on `arc-testnet`, the workflow's fallback | unset or `arc-testnet` for the testnet launch, `arc-mainnet` for mainnet |
+| `UNBROWSE_DEFAULT_CHAIN` | `arc-mainnet` (and `release.yml`'s fallback is `arc-mainnet`) | `arc-mainnet` for mainnet, `arc-testnet` for a testnet release |
 | `UNBROWSE_SHARE_DEFAULT` | unset, so `used` | `used` unless decided otherwise |
 
 ```sh
-gh variable set UNBROWSE_DEFAULT_CHAIN --repo unbrowse-ai/unbrowse --body arc-testnet
+gh variable set UNBROWSE_DEFAULT_CHAIN --repo unbrowse-ai/unbrowse --body arc-mainnet
 gh variable set UNBROWSE_SITE --repo unbrowse-ai/unbrowse --body "https://unbrowse-landing.<account>.workers.dev"
 gh variable list --repo unbrowse-ai/unbrowse
 ```
 
-The example selects testnet. For a mainnet release, set `UNBROWSE_DEFAULT_CHAIN` to `arc-mainnet` and confirm
+The example selects mainnet. For a testnet release, set `UNBROWSE_DEFAULT_CHAIN` to `arc-testnet`; always confirm
 the public repository's site and signing environment before tagging.
 
 `UNBROWSE_SITE` matters while unbrowse.ai is still the centralised app: a node built without it tries
