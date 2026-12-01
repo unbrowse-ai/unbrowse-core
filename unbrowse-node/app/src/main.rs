@@ -5520,7 +5520,7 @@ mod tests {
     #[test]
     fn raise_nofile_limit_raises_low_soft_limit_without_exceeding_hard_limit() {
         assert_eq!(desired_nofile_soft(256, 4096), 4096);
-        assert_eq!(desired_nofile_soft(20_000, 30_000), 20_000);
+        assert_eq!(desired_nofile_soft(100_000, 200_000), 100_000);
         assert!(desired_nofile_soft(256, libc::RLIM_INFINITY) >= 10_240);
 
         raise_nofile_limit();
