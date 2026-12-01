@@ -15,10 +15,6 @@ on:
     branches: [staging, "release/**"]
   workflow_dispatch:
 
-concurrency:
-  group: promotion-gate-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 permissions: {}
 
 jobs:

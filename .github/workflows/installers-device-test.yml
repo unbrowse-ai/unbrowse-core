@@ -76,4 +76,3 @@ jobs:
           name: device-${{ matrix.os }}
           path: ${{ runner.temp }}/device
           if-no-files-found: warn
-          retention-days: 7
