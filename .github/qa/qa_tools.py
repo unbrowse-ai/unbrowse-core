@@ -164,7 +164,7 @@ def child_env():
     env = {"PATH": ENV.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "LANG": "C.UTF-8"}
     # UNBROWSE_BROWSER: a build unpacked on another runner finds its browser only by name, so `unbrowse-node browser
     # status` said "missing" while the node browsed all run (Claude QA check 23, run 44928507299).
-    for name in ("UNBROWSE_HOME", "UNBROWSE_NODE", "UNBROWSE_AGENT_TOKEN", "UNBROWSE_BROWSER"):
+    for name in ("UNBROWSE_HOME", "UNBROWSE_NODE", "UNBROWSE_AGENT_TOKEN", "UNBROWSE_BROWSER", "DISPLAY"):
         if ENV.get(name):
             env[name] = ENV[name]
     if ENV.get("QA_PROGRAMS"):
