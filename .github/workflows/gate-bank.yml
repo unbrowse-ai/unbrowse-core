@@ -207,6 +207,7 @@ jobs:
       # actions: read for `resume_run` (an earlier run's artifact); a caller (qa.yml) already gives it.
       actions: read
       contents: read
+      id-token: write
     env:
       SCOPE: ${{ needs.place.outputs.scope }}
       # top1k: this job's shard of the sites (i/n, i from 0), and the first N sites when the run takes only some.
@@ -275,11 +276,13 @@ jobs:
       # Called by QA with the build its run made: checked against the SHA-256 QA's build job gave, then unpacked, and
       # nothing is built here. A push has no inputs and a run by hand has no build_digest: both are null, which is
       # false, so `!inputs.build_digest` is true exactly when this job must build.
-      - if: ${{ inputs.build_digest && runner.os == 'Linux' }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: qa-node-build
-          path: ${{ runner.temp }}/node-build
+      - name: R2 artifact (qa-node-build)
+        if: ${{ inputs.build_digest && runner.os == 'Linux' }}
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get --name "qa-node-build" --path "${{ runner.temp }}/node-build"
       - name: Unpack the build the calling run made
         if: ${{ inputs.build_digest && runner.os == 'Linux' }}
         env:
@@ -672,16 +675,13 @@ jobs:
           # a passing night (Steve QA 2026-11-24, UNB-300). The artifact below is still kept for the promotion gate.
           [ "$status" = 0 ] || echo "::error title=Gate bank ($SCOPE) refused::$(grep -m1 -o 'PROMOTION_REFUSED.*' "$GATE/verdict.md" || echo "the gate exited $status")"
           exit "$status"
-      - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gate-bank-${{ env.SCOPE }}-${{ steps.verdict.outputs.tree || github.sha }}${{ env.SCOPE == 'top1k' && format('-{0}of{1}', matrix.shard.i, matrix.shard.n) || '' }}${{ inputs.node_ref && format('-node-{0}', inputs.node_ref) || '' }}
-          path: |
-            ${{ env.GATE }}/results.jsonl
-            ${{ env.GATE }}/score.md
-            ${{ env.GATE }}/verdict.md
-          if-no-files-found: ignore
-          retention-days: 90
+      - name: R2 artifact (gate-bank)
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "gate-bank-${{ env.SCOPE }}-${{ steps.verdict.outputs.tree || github.sha }}${{ env.SCOPE == 'top1k' && format('-{0}of{1}', matrix.shard.i, matrix.shard.n) || '' }}${{ inputs.node_ref && format('-node-{0}', inputs.node_ref) || '' }}" --if-no-files-found ignore --path "${{ env.GATE }}/results.jsonl" --path "${{ env.GATE }}/score.md" --path "${{ env.GATE }}/verdict.md"
 
   # top1k: every shard's results as one, scored, and judged by the release gate (promotion_gate.py check --top1k-only:
   # the rates rule against test-banks/gate/promoted-1k.json; a shard that did not run leaves its tasks not measured,
@@ -695,6 +695,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      id-token: write
     env:
       SITES: ${{ inputs.sites }}
       NODE_REF: ${{ inputs.node_ref }}
@@ -708,10 +709,12 @@ jobs:
         run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       # This tree's shards only. One artifact is unpacked straight into the path, several each into a folder of its
       # name (pilot 45550694686 scored nothing when this read the folders' names), so the results are found by name.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: gate-bank-top1k-${{ steps.tree.outputs.tree }}-*of*
-          path: ${{ runner.temp }}/shards
+      - name: R2 artifacts (gate-bank-top1k shards)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "gate-bank-top1k-${{ steps.tree.outputs.tree }}-" --path "${{ runner.temp }}/shards" --per-artifact-dir --optional
       - name: Every shard's score
         run: |
           tree=$(git rev-parse 'HEAD^{tree}')
@@ -745,17 +748,13 @@ jobs:
           [ "$status" = 0 ] && echo "GATE_1K_OK tree=${tree::12}"
           [ "$status" = 0 ] || echo "::error title=Gate 1k refused::$(grep -m1 -o 'PROMOTION_REFUSED.*' "$out/verdict.md" || echo "the gate exited $status")"
           exit "$status"
-      - if: ${{ !cancelled() && env.name != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ env.name }}
-          path: |
-            ${{ runner.temp }}/top1k/results.jsonl
-            ${{ runner.temp }}/top1k/score.md
-            ${{ runner.temp }}/top1k/meta.json
-            ${{ runner.temp }}/top1k/rereads.json
-            ${{ runner.temp }}/top1k/verdict.md
-          retention-days: 90
+      - name: R2 artifact (gate-bank-top1k combined)
+        if: ${{ !cancelled() && env.name != '' }}
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "${{ env.name }}" --if-no-files-found ignore --path "${{ runner.temp }}/top1k/results.jsonl" --path "${{ runner.temp }}/top1k/score.md" --path "${{ runner.temp }}/top1k/meta.json" --path "${{ runner.temp }}/top1k/rereads.json" --path "${{ runner.temp }}/top1k/verdict.md"
 
   # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red. Called from QA, QA
   # posts its own run's numbers, so this one is skipped there.
