@@ -120,9 +120,9 @@ jobs:
           # only on my Mac"): a hosted Mac's data-centre address is refused by sites the slice asks (run 46116646462).
           OWN_MAC: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-        # One Mac takes one job, the gate bank's slice (`mac-only`: always the Mac, waiting for it when busy); the Claude
-        # QA shards and MCP check run the Linux build on the free Linux self-hosted pool first, falling back to Boat.
-        run: python3 -I .github/scripts/place_jobs.py slice=mac-only qa4=linux qa1=linux qa2=linux qa3=linux check=linux skills=linux
+        # All agent jobs (slice, QA shards, MCP check, skills) run the Linux build on the free Linux self-hosted pool
+        # first, falling back to Boat when busy (never on Lewis's Mac).
+        run: python3 -I .github/scripts/place_jobs.py slice=linux qa4=linux qa1=linux qa2=linux qa3=linux check=linux skills=linux
 
   # A push to staging whose tree already passed these checks on its pull request does not run them again (UNB-166,
   # Lewis, 21 Nov 2026): pr-agent-checks.yml ran the MCP check, Claude QA and the slice on the pull request's merge
