@@ -56,13 +56,17 @@ def run_id() -> str:
 
 
 def request_json(method: str, url: str, token: str, body: bytes | None = None, content_type: str = "application/json") -> dict:
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": "unbrowse-ci-artifact/1"}
     if body is not None:
         headers["Content-Type"] = content_type
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=300) as resp:
-        raw = resp.read()
-        return json.loads(raw) if raw else {}
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            raw = resp.read()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"HTTP {e.code} {method} {url}: {detail}") from e
 
 
 def pack_paths(patterns: list[str], archive_path: pathlib.Path) -> int:
@@ -144,7 +148,7 @@ def upload_file(url_base: str, token: str, key: str, path: pathlib.Path) -> None
 def download_and_extract(url_base: str, token: str, key: str, dest: pathlib.Path) -> bool:
     req = urllib.request.Request(
         f"{url_base}/v1/objects/{urllib.parse.quote(key, safe='/')}",
-        headers={"Authorization": f"Bearer {token}"},
+        headers={"Authorization": f"Bearer {token}", "User-Agent": "unbrowse-ci-artifact/1"},
     )
     dest.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
