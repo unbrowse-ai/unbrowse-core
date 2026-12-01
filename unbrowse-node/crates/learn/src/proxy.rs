@@ -28,11 +28,12 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 
 /// How long the proxy waits for a client that connected and says nothing, and for a target to accept.
 const HELLO: Duration = Duration::from_secs(10);
@@ -53,9 +54,13 @@ enum Carries {
 /// Each listener's port for this process, once it is up. Only a start that worked is kept.
 static BROWSER: Mutex<Option<u16>> = Mutex::new(None);
 /// A site's own browser's listener, by the site: a connection on it is that browser's, so the checkout hold can tell
-/// the checkout's own browser from every other (`hold::browser_refused`).
-static LABELLED: Mutex<BTreeMap<String, u16>> = Mutex::new(BTreeMap::new());
+/// the checkout's own browser from every other (`hold::browser_refused`). The oneshot closes the listener when that
+/// site's browser stops (`release`), so closed sites never leak listening sockets.
+static LABELLED: Mutex<BTreeMap<String, (u16, oneshot::Sender<()>)>> = Mutex::new(BTreeMap::new());
 static CALLS: Mutex<Option<u16>> = Mutex::new(None);
+/// One shared runtime for every proxy listener in this process, so opening browsers for many sites never allocates a
+/// fresh OS thread and kqueue/epoll reactor per site.
+static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 
 /// Which sites leave through which upstream: a registrable site (or `*`) to a `socks5://user:pass@host:port`. A site
 /// with one sends its browser and its browserless calls through the same public address, so the client that earned a
@@ -104,14 +109,33 @@ pub fn switches() -> Result<Vec<String>, String> {
 /// carries are known to be that browser's.
 pub fn switches_for(label: &str) -> Result<Vec<String>, String> {
     let mut all = LABELLED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(port) = all.get(label) {
+    if let Some((port, _)) = all.get(label) {
         return switches_from(*port);
     }
-    let held = Mutex::new(None);
     let named: std::sync::Arc<str> = std::sync::Arc::from(label);
-    let port = up(&held, || start(Carries::Browser, Some(named.clone())))?;
-    all.insert(label.to_string(), port);
+    let mut stop_out = None;
+    let held = Mutex::new(None);
+    let port = up(&held, || {
+        let (port, stop) = start_stoppable(Carries::Browser, Some(named.clone()))?;
+        stop_out = Some(stop);
+        Some(port)
+    })?;
+    if let Some(stop) = stop_out {
+        all.insert(label.to_string(), (port, stop));
+    }
     switches_from(port)
+}
+
+/// Closes `label`'s own browser proxy listener once that site's browser has stopped, releasing its listening socket.
+/// The next [`switches_for`] for that site binds a fresh listener cleanly.
+pub fn release(label: &str) {
+    let entry = LABELLED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(label);
+    if let Some((_, stop)) = entry {
+        let _ = stop.send(());
+    }
 }
 
 fn switches_from(port: u16) -> Result<Vec<String>, String> {
@@ -125,7 +149,7 @@ fn switches_from(port: u16) -> Result<Vec<String>, String> {
 
 /// The port `held` names, starting it with `start` when it isn't up: a few tries, a short wait between them. A start
 /// that failed leaves nothing behind, so the next ask tries again.
-fn up(held: &Mutex<Option<u16>>, start: impl Fn() -> Option<u16>) -> Result<u16, String> {
+fn up(held: &Mutex<Option<u16>>, mut start: impl FnMut() -> Option<u16>) -> Result<u16, String> {
     let mut held = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(port) = *held {
         return Ok(port);
@@ -145,29 +169,64 @@ fn up(held: &Mutex<Option<u16>>, start: impl Fn() -> Option<u16>) -> Result<u16,
     ))
 }
 
-/// Starts a proxy carrying `carries` on a thread of its own: `None` when it couldn't bind or couldn't run. Everything
-/// that can fail is done before the port is handed back, so a port handed back is one that answers.
-fn start(carries: Carries, label: Option<std::sync::Arc<str>>) -> Option<u16> {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
-    let port = listener.local_addr().ok()?.port();
-    listener.set_nonblocking(true).ok()?;
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-    let listener = {
-        let _in = rt.enter();
-        TcpListener::from_std(listener).ok()?
-    };
+/// Returns the single shared Tokio runtime handle that drives every egress proxy listener in this process.
+fn proxy_runtime() -> Option<tokio::runtime::Handle> {
+    if let Some(handle) = RUNTIME.get() {
+        return Some(handle.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<tokio::runtime::Handle>>(1);
     std::thread::Builder::new()
         .name("unbrowse-browser-proxy".into())
         .spawn(move || {
-            rt.block_on(async move {
-                loop {
-                    let Ok((client, _)) = listener.accept().await else { continue };
-                    tokio::spawn(serve(client, carries, label.clone()));
-                }
-            });
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                let _ = tx.send(None);
+                return;
+            };
+            let handle = rt.handle().clone();
+            if tx.send(Some(handle)).is_err() {
+                return;
+            }
+            rt.block_on(std::future::pending::<()>());
         })
         .ok()?;
+    let handle = rx.recv().ok()??;
+    Some(RUNTIME.get_or_init(|| handle).clone())
+}
+
+/// Starts a proxy carrying `carries` on the shared proxy runtime: `None` when it couldn't bind or couldn't run.
+/// Everything that can fail is done before the port is handed back, so a port handed back is one that answers.
+fn start(carries: Carries, label: Option<std::sync::Arc<str>>) -> Option<u16> {
+    let (port, stop) = start_stoppable(carries, label)?;
+    // Keep the sender alive for process-lifetime listeners (BROWSER, CALLS, and direct unit tests).
+    std::mem::forget(stop);
     Some(port)
+}
+
+fn start_stoppable(
+    carries: Carries,
+    label: Option<std::sync::Arc<str>>,
+) -> Option<(u16, oneshot::Sender<()>)> {
+    let handle = proxy_runtime()?;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    listener.set_nonblocking(true).ok()?;
+    let listener = {
+        let _in = handle.enter();
+        TcpListener::from_std(listener).ok()?
+    };
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    handle.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((client, _)) = accepted else { continue };
+                    tokio::spawn(serve(client, carries, label.clone()));
+                }
+            }
+        }
+    });
+    Some((port, stop_tx))
 }
 
 /// Whether a connection from the node's browser may go to `ip`. The rule is a property of the address, never a list of
@@ -1318,6 +1377,47 @@ mod tests {
             let ended = tokio::time::timeout(Duration::from_secs(5), forward(&mut page_end, &mut site_end, None, "gone.invalid", 0)).await.expect("the copy ended, not waited on the page");
             assert!(ended.is_err(), "{ended:?}");
         });
+    }
+
+    /// Releasing a site's labelled proxy closes its listening socket so closed browsers never leak FDs, and a
+    /// subsequent launch for the same site binds a fresh listener cleanly.
+    #[test]
+    fn releasing_a_site_proxy_closes_its_listener_and_rebinds_on_next_launch() {
+        let label = "release-proxy-fd.example";
+        let sw1 = switches_for(label).expect("first launch starts a proxy");
+        let port1: u16 = sw1[0]
+            .strip_prefix("--proxy-server=socks5://127.0.0.1:")
+            .expect("socks5 switch")
+            .parse()
+            .expect("numeric port");
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port1)).is_ok(),
+            "listener should accept before release"
+        );
+
+        super::release(label);
+
+        let mut closed = false;
+        for _ in 0..40 {
+            if std::net::TcpStream::connect(("127.0.0.1", port1)).is_err() {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(closed, "listener on port {port1} stayed open after release");
+
+        let sw2 = switches_for(label).expect("relaunch binds a fresh proxy");
+        let port2: u16 = sw2[0]
+            .strip_prefix("--proxy-server=socks5://127.0.0.1:")
+            .expect("socks5 switch")
+            .parse()
+            .expect("numeric port");
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port2)).is_ok(),
+            "fresh listener should accept after relaunch"
+        );
+        super::release(label);
     }
 }
 
