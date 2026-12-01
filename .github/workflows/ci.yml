@@ -141,7 +141,9 @@ jobs:
     permissions:
       contents: read
     name: SDK (TypeScript)
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # coverage.yml's sdk-typescript runs the same suite on pushes to non-main branches and PRs into staging/main/release/*;
+    # skip here to avoid a duplicate VM (same pattern as `engine` below).
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !((github.event_name == 'push' && github.ref != 'refs/heads/main') || (github.event_name == 'pull_request' && (github.base_ref == 'staging' || github.base_ref == 'main' || startsWith(github.base_ref, 'release/')))) }}
     runs-on: boat
     defaults:
       run:
@@ -257,12 +259,9 @@ jobs:
   sdk-python:
     permissions:
       contents: read
-    name: SDK (Python ${{ matrix.python }})
+    name: SDK (Python 3.9 & 3.13)
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: boat-small
-    strategy:
-      matrix:
-        python: ["3.9.25", "3.13.18"]
     defaults:
       run:
         working-directory: unbrowse-sdk/python
@@ -272,12 +271,17 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python }}
-      - run: python -m unittest discover -s tests -v
+          python-version: "3.9.25"
+      - name: Python 3.9.25 unit tests
+        run: python -m unittest discover -s tests -v
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.18"
+      - name: Python 3.13.18 unit tests
+        run: python -m unittest discover -s tests -v
       # The framework adapters' own tests, with the frameworks they wrap (optional extras, Python 3.10+): the run above
       # skips them.
       - name: Framework adapters (LangChain, OpenAI Agents)
-        if: "!startsWith(matrix.python, '3.9')"
         run: |
           python -m pip install ".[langchain,openai-agents]" "langchain-core==1.6.12" "openai-agents==0.24.0"
           python -m unittest discover -s tests -p test_adapters.py -v
@@ -504,6 +508,7 @@ jobs:
           if [ -s "$RUNNER_TEMP/clippy-fix.patch" ]; then echo found=true >> "$GITHUB_OUTPUT"; fi
           git diff --stat
       - if: failure() && steps.fix.outputs.found == 'true'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: clippy-fix
