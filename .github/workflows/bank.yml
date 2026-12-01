@@ -328,7 +328,6 @@ jobs:
             ${{ runner.temp }}/hard/
             ${{ runner.temp }}/b/guard.log
           if-no-files-found: ignore
-          retention-days: 7
 
   report:
     if: always() && (github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch') && inputs.scope != 'top1000'
@@ -363,7 +362,6 @@ jobs:
             ${{ runner.temp }}/hard-sites.md
             ${{ runner.temp }}/hard-sites.json
           if-no-files-found: ignore
-          retention-days: 7
 
   # The top web-facing sites (UNB-260), by hand only: `gh workflow run bank.yml --ref <branch> -f scope=top1000
   # [-f limit=20]`. Every read runs on Lewis's own runners (the steam-machine labels, no hosted fallback: a home
@@ -489,7 +487,6 @@ jobs:
             ${{ runner.temp }}/top/
             ${{ runner.temp }}/b/guard.log
           if-no-files-found: ignore
-          retention-days: 7
 
   top-report:
     if: always() && github.event_name == 'workflow_dispatch' && inputs.scope == 'top1000'
@@ -529,7 +526,6 @@ jobs:
             ${{ runner.temp }}/top-sites.md
             ${{ runner.temp }}/top-sites.json
           if-no-files-found: ignore
-          retention-days: 7
 
   writes:
     needs: [place, build]
@@ -623,7 +619,6 @@ jobs:
             writes-report.md
             ${{ runner.temp }}/b/guard.log
           if-no-files-found: ignore
-          retention-days: 7
 
       - name: Verdict
         if: always()
