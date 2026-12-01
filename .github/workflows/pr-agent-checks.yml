@@ -650,6 +650,7 @@ jobs:
           round=0
           while [ -d "$runs/round-$round" ]; do
             (
+              [ "$round" -gt 0 ] && sleep $((round * 5))
               folder="$runs/round-$round"
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               for f in "$folder"/*.args; do
@@ -701,6 +702,7 @@ jobs:
           round=0
           while [ -d "$runs/round-$round" ]; do
             (
+              [ "$round" -gt 0 ] && sleep $((round * 5))
               folder="$runs/round-$round"
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               if [ -d "$folder/warm" ]; then
