@@ -127,7 +127,7 @@ jobs:
   # top1k are placed as before.
   place:
     name: Where the agent jobs run
-    runs-on: boat-small
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: read
@@ -177,7 +177,7 @@ jobs:
           OWN_MAC: ${{ vars.MAC_RUNNER }}
           # top1k: one pinned kind of runner, never placed, so the run is held to a floor taken on the same kind: a
           # data centre's address is walled where a home one is not (bank.yml's 16 of 30 hard sites, on Blacksmith's Macs).
-          PINNED: ${{ inputs.scope == 'top1k' && (vars.GATE_1K_RUNNER || 'boat') || '' }}
+          PINNED: ${{ inputs.scope == 'top1k' && (vars.GATE_1K_RUNNER || 'ubuntu-24.04') || '' }}
         run: |
           if [ -n "$PINNED" ]; then
             python3 -I -c 'import json, sys; print("bank=" + json.dumps(sys.argv[1])); print("runner=" + sys.argv[1])' "$PINNED" | tee -a "$GITHUB_OUTPUT"
@@ -691,7 +691,7 @@ jobs:
     needs: [place, bank]
     if: ${{ !cancelled() && needs.place.outputs.scope == 'top1k' }}
     name: Gate bank (top1k, every shard)
-    runs-on: boat-small
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read

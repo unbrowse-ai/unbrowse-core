@@ -34,7 +34,7 @@ permissions: {}
 jobs:
   scope:
     name: What this change reaches (PR check)
-    runs-on: boat-small
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -64,7 +64,7 @@ jobs:
     name: MCP check (no model)
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') }}
-    runs-on: boat-large
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
@@ -249,7 +249,7 @@ jobs:
   # Journey coverage, as qa.yml's `coverage` job runs it: no model, no build, no secret.
   coverage:
     name: Journey coverage
-    runs-on: boat-small
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -271,7 +271,7 @@ jobs:
     name: PR check (no credential)
     needs: [scope, check, coverage]
     if: always()
-    runs-on: boat-small
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
     steps:
