@@ -56,8 +56,11 @@ async function verifyOidc(request, env) {
   const audOk = Array.isArray(payload.aud) ? payload.aud.includes(aud) : payload.aud === aud;
   if (!audOk) return null;
 
-  const allowedRepo = env.ALLOWED_REPO || "unbrowse-ai/unbrowse-core";
-  if (payload.repository !== allowedRepo) return null;
+  const allowedRepos = (env.ALLOWED_REPOS || env.ALLOWED_REPO || "unbrowse-ai/unbrowse-core,unbrowse-ai/unbrowse")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!allowedRepos.includes(payload.repository)) return null;
 
   const now = Math.floor(Date.now() / 1000);
   if (typeof payload.exp !== "number" || payload.exp <= now - 30) return null;
