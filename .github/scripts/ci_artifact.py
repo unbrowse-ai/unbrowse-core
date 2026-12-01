@@ -145,10 +145,27 @@ def upload_file(url_base: str, token: str, key: str, path: pathlib.Path) -> None
     print(f"uploaded {key} ({size / 1048576:.2f} MiB, {len(parts)} parts)")
 
 
-def download_and_extract(url_base: str, token: str, key: str, dest: pathlib.Path) -> bool:
+def optional_oidc_token() -> str | None:
+    url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "").strip()
+    tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "").strip()
+    if not url or not tok:
+        return None
+    return oidc_token()
+
+
+def object_key(scope: str, name: str) -> str:
+    if scope == "summary":
+        return f"summary/{name}.tar.gz"
+    return f"runs/{run_id()}/{name}.tar.gz"
+
+
+def download_and_extract(url_base: str, token: str | None, key: str, dest: pathlib.Path) -> bool:
+    headers = {"User-Agent": "unbrowse-ci-artifact/1"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
         f"{url_base}/v1/objects/{urllib.parse.quote(key, safe='/')}",
-        headers={"Authorization": f"Bearer {token}", "User-Agent": "unbrowse-ci-artifact/1"},
+        headers=headers,
     )
     dest.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
@@ -192,7 +209,7 @@ def cmd_put(args: argparse.Namespace) -> int:
             print(f"::error::no files matched for {args.name}: {patterns}", file=sys.stderr)
             return 1
         token = oidc_token()
-        key = f"runs/{run_id()}/{args.name}.tar.gz"
+        key = object_key(args.scope, args.name)
         upload_file(base_url(), token, key, tmp_path)
         return 0
     finally:
@@ -200,8 +217,8 @@ def cmd_put(args: argparse.Namespace) -> int:
 
 
 def cmd_get(args: argparse.Namespace) -> int:
-    token = oidc_token()
-    key = f"runs/{run_id()}/{args.name}.tar.gz"
+    token = optional_oidc_token() if args.scope == "summary" else oidc_token()
+    key = object_key(args.scope, args.name)
     ok = download_and_extract(base_url(), token, key, pathlib.Path(args.path))
     if not ok:
         if args.optional:
@@ -247,12 +264,14 @@ def main() -> int:
     p_put = sub.add_parser("put")
     p_put.add_argument("--name", required=True)
     p_put.add_argument("--path", action="append", required=True)
+    p_put.add_argument("--scope", default="run", choices=["run", "summary"])
     p_put.add_argument("--if-no-files-found", default="error", choices=["error", "ignore"])
     p_put.set_defaults(fn=cmd_put)
 
     p_get = sub.add_parser("get")
     p_get.add_argument("--name", required=True)
     p_get.add_argument("--path", required=True)
+    p_get.add_argument("--scope", default="run", choices=["run", "summary"])
     p_get.add_argument("--optional", action="store_true")
     p_get.set_defaults(fn=cmd_get)
 
