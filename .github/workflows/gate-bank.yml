@@ -395,6 +395,7 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
+            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
             (
               [ "$round" -gt 0 ] && sleep $((round * 5))
               folder="$runs/round-$round"
@@ -452,6 +453,7 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
+            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
             (
               [ "$round" -gt 0 ] && sleep $((round * 5))
               folder="$runs/round-$round"
@@ -547,6 +549,7 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
+            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
             (
               [ "$round" -gt 0 ] && sleep $((round * 5))
               folder="$runs/round-$round"
@@ -606,6 +609,7 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
+            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
             (
               [ "$round" -gt 0 ] && sleep $((round * 5))
               folder="$runs/round-$round"
