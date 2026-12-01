@@ -76,6 +76,7 @@ jobs:
       # The tree of the release branch, which is what the squash-merge into main ships and the tag releases.
       - env:
           GH_TOKEN: ${{ github.token }}
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$HEAD_SHA" --jq .tree.sha)
