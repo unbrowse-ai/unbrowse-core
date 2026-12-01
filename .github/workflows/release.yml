@@ -137,11 +137,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.next.outputs.sha }}
+          CHANNEL: ${{ steps.next.outputs.channel }}
+          REF: ${{ github.event_name == 'workflow_run' && format('refs/heads/{0}', github.event.workflow_run.head_branch) || github.ref }}
           DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
           status=0
-          python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$SHA" --event push \
-            --skip-run "$GITHUB_RUN_ID" --wait 3600 || status=$?
+          set -- --repo "$GITHUB_REPOSITORY" --sha "$SHA" --event push --skip-run "$GITHUB_RUN_ID" --wait 3600
+          # Release candidates (preproduction) require CI, Coverage, and Promotion gate green on this release branch;
+          # multi-hour live-site promotion benchmarks (Gate bank, Gate 1k) gate promotion to main (`production`), not RC builds.
+          if [ "$CHANNEL" = preproduction ]; then
+            set -- "$@" --branch "${REF#refs/heads/}" --ignore-workflow "Gate 1k" --ignore-workflow "Gate bank"
+          fi
+          python3 -I .github/scripts/checks_green.py sha "$@" || status=$?
           if [ "$status" != 0 ]; then
             [ "$DRY_RUN" = true ] || { echo "::error::nothing is released from ${SHA:0:12}: its checks are not all green (above)"; exit 1; }
             echo "::warning::a dry run: ${SHA:0:12}'s checks are not all green (above)"
@@ -865,7 +872,7 @@ jobs:
       (needs.pack-updates.result == 'success' || needs.pack-updates.result == 'skipped') &&
       needs.sign-artifacts.result == 'success' &&
       ((needs.version.outputs.channel == 'production' && needs.npm.result == 'success') ||
-       (needs.version.outputs.channel == 'pre-production' && (needs.npm.result == 'success' || needs.verify-packages.result == 'success'))) }}
+       ((needs.version.outputs.channel == 'preproduction' || needs.version.outputs.channel == 'pre-production') && (needs.npm.result == 'success' || needs.verify-packages.result == 'success'))) }}
     runs-on: boat-small
     permissions:
       contents: write

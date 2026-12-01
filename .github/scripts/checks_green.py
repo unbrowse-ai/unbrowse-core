@@ -76,13 +76,19 @@ def from_rollup(rollup: list[dict], ignore_workflows: set[str]) -> list[dict]:
     return latest(items)
 
 
-def from_runs(runs: list[dict], skip_runs: set[str]) -> list[dict]:
+def from_runs(runs: list[dict], skip_runs: set[str], ignore_workflows: set[str] | None = None, branch: str | None = None) -> list[dict]:
     """Workflow runs (`actions/runs?head_sha=`), each workflow's latest, the caller's own run left out."""
+    ignored = ignore_workflows or set()
     items = []
     for r in runs or []:
         if str(r.get("id")) in skip_runs:
             continue
-        items.append({"workflow": r.get("name") or "", "name": r.get("name") or "", "url": r.get("html_url") or "",
+        if branch and r.get("head_branch") and r.get("head_branch") != branch:
+            continue
+        wf = r.get("name") or ""
+        if wf in ignored:
+            continue
+        items.append({"workflow": wf, "name": wf, "url": r.get("html_url") or "",
                       "state": reading(r.get("status"), r.get("conclusion")),
                       "when": f"{r.get('created_at') or ''}#{int(r.get('run_attempt') or 1):04d}"})
     return latest(items)
@@ -165,8 +171,9 @@ def write(path: str | None, text: str) -> None:
 def sha_main(a: argparse.Namespace) -> int:
     deadline = time.time() + a.wait
     skip = set(a.skip_run or [])
+    ignored = set(a.ignore_workflow or [])
     while True:
-        items = from_runs(gh_runs(a.repo, a.sha, a.event), skip)
+        items = from_runs(gh_runs(a.repo, a.sha, a.event), skip, ignored, a.branch)
         running = [i for i in items if i["state"] == "running"]
         if not running or time.time() >= deadline:
             break
@@ -210,7 +217,9 @@ def main(argv: list[str]) -> int:
     s.add_argument("--repo", required=True)
     s.add_argument("--sha", required=True)
     s.add_argument("--event", default="push")
+    s.add_argument("--branch")
     s.add_argument("--skip-run", action="append")
+    s.add_argument("--ignore-workflow", action="append")
     s.add_argument("--wait", type=int, default=0)
     s.add_argument("--interval", type=int, default=30)
     r = sub.add_parser("red-merge")
