@@ -317,21 +317,6 @@ jobs:
           QA_SHOTS: ${{ runner.temp }}/window
           QA_WINDOW_WAIT: "8"
         run: |
-          if [ "$(uname -s)" = Linux ] && [ -z "${DISPLAY:-}" ]; then
-            if ! command -v Xvfb >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-              sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
-              sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb >/dev/null 2>&1 || true
-            fi
-            if command -v Xvfb >/dev/null 2>&1; then
-              xvfb_fd="$RUNNER_TEMP/xvfb.display"
-              rm -f "$xvfb_fd"
-              Xvfb -displayfd 3 -screen 0 1400x900x24 -nolisten tcp 3>"$xvfb_fd" >/dev/null 2>&1 &
-              for _ in $(seq 50); do [ -s "$xvfb_fd" ] && break; sleep 0.1; done
-              if [ -s "$xvfb_fd" ]; then
-                export DISPLAY=":$(tr -d '[:space:]' < "$xvfb_fd")"
-              fi
-            fi
-          fi
           shots="$RUNNER_TEMP/check/shots"
           mkdir -p "$shots"
           drew=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window.png" > "$RUNNER_TEMP/check/window.log" 2>&1 && drew=pass
@@ -343,12 +328,7 @@ jobs:
           # Claude on the web, whose Not now ends on You're set, and Open Unbrowse opens the node. A node with an app
           # connected already skips all of it.
           clicked=fail
-          for script in \
-            "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" \
-            "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" \
-            "click:Skip for now;live:2;click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" \
-            "click:Skip for now;live:2;click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" \
-            "click:Vault;live:2"; do
+          for script in "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Vault;live:2"; do
             python3 -I .github/qa/qa_tools.py --picture "$shots/window-vault.png" "$script" >> "$RUNNER_TEMP/check/window.log" 2>&1 && { clicked=pass; break; }
           done
           size=$(wc -c < "$shots/window.png" 2>/dev/null || echo 0)
