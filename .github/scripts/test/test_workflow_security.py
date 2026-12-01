@@ -970,7 +970,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertEqual(checked, 5)
         # The whole bank (nightly, a release branch) still falls back to a hosted Mac when Lewis's is not free.
         out = _run_place_step(gate, {"PLACED": "", "SCOPE": "full"})
-        self.assertEqual(json.loads(out[_place_output(gate, "bank")]), "boat")
+        self.assertEqual(json.loads(out[_place_output(gate, "bank")]), "ubuntu-24.04")
 
     def test_the_public_mirror_skips_the_slice_and_core_without_a_mac_fails(self):
         # Core with no Mac fails placement loudly; another repository with no Mac skips the slice with a notice; core
@@ -1107,7 +1107,7 @@ class WorkflowSecurityTest(unittest.TestCase):
             "an environment": text.replace("    name: Journey coverage\n", "    name: Journey coverage\n    environment: pr-agent-checks\n", 1),
             "a write permission": text.replace("permissions:\n      contents: read", "permissions:\n      contents: write", 1),
             "a saved cache": text.replace("actions/cache/restore@", "actions/cache@", 1),
-            "Lewis's machine": text.replace("runs-on: boat-small", "runs-on: [self-hosted, linux, x64]", 1),
+            "Lewis's machine": text.replace("runs-on: ubuntu-24.04", "runs-on: [self-hosted, linux, x64]", 1),
             "the head": text.replace("DRAFT: ${{ github.event.pull_request.draft }}", "DRAFT: ${{ github.event.pull_request.head.ref }}"),
             "a kept token": text.replace("persist-credentials: false", "persist-credentials: true", 1),
         }
@@ -1116,17 +1116,15 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertTrue(_credential_free_problems(yaml.safe_load(bad), bad), f"{what} went unnoticed")
 
     def test_linux_x64_runs_on_boat_and_nothing_runs_on_sengi_or_blacksmith(self):
-        # Lewis, 30 Nov 2026: "lets run on boat ci cd". Boat runs Linux x64 VMs (boat-small, boat, boat-large,
-        # boat-xlarge); macOS, Windows and arm64 stay on GitHub's own machines (macos-15, windows-2025,
-        # ubuntu-22.04-arm), and an agent job the Mac cannot take falls back to macos-15. The pool is told apart by
-        # its runners' names (steam-machine-N).
+        # Lewis, 1 Dec 2026: unbrowse-core is now public, so regular Linux x64 jobs run on free GitHub-hosted
+        # ubuntu-24.04 (Boat refuses public repos by default); nothing runs on Sengi, Blacksmith, or Boat.
         import importlib.util
         spec = importlib.util.spec_from_file_location("place_jobs", ROOT / ".github/scripts/place_jobs.py")
         place_jobs = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(place_jobs)
-        self.assertTrue(place_jobs.FALLBACK["linux"] == "boat" or place_jobs.FALLBACK["linux"].startswith("boat-"), place_jobs.FALLBACK)
-        self.assertEqual(place_jobs.FALLBACK["mac"], "boat", place_jobs.FALLBACK)
-        on_old, name_tests, boat = [], [], 0
+        self.assertEqual(place_jobs.FALLBACK["linux"], "ubuntu-24.04", place_jobs.FALLBACK)
+        self.assertEqual(place_jobs.FALLBACK["mac"], "ubuntu-24.04", place_jobs.FALLBACK)
+        on_old, name_tests, ubuntu = [], [], 0
         for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             text = path.read_text()
             if "startsWith(runner.name, 'blacksmith-')" in text:
@@ -1138,45 +1136,40 @@ class WorkflowSecurityTest(unittest.TestCase):
             for name, job in (yaml.safe_load(text).get("jobs") or {}).items():
                 for runner in _runners(job):
                     r = str(runner)
-                    boat += (r == "boat" or r.startswith("boat-"))
-        self.assertEqual(on_old, [], "a job still runs on Sengi or Blacksmith")
+                    if r == "boat" or r.startswith("boat-"):
+                        on_old.append(f"{path.name}:{name} still names Boat runner {r}")
+                    ubuntu += (r == "ubuntu-24.04")
+        self.assertEqual(on_old, [], "a job still runs on Sengi, Blacksmith, or Boat")
         self.assertEqual(name_tests, [], "a step tells the pool apart by a Blacksmith runner name")
-        self.assertGreater(boat, 0)
+        self.assertGreater(ubuntu, 0)
         lint = (ROOT / ".github/actionlint.yaml").read_text()
         self.assertNotIn("blacksmith-", lint, "actionlint still lists a Blacksmith label")
         self.assertNotIn("sengi-", lint, "actionlint still lists a Sengi label")
-        for label in ("boat-small", "boat", "boat-large", "boat-xlarge"):
-            self.assertIn(label, lint, f"actionlint missing Boat label {label}")
 
     def test_no_regular_ci_or_gate_uses_raw_github_runners(self):
-        # Lewis, 30 Nov 2026: "is it using any github actions raw? because thats gonna cost us money can you replace
-        # all with boat?" Only cross-OS release packaging/device-test jobs (macOS dmg, Windows exe, Linux arm64) in
-        # release.yml and installers-device-test.yml may use raw GitHub-hosted runners.
+        # Lewis, 1 Dec 2026: on the public repo, regular Linux x64 jobs use free GitHub-hosted ubuntu-24.04
+        # (and self-hosted steam-machine-1..4 / lewis-mbp). Only cross-OS release packaging/device-test jobs
+        # (macOS dmg, Windows exe, Linux arm64) in release.yml and installers-device-test.yml may use macos-*,
+        # windows-*, or ubuntu-*-arm runners.
         import importlib.util
         spec = importlib.util.spec_from_file_location("place_jobs", ROOT / ".github/scripts/place_jobs.py")
         place_jobs = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(place_jobs)
         for kind, fb in place_jobs.FALLBACK.items():
-            self.assertTrue(fb == "boat" or fb.startswith("boat-"), f"FALLBACK[{kind}]={fb} uses raw GitHub runner")
+            self.assertEqual(fb, "ubuntu-24.04", f"FALLBACK[{kind}]={fb} should use free ubuntu-24.04")
         cross_os_only = {"release.yml", "installers-device-test.yml"}
-        oidc_only = {"release.yml", "updates.yml"}
-        raw_gh = re.compile(r"^(ubuntu-|macos-|windows-)")
+        paid_or_cross = re.compile(r"^(macos-|windows-|ubuntu-.*-arm|boat\b|boat-)")
         offenders = []
         for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             data = yaml.safe_load(path.read_text())
             for name, job in (data.get("jobs") or {}).items():
-                is_oidc = (job.get("permissions") or {}).get("id-token") == "write"
                 for runner in _runners(job):
                     r = str(runner)
-                    if raw_gh.match(r):
-                        if r.startswith("ubuntu-24.04"):
-                            if not (path.name in oidc_only and is_oidc):
-                                offenders.append(f"{path.name}:{name}={r}")
-                        elif path.name not in cross_os_only:
-                            offenders.append(f"{path.name}:{name}={r}")
+                    if paid_or_cross.match(r) and path.name not in cross_os_only:
+                        offenders.append(f"{path.name}:{name}={r}")
         gate_text = (ROOT / ".github/workflows/gate-bank.yml").read_text()
         self.assertNotIn("vars.GATE_1K_RUNNER || 'macos-15'", gate_text)
-        self.assertEqual(offenders, [], f"jobs still on raw GitHub-hosted runners: {offenders}")
+        self.assertEqual(offenders, [], f"regular CI/gate jobs on paid/cross-OS/Boat runners: {offenders}")
 
     def test_pr_check_runs_the_same_steps_as_the_checks_it_stands_for(self):
         # Copies drift; these can't. The MCP check builds as pr-agent-checks.yml's `build` does, step for step, and the

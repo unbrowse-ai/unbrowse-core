@@ -39,7 +39,7 @@ jobs:
        github.event.workflow_run.conclusion != 'cancelled' &&
        github.event.workflow_run.conclusion != 'skipped' &&
        github.event.workflow_run.conclusion != 'startup_failure')
-    runs-on: boat-small
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       actions: read

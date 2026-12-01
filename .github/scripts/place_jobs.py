@@ -45,7 +45,7 @@ import sys
 import urllib.request
 from datetime import datetime, timezone
 
-FALLBACK = {"mac": "boat", "linux": "boat"}
+FALLBACK = {"mac": "ubuntu-24.04", "linux": "ubuntu-24.04"}
 # A job that runs on Lewis's Mac and nowhere else, never a hosted fallback: the gate bank's slice (Lewis, 28 Nov 2026).
 MAC_ONLY = "mac-only"
 # The repository whose gate the slice is. Anywhere else (the public mirror) a mac-only job with no own Mac is skipped.

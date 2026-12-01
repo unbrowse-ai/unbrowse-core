@@ -32,7 +32,7 @@ permissions: {}
 jobs:
   promote:
     name: Promote release candidate to main
-    runs-on: boat-small
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       pull-requests: write

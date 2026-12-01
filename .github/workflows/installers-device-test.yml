@@ -36,7 +36,7 @@ jobs:
         include:
           - { os: macos, runner: macos-15 }
           - { os: windows, runner: windows-2025 }
-          - { os: linux, runner: boat-small }
+          - { os: linux, runner: ubuntu-24.04 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     defaults:
