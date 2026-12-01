@@ -44,10 +44,7 @@ class PublicSurface(unittest.TestCase):
                      "unbrowse-settlement/README.md", ".github/workflows/public-sync.yml"):
             self.assertNotIn(name, files)
         # What public CI reads stays: test_release_order.py, engine_is_general.rs, promotion_gate.py.
-        expected = ["docs/GENERALITY.md", "docs/COVERAGE-EXCLUSIONS.md", "README.md"]
-        if (ROOT / "docs/OPERATIONS.md").is_file():
-            expected.insert(0, "docs/OPERATIONS.md")
-        for name in expected:
+        for name in ("docs/OPERATIONS.md", "docs/GENERALITY.md", "docs/COVERAGE-EXCLUSIONS.md", "README.md"):
             self.assertIn(name, files)
 
     def test_a_link_to_a_path_left_out_is_refused_and_one_elsewhere_is_not(self):
