@@ -335,7 +335,7 @@ def step_of(args):
 
 
 # The window's sidebar (unbrowse-node/window/src/app.zig screen_labels): a click on one only changes which screen shows.
-SCREENS = {"Node", "Live", "Browser", "My routes", "Money", "Vault", "Agents", "Activity", "Leaderboard", "Settings"}
+SCREENS = {"Node", "Live", "Browser", "My routes", "Money", "Vault", "Logins & Cards", "Agents", "Activity", "Leaderboard", "Settings"}
 
 
 def replay(script):

@@ -15,12 +15,15 @@ import pathlib
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 AUDIENCE = "unbrowse-ci-artifacts"
 CHUNK_BYTES = 40 * 1024 * 1024  # 40 MiB (safely under Cloudflare Workers 100 MiB request limit)
+RETRY_CODES = {429, 500, 502, 503, 504}
+MAX_ATTEMPTS = 4
 
 
 def oidc_token() -> str:
@@ -59,14 +62,28 @@ def request_json(method: str, url: str, token: str, body: bytes | None = None, c
     headers = {"Authorization": f"Bearer {token}", "User-Agent": "unbrowse-ci-artifact/1"}
     if body is not None:
         headers["Content-Type"] = content_type
-    req = urllib.request.Request(url, data=body, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            raw = resp.read()
-            return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", errors="replace")[:500]
-        raise RuntimeError(f"HTTP {e.code} {method} {url}: {detail}") from e
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        req = urllib.request.Request(url, data=body, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                raw = resp.read()
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")[:500]
+            if e.code in RETRY_CODES and attempt < MAX_ATTEMPTS:
+                delay = 2 ** attempt
+                print(f"retrying {method} {url} after HTTP {e.code} (attempt {attempt}/{MAX_ATTEMPTS}, sleep {delay}s)", file=sys.stderr)
+                time.sleep(delay)
+                continue
+            raise RuntimeError(f"HTTP {e.code} {method} {url}: {detail}") from e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if attempt < MAX_ATTEMPTS:
+                delay = 2 ** attempt
+                print(f"retrying {method} {url} after {type(e).__name__}: {e} (attempt {attempt}/{MAX_ATTEMPTS}, sleep {delay}s)", file=sys.stderr)
+                time.sleep(delay)
+                continue
+            raise RuntimeError(f"{method} {url} failed: {e}") from e
+    raise RuntimeError(f"{method} {url} exhausted retries")
 
 
 def pack_paths(patterns: list[str], archive_path: pathlib.Path) -> int:
@@ -145,26 +162,55 @@ def upload_file(url_base: str, token: str, key: str, path: pathlib.Path) -> None
     print(f"uploaded {key} ({size / 1048576:.2f} MiB, {len(parts)} parts)")
 
 
-def download_and_extract(url_base: str, token: str, key: str, dest: pathlib.Path) -> bool:
-    req = urllib.request.Request(
-        f"{url_base}/v1/objects/{urllib.parse.quote(key, safe='/')}",
-        headers={"Authorization": f"Bearer {token}", "User-Agent": "unbrowse-ci-artifact/1"},
-    )
+def optional_oidc_token() -> str | None:
+    url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "").strip()
+    tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "").strip()
+    if not url or not tok:
+        return None
+    return oidc_token()
+
+
+def object_key(scope: str, name: str) -> str:
+    if scope == "summary":
+        return f"summary/{name}.tar.gz"
+    return f"runs/{run_id()}/{name}.tar.gz"
+
+
+def download_and_extract(url_base: str, token: str | None, key: str, dest: pathlib.Path) -> bool:
+    headers = {"User-Agent": "unbrowse-ci-artifact/1"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"{url_base}/v1/objects/{urllib.parse.quote(key, safe='/')}"
     dest.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
         tmp_path = pathlib.Path(tmp.name)
     try:
-        try:
-            with urllib.request.urlopen(req, timeout=300) as resp, tmp_path.open("wb") as out:
-                while True:
-                    buf = resp.read(1024 * 1024)
-                    if not buf:
-                        break
-                    out.write(buf)
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                return False
-            raise
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=300) as resp, tmp_path.open("wb") as out:
+                    while True:
+                        buf = resp.read(1024 * 1024)
+                        if not buf:
+                            break
+                        out.write(buf)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    return False
+                if e.code in RETRY_CODES and attempt < MAX_ATTEMPTS:
+                    delay = 2 ** attempt
+                    print(f"retrying GET {key} after HTTP {e.code} (attempt {attempt}/{MAX_ATTEMPTS}, sleep {delay}s)", file=sys.stderr)
+                    time.sleep(delay)
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                if attempt < MAX_ATTEMPTS:
+                    delay = 2 ** attempt
+                    print(f"retrying GET {key} after {type(e).__name__}: {e} (attempt {attempt}/{MAX_ATTEMPTS}, sleep {delay}s)", file=sys.stderr)
+                    time.sleep(delay)
+                    continue
+                raise
         with tarfile.open(tmp_path, "r:gz") as tf:
             for member in tf.getmembers():
                 target = (dest / member.name).resolve()
@@ -192,7 +238,7 @@ def cmd_put(args: argparse.Namespace) -> int:
             print(f"::error::no files matched for {args.name}: {patterns}", file=sys.stderr)
             return 1
         token = oidc_token()
-        key = f"runs/{run_id()}/{args.name}.tar.gz"
+        key = object_key(args.scope, args.name)
         upload_file(base_url(), token, key, tmp_path)
         return 0
     finally:
@@ -200,8 +246,8 @@ def cmd_put(args: argparse.Namespace) -> int:
 
 
 def cmd_get(args: argparse.Namespace) -> int:
-    token = oidc_token()
-    key = f"runs/{run_id()}/{args.name}.tar.gz"
+    token = optional_oidc_token() if args.scope == "summary" else oidc_token()
+    key = object_key(args.scope, args.name)
     ok = download_and_extract(base_url(), token, key, pathlib.Path(args.path))
     if not ok:
         if args.optional:
@@ -247,12 +293,14 @@ def main() -> int:
     p_put = sub.add_parser("put")
     p_put.add_argument("--name", required=True)
     p_put.add_argument("--path", action="append", required=True)
+    p_put.add_argument("--scope", default="run", choices=["run", "summary"])
     p_put.add_argument("--if-no-files-found", default="error", choices=["error", "ignore"])
     p_put.set_defaults(fn=cmd_put)
 
     p_get = sub.add_parser("get")
     p_get.add_argument("--name", required=True)
     p_get.add_argument("--path", required=True)
+    p_get.add_argument("--scope", default="run", choices=["run", "summary"])
     p_get.add_argument("--optional", action="store_true")
     p_get.set_defaults(fn=cmd_get)
 

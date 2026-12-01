@@ -17,6 +17,11 @@ dir=$2
 mkdir -p "$dir"
 
 for name in "coverage-summary-$tree" "gate-bank-full-$tree" "gate-1k-$tree"; do
+  if [ -n "${CI_ARTIFACTS_URL:-}" ] && \
+     python3 -I .github/scripts/ci_artifact.py get --scope summary --name "$name" --path "$dir/$name" >/dev/null 2>&1; then
+    echo "read artifact $name (r2 summary)"
+    continue
+  fi
   id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=20" \
     --jq '[.artifacts[] | select(.expired | not)][0].id // empty')
   if [ -z "$id" ]; then

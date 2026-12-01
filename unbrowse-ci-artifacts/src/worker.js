@@ -120,10 +120,25 @@ export default {
       return json({ ok: true });
     }
 
+    const bucket = env.ARTIFACTS;
+
+    // Public read-only access to `summary/*` (non-secret coverage & gate-bank summaries written only by
+    // OIDC-authenticated pushes to staging / release/*). Keeps `release.yml`'s promotion-gate step free
+    // of `id-token: write`. All writes, listings, and `runs/*` reads remain strictly OIDC-gated below.
+    if (request.method === "GET" && url.pathname.startsWith("/v1/objects/")) {
+      const key = decodeURIComponent(url.pathname.slice("/v1/objects/".length));
+      if (validKey(key) && key.startsWith("summary/")) {
+        const obj = await bucket.get(key);
+        if (!obj) return json({ error: "not found" }, 404);
+        return new Response(obj.body, {
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
+        });
+      }
+    }
+
     const claims = await verifyOidc(request, env);
     if (!claims) return json({ error: "unauthorized" }, 401);
-
-    const bucket = env.ARTIFACTS;
 
     // List objects under a prefix
     if (request.method === "GET" && url.pathname === "/v1/list") {
