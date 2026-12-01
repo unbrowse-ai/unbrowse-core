@@ -603,6 +603,13 @@ jobs:
           CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
         run: |
           python3 -I .github/scripts/ci_artifact.py put --name "coverage-summary-${{ steps.tree.outputs.tree }}" --if-no-files-found error --path "${{ runner.temp }}/summary/"
+      - name: R2 summary (coverage-summary-${{ steps.tree.outputs.tree }})
+        if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/staging' || startsWith(github.ref, 'refs/heads/release/')) }}
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --scope summary --name "coverage-summary-${{ steps.tree.outputs.tree }}" --if-no-files-found error --path "${{ runner.temp }}/summary/"
       - name: Every gated part was measured
         env:
           NODE: ${{ needs.scope.outputs.node }}
@@ -663,6 +670,7 @@ jobs:
       - name: Staging's numbers, and the lines this pull request adds or changes
         env:
           GH_TOKEN: ${{ github.token }}
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
         run: |
           git diff --unified=0 --no-color --find-renames --src-prefix=a/ --dst-prefix=b/ HEAD^1 HEAD > "$RUNNER_TEMP/pr.diff"
           sh .github/scripts/coverage-base.sh HEAD^1 "$RUNNER_TEMP/base" > "$RUNNER_TEMP/base.list"
