@@ -121,10 +121,8 @@ jobs:
           OWN_MAC: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
         # One Mac takes one job, the gate bank's slice (`mac-only`: always the Mac, waiting for it when busy); the Claude
-        # QA shards and the MCP check go to hosted Macs at once, side by side, rather than queueing behind each other on
-        # it. The slice's place is handed to gate-bank.yml (runs_on), whose own place job can't see this run's jobs
-        # (UNB-235), and which puts a slice on the Mac whatever it is handed.
-        run: python3 -I .github/scripts/place_jobs.py slice=mac-only qa4=mac qa1=mac qa2=mac qa3=mac check=mac skills=linux
+        # QA shards and MCP check run the Linux build on the free Linux self-hosted pool first, falling back to Boat.
+        run: python3 -I .github/scripts/place_jobs.py slice=mac-only qa4=linux qa1=linux qa2=linux qa3=linux check=linux skills=linux
 
   # A push to staging whose tree already passed these checks on its pull request does not run them again (UNB-166,
   # Lewis, 21 Nov 2026): pr-agent-checks.yml ran the MCP check, Claude QA and the slice on the pull request's merge
@@ -350,6 +348,7 @@ jobs:
           name: qa-mcp-check
           path: ${{ runner.temp }}/check/
           if-no-files-found: warn
+          retention-days: 7
       - name: Summary
         if: always()
         env:
@@ -621,6 +620,7 @@ jobs:
         with:
           name: qa-report-${{ matrix.shard }}
           path: ${{ runner.temp }}/qa-out/
+          retention-days: 7
       - name: Verdict
         if: always()
         run: jq -e '.pass == true' "$RUNNER_TEMP/qa-out/qa-verdict.json" > /dev/null || { echo "::error::Claude QA found a failing check, or wrote no verdict"; exit 1; }
@@ -636,6 +636,7 @@ jobs:
           name: qa-node-log-${{ matrix.shard }}
           path: ${{ runner.temp }}/unbrowse/node.log
           if-no-files-found: ignore
+          retention-days: 7
 
   skills:
     needs: place
@@ -737,6 +738,7 @@ jobs:
           path: |
             ${{ runner.temp }}/skill-runs/skill-trigger.*
           if-no-files-found: ignore
+          retention-days: 7
       - name: Verdict
         if: always() && steps.passed.outputs.cache-hit != 'true'
         env:
@@ -871,6 +873,7 @@ jobs:
           name: qa-screenshots
           path: ${{ runner.temp }}/qa/shots/
           if-no-files-found: warn
+          retention-days: 7
       - name: Report
         env:
           SHOTS_URL: ${{ steps.upload.outputs.artifact-url }}

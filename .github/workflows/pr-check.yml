@@ -214,6 +214,7 @@ jobs:
           name: qa-mcp-check
           path: ${{ runner.temp }}/check/
           if-no-files-found: warn
+          retention-days: 7
       - name: Summary
         if: always()
         env:
