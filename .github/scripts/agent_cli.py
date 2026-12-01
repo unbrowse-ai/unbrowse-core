@@ -543,71 +543,91 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
             stopped = None
             last_error = None
             attempt_events: list[dict] = []
-            lock = first_start_lock(env)
-            child = subprocess.Popen(argv, cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                     env=env)
-            for line in child.stdout:
-                # Its first word means the store is built (or the start failed): the next start may go.
+            attempt_env = dict(env)
+            attempt_workspace = workspace
+            retry_dirs: list[str] = []
+            if attempt > 0:
+                if subscription:
+                    fresh_xdg = tempfile.mkdtemp(prefix="agent-cli-subscription-retry-")
+                    retry_dirs.append(fresh_xdg)
+                    attempt_env["XDG_DATA_HOME"] = fresh_xdg
+                if home:
+                    fresh_home = tempfile.mkdtemp(prefix="agent-cli-home-retry-")
+                    retry_dirs.append(fresh_home)
+                    attempt_env["HOME"] = fresh_home
+                    if attempt_env.get("AGENT_EMPTY_WORKSPACE") == "1":
+                        attempt_workspace = tempfile.mkdtemp(prefix="workspace-", dir=fresh_home)
+            lock = first_start_lock(attempt_env)
+            try:
+                child = subprocess.Popen(argv, cwd=attempt_workspace, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                         env=attempt_env)
+                for line in child.stdout:
+                    # Its first word means the store is built (or the start failed): the next start may go.
+                    release(lock)
+                    lock = None
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        if line.strip():
+                            said.append(line.rstrip())
+                            print(line.rstrip(), file=sys.stderr, flush=True)
+                        continue
+                    kind = event.get("type")
+                    if kind == "text":
+                        text = event.get("part", {}).get("text", "")
+                        texts.append(text)
+                        attempt_events.append({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+                    elif kind == "tool_use":
+                        tool_uses += 1
+                        part = event.get("part", {})
+                        state = part.get("state") or {}
+                        name = claude_name(part.get("tool", ""), servers)
+                        call = part.get("id", "")
+                        given = dict(state.get("input") or {})
+                        if name == "Skill" and not ({"skill", "command", "name"} & set(given)):
+                            # opencode hands the skill tool `{id: …}`; skill_trigger.py reads Claude's key for it.
+                            if given.get("id"):
+                                given["skill"] = given["id"]
+                        attempt_events.append({"type": "assistant", "message": {"content": [
+                            {"type": "tool_use", "id": call, "name": name, "input": given}]}})
+                        output = state.get("output")
+                        if output is None:
+                            output = state.get("error") or ""
+                        attempt_events.append({"type": "user", "message": {"content": [
+                            {"type": "tool_result", "tool_use_id": call,
+                             "content": output if isinstance(output, str) else json.dumps(output),
+                             "is_error": state.get("status") == "error"}]}})
+                    elif kind == "error":
+                        error = event.get("error") or {}
+                        message = error.get("message") or json.dumps(error)
+                        last_error = message
+                        said.append(f"opencode: {message}")
+                        print(f"opencode: {message}", file=sys.stderr, flush=True)
+                    elif kind == "step_start":
+                        turns += 1
+                        if turns_cap is not None and turns > turns_cap:
+                            stopped = f"the turn cap ({turns_cap})"
+                            break
+                    elif kind == "step_finish":
+                        part = event.get("part", {})
+                        t = part.get("tokens") or {}
+                        cache = t.get("cache") or {}
+                        usage["input_tokens"] += int(t.get("input") or 0)
+                        usage["output_tokens"] += int(t.get("output") or 0)
+                        usage["cache_creation_input_tokens"] += int(cache.get("write") or 0)
+                        usage["cache_read_input_tokens"] += int(cache.get("read") or 0)
+                        billed = usage["input_tokens"] + usage["cache_creation_input_tokens"] + usage["output_tokens"]
+                        if tokens_cap is not None and billed > tokens_cap:
+                            stopped = f"the token cap ({tokens_cap} billed tokens)"
+                            break
+                if stopped:
+                    child.kill()
+                code = child.wait(timeout=60)
+            finally:
                 release(lock)
                 lock = None
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    if line.strip():
-                        said.append(line.rstrip())
-                        print(line.rstrip(), file=sys.stderr, flush=True)
-                    continue
-                kind = event.get("type")
-                if kind == "text":
-                    text = event.get("part", {}).get("text", "")
-                    texts.append(text)
-                    attempt_events.append({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
-                elif kind == "tool_use":
-                    tool_uses += 1
-                    part = event.get("part", {})
-                    state = part.get("state") or {}
-                    name = claude_name(part.get("tool", ""), servers)
-                    call = part.get("id", "")
-                    given = dict(state.get("input") or {})
-                    if name == "Skill" and not ({"skill", "command", "name"} & set(given)):
-                        # opencode hands the skill tool `{id: …}`; skill_trigger.py reads Claude's key for it.
-                        if given.get("id"):
-                            given["skill"] = given["id"]
-                    attempt_events.append({"type": "assistant", "message": {"content": [
-                        {"type": "tool_use", "id": call, "name": name, "input": given}]}})
-                    output = state.get("output")
-                    if output is None:
-                        output = state.get("error") or ""
-                    attempt_events.append({"type": "user", "message": {"content": [
-                        {"type": "tool_result", "tool_use_id": call,
-                         "content": output if isinstance(output, str) else json.dumps(output),
-                         "is_error": state.get("status") == "error"}]}})
-                elif kind == "error":
-                    error = event.get("error") or {}
-                    message = error.get("message") or json.dumps(error)
-                    last_error = message
-                    said.append(f"opencode: {message}")
-                    print(f"opencode: {message}", file=sys.stderr, flush=True)
-                elif kind == "step_start":
-                    turns += 1
-                    if turns_cap is not None and turns > turns_cap:
-                        stopped = f"the turn cap ({turns_cap})"
-                        break
-                elif kind == "step_finish":
-                    part = event.get("part", {})
-                    t = part.get("tokens") or {}
-                    cache = t.get("cache") or {}
-                    usage["input_tokens"] += int(t.get("input") or 0)
-                    usage["output_tokens"] += int(t.get("output") or 0)
-                    usage["cache_creation_input_tokens"] += int(cache.get("write") or 0)
-                    usage["cache_read_input_tokens"] += int(cache.get("read") or 0)
-                    billed = usage["input_tokens"] + usage["cache_creation_input_tokens"] + usage["output_tokens"]
-                    if tokens_cap is not None and billed > tokens_cap:
-                        stopped = f"the token cap ({tokens_cap} billed tokens)"
-                        break
-            if stopped:
-                child.kill()
-            code = child.wait(timeout=60)
+                for d in retry_dirs:
+                    shutil.rmtree(d, ignore_errors=True)
             # A child that died without saying anything is not a run that succeeded: whatever it said goes with the answer.
             if stopped is None and code != 0:
                 stopped = f"the model CLI exited {code}" + (f": {said[-1]}" if said else "")
