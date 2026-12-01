@@ -121,8 +121,9 @@ jobs:
           OWN_MAC: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
         # All agent jobs (slice, QA shards, MCP check, skills) run the Linux build on the free Linux self-hosted pool
-        # first, falling back to Boat when busy (never on Lewis's Mac).
-        run: python3 -I .github/scripts/place_jobs.py slice=linux qa4=linux qa1=linux qa2=linux qa3=linux check=linux skills=linux
+        # first, falling back to Boat when busy (never on Lewis's Mac). Headless jobs go first so the two window
+        # shards (qa2, qa4) prefer Boat where Xvfb can be installed if absent on a self-hosted Linux runner.
+        run: python3 -I .github/scripts/place_jobs.py slice=linux check=linux qa1=linux qa3=linux skills=linux qa2=linux qa4=linux
 
   # A push to staging whose tree already passed these checks on its pull request does not run them again (UNB-166,
   # Lewis, 21 Nov 2026): pr-agent-checks.yml ran the MCP check, Claude QA and the slice on the pull request's merge
@@ -168,6 +169,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      id-token: write
     outputs:
       digest: ${{ steps.pack.outputs.digest }}
     steps:
@@ -239,12 +241,12 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           ls -l "$RUNNER_TEMP/node-build.tar"
           echo "sha256 $digest"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-node-build
-          path: ${{ runner.temp }}/node-build.tar
-          retention-days: 3
-          if-no-files-found: error
+      - name: R2 artifact (qa-node-build)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "qa-node-build" --if-no-files-found error --path "${{ runner.temp }}/node-build.tar"
 
   check:
     name: MCP check (no model)
@@ -254,6 +256,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -261,10 +264,12 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: qa-node-build
-          path: ${{ runner.temp }}/node-build
+      - name: R2 artifact (qa-node-build)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get --name "qa-node-build" --path "${{ runner.temp }}/node-build"
       - name: Unpack the build this run made
         env:
           DIGEST: ${{ needs.build.outputs.digest }}
@@ -342,13 +347,13 @@ jobs:
         if: always()
         run: cp "$UNBROWSE_HOME/node.log" "$RUNNER_TEMP/check/node.log" 2>/dev/null || true
       - id: upload
+        name: R2 artifact (qa-mcp-check)
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-mcp-check
-          path: ${{ runner.temp }}/check/
-          if-no-files-found: warn
-          retention-days: 7
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "qa-mcp-check" --if-no-files-found ignore --path "${{ runner.temp }}/check/"
       - name: Summary
         if: always()
         env:
@@ -403,6 +408,7 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -418,10 +424,12 @@ jobs:
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       # The build this run's `build` job made, checked against the SHA-256 that job gave before it is unpacked. This job
       # builds nothing and saves no cache: the tree it ends with has been in reach of the agent's Write.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: qa-node-build
-          path: ${{ runner.temp }}/node-build
+      - name: R2 artifact (qa-node-build)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get --name "qa-node-build" --path "${{ runner.temp }}/node-build"
       - name: Unpack the build this run made
         env:
           DIGEST: ${{ needs.build.outputs.digest }}
@@ -631,12 +639,13 @@ jobs:
             cp "$shot" "$RUNNER_TEMP/qa-out/shots/check-$(printf '%02d' "$n").png"
           done
           ls "$RUNNER_TEMP/qa-out/shots"
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-report-${{ matrix.shard }}
-          path: ${{ runner.temp }}/qa-out/
-          retention-days: 7
+      - name: R2 artifact (qa-report-${{ matrix.shard }})
+        if: always()
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "qa-report-${{ matrix.shard }}" --if-no-files-found error --path "${{ runner.temp }}/qa-out/"
       - name: Verdict
         if: always()
         run: jq -e '.pass == true' "$RUNNER_TEMP/qa-out/qa-verdict.json" > /dev/null || { echo "::error::Claude QA found a failing check, or wrote no verdict"; exit 1; }
@@ -646,13 +655,13 @@ jobs:
           CHOSE: ${{ steps.choice.outputs.pass }}
         run: '[ "$CHOSE" = true ] || { echo "::error::An agent with other web tools on hand did not reach for the node: see the report"; exit 1; }'
 
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-node-log-${{ matrix.shard }}
-          path: ${{ runner.temp }}/unbrowse/node.log
-          if-no-files-found: ignore
-          retention-days: 7
+      - name: R2 artifact (qa-node-log-${{ matrix.shard }})
+        if: always()
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "qa-node-log-${{ matrix.shard }}" --if-no-files-found ignore --path "${{ runner.temp }}/unbrowse/node.log"
 
   skills:
     needs: place
@@ -662,6 +671,7 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: read
+      id-token: write
     outputs:
       key: ${{ steps.inputs.outputs.key }}
       pass: ${{ steps.score.outputs.pass }}
@@ -747,14 +757,13 @@ jobs:
         if: always() && steps.passed.outputs.cache-hit != 'true'
         run: |
           { echo "## Skill triggers"; echo; cat "$RUNNER_TEMP/skill-runs/skill-trigger.md" 2>/dev/null || echo "**Skill triggers: didn't finish.** See the steps' logs."; } >> "$GITHUB_STEP_SUMMARY"
-      - if: always() && steps.passed.outputs.cache-hit != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-skill-triggers
-          path: |
-            ${{ runner.temp }}/skill-runs/skill-trigger.*
-          if-no-files-found: ignore
-          retention-days: 7
+      - name: R2 artifact (qa-skill-triggers)
+        if: always() && steps.passed.outputs.cache-hit != 'true'
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "qa-skill-triggers" --if-no-files-found ignore --path "${{ runner.temp }}/skill-runs/skill-trigger.*"
       - name: Verdict
         if: always() && steps.passed.outputs.cache-hit != 'true'
         env:
@@ -813,6 +822,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      id-token: write
     uses: ./.github/workflows/gate-bank.yml
     with:
       scope: slice
@@ -834,6 +844,7 @@ jobs:
     runs-on: boat-small
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -843,26 +854,31 @@ jobs:
             test-banks/gate
       # One folder per Claude QA shard (qa-report-<shard>/), merged into one verdict that fails on any check no shard
       # answered, one report and one folder of pictures.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: R2 artifacts (qa-report-*)
         continue-on-error: true
-        with:
-          pattern: qa-report-*
-          path: ${{ runner.temp }}/qa-shards
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "qa-report-" --path "${{ runner.temp }}/qa-shards" --per-artifact-dir --optional
       - name: Merge the shards
         run: |
           python3 -I .github/qa/merge_shards.py --checklist .github/qa/checklist.md --plan .github/workflows/qa.yml \
             --shards "$RUNNER_TEMP/qa-shards" --out "$RUNNER_TEMP/qa"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: R2 artifact (qa-mcp-check)
         continue-on-error: true
-        with:
-          name: qa-mcp-check
-          path: ${{ runner.temp }}/mcp
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get --name "qa-mcp-check" --path "${{ runner.temp }}/mcp" --optional
+      - name: R2 artifacts (gate-bank-slice-*)
         continue-on-error: true
-        with:
-          pattern: gate-bank-slice-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/bank
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "gate-bank-slice-" --path "${{ runner.temp }}/bank" --optional
       # Each journey's result across every job of this run: the agent's checks, the model-free journey, the jobs and
       # the gate bank's slice, read as data (journey_coverage.py report).
       - name: Journeys
@@ -884,12 +900,12 @@ jobs:
           python3 -I .github/qa/collect_shots.py --verdict "$qa/qa-verdict.json" --shots "$qa/shots" --chrome "$chrome" || true
           python3 -I .github/qa/costs.py --label "QA (OpenCode, ChatGPT subscription)" "$qa"/qa-cost-*.json > "$qa/cost.md" || true
       - id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-screenshots
-          path: ${{ runner.temp }}/qa/shots/
-          if-no-files-found: warn
-          retention-days: 7
+        name: R2 artifact (qa-screenshots)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "qa-screenshots" --if-no-files-found ignore --path "${{ runner.temp }}/qa/shots/"
       - name: Report
         env:
           SHOTS_URL: ${{ steps.upload.outputs.artifact-url }}
@@ -960,6 +976,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      id-token: write
     uses: ./.github/workflows/gate-bank.yml
     with:
       scope: full
@@ -977,6 +994,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      id-token: write
     uses: ./.github/workflows/gate-bank.yml
     with:
       scope: top1k
