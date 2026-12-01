@@ -1,0 +1,30 @@
+{
+  "claim": "Behavioral Rust tests prove concurrent mint semaphore, LRU site-browser eviction, no EMFILE/timeout fallback storm, session file cleanup, and RLIMIT_NOFILE lift",
+  "test": [
+    "python3",
+    "-I",
+    ".contracts/regressions/chrome_cap_behavioral.py"
+  ],
+  "requires": [
+    "chrome-cap-source"
+  ],
+  "uses_evidence_from": [
+    "chrome-cap-source"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/browser/src/session.rs",
+    "unbrowse-node/crates/learn/src/mint.rs",
+    "unbrowse-node/app/src/browse.rs",
+    "unbrowse-node/app/src/main.rs"
+  ],
+  "role": "behavioral",
+  "against": "d9138ab1",
+  "verifier_inputs": [
+    ".contracts/regressions/chrome_cap_behavioral.py"
+  ],
+  "qualified": {
+    "at": "2026-12-01T20:09:19.201415+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
