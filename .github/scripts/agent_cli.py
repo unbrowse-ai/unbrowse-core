@@ -527,15 +527,15 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
     if args["stream"]:
         emit({"type": "system", "subtype": "init", "tools": init_tools(args, servers, said)})
     mcp_missing_re = re.compile(
-        r"(?:no\s+unbrowse\s+mcp|unbrowse\s+(?:mcp\s+)?(?:browser\s+)?tools?\s+(?:was|were)?\s*(?:not\s+available|unavailable))",
-        re.IGNORECASE,
+        r"(?:\"status\"\s*:\s*\"failed\"|no\s+unbrowse|unbrowse.*(?:unavailable|not\s+available)|(?:mcp|brows(?:er|ing))\s+tools?.*(?:unavailable|not\s+available))",
+        re.IGNORECASE | re.DOTALL,
     )
     lock = None
     try:
         # The child's own words are kept: a run that dies before it says anything — a missing provider, a flag this
         # version doesn't know, a config it rejects — is exactly the run someone has to diagnose. Anything that isn't
         # one of its JSON events goes to our stderr, which the workflow's log keeps.
-        for attempt in range(2):
+        for attempt in range(3):
             texts = []
             usage = {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
             turns = 0
@@ -634,11 +634,11 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
             # An error event with no answer at all is not a success the workflows can post either.
             if stopped is None and last_error and not any(t.strip() for t in texts):
                 stopped = f"the model CLI answered an error: {last_error}"
-            if attempt == 0 and servers and tool_uses == 0 and stopped is None and mcp_missing_re.search("".join(texts)):
-                msg = "agent_cli: retrying opencode once after 0-tool MCP-unavailable response"
+            if attempt < 2 and servers and tool_uses == 0 and stopped is None and mcp_missing_re.search("".join(texts)):
+                msg = f"agent_cli: retrying opencode (attempt {attempt + 2}/3) after 0-tool MCP-unavailable response"
                 said.append(msg)
                 print(msg, file=sys.stderr, flush=True)
-                time.sleep(2)
+                time.sleep(2 * (attempt + 1))
                 continue
             for ev in attempt_events:
                 emit(ev)
