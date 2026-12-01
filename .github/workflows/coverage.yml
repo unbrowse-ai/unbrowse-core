@@ -424,39 +424,46 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check settlement directory
+        id: present
+        working-directory: ${{ github.workspace }}
+        run: echo "ok=$([ -d unbrowse-settlement ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - name: Coverage input key
         id: cov-key
+        if: steps.present.outputs.ok == 'true'
         working-directory: ${{ github.workspace }}
         run: echo "key=$(git ls-tree -r HEAD -- unbrowse-settlement .github/workflows/coverage.yml | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
       - name: Restore cached coverage for unchanged contracts
         id: part-cache
-        if: github.event_name != 'workflow_dispatch'
+        if: steps.present.outputs.ok == 'true' && github.event_name != 'workflow_dispatch'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/cov
           key: cov-part-settlement-${{ runner.os }}-${{ env.FOUNDRY_VERSION }}-${{ steps.cov-key.outputs.key }}
       - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
-        if: steps.part-cache.outputs.cache-hit != 'true'
+        if: steps.present.outputs.ok == 'true' && steps.part-cache.outputs.cache-hit != 'true'
         with:
           version: ${{ env.FOUNDRY_VERSION }}
       - name: Tests, measured
-        if: steps.part-cache.outputs.cache-hit != 'true'
+        if: steps.present.outputs.ok == 'true' && steps.part-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
           forge coverage --ir-minimum --report lcov --report-file "$RUNNER_TEMP/cov/settlement.info" > "$RUNNER_TEMP/cov/settlement.log" 2>&1 || echo "::warning::forge coverage reported failures (coverage-mode artefacts are known): see the log"
           tail -n 5 "$RUNNER_TEMP/cov/settlement.log"
       - name: Save coverage cache on push
-        if: github.event_name == 'push' && steps.part-cache.outputs.cache-hit != 'true'
+        if: steps.present.outputs.ok == 'true' && github.event_name == 'push' && steps.part-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/cov
           key: cov-part-settlement-${{ runner.os }}-${{ env.FOUNDRY_VERSION }}-${{ steps.cov-key.outputs.key }}
       - name: R2 artifact (cov-settlement)
+        if: steps.present.outputs.ok == 'true'
         working-directory: ${{ github.workspace }}
         env:
           CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
         run: |
           python3 -I .github/scripts/ci_artifact.py put --name "cov-settlement" --if-no-files-found error --path "${{ runner.temp }}/cov/"
+
   window:
     # The Zig window, reported apart and never gating (UNB-208): its tests built by LLVM (`zig build test-bin`), run
     # under kcov, its own sources only (tests.zig and the nanoui dependency left out). ci.yml's macOS job is what
