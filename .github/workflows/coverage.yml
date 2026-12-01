@@ -358,6 +358,13 @@ jobs:
           name: cov-sdk-typescript
           path: ${{ runner.temp }}/cov/sdk-typescript.json
           retention-days: 14
+      # Run OpenClaw and ElizaOS plugin tests here against the dist just built so ci.yml can skip its duplicate TS VM.
+      - name: OpenClaw plugin
+        working-directory: integrations/openclaw
+        run: npm ci --ignore-scripts && npm test
+      - name: ElizaOS plugin
+        working-directory: integrations/elizaos
+        run: npm ci --ignore-scripts && npm test
 
   sdk-python:
     permissions:
