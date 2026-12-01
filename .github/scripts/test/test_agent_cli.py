@@ -349,6 +349,31 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertIn({"action": "unbrowse_unbrowse_do", "resource": "*", "effect": "allow"}, rules)
             self.assertNotIn("mcp__unbrowse listed no tools", got.stderr)
 
+    def test_retries_opencode_once_when_mcp_tools_missing_with_zero_calls(self):
+        """If opencode --standalone drops its local MCP server under burst load and exits with 0 tool_use events
+        reporting Unbrowse MCP tools unavailable, agent_cli retries once."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            count = d / "runs.txt"
+            fake(
+                d,
+                "opencode",
+                f'n=$(cat "{count}" 2>/dev/null || echo 0)\n'
+                f'n=$((n + 1)); echo "$n" > "{count}"\n'
+                'if [ "$n" = 1 ]; then\n'
+                '  printf \'{"type":"text","part":{"text":"I could not verify because no Unbrowse MCP tools were available in this session."}}\\n\'\n'
+                'else\n'
+                '  printf \'{"type":"tool_use","part":{"id":"c1","tool":"unbrowse_unbrowse_do","state":{"input":{"goal":"x"},"output":"ok","status":"completed"}}}\\n\'\n'
+                '  printf \'{"type":"text","part":{"text":"verified ok"}}\\n\'\n'
+                'fi\n',
+            )
+            mcp = d / "mcp.json"
+            mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": sys.executable, "args": ["-c", ""]}}}))
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--mcp-config", str(mcp)], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(count.read_text().strip(), "2")
+            self.assertIn("verified ok", got.stdout)
+
     def test_the_skill_tool_speaks_the_readers_vocabulary(self):
         """skill_trigger.py reads the skill a session opened from Claude's Skill input (`skill`, `command` or
         `name`); opencode's tool is handed `{id: …}`. The stream is the readers' shape either way."""

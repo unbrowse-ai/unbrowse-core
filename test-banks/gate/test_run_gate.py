@@ -158,6 +158,15 @@ class ObservedLinks(Fixture):
         row = self.resolve({"text": self.label, "id": "A/B"}, [{"text": self.label, "url": href}])
         self.assertEqual(row["answer"]["items"], ["DECLAN J DONOVAN at Valley Bar — " + href])
 
+    def test_same_resource_path_with_different_tracking_query_resolves(self):
+        links = [
+            {"text": self.label, "url": self.event + "?srpvid=aaa111&ucfs=1"},
+            {"text": self.label, "url": self.event + "?srpvid=bbb222&ucfs=1"},
+        ]
+        row = self.resolve({"text": self.label}, links)
+        self.assertEqual(row["outcome"], "right")
+        self.assertTrue(row["answer"]["items"][0].startswith("DECLAN J DONOVAN at Valley Bar — " + self.event))
+
 
 class Runner(Fixture):
     def test_an_answer_the_judge_finds_meets_its_check_is_right(self):
