@@ -47,6 +47,7 @@ class StubR2Server:
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
         self.requests: list[tuple[str, str, str | None]] = []
+        self.fail_next_gets = 0
         server_self = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -65,6 +66,11 @@ class StubR2Server:
                     self.wfile.write(body)
                     return
                 if self.path.startswith("/v1/objects/"):
+                    if server_self.fail_next_gets > 0:
+                        server_self.fail_next_gets -= 1
+                        self.send_response(500)
+                        self.end_headers()
+                        return
                     key = self.path[len("/v1/objects/") :]
                     if not key.startswith("summary/") and auth != "Bearer stub-oidc-jwt":
                         self.send_response(401)
@@ -162,6 +168,7 @@ class PromotionGateR2SummaryTest(unittest.TestCase):
                     if k not in ("ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "GITHUB_RUN_ID")
                 }
                 env_get["CI_ARTIFACTS_URL"] = srv.url
+                srv.fail_next_gets = 1
                 r_get = subprocess.run(
                     [
                         sys.executable,
