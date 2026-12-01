@@ -343,6 +343,14 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     walk_read(walks, url, id, who, eye).map_err(|why| why.to_string())
 }
 
+/// Removes any capture files left by an earlier walk under the same `session` name so a re-walk starts from a clean
+/// log (`CaptureLog::open_in` appends to an existing `.jsonl` and cleans `.secrets`/`.redacts` when `.jsonl` is absent).
+fn clear_walk_capture(capture_dir: &Path, session: &str) {
+    for ext in ["jsonl", "open", "named"] {
+        let _ = std::fs::remove_file(capture_dir.join(format!("{session}.{ext}")));
+    }
+}
+
 /// The same, a walk that failed said as what stood in its way (`walk_failed`).
 fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result<WalkView, Unlearned> {
     // A public peer never walks a page: a walk launches a browser, whatever `browsers::current` says (UNB-234).
@@ -392,6 +400,9 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
         seed: kept_session(&host),
     };
     let log = capture_dir.join(format!("{session}.jsonl"));
+    // A re-walk reusing the same walk id (e.g. after running a setup or importing the owner's browser session) must
+    // start from a clean capture file rather than appending onto the previous walk's log.
+    clear_walk_capture(&capture_dir, &session);
     let done = AtomicBool::new(false);
     let page = page_address(url);
     // Pictures of the walk: the latest is kept per walk, and the window is told one is ready.
