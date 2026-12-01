@@ -73,11 +73,134 @@ static TABS: Mutex<Vec<Held>> = Mutex::new(Vec::new());
 
 /// How long a session's tab may sit unused before the node closes it: a client that went away without closing its
 /// tab (an MCP session, an SDK client) leaves no page open for good.
-pub(crate) const TAB_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+pub(crate) const TAB_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// The most sessions' tabs one site's browser holds. A new session past it takes the place of the one that has gone
 /// longest without acting.
 const TABS_PER_SITE: usize = 8;
+
+/// The most per-site interactive browsers kept open at once across all sites. Each site browser is a separate
+/// `agent-browser` daemon plus Chrome process tree; opening a new site past this cap evicts the longest-idle
+/// unprotected site browser so browsers never accumulate unboundedly. Override with `UNBROWSE_MAX_SITE_BROWSERS`
+/// (clamped to `1..=16`).
+pub(crate) const MAX_OPEN_SITES: usize = 4;
+
+fn max_open_sites_from(env_val: Option<&str>) -> usize {
+    env_val
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 16))
+        .unwrap_or(MAX_OPEN_SITES)
+}
+
+fn max_open_sites() -> usize {
+    max_open_sites_from(std::env::var("UNBROWSE_MAX_SITE_BROWSERS").ok().as_deref())
+}
+
+/// Which open site browsers to close before launching a browser for `incoming`, so at most `cap` per-site browsers
+/// stay running at once. `sites` lists each currently running site with how long it has been idle (time since its
+/// most recently active tab acted). Never evicts `incoming` itself or any site in `protected` (owner handoff,
+/// pending ask, or active checkout hold). Evicts longest-idle sites first until opening `incoming` stays within `cap`.
+fn sites_to_evict(
+    sites: &[(String, std::time::Duration)],
+    incoming: &str,
+    protected: &std::collections::HashSet<String>,
+    cap: usize,
+) -> Vec<String> {
+    let cap = cap.max(1);
+    if sites.iter().any(|(s, _)| s == incoming) {
+        return Vec::new();
+    }
+    let need = (sites.len() + 1).saturating_sub(cap);
+    if need == 0 {
+        return Vec::new();
+    }
+    let mut candidates: Vec<&(String, std::time::Duration)> = sites
+        .iter()
+        .filter(|(s, _)| s != incoming && !protected.contains(s.as_str()))
+        .collect();
+    candidates.sort_by(|(a, ia), (b, ib)| ib.cmp(ia).then_with(|| a.cmp(b)));
+    candidates.into_iter().take(need).map(|(s, _)| s.clone()).collect()
+}
+
+/// Computes idle ages and protection sets over `tracked` running sites and invokes `close_victim` for each site chosen
+/// by [`sites_to_evict`].
+fn evict_lru_sites_with(
+    incoming: &str,
+    tracked: Vec<String>,
+    tabs_snapshot: &[(String, std::time::Instant)],
+    cap: usize,
+    is_running: impl Fn(&str) -> bool,
+    is_protected: impl Fn(&str) -> bool,
+    mut close_victim: impl FnMut(&str),
+) {
+    if is_running(incoming) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut active_sites: Vec<(String, std::time::Duration)> = Vec::new();
+    let mut protected = std::collections::HashSet::new();
+    for s in tracked {
+        if !is_running(&s) {
+            continue;
+        }
+        let idle = tabs_snapshot
+            .iter()
+            .filter(|(ts, _)| ts == &s)
+            .map(|(_, at)| now.saturating_duration_since(*at))
+            .min()
+            .unwrap_or(std::time::Duration::MAX);
+        if is_protected(&s) {
+            protected.insert(s.clone());
+        }
+        active_sites.push((s, idle));
+    }
+    for victim in sites_to_evict(&active_sites, incoming, &protected, cap) {
+        close_victim(&victim);
+    }
+}
+
+/// Closes the longest-idle unprotected site browsers before launching a new browser for `incoming`, keeping total
+/// running per-site browsers within [`MAX_OPEN_SITES`].
+fn evict_lru_sites(incoming: &str) {
+    let mut tracked: Vec<String> = OPENED.locked().iter().cloned().collect();
+    tracked.extend(TABS.locked().iter().map(|h| h.site.clone()));
+    tracked.sort();
+    tracked.dedup();
+    let tabs_snapshot: Vec<(String, std::time::Instant)> =
+        TABS.locked().iter().map(|h| (h.site.clone(), h.at)).collect();
+    evict_lru_sites_with(
+        incoming,
+        tracked,
+        &tabs_snapshot,
+        max_open_sites(),
+        running,
+        |s| {
+            crate::hands::busy(s).is_some()
+                || crate::hands::asking_tab(s).is_some()
+                || crate::payhold::held(s).is_some()
+        },
+        |victim| {
+            let g = gate(&format!("site:{victim}"));
+            let Some(_turn) = hold(&g, std::time::Duration::ZERO) else { return };
+            if !running(victim) {
+                return;
+            }
+            let victim_tabs: Vec<String> = TABS
+                .locked()
+                .iter()
+                .filter(|h| h.site == victim && !h.session.is_empty())
+                .map(|h| h.tab.clone())
+                .collect();
+            let ok = run(victim, None, &["close"]).is_ok_and(|o| o.status.success());
+            if browser_went(ok, running(victim)) {
+                for t in victim_tabs {
+                    tab_taken(victim, &t, Gone::Room);
+                }
+                browser_gone(victim);
+            }
+        },
+    );
+}
 
 /// How often the node looks over a site's tabs for ones gone idle, at most.
 pub(crate) const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
@@ -1721,6 +1844,8 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         if session != HEAL && !owners {
             sweep(&site, Some(&tab));
         }
+        // Keep total running site browsers bounded before launching a new site's browser.
+        evict_lru_sites(&site);
         let out = Said::of(run(&site, Some(&tab), &script_timeout_first(args))?);
         if out.ok {
             let mut opened = OPENED.locked();
@@ -5881,6 +6006,75 @@ mod order_tests {
         FILLED.locked().retain(|(s, ..)| s != site);
         PLACES.locked().retain(|p| p.site != site);
         assert!(!said.contains("4242 4242"), "{said}");
+    }
+
+    #[test]
+    fn open_site_browsers_evict_lru_past_cap_while_protecting_active() {
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+        assert_eq!(max_open_sites_from(None), MAX_OPEN_SITES);
+        assert_eq!(max_open_sites_from(Some("0")), 1);
+        assert_eq!(max_open_sites_from(Some("42")), 16);
+        assert_eq!(max_open_sites_from(Some("6")), 6);
+
+        let running = vec![
+            ("oldest.example".to_string(), Duration::from_secs(600)),
+            ("protected-oldest.example".to_string(), Duration::from_secs(900)),
+            ("middle.example".to_string(), Duration::from_secs(300)),
+            ("recent.example".to_string(), Duration::from_secs(10)),
+        ];
+        let protected = HashSet::from(["protected-oldest.example".to_string()]);
+        // Opening a 5th site with cap 4 must evict 1 unprotected longest-idle site (`oldest.example`), not the
+        // protected site even though it has been idle longer.
+        assert_eq!(sites_to_evict(&running, "new.example", &protected, 4), vec!["oldest.example"]);
+        // Acting on an already-running site evicts nothing.
+        assert!(sites_to_evict(&running, "recent.example", &protected, 4).is_empty());
+        // With cap 2 and 4 running, 3 need to close, so all 3 unprotected sites close in longest-idle order while
+        // the protected site stays open.
+        assert_eq!(
+            sites_to_evict(&running, "new.example", &protected, 2),
+            vec!["oldest.example", "middle.example", "recent.example"]
+        );
+        // Under cap, nothing is evicted.
+        assert!(sites_to_evict(&running[..2], "new.example", &protected, 4).is_empty());
+
+        // Exercise the full `evict_lru_sites_with` orchestration path (skipping stopped sites, respecting protection,
+        // and no-oping when incoming is already running).
+        let now = Instant::now();
+        let tabs = vec![
+            ("oldest.example".to_string(), now - Duration::from_secs(600)),
+            ("protected.example".to_string(), now - Duration::from_secs(900)),
+            ("recent.example".to_string(), now - Duration::from_secs(10)),
+        ];
+        let tracked = vec![
+            "stopped.example".to_string(),
+            "oldest.example".to_string(),
+            "protected.example".to_string(),
+            "recent.example".to_string(),
+        ];
+        let mut closed = Vec::new();
+        evict_lru_sites_with(
+            "new.example",
+            tracked.clone(),
+            &tabs,
+            3,
+            |s| s != "stopped.example" && s != "new.example",
+            |s| s == "protected.example",
+            |v| closed.push(v.to_string()),
+        );
+        assert_eq!(closed, vec!["oldest.example"]);
+
+        closed.clear();
+        evict_lru_sites_with(
+            "recent.example",
+            tracked,
+            &tabs,
+            2,
+            |s| s == "recent.example",
+            |_| false,
+            |v| closed.push(v.to_string()),
+        );
+        assert!(closed.is_empty(), "already-running incoming site must not trigger evictions");
     }
 }
 

@@ -4244,6 +4244,43 @@ fn few_heaps() {
     }
 }
 
+/// Target soft file-descriptor limit for the node process on Unix. macOS launchd / Finder / Bun parents commonly
+/// hand child processes a 256-FD soft limit; a few concurrent Chromes plus per-site SOCKS proxies exhaust 256 FDs
+/// immediately (`Too many open files`, `os error 24`), causing broken CDP sockets and fallback browser storms.
+#[cfg(unix)]
+const TARGET_NOFILE: libc::rlim_t = 10_240;
+
+#[cfg(unix)]
+fn desired_nofile_limit(cur: libc::rlim_t, max: libc::rlim_t) -> Option<libc::rlim_t> {
+    let ceiling = if max == libc::RLIM_INFINITY { TARGET_NOFILE } else { max.min(TARGET_NOFILE) };
+    (cur < ceiling).then_some(ceiling)
+}
+
+/// Raises `RLIMIT_NOFILE`'s soft limit up to `min(rlim_max, TARGET_NOFILE)` at startup on Unix without ever lowering
+/// an already-higher limit. Returns the resulting soft limit on Unix.
+fn raise_nofile_limit() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `lim` is a valid out-pointer for `getrlimit(RLIMIT_NOFILE)`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+            return None;
+        }
+        if let Some(ceiling) = desired_nofile_limit(lim.rlim_cur, lim.rlim_max) {
+            let desired = libc::rlimit { rlim_cur: ceiling, rlim_max: lim.rlim_max };
+            // SAFETY: raises only `rlim_cur` within `rlim_max` before worker threads start.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &desired) } == 0 {
+                lim.rlim_cur = ceiling;
+            }
+        }
+        Some(lim.rlim_cur as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Whether the agent skill and the commands still have to be put in place: the terms are accepted (the owner's yes to
 /// Unbrowse running on this computer), and the skill this build carries isn't the one last installed here.
 fn install_due() -> bool {
@@ -4287,6 +4324,7 @@ fn main() {
     #[cfg(feature = "antithesis")]
     antithesis_sdk::antithesis_init();
     few_heaps();
+    let _ = raise_nofile_limit();
     let args: Vec<String> = std::env::args().collect();
     // `--from <tag>` alone runs the node, as no words do (`unbrowse start --from <tag>`): it is a start, not a command.
     let start = start_words(&args[1..]);
@@ -5484,6 +5522,31 @@ mod tests {
         println!("unbrowse.ai: picked {} {} {} by {by}", route.method, route.site, route.path);
         assert!(route.path.starts_with("/api/v1/sites"), "picked {}", route.path);
         store::delete_route(&route.id).unwrap();
+    }
+
+    #[test]
+    fn raise_nofile_limit_lifts_soft_limit_toward_target() {
+        #[cfg(unix)]
+        {
+            assert_eq!(desired_nofile_limit(256, libc::RLIM_INFINITY), Some(TARGET_NOFILE));
+            assert_eq!(desired_nofile_limit(256, 4096), Some(4096));
+            assert_eq!(desired_nofile_limit(TARGET_NOFILE, libc::RLIM_INFINITY), None);
+            assert_eq!(desired_nofile_limit(TARGET_NOFILE + 1024, libc::RLIM_INFINITY), None);
+            let mut before = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) }, 0);
+            let after = raise_nofile_limit().expect("getrlimit succeeds on unix");
+            let expected_min = if before.rlim_max == libc::RLIM_INFINITY {
+                TARGET_NOFILE as u64
+            } else {
+                before.rlim_max.min(TARGET_NOFILE) as u64
+            };
+            assert!(after >= before.rlim_cur as u64, "must never lower an existing soft limit");
+            assert!(after >= expected_min, "soft limit {after} should reach at least {expected_min}");
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(raise_nofile_limit(), None);
+        }
     }
 }
 

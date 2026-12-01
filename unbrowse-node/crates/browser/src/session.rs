@@ -1619,6 +1619,53 @@ fn no_longer_waiting(word: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| !std::sync::Arc::ptr_eq(&w.give_way, word));
 }
 
+/// The most in-process Chrome walks this process launches at once across all sites. Each Chrome brings roughly ten
+/// helper processes and dozens of file descriptors; capping concurrent launches keeps bursts of parallel walks from
+/// starving the machine or exhausting file descriptors. Override with `UNBROWSE_MAX_BROWSERS` (clamped to `1..=16`).
+pub const MAX_CONCURRENT_MINTS: usize = 3;
+
+fn configured_max_mints(env_val: Option<&str>) -> usize {
+    env_val
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 16))
+        .unwrap_or(MAX_CONCURRENT_MINTS)
+}
+
+fn mint_slots() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let cap = configured_max_mints(std::env::var("UNBROWSE_MAX_BROWSERS").ok().as_deref());
+        std::sync::Arc::new(tokio::sync::Semaphore::new(cap))
+    })
+}
+
+async fn acquire_slot_from(
+    sem: &std::sync::Arc<tokio::sync::Semaphore>,
+    stop: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    loop {
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(STOPPED.to_string());
+        }
+        let fut = sem.clone().acquire_owned();
+        if stop.is_some() {
+            match tokio::time::timeout(std::time::Duration::from_millis(100), fut).await {
+                Ok(Ok(permit)) => return Ok(permit),
+                Ok(Err(_)) => return Err("mint slot semaphore closed".to_string()),
+                Err(_) => continue,
+            }
+        } else {
+            return fut.await.map_err(|_| "mint slot semaphore closed".to_string());
+        }
+    }
+}
+
+/// Waits for one of the process's [`MAX_CONCURRENT_MINTS`] browser launch slots, returning early with [`STOPPED`] if
+/// the caller gives up while queued.
+async fn acquire_mint_slot(opts: &MintOptions) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    acquire_slot_from(mint_slots(), opts.stop.as_ref()).await
+}
+
 /// The site a walk of `url` is at, as the waiting windows are told apart: its host.
 fn site_walked(url: &str) -> String {
     url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_else(|| url.to_string())
@@ -2139,6 +2186,13 @@ async fn mint_at(opts: MintOptions, asked: u8) -> Result<MintedSession, String> 
     use crate::cdp::chrome::{launch_chrome, LaunchOptions};
     use crate::cdp::client::CdpClient;
 
+    // Declared before `launched` so `chrome` drops (closing the browser) before this slot is released to the next walk.
+    let mut mint_slot = if opts.cdp_endpoint.is_none() {
+        Some(acquire_mint_slot(&opts).await?)
+    } else {
+        None
+    };
+
     // Attach when the caller names a browser, launch only when it does not.
     let (client, launched) = match &opts.cdp_endpoint {
         Some(endpoint) => {
@@ -2256,7 +2310,7 @@ async fn mint_at(opts: MintOptions, asked: u8) -> Result<MintedSession, String> 
             eprintln!("[mint] the walk's tab wasn't cleared before the walk: {e}");
         }
     }
-    let walked = walk_tab(&client, &session_id, &mut chrome, &opts, asked).await;
+    let walked = walk_tab(&client, &session_id, &mut chrome, &mut mint_slot, &opts, asked).await;
     // The tab the walk opened in someone else's browser closes with the walk: a burst of walks must not leave a tab
     // each. Only a door left for a person to pass keeps its tab open: a plain refusal or a page that never answered
     // shows them nothing to do. A browser the walk launched goes with the walk's own handling of it, tab and all.
@@ -2344,6 +2398,7 @@ async fn walk_tab(
     client: &std::sync::Arc<crate::cdp::client::CdpClient>,
     session_id: &String,
     chrome: &mut Option<crate::cdp::chrome::ChromeProcess>,
+    mint_slot: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     opts: &MintOptions,
     asked: u8,
 ) -> Result<MintedSession, String> {
@@ -2982,6 +3037,8 @@ async fn walk_tab(
                 "the walk asked in every browser it can be and the site refused them all".to_string()
             } else {
                 drop(c);
+                // Release this launch slot before recursing into a retry walk so a cap of 1 never self-deadlocks.
+                drop(mint_slot.take());
                 match next_after_refusal(opts, &state) {
                     // The site refused a browser that remembers. What it
                     // remembers may be the refusal itself: a clearance it has
@@ -4114,5 +4171,59 @@ mod replacement_failures {
         replace_profile(&remembered.to_string_lossy(), &dir.path().join("never-made").to_string_lossy(), &dir.path().join("index"));
         assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old");
         assert!(!replacing_record(&remembered).exists());
+    }
+
+    #[test]
+    fn mint_slot_caps_concurrent_launches() {
+        assert_eq!(configured_max_mints(None), MAX_CONCURRENT_MINTS);
+        assert_eq!(configured_max_mints(Some("0")), 1);
+        assert_eq!(configured_max_mints(Some("99")), 16);
+        assert_eq!(configured_max_mints(Some("5")), 5);
+        assert_eq!(configured_max_mints(Some("not-a-number")), MAX_CONCURRENT_MINTS);
+
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        rt.block_on(async {
+            let cap = 2usize;
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(cap));
+            let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let peak = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let sem = sem.clone();
+                let active = active.clone();
+                let peak = peak.clone();
+                handles.push(tokio::spawn(async move {
+                    let permit = acquire_slot_from(&sem, None).await.unwrap();
+                    let now = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(permit);
+                }));
+            }
+            for h in handles {
+                h.await.unwrap();
+            }
+            assert!(peak.load(std::sync::atomic::Ordering::SeqCst) <= cap, "peak concurrent launches exceeded cap");
+            assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), cap, "all cap slots should be usable");
+
+            // A caller whose stop flag trips while queued for a full semaphore returns STOPPED without blocking.
+            let p1 = acquire_slot_from(&sem, None).await.unwrap();
+            let p2 = acquire_slot_from(&sem, None).await.unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_setter = stop.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                stop_setter.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let err = acquire_slot_from(&sem, Some(&stop)).await.unwrap_err();
+            assert_eq!(err, STOPPED);
+            drop((p1, p2));
+
+            // Exercise the process-global slot pool through `acquire_mint_slot` too.
+            let global_permit = acquire_mint_slot(&MintOptions::default()).await.unwrap();
+            drop(global_permit);
+        });
     }
 }
