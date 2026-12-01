@@ -80,6 +80,12 @@ class CiVmEfficiencyTest(unittest.TestCase):
                         self.assertIsNotNone(ret, f"{wf} job {jname} upload-artifact missing retention-days (defaults to 90d)")
                         self.assertLessEqual(int(ret), 30, f"{wf} job {jname} retention-days={ret} exceeds 30d")
 
+    def test_linux_qa_starts_xvfb_when_display_unset(self):
+        for wf in ("pr-agent-checks.yml", "qa.yml"):
+            text = (WORKFLOWS / wf).read_text()
+            self.assertIn("Xvfb -displayfd", text, f"{wf} must start Xvfb when DISPLAY is unset on Linux")
+            self.assertIn('echo "DISPLAY=$DISPLAY" >> "$GITHUB_ENV"', text, f"{wf} must export DISPLAY to GITHUB_ENV")
+
 
 if __name__ == "__main__":
     unittest.main()
