@@ -117,8 +117,9 @@ jobs:
           OWN_MAC: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
         # All agent jobs (slice, QA shards, skills) run the Linux build on the free Linux self-hosted pool first,
-        # falling back to Boat only when busy (never on Lewis's Mac).
-        run: python3 -I .github/scripts/place_jobs.py slice=linux qa4=linux qa1=linux qa2=linux qa3=linux skills=linux
+        # falling back to Boat only when busy (never on Lewis's Mac). Headless jobs go first so the two window
+        # shards (qa2, qa4) prefer Boat where Xvfb can be installed if absent on a self-hosted Linux runner.
+        run: python3 -I .github/scripts/place_jobs.py slice=linux qa1=linux qa3=linux skills=linux qa2=linux qa4=linux
 
   # The credential's rules, checked on this pull request's own workflows before any job that holds it starts: a pull
   # request that breaks them never reaches the credential here (its change to the test is in the diff for review).
