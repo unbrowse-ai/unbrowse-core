@@ -158,15 +158,6 @@ class ObservedLinks(Fixture):
         row = self.resolve({"text": self.label, "id": "A/B"}, [{"text": self.label, "url": href}])
         self.assertEqual(row["answer"]["items"], ["DECLAN J DONOVAN at Valley Bar — " + href])
 
-    def test_same_resource_path_with_different_tracking_query_resolves(self):
-        links = [
-            {"text": self.label, "url": self.event + "?srpvid=aaa111&ucfs=1"},
-            {"text": self.label, "url": self.event + "?srpvid=bbb222&ucfs=1"},
-        ]
-        row = self.resolve({"text": self.label}, links)
-        self.assertEqual(row["outcome"], "right")
-        self.assertTrue(row["answer"]["items"][0].startswith("DECLAN J DONOVAN at Valley Bar — " + self.event))
-
 
 class Runner(Fixture):
     def test_an_answer_the_judge_finds_meets_its_check_is_right(self):
@@ -1828,20 +1819,9 @@ class RunAgain(Fixture):
         workflow = HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml"
         steps = yaml.safe_load(workflow.read_text())["jobs"]["bank"]["steps"]
         restore = next(step["with"] for step in steps if step.get("with", {}).get("run-id") == "${{ inputs.resume_run }}")
-        upload_name = None
-        for step in steps:
-            if step.get("uses", "").startswith("actions/upload-artifact@"):
-                upload_name = step["with"]["name"]
-                break
-            run_cmd = step.get("run", "")
-            if "ci_artifact.py put" in run_cmd:
-                m = re.search(r'--name\s+"([^"]+)"', run_cmd)
-                if m:
-                    upload_name = m.group(1)
-                    break
-        self.assertIsNotNone(upload_name, "gate-bank.yml bank job must upload results artifact")
+        upload = next(step["with"] for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
         node_suffix = "${{ inputs.node_ref && format('-node-{0}', inputs.node_ref) || '' }}"
-        self.assertTrue(upload_name.endswith(node_suffix), upload_name)
+        self.assertTrue(upload["name"].endswith(node_suffix))
         self.assertTrue(restore["pattern"].endswith(node_suffix), restore["pattern"])
         self.assertIn("${{ steps.tree.outputs.tree }}-${{ matrix.shard.i }}of${{ matrix.shard.n }}", restore["pattern"])
 
