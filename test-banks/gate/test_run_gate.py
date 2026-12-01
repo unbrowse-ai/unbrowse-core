@@ -1819,9 +1819,20 @@ class RunAgain(Fixture):
         workflow = HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml"
         steps = yaml.safe_load(workflow.read_text())["jobs"]["bank"]["steps"]
         restore = next(step["with"] for step in steps if step.get("with", {}).get("run-id") == "${{ inputs.resume_run }}")
-        upload = next(step["with"] for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+        upload_name = None
+        for step in steps:
+            if step.get("uses", "").startswith("actions/upload-artifact@"):
+                upload_name = step["with"]["name"]
+                break
+            run_cmd = step.get("run", "")
+            if "ci_artifact.py put" in run_cmd:
+                m = re.search(r'--name\s+"([^"]+)"', run_cmd)
+                if m:
+                    upload_name = m.group(1)
+                    break
+        self.assertIsNotNone(upload_name, "gate-bank.yml bank job must upload results artifact")
         node_suffix = "${{ inputs.node_ref && format('-node-{0}', inputs.node_ref) || '' }}"
-        self.assertTrue(upload["name"].endswith(node_suffix))
+        self.assertTrue(upload_name.endswith(node_suffix), upload_name)
         self.assertTrue(restore["pattern"].endswith(node_suffix), restore["pattern"])
         self.assertIn("${{ steps.tree.outputs.tree }}-${{ matrix.shard.i }}of${{ matrix.shard.n }}", restore["pattern"])
 

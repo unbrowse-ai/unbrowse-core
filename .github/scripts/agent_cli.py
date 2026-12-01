@@ -312,9 +312,10 @@ def opencode_config(args: dict, servers: dict, model: str) -> str:
         if model == SUBSCRIPTION_MODEL and "OPENAI_API_KEY" not in environment:
             # OpenCode's local MCP launcher inherits the model process's environment.
             command = ["/usr/bin/env", "-u", "OPENAI_API_KEY", *command]
-        # OpenCode 2.x defaults MCP server startup/request timeout to 5000 ms, which drops `unb mcp` when the runner is
-        # under heavy load and leaves the session with no Unbrowse tools (Gitea run 40878). Give it 30 s to connect.
-        mcp_servers[name] = {"type": "local", "command": command, "environment": environment, "enabled": True, "timeout": 30000}
+        # OpenCode 2.x uses `timeout` (ms) for both MCP server startup and per-tool-call requests (default 5000 ms).
+        # 30000 ms raced unbrowse-node's 30 s eval timeout (Claude QA check 11) and dropped `unb mcp` under load;
+        # give it 120 s so long browser/eval calls return the node's own error instead of an MCP client timeout.
+        mcp_servers[name] = {"type": "local", "command": command, "environment": environment, "enabled": True, "timeout": 120000}
     cfg["mcp"] = {"servers": mcp_servers}
     permission = rules(args)
     if permission:
@@ -337,22 +338,33 @@ def mcp_tools(servers: dict, said: list[str]) -> list[str]:
         json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     ]) + "\n"
     for name, d in servers.items():
-        try:
-            p = subprocess.run([d["command"], *d.get("args", [])], input=ask, capture_output=True, text=True,
-                               timeout=20, env=dict(os.environ, **d.get("env", {})))
-        except (OSError, subprocess.TimeoutExpired) as e:
-            line = f"agent_cli: MCP server {name} did not answer tools/list ({e})"
+        found: list[str] = []
+        last_err = None
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.5 * attempt)
+            try:
+                p = subprocess.run([d["command"], *d.get("args", [])], input=ask, capture_output=True, text=True,
+                                   timeout=30, env=dict(os.environ, **d.get("env", {})))
+            except (OSError, subprocess.TimeoutExpired) as e:
+                last_err = e
+                continue
+            for line in p.stdout.splitlines():
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if msg.get("id") == 2:
+                    for tool in (msg.get("result") or {}).get("tools") or []:
+                        found.append(f"mcp__{name}__{tool['name']}")
+            if found:
+                break
+        if found:
+            names.extend(found)
+        elif last_err is not None:
+            line = f"agent_cli: MCP server {name} did not answer tools/list ({last_err})"
             said.append(line)
             print(line, file=sys.stderr, flush=True)
-            continue
-        for line in p.stdout.splitlines():
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if msg.get("id") == 2:
-                for tool in (msg.get("result") or {}).get("tools") or []:
-                    names.append(f"mcp__{name}__{tool['name']}")
     return names
 
 
