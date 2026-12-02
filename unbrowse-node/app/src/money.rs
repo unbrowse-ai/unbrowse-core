@@ -172,7 +172,8 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
     let movable = (parts.held - parts.keep - registration).max(0.0);
     let mut agents = Vec::new();
     for a in &live_keys {
-        let spent = chain::agent_spend(&node.chain, keys, a.index, epoch).await.map(|(s, _)| s).unwrap_or(0.0);
+        let spent = chain::agent_spend(&node.chain, keys, a.index, epoch).await.map(|(s, _)| s).unwrap_or(0.0)
+            + chain::coins::feedback_spent_by_agent(a.index, epoch).unwrap_or(0.0);
         agents.push(AgentMoney {
             index: a.index,
             name: a.name.clone(),

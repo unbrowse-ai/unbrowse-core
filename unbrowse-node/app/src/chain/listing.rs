@@ -187,6 +187,8 @@ pub struct PendingShow {
     pub signer: String,
     pub nonce: u64,
     pub tx: String,
+    #[serde(default)]
+    pub at: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raw: String,
     /// Other transactions signed by this node at the same `(signer, nonce)`: once one is proven final, `tx` can never land.
@@ -214,12 +216,29 @@ fn note_pending_shows(entries: &[FixedBytes<32>], signer: Address, nonce: u64, t
     let signer_hex = format!("{signer:#x}");
     let tx_hex = format!("{tx:#x}");
     let raw_hex = if raw.is_empty() { String::new() } else { format!("0x{}", hex::encode(raw)) };
+    let now = store::now();
     for &entry in entries {
         let entry_hex = format!("{entry:#x}");
         all.retain(|p| !p.entry.eq_ignore_ascii_case(&entry_hex));
-        all.push(PendingShow { entry: entry_hex, signer: signer_hex.clone(), nonce, tx: tx_hex.clone(), raw: raw_hex.clone(), others: Vec::new() });
+        all.push(PendingShow { entry: entry_hex, signer: signer_hex.clone(), nonce, tx: tx_hex.clone(), at: now, raw: raw_hex.clone(), others: Vec::new() });
     }
     save_pending_shows(&all)
+}
+
+/// Returns the tx hash of a pending `Listings.show` at `(signer, nonce)` older than `after` seconds so `rpc::unstick`
+/// can replace an underpriced or mempool-rejected show with a no-op at that nonce (`note_pending_show_nonce` records
+/// the replacement, and `settle_pending_show` clears the pending show once the no-op is proven final).
+pub fn stuck_pending_show(signer: Address, nonce: u64, now: u64, after: u64) -> Option<FixedBytes<32>> {
+    if !pending_shows_path().exists() {
+        return None;
+    }
+    let _g = PENDING_SHOW_LOCK.lock().ok()?;
+    let signer_hex = format!("{signer:#x}");
+    load_pending_shows()
+        .ok()?
+        .into_iter()
+        .find(|p| p.signer.eq_ignore_ascii_case(&signer_hex) && p.nonce == nonce && now.saturating_sub(p.at) >= after)
+        .and_then(|p| p.tx.parse().ok())
 }
 
 /// Records that the node signed another transaction `tx` at `signer`'s `nonce`, so a pending show at that nonce can
@@ -447,10 +466,15 @@ mod tests {
         let tx = FixedBytes::repeat_byte(0xef);
         let other = FixedBytes::repeat_byte(0x12);
         assert!(settle_pending_show(&chain, entry).await.is_ok());
-        // No pending shows file yet: noting a nonce is a no-op.
+        // No pending shows file yet: noting a nonce or checking stuck shows is a no-op.
         note_pending_show_nonce(signer, 3, other).unwrap();
+        assert_eq!(stuck_pending_show(signer, 3, store::now() + 1000, 60), None);
         note_pending_shows(&[entry], signer, 3, tx, &[0x02, 0xab]).unwrap();
         assert!(pending_shows_path().exists());
+        let recorded_at = load_pending_shows().unwrap()[0].at;
+        assert_eq!(stuck_pending_show(signer, 3, recorded_at + 10, 60), None, "fresh pending show is not stuck yet");
+        assert_eq!(stuck_pending_show(signer, 3, recorded_at + 60, 60), Some(tx), "aged pending show at mined nonce is picked up by rpc::unstick");
+        assert_eq!(stuck_pending_show(signer, 4, recorded_at + 60, 60), None);
         // Recording a replacement tx at the same (signer, nonce) deduplicates and ignores unrelated signers/nonces.
         note_pending_show_nonce(signer, 3, other).unwrap();
         note_pending_show_nonce(signer, 3, other).unwrap();

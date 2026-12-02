@@ -1033,6 +1033,13 @@ where
             return replace(p, mined).await.map(Some);
         }
     }
+    // A pending `Listings.show` rejected from the mempool (e.g. underpriced fee) at the next nonce: clear its nonce
+    // with the same no-op so `settle_pending_show` can prove the replacement and unblock showing or delisting.
+    if let Some(tx) = crate::chain::stuck_pending_show(me, mined, crate::store::now(), STUCK_AFTER) {
+        if p.get_transaction_receipt(tx).await.map_err(|e| e.to_string())?.is_none() && pending <= mined {
+            return replace(p, mined).await.map(Some);
+        }
+    }
     Ok(None)
 }
 
