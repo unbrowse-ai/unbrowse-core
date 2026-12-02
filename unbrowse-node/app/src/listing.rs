@@ -1235,6 +1235,44 @@ async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
     }
 }
 
+static PUBLISHING: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String, usize>>> = std::sync::LazyLock::new(Default::default);
+
+/// Ref-counted guard marking a route as actively being listed until dropped, paired with `try_delete` so `delete_route`
+/// and `list_route` are serialized atomically and cannot leave an orphaned live on-chain entry.
+pub struct PublishingGuard {
+    id: String,
+}
+
+impl Drop for PublishingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = PUBLISHING.lock() {
+            if let Some(n) = s.get_mut(&self.id) {
+                if *n <= 1 {
+                    s.remove(&self.id);
+                } else {
+                    *n -= 1;
+                }
+            }
+        }
+    }
+}
+
+pub fn begin_publish(route_id: &str) -> PublishingGuard {
+    if let Ok(mut s) = PUBLISHING.lock() {
+        *s.entry(route_id.to_string()).or_insert(0) += 1;
+    }
+    PublishingGuard { id: route_id.to_string() }
+}
+
+/// Runs `f` while holding the `PUBLISHING` lock, refusing if any `list_route` call is currently publishing `route_id`.
+pub fn try_delete<F: FnOnce() -> Result<(), String>>(route_id: &str, f: F) -> Result<(), String> {
+    let s = PUBLISHING.lock().map_err(|_| "publishing lock poisoned".to_string())?;
+    if s.get(route_id).copied().unwrap_or(0) > 0 {
+        return Err("this route is live on the network: delist it first (Manage in My routes, the `delist_route` command, or `unbrowse-node share delist` for every route), then delete it".into());
+    }
+    f()
+}
+
 /// Serializes local listing-state transitions (such as `delist_route`) against background `Listings.show` retries so a
 /// retry can never credit an entry on chain after the owner delists or deletes it.
 pub async fn lock_book() -> tokio::sync::MutexGuard<'static, ()> {
@@ -1983,5 +2021,13 @@ mod tests {
         route.listing.as_mut().unwrap().live = true;
         store::save_route(&route).unwrap();
         assert!(is_locally_live("r1"));
+        assert!(try_delete("r1", || Ok(())).is_ok());
+        {
+            let _g1 = begin_publish("r1");
+            let _g2 = begin_publish("r1");
+            drop(_g2);
+            assert!(try_delete("r1", || Ok(())).is_err(), "ref-counted guard still held by first publish");
+        }
+        assert!(try_delete("r1", || Ok(())).is_ok());
     }
 }

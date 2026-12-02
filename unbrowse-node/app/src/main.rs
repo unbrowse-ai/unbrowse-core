@@ -582,10 +582,12 @@ fn routes() -> Vec<store::Route> {
 /// Deletes a route of the owner's. One live on the network goes through delisting first: its entry names this record,
 /// peers pay for it, and with the record gone nothing here could delist it, so the entry would stay on the chain for good.
 fn delete_route(id: String) -> Result<(), String> {
-    if store::load_route(&id).is_some_and(|r| r.listing.is_some_and(|l| l.live)) {
-        return Err("this route is live on the network: delist it first (Manage in My routes, the `delist_route` command, or `unbrowse-node share delist` for every route), then delete it".into());
-    }
-    store::delete_route(&id)
+    listing::try_delete(&id, || {
+        if store::load_route(&id).is_some_and(|r| r.listing.is_some_and(|l| l.live)) {
+            return Err("this route is live on the network: delist it first (Manage in My routes, the `delist_route` command, or `unbrowse-node share delist` for every route), then delete it".into());
+        }
+        store::delete_route(&id)
+    })
 }
 
 async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<run::CallResult, String> {
@@ -1397,6 +1399,7 @@ const STARTING_FEE: f64 = 0.01;
 
 /// Lists the route at the node's fee. The price belongs to the node: one that has none yet starts at the suggested fee.
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
+    let _publishing = listing::begin_publish(&id);
     let route = store::load_route(&id).ok_or("no such route")?;
     // Listing needs the node on the network, and a route learned before it joined stays on this node for good (R1.35, R2.8).
     let Some(since) = link::on_network(node) else {

@@ -82,16 +82,16 @@ fn load_for_judge(id: &str) -> Option<store::Route> {
 }
 
 /// Runs `do_judge` and, when the owner's local agent that successfully read a network route's returned content
-/// (`route.fetched` + `route.stats.passed > 0` + `agent_read_route`) confirms `verdict: "right"`, triggers post-read
-/// 1% feedback staking (`coin.use-to-own`). Remote/gateway/public keys never spend the owner's wallet directly outside
-/// their daily spending cap.
+/// (`route.fetched` + `agent_read_route`, recorded on `r.ok == true` in `api::call::run_route`) confirms
+/// `verdict: "right"`, triggers post-read 1% feedback staking (`coin.use-to-own`). Remote/gateway/public keys never
+/// spend the owner's wallet directly outside their daily spending cap.
 pub(super) async fn do_judge_and_stake(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, Fail> {
     let mut out = do_judge(a, args)?;
     let wrong = text_arg(args, "verdict") == "wrong";
     let id = text_arg(args, "route_id");
     if !wrong && a.gateway.is_none() && crate::remote::arrived_via().is_none() {
         if let Some(route) = load_for_judge(&id) {
-            if agent_read_route(a.index, &route.id) && route.stats.passed > 0 {
+            if agent_read_route(a.index, &route.id) {
                 if let Some(entry) = route.fetched.as_ref().and_then(|f| f.entry_id.parse::<alloy::primitives::B256>().ok()) {
                     if let Ok(keys) = node.key() {
                         match crate::chain::coins::feedback_stake(&node.chain, keys, entry).await {
