@@ -1166,6 +1166,18 @@ fn wallet_show(bare: bool, copy: bool) -> i32 {
 }
 
 /// What plain `wallet` says, after the address: the linked owner, the network, and the address's gas there.
+fn wallet_unb_line(unb: Option<f64>) -> Option<String> {
+    unb.map(|u| format!("unb: {} UNB (USDC auto-converts to UNB for listing and feedback staking)", money::unb_amount(u)))
+}
+
+fn money_unb_line(v: &serde_json::Value) -> Option<String> {
+    let u = v["unb_held"].as_str().filter(|u| !u.is_empty() && *u != "0" && *u != "0.00")?;
+    Some(match v["unb_usd"].as_str() {
+        Some(usd) => format!("UNB balance: {u} UNB (~${usd})"),
+        None => format!("UNB balance: {u} UNB"),
+    })
+}
+
 fn wallet_lines(me: &str) -> Vec<String> {
     let mut out = vec![
         format!("this node's wallet: {me}"),
@@ -1215,8 +1227,8 @@ fn wallet_lines(me: &str) -> Vec<String> {
     match (got, &mode) {
         (Ok((have, price, unb_held)), mode) => {
             out.push(format!("gas: {} USDC", chain::gas_f(have)));
-            if let Some(u) = unb_held {
-                out.push(format!("unb: {} UNB (USDC auto-converts to UNB for listing and feedback staking)", money::unb_amount(u)));
+            if let Some(line) = wallet_unb_line(unb_held) {
+                out.push(line);
             }
             let need = alloy::primitives::U256::from(price) * alloy::primitives::U256::from(chain::WRITE_GAS) * alloy::primitives::U256::from(2u64);
             match mode {
@@ -2120,11 +2132,8 @@ fn money_cli() -> i32 {
                     let test = if v["payments"] == "test" { " (test mode)" } else { "" };
                     println!("Balance: ${}{test}", s(&v["balance"]));
                     println!("Available to spend: ${}", s(&v["available_to_spend"]));
-                    if let Some(u) = v["unb_held"].as_str().filter(|u| !u.is_empty() && *u != "0" && *u != "0.00") {
-                        match v["unb_usd"].as_str() {
-                            Some(usd) => println!("UNB balance: {u} UNB (~${usd})"),
-                            None => println!("UNB balance: {u} UNB"),
-                        }
+                    if let Some(line) = money_unb_line(&v) {
+                        println!("{line}");
                     }
                     if s(&v["needed_to_start"]) != "0.00" {
                         println!("Add ${} to start.", s(&v["needed_to_start"]));

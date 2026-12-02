@@ -725,7 +725,18 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
                         "a fetched body is kept only with a passed line written for its use",
                         &serde_json::json!({ "entry": format!("{:#x}", u.entry), "passed": line.passed, "index": line.index })
                     );
-                    if let Err(e) = share::keep(node, &route, &u.body).await {
+                    // `run.rs` queues the route's stats update before `share::keep` saves a fresh network route, so a
+                    // first call can miss `store::update_route`; record the passing run on the saved copy so an
+                    // immediate `unbrowse_judge(verdict: "right")` sees `stats.passed > 0` (`coin.use-to-own`).
+                    let mut kept = route.clone();
+                    if kept.stats.passed == 0 {
+                        let now = store::now();
+                        kept.stats.calls = kept.stats.calls.max(1);
+                        kept.stats.passed_at(now);
+                        kept.stats.last_ms = Some(r.ms);
+                        kept.stats.last_at = Some(now);
+                    }
+                    if let Err(e) = share::keep(node, &kept, &u.body).await {
                         note = Some(format!("The body wasn't kept ({e}); the next call fetches it again."));
                     }
                 }
