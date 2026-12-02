@@ -137,11 +137,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.next.outputs.sha }}
+          CHANNEL: ${{ steps.next.outputs.channel }}
+          REF: ${{ github.event_name == 'workflow_run' && format('refs/heads/{0}', github.event.workflow_run.head_branch) || github.ref }}
           DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
           status=0
-          python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$SHA" --event push \
-            --skip-run "$GITHUB_RUN_ID" --wait 3600 || status=$?
+          set -- --repo "$GITHUB_REPOSITORY" --sha "$SHA" --event push --skip-run "$GITHUB_RUN_ID" --wait 3600
+          # Release candidates (preproduction) require CI, Coverage, and Promotion gate green on this release branch;
+          # multi-hour live-site promotion benchmarks (Gate bank, Gate 1k) gate promotion to main (`production`), not RC builds.
+          if [ "$CHANNEL" = preproduction ]; then
+            set -- "$@" --branch "${REF#refs/heads/}" \
+              --require-workflow "CI" --require-workflow "Coverage" --require-workflow "Promotion gate" \
+              --ignore-workflow "Gate 1k" --ignore-workflow "Gate bank"
+          fi
+          python3 -I .github/scripts/checks_green.py sha "$@" || status=$?
           if [ "$status" != 0 ]; then
             [ "$DRY_RUN" = true ] || { echo "::error::nothing is released from ${SHA:0:12}: its checks are not all green (above)"; exit 1; }
             echo "::warning::a dry run: ${SHA:0:12}'s checks are not all green (above)"
@@ -503,7 +512,7 @@ jobs:
     outputs:
       installers: ${{ steps.files.outputs.installers }}
     needs: [version, platforms]
-    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || inputs.dry_run == true)
+    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || needs.version.outputs.channel == 'preproduction' || inputs.dry_run == true)
     runs-on: boat-small
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -547,7 +556,7 @@ jobs:
   installer-device-test:
     name: Installer device test
     needs: [version, installers]
-    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || inputs.dry_run == true)
+    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || needs.version.outputs.channel == 'preproduction' || inputs.dry_run == true)
     permissions:
       contents: read
       actions: read
@@ -865,7 +874,7 @@ jobs:
       (needs.pack-updates.result == 'success' || needs.pack-updates.result == 'skipped') &&
       needs.sign-artifacts.result == 'success' &&
       ((needs.version.outputs.channel == 'production' && needs.npm.result == 'success') ||
-       (needs.version.outputs.channel == 'pre-production' && (needs.npm.result == 'success' || needs.verify-packages.result == 'success'))) }}
+       ((needs.version.outputs.channel == 'preproduction' || needs.version.outputs.channel == 'pre-production') && (needs.npm.result == 'success' || needs.verify-packages.result == 'success'))) }}
     runs-on: boat-small
     permissions:
       contents: write
@@ -945,15 +954,21 @@ jobs:
           for p in darwin-arm64 linux-x64 linux-arm64 win32-x64.exe; do
             grep -q "  agent-browser-$p\$" SHA256SUMS || { echo "::error::SHA256SUMS lists no agent-browser-$p"; exit 1; }
           done
+          if [ "$CHANNEL" = production ]; then
+            DOWNLOAD_BASE="https://github.com/$GITHUB_REPOSITORY/releases/latest/download"
+            DOWNLOAD_LABEL="the newest release's files at the names that stay (\`releases/latest/download/…\`, which is what unbrowse.ai and the READMEs link)"
+          else
+            DOWNLOAD_BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
+            DOWNLOAD_LABEL="this release candidate's files (\`releases/download/v$VERSION/…\`)"
+          fi
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          **Download the app**, the newest release's files at the names that stay
-          (\`releases/latest/download/…\`, which is what unbrowse.ai and the READMEs link):
-          - **Mac** (Apple silicon; there is no Intel Mac build): [\`Unbrowse-macos-arm64.dmg\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/Unbrowse-macos-arm64.dmg).
+          **Download the app**, $DOWNLOAD_LABEL:
+          - **Mac** (Apple silicon; there is no Intel Mac build): [\`Unbrowse-macos-arm64.dmg\`]($DOWNLOAD_BASE/Unbrowse-macos-arm64.dmg).
             Open it and drag Unbrowse onto Applications. $MAC_TRUST
-          - **Windows** (x64): [\`Unbrowse-windows-x64-setup.exe\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/Unbrowse-windows-x64-setup.exe).
+          - **Windows** (x64): [\`Unbrowse-windows-x64-setup.exe\`]($DOWNLOAD_BASE/Unbrowse-windows-x64-setup.exe).
             It installs for your user alone, with no administrator prompt, and opens Unbrowse when it finishes.
-          - **Linux** (Debian, Ubuntu): [\`unbrowse_amd64.deb\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/unbrowse_amd64.deb)
-            or [\`unbrowse_arm64.deb\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/unbrowse_arm64.deb):
+          - **Linux** (Debian, Ubuntu): [\`unbrowse_amd64.deb\`]($DOWNLOAD_BASE/unbrowse_amd64.deb)
+            or [\`unbrowse_arm64.deb\`]($DOWNLOAD_BASE/unbrowse_arm64.deb):
             \`sudo apt install ./unbrowse_amd64.deb\`, then Unbrowse in your apps menu.
 
           Each installer holds the window, the node, \`unb\` and the browser program the node fetches when a goal first
