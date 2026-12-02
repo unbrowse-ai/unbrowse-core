@@ -187,6 +187,28 @@ pub struct FeedbackCapReserved {
     amount: f64,
 }
 
+impl FeedbackCapReserved {
+    /// Atomically persists `committed` USDC to disk (via `persist`) under the `LEDGER` lock used by `reserve` and
+    /// `write_line`, then reduces this in-memory hold by the same amount so `fb_in_flight + fb_spent` never
+    /// double-counts across an async swap or buy await.
+    pub fn commit_to_disk(&mut self, committed: f64, persist: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let _one = ledger()?;
+        persist()?;
+        let take = committed.clamp(0.0, self.amount);
+        if take > 0.0 {
+            let mut map = feedback_held();
+            if let Some(v) = map.get_mut(&(self.agent, self.epoch)) {
+                *v = (*v - take).max(0.0);
+                if *v <= 1e-12 {
+                    map.remove(&(self.agent, self.epoch));
+                }
+            }
+            self.amount = (self.amount - take).max(0.0);
+        }
+        Ok(())
+    }
+}
+
 impl Drop for FeedbackCapReserved {
     fn drop(&mut self) {
         let mut map = feedback_held();
