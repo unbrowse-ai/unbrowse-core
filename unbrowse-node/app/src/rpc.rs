@@ -324,6 +324,7 @@ where
     }
     // A note that can't be kept only leaves a kept write waiting longer: the write is out either way.
     let _ = crate::inflight::note_nonce(payer, nonce, ours);
+    let _ = crate::chain::note_pending_show_nonce(payer, nonce, ours);
     let mined = receipt_of(&call.provider, ours, RECEIPT_TIMEOUT).await.map_err(|e| unsettled_error(what, e))?;
     let receipt = finalized(&call.provider, mined).await.map_err(|e| unsettled_error(what, e))?;
     let proven = settle_proven(&call.provider, spend, ours, &receipt, Some(crate::proof::signed_fee(&signed))).await.map_err(|e| unsettled_error(what, e))?;

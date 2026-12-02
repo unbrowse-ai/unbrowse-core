@@ -1158,6 +1158,7 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     let first = first_version(chain::owner_address(keys)?, who.key.is_none());
     let _held = BOOK.lock().await;
     let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
+    let prev_listing = store::load_route(route_id).and_then(|r| r.listing);
     if let Some((version, supersedes)) = next_listing(&book, route_id, &content_id, &terms, again, &agent_id, first) {
         let listing = SignedListing {
             route_id: route_id.into(),
@@ -1169,6 +1170,12 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
             terms,
             sig: String::new(),
         };
+        let next_entry = listing.entry();
+        // Settle any unsettled `Listings.show` for the route's previous entry BEFORE appending a new body or replacing
+        // the local listing marker, so a timed-out show for the previous body cannot land untracked.
+        if let Some(prev_entry) = prev_listing.as_ref().and_then(|l| l.entry_id.parse::<FixedBytes<32>>().ok()).filter(|p| *p != next_entry) {
+            chain::settle_pending_show(chain, prev_entry).await?;
+        }
         // Signed now by the identity's own key when this node holds it; else kept for the owner's wallet to sign
         // (`to_sign`), and spread nowhere until it has.
         let listing = match &who.key {
@@ -1181,7 +1188,9 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     }
     let latest_kept = book.latest(route_id).ok_or("the listing wasn't kept")?.clone();
     let entry = latest_kept.listing.entry();
-    let prev_listing = store::load_route(route_id).and_then(|r| r.listing);
+    if let Some(prev_entry) = prev_listing.as_ref().and_then(|l| l.entry_id.parse::<FixedBytes<32>>().ok()).filter(|p| *p != entry) {
+        chain::settle_pending_show(chain, prev_entry).await?;
+    }
     // Persist the local listing marker BEFORE `post_pending` posts a root or calls `Listings.show`, so even if the
     // node stops mid-publish or during coin launch, restart still knows the entry ID for `delist_route` and blocks
     // `delete_route` from orphaning a live on-chain entry.
@@ -1207,6 +1216,19 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
         eprintln!("coins: {e}");
     }
     Ok(proven)
+}
+
+/// All distinct entry hashes ever listed for `route_id` in this chain's book, newest first, so `delist_route` settles
+/// and delists superseded bodies as well as the current marker.
+pub fn entries_for_route(chain: &chain::Chain, route_id: &str) -> Vec<FixedBytes<32>> {
+    let mut out = Vec::new();
+    for k in load_book(chain).listings.iter().rev().filter(|k| k.listing.route_id == route_id) {
+        let e = k.listing.entry();
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
 }
 
 static SHOWN_LEAVES: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<FixedBytes<32>>>> = std::sync::LazyLock::new(Default::default);
@@ -2056,5 +2078,6 @@ mod tests {
             assert!(try_delete("r1", || Ok(())).is_err(), "ref-counted guard still held by first publish");
         }
         assert!(try_delete("r1", || Ok(())).is_ok());
+        assert!(entries_for_route(&chain::Chain::default(), "r1").is_empty());
     }
 }

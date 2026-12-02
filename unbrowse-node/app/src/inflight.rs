@@ -322,9 +322,10 @@ fn tell(s: &Sending, result: &str, note: &str) {
 pub async fn pass<P: Provider>(p: &P) {
     let Ok(kept) = all() else { return };
     for s in kept {
-        // Coin launches and feedback buys recover their exact `RouteCoins.Bought` units from the landed receipt before
-        // calling `inflight::done`; leave them for `launch_listed` / `stake_feedback_buys` to settle.
-        if s.key.starts_with("coin launch ") || s.key.starts_with("coin feedback-buy ") {
+        // Tracked automatic first-buy launches and feedback buys recover exact `RouteCoins.Bought` units from the
+        // landed receipt before calling `inflight::done`; leave them for `launch_listed` / `stake_feedback_buys`, while
+        // manual coin launches still recover here.
+        if crate::chain::coins::is_tracked_auto_coin_inflight(&s.key) {
             continue;
         }
         if let Ok(Settled::Landed(s, _)) = settle(p, &s.key).await {
@@ -386,6 +387,7 @@ where
         spend.release();
         return Err(format!("{what}: {e}"));
     }
+    let _ = crate::chain::note_pending_show_nonce(me, nonce, tx);
     if let Err(e) = p.send_raw_transaction(&raw).await {
         // Turned away, by the RPC's word: kept all the same, since the bytes may be out; `settle` sends them again.
         return Err(rpc::unsettled_error(what, e));

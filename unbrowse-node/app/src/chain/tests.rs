@@ -2997,10 +2997,21 @@ async fn usdc_only_list_launch_and_feedback_stake_on_a_local_chain() {
     USDC::new(d.usdc, &dp).faucet(l_addr, d.usdc_units(500.0)).send().await.unwrap().get_receipt().await.unwrap();
     assert_eq!(UNB::new(d.unb, &p).balanceOf(l_addr).call().await.unwrap(), U256::ZERO);
     list_entry(&chain, &lister, "route-usdc", "shop.example", "Search items").await.unwrap();
-    assert!(settle_pending_show(&chain, fake_entry).await.is_ok(), "superseded nonce clears stale pending show");
+    // `list_entry` signed a real transaction at nonce 0, recorded in `fake_entry.others` and proven against its block.
+    assert!(settle_pending_show(&chain, fake_entry).await.is_ok(), "proven replacement at same nonce clears stale pending show");
+    // Without a proven replacement in `others`, an advanced nonce NEVER clears a pending show on one RPC's word.
+    let unproved_entry = FixedBytes::repeat_byte(0x76);
+    note_pending_show_for_test(unproved_entry, l_addr, 0, fake_tx);
+    assert!(settle_pending_show(&chain, unproved_entry).await.is_err(), "bare advanced nonce never clears pending show");
     let entry = test_entry("route-usdc");
+    assert!(crate::listing::entries_for_route(&chain, "route-usdc").contains(&entry));
     let sent = coins::launch_listed(&chain, &lister).await.expect("USDC-only auto-swap + launch + stake");
     assert_eq!(sent.len(), 2, "launch and stake went on without any prior UNB or paid claim: {sent:?}");
+    // A pending show whose own transaction landed is proven against its finalized block and cleared.
+    let landed_tx: FixedBytes<32> = sent[0].parse().unwrap();
+    let landed_entry = FixedBytes::repeat_byte(0x75);
+    note_pending_show_for_test(landed_entry, l_addr, 1, landed_tx);
+    assert!(settle_pending_show(&chain, landed_entry).await.is_ok(), "proven receipt clears pending show");
     let coin = RouteCoins::new(d.coins.route_coins, &p).coinOf(entry).call().await.unwrap();
     assert_ne!(coin, Address::ZERO, "coin launched from USDC-only wallet");
     assert_eq!(USDC::new(d.usdc, &p).allowance(l_addr, d.pool).call().await.unwrap(), U256::ZERO, "zero leftover pool allowance");
@@ -3028,16 +3039,20 @@ async fn usdc_only_list_launch_and_feedback_stake_on_a_local_chain() {
     assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 0.0))).await.unwrap().is_none(), "zero daily cap skips feedback stake");
 
     USDC::new(d.usdc, &dp).faucet(c_addr, d.usdc_units(500.0)).send().await.unwrap().get_receipt().await.unwrap();
+    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 0.01))).await.unwrap().is_none(), "dust daily cap skips swap and stake");
     let first = coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.expect("feedback stake").expect("staked");
     assert!(!first.tx.is_empty());
     let c_lots = CoinStakes::new(d.coins.coin_stakes, &p).lotsOf(coin, c_addr).call().await.unwrap();
     assert!(c_lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()), "caller's feedback coins are staked");
     assert_eq!(USDC::new(d.usdc, &p).allowance(c_addr, d.pool).call().await.unwrap(), U256::ZERO, "zero leftover pool allowance");
-    // Once-per-route guard: both in-memory set and on-chain lotsOf (after clearing memory) send 0 writes.
+    // Once-per-route guard: in-memory set, on-disk file, and on-chain lotsOf (even if disk file is missing) send 0 writes.
     let nonce_before = p.get_transaction_count(c_addr).await.unwrap();
     assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.unwrap().is_none(), "never stakes twice for the same route");
     coins::clear_feedback_staked();
-    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.unwrap().is_none(), "on-chain lotsOf blocks repeat stake after restart");
+    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.unwrap().is_none(), "on-disk record blocks repeat stake after restart");
+    let _ = std::fs::remove_file(dir().join("coin-feedback-buys.json"));
+    coins::clear_feedback_staked();
+    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.unwrap().is_none(), "on-chain lotsOf blocks repeat stake even without disk record");
     assert_eq!(p.get_transaction_count(c_addr).await.unwrap(), nonce_before, "zero writes on repeat verdict right");
 
     // 3. Background pass (`launch_listed`) cleans up stale pre-send records, stakes pending feedback buys without a

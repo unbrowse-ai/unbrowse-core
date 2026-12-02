@@ -1340,6 +1340,31 @@ fn has_feedback_buy_record(key: FeedbackKey) -> Result<bool, String> {
     Ok(load_feedback_buys()?.iter().any(|r| feedback_key_matches(r, key)))
 }
 
+fn has_bought_feedback_record(key: FeedbackKey) -> Result<bool, String> {
+    let _g = FEEDBACK_BUY_LOCK.lock().map_err(|_| "feedback buy lock poisoned".to_string())?;
+    Ok(load_feedback_buys()?.iter().any(|r| feedback_key_matches(r, key) && r.staked_tx.is_none() && r.bought.is_some()))
+}
+
+/// True when `key` belongs to an automatic first-buy launch or feedback buy whose local pending record still needs the
+/// landed receipt's exact `RouteCoins.Bought` units before `inflight::done`. Manual `coins::launch` writes have no
+/// pending `FirstBuy` record and therefore still recover through `inflight::pass`.
+pub fn is_tracked_auto_coin_inflight(key: &str) -> bool {
+    if let Some(entry_hex) = key.strip_prefix("coin launch ") {
+        return match store::read_json_strict::<Vec<FirstBuy>>(&first_buys_path(), &unbrowse_files::COIN_FIRST_BUYS) {
+            Ok(all) => all.iter().any(|b| b.launch_tx.is_none() && b.entry.eq_ignore_ascii_case(entry_hex)),
+            Err(_) => true,
+        };
+    }
+    if let Some(coin_hex) = key.strip_prefix("coin feedback-buy ") {
+        let Ok(_g) = FEEDBACK_BUY_LOCK.lock() else { return true };
+        return match load_feedback_buys() {
+            Ok(all) => all.iter().any(|r| r.staked_tx.is_none() && r.coin.eq_ignore_ascii_case(coin_hex)),
+            Err(_) => true,
+        };
+    }
+    false
+}
+
 fn note_feedback_buy_started(key: FeedbackKey, entry: B256, delay: u64, spend: Option<FeedbackAgentSpend>) -> Result<(), String> {
     upsert_feedback_buy(key, entry, delay, None, None, spend)
 }
@@ -1534,6 +1559,9 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
     // If an earlier feedback buy landed and its stake failed, stake those exact already-purchased coins instead of buying again.
     let bought = if let Some(pending) = pending_feedback_buy(key, held_coins)? {
         pending
+    } else if has_bought_feedback_record(key)? {
+        // A feedback buy already landed for this route coin and the owner no longer holds those coins: never buy again.
+        return Ok(None);
     } else {
         let _swap = SWAP_LOCK.lock().await;
         let cap_args = match agent_cap {
@@ -1554,17 +1582,15 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
             f64::from(bps) / 100.0,
             unb_f(units)
         );
-        let had_record = has_feedback_buy_record(key)?;
-        if !had_record {
-            note_feedback_buy_started(key, entry, delay, spend_rec)?;
-        }
-        // Persisted `spend_rec` now enforces the agent's daily cap in `feedback_spent_by_agent`; drop the transient
-        // `FEEDBACK_HELD` reservation so it isn't double-counted once recorded on disk.
+        // Always record (overwriting any stale pre-send start record from an earlier epoch) with this attempt's
+        // `(agent, epoch, spent_usdc)` BEFORE dropping `cap_hold`, so `feedback_spent_by_agent` enforces today's cap
+        // with no gap.
+        note_feedback_buy_started(key, entry, delay, spend_rec)?;
         drop(cap_hold);
         let (_, newly_bought) = match buy_units(chain, keys, entry, units, "feedback-buy", false, Some(note)).await {
             Ok(bought) => bought,
             Err(e) => {
-                if !had_record && !crate::rpc::unsettled(&e) && matches!(inflight::settle(&p, &buy_key).await, Ok(Settled::Clear)) {
+                if !crate::rpc::unsettled(&e) && matches!(inflight::settle(&p, &buy_key).await, Ok(Settled::Clear)) {
                     clear_feedback_bought(key);
                 }
                 return Err(e);
@@ -2198,6 +2224,25 @@ mod tests {
             AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: unb_units(5.0) },
             "$0.50 cap also bounds UNB-only feedback stakes"
         );
+        // Zero target (bps == 0) returns zero; dust shortfall below min_swap_usdc skips swap and uses held UNB only.
+        assert_eq!(
+            cap_auto_stake(AutoStakeInputs { bps: 0, ..big_usdc }, U256::from(1_000_000u64)),
+            AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: U256::ZERO }
+        );
+        let dust_shortfall = AutoStakeInputs {
+            held_unb: unb_units(9.8),
+            wallet_usdc: U256::from(500_000_000u64),
+            gas_reserve_usdc: U256::ZERO,
+            unb_per_usdc,
+            one_usdc,
+            min_swap_usdc,
+            bps: 100,
+        };
+        assert_eq!(
+            cap_auto_stake(dust_shortfall, U256::from(1_000_000u64)),
+            AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: unb_units(9.8) },
+            "dust shortfall under cap skips swap and spends held UNB"
+        );
     }
 
     /// Concurrent feedback stakes for the same coin cannot overlap; dropping an uncommitted guard frees it for retry,
@@ -2219,19 +2264,37 @@ mod tests {
         assert!(!has_feedback_buy_record(key).unwrap());
         assert!(!is_feedback_staked_on_disk(key).unwrap());
         let spend = Some(FeedbackAgentSpend { agent: 1, epoch: 42, spent_usdc: 0.75 });
+        let yesterday = Some(FeedbackAgentSpend { agent: 1, epoch: 41, spent_usdc: 0.60 });
+        note_feedback_buy_started(key, entry, 3600, yesterday).unwrap();
+        assert_eq!(feedback_spent_by_agent(1, 42).unwrap(), 0.0);
+        // Retry in today's epoch overwrites a stale pre-send start record before dropping the daily-cap hold.
         note_feedback_buy_started(key, entry, 3600, spend).unwrap();
         assert!(has_feedback_buy_record(key).unwrap());
+        assert!(!has_bought_feedback_record(key).unwrap());
         assert!(!has_feedback_buy_record(other_wallet_key).unwrap(), "feedback records are scoped to the buying wallet");
         assert_eq!(feedback_spent_by_agent(1, 42).unwrap(), 0.75);
+        // Tracked automatic feedback-buy inflight keys stay reserved while pending; unrelated or manual launches do not.
+        let fb_key = coin_key("feedback-buy", key.1);
+        let launch_key = coin_key("launch", entry);
+        assert!(is_tracked_auto_coin_inflight(&fb_key));
+        assert!(!is_tracked_auto_coin_inflight(&launch_key), "manual launch without pending FirstBuy recovers in inflight::pass");
+        keep_first_buys(&[FirstBuy { entry: format!("{entry:#x}"), coin: format!("{:#x}", key.1), bps: 100, unb: 1.0, coins: 0.0, units: String::new(), delay: 3600, launch_tx: None, stake_tx: None, at: 1 }]).unwrap();
+        assert!(is_tracked_auto_coin_inflight(&launch_key), "auto first-buy launch with pending FirstBuy waits for launch_listed");
+        keep_first_buys(&[FirstBuy { entry: format!("{entry:#x}"), coin: format!("{:#x}", key.1), bps: 100, unb: 1.0, coins: 1.0, units: "1".into(), delay: 3600, launch_tx: Some("0x1".into()), stake_tx: None, at: 1 }]).unwrap();
+        assert!(!is_tracked_auto_coin_inflight(&launch_key));
+        assert!(!is_tracked_auto_coin_inflight("deposit 1"));
         // Without a proven `bought` receipt, balance increases (e.g. independent coin transfer) are NEVER staked.
         assert_eq!(pending_feedback_buy(key, U256::from(80u64)).unwrap(), None);
         note_feedback_bought(key, entry, 3600, U256::from(100u64), spend).unwrap();
+        assert!(has_bought_feedback_record(key).unwrap());
         assert!(feedback_buys_path().exists(), "persisted to coin-feedback-buys.json across restarts");
         assert_eq!(pending_feedback_buy(other_wallet_key, U256::from(120u64)).unwrap(), None, "different wallet never stakes another wallet's pending record");
         assert_eq!(pending_feedback_buy(key, U256::from(120u64)).unwrap(), Some(U256::from(100u64)));
         assert_eq!(pending_feedback_buy(key, U256::from(60u64)).unwrap(), Some(U256::from(60u64)));
         assert_eq!(pending_feedback_buy(key, U256::ZERO).unwrap(), None);
         mark_feedback_staked(key, entry, "0xabc").unwrap();
+        assert!(!is_tracked_auto_coin_inflight(&fb_key), "staked feedback buy no longer suppresses inflight::pass");
+        assert!(!has_bought_feedback_record(key).unwrap());
         assert!(is_feedback_staked_on_disk(key).unwrap(), "durable completion survives unstake + restart");
         assert_eq!(feedback_spent_by_agent(1, 42).unwrap(), 0.75, "daily cap spend survives staking completion");
         // Unified daily cap: persisted feedback spend ($0.75) leaves only $0.25 of a $1.00 cap for BOTH fetches and feedback stakes.
