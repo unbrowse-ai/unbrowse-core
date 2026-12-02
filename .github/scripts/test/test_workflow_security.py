@@ -449,9 +449,10 @@ class WorkflowSecurityTest(unittest.TestCase):
                 self.assertNotRegex(step, r"(?m)^\s*run:.*(?:test-banks/|\.github/qa/|npm install)", str(workflow))
                 self.assertNotIn("npm install", step, str(workflow))
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
+        self.assertIn("npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli", qa)
         self.assertIn("name: Run tool choice sessions", qa)
         model_step = qa.split("      - name: Run tool choice sessions\n", 1)[1].split("      - name:", 1)[0]
-        self.assertIn("secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY", model_step)
+        self.assertIn("secrets.CLAUDE_CODE_OAUTH_TOKEN", model_step)
         self.assertNotIn("python3", model_step)
         self.assertNotIn("test-banks/", model_step)
 
@@ -654,15 +655,22 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertIn(".autofix/summary.md", steward)
 
     def test_opencode_is_installed_from_its_lockfile_and_proven_before_a_key(self):
-        # As the Claude CLI is: the lockfile's own install script links the platform binary (--ignore-scripts leaves a
-        # stub that answers every ask with "postinstall script was not run"), and --version proves it before any secret.
+        # Every locked CLI installed in review/steward links its platform binary (--ignore-scripts leaves a stub)
+        # and runs --version before any secret.
         for workflow in (REVIEW, STEWARD):
             text = workflow.read_text()
-            install = [s for s in text.split("      - ") if OPENCODE_INSTALL.search(s)]
-            self.assertEqual(len(install), 1, workflow.name)
-            self.assertIn("node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs", install[0])
-            self.assertIn(".github/tools/opencode/node_modules/.bin/opencode --version", install[0])
-            self.assertNotIn("secrets.", install[0])
+            claude_install = [s for s in text.split("      - ") if CLAUDE_INSTALL.search(s)]
+            self.assertEqual(len(claude_install), 1, workflow.name)
+            self.assertIn("node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs", claude_install[0])
+            self.assertIn(".github/tools/claude-cli/node_modules/.bin/claude --version", claude_install[0])
+            self.assertNotIn("secrets.", claude_install[0])
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            for step in workflow.read_text().split("      - ")[1:]:
+                if not OPENCODE_INSTALL.search(step):
+                    continue
+                self.assertIn("node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs", step, workflow.name)
+                self.assertIn(".github/tools/opencode/node_modules/.bin/opencode --version", step, workflow.name)
+                self.assertNotIn("secrets.", step, workflow.name)
         lock = (ROOT / ".github/tools/opencode/package-lock.json").read_text()
         self.assertIn('"@opencode/cli"', lock)
 
@@ -868,14 +876,17 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertEqual(env["RESULTS"], "${{ toJSON(needs) }}")
 
     def test_pr_agent_checks_a_missing_credential_fails_rather_than_passes(self):
+        # qa.yml warns and passes with no credential; a required check that passed that way would prove nothing.
         jobs = self._pr_doc()["jobs"]
         for name in ("qa", "skills"):
-            steps = jobs[name]["steps"]
-            auth = next(step for step in steps if step.get("name") == "Check the subscription OAuth grant")
-            self.assertEqual(auth["run"], "python3 -I .github/scripts/agent_cli.py --check-subscription")
-            self.assertNotIn("if", auth)
+            auth = jobs[name]["steps"][0]
+            self.assertEqual(auth.get("id"), "auth")
+            self.assertIn("exit 1", str(auth["run"]), f"job {name}")
+            self.assertNotIn("::warning::", str(auth["run"]), f"job {name}")
             self.assertFalse(auth.get("continue-on-error"))
-            self.assertEqual(steps.index(auth), 1, f"{name}: check the grant immediately after checkout")
+            self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", str((auth.get("env") or {}).get("OAUTH_TOKEN", "")), f"job {name}")
+            for step in jobs[name]["steps"][1:]:
+                self.assertNotIn("steps.auth.outputs.ok", str(step.get("if", "")), f"job {name}: a step skipped for want of a credential")
 
     def test_no_fork_pull_request_reaches_a_local_pool_slot(self):
         # UNB-166. The repository is private, forking is off and fork pull requests run no workflow (repo settings,

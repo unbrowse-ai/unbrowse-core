@@ -1,4 +1,4 @@
-"""Verify subscription-only model routing across CI workflows."""
+"""Verify Claude subscription OAuth routing across CI workflows."""
 import pathlib
 import unittest
 
@@ -7,9 +7,10 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github/workflows"
 
-OPENCODE_PIN = "@opencode/cli@2."
-AUTH_MODE = "chatgpt"
-CREDENTIALS = ("OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY")
+CLAUDE_PIN = ".github/tools/claude-cli"
+AUTH_MODE = "claude"
+CLI_MODE = "claude"
+CREDENTIALS = ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_2")
 
 
 def load(name: str) -> dict:
@@ -36,8 +37,8 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
             source = path.read_text()
             with self.subTest(workflow=path.name):
                 self.assertNotRegex(source, r"vars\.AGENT_(AUTH|CLI|MODEL)\b")
-                self.assertNotRegex(source, r"secrets\.(OPENCODE_API_KEY|OPENAI_API_KEY|ORCAROUTER_API_KEY|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*)\b")
-                self.assertNotRegex(source, r"(?m)^\s*(?:OPENCODE_API_KEY|OPENAI_API_KEY|ORCAROUTER_API_KEY|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*):")
+                self.assertNotRegex(source, r"secrets\.(OPENCODE_API_KEY|OPENAI_API_KEY|ORCAROUTER_API_KEY|ANTHROPIC_API_KEY|OPENCODE_CHATGPT_ACCESS_TOKEN|OPENCODE_CHATGPT_CREDENTIAL_KEY)\b")
+                self.assertNotRegex(source, r"(?m)^\s*(?:OPENCODE_API_KEY|OPENAI_API_KEY|ORCAROUTER_API_KEY|ANTHROPIC_API_KEY|OPENCODE_CHATGPT_ACCESS_TOKEN|OPENCODE_CHATGPT_CREDENTIAL_KEY):")
 
     def test_no_step_asks_a_model_around_the_wrapper(self):
         """A step that runs Claude's own action asks Claude whatever the switch says: the Bank's Writes did, and died on
@@ -49,7 +50,7 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                   if str(step.get("uses", "")).startswith("anthropics/claude-code-action@")]
         self.assertEqual(around, [], "every model job must run through .github/scripts/agent_cli.py")
 
-    def test_model_jobs_install_opencode_without_a_provider_switch(self):
+    def test_model_jobs_install_claude_cli_without_a_provider_switch(self):
         asking = 0
         for path in sorted(WORKFLOWS.glob("*.yml")):
             doc = load(path.name)
@@ -60,11 +61,11 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                     continue
                 asking += 1
                 installs = [step for step, run in zip(steps, runs)
-                            if OPENCODE_PIN in run or (".github/tools/opencode" in run and "npm" in run)]
+                            if CLAUDE_PIN in run and "npm ci" in run]
                 where = f"{path.name}: job {job}"
-                self.assertTrue(installs, f"{where} does not install OpenCode")
+                self.assertTrue(installs, f"{where} does not install the pinned Claude CLI")
                 self.assertTrue(all("AGENT_" not in str(step.get("if") or "") for step in installs), where)
-                self.assertNotIn(".github/tools/claude-cli", "\n".join(runs), where)
+                self.assertNotIn("@opencode/cli", "\n".join(runs), where)
         self.assertGreater(asking, 0)
 
     def test_code_review_checks_out_trusted_staging_in_full_before_planning(self):
@@ -96,12 +97,11 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 if "agent_cli.py" not in run.replace("agent_cli.py --which-model", "") and not invokes_bank_cli:
                     continue
                 asking += 1
+                self.assertEqual(env.get("AGENT_CLI"), CLI_MODE, (path.name, job))
                 self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, (path.name, job))
-                for secret in CREDENTIALS:
-                    self.assertEqual((step.get("env") or {}).get(secret), f"${{{{ secrets.{secret} }}}}",
-                                     (path.name, job, step.get("name")))
-                self.assertEqual(env.get("OPENCODE_CHATGPT_CREDENTIAL_URL"),
-                                 "${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}", (path.name, job))
+                token_expr = str((step.get("env") or {}).get("CLAUDE_CODE_OAUTH_TOKEN") or "")
+                self.assertIn("secrets.CLAUDE_CODE_OAUTH_TOKEN", token_expr,
+                              (path.name, job, step.get("name")))
         self.assertGreater(asking, 0)
 
     def test_every_opencode_install_is_the_cli_the_wrapper_targets(self):

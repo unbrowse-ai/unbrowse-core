@@ -1,0 +1,27 @@
+{
+  "claim": "Every CI model workflow uses pinned Claude Code CLI with Claude subscription OAuth (CLAUDE_CODE_OAUTH_TOKEN) through agent_cli.py, never ChatGPT OAuth or paid API keys",
+  "test": [
+    "python3",
+    "-I",
+    ".contracts/regressions/ci_claude_oauth_only.py"
+  ],
+  "inputs": [
+    ".github/workflows/pr-agent-checks.yml",
+    ".github/workflows/qa.yml",
+    ".github/workflows/gate-bank.yml",
+    ".github/workflows/gate-1k.yml",
+    ".github/workflows/bank.yml",
+    ".github/workflows/opencode-review.yml",
+    ".github/workflows/opencode-steward.yml",
+    ".github/workflows/sdk-polish.yml",
+    ".github/workflows/staging-autofix.yml"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/ci_claude_oauth_only.py"
+  ],
+  "qualified": {
+    "at": "2026-12-02T05:20:11.782563+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
