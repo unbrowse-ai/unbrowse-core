@@ -421,7 +421,7 @@ pub fn creditBadge(c: *ui.Context, balance: []const u8, can_top_up: bool) bool {
         .variant = .default,
         .size = .xs,
         .pill = true,
-        .tooltip = "Add funds with USDC on Arc",
+        .tooltip = "Top up USDC on Arc to list routes, earn USDC, and pay for calls",
     }).clicked;
 }
 

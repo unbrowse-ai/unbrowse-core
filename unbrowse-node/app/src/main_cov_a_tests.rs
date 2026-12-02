@@ -571,7 +571,42 @@ fn the_wallet_command_says_the_address_of_the_key_the_node_has() {
     assert_eq!(wallet_show(false, false), 0);
     let lines = wallet_lines(&id.address);
     assert!(lines[0].ends_with(&id.address) && lines[1].contains("Arc wallet"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("Top up USDC on Arc here") && l.contains("list routes") && l.contains("earn USDC")), "{lines:?}");
     assert!(lines.iter().any(|l| l.starts_with("linked wallet: none")), "{lines:?}");
+    let who: alloy::primitives::Address = id.address.parse().unwrap();
+    let short = short_of_gas_line(&arc::ARC_MAINNET, who, alloy::primitives::U256::ZERO, alloy::primitives::U256::from(1u64));
+    assert!(short.contains("list routes") && short.contains("earn USDC"), "{short}");
+}
+
+/// `money` tells the owner that topping up USDC lets the node list routes and earn USDC (both before and after the
+/// node starts), while keeping the machine-parsed `Add $<n> to start.` and `Add funds: <url>` lines intact.
+#[test]
+fn money_output_clarifies_topping_up_usdc_enables_earning() {
+    let unfunded = money_lines(&json!({
+        "payments": "open",
+        "balance": "0.00",
+        "available_to_spend": "0.00",
+        "needed_to_start": "0.80",
+        "agents": [],
+        "earnings": { "available": "0.00" },
+        "add_funds_url": "https://unbrowse.ai/fund/#node=0x1"
+    }));
+    assert!(unfunded.iter().any(|l| l == "Add $0.80 to start."), "{unfunded:?}");
+    assert!(unfunded.iter().any(|l| l.contains("Top up USDC") && l.contains("list routes") && l.contains("earn USDC")), "{unfunded:?}");
+    assert!(unfunded.iter().any(|l| l == "Add funds: https://unbrowse.ai/fund/#node=0x1"), "{unfunded:?}");
+
+    let funded = money_lines(&json!({
+        "payments": "open",
+        "balance": "5.00",
+        "available_to_spend": "4.75",
+        "needed_to_start": "0.00",
+        "agents": [],
+        "earnings": { "available": "0.10" },
+        "add_funds_url": "https://unbrowse.ai/fund/#node=0x1"
+    }));
+    assert!(!funded.iter().any(|l| l.starts_with("Add $")), "{funded:?}");
+    assert!(funded.iter().any(|l| l == "Add funds: https://unbrowse.ai/fund/#node=0x1"), "{funded:?}");
+    assert!(funded.iter().any(|l| l.contains("Top up USDC") && l.contains("list routes") && l.contains("earn USDC")), "{funded:?}");
 }
 
 /// A recovery that a shell asks for runs only while no node holds the key (a key in a file is read each time), and a
