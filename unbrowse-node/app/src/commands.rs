@@ -240,7 +240,7 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             let was = store::load_settings().coin_dev_buy_bps;
             let to = a.get("bps").and_then(Value::as_u64);
             to.is_none_or(|b| b > u64::from(was.max(store::COIN_DEV_BUY_BPS))).then(|| {
-                format!("Something on this computer is asking Unbrowse to launch the coin of each entry it lists with a first buy of {} basis points (hundredths of a percent) of your wallet's UNB, by itself (now {was}; {} by default). {only}", number("bps"), store::COIN_DEV_BUY_BPS)
+                format!("Something on this computer is asking Unbrowse to launch the coin of each entry it lists with a first buy of {} basis points (hundredths of a percent) of your spendable wallet balance (UNB plus USDC above the gas reserve, auto-swapping missing USDC to UNB), by itself (now {was}; {} by default). {only}", number("bps"), store::COIN_DEV_BUY_BPS)
             })
         }
         "save_settings" => raised_limits(a.get("settings")?).map(|raised| format!("Something on this computer is asking Unbrowse to change what it does without asking: {raised}. {only}")),

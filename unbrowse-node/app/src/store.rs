@@ -1739,7 +1739,7 @@ pub enum Loosens {
 /// `every_money_setting_says_which_way_loosens_it` holds the list to the settings' own money fields.
 pub const SPENDING: &[(&str, Loosens, &str)] = &[
     ("max_fetch_usdc", Loosens::Up, "raise the most one paid call costs"),
-    ("coin_dev_buy_bps", Loosens::UpPast(COIN_DEV_BUY_BPS as u64), "launch the coin of each entry it lists with a larger first buy of your UNB (in hundredths of a percent of what the wallet holds), by itself"),
+    ("coin_dev_buy_bps", Loosens::UpPast(COIN_DEV_BUY_BPS as u64), "launch the coin of each entry it lists with a larger first buy of your UNB and spendable USDC (auto-swapping missing USDC above the gas reserve, in hundredths of a percent), by itself"),
     ("coin_feedback_stake_bps", Loosens::UpPast(COIN_FEEDBACK_STAKE_BPS as u64), "stake a larger share of your spendable balance in a network route's coin after an agent judges it right (in hundredths of a percent), by itself"),
     ("coin_complete_others", Loosens::On, "pay the network fee to complete other wallets' parked coin buys"),
     ("deposit_floor_usdc", Loosens::Up, "raise how much of your wallet's USDC it moves into the deposit agents spend from"),
