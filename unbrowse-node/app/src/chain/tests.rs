@@ -373,6 +373,11 @@ fn an_idle_node_pays_to_note_the_pool_price_every_75_seconds() {
     assert!(!samples_pool(PoolSampling { refused: false, ..ready }), "the batch runs: its own swap samples the pool");
     assert!(!samples_pool(PoolSampling { mean_holds: false, ..ready }), "refused for something a sample can't change (no liquidity, the swap's impact)");
     assert!(!samples_pool(PoolSampling { writing: false, ..ready }), "nothing of this node's to send");
+    let q = |x: u64| Some(U256::from(x));
+    assert!(mean_holds(q(0), q(5)), "a price now and no steady quote: the mean holds it");
+    assert!(!mean_holds(q(4), q(5)), "a steady quote: nothing holds it");
+    assert!(!mean_holds(q(0), q(0)), "no price at all: no liquidity, which a sample can't add");
+    assert!(!mean_holds(None, q(5)), "the stand-in pool's quotes never wait on samples");
 }
 
 #[test]
