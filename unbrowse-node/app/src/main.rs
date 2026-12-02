@@ -1437,6 +1437,7 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     // at its first claim, which credits its body's entry (`Listings.showAndClaim`, R2.18).
     // A route delisted before takes a new version even of the same body, or a node that heard its withdrawal never
     // reads it as back (R2.16).
+    let prev_listing = route.listing.clone();
     let again = route.listing.as_ref().is_some_and(|l| !l.live);
     let listed = match again {
         true => listing::republish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, STARTING_FEE).await?,
@@ -1447,12 +1448,13 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     // takes only from the owner's wallet, or one another contributor holds, isn't listed by saying so here: nothing
     // would spread it (`peers::ServedListings`).
     let entry = chain::content_entry_id(&content);
-    // Record the local listing marker as soon as `publish`/`republish` has written/shown the listing so even if the
-    // follow-up chain lookup fails transiently, `delete_route` refuses deletion and `delist_route`/`mend_listings`
-    // can still take the entry off chain.
-    let prev_listing = route.listing.clone();
-    let initial_listing = store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: store::now(), live: true };
-    let mut route = store::update_route(&id, |r| r.listing = Some(initial_listing))?.ok_or("the route was deleted while it was listed; delist the entry")?;
+    let entry_hex = format!("{entry:#x}");
+    let mut route = store::update_route(&id, |r| {
+        if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&entry_hex)) {
+            r.listing = Some(store::Listing { entry_id: entry_hex, tx: String::new(), listed_at: store::now(), live: true });
+        }
+    })?
+    .ok_or("the route was deleted while it was listed; delist the entry")?;
     let me = chain::owner_address(node.key()?)?;
     let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
     let on_chain = chain::entry_by_hash(&node.chain, entry).await?.map(|(by, e)| (by, e.live));

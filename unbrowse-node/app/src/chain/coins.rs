@@ -396,11 +396,12 @@ pub async fn buy(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, unb: 
     if !(unb > 0.0) {
         return Err("name some UNB above zero to buy with".into());
     }
-    buy_units(chain, keys, entry, unb_units(unb), None).await.map(|(done, _)| done)
+    buy_units(chain, keys, entry, unb_units(unb), "buy", None).await.map(|(done, _)| done)
 }
 
 /// Buys `entry`'s coin with exact `units` UNB, returning the completed write and the exact coin units bought.
-async fn buy_units(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, units: U256, note: Option<String>) -> Result<(CoinDone, U256), String> {
+/// `key_kind` separates manual buys (`"buy"`, unstaked) from automated feedback buys (`"feedback-buy"`, staked) in `inflight`.
+async fn buy_units(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, units: U256, key_kind: &str, note: Option<String>) -> Result<(CoinDone, U256), String> {
     let d = chain.deployed()?;
     let c = coins_of(&d)?;
     if units.is_zero() {
@@ -415,7 +416,7 @@ async fn buy_units(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, uni
     if q.coinsOut.is_zero() {
         return Err("the coin sells nothing for that now (too little UNB)".into());
     }
-    let key = coin_key("buy", v.coin);
+    let key = coin_key(key_kind, v.coin);
     clear_to_send(&p, &key).await?;
     crate::rpc::once_allowed()?;
     approve(&p, &d, c.route_coins, d.unb, me, units).await?;
@@ -1044,6 +1045,7 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
         keep_first_buys(&all)?;
     }
     sent.extend(stake_first_buys(chain, keys).await);
+    sent.extend(stake_feedback_buys(chain, keys).await);
 
     let bps = store::load_settings().coin_dev_buy_bps;
     if bps == 0 {
@@ -1143,6 +1145,10 @@ async fn stake_first_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec<St
     sent
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// A feedback buy recorded on disk before `buy_units` sends (`bought: None`, holding the pre-buy coin balance `before`),
 /// upgraded to `bought: Some(units)` once the buy lands, and marked `staked_tx: Some(tx)` once `stake_units` lands or a
 /// stake is seen on chain. Persisting it in `<chain>/coin-feedback-buys.json` ensures:
@@ -1154,6 +1160,10 @@ async fn stake_first_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec<St
 pub struct FeedbackBuyRecord {
     pub coin_stakes: String,
     pub coin: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub entry: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delay: u64,
     pub before: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bought: Option<String>,
@@ -1200,13 +1210,15 @@ fn pending_feedback_buy(key: (Address, Address), held: U256) -> Result<Option<U2
     Ok((!usable.is_zero()).then_some(usable))
 }
 
-fn upsert_feedback_buy(key: (Address, Address), before: U256, bought: Option<U256>, staked_tx: Option<String>) -> Result<(), String> {
+fn upsert_feedback_buy(key: (Address, Address), entry: B256, delay: u64, before: U256, bought: Option<U256>, staked_tx: Option<String>) -> Result<(), String> {
     let _g = FEEDBACK_BUY_LOCK.lock().map_err(|_| "feedback buy lock poisoned".to_string())?;
     let mut all = load_feedback_buys()?;
     all.retain(|r| !feedback_key_matches(r, key));
     all.push(FeedbackBuyRecord {
         coin_stakes: format!("{:#x}", key.0),
         coin: format!("{:#x}", key.1),
+        entry: format!("{entry:#x}"),
+        delay,
         before: before.to_string(),
         bought: bought.map(|b| b.to_string()),
         staked_tx,
@@ -1219,16 +1231,16 @@ fn has_feedback_buy_record(key: (Address, Address)) -> Result<bool, String> {
     Ok(load_feedback_buys()?.iter().any(|r| feedback_key_matches(r, key)))
 }
 
-fn note_feedback_buy_started(key: (Address, Address), before: U256) -> Result<(), String> {
-    upsert_feedback_buy(key, before, None, None)
+fn note_feedback_buy_started(key: (Address, Address), entry: B256, delay: u64, before: U256) -> Result<(), String> {
+    upsert_feedback_buy(key, entry, delay, before, None, None)
 }
 
-fn note_feedback_bought(key: (Address, Address), bought: U256) -> Result<(), String> {
-    upsert_feedback_buy(key, U256::ZERO, Some(bought), None)
+fn note_feedback_bought(key: (Address, Address), entry: B256, delay: u64, bought: U256) -> Result<(), String> {
+    upsert_feedback_buy(key, entry, delay, U256::ZERO, Some(bought), None)
 }
 
-fn mark_feedback_staked(key: (Address, Address), tx: &str) -> Result<(), String> {
-    upsert_feedback_buy(key, U256::ZERO, None, Some(tx.to_string()))
+fn mark_feedback_staked(key: (Address, Address), entry: B256, tx: &str) -> Result<(), String> {
+    upsert_feedback_buy(key, entry, 0, U256::ZERO, None, Some(tx.to_string()))
 }
 
 fn clear_feedback_bought(key: (Address, Address)) {
@@ -1246,6 +1258,11 @@ pub(crate) fn clear_feedback_staked() {
     if let Ok(mut s) = FEEDBACK_STAKED.lock() {
         s.clear();
     }
+}
+
+#[cfg(test)]
+pub(crate) fn note_feedback_bought_for_test(coin_stakes: Address, coin: Address, entry: B256, delay: u64, bought: U256) {
+    note_feedback_bought((coin_stakes, coin), entry, delay, bought).unwrap();
 }
 
 /// Reserves `(coin_stakes, coin)` in `FEEDBACK_STAKED` across the entire async check-swap-buy-stake flow so concurrent
@@ -1281,6 +1298,83 @@ impl Drop for FeedbackGuard {
     }
 }
 
+/// Stakes any completed (or late-landing) feedback buy whose stake transaction failed earlier, so restoring gas budget
+/// or RPC connectivity finishes the stake automatically on the next background pass without needing a second `right` verdict.
+async fn stake_feedback_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec<String> {
+    let mut sent = Vec::new();
+    let Ok(all) = load_feedback_buys() else { return sent };
+    if !all.iter().any(|r| r.staked_tx.is_none()) {
+        return sent;
+    }
+    let (Ok(d), Ok(me)) = (chain.deployed(), owner_signer(keys).map(|s| s.address())) else { return sent };
+    let Ok(c) = coins_of(&d) else { return sent };
+    let p = ProviderBuilder::new().connect_http(url());
+    for rec in all.into_iter().filter(|r| r.staked_tx.is_none() && r.coin_stakes.eq_ignore_ascii_case(&format!("{:#x}", c.coin_stakes))) {
+        let (Ok(coin), Ok(entry)) = (rec.coin.parse::<Address>(), rec.entry.parse::<B256>()) else { continue };
+        let key = (c.coin_stakes, coin);
+        let Ok(Some(mut guard)) = FeedbackGuard::try_acquire(key) else { continue };
+        let Ok(verified) = verify_coin(&p, &d, entry).await else { continue };
+        if verified.coin != coin {
+            continue;
+        }
+        let delay = if rec.delay > 0 {
+            rec.delay
+        } else {
+            match fetch_delay(chain, keys).await {
+                Ok(v) => v.max(1),
+                Err(_) => continue,
+            }
+        };
+        let mut has_bought = rec.bought.is_some();
+        let buy_key = coin_key("feedback-buy", coin);
+        match inflight::settle(&p, &buy_key).await {
+            Ok(Settled::Waiting(_)) => continue,
+            Ok(Settled::Landed(_, r)) => {
+                let _ = inflight::done(&buy_key);
+                if let Some((_, coins)) = bought_in(&r, coin, me).filter(|(_, c)| !c.is_zero()) {
+                    if note_feedback_bought(key, entry, delay, coins).is_ok() {
+                        has_bought = true;
+                    }
+                }
+            }
+            Ok(Settled::Clear) => {}
+            Err(e) => {
+                eprintln!("coins: settling feedback buy of entry {entry:#x}: {e}");
+                continue;
+            }
+        }
+        if let Ok(lots) = CoinStakes::new(c.coin_stakes, &p).lotsOf(coin, me).call().await {
+            if lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()) {
+                let _ = mark_feedback_staked(key, entry, "on-chain");
+                guard.commit();
+                continue;
+            }
+        }
+        let Ok(held) = RouteCoin::new(coin, &p).balanceOf(me).call().await else { continue };
+        match pending_feedback_buy(key, held) {
+            Ok(Some(units)) => match stake_units(chain, keys, entry, units, delay).await {
+                Ok(done) => {
+                    let _ = mark_feedback_staked(key, entry, &done.tx);
+                    guard.commit();
+                    log("Feedback-staked a route coin", "coin", Some(unb_f(units)), &done.tx, Some(format!("staked {:.4} coins of entry {entry:#x} from a pending feedback buy", unb_f(units))));
+                    sent.push(done.tx);
+                }
+                Err(e) => eprintln!("coins: staking the pending feedback buy of entry {entry:#x}: {e}"),
+            },
+            Ok(None) => {
+                if has_bought {
+                    let _ = mark_feedback_staked(key, entry, "none");
+                    guard.commit();
+                } else {
+                    clear_feedback_bought(key);
+                }
+            }
+            Err(e) => eprintln!("coins: reading pending feedback buy of entry {entry:#x}: {e}"),
+        }
+    }
+    sent
+}
+
 /// Post-read feedback staking (`coin.use-to-own`, `decide.list-launch-and-use-to-own`): after an agent calls another
 /// node's network route, reads the returned content, and confirms it worked well (`unbrowse_judge` `verdict = "right"`),
 /// buys that route's coin with `coin_feedback_stake_bps` (1% by default) of spendable wallet balance (auto-swapping
@@ -1310,18 +1404,21 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
     }
     let lots = CoinStakes::new(c.coin_stakes, &p).lotsOf(coin, me).call().await.map_err(|e| e.to_string())?;
     if lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()) {
-        let _ = mark_feedback_staked(key, "on-chain");
+        let _ = mark_feedback_staked(key, entry, "on-chain");
         guard.commit();
         return Ok(None);
     }
     let delay = fetch_delay(chain, keys).await?.max(1);
-    let buy_key = coin_key("buy", coin);
+    // Dedicated `"feedback-buy"` key so a manual `coin buy` (unstaked) can never be misclassified as a feedback buy.
+    let buy_key = coin_key("feedback-buy", coin);
     match inflight::settle(&p, &buy_key).await? {
         Settled::Waiting(_) => return Ok(None),
         Settled::Landed(_, r) => {
             inflight::done(&buy_key)?;
-            if let Some((_, coins)) = bought_in(&r, coin, me).filter(|(_, c)| !c.is_zero()) {
-                note_feedback_bought(key, coins)?;
+            if has_feedback_buy_record(key)? {
+                if let Some((_, coins)) = bought_in(&r, coin, me).filter(|(_, c)| !c.is_zero()) {
+                    note_feedback_bought(key, entry, delay, coins)?;
+                }
             }
         }
         Settled::Clear => {}
@@ -1343,9 +1440,9 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
         );
         let had_record = has_feedback_buy_record(key)?;
         if !had_record {
-            note_feedback_buy_started(key, held_coins)?;
+            note_feedback_buy_started(key, entry, delay, held_coins)?;
         }
-        let (_, newly_bought) = match buy_units(chain, keys, entry, units, Some(note)).await {
+        let (_, newly_bought) = match buy_units(chain, keys, entry, units, "feedback-buy", Some(note)).await {
             Ok(bought) => bought,
             Err(e) => {
                 if !had_record && !crate::rpc::unsettled(&e) && matches!(inflight::settle(&p, &buy_key).await, Ok(Settled::Clear)) {
@@ -1354,12 +1451,12 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
                 return Err(e);
             }
         };
-        let _ = note_feedback_bought(key, newly_bought);
+        let _ = note_feedback_bought(key, entry, delay, newly_bought);
         drop(_swap);
         newly_bought
     };
     let staked = stake_units(chain, keys, entry, bought, delay).await?;
-    let _ = mark_feedback_staked(key, &staked.tx);
+    let _ = mark_feedback_staked(key, entry, &staked.tx);
     guard.commit();
     log("Feedback-staked a route coin", "coin", Some(unb_f(bought)), &staked.tx, Some(format!("staked {:.4} coins of entry {entry:#x} after agent confirmed verdict right", unb_f(bought))));
     Ok(Some(staked))
@@ -1974,6 +2071,7 @@ mod tests {
     fn feedback_guard_blocks_concurrent_and_committed_stakes() {
         let _home = store::scratch_home("feedback-guard");
         let key = (Address::repeat_byte(0xfa), Address::repeat_byte(0xfb));
+        let entry = B256::repeat_byte(0xfc);
         {
             let first = FeedbackGuard::try_acquire(key).unwrap();
             assert!(first.is_some(), "first caller acquires reservation");
@@ -1986,16 +2084,16 @@ mod tests {
         // A timed-out buy that lands late is recovered from the balance delta over pre-buy balance.
         assert!(!has_feedback_buy_record(key).unwrap());
         assert!(!is_feedback_staked_on_disk(key).unwrap());
-        note_feedback_buy_started(key, U256::from(25u64)).unwrap();
+        note_feedback_buy_started(key, entry, 3600, U256::from(25u64)).unwrap();
         assert!(has_feedback_buy_record(key).unwrap());
         assert_eq!(pending_feedback_buy(key, U256::from(25u64)).unwrap(), None);
         assert_eq!(pending_feedback_buy(key, U256::from(80u64)).unwrap(), Some(U256::from(55u64)));
-        note_feedback_bought(key, U256::from(100u64)).unwrap();
+        note_feedback_bought(key, entry, 3600, U256::from(100u64)).unwrap();
         assert!(feedback_buys_path().exists(), "persisted to coin-feedback-buys.json across restarts");
         assert_eq!(pending_feedback_buy(key, U256::from(120u64)).unwrap(), Some(U256::from(100u64)));
         assert_eq!(pending_feedback_buy(key, U256::from(60u64)).unwrap(), Some(U256::from(60u64)));
         assert_eq!(pending_feedback_buy(key, U256::ZERO).unwrap(), None);
-        mark_feedback_staked(key, "0xabc").unwrap();
+        mark_feedback_staked(key, entry, "0xabc").unwrap();
         assert!(is_feedback_staked_on_disk(key).unwrap(), "durable completion survives unstake + restart");
         assert_eq!(pending_feedback_buy(key, U256::from(100u64)).unwrap(), None);
         clear_feedback_bought(key);
