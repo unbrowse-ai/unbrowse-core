@@ -1257,16 +1257,31 @@ pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sy
     if waiting.is_empty() {
         return Ok(vec![]);
     }
-    let Some(at) = crate::reserve::endpoint() else {
-        post_pending(chain, keys, &mut book).await?;
-        store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
-        return Ok(book.listings.iter().filter(|k| waiting.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect());
+    let proven = match crate::reserve::endpoint() {
+        None => {
+            post_pending(chain, keys, &mut book).await?;
+            store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
+            book.listings.iter().filter(|k| waiting.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect::<Vec<_>>()
+        }
+        Some(at) => {
+            // A leaf the poster lost (a restart before it posted) is sent again: the poster takes each once.
+            crate::reserve::send(chain, keys, &at, &waiting).await?;
+            let placed = adopt(chain, &mut book, &crate::reserve::fetch_roots(&at, 0).await?).await;
+            let adopted: Vec<Proven> = book.listings.iter().filter(|k| placed.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect();
+            if let Err(e) = chain::show_listings(chain, keys, &adopted).await {
+                eprintln!("listings: showing adopted listings: {e}");
+            }
+            store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
+            adopted
+        }
     };
-    // A leaf the poster lost (a restart before it posted) is sent again: the poster takes each once.
-    crate::reserve::send(chain, keys, &at, &waiting).await?;
-    let placed = adopt(chain, &mut book, &crate::reserve::fetch_roots(&at, 0).await?).await;
-    store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
-    Ok(book.listings.iter().filter(|k| placed.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect())
+    drop(_held);
+    if !proven.is_empty() {
+        if let Err(e) = chain::coins::launch_listed(chain, keys).await {
+            eprintln!("coins: {e}");
+        }
+    }
+    Ok(proven)
 }
 
 #[cfg(test)]

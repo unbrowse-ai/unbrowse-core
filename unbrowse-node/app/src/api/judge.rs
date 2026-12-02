@@ -210,3 +210,49 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
         "next": next,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn do_judge_and_stake_gates_feedback_on_read_network_route_and_verdict_right() {
+        let _home = store::scratch_home("judge-feedback-gate");
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let (a, _) = crate::agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: crate::chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: crate::api::Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        let mut route: store::Route = serde_json::from_value(json!({
+            "id": "net-route", "site": "shop.example", "what": "search items", "method": "GET", "path": "/api/items", "root": "https://shop.example/?q=lamps",
+            "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "fetched": { "entry_id": format!("{:#x}", alloy::primitives::B256::repeat_byte(0x42)), "route_id": "net-route", "agent_id": "1", "content_id": "cid-1", "listed_as": "search items", "fetched_at": 1 },
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items?q={q}", "needs_browser": false,
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
+        }))
+        .unwrap();
+        // Before any passing read (stats.passed == 0): verdict right keeps judgement without staking.
+        store::save_route(&route).unwrap();
+        let out = do_judge_and_stake(&node, &a, &json!({ "route_id": "net-route", "verdict": "right", "url": "https://shop.example/?q=lamps" })).await.unwrap();
+        assert!(out["next"].as_str().unwrap().starts_with("Kept:"));
+
+        // After a passing read (stats.passed > 0): verdict right enters feedback_stake path and never fails the judge reply.
+        route.stats.passed_at(store::now());
+        store::save_route(&route).unwrap();
+        let out = do_judge_and_stake(&node, &a, &json!({ "route_id": "net-route", "verdict": "right", "url": "https://shop.example/?q=lamps" })).await.unwrap();
+        assert!(out["judged"].is_object());
+
+        // Verdict wrong skips feedback_stake even after passing reads.
+        let out = do_judge_and_stake(&node, &a, &json!({ "route_id": "net-route", "verdict": "wrong", "url": "https://shop.example/?q=lamps", "why": "stale data" })).await.unwrap();
+        assert_eq!(out["judged"]["wrong_pages"].as_array().unwrap().len(), 1);
+    }
+}

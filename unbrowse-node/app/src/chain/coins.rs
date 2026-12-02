@@ -1038,8 +1038,13 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
         return Ok(sent);
     }
     let delay = fetch_delay(chain, keys).await?.max(1);
+    let settlement = LeanSettlement::new(d.settlement, &p);
     for (entry, contributor, _) in super::discovery::credited(&p, &d, d.block, None).await? {
         if contributor != me || rc.coinOf(entry).call().await.map_err(|e| e.to_string())? != Address::ZERO {
+            continue;
+        }
+        let on_chain = settlement.entry(entry).call().await.map_err(|e| e.to_string())?;
+        if on_chain.contributor != me || !on_chain.live {
             continue;
         }
         if first_buys().iter().any(|b| b.entry == format!("{entry:#x}") && b.launch_tx.is_none()) {
@@ -1126,6 +1131,46 @@ async fn stake_first_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec<St
 
 static FEEDBACK_STAKED: LazyLock<std::sync::Mutex<BTreeSet<(Address, Address)>>> = LazyLock::new(Default::default);
 
+#[cfg(test)]
+pub(crate) fn clear_feedback_staked() {
+    if let Ok(mut s) = FEEDBACK_STAKED.lock() {
+        s.clear();
+    }
+}
+
+/// Reserves `(coin_stakes, coin)` in `FEEDBACK_STAKED` across the entire async check-swap-buy-stake flow so concurrent
+/// `verdict: "right"` calls for the same route coin cannot stake twice. Releases the reservation on drop unless
+/// `commit()` is called (when stake already exists on chain or after staking lands).
+struct FeedbackGuard {
+    key: (Address, Address),
+    keep: bool,
+}
+
+impl FeedbackGuard {
+    fn try_acquire(key: (Address, Address)) -> Result<Option<Self>, String> {
+        let mut s = FEEDBACK_STAKED.lock().map_err(|_| "feedback stake guard lock poisoned".to_string())?;
+        if s.insert(key) {
+            Ok(Some(Self { key, keep: false }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn commit(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for FeedbackGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            if let Ok(mut s) = FEEDBACK_STAKED.lock() {
+                s.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Post-read feedback staking (`coin.use-to-own`, `decide.list-launch-and-use-to-own`): after an agent calls another
 /// node's network route, reads the returned content, and confirms it worked well (`unbrowse_judge` `verdict = "right"`),
 /// buys that route's coin with `coin_feedback_stake_bps` (1% by default) of spendable wallet balance (auto-swapping
@@ -1144,15 +1189,12 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
     if coin == Address::ZERO {
         return Ok(None);
     }
-    let guard_key = (c.coin_stakes, coin);
-    if FEEDBACK_STAKED.lock().is_ok_and(|s| s.contains(&guard_key)) {
+    let Some(mut guard) = FeedbackGuard::try_acquire((c.coin_stakes, coin))? else {
         return Ok(None);
-    }
+    };
     let lots = CoinStakes::new(c.coin_stakes, &p).lotsOf(coin, me).call().await.map_err(|e| e.to_string())?;
     if lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()) {
-        if let Ok(mut s) = FEEDBACK_STAKED.lock() {
-            s.insert(guard_key);
-        }
+        guard.commit();
         return Ok(None);
     }
     let units = prepare_auto_stake_unb(chain, keys, bps, &format!("feedback-{entry:#x}")).await?;
@@ -1167,9 +1209,7 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
     );
     let (_, bought) = buy_units(chain, keys, entry, units, Some(note)).await?;
     let staked = stake_units(chain, keys, entry, bought, delay).await?;
-    if let Ok(mut s) = FEEDBACK_STAKED.lock() {
-        s.insert(guard_key);
-    }
+    guard.commit();
     log("Feedback-staked a route coin", "coin", Some(unb_f(bought)), &staked.tx, Some(format!("staked {:.4} coins of entry {entry:#x} after agent confirmed verdict right", unb_f(bought))));
     Ok(Some(staked))
 }
@@ -1775,6 +1815,24 @@ mod tests {
             plan_auto_stake(AutoStakeInputs { held_unb: unb_units(100.0), wallet_usdc: U256::from(100_000_000u64), gas_reserve_usdc: U256::ZERO, unb_per_usdc: U256::ZERO, one_usdc, min_swap_usdc, bps: 100 }),
             AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: unb_units(1.0) }
         );
+    }
+
+    /// Concurrent feedback stakes for the same coin cannot overlap; dropping an uncommitted guard frees it for retry,
+    /// while committing keeps it blocked once per route.
+    #[test]
+    fn feedback_guard_blocks_concurrent_and_committed_stakes() {
+        let key = (Address::repeat_byte(0xfa), Address::repeat_byte(0xfb));
+        {
+            let first = FeedbackGuard::try_acquire(key).unwrap();
+            assert!(first.is_some(), "first caller acquires reservation");
+            assert!(FeedbackGuard::try_acquire(key).unwrap().is_none(), "concurrent caller is blocked while in flight");
+            // Dropped without commit -> released for retry.
+        }
+        let mut retry = FeedbackGuard::try_acquire(key).unwrap().expect("released after uncommitted drop");
+        retry.commit();
+        drop(retry);
+        assert!(FeedbackGuard::try_acquire(key).unwrap().is_none(), "committed key stays blocked");
+        FEEDBACK_STAKED.lock().unwrap().remove(&key);
     }
 
     /// The numbers a deployment is held to are `params.toml`'s, and the client's default exit delay is the contract's.
