@@ -58,20 +58,21 @@ pub(super) async fn do_wire(node: &Arc<Node>, a: &Agent, args: &Value) -> Result
     }))
 }
 
-static AGENT_READ_NETWORK: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<(String, String)>>> = std::sync::LazyLock::new(Default::default);
+static AGENT_READ_NETWORK: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<(u32, String)>>> = std::sync::LazyLock::new(Default::default);
 
-/// Records that `agent` successfully called and received content from network route `route`, authorizing only that
-/// agent's subsequent `unbrowse_judge(verdict: "right")` to trigger post-read feedback staking (`coin.use-to-own`).
-pub(super) fn note_agent_call(agent: &str, route: &store::Route, ok: bool) {
+/// Records that the agent identified by `agent_index` successfully called and received content from network route
+/// `route`, authorizing only that agent's subsequent `unbrowse_judge(verdict: "right")` to trigger post-read feedback
+/// staking (`coin.use-to-own`).
+pub(super) fn note_agent_call(agent_index: u32, route: &store::Route, ok: bool) {
     if ok && route.fetched.is_some() {
         if let Ok(mut s) = AGENT_READ_NETWORK.lock() {
-            s.insert((agent.to_string(), route.id.clone()));
+            s.insert((agent_index, route.id.clone()));
         }
     }
 }
 
-fn agent_read_route(agent: &str, route_id: &str) -> bool {
-    AGENT_READ_NETWORK.lock().is_ok_and(|s| s.contains(&(agent.to_string(), route_id.to_string())))
+fn agent_read_route(agent_index: u32, route_id: &str) -> bool {
+    AGENT_READ_NETWORK.lock().is_ok_and(|s| s.contains(&(agent_index, route_id.to_string())))
 }
 
 /// Runs `do_judge` and, when the agent that successfully read a network route's returned content
@@ -81,7 +82,7 @@ pub(super) async fn do_judge_and_stake(node: &Arc<Node>, a: &Agent, args: &Value
     let mut out = do_judge(a, args)?;
     let wrong = text_arg(args, "verdict") == "wrong";
     let id = text_arg(args, "route_id");
-    if !wrong && agent_read_route(&a.name, &id) {
+    if !wrong && agent_read_route(a.index, &id) {
         if let Some(route) = store::load_route(&id) {
             if route.stats.passed > 0 {
                 if let Some(entry) = route.fetched.as_ref().and_then(|f| f.entry_id.parse::<alloy::primitives::B256>().ok()) {
@@ -262,18 +263,22 @@ mod tests {
         let out = do_judge_and_stake(&node, &a, &json!({ "route_id": "net-route", "verdict": "right", "url": "https://shop.example/?q=lamps" })).await.unwrap();
         assert!(out["next"].as_str().unwrap().starts_with("Kept:"));
 
-        // Another agent that did NOT call this route cannot authorize feedback staking even after stats.passed > 0.
+        // Another agent — even one with the same display name — that did NOT call this route cannot authorize feedback
+        // staking even after stats.passed > 0.
         route.stats.passed_at(store::now());
         store::save_route(&route).unwrap();
         let mut other = a.clone();
-        other.name = "other-agent".into();
-        assert!(!agent_read_route(&other.name, "net-route"));
+        other.index = a.index + 1;
+        assert_eq!(other.name, a.name);
+        assert!(!agent_read_route(other.index, "net-route"));
         let out = do_judge_and_stake(&node, &other, &json!({ "route_id": "net-route", "verdict": "right", "url": "https://shop.example/?q=lamps" })).await.unwrap();
         assert!(out["next"].as_str().unwrap().starts_with("Kept:"));
 
-        // After the judging agent itself read the network route: verdict right enters feedback_stake and never fails judge.
-        note_agent_call(&a.name, &route, true);
-        assert!(agent_read_route(&a.name, "net-route"));
+        // After the judging agent itself read the network route: verdict right enters feedback_stake and never fails judge,
+        // while the same-name sibling agent remains unauthorized.
+        note_agent_call(a.index, &route, true);
+        assert!(agent_read_route(a.index, "net-route"));
+        assert!(!agent_read_route(other.index, "net-route"));
         let out = do_judge_and_stake(&node, &a, &json!({ "route_id": "net-route", "verdict": "right", "url": "https://shop.example/?q=lamps" })).await.unwrap();
         assert!(out["judged"].is_object());
 

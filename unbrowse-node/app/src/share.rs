@@ -1091,15 +1091,9 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
     Err(NoBody { why: why.join("; "), dark: true, refused: false })
 }
 
-/// Keeps a fetched body whose use has a passed line: the body and its route on disk, reused with no new payment while
-/// it works (R3.12), and seeded (R7.18). It is pinned, having just been used, and the store lets go of what no longer
-/// fits beside it (`trim`).
-pub async fn keep(node: &Node, route: &store::Route, body: &[u8]) -> Result<(), String> {
-    let Some(f) = &route.fetched else { return Ok(()) };
-    recipe::save_body(body)?;
-    // `run.rs` queues the stats update before `share::keep` saves a fresh network route, so a first call can miss
-    // `store::update_route`; record the passing run on the saved copy so an immediate `unbrowse_judge(verdict: "right")`
-    // sees `stats.passed > 0` (`coin.use-to-own`).
+/// Records the first passing run on a freshly kept network route copy so an immediate `unbrowse_judge(verdict: "right")`
+/// sees `stats.passed > 0` (`coin.use-to-own`) even when `run.rs` queued its stats update before `share::keep` saved it.
+fn route_with_passed_run(route: &store::Route) -> store::Route {
     let mut kept = route.clone();
     if kept.stats.passed == 0 {
         let now = store::now();
@@ -1107,7 +1101,16 @@ pub async fn keep(node: &Node, route: &store::Route, body: &[u8]) -> Result<(), 
         kept.stats.passed_at(now);
         kept.stats.last_at = Some(now);
     }
-    store::save_route(&kept)?;
+    kept
+}
+
+/// Keeps a fetched body whose use has a passed line: the body and its route on disk, reused with no new payment while
+/// it works (R3.12), and seeded (R7.18). It is pinned, having just been used, and the store lets go of what no longer
+/// fits beside it (`trim`).
+pub async fn keep(node: &Node, route: &store::Route, body: &[u8]) -> Result<(), String> {
+    let Some(f) = &route.fetched else { return Ok(()) };
+    recipe::save_body(body)?;
+    store::save_route(&route_with_passed_run(route))?;
     provide(node, &f.content_id, false).await;
     trim(node).await;
     // A route kept is found here too while its contributor is offline (spec §103), when the owner chose to serve kept
@@ -3131,5 +3134,22 @@ mod tests {
         drop(b);
         drop(a);
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn route_with_passed_run_records_first_passing_call() {
+        let mut r = search_route(1);
+        assert_eq!(r.stats.passed, 0);
+        let kept = route_with_passed_run(&r);
+        assert_eq!(kept.stats.passed, 1);
+        assert!(kept.stats.calls >= 1);
+        assert!(kept.stats.last_at.is_some());
+
+        // An already-passed route keeps its existing counts untouched.
+        r.stats.calls = 5;
+        r.stats.passed = 3;
+        r.stats.last_at = Some(123);
+        let unchanged = route_with_passed_run(&r);
+        assert_eq!((unchanged.stats.calls, unchanged.stats.passed, unchanged.stats.last_at), (5, 3, Some(123)));
     }
 }
