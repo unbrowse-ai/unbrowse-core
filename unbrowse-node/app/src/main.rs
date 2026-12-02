@@ -1706,9 +1706,9 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
 /// nodes' agents sent for calls this node served, and those it holds as a watchtower: now, when the owner asks, or once
 /// they are worth their gas, as the claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due
-/// (`chain::burn_batch`); and for the owner's own payers, the coin buys a fetch parked (`coins::complete_own_buys`),
-/// route shares Settlement held (`coins::send_own_held`) and a sample of a held coin's price when one is due
-/// (`coins::poke_due`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
+/// (`chain::burn_batch`); and for the owner's own payers, the coin buys a fetch parked (`coins::complete_own_buys`,
+/// sampling a coin's price only when that coin's price record holds a parked buy back) and route shares Settlement held
+/// (`coins::send_own_held`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
 /// reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
@@ -1737,16 +1737,13 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     if let Err(e) = chain::burn_batch(&node.chain, node.key()?, when).await {
         failed.get_or_insert(e);
     }
-    // A fetch's buy that couldn't run in its claim is parked for (coin, payer): the owner's own are completed here, as
-    // the route shares Settlement held when the fetch's call failed are sent on, and the coins they buy are sampled for
-    // the fetch's drift bound (`chain::coins`). None of these is a claim, so none is counted; a failure is said.
+    // A fetch's buy that couldn't run in its claim is parked for (coin, payer): the owner's own are completed here, and
+    // route shares Settlement held when the fetch's call failed are sent on (`chain::coins`). None of these is a claim,
+    // so none is counted; a failure is said.
     if let Err(e) = chain::coins::send_own_held(&node.chain, node.key()?).await {
         failed.get_or_insert(e);
     }
     if let Err(e) = chain::coins::complete_own_buys(&node.chain, node.key()?).await {
-        failed.get_or_insert(e);
-    }
-    if let Err(e) = chain::coins::poke_due(&node.chain, node.key()?).await {
         failed.get_or_insert(e);
     }
     if n > 0 {
