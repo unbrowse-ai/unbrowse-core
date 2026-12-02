@@ -3076,6 +3076,14 @@ async fn usdc_only_list_launch_and_feedback_stake_on_a_local_chain() {
     coins::clear_feedback_staked();
     coins::note_feedback_bought_for_test(d.coins.coin_stakes, coin, c2_addr, entry, 3600, c2_held);
     assert!(coins::launch_listed(&chain, &caller2).await.unwrap().is_empty(), "already-staked coin is marked done on-chain and not staked a second time");
+    // 4. A wallet whose feedback buy already landed (`bought: Some`) but holds 0 coins never buys a second time.
+    let caller3 = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&caller3).unwrap();
+    let c3_addr = owner_address(&caller3).unwrap();
+    coins::clear_feedback_staked();
+    coins::note_feedback_bought_for_test(d.coins.coin_stakes, coin, c3_addr, entry, 3600, unb_units(5.0));
+    assert!(coins::feedback_stake(&chain, &caller3, entry, None).await.unwrap().is_none(), "already-bought coin with 0 held never re-buys");
+    assert!(coins::launch_listed(&chain, &caller3).await.unwrap().is_empty(), "background pass marks empty already-bought record done");
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }

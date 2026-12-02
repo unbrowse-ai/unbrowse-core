@@ -311,6 +311,12 @@ where
         spend.release();
         return Err(not_sent(what, e));
     }
+    // Record any replacement of a pending `Listings.show` at `(payer, nonce)` BEFORE broadcast so a crash after
+    // sending the replacement never strands the pending show on restart.
+    if let Err(e) = crate::chain::note_pending_show_nonce(payer, nonce, ours) {
+        spend.release();
+        return Err(not_sent(what, e));
+    }
     if let Err(e) = call.provider.send_raw_transaction(&raw).await {
         let e = e.to_string();
         // Turned away, by the RPC's word: the signed bytes have left the node all the same, and an RPC that says it
@@ -324,7 +330,6 @@ where
     }
     // A note that can't be kept only leaves a kept write waiting longer: the write is out either way.
     let _ = crate::inflight::note_nonce(payer, nonce, ours);
-    let _ = crate::chain::note_pending_show_nonce(payer, nonce, ours);
     let mined = receipt_of(&call.provider, ours, RECEIPT_TIMEOUT).await.map_err(|e| unsettled_error(what, e))?;
     let receipt = finalized(&call.provider, mined).await.map_err(|e| unsettled_error(what, e))?;
     let proven = settle_proven(&call.provider, spend, ours, &receipt, Some(crate::proof::signed_fee(&signed))).await.map_err(|e| unsettled_error(what, e))?;

@@ -383,11 +383,14 @@ where
     let raw: Bytes = signed.encoded_2718().into();
     let nonce = alloy::consensus::Transaction::nonce(&signed);
     let kept = Sending { key: key.into(), what: what.into(), signer: me, nonce, tx, raw: raw.clone(), at: store::now(), amount, book, others: Vec::new(), told: false, watch: Some(Watch { to: watch.0, data: watch.1, before }) };
+    if let Err(e) = crate::chain::note_pending_show_nonce(me, nonce, tx) {
+        spend.release();
+        return Err(format!("{what}: {e}"));
+    }
     if let Err(e) = keep(kept) {
         spend.release();
         return Err(format!("{what}: {e}"));
     }
-    let _ = crate::chain::note_pending_show_nonce(me, nonce, tx);
     if let Err(e) = p.send_raw_transaction(&raw).await {
         // Turned away, by the RPC's word: kept all the same, since the bytes may be out; `settle` sends them again.
         return Err(rpc::unsettled_error(what, e));

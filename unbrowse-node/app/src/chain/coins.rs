@@ -984,7 +984,6 @@ async fn swap_usdc_for_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), usdc_in:
 /// swaps only the missing USDC -> UNB when needed, and returns `(unb_units_to_spend, usdc_value_spent, cap_reservation)`.
 /// Callers hold `SWAP_LOCK` across planning, swapping, and spending the UNB (`launch_units` / `buy_units`) so
 /// concurrent auto-stakes on different coins cannot double-count the same USDC, UNB, or agent daily cap.
-#[allow(clippy::too_many_arguments)]
 async fn prepare_auto_stake_unb(
     chain: &Chain,
     keys: &(dyn KeyStore + Sync),
@@ -1012,7 +1011,7 @@ async fn prepare_auto_stake_unb(
         min_swap_usdc: d.usdc_units(MIN_AUTO_SWAP_USDC),
         bps,
     };
-    let (plan, cap_hold) = match agent_cap {
+    let (plan, mut cap_hold) = match agent_cap {
         Some((idx, epoch, on_chain_spent, cap)) => {
             let remaining = super::claims::remaining_cap_for_agent(idx, epoch, on_chain_spent, cap)?;
             if !(remaining > 0.0) {
@@ -1038,20 +1037,17 @@ async fn prepare_auto_stake_unb(
     let mut swapped_usdc = 0.0;
     if !plan.swap_usdc.is_zero() {
         let swap_usdc_f = d.usdc_f(plan.swap_usdc);
-        // Persist the swap's USDC spend BEFORE broadcast so a timed-out swap that can still land stays counted
-        // against the agent's daily cap even after `cap_hold` drops or across restarts.
-        if let (Some((fb_key, fb_entry, fb_delay)), Some((idx, epoch, _, _))) = (feedback_ctx, agent_cap) {
-            note_feedback_buy_started(fb_key, fb_entry, fb_delay, Some(FeedbackAgentSpend { agent: idx, epoch, spent_usdc: prior_same + swap_usdc_f }))?;
+        // Atomically shift the swap's USDC spend from `cap_hold` (in-memory) to `COIN_FEEDBACK_BUYS` (on-disk)
+        // BEFORE broadcast so a timed-out swap stays counted without double-counting against concurrent fetches.
+        if let (Some((fb_key, fb_entry, fb_delay)), Some((idx, epoch, _, _)), Some(hold)) = (feedback_ctx, agent_cap, cap_hold.as_mut()) {
+            let rec = FeedbackAgentSpend { agent: idx, epoch, spent_usdc: prior_same + swap_usdc_f };
+            hold.commit_to_disk(swap_usdc_f, || note_feedback_buy_started(fb_key, fb_entry, fb_delay, Some(rec)))?;
         }
         if let Err(e) = swap_usdc_for_unb(chain, keys, plan.swap_usdc, tag, swap).await {
             if let (Some((fb_key, fb_entry, fb_delay)), Some((idx, epoch, _, _))) = (feedback_ctx, agent_cap) {
                 let swap_key = format!("swap-{tag}");
                 if !crate::rpc::unsettled(&e) && matches!(inflight::settle(&p, &swap_key).await, Ok(Settled::Clear)) {
-                    if prior_same == 0.0 {
-                        clear_feedback_bought(fb_key);
-                    } else {
-                        let _ = note_feedback_buy_started(fb_key, fb_entry, fb_delay, Some(FeedbackAgentSpend { agent: idx, epoch, spent_usdc: prior_same }));
-                    }
+                    let _ = restore_feedback_attempt(fb_key, fb_entry, fb_delay, Some((idx, epoch)), prior_same);
                 }
             }
             return Err(e);
@@ -1274,15 +1270,36 @@ pub struct FeedbackBuyRecord {
     pub epoch: u64,
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub spent_usdc: f64,
+    /// Per-`(agent, epoch)` USDC charges preserved across retries so a second agent's attempt on the same route coin
+    /// never erases an earlier agent's landed swap charge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub charges: Vec<FeedbackCharge>,
+}
+
+/// One agent's persisted USDC charge on a route coin in an epoch (`FeedbackBuyRecord::charges`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FeedbackCharge {
+    pub agent: u32,
+    pub epoch: u64,
+    pub spent_usdc: f64,
 }
 
 type FeedbackKey = (Address, Address, Address);
 
-#[derive(Clone, Copy, Debug)]
-struct FeedbackAgentSpend {
-    agent: u32,
-    epoch: u64,
-    spent_usdc: f64,
+type FeedbackAgentSpend = FeedbackCharge;
+
+fn record_charges(r: &FeedbackBuyRecord) -> Vec<FeedbackCharge> {
+    if !r.charges.is_empty() {
+        return r.charges.clone();
+    }
+    match r.agent {
+        Some(agent) if r.spent_usdc.is_finite() && r.spent_usdc > 0.0 => vec![FeedbackCharge { agent, epoch: r.epoch, spent_usdc: r.spent_usdc }],
+        _ => Vec::new(),
+    }
+}
+
+fn record_has_any_spend(r: &FeedbackBuyRecord) -> bool {
+    record_charges(r).iter().any(|c| c.spent_usdc.is_finite() && c.spent_usdc > 0.0)
 }
 
 static FEEDBACK_STAKED: LazyLock<std::sync::Mutex<BTreeSet<FeedbackKey>>> = LazyLock::new(Default::default);
@@ -1311,9 +1328,10 @@ fn feedback_key_matches(r: &FeedbackBuyRecord, key: FeedbackKey) -> bool {
 pub fn feedback_spent_by_agent(agent_index: u32, epoch: u64) -> Result<f64, String> {
     let _g = FEEDBACK_BUY_LOCK.lock().map_err(|_| "feedback buy lock poisoned".to_string())?;
     Ok(load_feedback_buys()?
-        .into_iter()
-        .filter(|r| r.agent == Some(agent_index) && r.epoch == epoch && r.spent_usdc.is_finite() && r.spent_usdc > 0.0)
-        .map(|r| r.spent_usdc)
+        .iter()
+        .flat_map(record_charges)
+        .filter(|c| c.agent == agent_index && c.epoch == epoch && c.spent_usdc.is_finite() && c.spent_usdc > 0.0)
+        .map(|c| c.spent_usdc)
         .sum())
 }
 
@@ -1339,9 +1357,11 @@ fn pending_feedback_buy(key: FeedbackKey, held: U256) -> Result<Option<U256>, St
 fn feedback_record_spend(key: FeedbackKey, agent: u32, epoch: u64) -> Result<f64, String> {
     let _g = FEEDBACK_BUY_LOCK.lock().map_err(|_| "feedback buy lock poisoned".to_string())?;
     Ok(load_feedback_buys()?
-        .into_iter()
-        .find(|r| feedback_key_matches(r, key) && r.agent == Some(agent) && r.epoch == epoch)
-        .map_or(0.0, |r| r.spent_usdc))
+        .iter()
+        .filter(|r| feedback_key_matches(r, key))
+        .flat_map(record_charges)
+        .find(|c| c.agent == agent && c.epoch == epoch)
+        .map_or(0.0, |c| c.spent_usdc))
 }
 
 fn upsert_feedback_buy(key: FeedbackKey, entry: B256, delay: u64, bought: Option<U256>, staked_tx: Option<String>, spend: Option<FeedbackAgentSpend>) -> Result<(), String> {
@@ -1349,9 +1369,16 @@ fn upsert_feedback_buy(key: FeedbackKey, entry: B256, delay: u64, bought: Option
     let mut all = load_feedback_buys()?;
     let prev = all.iter().find(|r| feedback_key_matches(r, key)).cloned();
     all.retain(|r| !feedback_key_matches(r, key));
-    let (agent, epoch, spent_usdc) = match spend {
-        Some(s) => (Some(s.agent), s.epoch, s.spent_usdc),
-        None => prev.map(|p| (p.agent, p.epoch, p.spent_usdc)).unwrap_or((None, 0, 0.0)),
+    let mut charges = prev.as_ref().map(record_charges).unwrap_or_default();
+    if let Some(s) = spend {
+        charges.retain(|c| !(c.agent == s.agent && c.epoch == s.epoch));
+        if s.spent_usdc.is_finite() && s.spent_usdc > 0.0 {
+            charges.push(s);
+        }
+    }
+    let (agent, epoch, spent_usdc) = match charges.last().copied() {
+        Some(c) => (Some(c.agent), c.epoch, c.spent_usdc),
+        None => (None, 0, 0.0),
     };
     all.push(FeedbackBuyRecord {
         coin_stakes: format!("{:#x}", key.0),
@@ -1365,7 +1392,42 @@ fn upsert_feedback_buy(key: FeedbackKey, entry: B256, delay: u64, bought: Option
         agent,
         epoch,
         spent_usdc,
+        charges,
     });
+    save_feedback_buys(&all)
+}
+
+/// Reverts an unsent pre-broadcast attempt for `(agent, epoch)` back to `restore_usdc` without erasing any other
+/// agent's recorded swap charge on the same route coin; deletes the record only when no charges remain.
+fn restore_feedback_attempt(key: FeedbackKey, entry: B256, delay: u64, who: Option<(u32, u64)>, restore_usdc: f64) -> Result<(), String> {
+    let _g = FEEDBACK_BUY_LOCK.lock().map_err(|_| "feedback buy lock poisoned".to_string())?;
+    let mut all = load_feedback_buys()?;
+    let prev = all.iter().find(|r| feedback_key_matches(r, key)).cloned();
+    all.retain(|r| !feedback_key_matches(r, key));
+    let mut charges = prev.as_ref().map(record_charges).unwrap_or_default();
+    if let Some((agent, epoch)) = who {
+        charges.retain(|c| !(c.agent == agent && c.epoch == epoch));
+        if restore_usdc.is_finite() && restore_usdc > 0.0 {
+            charges.push(FeedbackCharge { agent, epoch, spent_usdc: restore_usdc });
+        }
+    }
+    if !charges.is_empty() {
+        let last = charges[charges.len() - 1];
+        all.push(FeedbackBuyRecord {
+            coin_stakes: format!("{:#x}", key.0),
+            coin: format!("{:#x}", key.1),
+            wallet: format!("{:#x}", key.2),
+            entry: format!("{entry:#x}"),
+            delay,
+            before: "0".into(),
+            bought: None,
+            staked_tx: None,
+            agent: Some(last.agent),
+            epoch: last.epoch,
+            spent_usdc: last.spent_usdc,
+            charges,
+        });
+    }
     save_feedback_buys(&all)
 }
 
@@ -1537,7 +1599,7 @@ async fn stake_feedback_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec
                 let _ = mark_feedback_staked(key, entry, "none");
                 guard.commit();
             }
-            Ok(None) if rec.spent_usdc == 0.0 => {
+            Ok(None) if !record_has_any_spend(&rec) => {
                 if matches!(inflight::settle(&p, &format!("swap-feedback-{entry:#x}")).await, Ok(Settled::Clear)) {
                     clear_feedback_bought(key);
                 }
@@ -1611,7 +1673,7 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
             }
             None => None,
         };
-        let (units, spent_usdc, committed_swap_usdc, cap_hold) = prepare_auto_stake_unb(chain, keys, bps, cap_args, Some((key, entry, delay)), &format!("feedback-{entry:#x}"), &_swap).await?;
+        let (units, spent_usdc, committed_swap_usdc, mut cap_hold) = prepare_auto_stake_unb(chain, keys, bps, cap_args, Some((key, entry, delay)), &format!("feedback-{entry:#x}"), &_swap).await?;
         if units.is_zero() {
             return Ok(None);
         }
@@ -1622,20 +1684,20 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
             f64::from(bps) / 100.0,
             unb_f(units)
         );
-        // Always record (overwriting any stale pre-send start record from an earlier epoch) with this attempt's
-        // `(agent, epoch, total_usdc)` BEFORE dropping `cap_hold`, so `feedback_spent_by_agent` enforces today's cap
-        // with no gap.
-        note_feedback_buy_started(key, entry, delay, spend_rec)?;
+        // Atomically transfer the remaining cap reservation from `cap_hold` to `COIN_FEEDBACK_BUYS` under `LEDGER`
+        // so concurrent paid fetches never see a double-count or a zero-count gap.
+        let delta = (total_usdc - committed_swap_usdc).max(0.0);
+        match cap_hold.as_mut() {
+            Some(hold) => hold.commit_to_disk(delta, || note_feedback_buy_started(key, entry, delay, spend_rec))?,
+            None => note_feedback_buy_started(key, entry, delay, spend_rec)?,
+        }
         drop(cap_hold);
         let (_, newly_bought) = match buy_units(chain, keys, entry, units, "feedback-buy", false, Some(note)).await {
             Ok(bought) => bought,
             Err(e) => {
                 if !crate::rpc::unsettled(&e) && matches!(inflight::settle(&p, &buy_key).await, Ok(Settled::Clear)) {
-                    if committed_swap_usdc == 0.0 {
-                        clear_feedback_bought(key);
-                    } else if let Some((agent, epoch, _, _)) = cap_args {
-                        let _ = note_feedback_buy_started(key, entry, delay, Some(FeedbackAgentSpend { agent, epoch, spent_usdc: committed_swap_usdc }));
-                    }
+                    let who = cap_args.map(|(agent, epoch, _, _)| (agent, epoch));
+                    let _ = restore_feedback_attempt(key, entry, delay, who, committed_swap_usdc);
                 }
                 return Err(e);
             }
@@ -2254,6 +2316,10 @@ mod tests {
             plan_auto_stake(AutoStakeInputs { held_unb: unb_units(100.0), wallet_usdc: U256::from(100_000_000u64), gas_reserve_usdc: U256::ZERO, unb_per_usdc: U256::ZERO, one_usdc, min_swap_usdc, bps: 100 }),
             AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: unb_units(1.0) }
         );
+        assert_eq!(
+            plan_auto_stake(AutoStakeInputs { held_unb: unb_units(1.0), wallet_usdc: U256::from(100_000_000u64), gas_reserve_usdc: U256::ZERO, unb_per_usdc, one_usdc: U256::ZERO, min_swap_usdc, bps: 100 }),
+            AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: unb_units(0.01) }
+        );
         // 8. Agent daily cap bounds both swap and UNB spend; zero cap or missing pool quote fails closed.
         let big_usdc = AutoStakeInputs { held_unb: U256::ZERO, wallet_usdc: U256::from(500_000_000u64), gas_reserve_usdc: U256::ZERO, unb_per_usdc, one_usdc, min_swap_usdc, bps: 100 };
         assert_eq!(cap_auto_stake(big_usdc, U256::ZERO), AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: U256::ZERO });
@@ -2311,10 +2377,17 @@ mod tests {
         let yesterday = Some(FeedbackAgentSpend { agent: 1, epoch: 41, spent_usdc: 0.60 });
         note_feedback_buy_started(key, entry, 3600, yesterday).unwrap();
         assert_eq!(feedback_spent_by_agent(1, 42).unwrap(), 0.0);
-        // Retry in today's epoch overwrites a stale pre-send start record before dropping the daily-cap hold.
+        // Retry in today's epoch records today's spend without erasing a second agent's charge on the same coin.
         note_feedback_buy_started(key, entry, 3600, spend).unwrap();
         assert_eq!(feedback_record_spend(key, 1, 42).unwrap(), 0.75);
-        assert_eq!(feedback_record_spend(key, 1, 41).unwrap(), 0.0);
+        assert_eq!(feedback_record_spend(key, 1, 41).unwrap(), 0.60);
+        // A second agent retrying on the same route preserves agent 1's swap charge even if agent 2's buy fails cleanly.
+        note_feedback_buy_started(key, entry, 3600, Some(FeedbackAgentSpend { agent: 2, epoch: 42, spent_usdc: 0.40 })).unwrap();
+        assert_eq!(feedback_spent_by_agent(1, 42).unwrap(), 0.75, "agent 2 retry never erases agent 1 charge");
+        assert_eq!(feedback_spent_by_agent(2, 42).unwrap(), 0.40);
+        restore_feedback_attempt(key, entry, 3600, Some((2, 42)), 0.0).unwrap();
+        assert_eq!(feedback_spent_by_agent(2, 42).unwrap(), 0.0, "agent 2 unsent attempt cleared");
+        assert_eq!(feedback_spent_by_agent(1, 42).unwrap(), 0.75, "agent 1 charge survives agent 2 cleanup");
         assert!(has_feedback_buy_record(key).unwrap());
         assert!(!has_bought_feedback_record(key).unwrap());
         assert!(!has_feedback_buy_record(other_wallet_key).unwrap(), "feedback records are scoped to the buying wallet");
@@ -2350,8 +2423,18 @@ mod tests {
             let _fetch = super::claims::reserve(1, 42, 0.20, 0.0, 1.0, 10.0).expect("fetch within remaining cap");
             assert!((super::claims::remaining_cap_for_agent(1, 42, 0.0, 1.0).unwrap() - 0.05).abs() < 1e-9);
             assert!(super::claims::reserve_feedback_cap(1, 42, 0.10, 0.0, 1.0).is_err(), "in-flight fetch blocks over-cap feedback stake");
-            let _fb = super::claims::reserve_feedback_cap(1, 42, 0.05, 0.0, 1.0).expect("feedback within remaining cap");
+            let mut fb = super::claims::reserve_feedback_cap(1, 42, 0.05, 0.0, 1.0).expect("feedback within remaining cap");
             assert!(super::claims::reserve(1, 42, 0.01, 0.0, 1.0, 10.0).is_err(), "in-flight feedback blocks over-cap fetch");
+            // Shifting the hold to disk via `commit_to_disk` never double-counts against the already-reserved $0.20 fetch.
+            let key2 = (Address::repeat_byte(0xfa), Address::repeat_byte(0xee), Address::repeat_byte(0xfd));
+            fb.commit_to_disk(0.05, || note_feedback_buy_started(key2, entry, 3600, Some(FeedbackAgentSpend { agent: 1, epoch: 42, spent_usdc: 0.05 }))).unwrap();
+            assert!((super::claims::remaining_cap_for_agent(1, 42, 0.0, 1.0).unwrap() - 0.0).abs() < 1e-9);
+            assert!(super::claims::reserve(1, 42, 0.01, 0.0, 1.0, 10.0).is_err());
+            restore_feedback_attempt(key2, entry, 3600, Some((1, 42)), 0.0).unwrap();
+            // Dropping an uncommitted hold releases its reservation cleanly back to the cap.
+            let fb_uncommitted = super::claims::reserve_feedback_cap(1, 42, 0.05, 0.0, 1.0).expect("cap restored after cleanup");
+            drop(fb_uncommitted);
+            assert!((super::claims::remaining_cap_for_agent(1, 42, 0.0, 1.0).unwrap() - 0.05).abs() < 1e-9);
         }
         assert_eq!(pending_feedback_buy(key, U256::from(100u64)).unwrap(), None);
         clear_feedback_bought(key);
