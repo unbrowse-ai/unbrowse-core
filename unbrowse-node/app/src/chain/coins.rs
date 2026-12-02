@@ -988,6 +988,8 @@ pub fn first_buy_units(held: U256, bps: u32) -> U256 {
     held * U256::from(bps.min(10_000)) / U256::from(10_000u64)
 }
 
+static LAUNCH_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
 /// The listing's first buy (`coin_dev_buy_bps`, 1% of the wallet's UNB by default, `decide.dev-buy-default-on`): each
 /// entry the owner's wallet is credited with that has no coin is launched with that share of the UNB the wallet holds
 /// at that moment, and the coins it bought are staked for the owner at its fetch delay (`CoinStakes.fetchDelayOf`),
@@ -996,6 +998,7 @@ pub fn first_buy_units(held: U256, bps: u32) -> U256 {
 /// launches nothing, and the route stays listed. Never twice: an entry with a coin is passed by, a launch or stake
 /// that may still land is not sent again, and one the node lost sight of is taken up once it lands.
 pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec<String>, String> {
+    let _launch = LAUNCH_LOCK.lock().await;
     // Retry any rooted listings whose initial `Listings.show` failed transiently before scanning credited entries.
     crate::listing::show_pending_on_chain(chain, keys).await;
     let d = chain.deployed()?;
@@ -1138,18 +1141,34 @@ async fn stake_first_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec<St
     sent
 }
 
+#[derive(Clone, Copy, Debug)]
+enum FeedbackBuy {
+    /// Recorded before `buy_units` sends so a timed-out/late-landing buy can be staked on retry from the balance delta.
+    Started { before: U256 },
+    /// Recorded once `buy_units` returns the exact amount bought.
+    Bought(U256),
+}
+
 static FEEDBACK_STAKED: LazyLock<std::sync::Mutex<BTreeSet<(Address, Address)>>> = LazyLock::new(Default::default);
-static FEEDBACK_BOUGHT: LazyLock<std::sync::Mutex<std::collections::BTreeMap<(Address, Address), U256>>> = LazyLock::new(Default::default);
+static FEEDBACK_BOUGHT: LazyLock<std::sync::Mutex<std::collections::BTreeMap<(Address, Address), FeedbackBuy>>> = LazyLock::new(Default::default);
 
 fn pending_feedback_buy(key: (Address, Address), held: U256) -> Option<U256> {
-    let recorded = FEEDBACK_BOUGHT.lock().ok()?.get(&key).copied()?;
-    let usable = recorded.min(held);
+    let usable = match *FEEDBACK_BOUGHT.lock().ok()?.get(&key)? {
+        FeedbackBuy::Bought(n) => n.min(held),
+        FeedbackBuy::Started { before } => held.saturating_sub(before),
+    };
     (!usable.is_zero()).then_some(usable)
+}
+
+fn note_feedback_buy_started(key: (Address, Address), before: U256) {
+    if let Ok(mut m) = FEEDBACK_BOUGHT.lock() {
+        m.insert(key, FeedbackBuy::Started { before });
+    }
 }
 
 fn note_feedback_bought(key: (Address, Address), bought: U256) {
     if let Ok(mut m) = FEEDBACK_BOUGHT.lock() {
-        m.insert(key, bought);
+        m.insert(key, FeedbackBuy::Bought(bought));
     }
 }
 
@@ -1242,7 +1261,16 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
             f64::from(bps) / 100.0,
             unb_f(units)
         );
-        let (_, newly_bought) = buy_units(chain, keys, entry, units, Some(note)).await?;
+        note_feedback_buy_started(key, held_coins);
+        let (_, newly_bought) = match buy_units(chain, keys, entry, units, Some(note)).await {
+            Ok(bought) => bought,
+            Err(e) => {
+                if !crate::rpc::unsettled(&e) {
+                    clear_feedback_bought(key);
+                }
+                return Err(e);
+            }
+        };
         note_feedback_bought(key, newly_bought);
         newly_bought
     };
@@ -1870,6 +1898,10 @@ mod tests {
         let mut retry = FeedbackGuard::try_acquire(key).unwrap().expect("released after uncommitted drop");
         // Pending bought coins are reused on retry instead of buying a second batch, capped by current balance.
         assert_eq!(pending_feedback_buy(key, U256::from(50u64)), None);
+        // A timed-out buy that lands late is recovered from the balance delta over pre-buy balance.
+        note_feedback_buy_started(key, U256::from(25u64));
+        assert_eq!(pending_feedback_buy(key, U256::from(25u64)), None);
+        assert_eq!(pending_feedback_buy(key, U256::from(80u64)), Some(U256::from(55u64)));
         note_feedback_bought(key, U256::from(100u64));
         assert_eq!(pending_feedback_buy(key, U256::from(120u64)), Some(U256::from(100u64)));
         assert_eq!(pending_feedback_buy(key, U256::from(60u64)), Some(U256::from(60u64)));

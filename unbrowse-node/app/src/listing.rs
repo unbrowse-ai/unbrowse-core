@@ -1033,7 +1033,8 @@ pub async fn sign_waiting(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), id
     book.listings[at].listing = l;
     store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     // Signed and kept: a root that can't be posted now is posted by the next pass (`adopt_reserve_roots`).
-    post_pending(chain, keys, &mut book).await?;
+    let rid = book.listings[at].listing.route_id.clone();
+    post_pending(chain, keys, &mut book, Some(&rid)).await?;
     store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     Ok(book.proven(&book.listings[at]))
 }
@@ -1178,7 +1179,7 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
         book.listings.push(Kept { listing, leaf, root: None });
         store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     }
-    post_pending(chain, keys, &mut book).await?;
+    post_pending(chain, keys, &mut book, Some(route_id)).await?;
     store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     let latest = book.latest(route_id).ok_or("the listing wasn't kept")?;
     let proven = book.proven(latest);
@@ -1197,10 +1198,22 @@ fn leaf_shown(leaf: &FixedBytes<32>) -> bool {
     SHOWN_LEAVES.lock().is_ok_and(|s| s.contains(leaf))
 }
 
-/// Shows every rooted listing not yet confirmed credited via `Listings.show`, caching shown leaves only once on-chain
-/// credit is confirmed so transient RPC failures automatically retry on the next pass (`decide.list-launch-and-use-to-own`).
-async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &Book) -> bool {
-    let pending: Vec<(FixedBytes<32>, Proven)> = book.listings.iter().filter(|k| k.root.is_some() && !leaf_shown(&k.leaf)).filter_map(|k| book.proven(k).map(|p| (k.leaf, p))).collect();
+/// True only while `route_id` still exists locally and is marked live, so background `Listings.show` retries never
+/// resurrect a route that was delisted or deleted before its first claim.
+fn is_locally_live(route_id: &str) -> bool {
+    store::load_route(route_id).is_some_and(|r| r.listing.as_ref().is_some_and(|l| l.live))
+}
+
+/// Shows every rooted live listing (plus the `active` route currently being published/signed before `main.rs` marks it
+/// live) not yet confirmed credited via `Listings.show`, caching shown leaves only once on-chain credit is confirmed so
+/// transient RPC failures automatically retry on the next pass (`decide.list-launch-and-use-to-own`).
+async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &Book, active: Option<&str>) -> bool {
+    let pending: Vec<(FixedBytes<32>, Proven)> = book
+        .listings
+        .iter()
+        .filter(|k| k.root.is_some() && !leaf_shown(&k.leaf) && (active == Some(k.listing.route_id.as_str()) || is_locally_live(&k.listing.route_id)))
+        .filter_map(|k| book.proven(k).map(|p| (k.leaf, p)))
+        .collect();
     if pending.is_empty() {
         return false;
     }
@@ -1222,28 +1235,28 @@ async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
     }
 }
 
-/// Retries `Listings.show` for any rooted listing in this node's book whose initial show failed transiently.
+/// Retries `Listings.show` for any live rooted listing in this node's book whose initial show failed transiently.
 pub async fn show_pending_on_chain(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) {
     let Ok(d) = chain.deployed() else { return };
     let _held = BOOK.lock().await;
     let Ok(book) = store::read_json_strict::<Book>(&book_path(&d), &unbrowse_files::LISTINGS) else { return };
-    show_unshown(chain, keys, &book).await;
+    show_unshown(chain, keys, &book, None).await;
 }
 
 /// Puts every listing not yet under a posted root under one: sends their leaves to the reserve's poster when this node
 /// uses it, and takes any root it has posted holding them; else posts one root over them itself and records it with its
 /// leaf list. Immediately shows newly rooted listings on `Listings.show` so each entry is credited on chain at list
 /// time (`decide.list-launch-and-use-to-own`). A post that failed before is made again here, with whatever was signed since.
-async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &mut Book) -> Result<(), String> {
+async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &mut Book, active: Option<&str>) -> Result<(), String> {
     let leaves: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none() && k.signed()).map(|k| k.leaf).collect();
     if leaves.is_empty() {
-        show_unshown(chain, keys, book).await;
+        show_unshown(chain, keys, book, active).await;
         return Ok(());
     }
     if let Some(at) = crate::reserve::endpoint() {
         crate::reserve::send(chain, keys, &at, &leaves).await?;
         let _ = adopt(chain, book, &crate::reserve::fetch_roots(&at, 0).await?).await;
-        show_unshown(chain, keys, book).await;
+        show_unshown(chain, keys, book, active).await;
         return Ok(());
     }
     let (root, _) = positional(&leaves);
@@ -1252,7 +1265,7 @@ async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
         k.root = Some(root);
     }
     book.roots.push(Posted { root, leaves: leaves.clone(), block, tx });
-    show_unshown(chain, keys, book).await;
+    show_unshown(chain, keys, book, active).await;
     Ok(())
 }
 
@@ -1289,7 +1302,7 @@ pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sy
     let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
     let waiting: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none() && k.signed()).map(|k| k.leaf).collect();
     if waiting.is_empty() {
-        let showed = show_unshown(chain, keys, &book).await;
+        let showed = show_unshown(chain, keys, &book, None).await;
         drop(_held);
         if showed {
             if let Err(e) = chain::coins::launch_listed(chain, keys).await {
@@ -1300,7 +1313,7 @@ pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sy
     }
     let proven = match crate::reserve::endpoint() {
         None => {
-            post_pending(chain, keys, &mut book).await?;
+            post_pending(chain, keys, &mut book, None).await?;
             store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
             book.listings.iter().filter(|k| waiting.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect::<Vec<_>>()
         }
@@ -1308,7 +1321,7 @@ pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sy
             // A leaf the poster lost (a restart before it posted) is sent again: the poster takes each once.
             crate::reserve::send(chain, keys, &at, &waiting).await?;
             let placed = adopt(chain, &mut book, &crate::reserve::fetch_roots(&at, 0).await?).await;
-            show_unshown(chain, keys, &book).await;
+            show_unshown(chain, keys, &book, None).await;
             store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
             book.listings.iter().filter(|k| placed.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect()
         }
@@ -1944,5 +1957,25 @@ mod tests {
         .await;
         assert_eq!(kept.iter().map(|v| v.contributor).collect::<Vec<_>>(), vec![builder.address(), first.address(), second.address()]);
         assert!(kept.iter().all(|v| v.proven.listing.route_id == "a1b2c3"));
+    }
+
+    #[test]
+    fn is_locally_live_skips_deleted_and_delisted_routes() {
+        let _home = store::scratch_home("listing-locally-live");
+        assert!(!is_locally_live("missing-route"));
+        let mut route: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "r1", "site": "shop.example", "what": "search", "method": "GET", "path": "/s", "root": "https://shop.example/",
+            "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [] }
+        }))
+        .unwrap();
+        store::save_route(&route).unwrap();
+        assert!(!is_locally_live("r1"));
+        route.listing = Some(store::Listing { entry_id: "0x01".into(), tx: "0x02".into(), listed_at: 1, live: false });
+        store::save_route(&route).unwrap();
+        assert!(!is_locally_live("r1"));
+        route.listing.as_mut().unwrap().live = true;
+        store::save_route(&route).unwrap();
+        assert!(is_locally_live("r1"));
     }
 }

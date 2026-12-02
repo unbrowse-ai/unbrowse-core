@@ -190,7 +190,7 @@ pub async fn show_listings(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: 
     let d = chain.deployed()?;
     let mut shown = Vec::new();
     for pr in proven {
-        let entry = super::entry_id(&pr.listing.route_id);
+        let entry = pr.listing.entry();
         if super::entry_by_hash(chain, entry).await?.is_some() {
             continue;
         }
