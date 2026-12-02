@@ -1,13 +1,11 @@
-# Runners: pull requests run on Gitea, on Lewis's two machines by system (Lewis, 30 Nov 2026). Linux jobs go to the
-# Steam Machine's runner slots, which take the sengi-* labels (sengi-premium-* only slots 1 and 2, with 4 CPUs each;
-# sengi-basic-2 all four); macOS jobs go to Lewis's Mac, which takes macos-15. Neither machine runs Windows, so no job
-# names windows-2025 (test_ci_on_our_machines.py). A step
-# that has to know it is on the local pool (the Steam Machine's [self-hosted, linux, x64] slots, runners named
-# steam-machine-N) asks the runner's name: Sengi's names are random, so `self-hosted` alone cannot tell the two apart.
-# No fork's pull request reaches a pool slot: every pool job opens its `if` with the same-repository guard
-# (test_workflow_security.py).
-# Every part of the repository a pull request needs, built and tested. The node and its window are tested on macOS,
-# and built on Linux too; everything else runs on Linux.
+# Runners: this workflow runs on GitHub Actions. Every job runs on the repository's Boat VMs (boat-small, boat,
+# boat-large; #1073, #1081), and no job names a Windows or macOS label (test_ci_on_our_machines.py). From 28 to 30 Nov
+# 2026, while GitHub refused this repository's runs, a copy ran on the Gitea on the Steam Machine through a bridge on
+# Lewis's Mac. The bridge and the Mac's Gitea runner were switched off on 2 Dec 2026, and no "(Gitea)" status is a
+# check any more. Steps that still ask for a `steam-machine*` runner name are left from that time and are skipped on
+# Boat. No fork's pull request reaches a self-hosted runner: every such job opens its `if` with the same-repository
+# guard (test_workflow_security.py).
+# Every part of the repository a pull request needs, built and tested, on Linux.
 name: CI
 
 on:
