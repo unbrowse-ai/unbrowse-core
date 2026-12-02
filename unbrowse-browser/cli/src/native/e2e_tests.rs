@@ -13662,7 +13662,22 @@ async fn e2e_recording_cursor_uses_page_coordinates_for_oopif() {
         )
         .await,
     );
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let captured = state
+        .recording_state
+        .shared_captured_count
+        .as_ref()
+        .unwrap()
+        .clone();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if captured.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("initial page frame should reach the recorder");
     assert_success(
         &execute_command(
             &json!({"action":"hover", "selector":format!("@{reference}"), "inputMode":"human"}),
@@ -13670,7 +13685,7 @@ async fn e2e_recording_cursor_uses_page_coordinates_for_oopif() {
         )
         .await,
     );
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let stopped = execute_command(&json!({"action":"recording_stop"}), &mut state).await;
     assert_success(&execute_command(&json!({"action": "close"}), &mut state).await);
     server.abort();
@@ -13692,13 +13707,10 @@ async fn e2e_recording_cursor_uses_page_coordinates_for_oopif() {
         .unwrap();
     assert!(output.status.success());
     let image = image::load_from_memory(&output.stdout).unwrap().to_rgb8();
+    let pixel = image.get_pixel(314, 224).0;
     assert!(
-        image
-            .get_pixel(314, 224)
-            .0
-            .iter()
-            .all(|channel| *channel > 180),
-        "the cursor should be visible inside the out-of-process iframe"
+        pixel.iter().all(|channel| *channel > 180),
+        "the cursor should be visible inside the out-of-process iframe; got {pixel:?}"
     );
 }
 
