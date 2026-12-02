@@ -109,18 +109,40 @@ class RcReleaseBlockersTest(unittest.TestCase):
             self.assertIn("Gate 1k", r_prod.stderr)
             self.assertIn("QA", r_prod.stderr)
 
-            # With --branch release/13.22 and --ignore-workflow Gate 1k / Gate bank (preproduction RC mode): must pass!
+            # With --branch release/13.22, --require-workflow CI/Coverage/Promotion gate, and --ignore-workflow Gate 1k / Gate bank: must pass!
             r_rc = subprocess.run(
                 [
                     sys.executable, "-I", str(CHECKS_GREEN), "sha",
                     "--repo", "o/r", "--sha", "a" * 40, "--wait", "0",
                     "--branch", "release/13.22",
+                    "--require-workflow", "CI",
+                    "--require-workflow", "Coverage",
+                    "--require-workflow", "Promotion gate",
                     "--ignore-workflow", "Gate 1k",
                     "--ignore-workflow", "Gate bank",
                 ],
                 env=env, capture_output=True, text=True, check=False,
             )
             self.assertEqual(r_rc.returncode, 0, r_rc.stderr + r_rc.stdout)
+
+            # If Coverage is MISSING on release/13.22, RC mode MUST REFUSE (fail closed)!
+            runs_missing_cov = [r for r in runs if r["name"] != "Coverage"]
+            env_missing = fake_gh(pathlib.Path(tmp), runs_missing_cov)
+            r_missing = subprocess.run(
+                [
+                    sys.executable, "-I", str(CHECKS_GREEN), "sha",
+                    "--repo", "o/r", "--sha", "a" * 40, "--wait", "0",
+                    "--branch", "release/13.22",
+                    "--require-workflow", "CI",
+                    "--require-workflow", "Coverage",
+                    "--require-workflow", "Promotion gate",
+                    "--ignore-workflow", "Gate 1k",
+                    "--ignore-workflow", "Gate bank",
+                ],
+                env=env_missing, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_missing.returncode, 1)
+            self.assertIn("Coverage: missing", r_missing.stderr)
 
             # If Coverage fails on release/13.22, RC mode MUST STILL REFUSE!
             runs_bad_cov = [dict(r, conclusion="failure") if r["name"] == "Coverage" else r for r in runs]
@@ -130,6 +152,9 @@ class RcReleaseBlockersTest(unittest.TestCase):
                     sys.executable, "-I", str(CHECKS_GREEN), "sha",
                     "--repo", "o/r", "--sha", "a" * 40, "--wait", "0",
                     "--branch", "release/13.22",
+                    "--require-workflow", "CI",
+                    "--require-workflow", "Coverage",
+                    "--require-workflow", "Promotion gate",
                     "--ignore-workflow", "Gate 1k",
                     "--ignore-workflow", "Gate bank",
                 ],
@@ -138,13 +163,19 @@ class RcReleaseBlockersTest(unittest.TestCase):
             self.assertEqual(r_bad.returncode, 1)
             self.assertIn("Coverage", r_bad.stderr)
 
-    def test_release_yml_scopes_rc_ignores_strictly_to_preproduction(self) -> None:
+    def test_release_yml_scopes_rc_ignores_and_prerelease_links(self) -> None:
         text = RELEASE_YML.read_text(encoding="utf-8")
         step = text[text.index("- name: Every check on this commit is green") : text.index("- name: Npm has every package")]
         self.assertIn('if [ "$CHANNEL" = preproduction ]', step)
+        self.assertIn('--require-workflow "CI"', step)
+        self.assertIn('--require-workflow "Coverage"', step)
+        self.assertIn('--require-workflow "Promotion gate"', step)
         self.assertIn('--ignore-workflow "Gate 1k"', step)
         self.assertIn('--ignore-workflow "Gate bank"', step)
         self.assertIn("--branch", step)
+        rel_block = text[text.index("\n  release:\n") : text.index("\n  verify-packages:\n")]
+        self.assertIn('releases/download/v$VERSION', rel_block)
+        self.assertIn('$DOWNLOAD_BASE/Unbrowse-macos-arm64.dmg', rel_block)
 
 
 if __name__ == "__main__":
