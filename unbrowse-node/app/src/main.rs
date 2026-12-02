@@ -545,6 +545,9 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
     if settings.coin_dev_buy_bps > 10_000 {
         return Err("the listing's first buy is a share of the wallet's UNB, in basis points: 0 (none) to 10,000 (all of it)".into());
     }
+    if settings.coin_feedback_stake_bps > 10_000 {
+        return Err("the feedback stake share is in basis points: 0 (none) to 10,000 (all of it)".into());
+    }
     for (what, v) in [("the deposit to keep", settings.deposit_floor_usdc), ("the gas to keep", settings.gas_reserve_usdc)] {
         if !(v.is_finite() && v >= 0.0) {
             return Err(format!("{what} is a sum of USDC, zero or more"));
@@ -1189,12 +1192,20 @@ fn wallet_lines(me: &str) -> Vec<String> {
         Ok(a) => a,
         Err(_) => return out,
     };
+    let unb_addr = match &mode {
+        chain::Mode::Live(l) => chain::network_file(l.net).ok().and_then(|f| f.deployment.map(|d| d.unb).or(f.existing.unb)),
+        chain::Mode::Devnet => None,
+    };
     let read = async {
         use alloy::providers::Provider;
         let p = rpc::ProviderBuilder::new().connect_http(rpc.clone());
         let have = p.get_balance(who).await.map_err(|e| e.to_string())?;
         let price = crate::chain::gas_price(&p).await?;
-        Ok::<_, String>((have, price))
+        let unb_held = match unb_addr {
+            Some(token) if token != alloy::primitives::Address::ZERO => chain::UNB::new(token, &p).balanceOf(who).call().await.ok().map(chain::unb_f),
+            _ => None,
+        };
+        Ok::<_, String>((have, price, unb_held))
     };
     let got = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1202,8 +1213,11 @@ fn wallet_lines(me: &str) -> Vec<String> {
         .map_err(|e| e.to_string())
         .and_then(|rt| rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), read).await.map_err(|_| "no answer in 5 seconds".to_string()).and_then(|r| r) }));
     match (got, &mode) {
-        (Ok((have, price)), mode) => {
+        (Ok((have, price, unb_held)), mode) => {
             out.push(format!("gas: {} USDC", chain::gas_f(have)));
+            if let Some(u) = unb_held {
+                out.push(format!("unb: {} UNB (USDC auto-converts to UNB for listing and feedback staking)", money::unb_amount(u)));
+            }
             let need = alloy::primitives::U256::from(price) * alloy::primitives::U256::from(chain::WRITE_GAS) * alloy::primitives::U256::from(2u64);
             match mode {
                 chain::Mode::Live(l) if have < need => out.push(format!("  short of gas: {}; a node that only earns needs about {} USDC once, for its identity", chain::needs_gas(l.net, who, have, need), link::IDENTITY_USDC)),
@@ -2106,6 +2120,12 @@ fn money_cli() -> i32 {
                     let test = if v["payments"] == "test" { " (test mode)" } else { "" };
                     println!("Balance: ${}{test}", s(&v["balance"]));
                     println!("Available to spend: ${}", s(&v["available_to_spend"]));
+                    if let Some(u) = v["unb_held"].as_str().filter(|u| !u.is_empty() && *u != "0" && *u != "0.00") {
+                        match v["unb_usd"].as_str() {
+                            Some(usd) => println!("UNB balance: {u} UNB (~${usd})"),
+                            None => println!("UNB balance: {u} UNB"),
+                        }
+                    }
                     if s(&v["needed_to_start"]) != "0.00" {
                         println!("Add ${} to start.", s(&v["needed_to_start"]));
                     }

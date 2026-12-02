@@ -393,16 +393,24 @@ async fn allowance_after<T>(p: &(impl Provider + WalletProvider<Wallet = crate::
 /// Buys `entry`'s coin with `unb` of the owner's UNB, on its curve, for at least its quote
 /// at the followed head less `TRADE_SLIPPAGE_BPS`. The owner's word only (`coin.stake`).
 pub async fn buy(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, unb: f64) -> Result<CoinDone, String> {
+    if !(unb > 0.0) {
+        return Err("name some UNB above zero to buy with".into());
+    }
+    buy_units(chain, keys, entry, unb_units(unb), None).await.map(|(done, _)| done)
+}
+
+/// Buys `entry`'s coin with exact `units` UNB, returning the completed write and the exact coin units bought.
+async fn buy_units(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, units: U256, note: Option<String>) -> Result<(CoinDone, U256), String> {
     let d = chain.deployed()?;
     let c = coins_of(&d)?;
-    if !(unb > 0.0) {
+    if units.is_zero() {
         return Err("name some UNB above zero to buy with".into());
     }
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
     let v = verify_coin(&p, &d, entry).await?;
     let head = crate::rpc::Head::follow(&p).await?;
-    let units = unb_units(unb);
+    let unb = unb_f(units);
     let q = read_at(&head, &p, c.route_coins, &RouteCoins::quoteBuyCall { coin: v.coin, unbIn: units }).await?;
     if q.coinsOut.is_zero() {
         return Err("the coin sells nothing for that now (too little UNB)".into());
@@ -422,8 +430,10 @@ pub async fn buy(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, unb: 
         return Err("buying the coin was reverted".into());
     }
     let tx = tx_hash(&receipt);
-    log("Bought a route coin", "coin", Some(unb), &tx, Some(format!("about {:.4} coins of entry {entry:#x}, held unstaked until you stake them", unb_f(q.coinsOut))));
-    Ok(CoinDone { tx, coin: format!("{:#x}", v.coin), entry: format!("{entry:#x}"), amount: Some(unb_f(q.coinsOut)) })
+    let bought = bought_in(&receipt, v.coin, me).map(|(_, coins)| coins).unwrap_or(q.coinsOut);
+    let told = note.unwrap_or_else(|| format!("about {:.4} coins of entry {entry:#x}, held unstaked until you stake them", unb_f(bought)));
+    log("Bought a route coin", "coin", Some(unb), &tx, Some(told));
+    Ok((CoinDone { tx, coin: format!("{:#x}", v.coin), entry: format!("{entry:#x}"), amount: Some(unb_f(bought)) }, bought))
 }
 
 /// Sells `coins` of the owner's unstaked coins of `entry`, for at least the quote at the followed head less
@@ -841,6 +851,131 @@ fn keep_first_buys(all: &[FirstBuy]) -> Result<(), String> {
     store::write_json(&first_buys_path(), &unbrowse_files::COIN_FIRST_BUYS, &all.to_vec())
 }
 
+/// Dust floor in USDC below which an automatic USDC -> UNB swap is skipped so network fees never exceed the stake
+/// (`decide.list-launch-and-use-to-own`).
+pub const MIN_AUTO_SWAP_USDC: f64 = 0.05;
+
+/// Inputs that size an automatic route-coin buy/launch (`plan_auto_stake`): wallet UNB, wallet USDC, the gas reserve
+/// kept in USDC, the pool's steady quote for one whole USDC (`steadyQuoteUnbOut(1 USDC)`), the dust floor, and the
+/// owner's share in basis points (`coin_dev_buy_bps` or `coin_feedback_stake_bps`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoStakeInputs {
+    pub held_unb: U256,
+    pub wallet_usdc: U256,
+    pub gas_reserve_usdc: U256,
+    pub unb_per_usdc: U256,
+    pub one_usdc: U256,
+    pub min_swap_usdc: U256,
+    pub bps: u32,
+}
+
+/// Output of `plan_auto_stake`: how much USDC to swap into UNB first (0 when UNB already covers the target or the
+/// missing swap is below `min_swap_usdc`), and how much UNB to spend on the launch or buy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoStakePlan {
+    pub swap_usdc: U256,
+    pub spend_unb: U256,
+}
+
+/// Sizes an automatic stake (`coin.dev-buy` or `coin.use-to-own`) against spendable wallet balance (wallet UNB plus
+/// wallet USDC above `gas_reserve_usdc`), swapping only the missing USDC -> UNB when it clears `min_swap_usdc`.
+/// Matches `spec/app/coin_auto_stake.qnt` (`plan_auto_stake`).
+pub fn plan_auto_stake(i: AutoStakeInputs) -> AutoStakePlan {
+    let bps = i.bps.min(10_000);
+    if bps == 0 {
+        return AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: U256::ZERO };
+    }
+    let spendable_usdc = i.wallet_usdc.saturating_sub(i.gas_reserve_usdc);
+    let usdc_in_unb = if !i.unb_per_usdc.is_zero() && !i.one_usdc.is_zero() {
+        spendable_usdc.saturating_mul(i.unb_per_usdc) / i.one_usdc
+    } else {
+        U256::ZERO
+    };
+    let total_unb = i.held_unb.saturating_add(usdc_in_unb);
+    let target = first_buy_units(total_unb, bps);
+    if target.is_zero() {
+        return AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: U256::ZERO };
+    }
+    if i.held_unb >= target {
+        return AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: target };
+    }
+    if i.unb_per_usdc.is_zero() || i.one_usdc.is_zero() {
+        return AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: i.held_unb };
+    }
+    let shortfall = target - i.held_unb;
+    let need = (shortfall.saturating_mul(i.one_usdc).saturating_add(i.unb_per_usdc - U256::from(1u64)) / i.unb_per_usdc).min(spendable_usdc);
+    if need < i.min_swap_usdc {
+        return AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: i.held_unb };
+    }
+    AutoStakePlan { swap_usdc: need, spend_unb: target }
+}
+
+/// Swaps exact `usdc_in` USDC from the owner's wallet into UNB through the deployment's verified UNB/USDC pool
+/// (`UnbPool` / `V4UnbPool`), guarded by `steadyQuoteUnbOut`, `TRADE_SLIPPAGE_BPS`, `inflight`, and an exact allowance
+/// taken back after (`decide.list-launch-and-use-to-own`). Returns the UNB units received.
+async fn swap_usdc_for_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), usdc_in: U256, tag: &str) -> Result<U256, String> {
+    let d = chain.deployed()?;
+    if d.pool == Address::ZERO || usdc_in.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
+    let pool = UnbPool::new(d.pool, &p);
+    let quoted = pool.steadyQuoteUnbOut(usdc_in).call().await.unwrap_or(U256::ZERO);
+    if quoted.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    let key = format!("swap-{tag}");
+    clear_to_send(&p, &key).await?;
+    crate::rpc::once_allowed()?;
+    let before = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    approve(&p, &d, d.pool, d.usdc, me, usdc_in).await?;
+    let call = pool.swapUsdcForUnb(usdc_in, at_least(quoted).max(U256::from(1u64)), me);
+    let watch = (d.unb, UNB::new(d.unb, &p).balanceOf(me).calldata().clone());
+    let usdc_f = d.usdc_f(usdc_in);
+    let sent: Result<_, String> = async { Ok(crate::rpc::once!(call, &key, usdc_f, None, watch, "swapping USDC for UNB")) }.await;
+    allowance_after(&p, &sent, d.pool, d.usdc, me, "the USDC swap it was for may still land").await?;
+    let receipt = sent?;
+    inflight::done(&key)?;
+    if !receipt.status() {
+        return Err("swapping USDC for UNB was reverted".into());
+    }
+    let after = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let got = after.saturating_sub(before);
+    log("Swapped USDC for UNB", "coin", Some(unb_f(got)), &tx_hash(&receipt), Some(format!("converted ${:.2} USDC into {:.4} UNB for automatic staking", usdc_f, unb_f(got))));
+    Ok(got)
+}
+
+/// Reads wallet UNB + USDC above the gas reserve, runs `plan_auto_stake`, swaps only the missing USDC -> UNB when
+/// needed, and returns the exact UNB units now available to spend on the launch or feedback buy.
+async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps: u32, tag: &str) -> Result<U256, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let me = owner_signer(keys)?.address();
+    let held_unb = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let wallet_usdc = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let gas_reserve_usdc = d.usdc_units(super::wallet::gas_keep(chain, &p, &d).await?);
+    let one_usdc = d.usdc_units(1.0);
+    let unb_per_usdc = if d.pool != Address::ZERO { UnbPool::new(d.pool, &p).steadyQuoteUnbOut(one_usdc).call().await.unwrap_or(U256::ZERO) } else { U256::ZERO };
+    let plan = plan_auto_stake(AutoStakeInputs {
+        held_unb,
+        wallet_usdc,
+        gas_reserve_usdc,
+        unb_per_usdc,
+        one_usdc,
+        min_swap_usdc: d.usdc_units(MIN_AUTO_SWAP_USDC),
+        bps,
+    });
+    if plan.spend_unb.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    if !plan.swap_usdc.is_zero() {
+        let _ = swap_usdc_for_unb(chain, keys, plan.swap_usdc, tag).await?;
+    }
+    let held_now = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    Ok(plan.spend_unb.min(held_now))
+}
+
 /// The listing's first buy for a wallet holding `held` UNB: `bps` basis points of it, rounded down.
 pub fn first_buy_units(held: U256, bps: u32) -> U256 {
     held * U256::from(bps.min(10_000)) / U256::from(10_000u64)
@@ -903,7 +1038,6 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
         return Ok(sent);
     }
     let delay = fetch_delay(chain, keys).await?.max(1);
-    let unb = UNB::new(d.unb, &p);
     for (entry, contributor, _) in super::discovery::credited(&p, &d, d.block, None).await? {
         if contributor != me || rc.coinOf(entry).call().await.map_err(|e| e.to_string())? != Address::ZERO {
             continue;
@@ -911,8 +1045,7 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
         if first_buys().iter().any(|b| b.entry == format!("{entry:#x}") && b.launch_tx.is_none()) {
             continue;
         }
-        let held = unb.balanceOf(me).call().await.map_err(|e| e.to_string())?;
-        let units = first_buy_units(held, bps);
+        let units = prepare_auto_stake_unb(chain, keys, bps, &format!("dev-buy-{entry:#x}")).await?;
         if units.is_zero() {
             continue;
         }
@@ -989,6 +1122,56 @@ async fn stake_first_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec<St
         }
     }
     sent
+}
+
+static FEEDBACK_STAKED: LazyLock<std::sync::Mutex<BTreeSet<(Address, Address)>>> = LazyLock::new(Default::default);
+
+/// Post-read feedback staking (`coin.use-to-own`, `decide.list-launch-and-use-to-own`): after an agent calls another
+/// node's network route, reads the returned content, and confirms it worked well (`unbrowse_judge` `verdict = "right"`),
+/// buys that route's coin with `coin_feedback_stake_bps` (1% by default) of spendable wallet balance (auto-swapping
+/// missing USDC -> UNB above the gas reserve and dust floor) and stakes it at the owner's fetch exit delay — at most
+/// once per route (skipped if this wallet already holds stake in that coin, or if the entry has no coin).
+pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256) -> Result<Option<CoinDone>, String> {
+    let bps = store::load_settings().coin_feedback_stake_bps;
+    if bps == 0 {
+        return Ok(None);
+    }
+    let d = chain.deployed()?;
+    let Ok(c) = coins_of(&d) else { return Ok(None) };
+    let p = ProviderBuilder::new().connect_http(url());
+    let me = owner_signer(keys)?.address();
+    let coin = RouteCoins::new(c.route_coins, &p).coinOf(entry).call().await.map_err(|e| e.to_string())?;
+    if coin == Address::ZERO {
+        return Ok(None);
+    }
+    let guard_key = (c.coin_stakes, coin);
+    if FEEDBACK_STAKED.lock().is_ok_and(|s| s.contains(&guard_key)) {
+        return Ok(None);
+    }
+    let lots = CoinStakes::new(c.coin_stakes, &p).lotsOf(coin, me).call().await.map_err(|e| e.to_string())?;
+    if lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()) {
+        if let Ok(mut s) = FEEDBACK_STAKED.lock() {
+            s.insert(guard_key);
+        }
+        return Ok(None);
+    }
+    let units = prepare_auto_stake_unb(chain, keys, bps, &format!("feedback-{entry:#x}")).await?;
+    if units.is_zero() {
+        return Ok(None);
+    }
+    let delay = fetch_delay(chain, keys).await?.max(1);
+    let note = format!(
+        "Feedback stake ({}% of spendable balance, {:.4} UNB) after verifying network entry {entry:#x}",
+        f64::from(bps) / 100.0,
+        unb_f(units)
+    );
+    let (_, bought) = buy_units(chain, keys, entry, units, Some(note)).await?;
+    let staked = stake_units(chain, keys, entry, bought, delay).await?;
+    if let Ok(mut s) = FEEDBACK_STAKED.lock() {
+        s.insert(guard_key);
+    }
+    log("Feedback-staked a route coin", "coin", Some(unb_f(bought)), &staked.tx, Some(format!("staked {:.4} coins of entry {entry:#x} after agent confirmed verdict right", unb_f(bought))));
+    Ok(Some(staked))
 }
 
 // ---- what the owner holds ----
@@ -1498,6 +1681,100 @@ mod tests {
     fn slippage_takes_a_hundredth_off_a_quote() {
         assert_eq!(at_least(U256::from(10_000u64)), U256::from(9_900u64));
         assert_eq!(at_least(U256::ZERO), U256::ZERO);
+    }
+
+    #[test]
+    fn plan_auto_stake_sizes_one_percent_across_unb_and_spendable_usdc_with_gas_and_dust_guards() {
+        let one_usdc = U256::from(1_000_000u64); // 6 decimals
+        let unb_per_usdc = unb_units(10.0); // 10 UNB per $1 USDC
+        let min_swap_usdc = U256::from(50_000u64); // $0.05 dust floor
+        let gas_reserve = U256::from(250_000u64); // $0.25 gas reserve
+
+        // 1. USDC-only wallet ($100.25 USDC -> $100 spendable -> 1% = $1.00 = 10 UNB -> swaps $1.00).
+        let p = plan_auto_stake(AutoStakeInputs {
+            held_unb: U256::ZERO,
+            wallet_usdc: U256::from(100_250_000u64),
+            gas_reserve_usdc: gas_reserve,
+            unb_per_usdc,
+            one_usdc,
+            min_swap_usdc,
+            bps: 100,
+        });
+        assert_eq!(p.swap_usdc, one_usdc, "swaps exact $1.00 USDC to cover 1%");
+        assert_eq!(p.spend_unb, unb_units(10.0));
+
+        // 2. UNB-only wallet (1,000 UNB, $0.25 gas-only USDC -> 0 swap, spends 10 UNB).
+        let p = plan_auto_stake(AutoStakeInputs {
+            held_unb: unb_units(1_000.0),
+            wallet_usdc: gas_reserve,
+            gas_reserve_usdc: gas_reserve,
+            unb_per_usdc,
+            one_usdc,
+            min_swap_usdc,
+            bps: 100,
+        });
+        assert_eq!(p.swap_usdc, U256::ZERO);
+        assert_eq!(p.spend_unb, unb_units(10.0));
+
+        // 3. Mixed wallet where held UNB already covers 1% of total -> 0 swap.
+        let p = plan_auto_stake(AutoStakeInputs {
+            held_unb: unb_units(50.0),
+            wallet_usdc: U256::from(100_250_000u64), // $100 spendable = 1000 UNB -> total 1050 UNB -> 1% = 10.5 UNB
+            gas_reserve_usdc: gas_reserve,
+            unb_per_usdc,
+            one_usdc,
+            min_swap_usdc,
+            bps: 100,
+        });
+        assert_eq!(p.swap_usdc, U256::ZERO);
+        assert_eq!(p.spend_unb, unb_units(10.5));
+
+        // 4. Mixed wallet where held UNB is partial (4 UNB) and $100 spendable -> target 10.04 UNB, swaps only shortfall.
+        let p = plan_auto_stake(AutoStakeInputs {
+            held_unb: unb_units(4.0),
+            wallet_usdc: U256::from(100_250_000u64),
+            gas_reserve_usdc: gas_reserve,
+            unb_per_usdc,
+            one_usdc,
+            min_swap_usdc,
+            bps: 100,
+        });
+        assert_eq!(p.spend_unb, unb_units(10.04));
+        assert_eq!(p.swap_usdc, U256::from(604_000u64), "swaps only $0.604 shortfall, not the full target");
+
+        // 5. Dust guard: $2.25 USDC ($2 spendable -> 1% = $0.02 < $0.05 floor) -> 0 swap, 0 spend when UNB=0.
+        let p = plan_auto_stake(AutoStakeInputs {
+            held_unb: U256::ZERO,
+            wallet_usdc: U256::from(2_250_000u64),
+            gas_reserve_usdc: gas_reserve,
+            unb_per_usdc,
+            one_usdc,
+            min_swap_usdc,
+            bps: 100,
+        });
+        assert_eq!(p, AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: U256::ZERO });
+
+        // 6. Gas reserve strictly preserved: wallet below gas reserve swaps nothing.
+        let p = plan_auto_stake(AutoStakeInputs {
+            held_unb: U256::ZERO,
+            wallet_usdc: U256::from(100_000u64),
+            gas_reserve_usdc: gas_reserve,
+            unb_per_usdc,
+            one_usdc,
+            min_swap_usdc,
+            bps: 100,
+        });
+        assert_eq!(p, AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: U256::ZERO });
+
+        // 7. Disabled (bps = 0) and zero pool quote (falls back to held UNB only).
+        assert_eq!(
+            plan_auto_stake(AutoStakeInputs { held_unb: unb_units(100.0), wallet_usdc: U256::from(100_000_000u64), gas_reserve_usdc: U256::ZERO, unb_per_usdc, one_usdc, min_swap_usdc, bps: 0 }),
+            AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: U256::ZERO }
+        );
+        assert_eq!(
+            plan_auto_stake(AutoStakeInputs { held_unb: unb_units(100.0), wallet_usdc: U256::from(100_000_000u64), gas_reserve_usdc: U256::ZERO, unb_per_usdc: U256::ZERO, one_usdc, min_swap_usdc, bps: 100 }),
+            AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: unb_units(1.0) }
+        );
     }
 
     /// The numbers a deployment is held to are `params.toml`'s, and the client's default exit delay is the contract's.
