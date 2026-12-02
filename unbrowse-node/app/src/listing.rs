@@ -1179,7 +1179,24 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
         book.listings.push(Kept { listing, leaf, root: None });
         store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     }
-    post_pending(chain, keys, &mut book, Some(route_id)).await?;
+    let latest_kept = book.latest(route_id).ok_or("the listing wasn't kept")?.clone();
+    let entry = latest_kept.listing.entry();
+    let prev_listing = store::load_route(route_id).and_then(|r| r.listing);
+    // Persist the local listing marker BEFORE `post_pending` posts a root or calls `Listings.show`, so even if the
+    // node stops mid-publish or during coin launch, restart still knows the entry ID for `delist_route` and blocks
+    // `delete_route` from orphaning a live on-chain entry.
+    let marker = store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: store::now(), live: true };
+    let _ = store::update_route(route_id, |r| {
+        if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&marker.entry_id)) {
+            r.listing = Some(marker);
+        }
+    })?;
+    if let Err(e) = post_pending(chain, keys, &mut book, Some(latest_kept.leaf)).await {
+        if !crate::rpc::unsettled(&e) && book.latest(route_id).is_none_or(|k| k.root.is_none()) {
+            let _ = store::update_route(route_id, |r| r.listing = prev_listing);
+        }
+        return Err(e);
+    }
     store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     let latest = book.latest(route_id).ok_or("the listing wasn't kept")?;
     let proven = book.proven(latest);
@@ -1198,20 +1215,27 @@ fn leaf_shown(leaf: &FixedBytes<32>) -> bool {
     SHOWN_LEAVES.lock().is_ok_and(|s| s.contains(leaf))
 }
 
-/// True only while `route_id` still exists locally and is marked live, so background `Listings.show` retries never
-/// resurrect a route that was delisted or deleted before its first claim.
-fn is_locally_live(route_id: &str) -> bool {
-    store::load_route(route_id).is_some_and(|r| r.listing.as_ref().is_some_and(|l| l.live))
+/// True only while `route_id` still exists locally, is marked live, and its local listing marker points at `entry`,
+/// so background `Listings.show` retries never credit a delisted, deleted, or superseded body whose entry `delist_route`
+/// would no longer track.
+fn is_locally_live(route_id: &str, entry: FixedBytes<32>) -> bool {
+    let want = format!("{entry:#x}");
+    store::load_route(route_id).is_some_and(|r| r.listing.as_ref().is_some_and(|l| l.live && l.entry_id.eq_ignore_ascii_case(&want)))
 }
 
-/// Shows every rooted live listing (plus the `active` route currently being published/signed before `main.rs` marks it
-/// live) not yet confirmed credited via `Listings.show`, caching shown leaves only once on-chain credit is confirmed so
-/// transient RPC failures automatically retry on the next pass (`decide.list-launch-and-use-to-own`).
-async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &Book, active: Option<&str>) -> bool {
+/// Shows every rooted live latest listing (plus the exact `active` leaf currently being published) not yet confirmed
+/// credited via `Listings.show`, caching shown leaves only once on-chain credit is confirmed so transient RPC failures
+/// automatically retry on the next pass (`decide.list-launch-and-use-to-own`).
+async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &Book, active: Option<FixedBytes<32>>) -> bool {
     let pending: Vec<(FixedBytes<32>, Proven)> = book
         .listings
         .iter()
-        .filter(|k| k.root.is_some() && !leaf_shown(&k.leaf) && (active == Some(k.listing.route_id.as_str()) || is_locally_live(&k.listing.route_id)))
+        .filter(|k| {
+            k.root.is_some()
+                && !leaf_shown(&k.leaf)
+                && book.latest(&k.listing.route_id).is_some_and(|l| l.leaf == k.leaf)
+                && (active == Some(k.leaf) || is_locally_live(&k.listing.route_id, k.listing.entry()))
+        })
         .filter_map(|k| book.proven(k).map(|p| (k.leaf, p)))
         .collect();
     if pending.is_empty() {
@@ -1291,7 +1315,7 @@ pub async fn show_pending_on_chain(chain: &chain::Chain, keys: &(dyn KeyStore + 
 /// uses it, and takes any root it has posted holding them; else posts one root over them itself and records it with its
 /// leaf list. Immediately shows newly rooted listings on `Listings.show` so each entry is credited on chain at list
 /// time (`decide.list-launch-and-use-to-own`). A post that failed before is made again here, with whatever was signed since.
-async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &mut Book, active: Option<&str>) -> Result<(), String> {
+async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &mut Book, active: Option<FixedBytes<32>>) -> Result<(), String> {
     let leaves: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none() && k.signed()).map(|k| k.leaf).collect();
     if leaves.is_empty() {
         show_unshown(chain, keys, book, active).await;
@@ -2006,7 +2030,9 @@ mod tests {
     #[test]
     fn is_locally_live_skips_deleted_and_delisted_routes() {
         let _home = store::scratch_home("listing-locally-live");
-        assert!(!is_locally_live("missing-route"));
+        let e1 = FixedBytes::repeat_byte(0x01);
+        let e2 = FixedBytes::repeat_byte(0x02);
+        assert!(!is_locally_live("missing-route", e1));
         let mut route: store::Route = serde_json::from_value(serde_json::json!({
             "id": "r1", "site": "shop.example", "what": "search", "method": "GET", "path": "/s", "root": "https://shop.example/",
             "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
@@ -2014,13 +2040,14 @@ mod tests {
         }))
         .unwrap();
         store::save_route(&route).unwrap();
-        assert!(!is_locally_live("r1"));
-        route.listing = Some(store::Listing { entry_id: "0x01".into(), tx: "0x02".into(), listed_at: 1, live: false });
+        assert!(!is_locally_live("r1", e1));
+        route.listing = Some(store::Listing { entry_id: format!("{e1:#x}"), tx: "0x02".into(), listed_at: 1, live: false });
         store::save_route(&route).unwrap();
-        assert!(!is_locally_live("r1"));
+        assert!(!is_locally_live("r1", e1));
         route.listing.as_mut().unwrap().live = true;
         store::save_route(&route).unwrap();
-        assert!(is_locally_live("r1"));
+        assert!(is_locally_live("r1", e1));
+        assert!(!is_locally_live("r1", e2), "withdrawn or superseded body entry_id is never treated as locally live");
         assert!(try_delete("r1", || Ok(())).is_ok());
         {
             let _g1 = begin_publish("r1");
