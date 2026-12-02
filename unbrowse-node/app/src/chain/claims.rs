@@ -73,6 +73,25 @@ async fn note_pool_price(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<
     Ok(Some(tx))
 }
 
+/// What a pass of the claim loop knows when it decides whether to sample the v4 pool's price (`samples_pool`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PoolSampling {
+    /// The node has a write ready that reads the pool's mean: this epoch's burn batch, on its turn, with a buffer that
+    /// pays it; a bounty to settle; a parked coin buy to complete.
+    pub writing: bool,
+    /// That write, tried as a call, was refused.
+    pub refused: bool,
+    /// The pool quotes a price now but no steady one: the mean of its samples is what holds the write back.
+    pub mean_holds: bool,
+    /// The adapter's last sample is an eighth of its window old or more (`V4UnbPool.sampleDue`).
+    pub sample_due: bool,
+}
+
+/// Whether this pass samples the v4 pool's price (`V4UnbPool.poke`).
+pub fn samples_pool(s: PoolSampling) -> bool {
+    s.sample_due
+}
+
 /// Whether a burn batch sent at a block of base fee `base_fee` leaves anything of `buffer` to swap once it has repaid its
 /// caller. The contract refuses a buffer no bigger than the repayment (`ZeroAmount`). The base fee can rise by an eighth
 /// from one block to the next, so the batch is judged at that, not at the block just read.
