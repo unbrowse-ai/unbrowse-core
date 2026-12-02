@@ -189,6 +189,9 @@ pub struct PendingShow {
     pub tx: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raw: String,
+    /// Other transactions signed by this node at the same `(signer, nonce)`: once one is proven final, `tx` can never land.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<String>,
 }
 
 static PENDING_SHOW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -214,9 +217,32 @@ fn note_pending_shows(entries: &[FixedBytes<32>], signer: Address, nonce: u64, t
     for &entry in entries {
         let entry_hex = format!("{entry:#x}");
         all.retain(|p| !p.entry.eq_ignore_ascii_case(&entry_hex));
-        all.push(PendingShow { entry: entry_hex, signer: signer_hex.clone(), nonce, tx: tx_hex.clone(), raw: raw_hex.clone() });
+        all.push(PendingShow { entry: entry_hex, signer: signer_hex.clone(), nonce, tx: tx_hex.clone(), raw: raw_hex.clone(), others: Vec::new() });
     }
     save_pending_shows(&all)
+}
+
+/// Records that the node signed another transaction `tx` at `signer`'s `nonce`, so a pending show at that nonce can
+/// be cleared once `tx` is proven final against its block (`settle_pending_show`).
+pub fn note_pending_show_nonce(signer: Address, nonce: u64, tx: FixedBytes<32>) -> Result<(), String> {
+    if !pending_shows_path().exists() {
+        return Ok(());
+    }
+    let _g = PENDING_SHOW_LOCK.lock().map_err(|_| "pending show lock poisoned".to_string())?;
+    let mut all = load_pending_shows()?;
+    let signer_hex = format!("{signer:#x}");
+    let tx_hex = format!("{tx:#x}");
+    let mut changed = false;
+    for p in all.iter_mut().filter(|p| p.signer.eq_ignore_ascii_case(&signer_hex) && p.nonce == nonce && !p.tx.eq_ignore_ascii_case(&tx_hex)) {
+        if !p.others.iter().any(|o| o.eq_ignore_ascii_case(&tx_hex)) {
+            p.others.push(tx_hex.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        save_pending_shows(&all)?;
+    }
+    Ok(())
 }
 
 fn clear_pending_shows(entries: &[FixedBytes<32>]) {
@@ -232,9 +258,10 @@ fn clear_pending_shows(entries: &[FixedBytes<32>]) {
     }
 }
 
-/// Settles any broadcast `Listings.show` transaction for `entry`: returns `Err` while the transaction is still unmined
-/// or unfinalized (rebroadcasting its signed raw bytes so a crash before broadcast never blocks a quiet node), and
-/// clears the record once finalized or proven superseded by a finalized higher nonce from the same signer.
+/// Settles any broadcast `Listings.show` transaction for `entry` using the same block-proof rules as `inflight::settle`:
+/// clears the record ONLY when its own receipt or a replacement transaction signed by this node at the same nonce is
+/// finalized AND proven against its block (`proof::prove_on` with `Proven::agreed`). Never clears on one RPC's unproved
+/// receipt or bare finalized nonce, and rebroadcasts the signed bytes while the nonce is still unused.
 pub async fn settle_pending_show(chain: &Chain, entry: FixedBytes<32>) -> Result<(), String> {
     let entry_hex = format!("{entry:#x}");
     let pending = {
@@ -251,22 +278,46 @@ pub async fn settle_pending_show(chain: &Chain, entry: FixedBytes<32>) -> Result
     };
     let p = ProviderBuilder::new().connect_http(url());
     if let Some(r) = p.get_transaction_receipt(tx).await.map_err(|e| e.to_string())? {
-        crate::rpc::finalized(&p, r).await.map_err(|_| format!("showing entry {entry_hex} ({tx:#x}) is waiting for finality; retry shortly"))?;
-        clear_pending_shows(&[entry]);
-        return Ok(());
+        let r = crate::rpc::finalized(&p, r).await.map_err(|_| format!("showing entry {entry_hex} ({tx:#x}) is waiting for finality; retry shortly"))?;
+        let at = r.block_number.ok_or("the receipt names no block")?;
+        let proven = match crate::proof::prove_on(&p, tx, at, None).await {
+            Ok(crate::proof::Inclusion::Proven(proven)) if proven.agreed => Some(proven.ran),
+            Ok(crate::proof::Inclusion::Proven(_)) | Ok(crate::proof::Inclusion::Unprovable(_)) => None,
+            Err(_) => return Err(format!("showing entry {entry_hex} ({tx:#x}) could not be proven yet; retry shortly")),
+        };
+        return match crate::inflight::verdict(r.status(), proven) {
+            crate::inflight::Verdict::Landed | crate::inflight::Verdict::Reverted => {
+                clear_pending_shows(&[entry]);
+                Ok(())
+            }
+            crate::inflight::Verdict::Contradicted => {
+                crate::rpc::halt(&format!("the RPC's receipt for {tx:#x} says {} and its block says otherwise", r.status()));
+                Err(format!("showing entry {entry_hex} ({tx:#x}) contradicted its block"))
+            }
+            crate::inflight::Verdict::Waiting => Err(format!("showing entry {entry_hex} ({tx:#x}) cannot be proven against its block yet; wait for finality proof before delisting")),
+        };
     }
-    let settled_nonce = p.get_transaction_count(signer).block_id(crate::rpc::SETTLED).await.map_err(|e| e.to_string())?;
-    if settled_nonce > ps.nonce {
-        clear_pending_shows(&[entry]);
-        return Ok(());
-    }
-    // Rebroadcast the exact signed bytes (idempotent at `ps.nonce`) so a crash between recording and broadcast still mines.
-    if !ps.raw.is_empty() {
-        if let Ok(bytes) = hex::decode(ps.raw.trim_start_matches("0x")) {
-            let _ = p.send_raw_transaction(&bytes).await;
+    for h in ps.others.iter().filter_map(|s| s.parse::<FixedBytes<32>>().ok()) {
+        let Some(r) = p.get_transaction_receipt(h).await.map_err(|e| e.to_string())? else { continue };
+        let Ok(r) = crate::rpc::finalized(&p, r).await else { continue };
+        let Some(at) = r.block_number else { continue };
+        if matches!(crate::proof::prove_on(&p, h, at, None).await, Ok(crate::proof::Inclusion::Proven(other)) if other.agreed) {
+            clear_pending_shows(&[entry]);
+            return Ok(());
         }
     }
-    Err(format!("showing entry {entry_hex} ({tx:#x}) is still pending on chain; wait for it to settle before delisting"))
+    let settled_nonce = p.get_transaction_count(signer).block_id(crate::rpc::SETTLED).await.map_err(|e| e.to_string())?;
+    if settled_nonce <= ps.nonce {
+        // Rebroadcast the exact signed bytes (idempotent at `ps.nonce`) so a crash between recording and broadcast still mines.
+        if !ps.raw.is_empty() {
+            if let Ok(bytes) = hex::decode(ps.raw.trim_start_matches("0x")) {
+                let _ = p.send_raw_transaction(&bytes).await;
+            }
+        }
+        return Err(format!("showing entry {entry_hex} ({tx:#x}) is still pending on chain; wait for it to settle before delisting"));
+    }
+    // Nonce advanced without a proven receipt or a proven replacement of the node's own: never clear on one RPC's word.
+    Err(format!("showing entry {entry_hex} ({tx:#x}) has no proven receipt or proven replacement at nonce {}; wait for proof before delisting", ps.nonce))
 }
 
 /// Shows `proven` listings to `Listings.show` so their entries are credited on chain immediately at list time
@@ -380,7 +431,7 @@ pub async fn correct_credit(chain: &Chain, keys: &(dyn KeyStore + Sync), proven:
 
 #[cfg(test)]
 pub(crate) fn note_pending_show_for_test(entry: FixedBytes<32>, signer: Address, nonce: u64, tx: FixedBytes<32>) {
-    note_pending_shows(&[entry], signer, nonce, tx, &[]).unwrap();
+    note_pending_shows(&[entry], signer, nonce, tx, &[0x02, 0xab]).unwrap();
 }
 
 #[cfg(test)]
@@ -394,9 +445,20 @@ mod tests {
         let entry = FixedBytes::repeat_byte(0xab);
         let signer = Address::repeat_byte(0xcd);
         let tx = FixedBytes::repeat_byte(0xef);
+        let other = FixedBytes::repeat_byte(0x12);
         assert!(settle_pending_show(&chain, entry).await.is_ok());
+        // No pending shows file yet: noting a nonce is a no-op.
+        note_pending_show_nonce(signer, 3, other).unwrap();
         note_pending_shows(&[entry], signer, 3, tx, &[0x02, 0xab]).unwrap();
         assert!(pending_shows_path().exists());
+        // Recording a replacement tx at the same (signer, nonce) deduplicates and ignores unrelated signers/nonces.
+        note_pending_show_nonce(signer, 3, other).unwrap();
+        note_pending_show_nonce(signer, 3, other).unwrap();
+        note_pending_show_nonce(signer, 3, tx).unwrap();
+        note_pending_show_nonce(signer, 4, FixedBytes::repeat_byte(0x34)).unwrap();
+        let kept = load_pending_shows().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].others, vec![format!("{other:#x}")]);
         assert!(settle_pending_show(&chain, entry).await.is_err(), "pending show blocks delist while unsettled");
         clear_pending_shows(&[entry]);
         assert!(settle_pending_show(&chain, entry).await.is_ok(), "cleared show allows delist");

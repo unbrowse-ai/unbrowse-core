@@ -1451,6 +1451,9 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let entry_hex = format!("{entry:#x}");
     // Serialize entry-step read, relist write, and local listing marker update against concurrent `delist_route` (`BOOK`).
     let _book = listing::lock_book().await;
+    if let Some(prev_entry) = prev_listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()).filter(|p| *p != entry) {
+        chain::settle_pending_show(&node.chain, prev_entry).await?;
+    }
     let mut route = store::update_route(&id, |r| {
         if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&entry_hex)) {
             r.listing = Some(store::Listing { entry_id: entry_hex, tx: String::new(), listed_at: store::now(), live: true });
@@ -1582,27 +1585,35 @@ fn wallet_sends(node: St<'_>, by: alloy::primitives::Address, entry: alloy::prim
 async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let _book = listing::lock_book().await;
     let route = store::load_route(&id).ok_or("no such route")?;
-    // A body a claim has credited to this wallet is delisted on the chain. One no claim has shown yet has no entry: it
-    // is withdrawn between nodes, by no longer serving or spreading it (R2.16).
-    let entry = route.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok());
+    // A body a claim or `Listings.show` has credited to this wallet is delisted on the chain. Check the current marker
+    // and every earlier entry listed under this route ID so a superseded body can never remain live or pending on chain.
+    let mut entries: Vec<alloy::primitives::FixedBytes<32>> = Vec::new();
+    if let Some(e) = route.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()) {
+        entries.push(e);
+    }
+    for e in listing::entries_for_route(&node.chain, &id) {
+        if !entries.contains(&e) {
+            entries.push(e);
+        }
+    }
     let me = chain::owner_address(node.key()?)?;
     let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
     let mut left_to = None;
-    let tx = match entry {
-        Some(e) => {
-            chain::settle_pending_show(&node.chain, e).await?;
-            let on_chain = chain::entry_by_hash(&node.chain, e).await?.map(|(by, v)| (by, v.live));
-            match listing::entry_step(on_chain, false, me, wallet) {
-                listing::EntryStep::Node => chain::delist_entry(&node.chain, node.key()?, e, &route.what).await?,
-                listing::EntryStep::Wallet(by) => {
-                    left_to = Some((by, e));
-                    String::new()
+    let mut tx = String::new();
+    for &e in &entries {
+        chain::settle_pending_show(&node.chain, e).await?;
+        let on_chain = chain::entry_by_hash(&node.chain, e).await?.map(|(by, v)| (by, v.live));
+        match listing::entry_step(on_chain, false, me, wallet) {
+            listing::EntryStep::Node => {
+                let sent = chain::delist_entry(&node.chain, node.key()?, e, &route.what).await?;
+                if tx.is_empty() {
+                    tx = sent;
                 }
-                _ => String::new(),
             }
+            listing::EntryStep::Wallet(by) if left_to.is_none() => left_to = Some((by, e)),
+            _ => {}
         }
-        None => String::new(),
-    };
+    }
     let route = store::update_route(&id, |r| {
         r.share = Some(false);
         if let Some(l) = r.listing.as_mut() {
@@ -1615,7 +1626,7 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
     peers::listings_changed().await;
     share::stop_serving_own(node, &route.id).await;
     // The nodes that keep a copy or serve the site hear of it in seconds, and read the chain again.
-    if let Some(e) = entry {
+    for e in entries {
         share::announce_delist(node, &route.site, e).await;
     }
     node.events.emit("activity", ());
