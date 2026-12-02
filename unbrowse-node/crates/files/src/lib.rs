@@ -323,12 +323,23 @@ fn domain_witness_setting_dropped(mut contents: Value) -> Result<Value, String> 
     Ok(contents)
 }
 
+/// Settings version 6 caps any pre-upgrade `coin_dev_buy_bps` above the 1% default (100 bps) back to 100 bps now that
+/// automatic listing buys also auto-swap spendable USDC -> UNB (`decide.list-launch-and-use-to-own`), so an owner who
+/// raised the share under UNB-only wording must explicitly approve a higher share that includes USDC.
+fn dev_buy_usdc_cap_reapproved(mut contents: Value) -> Result<Value, String> {
+    let Some(fields) = contents.as_object_mut() else { return Err("settings is an object".into()) };
+    if fields.get("coin_dev_buy_bps").and_then(Value::as_u64).is_some_and(|b| b > 100) {
+        fields.insert("coin_dev_buy_bps".into(), Value::from(100u64));
+    }
+    Ok(contents)
+}
+
 // The node's own records (`app/src/store.rs`).
 pub const SETTINGS: Format = Format {
     name: "settings",
     file: "settings.json",
     shape: Shape::Fields,
-    steps: &[as_it_was, risky_defaults_off, signed_requests_only, bearer_off_unless_asked, domain_witness_setting_dropped],
+    steps: &[as_it_was, risky_defaults_off, signed_requests_only, bearer_off_unless_asked, domain_witness_setting_dropped, dev_buy_usdc_cap_reapproved],
 };
 pub const ROUTE: Format = fields("route", "routes/<id>.json");
 /// One line of the activity log: the log is appended to, never written over, so each line carries its version.
@@ -702,6 +713,16 @@ mod tests {
         assert_eq!(SETTINGS.decode(&off).unwrap(), json!({ "accept_bearer": false }), "the owner's off stays off");
         let fresh = SETTINGS.to_vec(&json!({ "paused": false })).unwrap();
         assert_eq!(SETTINGS.decode(&fresh).unwrap(), json!({ "paused": false }), "a new install's file says nothing, and reads as off");
+    }
+
+    #[test]
+    fn an_upgraded_node_caps_unb_only_dev_buy_until_reapproved() {
+        let old_high = json!({ "v": 5, "coin_dev_buy_bps": 5000 });
+        assert_eq!(SETTINGS.decode(old_high.to_string().as_bytes()).unwrap(), json!({ "coin_dev_buy_bps": 100 }));
+        let old_off = json!({ "v": 5, "coin_dev_buy_bps": 0 });
+        assert_eq!(SETTINGS.decode(old_off.to_string().as_bytes()).unwrap(), json!({ "coin_dev_buy_bps": 0 }));
+        let current_high = SETTINGS.to_vec(&json!({ "coin_dev_buy_bps": 5000 })).unwrap();
+        assert_eq!(SETTINGS.decode(&current_high).unwrap(), json!({ "coin_dev_buy_bps": 5000 }));
     }
 
     /// A release named on an agent's word before releases needed the owner's yes is dropped on upgrade; one a line

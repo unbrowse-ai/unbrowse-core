@@ -1447,18 +1447,35 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     // takes only from the owner's wallet, or one another contributor holds, isn't listed by saying so here: nothing
     // would spread it (`peers::ServedListings`).
     let entry = chain::content_entry_id(&content);
+    // Record the local listing marker as soon as `publish`/`republish` has written/shown the listing so even if the
+    // follow-up chain lookup fails transiently, `delete_route` refuses deletion and `delist_route`/`mend_listings`
+    // can still take the entry off chain.
+    let prev_listing = route.listing.clone();
+    let initial_listing = store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: store::now(), live: true };
+    let mut route = store::update_route(&id, |r| r.listing = Some(initial_listing))?.ok_or("the route was deleted while it was listed; delist the entry")?;
     let me = chain::owner_address(node.key()?)?;
     let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
     let on_chain = chain::entry_by_hash(&node.chain, entry).await?.map(|(by, e)| (by, e.live));
     let tx = match listing::entry_step(on_chain, true, me, wallet) {
         listing::EntryStep::Nothing => String::new(),
         listing::EntryStep::Node => chain::relist_entry(&node.chain, node.key()?, entry, &route.what).await?,
-        listing::EntryStep::Wallet(by) => return Err(wallet_sends(node, by, entry, true)?),
-        listing::EntryStep::Theirs => return Err("this body's entry on the chain is another contributor's, so it stays theirs to list".into()),
+        listing::EntryStep::Wallet(by) => {
+            let _ = store::update_route(&id, |r| r.listing = prev_listing);
+            return Err(wallet_sends(node, by, entry, true)?);
+        }
+        listing::EntryStep::Theirs => {
+            let _ = store::update_route(&id, |r| r.listing = prev_listing);
+            return Err("this body's entry on the chain is another contributor's, so it stays theirs to list".into());
+        }
     };
-    // Set on the record as it is now: a call that ran meanwhile keeps its stats.
-    let listing = store::Listing { entry_id: format!("{entry:#x}"), tx, listed_at: store::now(), live: true };
-    let route = store::update_route(&id, |r| r.listing = Some(listing))?.ok_or("the route was deleted while it was listed; delist the entry")?;
+    if !tx.is_empty() {
+        route = store::update_route(&id, |r| {
+            if let Some(l) = r.listing.as_mut() {
+                l.tx = tx;
+            }
+        })?
+        .ok_or("the route was deleted while it was listed; delist the entry")?;
+    }
     match listed {
         Some(p) => {
             peers::provide(node, &route.site).await;
