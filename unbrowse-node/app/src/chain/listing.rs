@@ -305,12 +305,9 @@ pub async fn show_listings(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: 
             }
             Ok(Some(format!("{:#x}", r.transaction_hash)))
         }
-        Err(e) => {
-            if !crate::rpc::unsettled(&e) {
-                clear_pending_shows(&shown_entries);
-            }
-            Err(e)
-        }
+        // Once `on_signed` persisted `PendingShow` before broadcast, keep it on any error (even an ambiguous broadcast
+        // error where the RPC may still have forwarded the signed bytes) so `settle_pending_show` resolves it from the chain.
+        Err(e) => Err(e),
     }
 }
 
