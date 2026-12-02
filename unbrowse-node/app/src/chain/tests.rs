@@ -3021,25 +3021,27 @@ async fn usdc_only_list_launch_and_feedback_stake_on_a_local_chain() {
     // Guard checks before funding: bps == 0, unlaunched entry, and empty wallet all skip cleanly.
     let orig = store::load_settings();
     store::save_settings(&store::Settings { coin_feedback_stake_bps: 0, ..orig.clone() }).unwrap();
-    assert!(coins::feedback_stake(&chain, &caller, entry).await.unwrap().is_none(), "disabled when bps == 0");
+    assert!(coins::feedback_stake(&chain, &caller, entry, None).await.unwrap().is_none(), "disabled when bps == 0");
     store::save_settings(&orig).unwrap();
-    assert!(coins::feedback_stake(&chain, &caller, FixedBytes::repeat_byte(0x99)).await.unwrap().is_none(), "unlaunched entry skipped");
-    assert!(coins::feedback_stake(&chain, &caller, entry).await.unwrap().is_none(), "empty wallet skips feedback stake");
+    assert!(coins::feedback_stake(&chain, &caller, FixedBytes::repeat_byte(0x99), None).await.unwrap().is_none(), "unlaunched entry skipped");
+    assert!(coins::feedback_stake(&chain, &caller, entry, None).await.unwrap().is_none(), "empty wallet skips feedback stake");
+    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 0.0))).await.unwrap().is_none(), "zero daily cap skips feedback stake");
 
     USDC::new(d.usdc, &dp).faucet(c_addr, d.usdc_units(500.0)).send().await.unwrap().get_receipt().await.unwrap();
-    let first = coins::feedback_stake(&chain, &caller, entry).await.expect("feedback stake").expect("staked");
+    let first = coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.expect("feedback stake").expect("staked");
     assert!(!first.tx.is_empty());
     let c_lots = CoinStakes::new(d.coins.coin_stakes, &p).lotsOf(coin, c_addr).call().await.unwrap();
     assert!(c_lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()), "caller's feedback coins are staked");
     assert_eq!(USDC::new(d.usdc, &p).allowance(c_addr, d.pool).call().await.unwrap(), U256::ZERO, "zero leftover pool allowance");
     // Once-per-route guard: both in-memory set and on-chain lotsOf (after clearing memory) send 0 writes.
     let nonce_before = p.get_transaction_count(c_addr).await.unwrap();
-    assert!(coins::feedback_stake(&chain, &caller, entry).await.unwrap().is_none(), "never stakes twice for the same route");
+    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.unwrap().is_none(), "never stakes twice for the same route");
     coins::clear_feedback_staked();
-    assert!(coins::feedback_stake(&chain, &caller, entry).await.unwrap().is_none(), "on-chain lotsOf blocks repeat stake after restart");
+    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.unwrap().is_none(), "on-chain lotsOf blocks repeat stake after restart");
     assert_eq!(p.get_transaction_count(c_addr).await.unwrap(), nonce_before, "zero writes on repeat verdict right");
 
-    // 3. Background pass (`launch_listed`) finishes a pending feedback buy whose initial stake failed without needing a second `right` verdict.
+    // 3. Background pass (`launch_listed`) cleans up stale pre-send records, stakes pending feedback buys without a
+    //    second `right` verdict, and marks already-staked records done without re-staking.
     let caller2 = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&caller2).unwrap();
     let c2_addr = owner_address(&caller2).unwrap();
@@ -3048,12 +3050,17 @@ async fn usdc_only_list_launch_and_feedback_stake_on_a_local_chain() {
     coins::buy(&chain, &caller2, entry, 10.0).await.expect("bought coins for pending feedback retry");
     let c2_held = coins::RouteCoin::new(coin, &p).balanceOf(c2_addr).call().await.unwrap();
     coins::clear_feedback_staked();
+    coins::note_feedback_started_for_test(d.coins.coin_stakes, coin, c2_addr, entry, 3600);
+    assert!(coins::launch_listed(&chain, &caller2).await.unwrap().is_empty(), "pre-send start record with no receipt never stakes unrelated coins");
+    coins::clear_feedback_staked();
     coins::note_feedback_bought_for_test(d.coins.coin_stakes, coin, c2_addr, entry, 3600, c2_held);
     let retried = coins::launch_listed(&chain, &caller2).await.expect("background pass stakes pending feedback buy");
     assert_eq!(retried.len(), 1, "pending feedback buy staked on background pass: {retried:?}");
     let c2_lots = CoinStakes::new(d.coins.coin_stakes, &p).lotsOf(coin, c2_addr).call().await.unwrap();
     assert!(c2_lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()), "caller2 pending feedback coins are now staked");
-    assert!(coins::launch_listed(&chain, &caller2).await.unwrap().is_empty(), "pending feedback buy is not staked a second time");
+    coins::clear_feedback_staked();
+    coins::note_feedback_bought_for_test(d.coins.coin_stakes, coin, c2_addr, entry, 3600, c2_held);
+    assert!(coins::launch_listed(&chain, &caller2).await.unwrap().is_empty(), "already-staked coin is marked done on-chain and not staked a second time");
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }
