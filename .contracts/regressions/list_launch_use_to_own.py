@@ -47,8 +47,8 @@ def main() -> int:
     judge_rs = read("unbrowse-node/app/src/api/judge.rs")
     if "feedback_stake(" not in judge_rs:
         errors.append("api/judge.rs: do_judge does not trigger feedback_stake on verdict right")
-    if "route.fetched" not in judge_rs or "route.stats.passed" not in judge_rs:
-        errors.append("api/judge.rs: missing network route + content-read (route.stats.passed > 0) guard")
+    if "route.fetched" not in judge_rs or "agent_read_route" not in judge_rs:
+        errors.append("api/judge.rs: missing network route + per-agent content-read (agent_read_route) guard")
 
     money_rs = read("unbrowse-node/app/src/money.rs")
     if "pub unb_held:" not in money_rs:

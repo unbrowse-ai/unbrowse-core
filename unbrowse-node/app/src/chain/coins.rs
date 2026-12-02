@@ -951,11 +951,10 @@ async fn swap_usdc_for_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), usdc_in:
 
 /// Reads wallet UNB + USDC above the gas reserve (excluding funds the owner already withdrew to this address,
 /// `paid_out_here`), runs `plan_auto_stake`, swaps only the missing USDC -> UNB when needed, and returns the exact UNB
-/// units now available to spend on the launch or feedback buy. Holds `SWAP_LOCK` across planning and swapping so
-/// concurrent auto-stakes on different coins cannot both plan against the same pre-swap balance and breach the gas
-/// reserve.
-async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps: u32, tag: &str) -> Result<U256, String> {
-    let _swap = SWAP_LOCK.lock().await;
+/// units now available to spend on the launch or feedback buy. Callers hold `SWAP_LOCK` across planning, swapping, and
+/// spending the UNB (`launch_units` / `buy_units`) so concurrent auto-stakes on different coins cannot double-count the
+/// same USDC or UNB balance.
+async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps: u32, tag: &str, swap: &tokio::sync::MutexGuard<'_, ()>) -> Result<U256, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let me = owner_signer(keys)?.address();
@@ -978,7 +977,7 @@ async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps
         return Ok(U256::ZERO);
     }
     if !plan.swap_usdc.is_zero() {
-        let _ = swap_usdc_for_unb(chain, keys, plan.swap_usdc, tag, &_swap).await?;
+        let _ = swap_usdc_for_unb(chain, keys, plan.swap_usdc, tag, swap).await?;
     }
     let held_now = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     Ok(plan.spend_unb.min(held_now))
@@ -1063,7 +1062,8 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
         if first_buys().iter().any(|b| b.entry == format!("{entry:#x}") && b.launch_tx.is_none()) {
             continue;
         }
-        let units = prepare_auto_stake_unb(chain, keys, bps, &format!("dev-buy-{entry:#x}")).await?;
+        let _swap = SWAP_LOCK.lock().await;
+        let units = prepare_auto_stake_unb(chain, keys, bps, &format!("dev-buy-{entry:#x}"), &_swap).await?;
         if units.is_zero() {
             continue;
         }
@@ -1078,6 +1078,7 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
             unb_f(units)
         );
         let result = launch_units(chain, keys, entry, units, Some(told)).await;
+        drop(_swap);
         let mut kept = first_buys();
         let at = kept.iter().position(|b| b.entry == record.entry && b.launch_tx.is_none());
         match result {
@@ -1202,6 +1203,11 @@ fn upsert_feedback_buy(key: (Address, Address), before: U256, bought: Option<U25
     save_feedback_buys(&all);
 }
 
+fn has_feedback_buy_record(key: (Address, Address)) -> bool {
+    let Ok(_g) = FEEDBACK_BUY_LOCK.lock() else { return false };
+    load_feedback_buys().iter().any(|r| feedback_key_matches(r, key))
+}
+
 fn note_feedback_buy_started(key: (Address, Address), before: U256) {
     upsert_feedback_buy(key, before, None);
 }
@@ -1289,12 +1295,24 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
         return Ok(None);
     }
     let delay = fetch_delay(chain, keys).await?.max(1);
+    let buy_key = coin_key("buy", entry);
+    match inflight::settle(&p, &buy_key).await? {
+        Settled::Waiting(_) => return Ok(None),
+        Settled::Landed(_, r) => {
+            inflight::done(&buy_key)?;
+            if let Some((_, coins)) = bought_in(&r, coin, me).filter(|(_, c)| !c.is_zero()) {
+                note_feedback_bought(key, coins);
+            }
+        }
+        Settled::Clear => {}
+    }
     let held_coins = RouteCoin::new(coin, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     // If an earlier feedback buy landed and its stake failed, stake those already-purchased coins instead of buying again.
     let bought = if let Some(pending) = pending_feedback_buy(key, held_coins) {
         pending
     } else {
-        let units = prepare_auto_stake_unb(chain, keys, bps, &format!("feedback-{entry:#x}")).await?;
+        let _swap = SWAP_LOCK.lock().await;
+        let units = prepare_auto_stake_unb(chain, keys, bps, &format!("feedback-{entry:#x}"), &_swap).await?;
         if units.is_zero() {
             return Ok(None);
         }
@@ -1303,17 +1321,21 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
             f64::from(bps) / 100.0,
             unb_f(units)
         );
-        note_feedback_buy_started(key, held_coins);
+        let had_record = has_feedback_buy_record(key);
+        if !had_record {
+            note_feedback_buy_started(key, held_coins);
+        }
         let (_, newly_bought) = match buy_units(chain, keys, entry, units, Some(note)).await {
             Ok(bought) => bought,
             Err(e) => {
-                if !crate::rpc::unsettled(&e) {
+                if !had_record && !crate::rpc::unsettled(&e) && matches!(inflight::settle(&p, &buy_key).await, Ok(Settled::Clear)) {
                     clear_feedback_bought(key);
                 }
                 return Err(e);
             }
         };
         note_feedback_bought(key, newly_bought);
+        drop(_swap);
         newly_bought
     };
     let staked = stake_units(chain, keys, entry, bought, delay).await?;
@@ -1942,7 +1964,9 @@ mod tests {
         // Pending bought coins are persisted on disk and reused across retries/restarts instead of buying a second batch.
         assert_eq!(pending_feedback_buy(key, U256::from(50u64)), None);
         // A timed-out buy that lands late is recovered from the balance delta over pre-buy balance.
+        assert!(!has_feedback_buy_record(key));
         note_feedback_buy_started(key, U256::from(25u64));
+        assert!(has_feedback_buy_record(key));
         assert_eq!(pending_feedback_buy(key, U256::from(25u64)), None);
         assert_eq!(pending_feedback_buy(key, U256::from(80u64)), Some(U256::from(55u64)));
         note_feedback_bought(key, U256::from(100u64));
@@ -1951,6 +1975,7 @@ mod tests {
         assert_eq!(pending_feedback_buy(key, U256::from(60u64)), Some(U256::from(60u64)));
         assert_eq!(pending_feedback_buy(key, U256::ZERO), None);
         clear_feedback_bought(key);
+        assert!(!has_feedback_buy_record(key));
         assert_eq!(pending_feedback_buy(key, U256::from(100u64)), None);
         retry.commit();
         drop(retry);
