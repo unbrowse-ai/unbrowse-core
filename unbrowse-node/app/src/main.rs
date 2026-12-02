@@ -1586,7 +1586,13 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
     let _book = listing::lock_book().await;
     let route = store::load_route(&id).ok_or("no such route")?;
     // A body a claim or `Listings.show` has credited to this wallet is delisted on the chain. Check the current marker
-    // and every earlier entry listed under this route ID so a superseded body can never remain live or pending on chain.
+    // and every earlier entry listed under this route ID so a superseded body can never remain live or pending on chain,
+    // while skipping any entry still actively listed by another live local route that shares the same body.
+    let live_elsewhere: std::collections::BTreeSet<alloy::primitives::FixedBytes<32>> = store::load_routes()
+        .into_iter()
+        .filter(|r| r.id != id)
+        .filter_map(|r| r.listing.filter(|l| l.live)?.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok())
+        .collect();
     let mut entries: Vec<alloy::primitives::FixedBytes<32>> = Vec::new();
     if let Some(e) = route.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()) {
         entries.push(e);
@@ -1596,6 +1602,7 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
             entries.push(e);
         }
     }
+    entries.retain(|e| !live_elsewhere.contains(e));
     let me = chain::owner_address(node.key()?)?;
     let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
     let mut left_to = None;
@@ -1763,7 +1770,8 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
     for a in agents::list() {
         if let Ok((spent, cap)) = chain::agent_spend(&node.chain, node.key()?, a.index, epoch).await {
-            out.push(AgentSpend { index: a.index, spent, cap });
+            let feedback = chain::coins::feedback_spent_by_agent(a.index, epoch).unwrap_or(0.0);
+            out.push(AgentSpend { index: a.index, spent: spent + feedback, cap });
         }
     }
     Ok(out)
