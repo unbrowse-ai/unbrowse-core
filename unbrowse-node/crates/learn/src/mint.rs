@@ -163,12 +163,17 @@ const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(t
 
 /// Closes the browser a walk opened through the browser program when the walk ends, however it ends. Nothing comes back
 /// to a walk's session, so a browser left open only holds the site's profile against the next one that needs it.
-struct ClosesWithTheWalk<'a>(&'a dyn Fn(&[&str]) -> Result<String, MintError>);
+struct ClosesWithTheWalk<'a> {
+    ab: &'a dyn Fn(&[&str]) -> Result<String, MintError>,
+    program: &'a str,
+    session: &'a str,
+}
 
 impl Drop for ClosesWithTheWalk<'_> {
     fn drop(&mut self) {
         // A walk that was stopped closes its browser all the same: the close is the one command a stop must not cut.
-        let _ = unstopped(|| (self.0)(&["close"]));
+        let _ = unstopped(|| (self.ab)(&["close"]));
+        forget_program_session(self.program, self.session, None);
     }
 }
 
@@ -250,15 +255,32 @@ fn program_session_file(home: &std::path::Path, s: &ProgramSession) -> std::path
 /// Notes a session of the browser program the node gives a command in (`sockets`: the folder it names for the
 /// program's files, if it names one), once.
 pub fn noted_program_session(program: &str, session: &str, sockets: Option<&std::path::Path>) {
+    noted_program_session_in(&unbrowse_files::private::home(), program, session, sockets);
+}
+
+fn noted_program_session_in(home: &std::path::Path, program: &str, session: &str, sockets: Option<&std::path::Path>) {
     let s = ProgramSession { program: program.to_string(), session: session.to_string(), sockets: sockets.map(std::path::Path::to_path_buf) };
     let new = PROGRAM_SESSIONS.lock().map(|mut all| all.insert(s.clone())).unwrap_or(false);
     if new {
-        let home = unbrowse_files::private::home();
-        let _ = std::fs::create_dir_all(program_sessions_dir(&home));
+        let _ = std::fs::create_dir_all(program_sessions_dir(home));
         if let Ok(text) = serde_json::to_string(&s) {
-            let _ = std::fs::write(program_session_file(&home, &s), text);
+            let _ = std::fs::write(program_session_file(home, &s), text);
         }
     }
+}
+
+/// Forgets a browser program session after its walk closes cleanly, removing it from memory and deleting its
+/// `program-*.session` record so `browsers-launched/` does not accumulate stale files.
+pub fn forget_program_session(program: &str, session: &str, sockets: Option<&std::path::Path>) {
+    forget_program_session_in(&unbrowse_files::private::home(), program, session, sockets);
+}
+
+fn forget_program_session_in(home: &std::path::Path, program: &str, session: &str, sockets: Option<&std::path::Path>) {
+    let s = ProgramSession { program: program.to_string(), session: session.to_string(), sockets: sockets.map(std::path::Path::to_path_buf) };
+    if let Ok(mut all) = PROGRAM_SESSIONS.lock() {
+        all.remove(&s);
+    }
+    let _ = std::fs::remove_file(program_session_file(home, &s));
 }
 
 /// The folder the program keeps a session's files in: the one the node named, else the program's default for this
@@ -313,7 +335,7 @@ pub fn close_program_sessions(home: &std::path::Path) -> usize {
 /// whose node ended without closing it (a test process, a crash), never holds a browser for good. Stated to the
 /// program on every command; left unstated, the program's own default waited an hour and never closed one it took for
 /// a person's.
-pub const PROGRAM_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+pub const PROGRAM_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 thread_local! {
     /// The stop flag of the ask this thread works for ([`stops_with`]), handed to each walk it starts.
@@ -1023,7 +1045,7 @@ impl BrowserMint {
         };
         let asked = url::Url::parse(root).map_err(|e| MintError::Browser(format!("{root}: {e}")))?;
         ab(&["close"])?;
-        let _closes = ClosesWithTheWalk(&ab);
+        let _closes = ClosesWithTheWalk { ab: &ab, program: &self.browser, session: &self.session };
         std::thread::sleep(CLOSE_WAIT);
         // Pass one opens the front door headless. If a challenge blocks,
         // pass two escalates to headed so a person can finish it.
@@ -1422,6 +1444,10 @@ impl BrowserMint {
                     }
                     return Err(MintError::Browser(format!("the site's browser is open, so this walk can't open it: {e}")));
                 }
+                if !should_fallback_to_program(&e) {
+                    eprintln!("[mint] in-process engine failed (not falling back to browser program): {e}");
+                    return Err(MintError::Browser(e));
+                }
                 eprintln!("[mint] in-process engine: {e}");
                 return Ok(None);
             }
@@ -1431,6 +1457,26 @@ impl BrowserMint {
         // through to the CLI path.
         Ok(Some(session))
     }
+}
+
+/// Whether an in-process engine failure should fall back to spawning the external browser program (`mint_by_program`).
+/// Fallback exists for machines where the in-process engine has no browser or cannot reach a configured CDP endpoint.
+/// Resource exhaustion (EMFILE / too many open files), launch timeouts, and broken CDP pipes mean the host is already
+/// overloaded: spawning an external daemon and popping headed retry windows compounds a Chrome storm instead of
+/// recovering from it.
+fn should_fallback_to_program(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    const DO_NOT_FALLBACK: &[&str] = &[
+        "Too many open files",
+        "os error 24",
+        "Timeout waiting for Chrome",
+        "Failed to duplicate CDP socket",
+        "no pipe for the browser's debugger",
+        "CDP WebSocket",
+        "Resource temporarily unavailable",
+        "Cannot allocate memory",
+    ];
+    !DO_NOT_FALLBACK.iter().any(|needle| lower.contains(&needle.to_ascii_lowercase()))
 }
 
 /// Whether an error is the site's answer rather than a launch failure: the engine says what the page was.
@@ -1779,7 +1825,7 @@ impl BrowserMint {
             Ok(String::from_utf8_lossy(&out.stdout).to_string())
         };
         ab(&["close"])?;
-        let _closes = ClosesWithTheWalk(&ab);
+        let _closes = ClosesWithTheWalk { ab: &ab, program: &self.browser, session: &self.session };
         std::thread::sleep(CLOSE_WAIT);
         let mut landed = false;
         for attempt in 0..4 {
@@ -3106,6 +3152,55 @@ mod tests {
         let mut sent: Vec<&str> = cookies[0].split("; ").collect();
         sent.sort();
         assert_eq!(sent, ["sid=s1", "wide=w1"], "the host's and the domain's cookie at the root, not another site's nor one for another path");
+    }
+
+    #[test]
+    fn in_process_resource_or_timeout_failure_does_not_spawn_program_storm() {
+        for fatal in [
+            "Failed to launch Chrome: Too many open files (os error 24)",
+            "Failed to duplicate CDP socket: Too many open files (os error 24)",
+            "no pipe for the browser's debugger",
+            "Timeout waiting for Chrome to start",
+            "CDP WebSocket connect failed: IO error",
+            "Resource temporarily unavailable (os error 35)",
+            "Cannot allocate memory (os error 12)",
+        ] {
+            assert!(!should_fallback_to_program(fatal), "must not fall back to external program on: {fatal}");
+        }
+        for fallback_ok in [
+            "Chrome not found. Run 'agent-browser install' or set CHROME_PATH.",
+            "cdp endpoint: error sending request for url (http://127.0.0.1:9/json/version)",
+        ] {
+            assert!(should_fallback_to_program(fallback_ok), "expected fallback allowed for: {fallback_ok}");
+        }
+    }
+
+    #[test]
+    fn closing_a_walk_removes_its_program_session_record() {
+        let home = scratch("forget-program-session");
+        let program = "agent-browser-test";
+        let session = format!("route-client-test-{}", std::process::id());
+        noted_program_session_in(&home, program, &session, None);
+        let rec = program_session_file(
+            &home,
+            &ProgramSession { program: program.to_string(), session: session.clone(), sockets: None },
+        );
+        assert!(rec.exists(), "session record should be written when noted");
+        forget_program_session_in(&home, program, &session, None);
+        assert!(!rec.exists(), "session record should be deleted when forgotten");
+        // Verify ClosesWithTheWalk invokes close on drop.
+        let closed = std::cell::Cell::new(false);
+        {
+            let ab = |args: &[&str]| -> Result<String, MintError> {
+                if args == ["close"] {
+                    closed.set(true);
+                }
+                Ok(String::new())
+            };
+            let _guard = ClosesWithTheWalk { ab: &ab, program, session: &session };
+        }
+        assert!(closed.get(), "ClosesWithTheWalk must send close on drop");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
 
