@@ -405,6 +405,9 @@ pub const EPOCH_FLOOR: Format = fields("epoch-floor", "<chain>/epoch-floor.json"
 pub const ALLOWANCE_RESETS: Format = items("allowance-resets", "<chain>/allowance-resets.json");
 /// The launches the listing's first buy made and the stakes of what they bought (`app/src/chain/coins.rs`).
 pub const COIN_FIRST_BUYS: Format = items("coin-first-buys", "<chain>/coin-first-buys.json");
+/// In-progress or un-staked post-read feedback buys (`app/src/chain/coins.rs`, `coin.use-to-own`), persisted so a
+/// restart between buy and stake never purchases a second batch.
+pub const COIN_FEEDBACK_BUYS: Format = items("coin-feedback-buys", "<chain>/coin-feedback-buys.json");
 /// What the owner's agent and the owner said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec
 /// ch. 8).
 pub const BOUNTY_AUTO: Format =
@@ -485,6 +488,7 @@ pub const ALL: &[&Format] = &[
     &GAS_SPENT,
     &ALLOWANCE_RESETS,
     &COIN_FIRST_BUYS,
+    &COIN_FEEDBACK_BUYS,
     &TOWER_GAS,
     &HEADER_CHAIN,
     &UNWITNESSED,

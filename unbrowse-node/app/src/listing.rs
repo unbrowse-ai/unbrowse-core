@@ -1235,6 +1235,12 @@ async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
     }
 }
 
+/// Serializes local listing-state transitions (such as `delist_route`) against background `Listings.show` retries so a
+/// retry can never credit an entry on chain after the owner delists or deletes it.
+pub async fn lock_book() -> tokio::sync::MutexGuard<'static, ()> {
+    BOOK.lock().await
+}
+
 /// Retries `Listings.show` for any live rooted listing in this node's book whose initial show failed transiently.
 pub async fn show_pending_on_chain(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) {
     let Ok(d) = chain.deployed() else { return };

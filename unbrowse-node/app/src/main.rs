@@ -1554,6 +1554,7 @@ fn wallet_sends(node: St<'_>, by: alloy::primitives::Address, entry: alloy::prim
 /// it again (`autolist::share_route`). An entry only the owner's wallet can delist answers an error saying what it sends:
 /// the node has done its part, and the network still shows the entry.
 async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
+    let _book = listing::lock_book().await;
     let route = store::load_route(&id).ok_or("no such route")?;
     // A body a claim has credited to this wallet is delisted on the chain. One no claim has shown yet has no entry: it
     // is withdrawn between nodes, by no longer serving or spreading it (R2.16).
@@ -1583,6 +1584,7 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
         }
     })?
     .ok_or("the entry is delisted; the route was deleted meanwhile")?;
+    drop(_book);
     peers::listings_changed().await;
     share::stop_serving_own(node, &route.id).await;
     // The nodes that keep a copy or serve the site hear of it in seconds, and read the chain again.

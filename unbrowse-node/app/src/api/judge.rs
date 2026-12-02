@@ -75,16 +75,23 @@ fn agent_read_route(agent_index: u32, route_id: &str) -> bool {
     AGENT_READ_NETWORK.lock().is_ok_and(|s| s.contains(&(agent_index, route_id.to_string())))
 }
 
-/// Runs `do_judge` and, when the agent that successfully read a network route's returned content
+/// Loads a route for `unbrowse_judge` by its local route ID, a retired route ID, or the chain entry ID (`0x...`) that
+/// `unbrowse_do` returns on the first successful call of a network route (`share::cached`).
+fn load_for_judge(id: &str) -> Option<store::Route> {
+    store::load_route(id).or_else(|| store::load_retired(id)).or_else(|| crate::share::cached(id))
+}
+
+/// Runs `do_judge` and, when the owner's local agent that successfully read a network route's returned content
 /// (`route.fetched` + `route.stats.passed > 0` + `agent_read_route`) confirms `verdict: "right"`, triggers post-read
-/// 1% feedback staking (`coin.use-to-own`).
+/// 1% feedback staking (`coin.use-to-own`). Remote/gateway/public keys never spend the owner's wallet directly outside
+/// their daily spending cap.
 pub(super) async fn do_judge_and_stake(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, Fail> {
     let mut out = do_judge(a, args)?;
     let wrong = text_arg(args, "verdict") == "wrong";
     let id = text_arg(args, "route_id");
-    if !wrong && agent_read_route(a.index, &id) {
-        if let Some(route) = store::load_route(&id) {
-            if route.stats.passed > 0 {
+    if !wrong && a.gateway.is_none() && crate::remote::arrived_via().is_none() {
+        if let Some(route) = load_for_judge(&id) {
+            if agent_read_route(a.index, &route.id) && route.stats.passed > 0 {
                 if let Some(entry) = route.fetched.as_ref().and_then(|f| f.entry_id.parse::<alloy::primitives::B256>().ok()) {
                     if let Ok(keys) = node.key() {
                         match crate::chain::coins::feedback_stake(&node.chain, keys, entry).await {
@@ -118,9 +125,9 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
     let writes = args.get("writes").and_then(Value::as_bool);
     // A route a newer one replaced answered the agent all the same, so it can still be judged.
     // It comes back only once the verdict is one the node keeps: a refused one leaves it retired.
-    let route = store::load_route(&id)
-        .or_else(|| store::load_retired(&id))
+    let route = load_for_judge(&id)
         .ok_or((StatusCode::NOT_FOUND, "no such route on this node: judge a route by the id an unbrowse_do or unbrowse_call reply named".to_string()))?;
+    let rid = route.id.clone();
     let page = match url.is_empty() {
         true => None,
         false => Some(store::page_key(&url).ok_or((StatusCode::BAD_REQUEST, "url isn't a page's address".to_string()))?),
@@ -155,10 +162,10 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
         return Err((StatusCode::CONFLICT, "this route is named by its listing on the network, so it isn't renamed here: judge the page wrong (url) instead, or report it with unbrowse_report".into()));
     }
     let by = a.name.clone();
-    if store::load_route(&id).is_none() {
-        let _ = store::restore_retired(&id);
+    if store::load_route(&rid).is_none() {
+        let _ = store::restore_retired(&rid);
     }
-    let judged = store::update_route(&id, |r| {
+    let judged = store::update_route(&rid, |r| {
         if let Some(page) = &page {
             let kept: Vec<store::WrongPage> = r.judged.wrong.iter().filter(|w| !r.same_page(&w.page, page)).cloned().collect();
             r.judged.wrong = kept;
@@ -274,13 +281,24 @@ mod tests {
         let out = do_judge_and_stake(&node, &other, &json!({ "route_id": "net-route", "verdict": "right", "url": "https://shop.example/?q=lamps" })).await.unwrap();
         assert!(out["next"].as_str().unwrap().starts_with("Kept:"));
 
-        // After the judging agent itself read the network route: verdict right enters feedback_stake and never fails judge,
-        // while the same-name sibling agent remains unauthorized.
+        // After the judging agent itself read the network route: verdict right works by local route_id AND by the chain
+        // entry_id returned on the first unbrowse_do network reply, while the same-name sibling agent remains unauthorized.
         note_agent_call(a.index, &route, true);
         assert!(agent_read_route(a.index, "net-route"));
         assert!(!agent_read_route(other.index, "net-route"));
+        let entry_id = route.fetched.as_ref().unwrap().entry_id.clone();
+        let out = do_judge_and_stake(&node, &a, &json!({ "route_id": entry_id, "verdict": "right" })).await.unwrap();
+        assert_eq!(out["route"]["id"], "net-route");
         let out = do_judge_and_stake(&node, &a, &json!({ "route_id": "net-route", "verdict": "right", "url": "https://shop.example/?q=lamps" })).await.unwrap();
         assert!(out["judged"].is_object());
+
+        // Remote/gateway keys cannot trigger owner-wallet feedback staking even after reading a network route.
+        let mut remote = a.clone();
+        remote.index = a.index + 2;
+        remote.gateway = Some("unbrowse.ai".into());
+        note_agent_call(remote.index, &route, true);
+        let out = do_judge_and_stake(&node, &remote, &json!({ "route_id": "net-route", "verdict": "right" })).await.unwrap();
+        assert!(out["next"].as_str().unwrap().starts_with("Kept:"));
 
         // Verdict wrong skips feedback_stake even after passing reads.
         let out = do_judge_and_stake(&node, &a, &json!({ "route_id": "net-route", "verdict": "wrong", "url": "https://shop.example/?q=lamps", "why": "stale data" })).await.unwrap();
