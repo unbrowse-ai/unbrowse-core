@@ -180,23 +180,32 @@ pub fn domain_hash(domain: &str) -> FixedBytes<32> {
 
 /// Shows `proven` listings to `Listings.show` so their entries are credited on chain immediately at list time
 /// (`decide.list-launch-and-use-to-own`, `coin.dev-buy`), allowing `RouteCoins.launch` to run in the same listing flow
-/// without waiting for a first paid claim. Returns `None` when nothing is left to show or the dry-run is refused.
+/// without waiting for a first paid claim. Returns `Ok(Some(""))` when every entry is already credited on chain,
+/// `Ok(Some(tx))` when `show` landed, `Ok(None)` when `proven` is empty, and `Err(_)` on any RPC/dry-run failure so
+/// callers keep the listing unshown and retry later.
 pub async fn show_listings(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &[crate::listing::Proven]) -> Result<Option<String>, String> {
     if proven.is_empty() {
         return Ok(None);
     }
     let d = chain.deployed()?;
+    let mut shown = Vec::new();
+    for pr in proven {
+        let entry = super::entry_id(&pr.listing.route_id);
+        if super::entry_by_hash(chain, entry).await?.is_some() {
+            continue;
+        }
+        if let Ok(s) = pr.shown() {
+            shown.push(s);
+        }
+    }
+    if shown.is_empty() {
+        return Ok(Some(String::new()));
+    }
     let p = as_signer(owner_signer(keys)?).await?;
     let ls = listings_of(&p, &d).await?;
-    let shown: Vec<_> = proven.iter().filter_map(|pr| pr.shown().ok()).collect();
-    if shown.is_empty() {
-        return Ok(None);
-    }
     let at = ListingsDigest::new(ls, &p);
     let call = at.show(shown);
-    if call.call().await.is_err() {
-        return Ok(None);
-    }
+    call.call().await.map_err(|e| format!("showing the listing on chain: {e}"))?;
     Ok(Some(send!(call, "showing the listing on chain")))
 }
 
