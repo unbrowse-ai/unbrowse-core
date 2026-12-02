@@ -1299,6 +1299,7 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
     if coin == Address::ZERO {
         return Ok(None);
     }
+    let coin = verify_coin(&p, &d, entry).await?.coin;
     let key = (c.coin_stakes, coin);
     let Some(mut guard) = FeedbackGuard::try_acquire(key)? else {
         return Ok(None);
@@ -1314,7 +1315,7 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
         return Ok(None);
     }
     let delay = fetch_delay(chain, keys).await?.max(1);
-    let buy_key = coin_key("buy", entry);
+    let buy_key = coin_key("buy", coin);
     match inflight::settle(&p, &buy_key).await? {
         Settled::Waiting(_) => return Ok(None),
         Settled::Landed(_, r) => {
