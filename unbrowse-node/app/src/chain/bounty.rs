@@ -344,7 +344,7 @@ pub async fn bounty_settle(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64)
     if let Err(e) = call.call().await {
         // A settle the pool's mean holds back (`Unsteady`) is tried again later: the samples that bring the mean to the
         // price start now.
-        let _ = super::sample_pool_if_held(chain, keys, "settling a bounty").await;
+        let _ = super::sample_pool_if_held(chain, keys).await;
         return Err(format!("bounty #{id} can't be settled now (only after its deadline, once, at a steady price): {e}"));
     }
     let tx = send!(call, "settling a bounty");
