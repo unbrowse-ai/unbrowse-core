@@ -1191,6 +1191,45 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     Ok(proven)
 }
 
+static SHOWN_LEAVES: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<FixedBytes<32>>>> = std::sync::LazyLock::new(Default::default);
+
+fn leaf_shown(leaf: &FixedBytes<32>) -> bool {
+    SHOWN_LEAVES.lock().is_ok_and(|s| s.contains(leaf))
+}
+
+/// Shows every rooted listing not yet confirmed credited via `Listings.show`, caching shown leaves only once on-chain
+/// credit is confirmed so transient RPC failures automatically retry on the next pass (`decide.list-launch-and-use-to-own`).
+async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &Book) -> bool {
+    let pending: Vec<(FixedBytes<32>, Proven)> = book.listings.iter().filter(|k| k.root.is_some() && !leaf_shown(&k.leaf)).filter_map(|k| book.proven(k).map(|p| (k.leaf, p))).collect();
+    if pending.is_empty() {
+        return false;
+    }
+    let proven: Vec<Proven> = pending.iter().map(|(_, p)| p.clone()).collect();
+    match chain::show_listings(chain, keys, &proven).await {
+        Ok(Some(tx)) => {
+            if let Ok(mut s) = SHOWN_LEAVES.lock() {
+                for (leaf, _) in pending {
+                    s.insert(leaf);
+                }
+            }
+            !tx.is_empty()
+        }
+        Ok(None) => false,
+        Err(e) => {
+            eprintln!("listings: showing rooted listings: {e}");
+            false
+        }
+    }
+}
+
+/// Retries `Listings.show` for any rooted listing in this node's book whose initial show failed transiently.
+pub async fn show_pending_on_chain(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) {
+    let Ok(d) = chain.deployed() else { return };
+    let _held = BOOK.lock().await;
+    let Ok(book) = store::read_json_strict::<Book>(&book_path(&d), &unbrowse_files::LISTINGS) else { return };
+    show_unshown(chain, keys, &book).await;
+}
+
 /// Puts every listing not yet under a posted root under one: sends their leaves to the reserve's poster when this node
 /// uses it, and takes any root it has posted holding them; else posts one root over them itself and records it with its
 /// leaf list. Immediately shows newly rooted listings on `Listings.show` so each entry is credited on chain at list
@@ -1198,15 +1237,13 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
 async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &mut Book) -> Result<(), String> {
     let leaves: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none() && k.signed()).map(|k| k.leaf).collect();
     if leaves.is_empty() {
+        show_unshown(chain, keys, book).await;
         return Ok(());
     }
     if let Some(at) = crate::reserve::endpoint() {
         crate::reserve::send(chain, keys, &at, &leaves).await?;
-        let placed = adopt(chain, book, &crate::reserve::fetch_roots(&at, 0).await?).await;
-        let proven: Vec<Proven> = book.listings.iter().filter(|k| placed.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect();
-        if let Err(e) = chain::show_listings(chain, keys, &proven).await {
-            eprintln!("listings: showing rooted listings: {e}");
-        }
+        let _ = adopt(chain, book, &crate::reserve::fetch_roots(&at, 0).await?).await;
+        show_unshown(chain, keys, book).await;
         return Ok(());
     }
     let (root, _) = positional(&leaves);
@@ -1215,10 +1252,7 @@ async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
         k.root = Some(root);
     }
     book.roots.push(Posted { root, leaves: leaves.clone(), block, tx });
-    let proven: Vec<Proven> = book.listings.iter().filter(|k| leaves.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect();
-    if let Err(e) = chain::show_listings(chain, keys, &proven).await {
-        eprintln!("listings: showing rooted listings: {e}");
-    }
+    show_unshown(chain, keys, book).await;
     Ok(())
 }
 
@@ -1255,6 +1289,13 @@ pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sy
     let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
     let waiting: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none() && k.signed()).map(|k| k.leaf).collect();
     if waiting.is_empty() {
+        let showed = show_unshown(chain, keys, &book).await;
+        drop(_held);
+        if showed {
+            if let Err(e) = chain::coins::launch_listed(chain, keys).await {
+                eprintln!("coins: {e}");
+            }
+        }
         return Ok(vec![]);
     }
     let proven = match crate::reserve::endpoint() {
@@ -1267,12 +1308,9 @@ pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sy
             // A leaf the poster lost (a restart before it posted) is sent again: the poster takes each once.
             crate::reserve::send(chain, keys, &at, &waiting).await?;
             let placed = adopt(chain, &mut book, &crate::reserve::fetch_roots(&at, 0).await?).await;
-            let adopted: Vec<Proven> = book.listings.iter().filter(|k| placed.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect();
-            if let Err(e) = chain::show_listings(chain, keys, &adopted).await {
-                eprintln!("listings: showing adopted listings: {e}");
-            }
+            show_unshown(chain, keys, &book).await;
             store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
-            adopted
+            book.listings.iter().filter(|k| placed.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect()
         }
     };
     drop(_held);

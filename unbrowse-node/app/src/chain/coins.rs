@@ -910,14 +910,19 @@ pub fn plan_auto_stake(i: AutoStakeInputs) -> AutoStakePlan {
     AutoStakePlan { swap_usdc: need, spend_unb: target }
 }
 
+static SWAP_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
 /// Swaps exact `usdc_in` USDC from the owner's wallet into UNB through the deployment's verified UNB/USDC pool
-/// (`UnbPool` / `V4UnbPool`), guarded by `steadyQuoteUnbOut`, `TRADE_SLIPPAGE_BPS`, `inflight`, and an exact allowance
-/// taken back after (`decide.list-launch-and-use-to-own`). Returns the UNB units received.
+/// (`UnbPool` / `V4UnbPool`), guarded by `SWAP_LOCK`, `steadyQuoteUnbOut`, `TRADE_SLIPPAGE_BPS`, `inflight`, and an
+/// exact allowance taken back after (`decide.list-launch-and-use-to-own`). Returns the UNB units received.
 async fn swap_usdc_for_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), usdc_in: U256, tag: &str) -> Result<U256, String> {
     let d = chain.deployed()?;
     if d.pool == Address::ZERO || usdc_in.is_zero() {
         return Ok(U256::ZERO);
     }
+    // Serialize the entire approve -> swap -> allowance_after -> balance delta window so concurrent auto-stakes on
+    // different coins never share or overwrite each other's USDC -> pool allowance.
+    let _swap = SWAP_LOCK.lock().await;
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
     let pool = UnbPool::new(d.pool, &p);
@@ -946,14 +951,16 @@ async fn swap_usdc_for_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), usdc_in:
     Ok(got)
 }
 
-/// Reads wallet UNB + USDC above the gas reserve, runs `plan_auto_stake`, swaps only the missing USDC -> UNB when
-/// needed, and returns the exact UNB units now available to spend on the launch or feedback buy.
+/// Reads wallet UNB + USDC above the gas reserve (excluding funds the owner already withdrew to this address,
+/// `paid_out_here`), runs `plan_auto_stake`, swaps only the missing USDC -> UNB when needed, and returns the exact UNB
+/// units now available to spend on the launch or feedback buy.
 async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps: u32, tag: &str) -> Result<U256, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let me = owner_signer(keys)?.address();
     let held_unb = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
-    let wallet_usdc = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let paid_out = super::wallet::paid_out_here()?;
+    let wallet_usdc = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?.saturating_sub(paid_out);
     let gas_reserve_usdc = d.usdc_units(super::wallet::gas_keep(chain, &p, &d).await?);
     let one_usdc = d.usdc_units(1.0);
     let unb_per_usdc = if d.pool != Address::ZERO { UnbPool::new(d.pool, &p).steadyQuoteUnbOut(one_usdc).call().await.unwrap_or(U256::ZERO) } else { U256::ZERO };
@@ -989,6 +996,8 @@ pub fn first_buy_units(held: U256, bps: u32) -> U256 {
 /// launches nothing, and the route stays listed. Never twice: an entry with a coin is passed by, a launch or stake
 /// that may still land is not sent again, and one the node lost sight of is taken up once it lands.
 pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec<String>, String> {
+    // Retry any rooted listings whose initial `Listings.show` failed transiently before scanning credited entries.
+    crate::listing::show_pending_on_chain(chain, keys).await;
     let d = chain.deployed()?;
     let Ok(c) = coins_of(&d) else { return Ok(Vec::new()) };
     let p = ProviderBuilder::new().connect_http(url());
@@ -1130,6 +1139,25 @@ async fn stake_first_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec<St
 }
 
 static FEEDBACK_STAKED: LazyLock<std::sync::Mutex<BTreeSet<(Address, Address)>>> = LazyLock::new(Default::default);
+static FEEDBACK_BOUGHT: LazyLock<std::sync::Mutex<std::collections::BTreeMap<(Address, Address), U256>>> = LazyLock::new(Default::default);
+
+fn pending_feedback_buy(key: (Address, Address), held: U256) -> Option<U256> {
+    let recorded = FEEDBACK_BOUGHT.lock().ok()?.get(&key).copied()?;
+    let usable = recorded.min(held);
+    (!usable.is_zero()).then_some(usable)
+}
+
+fn note_feedback_bought(key: (Address, Address), bought: U256) {
+    if let Ok(mut m) = FEEDBACK_BOUGHT.lock() {
+        m.insert(key, bought);
+    }
+}
+
+fn clear_feedback_bought(key: (Address, Address)) {
+    if let Ok(mut m) = FEEDBACK_BOUGHT.lock() {
+        m.remove(&key);
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn clear_feedback_staked() {
@@ -1189,26 +1217,37 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
     if coin == Address::ZERO {
         return Ok(None);
     }
-    let Some(mut guard) = FeedbackGuard::try_acquire((c.coin_stakes, coin))? else {
+    let key = (c.coin_stakes, coin);
+    let Some(mut guard) = FeedbackGuard::try_acquire(key)? else {
         return Ok(None);
     };
     let lots = CoinStakes::new(c.coin_stakes, &p).lotsOf(coin, me).call().await.map_err(|e| e.to_string())?;
     if lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()) {
+        clear_feedback_bought(key);
         guard.commit();
         return Ok(None);
     }
-    let units = prepare_auto_stake_unb(chain, keys, bps, &format!("feedback-{entry:#x}")).await?;
-    if units.is_zero() {
-        return Ok(None);
-    }
     let delay = fetch_delay(chain, keys).await?.max(1);
-    let note = format!(
-        "Feedback stake ({}% of spendable balance, {:.4} UNB) after verifying network entry {entry:#x}",
-        f64::from(bps) / 100.0,
-        unb_f(units)
-    );
-    let (_, bought) = buy_units(chain, keys, entry, units, Some(note)).await?;
+    let held_coins = RouteCoin::new(coin, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    // If an earlier feedback buy landed and its stake failed, stake those already-purchased coins instead of buying again.
+    let bought = if let Some(pending) = pending_feedback_buy(key, held_coins) {
+        pending
+    } else {
+        let units = prepare_auto_stake_unb(chain, keys, bps, &format!("feedback-{entry:#x}")).await?;
+        if units.is_zero() {
+            return Ok(None);
+        }
+        let note = format!(
+            "Feedback stake ({}% of spendable balance, {:.4} UNB) after verifying network entry {entry:#x}",
+            f64::from(bps) / 100.0,
+            unb_f(units)
+        );
+        let (_, newly_bought) = buy_units(chain, keys, entry, units, Some(note)).await?;
+        note_feedback_bought(key, newly_bought);
+        newly_bought
+    };
     let staked = stake_units(chain, keys, entry, bought, delay).await?;
+    clear_feedback_bought(key);
     guard.commit();
     log("Feedback-staked a route coin", "coin", Some(unb_f(bought)), &staked.tx, Some(format!("staked {:.4} coins of entry {entry:#x} after agent confirmed verdict right", unb_f(bought))));
     Ok(Some(staked))
@@ -1829,6 +1868,14 @@ mod tests {
             // Dropped without commit -> released for retry.
         }
         let mut retry = FeedbackGuard::try_acquire(key).unwrap().expect("released after uncommitted drop");
+        // Pending bought coins are reused on retry instead of buying a second batch, capped by current balance.
+        assert_eq!(pending_feedback_buy(key, U256::from(50u64)), None);
+        note_feedback_bought(key, U256::from(100u64));
+        assert_eq!(pending_feedback_buy(key, U256::from(120u64)), Some(U256::from(100u64)));
+        assert_eq!(pending_feedback_buy(key, U256::from(60u64)), Some(U256::from(60u64)));
+        assert_eq!(pending_feedback_buy(key, U256::ZERO), None);
+        clear_feedback_bought(key);
+        assert_eq!(pending_feedback_buy(key, U256::from(100u64)), None);
         retry.commit();
         drop(retry);
         assert!(FeedbackGuard::try_acquire(key).unwrap().is_none(), "committed key stays blocked");

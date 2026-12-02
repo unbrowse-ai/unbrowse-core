@@ -1097,7 +1097,17 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
 pub async fn keep(node: &Node, route: &store::Route, body: &[u8]) -> Result<(), String> {
     let Some(f) = &route.fetched else { return Ok(()) };
     recipe::save_body(body)?;
-    store::save_route(route)?;
+    // `run.rs` queues the stats update before `share::keep` saves a fresh network route, so a first call can miss
+    // `store::update_route`; record the passing run on the saved copy so an immediate `unbrowse_judge(verdict: "right")`
+    // sees `stats.passed > 0` (`coin.use-to-own`).
+    let mut kept = route.clone();
+    if kept.stats.passed == 0 {
+        let now = store::now();
+        kept.stats.calls = kept.stats.calls.max(1);
+        kept.stats.passed_at(now);
+        kept.stats.last_at = Some(now);
+    }
+    store::save_route(&kept)?;
     provide(node, &f.content_id, false).await;
     trim(node).await;
     // A route kept is found here too while its contributor is offline (spec §103), when the owner chose to serve kept
