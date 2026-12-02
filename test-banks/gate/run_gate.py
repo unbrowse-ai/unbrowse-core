@@ -735,6 +735,18 @@ def resolve_item_links(answer, anchors):
         if "id" in ref:
             identifier = ref["id"]
             urls = {url for url in urls if isinstance(identifier, str) and identifier and url_contains_id(url, identifier)}
+        if len(urls) > 1:
+            # Repeated warm/cold calls to the same listing/hotel often differ only in per-request tracking query
+            # params (e.g. srpvid, t-id). Collapse when every observed URL points to the exact same resource path
+            # (>= 2 path segments), while still refusing genuinely different paths/hosts or query-routed roots.
+            canonical = {
+                (u.scheme.lower(), u.netloc.lower(), u.path.rstrip("/"))
+                for u in (urlsplit(raw) for raw in urls)
+            }
+            if len(canonical) == 1:
+                only_path = next(iter(canonical))[2]
+                if len([seg for seg in only_path.split("/") if seg]) >= 2:
+                    urls = {sorted(urls)[0]}
         if len(urls) != 1:
             return {"link_error": f"link reference on item {index} matched {len(urls)} observed URLs"}
         url = next(iter(urls))
