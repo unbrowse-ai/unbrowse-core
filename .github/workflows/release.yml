@@ -510,7 +510,7 @@ jobs:
     outputs:
       installers: ${{ steps.files.outputs.installers }}
     needs: [version, platforms]
-    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || inputs.dry_run == true)
+    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || needs.version.outputs.channel == 'preproduction' || inputs.dry_run == true)
     runs-on: boat-small
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -554,7 +554,7 @@ jobs:
   installer-device-test:
     name: Installer device test
     needs: [version, installers]
-    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || inputs.dry_run == true)
+    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || needs.version.outputs.channel == 'preproduction' || inputs.dry_run == true)
     permissions:
       contents: read
       actions: read
