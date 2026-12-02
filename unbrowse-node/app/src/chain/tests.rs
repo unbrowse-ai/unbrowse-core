@@ -336,6 +336,45 @@ fn a_buffer_the_repayment_would_swallow_sends_no_batch() {
     assert!(batch_pays(U256::from(at_18 + 1), 20 * gwei, 18));
 }
 
+/// Lundy, 2 December 2026, on the 13.22 RC on Arc mainnet: an idle node sent "Noted the v4 pool's price"
+/// (`V4UnbPool.poke`) about every 75 seconds, around 0.0017 USDC each, about 2 USD a day, with nothing to do. The pool's
+/// mean is read only by a write that swaps through it (the burn batch, a bounty's settle, a parked coin buy), so a node
+/// samples only when one of its own writes is ready and the mean is what refused it. A day of passes 75 seconds apart on
+/// Arc's blocks, with this epoch's batch already run or a buffer too small to pay it, samples nothing.
+#[test]
+fn an_idle_node_pays_to_note_the_pool_price_every_75_seconds() {
+    const SAMPLE_BLOCKS: u64 = 112; // `V4UnbPool.SAMPLE_BLOCKS`: an eighth of its 900-block window
+    let day = 170_400u64; // arc-mainnet.json's `epoch_blocks`
+    let pass = day * 75 / 86_400; // a claim pass every 75 seconds, in blocks
+    let me = Address::from([7u8; 20]);
+    let gwei = 1_000_000_000;
+    let samples_in_a_day = |batch_due: bool, buffer: u64| {
+        let (mut last, mut sent, mut b) = (0u64, 0u32, 0u64);
+        while b < day {
+            let turn = b % day >= burn_offset(me, day);
+            let pays = batch_pays(U256::from(buffer), 20 * gwei, 6);
+            let s = PoolSampling { writing: batch_due && turn && pays, refused: false, mean_holds: false, sample_due: b - last >= SAMPLE_BLOCKS };
+            if samples_pool(s) {
+                last = b;
+                sent += 1;
+            }
+            b += pass;
+        }
+        sent
+    };
+    let ran = samples_in_a_day(false, 1_000_000);
+    assert_eq!(ran, 0, "this epoch's batch has run and nothing reads the mean, yet an idle node sent {ran} samples in a day");
+    let small = samples_in_a_day(true, 5_000);
+    assert_eq!(small, 0, "a buffer the repayment would swallow sends no batch, yet {small} samples went in a day");
+    // The one time a node samples: its write is ready, refused, and the mean is why. Until a sample is due, it waits.
+    let ready = PoolSampling { writing: true, refused: true, mean_holds: true, sample_due: true };
+    assert!(samples_pool(ready), "the batch on its turn, held back by a mean the price has left");
+    assert!(!samples_pool(PoolSampling { sample_due: false, ..ready }), "a sample was taken under an eighth of a window ago");
+    assert!(!samples_pool(PoolSampling { refused: false, ..ready }), "the batch runs: its own swap samples the pool");
+    assert!(!samples_pool(PoolSampling { mean_holds: false, ..ready }), "refused for something a sample can't change (no liquidity, the swap's impact)");
+    assert!(!samples_pool(PoolSampling { writing: false, ..ready }), "nothing of this node's to send");
+}
+
 #[test]
 fn nodes_spread_their_burn_batches_over_the_first_half_of_an_epoch() {
     let day = 86_400;
