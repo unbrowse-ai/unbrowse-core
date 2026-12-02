@@ -1033,8 +1033,8 @@ pub async fn sign_waiting(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), id
     book.listings[at].listing = l;
     store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     // Signed and kept: a root that can't be posted now is posted by the next pass (`adopt_reserve_roots`).
-    let rid = book.listings[at].listing.route_id.clone();
-    post_pending(chain, keys, &mut book, Some(&rid)).await?;
+    // Pass `active = None` so a late wallet signature never credits a route that was delisted or deleted while waiting.
+    post_pending(chain, keys, &mut book, None).await?;
     store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     Ok(book.proven(&book.listings[at]))
 }
