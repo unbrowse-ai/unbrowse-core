@@ -30,7 +30,7 @@ import time
 
 GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 RUNNING = {"QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED", "EXPECTED"}
-SAID = {"red": "failed", "cancelled": "cancelled", "running": "still running"}
+SAID = {"red": "failed", "cancelled": "cancelled", "running": "still running", "missing": "missing"}
 
 
 def reading(status: str | None, conclusion: str | None) -> str:
@@ -172,12 +172,20 @@ def sha_main(a: argparse.Namespace) -> int:
     deadline = time.time() + a.wait
     skip = set(a.skip_run or [])
     ignored = set(a.ignore_workflow or [])
+    required = list(dict.fromkeys(a.require_workflow or []))
     while True:
         items = from_runs(gh_runs(a.repo, a.sha, a.event), skip, ignored, a.branch)
-        running = [i for i in items if i["state"] == "running"]
-        if not running or time.time() >= deadline:
+        seen = {i["name"] for i in items}
+        missing = [
+            {"workflow": wf, "name": wf, "url": "", "state": "missing", "when": ""}
+            for wf in required
+            if wf not in seen
+        ]
+        items = sorted(items + missing, key=lambda i: (i["workflow"], i["name"]))
+        pending = [i for i in items if i["state"] in {"running", "missing"}]
+        if not pending or time.time() >= deadline:
             break
-        print(f"waiting on {len(running)} run(s): {', '.join(i['name'] for i in running)}", flush=True)
+        print(f"waiting on {len(pending)} run(s): {', '.join(i['name'] for i in pending)}", flush=True)
         time.sleep(a.interval)
     bad = not_green(items)
     ok = bool(items) and not bad
@@ -220,6 +228,7 @@ def main(argv: list[str]) -> int:
     s.add_argument("--branch")
     s.add_argument("--skip-run", action="append")
     s.add_argument("--ignore-workflow", action="append")
+    s.add_argument("--require-workflow", action="append")
     s.add_argument("--wait", type=int, default=0)
     s.add_argument("--interval", type=int, default=30)
     r = sub.add_parser("red-merge")
