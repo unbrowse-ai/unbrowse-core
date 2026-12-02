@@ -395,7 +395,9 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
+            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
             (
+              [ "$round" -gt 0 ] && sleep $((round * 5))
               folder="$runs/round-$round"
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               for f in "$folder"/*.args; do
@@ -451,7 +453,9 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
+            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
             (
+              [ "$round" -gt 0 ] && sleep $((round * 5))
               folder="$runs/round-$round"
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               if [ -d "$folder/warm" ]; then
@@ -545,7 +549,9 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
+            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
             (
+              [ "$round" -gt 0 ] && sleep $((round * 5))
               folder="$runs/round-$round"
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               for f in "$folder"/*.args; do
@@ -603,7 +609,9 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
+            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
             (
+              [ "$round" -gt 0 ] && sleep $((round * 5))
               folder="$runs/round-$round"
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               if [ -d "$folder/warm" ]; then
@@ -682,6 +690,13 @@ jobs:
           CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
         run: |
           python3 -I .github/scripts/ci_artifact.py put --name "gate-bank-${{ env.SCOPE }}-${{ steps.verdict.outputs.tree || github.sha }}${{ env.SCOPE == 'top1k' && format('-{0}of{1}', matrix.shard.i, matrix.shard.n) || '' }}${{ inputs.node_ref && format('-node-{0}', inputs.node_ref) || '' }}" --if-no-files-found ignore --path "${{ env.GATE }}/results.jsonl" --path "${{ env.GATE }}/score.md" --path "${{ env.GATE }}/verdict.md"
+      - name: R2 summary (gate-bank-full)
+        if: ${{ !cancelled() && env.SCOPE == 'full' && (inputs.node_ref == '' || inputs.node_ref == null) && github.event_name == 'push' && (github.ref == 'refs/heads/staging' || startsWith(github.ref, 'refs/heads/release/')) }}
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --scope summary --name "gate-bank-full-${{ steps.verdict.outputs.tree || github.sha }}" --if-no-files-found ignore --path "${{ env.GATE }}/results.jsonl" --path "${{ env.GATE }}/score.md" --path "${{ env.GATE }}/verdict.md"
 
   # top1k: every shard's results as one, scored, and judged by the release gate (promotion_gate.py check --top1k-only:
   # the rates rule against test-banks/gate/promoted-1k.json; a shard that did not run leaves its tasks not measured,
@@ -755,6 +770,13 @@ jobs:
           CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
         run: |
           python3 -I .github/scripts/ci_artifact.py put --name "${{ env.name }}" --if-no-files-found ignore --path "${{ runner.temp }}/top1k/results.jsonl" --path "${{ runner.temp }}/top1k/score.md" --path "${{ runner.temp }}/top1k/meta.json" --path "${{ runner.temp }}/top1k/rereads.json" --path "${{ runner.temp }}/top1k/verdict.md"
+      - name: R2 summary (gate-1k)
+        if: ${{ !cancelled() && env.name != '' && (inputs.node_ref == '' || inputs.node_ref == null) && github.event_name == 'push' && (github.ref == 'refs/heads/staging' || startsWith(github.ref, 'refs/heads/release/')) }}
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --scope summary --name "${{ env.name }}" --if-no-files-found ignore --path "${{ runner.temp }}/top1k/results.jsonl" --path "${{ runner.temp }}/top1k/score.md" --path "${{ runner.temp }}/top1k/meta.json" --path "${{ runner.temp }}/top1k/rereads.json" --path "${{ runner.temp }}/top1k/verdict.md"
 
   # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red. Called from QA, QA
   # posts its own run's numbers, so this one is skipped there.
