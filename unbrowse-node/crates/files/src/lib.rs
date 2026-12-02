@@ -419,6 +419,9 @@ pub const COIN_FIRST_BUYS: Format = items("coin-first-buys", "<chain>/coin-first
 /// In-progress or un-staked post-read feedback buys (`app/src/chain/coins.rs`, `coin.use-to-own`), persisted so a
 /// restart between buy and stake never purchases a second batch.
 pub const COIN_FEEDBACK_BUYS: Format = items("coin-feedback-buys", "<chain>/coin-feedback-buys.json");
+/// Broadcast `Listings.show` writes awaiting finality (`app/src/chain/listing.rs`), persisted before broadcast so
+/// `delist_route` never treats an unmined listing as absent and allows deletion while the write can still land.
+pub const LISTING_SHOWS: Format = items("listing-shows", "<chain>/listing-shows.json");
 /// What the owner's agent and the owner said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec
 /// ch. 8).
 pub const BOUNTY_AUTO: Format =
@@ -500,6 +503,7 @@ pub const ALL: &[&Format] = &[
     &ALLOWANCE_RESETS,
     &COIN_FIRST_BUYS,
     &COIN_FEEDBACK_BUYS,
+    &LISTING_SHOWS,
     &TOWER_GAS,
     &HEADER_CHAIN,
     &UNWITNESSED,

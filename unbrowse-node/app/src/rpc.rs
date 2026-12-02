@@ -252,6 +252,17 @@ where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
 {
+    send_write_notifying(call, payer, wallet, pinned, what, |_, _, _| Ok(())).await
+}
+
+/// Like `send_write`, invoking `on_signed(payer, nonce, tx_hash)` right after signing and right before broadcasting so
+/// callers can durably record an ordinary write (such as `Listings.show`) before it enters the network.
+pub async fn send_write_notifying<P, D, F>(call: &alloy::contract::CallBuilder<P, D>, payer: Address, wallet: &NodeWallet, pinned: Option<u64>, what: &str, on_signed: F) -> Result<TransactionReceipt, String>
+where
+    P: Provider + Clone,
+    D: alloy::contract::CallDecoder + Clone,
+    F: FnOnce(Address, u64, alloy::primitives::B256) -> Result<(), String>,
+{
     let chain_id = write_gate(&call.provider, pinned, Signs::Ordinary).await.map_err(|e| format!("{what}: {e}"))?;
     if let Some(short) = crate::chain::short_of(call, payer).await.map_err(|e| format!("{what}: {e}"))? {
         return Err(format!("{what}: {short}"));
@@ -294,6 +305,10 @@ where
         }
     };
     let ours = *signed.tx_hash();
+    if let Err(e) = on_signed(payer, nonce, ours) {
+        spend.release();
+        return Err(not_sent(what, e));
+    }
     let raw = alloy::eips::eip2718::Encodable2718::encoded_2718(&signed);
     if let Err(e) = call.provider.send_raw_transaction(&raw).await {
         let e = e.to_string();
