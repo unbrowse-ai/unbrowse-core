@@ -1861,24 +1861,6 @@ async fn pays_and_claims(decimals: u8) {
     assert!(receipts(2, now).unwrap().iter().all(|r| r.claimed), "every line of the backlog is claimed");
     let paid = d.usdc_f(claimed_of(agent_signer(&keys, 2).unwrap().address()).call().await.unwrap());
     assert!((paid - 0.01 * (CLAIM_BATCH * 2 + 10) as f64).abs() < 1e-9, "{paid}");
-
-    // The claims since the last batch refilled the buffer, and its epoch has passed: a batch is due. A price pushed
-    // past the pool's mean holds it back (its steady quote is nothing while its price now still quotes), so the node
-    // sends no batch and nothing swaps. It samples only a pool that takes samples: the stand-in notes every change of
-    // its own price and has no `sampleDue`, so nothing is sampled here either (UNB-355).
-    {
-        let pp = as_signer(owner_signer(&keys).unwrap()).await.unwrap();
-        let push = d.usdc_units(50_000.0);
-        USDC::new(d.usdc, &pp).approve(d.pool, push).send().await.unwrap().get_receipt().await.unwrap();
-        UnbPool::new(d.pool, &pp).swapUsdcForUnb(push, U256::ZERO, me).send().await.unwrap().get_receipt().await.unwrap();
-        let pool = UnbPool::new(d.pool, &p);
-        let one = d.usdc_units(1.0);
-        assert!(mean_holds(pool.steadyQuoteUnbOut(one).call().await.ok(), pool.quoteUnbOut(one).call().await.ok()), "the push left the pool's mean behind its price");
-        let buffer = s.burnBuffer().call().await.unwrap();
-        assert!(batch_pays(buffer, 0, d.usdc_decimals), "the buffer holds the burn share of the claims since: {buffer}");
-        assert!(burn_batch(&chain, &keys, ClaimWhen::Now).await.unwrap().is_none(), "the mean holds the batch back");
-        assert_eq!(s.burnBuffer().call().await.unwrap(), buffer, "nothing swapped");
-    }
     drop(chain);
     let _ = std::fs::remove_dir_all(&scratch);
 }
@@ -2016,6 +1998,41 @@ async fn a_failed_line_is_never_claimed_on_a_local_chain() {
     add_receipt(0, epoch, "route-a", 0.01, false, 0.0, 100.0, 1_000.0).unwrap();
     assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none());
     assert!((claimed_on_chain().await - 0.02).abs() < 1e-9);
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A burn batch is due and its buffer pays it, but a price pushed past the pool's mean holds it back: the pool still
+/// quotes a price now and no steady one. The node sends no batch and nothing swaps, and it samples only a pool that
+/// takes samples: the stand-in notes every change of its own price and has no `sampleDue`, so nothing is sampled
+/// either (UNB-355). `cargo test -p unbrowse-node-app the_pools_mean_holds -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_burn_batch_the_pools_mean_holds_back_is_not_sent() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("mean-holds", 0.5, 1).await;
+    let d = chain.deployed().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let epoch = current_epoch(&chain).await.unwrap();
+    for _ in 0..4 {
+        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 1_000.0).unwrap();
+    }
+    claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    let buffer = s.burnBuffer().call().await.unwrap();
+    assert!(batch_pays(buffer, 0, d.usdc_decimals), "the claim's burn share is in the buffer: {buffer}");
+    // A tenth of the pool's USDC buys UNB: the price now is past the mean of the window before it by far more than the
+    // drift a steady quote allows.
+    faucet(&chain, &keys, 100_000.0).await.unwrap();
+    let pp = as_signer(owner_signer(&keys).unwrap()).await.unwrap();
+    let push = d.usdc_units(POOL_SEED as f64 / 10.0);
+    USDC::new(d.usdc, &pp).approve(d.pool, push).send().await.unwrap().get_receipt().await.unwrap();
+    UnbPool::new(d.pool, &pp).swapUsdcForUnb(push, U256::ZERO, owner_address(&keys).unwrap()).send().await.unwrap().get_receipt().await.unwrap();
+    let pool = UnbPool::new(d.pool, &p);
+    let one = d.usdc_units(1.0);
+    assert!(mean_holds(pool.steadyQuoteUnbOut(one).call().await.ok(), pool.quoteUnbOut(one).call().await.ok()), "the push left the pool's mean behind its price");
+    assert!(burn_batch(&chain, &keys, ClaimWhen::Now).await.unwrap().is_none(), "the mean holds the batch back");
+    assert_eq!(s.burnBuffer().call().await.unwrap(), buffer, "nothing swapped");
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }
