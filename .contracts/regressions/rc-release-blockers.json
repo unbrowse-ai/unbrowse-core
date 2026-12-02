@@ -7,6 +7,7 @@
   ],
   "inputs": [
     "unbrowse-browser/cli/src/native/unbrowse/tests-not-run.tsv",
+    "unbrowse-browser/cli/src/native/e2e_tests.rs",
     ".github/scripts/checks_green.py",
     ".github/workflows/release.yml"
   ],
