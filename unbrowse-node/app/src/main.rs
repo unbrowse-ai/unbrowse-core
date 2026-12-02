@@ -1449,6 +1449,8 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     // would spread it (`peers::ServedListings`).
     let entry = chain::content_entry_id(&content);
     let entry_hex = format!("{entry:#x}");
+    // Serialize entry-step read, relist write, and local listing marker update against concurrent `delist_route` (`BOOK`).
+    let _book = listing::lock_book().await;
     let mut route = store::update_route(&id, |r| {
         if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&entry_hex)) {
             r.listing = Some(store::Listing { entry_id: entry_hex, tx: String::new(), listed_at: store::now(), live: true });
@@ -1473,11 +1475,13 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     if !tx.is_empty() {
         route = store::update_route(&id, |r| {
             if let Some(l) = r.listing.as_mut() {
+                l.live = true;
                 l.tx = tx;
             }
         })?
         .ok_or("the route was deleted while it was listed; delist the entry")?;
     }
+    drop(_book);
     match listed {
         Some(p) => {
             peers::provide(node, &route.site).await;

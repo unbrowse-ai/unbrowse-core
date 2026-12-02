@@ -396,12 +396,13 @@ pub async fn buy(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, unb: 
     if !(unb > 0.0) {
         return Err("name some UNB above zero to buy with".into());
     }
-    buy_units(chain, keys, entry, unb_units(unb), "buy", None).await.map(|(done, _)| done)
+    buy_units(chain, keys, entry, unb_units(unb), "buy", true, None).await.map(|(done, _)| done)
 }
 
 /// Buys `entry`'s coin with exact `units` UNB, returning the completed write and the exact coin units bought.
 /// `key_kind` separates manual buys (`"buy"`, unstaked) from automated feedback buys (`"feedback-buy"`, staked) in `inflight`.
-async fn buy_units(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, units: U256, key_kind: &str, note: Option<String>) -> Result<(CoinDone, U256), String> {
+/// When `clear_inflight` is false, the caller clears `inflight::done` only after durably persisting the bought units.
+async fn buy_units(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, units: U256, key_kind: &str, clear_inflight: bool, note: Option<String>) -> Result<(CoinDone, U256), String> {
     let d = chain.deployed()?;
     let c = coins_of(&d)?;
     if units.is_zero() {
@@ -426,9 +427,12 @@ async fn buy_units(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, uni
     let sent: Result<_, String> = async { Ok(crate::rpc::once!(call, &key, unb, None, watch, "buying a route coin")) }.await;
     allowance_after(&p, &sent, c.route_coins, d.unb, me, "the buy it was for may still land").await?;
     let receipt = sent?;
-    inflight::done(&key)?;
     if !receipt.status() {
+        inflight::done(&key)?;
         return Err("buying the coin was reverted".into());
+    }
+    if clear_inflight {
+        inflight::done(&key)?;
     }
     let tx = tx_hash(&receipt);
     let bought = bought_in(&receipt, v.coin, me).map(|(_, coins)| coins).unwrap_or(q.coinsOut);
@@ -911,6 +915,30 @@ pub fn plan_auto_stake(i: AutoStakeInputs) -> AutoStakePlan {
     AutoStakePlan { swap_usdc: need, spend_unb: target }
 }
 
+/// Caps `plan_auto_stake(i)` so an agent-triggered feedback stake never spends more than `max_usdc` of the agent's
+/// remaining daily spending cap. Fails closed (returns zero) when `max_usdc` is zero or the pool cannot price UNB.
+pub fn cap_auto_stake(i: AutoStakeInputs, max_usdc: U256) -> AutoStakePlan {
+    if max_usdc.is_zero() || i.unb_per_usdc.is_zero() || i.one_usdc.is_zero() {
+        return AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: U256::ZERO };
+    }
+    let plan = plan_auto_stake(i);
+    let max_unb = max_usdc.saturating_mul(i.unb_per_usdc) / i.one_usdc;
+    let target = plan.spend_unb.min(max_unb);
+    if target.is_zero() {
+        return AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: U256::ZERO };
+    }
+    if i.held_unb >= target {
+        return AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: target };
+    }
+    let spendable_usdc = i.wallet_usdc.saturating_sub(i.gas_reserve_usdc);
+    let shortfall = target - i.held_unb;
+    let need = (shortfall.saturating_mul(i.one_usdc).saturating_add(i.unb_per_usdc - U256::from(1u64)) / i.unb_per_usdc).min(spendable_usdc).min(max_usdc);
+    if need < i.min_swap_usdc {
+        return AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: i.held_unb.min(target) };
+    }
+    AutoStakePlan { swap_usdc: need, spend_unb: target }
+}
+
 static SWAP_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
 /// Swaps exact `usdc_in` USDC from the owner's wallet into UNB through the deployment's verified UNB/USDC pool
@@ -951,11 +979,11 @@ async fn swap_usdc_for_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), usdc_in:
 }
 
 /// Reads wallet UNB + USDC above the gas reserve (excluding funds the owner already withdrew to this address,
-/// `paid_out_here`), runs `plan_auto_stake`, swaps only the missing USDC -> UNB when needed, and returns the exact UNB
-/// units now available to spend on the launch or feedback buy. Callers hold `SWAP_LOCK` across planning, swapping, and
-/// spending the UNB (`launch_units` / `buy_units`) so concurrent auto-stakes on different coins cannot double-count the
-/// same USDC or UNB balance.
-async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps: u32, tag: &str, swap: &tokio::sync::MutexGuard<'_, ()>) -> Result<U256, String> {
+/// `paid_out_here`), runs `plan_auto_stake` (or `cap_auto_stake` when `max_usdc` caps an agent-triggered feedback
+/// stake), swaps only the missing USDC -> UNB when needed, and returns `(unb_units_to_spend, usdc_value_spent)`.
+/// Callers hold `SWAP_LOCK` across planning, swapping, and spending the UNB (`launch_units` / `buy_units`) so
+/// concurrent auto-stakes on different coins cannot double-count the same USDC, UNB, or agent daily cap.
+async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps: u32, max_usdc: Option<f64>, tag: &str, swap: &tokio::sync::MutexGuard<'_, ()>) -> Result<(U256, f64), String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let me = owner_signer(keys)?.address();
@@ -965,7 +993,7 @@ async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps
     let gas_reserve_usdc = d.usdc_units(super::wallet::gas_keep(chain, &p, &d).await?);
     let one_usdc = d.usdc_units(1.0);
     let unb_per_usdc = if d.pool != Address::ZERO { UnbPool::new(d.pool, &p).steadyQuoteUnbOut(one_usdc).call().await.unwrap_or(U256::ZERO) } else { U256::ZERO };
-    let plan = plan_auto_stake(AutoStakeInputs {
+    let inputs = AutoStakeInputs {
         held_unb,
         wallet_usdc,
         gas_reserve_usdc,
@@ -973,15 +1001,26 @@ async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps
         one_usdc,
         min_swap_usdc: d.usdc_units(MIN_AUTO_SWAP_USDC),
         bps,
-    });
+    };
+    let plan = match max_usdc {
+        Some(cap) if cap > 0.0 => cap_auto_stake(inputs, d.usdc_units(cap)),
+        Some(_) => AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: U256::ZERO },
+        None => plan_auto_stake(inputs),
+    };
     if plan.spend_unb.is_zero() {
-        return Ok(U256::ZERO);
+        return Ok((U256::ZERO, 0.0));
     }
     if !plan.swap_usdc.is_zero() {
         let _ = swap_usdc_for_unb(chain, keys, plan.swap_usdc, tag, swap).await?;
     }
     let held_now = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
-    Ok(plan.spend_unb.min(held_now))
+    let spend = plan.spend_unb.min(held_now);
+    let spent_usdc = if !unb_per_usdc.is_zero() && !spend.is_zero() {
+        d.usdc_f(spend.saturating_mul(one_usdc).saturating_add(unb_per_usdc - U256::from(1u64)) / unb_per_usdc)
+    } else {
+        0.0
+    };
+    Ok((spend, spent_usdc))
 }
 
 /// The listing's first buy for a wallet holding `held` UNB: `bps` basis points of it, rounded down.
@@ -1071,7 +1110,7 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
         if on_chain.contributor != me || !on_chain.live {
             continue;
         }
-        let units = prepare_auto_stake_unb(chain, keys, bps, &format!("dev-buy-{entry:#x}"), &_swap).await?;
+        let (units, _) = prepare_auto_stake_unb(chain, keys, bps, None, &format!("dev-buy-{entry:#x}"), &_swap).await?;
         if units.is_zero() {
             continue;
         }
@@ -1156,14 +1195,20 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-/// A feedback buy recorded on disk before `buy_units` sends (`bought: None`, holding the pre-buy coin balance `before`),
-/// upgraded to `bought: Some(units)` once the buy lands, and marked `staked_tx: Some(tx)` once `stake_units` lands or a
-/// stake is seen on chain. Persisting it in `<chain>/coin-feedback-buys.json` ensures:
-/// - a restart between buy and stake (or a late-landing timed-out buy across a restart) stakes those already-bought
-///   coins instead of buying a second batch;
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// A feedback buy recorded on disk before `buy_units` sends (`bought: None`), upgraded to `bought: Some(units)` from
+/// the exact `RouteCoins.Bought` receipt once the buy lands (before `inflight::done`), and marked `staked_tx: Some(tx)`
+/// once `stake_units` lands or a stake is seen on chain. Persisting it in `<chain>/coin-feedback-buys.json` ensures:
+/// - a restart between buy and stake (or a late-landing timed-out buy across a restart) stakes those exact bought coins
+///   instead of buying a second batch or mistaking an independent transfer for a buy;
 /// - unstaking and restarting never re-triggers feedback staking for the same route;
+/// - per-agent daily feedback spend (`agent`, `epoch`, `spent_usdc`) is counted against the agent's daily cap even
+///   across restarts;
 /// - any persistence failure fails closed before `buy_units` sends.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FeedbackBuyRecord {
     pub coin_stakes: String,
     pub coin: String,
@@ -1178,9 +1223,22 @@ pub struct FeedbackBuyRecord {
     pub bought: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staked_tx: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub spent_usdc: f64,
 }
 
 type FeedbackKey = (Address, Address, Address);
+
+#[derive(Clone, Copy, Debug)]
+struct FeedbackAgentSpend {
+    agent: u32,
+    epoch: u64,
+    spent_usdc: f64,
+}
 
 static FEEDBACK_STAKED: LazyLock<std::sync::Mutex<BTreeSet<FeedbackKey>>> = LazyLock::new(Default::default);
 static FEEDBACK_BUY_LOCK: LazyLock<std::sync::Mutex<()>> = LazyLock::new(Default::default);
@@ -1203,39 +1261,57 @@ fn feedback_key_matches(r: &FeedbackBuyRecord, key: FeedbackKey) -> bool {
         && r.wallet.eq_ignore_ascii_case(&format!("{:#x}", key.2))
 }
 
+/// Total USDC spent on feedback stakes by `agent_index` in `epoch` across all persisted feedback buy records, so
+/// feedback staking always stays inside the agent's daily spending cap (`cap_usdc`) across routes and restarts.
+pub fn feedback_spent_by_agent(agent_index: u32, epoch: u64) -> Result<f64, String> {
+    let _g = FEEDBACK_BUY_LOCK.lock().map_err(|_| "feedback buy lock poisoned".to_string())?;
+    Ok(load_feedback_buys()?
+        .into_iter()
+        .filter(|r| r.agent == Some(agent_index) && r.epoch == epoch && r.spent_usdc.is_finite() && r.spent_usdc > 0.0)
+        .map(|r| r.spent_usdc)
+        .sum())
+}
+
 fn is_feedback_staked_on_disk(key: FeedbackKey) -> Result<bool, String> {
     let _g = FEEDBACK_BUY_LOCK.lock().map_err(|_| "feedback buy lock poisoned".to_string())?;
     Ok(load_feedback_buys()?.iter().any(|r| feedback_key_matches(r, key) && r.staked_tx.is_some()))
 }
 
+/// Returns pending bought coins ONLY when `rec.bought` was recorded from a proven `RouteCoins.Bought` receipt of this
+/// wallet's `"feedback-buy"` transaction — never guessing from wallet balance deltas so independent transfers are never staked.
 fn pending_feedback_buy(key: FeedbackKey, held: U256) -> Result<Option<U256>, String> {
     let _g = FEEDBACK_BUY_LOCK.lock().map_err(|_| "feedback buy lock poisoned".to_string())?;
     let Some(rec) = load_feedback_buys()?.into_iter().find(|r| feedback_key_matches(r, key) && r.staked_tx.is_none()) else {
         return Ok(None);
     };
-    let usable = match rec.bought.as_deref().and_then(|s| s.parse::<U256>().ok()) {
-        Some(n) => n.min(held),
-        None => {
-            let Some(before) = rec.before.parse::<U256>().ok() else { return Ok(None) };
-            held.saturating_sub(before)
-        }
+    let Some(bought) = rec.bought.as_deref().and_then(|s| s.parse::<U256>().ok()) else {
+        return Ok(None);
     };
+    let usable = bought.min(held);
     Ok((!usable.is_zero()).then_some(usable))
 }
 
-fn upsert_feedback_buy(key: FeedbackKey, entry: B256, delay: u64, before: U256, bought: Option<U256>, staked_tx: Option<String>) -> Result<(), String> {
+fn upsert_feedback_buy(key: FeedbackKey, entry: B256, delay: u64, bought: Option<U256>, staked_tx: Option<String>, spend: Option<FeedbackAgentSpend>) -> Result<(), String> {
     let _g = FEEDBACK_BUY_LOCK.lock().map_err(|_| "feedback buy lock poisoned".to_string())?;
     let mut all = load_feedback_buys()?;
+    let prev = all.iter().find(|r| feedback_key_matches(r, key)).cloned();
     all.retain(|r| !feedback_key_matches(r, key));
+    let (agent, epoch, spent_usdc) = match spend {
+        Some(s) => (Some(s.agent), s.epoch, s.spent_usdc),
+        None => prev.map(|p| (p.agent, p.epoch, p.spent_usdc)).unwrap_or((None, 0, 0.0)),
+    };
     all.push(FeedbackBuyRecord {
         coin_stakes: format!("{:#x}", key.0),
         coin: format!("{:#x}", key.1),
         wallet: format!("{:#x}", key.2),
         entry: format!("{entry:#x}"),
         delay,
-        before: before.to_string(),
+        before: "0".into(),
         bought: bought.map(|b| b.to_string()),
         staked_tx,
+        agent,
+        epoch,
+        spent_usdc,
     });
     save_feedback_buys(&all)
 }
@@ -1245,16 +1321,16 @@ fn has_feedback_buy_record(key: FeedbackKey) -> Result<bool, String> {
     Ok(load_feedback_buys()?.iter().any(|r| feedback_key_matches(r, key)))
 }
 
-fn note_feedback_buy_started(key: FeedbackKey, entry: B256, delay: u64, before: U256) -> Result<(), String> {
-    upsert_feedback_buy(key, entry, delay, before, None, None)
+fn note_feedback_buy_started(key: FeedbackKey, entry: B256, delay: u64, spend: Option<FeedbackAgentSpend>) -> Result<(), String> {
+    upsert_feedback_buy(key, entry, delay, None, None, spend)
 }
 
-fn note_feedback_bought(key: FeedbackKey, entry: B256, delay: u64, bought: U256) -> Result<(), String> {
-    upsert_feedback_buy(key, entry, delay, U256::ZERO, Some(bought), None)
+fn note_feedback_bought(key: FeedbackKey, entry: B256, delay: u64, bought: U256, spend: Option<FeedbackAgentSpend>) -> Result<(), String> {
+    upsert_feedback_buy(key, entry, delay, Some(bought), None, spend)
 }
 
 fn mark_feedback_staked(key: FeedbackKey, entry: B256, tx: &str) -> Result<(), String> {
-    upsert_feedback_buy(key, entry, 0, U256::ZERO, None, Some(tx.to_string()))
+    upsert_feedback_buy(key, entry, 0, None, Some(tx.to_string()), None)
 }
 
 fn clear_feedback_bought(key: FeedbackKey) {
@@ -1276,7 +1352,7 @@ pub(crate) fn clear_feedback_staked() {
 
 #[cfg(test)]
 pub(crate) fn note_feedback_bought_for_test(coin_stakes: Address, coin: Address, wallet: Address, entry: B256, delay: u64, bought: U256) {
-    note_feedback_bought((coin_stakes, coin, wallet), entry, delay, bought).unwrap();
+    note_feedback_bought((coin_stakes, coin, wallet), entry, delay, bought, None).unwrap();
 }
 
 /// Reserves `(coin_stakes, coin, wallet)` in `FEEDBACK_STAKED` across the entire async check-swap-buy-stake flow so
@@ -1348,11 +1424,15 @@ async fn stake_feedback_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec
         match inflight::settle(&p, &buy_key).await {
             Ok(Settled::Waiting(_)) => continue,
             Ok(Settled::Landed(_, r)) => {
-                let _ = inflight::done(&buy_key);
                 if let Some((_, coins)) = bought_in(&r, coin, me).filter(|(_, c)| !c.is_zero()) {
-                    if note_feedback_bought(key, entry, delay, coins).is_ok() {
+                    if note_feedback_bought(key, entry, delay, coins, None).is_ok() {
                         has_bought = true;
+                        let _ = inflight::done(&buy_key);
+                    } else {
+                        continue;
                     }
+                } else {
+                    let _ = inflight::done(&buy_key);
                 }
             }
             Ok(Settled::Clear) => {}
@@ -1399,6 +1479,19 @@ async fn stake_feedback_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec
 /// missing USDC -> UNB above the gas reserve and dust floor) and stakes it at the owner's fetch exit delay — at most
 /// once per route (skipped if this wallet already holds stake in that coin, or if the entry has no coin).
 pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256) -> Result<Option<CoinDone>, String> {
+    feedback_stake_inner(chain, keys, entry, None).await
+}
+
+/// Agent-triggered `feedback_stake` bounded by the calling agent's remaining daily spending cap (`cap_usdc`, less
+/// on-chain `agent_spend` and earlier feedback stakes recorded for `(agent_index, epoch)` in `coin-feedback-buys.json`).
+pub async fn feedback_stake_for_agent(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, agent_index: u32, cap_usdc: f64) -> Result<Option<CoinDone>, String> {
+    if !(cap_usdc.is_finite() && cap_usdc > 0.0) {
+        return Ok(None);
+    }
+    feedback_stake_inner(chain, keys, entry, Some((agent_index, cap_usdc))).await
+}
+
+async fn feedback_stake_inner(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, agent_cap: Option<(u32, f64)>) -> Result<Option<CoinDone>, String> {
     let bps = store::load_settings().coin_feedback_stake_bps;
     if bps == 0 {
         return Ok(None);
@@ -1432,25 +1525,39 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
     match inflight::settle(&p, &buy_key).await? {
         Settled::Waiting(_) => return Ok(None),
         Settled::Landed(_, r) => {
-            inflight::done(&buy_key)?;
             if has_feedback_buy_record(key)? {
                 if let Some((_, coins)) = bought_in(&r, coin, me).filter(|(_, c)| !c.is_zero()) {
-                    note_feedback_bought(key, entry, delay, coins)?;
+                    note_feedback_bought(key, entry, delay, coins, None)?;
                 }
             }
+            inflight::done(&buy_key)?;
         }
         Settled::Clear => {}
     }
     let held_coins = RouteCoin::new(coin, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
-    // If an earlier feedback buy landed and its stake failed, stake those already-purchased coins instead of buying again.
+    // If an earlier feedback buy landed and its stake failed, stake those exact already-purchased coins instead of buying again.
     let bought = if let Some(pending) = pending_feedback_buy(key, held_coins)? {
         pending
     } else {
         let _swap = SWAP_LOCK.lock().await;
-        let units = prepare_auto_stake_unb(chain, keys, bps, &format!("feedback-{entry:#x}"), &_swap).await?;
+        let (max_usdc, agent_epoch) = match agent_cap {
+            Some((idx, cap)) => {
+                let epoch = super::current_epoch(chain).await?;
+                let (on_chain_spent, _) = super::agent_spend(chain, keys, idx, epoch).await?;
+                let fb_spent = feedback_spent_by_agent(idx, epoch)?;
+                let remaining = (cap - on_chain_spent - fb_spent).max(0.0);
+                if !(remaining > 0.0) {
+                    return Ok(None);
+                }
+                (Some(remaining), Some((idx, epoch)))
+            }
+            None => (None, None),
+        };
+        let (units, spent_usdc) = prepare_auto_stake_unb(chain, keys, bps, max_usdc, &format!("feedback-{entry:#x}"), &_swap).await?;
         if units.is_zero() {
             return Ok(None);
         }
+        let spend_rec = agent_epoch.map(|(agent, epoch)| FeedbackAgentSpend { agent, epoch, spent_usdc });
         let note = format!(
             "Feedback stake ({}% of spendable balance, {:.4} UNB) after verifying network entry {entry:#x}",
             f64::from(bps) / 100.0,
@@ -1458,9 +1565,9 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
         );
         let had_record = has_feedback_buy_record(key)?;
         if !had_record {
-            note_feedback_buy_started(key, entry, delay, held_coins)?;
+            note_feedback_buy_started(key, entry, delay, spend_rec)?;
         }
-        let (_, newly_bought) = match buy_units(chain, keys, entry, units, "feedback-buy", Some(note)).await {
+        let (_, newly_bought) = match buy_units(chain, keys, entry, units, "feedback-buy", false, Some(note)).await {
             Ok(bought) => bought,
             Err(e) => {
                 if !had_record && !crate::rpc::unsettled(&e) && matches!(inflight::settle(&p, &buy_key).await, Ok(Settled::Clear)) {
@@ -1469,7 +1576,9 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
                 return Err(e);
             }
         };
-        let _ = note_feedback_bought(key, entry, delay, newly_bought);
+        // Persist exact bought units BEFORE clearing `inflight` so a crash in between recovers from the receipt, never from balance deltas.
+        note_feedback_bought(key, entry, delay, newly_bought, spend_rec)?;
+        inflight::done(&buy_key)?;
         drop(_swap);
         newly_bought
     };
@@ -2081,10 +2190,24 @@ mod tests {
             plan_auto_stake(AutoStakeInputs { held_unb: unb_units(100.0), wallet_usdc: U256::from(100_000_000u64), gas_reserve_usdc: U256::ZERO, unb_per_usdc: U256::ZERO, one_usdc, min_swap_usdc, bps: 100 }),
             AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: unb_units(1.0) }
         );
+        // 8. Agent daily cap bounds both swap and UNB spend; zero cap or missing pool quote fails closed.
+        let big_usdc = AutoStakeInputs { held_unb: U256::ZERO, wallet_usdc: U256::from(500_000_000u64), gas_reserve_usdc: U256::ZERO, unb_per_usdc, one_usdc, min_swap_usdc, bps: 100 };
+        assert_eq!(cap_auto_stake(big_usdc, U256::ZERO), AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: U256::ZERO });
+        assert_eq!(
+            cap_auto_stake(big_usdc, U256::from(1_000_000u64)),
+            AutoStakePlan { swap_usdc: U256::from(1_000_000u64), spend_unb: unb_units(10.0) },
+            "$1 daily cap clamps a $5 (1% of $500) feedback stake to $1"
+        );
+        let held_big = AutoStakeInputs { held_unb: unb_units(100_000.0), wallet_usdc: U256::ZERO, gas_reserve_usdc: U256::ZERO, unb_per_usdc, one_usdc, min_swap_usdc, bps: 100 };
+        assert_eq!(
+            cap_auto_stake(held_big, U256::from(500_000u64)),
+            AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: unb_units(5.0) },
+            "$0.50 cap also bounds UNB-only feedback stakes"
+        );
     }
 
     /// Concurrent feedback stakes for the same coin cannot overlap; dropping an uncommitted guard frees it for retry,
-    /// while committing keeps it blocked once per route.
+    /// while committing keeps it blocked once per route. Independent coin transfers are never mistaken for a feedback buy.
     #[test]
     fn feedback_guard_blocks_concurrent_and_committed_stakes() {
         let _home = store::scratch_home("feedback-guard");
@@ -2098,17 +2221,17 @@ mod tests {
             // Dropped without commit -> released for retry.
         }
         let mut retry = FeedbackGuard::try_acquire(key).unwrap().expect("released after uncommitted drop");
-        // Pending bought coins are persisted on disk and reused across retries/restarts instead of buying a second batch.
         assert_eq!(pending_feedback_buy(key, U256::from(50u64)).unwrap(), None);
-        // A timed-out buy that lands late is recovered from the balance delta over pre-buy balance.
         assert!(!has_feedback_buy_record(key).unwrap());
         assert!(!is_feedback_staked_on_disk(key).unwrap());
-        note_feedback_buy_started(key, entry, 3600, U256::from(25u64)).unwrap();
+        let spend = Some(FeedbackAgentSpend { agent: 1, epoch: 42, spent_usdc: 0.75 });
+        note_feedback_buy_started(key, entry, 3600, spend).unwrap();
         assert!(has_feedback_buy_record(key).unwrap());
         assert!(!has_feedback_buy_record(other_wallet_key).unwrap(), "feedback records are scoped to the buying wallet");
-        assert_eq!(pending_feedback_buy(key, U256::from(25u64)).unwrap(), None);
-        assert_eq!(pending_feedback_buy(key, U256::from(80u64)).unwrap(), Some(U256::from(55u64)));
-        note_feedback_bought(key, entry, 3600, U256::from(100u64)).unwrap();
+        assert_eq!(feedback_spent_by_agent(1, 42).unwrap(), 0.75);
+        // Without a proven `bought` receipt, balance increases (e.g. independent coin transfer) are NEVER staked.
+        assert_eq!(pending_feedback_buy(key, U256::from(80u64)).unwrap(), None);
+        note_feedback_bought(key, entry, 3600, U256::from(100u64), spend).unwrap();
         assert!(feedback_buys_path().exists(), "persisted to coin-feedback-buys.json across restarts");
         assert_eq!(pending_feedback_buy(other_wallet_key, U256::from(120u64)).unwrap(), None, "different wallet never stakes another wallet's pending record");
         assert_eq!(pending_feedback_buy(key, U256::from(120u64)).unwrap(), Some(U256::from(100u64)));
@@ -2116,6 +2239,7 @@ mod tests {
         assert_eq!(pending_feedback_buy(key, U256::ZERO).unwrap(), None);
         mark_feedback_staked(key, entry, "0xabc").unwrap();
         assert!(is_feedback_staked_on_disk(key).unwrap(), "durable completion survives unstake + restart");
+        assert_eq!(feedback_spent_by_agent(1, 42).unwrap(), 0.75, "daily cap spend survives staking completion");
         assert_eq!(pending_feedback_buy(key, U256::from(100u64)).unwrap(), None);
         clear_feedback_bought(key);
         assert!(!has_feedback_buy_record(key).unwrap());

@@ -83,18 +83,18 @@ fn load_for_judge(id: &str) -> Option<store::Route> {
 
 /// Runs `do_judge` and, when the owner's local agent that successfully read a network route's returned content
 /// (`route.fetched` + `agent_read_route`, recorded on `r.ok == true` in `api::call::run_route`) confirms
-/// `verdict: "right"`, triggers post-read 1% feedback staking (`coin.use-to-own`). Remote/gateway/public keys never
-/// spend the owner's wallet directly outside their daily spending cap.
+/// `verdict: "right"`, triggers post-read 1% feedback staking (`coin.use-to-own`) bounded by the agent's remaining
+/// daily spending cap (`a.cap_usdc`). Remote/gateway/public keys and $0-cap or revoked agents never trigger spending.
 pub(super) async fn do_judge_and_stake(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, Fail> {
     let mut out = do_judge(a, args)?;
     let wrong = text_arg(args, "verdict") == "wrong";
     let id = text_arg(args, "route_id");
-    if !wrong && a.gateway.is_none() && crate::remote::arrived_via().is_none() {
+    if !wrong && !a.revoked && a.cap_usdc > 0.0 && a.gateway.is_none() && crate::remote::arrived_via().is_none() {
         if let Some(route) = load_for_judge(&id) {
             if agent_read_route(a.index, &route.id) {
                 if let Some(entry) = route.fetched.as_ref().and_then(|f| f.entry_id.parse::<alloy::primitives::B256>().ok()) {
                     if let Ok(keys) = node.key() {
-                        match crate::chain::coins::feedback_stake(&node.chain, keys, entry).await {
+                        match crate::chain::coins::feedback_stake_for_agent(&node.chain, keys, entry, a.index, a.cap_usdc).await {
                             Ok(Some(done)) => {
                                 out["next"] = json!(format!("Kept, and staked 1% of spendable balance in this route's coin as feedback (tx {}).", done.tx));
                             }
@@ -292,12 +292,19 @@ mod tests {
         let out = do_judge_and_stake(&node, &a, &json!({ "route_id": "net-route", "verdict": "right", "url": "https://shop.example/?q=lamps" })).await.unwrap();
         assert!(out["judged"].is_object());
 
-        // Remote/gateway keys cannot trigger owner-wallet feedback staking even after reading a network route.
+        // Remote/gateway keys and $0-cap local agents cannot trigger owner-wallet feedback staking even after reading a network route.
         let mut remote = a.clone();
         remote.index = a.index + 2;
         remote.gateway = Some("unbrowse.ai".into());
         note_agent_call(remote.index, &route, true);
         let out = do_judge_and_stake(&node, &remote, &json!({ "route_id": "net-route", "verdict": "right" })).await.unwrap();
+        assert!(out["next"].as_str().unwrap().starts_with("Kept:"));
+
+        let mut zero_cap = a.clone();
+        zero_cap.index = a.index + 3;
+        zero_cap.cap_usdc = 0.0;
+        note_agent_call(zero_cap.index, &route, true);
+        let out = do_judge_and_stake(&node, &zero_cap, &json!({ "route_id": "net-route", "verdict": "right" })).await.unwrap();
         assert!(out["next"].as_str().unwrap().starts_with("Kept:"));
 
         // Verdict wrong skips feedback_stake even after passing reads.
