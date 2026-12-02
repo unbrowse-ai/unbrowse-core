@@ -336,6 +336,50 @@ fn a_buffer_the_repayment_would_swallow_sends_no_batch() {
     assert!(batch_pays(U256::from(at_18 + 1), 20 * gwei, 18));
 }
 
+/// Lundy, 2 December 2026, on the 13.22 RC on Arc mainnet: an idle node sent "Noted the v4 pool's price"
+/// (`V4UnbPool.poke`) about every 75 seconds, around 0.0017 USDC each, about 2 USD a day, with nothing to do. The pool's
+/// mean is read only by a write that swaps through it (the burn batch, a bounty's settle, a parked coin buy), so a node
+/// samples only when one of its own writes is ready and the mean is what refused it. A day of passes 75 seconds apart on
+/// Arc's blocks, with this epoch's batch already run or a buffer too small to pay it, samples nothing.
+#[test]
+fn an_idle_node_pays_to_note_the_pool_price_every_75_seconds() {
+    const SAMPLE_BLOCKS: u64 = 112; // `V4UnbPool.SAMPLE_BLOCKS`: an eighth of its 900-block window
+    let day = 170_400u64; // arc-mainnet.json's `epoch_blocks`
+    let pass = day * 75 / 86_400; // a claim pass every 75 seconds, in blocks
+    let me = Address::from([7u8; 20]);
+    let gwei = 1_000_000_000;
+    let samples_in_a_day = |batch_due: bool, buffer: u64| {
+        let (mut last, mut sent, mut b) = (0u64, 0u32, 0u64);
+        while b < day {
+            let turn = b % day >= burn_offset(me, day);
+            let pays = batch_pays(U256::from(buffer), 20 * gwei, 6);
+            let s = PoolSampling { writing: batch_due && turn && pays, refused: false, mean_holds: false, sample_due: b - last >= SAMPLE_BLOCKS };
+            if samples_pool(s) {
+                last = b;
+                sent += 1;
+            }
+            b += pass;
+        }
+        sent
+    };
+    let ran = samples_in_a_day(false, 1_000_000);
+    assert_eq!(ran, 0, "this epoch's batch has run and nothing reads the mean, yet an idle node sent {ran} samples in a day");
+    let small = samples_in_a_day(true, 5_000);
+    assert_eq!(small, 0, "a buffer the repayment would swallow sends no batch, yet {small} samples went in a day");
+    // The one time a node samples: its write is ready, refused, and the mean is why. Until a sample is due, it waits.
+    let ready = PoolSampling { writing: true, refused: true, mean_holds: true, sample_due: true };
+    assert!(samples_pool(ready), "the batch on its turn, held back by a mean the price has left");
+    assert!(!samples_pool(PoolSampling { sample_due: false, ..ready }), "a sample was taken under an eighth of a window ago");
+    assert!(!samples_pool(PoolSampling { refused: false, ..ready }), "the batch runs: its own swap samples the pool");
+    assert!(!samples_pool(PoolSampling { mean_holds: false, ..ready }), "refused for something a sample can't change (no liquidity, the swap's impact)");
+    assert!(!samples_pool(PoolSampling { writing: false, ..ready }), "nothing of this node's to send");
+    let q = |x: u64| Some(U256::from(x));
+    assert!(mean_holds(q(0), q(5)), "a price now and no steady quote: the mean holds it");
+    assert!(!mean_holds(q(4), q(5)), "a steady quote: nothing holds it");
+    assert!(!mean_holds(q(0), q(0)), "no price at all: no liquidity, which a sample can't add");
+    assert!(!mean_holds(None, q(5)), "the stand-in pool's quotes never wait on samples");
+}
+
 #[test]
 fn nodes_spread_their_burn_batches_over_the_first_half_of_an_epoch() {
     let day = 86_400;
@@ -1958,6 +2002,41 @@ async fn a_failed_line_is_never_claimed_on_a_local_chain() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A burn batch is due and its buffer pays it, but a price pushed past the pool's mean holds it back: the pool still
+/// quotes a price now and no steady one. The node sends no batch and nothing swaps, and it samples only a pool that
+/// takes samples: the stand-in notes every change of its own price and has no `sampleDue`, so nothing is sampled
+/// either (UNB-355). `cargo test -p unbrowse-node-app the_pools_mean_holds -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_burn_batch_the_pools_mean_holds_back_is_not_sent() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("mean-holds", 0.5, 1).await;
+    let d = chain.deployed().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let epoch = current_epoch(&chain).await.unwrap();
+    for _ in 0..4 {
+        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 1_000.0).unwrap();
+    }
+    claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    let buffer = s.burnBuffer().call().await.unwrap();
+    assert!(batch_pays(buffer, 0, d.usdc_decimals), "the claim's burn share is in the buffer: {buffer}");
+    // A tenth of the pool's USDC buys UNB: the price now is past the mean of the window before it by far more than the
+    // drift a steady quote allows.
+    faucet(&chain, &keys, 100_000.0).await.unwrap();
+    let pp = as_signer(owner_signer(&keys).unwrap()).await.unwrap();
+    let push = d.usdc_units(POOL_SEED as f64 / 10.0);
+    USDC::new(d.usdc, &pp).approve(d.pool, push).send().await.unwrap().get_receipt().await.unwrap();
+    UnbPool::new(d.pool, &pp).swapUsdcForUnb(push, U256::ZERO, owner_address(&keys).unwrap()).send().await.unwrap().get_receipt().await.unwrap();
+    let pool = UnbPool::new(d.pool, &p);
+    let one = d.usdc_units(1.0);
+    assert!(mean_holds(pool.steadyQuoteUnbOut(one).call().await.ok(), pool.quoteUnbOut(one).call().await.ok()), "the push left the pool's mean behind its price");
+    assert!(burn_batch(&chain, &keys, ClaimWhen::Now).await.unwrap().is_none(), "the mean holds the batch back");
+    assert_eq!(s.burnBuffer().call().await.unwrap(), buffer, "nothing swapped");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A node set to a network whose RPC isn't answering waits on that network: its lines, its folder and its RPC are that
 /// network's, never the devnet's, while it waits.
 #[tokio::test(flavor = "multi_thread")]
@@ -2981,6 +3060,21 @@ async fn a_coin_is_launched_bought_by_a_fetch_staked_and_ranked_on_a_local_chain
     let launched = coins::launch(&chain, &lister, entry, 1_000.0).await.expect("the lister launches its coin");
     let coin: Address = launched.coin.parse().unwrap();
     assert!(launched.amount.is_some());
+    // While the coin is younger than the fetch's window (`!steadyPrice`), a paid fetch parks its buy. Retrying
+    // `complete_own_buys` samples the coin once for that window and sends zero further pokes inside it; once the window
+    // passes, `complete_own_buys` completes the parked buy and an idle pass after sends zero writes.
+    pay(true).await.expect("claimed while coin is young");
+    let payer_addr = owner_address(&payer).unwrap();
+    let nonce_before = p.get_transaction_count(payer_addr).await.unwrap();
+    assert!(coins::complete_own_buys(&chain, &payer).await.unwrap().is_empty(), "young coin still waits out its window");
+    assert_eq!(p.get_transaction_count(payer_addr).await.unwrap(), nonce_before + 1, "one CoinFetch.poke sample when !steadyPrice holds a parked buy");
+    assert!(coins::complete_own_buys(&chain, &payer).await.unwrap().is_empty(), "still waiting out the same window");
+    assert_eq!(p.get_transaction_count(payer_addr).await.unwrap(), nonce_before + 1, "no second CoinFetch.poke inside the same window");
+    advance_day(&chain).await.unwrap();
+    assert_eq!(coins::complete_own_buys(&chain, &payer).await.unwrap().len(), 1, "parked buy completes once the coin is steady");
+    let nonce_idle = p.get_transaction_count(payer_addr).await.unwrap();
+    assert!(coins::complete_own_buys(&chain, &payer).await.unwrap().is_empty());
+    assert_eq!(p.get_transaction_count(payer_addr).await.unwrap(), nonce_idle, "an idle pass holding the coin sends zero writes");
     advance_day(&chain).await.unwrap();
 
     // The payer's next paid call, served by the lister: the fetch buys the coin for the payer and stakes it, checked.
