@@ -913,16 +913,14 @@ pub fn plan_auto_stake(i: AutoStakeInputs) -> AutoStakePlan {
 static SWAP_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
 /// Swaps exact `usdc_in` USDC from the owner's wallet into UNB through the deployment's verified UNB/USDC pool
-/// (`UnbPool` / `V4UnbPool`), guarded by `SWAP_LOCK`, `steadyQuoteUnbOut`, `TRADE_SLIPPAGE_BPS`, `inflight`, and an
-/// exact allowance taken back after (`decide.list-launch-and-use-to-own`). Returns the UNB units received.
-async fn swap_usdc_for_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), usdc_in: U256, tag: &str) -> Result<U256, String> {
+/// (`UnbPool` / `V4UnbPool`), while the caller holds `SWAP_LOCK`, guarded by `steadyQuoteUnbOut`, `TRADE_SLIPPAGE_BPS`,
+/// `inflight`, and an exact allowance taken back after (`decide.list-launch-and-use-to-own`). Returns the UNB units
+/// received.
+async fn swap_usdc_for_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), usdc_in: U256, tag: &str, _swap: &tokio::sync::MutexGuard<'_, ()>) -> Result<U256, String> {
     let d = chain.deployed()?;
     if d.pool == Address::ZERO || usdc_in.is_zero() {
         return Ok(U256::ZERO);
     }
-    // Serialize the entire approve -> swap -> allowance_after -> balance delta window so concurrent auto-stakes on
-    // different coins never share or overwrite each other's USDC -> pool allowance.
-    let _swap = SWAP_LOCK.lock().await;
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
     let pool = UnbPool::new(d.pool, &p);
@@ -953,8 +951,11 @@ async fn swap_usdc_for_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), usdc_in:
 
 /// Reads wallet UNB + USDC above the gas reserve (excluding funds the owner already withdrew to this address,
 /// `paid_out_here`), runs `plan_auto_stake`, swaps only the missing USDC -> UNB when needed, and returns the exact UNB
-/// units now available to spend on the launch or feedback buy.
+/// units now available to spend on the launch or feedback buy. Holds `SWAP_LOCK` across planning and swapping so
+/// concurrent auto-stakes on different coins cannot both plan against the same pre-swap balance and breach the gas
+/// reserve.
 async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps: u32, tag: &str) -> Result<U256, String> {
+    let _swap = SWAP_LOCK.lock().await;
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let me = owner_signer(keys)?.address();
@@ -977,7 +978,7 @@ async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps
         return Ok(U256::ZERO);
     }
     if !plan.swap_usdc.is_zero() {
-        let _ = swap_usdc_for_unb(chain, keys, plan.swap_usdc, tag).await?;
+        let _ = swap_usdc_for_unb(chain, keys, plan.swap_usdc, tag, &_swap).await?;
     }
     let held_now = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     Ok(plan.spend_unb.min(held_now))
@@ -1141,40 +1142,81 @@ async fn stake_first_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec<St
     sent
 }
 
-#[derive(Clone, Copy, Debug)]
-enum FeedbackBuy {
-    /// Recorded before `buy_units` sends so a timed-out/late-landing buy can be staked on retry from the balance delta.
-    Started { before: U256 },
-    /// Recorded once `buy_units` returns the exact amount bought.
-    Bought(U256),
+/// A feedback buy recorded on disk before `buy_units` sends (`bought: None`, holding the pre-buy coin balance `before`)
+/// and upgraded to `bought: Some(units)` once the buy lands, cleared once `stake_units` lands or a stake is seen on
+/// chain. Persisting it in `<chain>/coin-feedback-buys.json` ensures a restart between buy and stake (or a late-landing
+/// timed-out buy across a restart) stakes those already-bought coins instead of buying a second batch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackBuyRecord {
+    pub coin_stakes: String,
+    pub coin: String,
+    pub before: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bought: Option<String>,
 }
 
 static FEEDBACK_STAKED: LazyLock<std::sync::Mutex<BTreeSet<(Address, Address)>>> = LazyLock::new(Default::default);
-static FEEDBACK_BOUGHT: LazyLock<std::sync::Mutex<std::collections::BTreeMap<(Address, Address), FeedbackBuy>>> = LazyLock::new(Default::default);
+static FEEDBACK_BUY_LOCK: LazyLock<std::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+fn feedback_buys_path() -> std::path::PathBuf {
+    dir().join("coin-feedback-buys.json")
+}
+
+fn load_feedback_buys() -> Vec<FeedbackBuyRecord> {
+    store::read_json(&feedback_buys_path(), &unbrowse_files::COIN_FEEDBACK_BUYS)
+}
+
+fn save_feedback_buys(all: &[FeedbackBuyRecord]) {
+    if let Err(e) = store::write_json(&feedback_buys_path(), &unbrowse_files::COIN_FEEDBACK_BUYS, &all.to_vec()) {
+        eprintln!("coins: keeping feedback buys: {e}");
+    }
+}
+
+fn feedback_key_matches(r: &FeedbackBuyRecord, key: (Address, Address)) -> bool {
+    r.coin_stakes.eq_ignore_ascii_case(&format!("{:#x}", key.0)) && r.coin.eq_ignore_ascii_case(&format!("{:#x}", key.1))
+}
 
 fn pending_feedback_buy(key: (Address, Address), held: U256) -> Option<U256> {
-    let usable = match *FEEDBACK_BOUGHT.lock().ok()?.get(&key)? {
-        FeedbackBuy::Bought(n) => n.min(held),
-        FeedbackBuy::Started { before } => held.saturating_sub(before),
+    let _g = FEEDBACK_BUY_LOCK.lock().ok()?;
+    let rec = load_feedback_buys().into_iter().find(|r| feedback_key_matches(r, key))?;
+    let usable = match rec.bought.as_deref().and_then(|s| s.parse::<U256>().ok()) {
+        Some(n) => n.min(held),
+        None => {
+            let before = rec.before.parse::<U256>().ok()?;
+            held.saturating_sub(before)
+        }
     };
     (!usable.is_zero()).then_some(usable)
 }
 
+fn upsert_feedback_buy(key: (Address, Address), before: U256, bought: Option<U256>) {
+    let Ok(_g) = FEEDBACK_BUY_LOCK.lock() else { return };
+    let mut all = load_feedback_buys();
+    all.retain(|r| !feedback_key_matches(r, key));
+    all.push(FeedbackBuyRecord {
+        coin_stakes: format!("{:#x}", key.0),
+        coin: format!("{:#x}", key.1),
+        before: before.to_string(),
+        bought: bought.map(|b| b.to_string()),
+    });
+    save_feedback_buys(&all);
+}
+
 fn note_feedback_buy_started(key: (Address, Address), before: U256) {
-    if let Ok(mut m) = FEEDBACK_BOUGHT.lock() {
-        m.insert(key, FeedbackBuy::Started { before });
-    }
+    upsert_feedback_buy(key, before, None);
 }
 
 fn note_feedback_bought(key: (Address, Address), bought: U256) {
-    if let Ok(mut m) = FEEDBACK_BOUGHT.lock() {
-        m.insert(key, FeedbackBuy::Bought(bought));
-    }
+    upsert_feedback_buy(key, U256::ZERO, Some(bought));
 }
 
 fn clear_feedback_bought(key: (Address, Address)) {
-    if let Ok(mut m) = FEEDBACK_BOUGHT.lock() {
-        m.remove(&key);
+    let Ok(_g) = FEEDBACK_BUY_LOCK.lock() else { return };
+    let mut all = load_feedback_buys();
+    let len = all.len();
+    all.retain(|r| !feedback_key_matches(r, key));
+    if all.len() != len {
+        save_feedback_buys(&all);
     }
 }
 
@@ -1888,6 +1930,7 @@ mod tests {
     /// while committing keeps it blocked once per route.
     #[test]
     fn feedback_guard_blocks_concurrent_and_committed_stakes() {
+        let _home = store::scratch_home("feedback-guard");
         let key = (Address::repeat_byte(0xfa), Address::repeat_byte(0xfb));
         {
             let first = FeedbackGuard::try_acquire(key).unwrap();
@@ -1896,13 +1939,14 @@ mod tests {
             // Dropped without commit -> released for retry.
         }
         let mut retry = FeedbackGuard::try_acquire(key).unwrap().expect("released after uncommitted drop");
-        // Pending bought coins are reused on retry instead of buying a second batch, capped by current balance.
+        // Pending bought coins are persisted on disk and reused across retries/restarts instead of buying a second batch.
         assert_eq!(pending_feedback_buy(key, U256::from(50u64)), None);
         // A timed-out buy that lands late is recovered from the balance delta over pre-buy balance.
         note_feedback_buy_started(key, U256::from(25u64));
         assert_eq!(pending_feedback_buy(key, U256::from(25u64)), None);
         assert_eq!(pending_feedback_buy(key, U256::from(80u64)), Some(U256::from(55u64)));
         note_feedback_bought(key, U256::from(100u64));
+        assert!(feedback_buys_path().exists(), "persisted to coin-feedback-buys.json across restarts");
         assert_eq!(pending_feedback_buy(key, U256::from(120u64)), Some(U256::from(100u64)));
         assert_eq!(pending_feedback_buy(key, U256::from(60u64)), Some(U256::from(60u64)));
         assert_eq!(pending_feedback_buy(key, U256::ZERO), None);
