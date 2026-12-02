@@ -39,7 +39,7 @@ pub async fn burn_batch(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
     // takes once mined. The limit is set instead: what isn't used isn't paid.
     let call = s.burnBatch().gas(BURN_BATCH_GAS);
     if call.call().await.is_err() {
-        let _ = sample_pool_if_held(chain, keys, "Settlement's burn batch").await;
+        let _ = sample_pool_if_held(chain, keys).await;
         return Ok(None);
     }
     if short_of(&call, me).await?.is_some() {
@@ -50,27 +50,24 @@ pub async fn burn_batch(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
     Ok(Some(tx))
 }
 
-/// Samples the v4 pool's price on its adapter (`V4UnbPool.poke`) after `what`, a write of this node's that swaps through
-/// the pool, was refused, and only when the samples' mean is why and a sample is due (`samples_pool`). Swaps through
+/// Samples the v4 pool's price on its adapter (`V4UnbPool.poke`) after a write of this node's that swaps through the
+/// pool was refused, and only when the samples' mean is why and a sample is due (`samples_pool`). Swaps through
 /// the adapter are held to that mean (`steadyQuoteUnbOut`; a bounty's settle values its cap at it too, `meanQuoteUnbOut`).
 /// With nobody sampling the mean is not lost: it holds the price the pool was last sampled at, which is the price now
 /// on a pool nobody traded. Only once the price has moved more than the drift does the mean refuse a write, and then
 /// the samples taken while that write waits bring the mean to the price within about two windows (`Twap.note`). A node
 /// that sampled on every pass of the claim loop paid for about 1,150 samples a day with nothing to send (UNB-355). The
 /// stand-in pool sees every change to its own price and has no `sampleDue`: nothing is sent.
-pub async fn sample_pool_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync), what: &str) -> Result<Option<String>, String> {
+pub async fn sample_pool_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
     let d = chain.deployed()?;
     if d.pool == Address::ZERO {
         return Ok(None);
     }
     let p = as_signer(owner_signer(keys)?).await?;
     let a = V4UnbPool::new(d.pool, &p);
-    let sample_due = a.sampleDue().call().await.unwrap_or(false);
-    if !sample_due {
-        return Ok(None);
-    }
     let one = d.usdc_units(1.0);
     let held = mean_holds(a.steadyQuoteUnbOut(one).call().await.ok(), a.quoteUnbOut(one).call().await.ok());
+    let sample_due = a.sampleDue().call().await.unwrap_or(false);
     if !samples_pool(PoolSampling { writing: true, refused: true, mean_holds: held, sample_due }) {
         return Ok(None);
     }
@@ -79,7 +76,7 @@ pub async fn sample_pool_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync), wh
         return Ok(None);
     }
     let tx = send!(call, "noting the pool's price");
-    log("Noted the v4 pool's price", "claim", None, &tx, Some(format!("{what} waits until the pool's mean reaches its price")));
+    log("Noted the v4 pool's price", "claim", None, &tx, Some("so Settlement's next swap through it can read it".into()));
     Ok(Some(tx))
 }
 
