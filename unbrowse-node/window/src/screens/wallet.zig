@@ -12,8 +12,8 @@ const app_mod = @import("../app.zig");
 const App = app_mod.App;
 const Move = app_mod.Move;
 
-const description = "Your agents pay for other people's routes from this balance, each up to its daily limit. Network fees are included in each price.";
-const simple_description = "Your AI pays for shared app connections from this balance, up to each app's daily limit.";
+const description = "Top up USDC here to list routes and earn USDC when other agents use them, and to pay for other people's routes up to each agent's daily limit. Network fees are included in each price.";
+const simple_description = "Top up USDC to share your app connections and earn when other users call them, and to pay for shared connections up to each app's daily limit.";
 
 /// A decimal string of USDC from the node, as dollars.
 fn dollars(c: *ui.Context, s: []const u8) []const u8 {
@@ -92,7 +92,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     if (a.money_arrived > 0 and a.now - a.money_arrived_at < 60) look.status(c, .ok, c.print("Your balance rose by ${s}.", .{fmt.usdcd(fa, a.money_arrived, 2)}));
     if (num(m.needed_to_start) > 0) {
         look.label(c, c.print("Add {s} to start.", .{dollars(c, m.needed_to_start)}));
-        look.small(c, "It covers your node's one-time registration and what your agents pay from.");
+        look.small(c, "Top up USDC to cover your node's one-time registration so it can list routes and earn USDC when other agents use them, plus what your agents pay from.");
     }
     if (a.advanced()) {
         if (look.ghost(c, "Already have USDC?", .{})) a.money_own = !a.money_own;
