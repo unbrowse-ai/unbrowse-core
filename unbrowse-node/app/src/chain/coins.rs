@@ -979,11 +979,19 @@ async fn swap_usdc_for_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), usdc_in:
 }
 
 /// Reads wallet UNB + USDC above the gas reserve (excluding funds the owner already withdrew to this address,
-/// `paid_out_here`), runs `plan_auto_stake` (or `cap_auto_stake` when `max_usdc` caps an agent-triggered feedback
-/// stake), swaps only the missing USDC -> UNB when needed, and returns `(unb_units_to_spend, usdc_value_spent)`.
+/// `paid_out_here`), plans the stake via `plan_auto_stake` (or `cap_auto_stake` when `agent_cap` bounds an
+/// agent-triggered feedback stake, reserving the estimated USDC under `claims::reserve_feedback_cap` BEFORE swapping),
+/// swaps only the missing USDC -> UNB when needed, and returns `(unb_units_to_spend, usdc_value_spent, cap_reservation)`.
 /// Callers hold `SWAP_LOCK` across planning, swapping, and spending the UNB (`launch_units` / `buy_units`) so
 /// concurrent auto-stakes on different coins cannot double-count the same USDC, UNB, or agent daily cap.
-async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps: u32, max_usdc: Option<f64>, tag: &str, swap: &tokio::sync::MutexGuard<'_, ()>) -> Result<(U256, f64), String> {
+async fn prepare_auto_stake_unb(
+    chain: &Chain,
+    keys: &(dyn KeyStore + Sync),
+    bps: u32,
+    agent_cap: Option<(u32, u64, f64, f64)>,
+    tag: &str,
+    swap: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<(U256, f64, Option<super::claims::FeedbackCapReserved>), String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let me = owner_signer(keys)?.address();
@@ -1002,13 +1010,24 @@ async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps
         min_swap_usdc: d.usdc_units(MIN_AUTO_SWAP_USDC),
         bps,
     };
-    let plan = match max_usdc {
-        Some(cap) if cap > 0.0 => cap_auto_stake(inputs, d.usdc_units(cap)),
-        Some(_) => AutoStakePlan { swap_usdc: U256::ZERO, spend_unb: U256::ZERO },
-        None => plan_auto_stake(inputs),
+    let (plan, cap_hold) = match agent_cap {
+        Some((idx, epoch, on_chain_spent, cap)) => {
+            let remaining = super::claims::remaining_cap_for_agent(idx, epoch, on_chain_spent, cap)?;
+            if !(remaining > 0.0) {
+                return Ok((U256::ZERO, 0.0, None));
+            }
+            let plan = cap_auto_stake(inputs, d.usdc_units(remaining));
+            if plan.spend_unb.is_zero() {
+                return Ok((U256::ZERO, 0.0, None));
+            }
+            let est_usdc = d.usdc_f(plan.spend_unb.saturating_mul(one_usdc).saturating_add(unb_per_usdc - U256::from(1u64)) / unb_per_usdc);
+            let hold = super::claims::reserve_feedback_cap(idx, epoch, est_usdc, on_chain_spent, cap)?;
+            (plan, Some(hold))
+        }
+        None => (plan_auto_stake(inputs), None),
     };
     if plan.spend_unb.is_zero() {
-        return Ok((U256::ZERO, 0.0));
+        return Ok((U256::ZERO, 0.0, None));
     }
     if !plan.swap_usdc.is_zero() {
         let _ = swap_usdc_for_unb(chain, keys, plan.swap_usdc, tag, swap).await?;
@@ -1020,7 +1039,7 @@ async fn prepare_auto_stake_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), bps
     } else {
         0.0
     };
-    Ok((spend, spent_usdc))
+    Ok((spend, spent_usdc, cap_hold))
 }
 
 /// The listing's first buy for a wallet holding `held` UNB: `bps` basis points of it, rounded down.
@@ -1110,7 +1129,7 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
         if on_chain.contributor != me || !on_chain.live {
             continue;
         }
-        let (units, _) = prepare_auto_stake_unb(chain, keys, bps, None, &format!("dev-buy-{entry:#x}"), &_swap).await?;
+        let (units, _, _) = prepare_auto_stake_unb(chain, keys, bps, None, &format!("dev-buy-{entry:#x}"), &_swap).await?;
         if units.is_zero() {
             continue;
         }
@@ -1355,6 +1374,11 @@ pub(crate) fn note_feedback_bought_for_test(coin_stakes: Address, coin: Address,
     note_feedback_bought((coin_stakes, coin, wallet), entry, delay, bought, None).unwrap();
 }
 
+#[cfg(test)]
+pub(crate) fn note_feedback_started_for_test(coin_stakes: Address, coin: Address, wallet: Address, entry: B256, delay: u64) {
+    note_feedback_buy_started((coin_stakes, coin, wallet), entry, delay, None).unwrap();
+}
+
 /// Reserves `(coin_stakes, coin, wallet)` in `FEEDBACK_STAKED` across the entire async check-swap-buy-stake flow so
 /// concurrent `verdict: "right"` calls for the same route coin cannot stake twice. Releases the reservation on drop
 /// unless `commit()` is called (when stake already exists on chain or after staking lands).
@@ -1388,6 +1412,27 @@ impl Drop for FeedbackGuard {
     }
 }
 
+/// Settles a dedicated `"feedback-buy"` inflight write before checking pending coins: returns `Ok(None)` while waiting,
+/// `Ok(Some(true))` if a landed receipt persisted `bought` units (before `inflight::done`), or `Ok(Some(false))` if clear.
+async fn settle_feedback_inflight(p: &impl Provider, key: FeedbackKey, coin: Address, entry: B256, delay: u64) -> Result<Option<bool>, String> {
+    let buy_key = coin_key("feedback-buy", coin);
+    match inflight::settle(p, &buy_key).await? {
+        Settled::Waiting(_) => Ok(None),
+        Settled::Landed(_, r) => {
+            let mut recorded = false;
+            if has_feedback_buy_record(key)? {
+                if let Some((_, coins)) = bought_in(&r, coin, key.2).filter(|(_, c)| !c.is_zero()) {
+                    note_feedback_bought(key, entry, delay, coins, None)?;
+                    recorded = true;
+                }
+            }
+            inflight::done(&buy_key)?;
+            Ok(Some(recorded))
+        }
+        Settled::Clear => Ok(Some(false)),
+    }
+}
+
 /// Stakes any completed (or late-landing) feedback buy whose stake transaction failed earlier, so restoring gas budget
 /// or RPC connectivity finishes the stake automatically on the next background pass without needing a second `right` verdict.
 async fn stake_feedback_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec<String> {
@@ -1407,46 +1452,16 @@ async fn stake_feedback_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec
         let (Ok(coin), Ok(entry)) = (rec.coin.parse::<Address>(), rec.entry.parse::<B256>()) else { continue };
         let key = (c.coin_stakes, coin, me);
         let Ok(Some(mut guard)) = FeedbackGuard::try_acquire(key) else { continue };
-        let Ok(verified) = verify_coin(&p, &d, entry).await else { continue };
-        if verified.coin != coin {
+        if !verify_coin(&p, &d, entry).await.is_ok_and(|v| v.coin == coin) {
             continue;
         }
-        let delay = if rec.delay > 0 {
-            rec.delay
-        } else {
-            match fetch_delay(chain, keys).await {
-                Ok(v) => v.max(1),
-                Err(_) => continue,
-            }
-        };
-        let mut has_bought = rec.bought.is_some();
-        let buy_key = coin_key("feedback-buy", coin);
-        match inflight::settle(&p, &buy_key).await {
-            Ok(Settled::Waiting(_)) => continue,
-            Ok(Settled::Landed(_, r)) => {
-                if let Some((_, coins)) = bought_in(&r, coin, me).filter(|(_, c)| !c.is_zero()) {
-                    if note_feedback_bought(key, entry, delay, coins, None).is_ok() {
-                        has_bought = true;
-                        let _ = inflight::done(&buy_key);
-                    } else {
-                        continue;
-                    }
-                } else {
-                    let _ = inflight::done(&buy_key);
-                }
-            }
-            Ok(Settled::Clear) => {}
-            Err(e) => {
-                eprintln!("coins: settling feedback buy of entry {entry:#x}: {e}");
-                continue;
-            }
-        }
-        if let Ok(lots) = CoinStakes::new(c.coin_stakes, &p).lotsOf(coin, me).call().await {
-            if lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()) {
-                let _ = mark_feedback_staked(key, entry, "on-chain");
-                guard.commit();
-                continue;
-            }
+        let delay = if rec.delay > 0 { rec.delay } else { match fetch_delay(chain, keys).await { Ok(v) => v.max(1), Err(_) => continue } };
+        let Ok(Some(recorded)) = settle_feedback_inflight(&p, key, coin, entry, delay).await else { continue };
+        let has_bought = rec.bought.is_some() || recorded;
+        if CoinStakes::new(c.coin_stakes, &p).lotsOf(coin, me).call().await.is_ok_and(|l| l.iter().any(|x| !x.earning.is_zero() || !x.pending.is_zero())) {
+            let _ = mark_feedback_staked(key, entry, "on-chain");
+            guard.commit();
+            continue;
         }
         let Ok(held) = RouteCoin::new(coin, &p).balanceOf(me).call().await else { continue };
         match pending_feedback_buy(key, held) {
@@ -1459,14 +1474,11 @@ async fn stake_feedback_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec
                 }
                 Err(e) => eprintln!("coins: staking the pending feedback buy of entry {entry:#x}: {e}"),
             },
-            Ok(None) => {
-                if has_bought {
-                    let _ = mark_feedback_staked(key, entry, "none");
-                    guard.commit();
-                } else {
-                    clear_feedback_bought(key);
-                }
+            Ok(None) if has_bought => {
+                let _ = mark_feedback_staked(key, entry, "none");
+                guard.commit();
             }
+            Ok(None) => clear_feedback_bought(key),
             Err(e) => eprintln!("coins: reading pending feedback buy of entry {entry:#x}: {e}"),
         }
     }
@@ -1478,20 +1490,14 @@ async fn stake_feedback_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec
 /// buys that route's coin with `coin_feedback_stake_bps` (1% by default) of spendable wallet balance (auto-swapping
 /// missing USDC -> UNB above the gas reserve and dust floor) and stakes it at the owner's fetch exit delay — at most
 /// once per route (skipped if this wallet already holds stake in that coin, or if the entry has no coin).
-pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256) -> Result<Option<CoinDone>, String> {
-    feedback_stake_inner(chain, keys, entry, None).await
-}
-
-/// Agent-triggered `feedback_stake` bounded by the calling agent's remaining daily spending cap (`cap_usdc`, less
-/// on-chain `agent_spend` and earlier feedback stakes recorded for `(agent_index, epoch)` in `coin-feedback-buys.json`).
-pub async fn feedback_stake_for_agent(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, agent_index: u32, cap_usdc: f64) -> Result<Option<CoinDone>, String> {
-    if !(cap_usdc.is_finite() && cap_usdc > 0.0) {
-        return Ok(None);
+/// When `agent_cap` is `Some((agent_index, cap_usdc))`, shares the agent's unified daily spending cap ledger with paid
+/// fetches (`claims::remaining_cap_for_agent` / `claims::reserve_feedback_cap`).
+pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, agent_cap: Option<(u32, f64)>) -> Result<Option<CoinDone>, String> {
+    if let Some((_, cap)) = agent_cap {
+        if !(cap.is_finite() && cap > 0.0) {
+            return Ok(None);
+        }
     }
-    feedback_stake_inner(chain, keys, entry, Some((agent_index, cap_usdc))).await
-}
-
-async fn feedback_stake_inner(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, agent_cap: Option<(u32, f64)>) -> Result<Option<CoinDone>, String> {
     let bps = store::load_settings().coin_feedback_stake_bps;
     if bps == 0 {
         return Ok(None);
@@ -1520,19 +1526,9 @@ async fn feedback_stake_inner(chain: &Chain, keys: &(dyn KeyStore + Sync), entry
         return Ok(None);
     }
     let delay = fetch_delay(chain, keys).await?.max(1);
-    // Dedicated `"feedback-buy"` key so a manual `coin buy` (unstaked) can never be misclassified as a feedback buy.
     let buy_key = coin_key("feedback-buy", coin);
-    match inflight::settle(&p, &buy_key).await? {
-        Settled::Waiting(_) => return Ok(None),
-        Settled::Landed(_, r) => {
-            if has_feedback_buy_record(key)? {
-                if let Some((_, coins)) = bought_in(&r, coin, me).filter(|(_, c)| !c.is_zero()) {
-                    note_feedback_bought(key, entry, delay, coins, None)?;
-                }
-            }
-            inflight::done(&buy_key)?;
-        }
-        Settled::Clear => {}
+    if settle_feedback_inflight(&p, key, coin, entry, delay).await?.is_none() {
+        return Ok(None);
     }
     let held_coins = RouteCoin::new(coin, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     // If an earlier feedback buy landed and its stake failed, stake those exact already-purchased coins instead of buying again.
@@ -1540,24 +1536,19 @@ async fn feedback_stake_inner(chain: &Chain, keys: &(dyn KeyStore + Sync), entry
         pending
     } else {
         let _swap = SWAP_LOCK.lock().await;
-        let (max_usdc, agent_epoch) = match agent_cap {
+        let cap_args = match agent_cap {
             Some((idx, cap)) => {
                 let epoch = super::current_epoch(chain).await?;
                 let (on_chain_spent, _) = super::agent_spend(chain, keys, idx, epoch).await?;
-                let fb_spent = feedback_spent_by_agent(idx, epoch)?;
-                let remaining = (cap - on_chain_spent - fb_spent).max(0.0);
-                if !(remaining > 0.0) {
-                    return Ok(None);
-                }
-                (Some(remaining), Some((idx, epoch)))
+                Some((idx, epoch, on_chain_spent, cap))
             }
-            None => (None, None),
+            None => None,
         };
-        let (units, spent_usdc) = prepare_auto_stake_unb(chain, keys, bps, max_usdc, &format!("feedback-{entry:#x}"), &_swap).await?;
+        let (units, spent_usdc, cap_hold) = prepare_auto_stake_unb(chain, keys, bps, cap_args, &format!("feedback-{entry:#x}"), &_swap).await?;
         if units.is_zero() {
             return Ok(None);
         }
-        let spend_rec = agent_epoch.map(|(agent, epoch)| FeedbackAgentSpend { agent, epoch, spent_usdc });
+        let spend_rec = cap_args.map(|(agent, epoch, _, _)| FeedbackAgentSpend { agent, epoch, spent_usdc });
         let note = format!(
             "Feedback stake ({}% of spendable balance, {:.4} UNB) after verifying network entry {entry:#x}",
             f64::from(bps) / 100.0,
@@ -1567,6 +1558,9 @@ async fn feedback_stake_inner(chain: &Chain, keys: &(dyn KeyStore + Sync), entry
         if !had_record {
             note_feedback_buy_started(key, entry, delay, spend_rec)?;
         }
+        // Persisted `spend_rec` now enforces the agent's daily cap in `feedback_spent_by_agent`; drop the transient
+        // `FEEDBACK_HELD` reservation so it isn't double-counted once recorded on disk.
+        drop(cap_hold);
         let (_, newly_bought) = match buy_units(chain, keys, entry, units, "feedback-buy", false, Some(note)).await {
             Ok(bought) => bought,
             Err(e) => {
@@ -2240,6 +2234,16 @@ mod tests {
         mark_feedback_staked(key, entry, "0xabc").unwrap();
         assert!(is_feedback_staked_on_disk(key).unwrap(), "durable completion survives unstake + restart");
         assert_eq!(feedback_spent_by_agent(1, 42).unwrap(), 0.75, "daily cap spend survives staking completion");
+        // Unified daily cap: persisted feedback spend ($0.75) leaves only $0.25 of a $1.00 cap for BOTH fetches and feedback stakes.
+        assert!((super::claims::remaining_cap_for_agent(1, 42, 0.0, 1.0).unwrap() - 0.25).abs() < 1e-9);
+        assert!(super::claims::reserve(1, 42, 0.30, 0.0, 1.0, 10.0).is_err(), "fetch cannot exceed cap after feedback spend");
+        {
+            let _fetch = super::claims::reserve(1, 42, 0.20, 0.0, 1.0, 10.0).expect("fetch within remaining cap");
+            assert!((super::claims::remaining_cap_for_agent(1, 42, 0.0, 1.0).unwrap() - 0.05).abs() < 1e-9);
+            assert!(super::claims::reserve_feedback_cap(1, 42, 0.10, 0.0, 1.0).is_err(), "in-flight fetch blocks over-cap feedback stake");
+            let _fb = super::claims::reserve_feedback_cap(1, 42, 0.05, 0.0, 1.0).expect("feedback within remaining cap");
+            assert!(super::claims::reserve(1, 42, 0.01, 0.0, 1.0, 10.0).is_err(), "in-flight feedback blocks over-cap fetch");
+        }
         assert_eq!(pending_feedback_buy(key, U256::from(100u64)).unwrap(), None);
         clear_feedback_bought(key);
         assert!(!has_feedback_buy_record(key).unwrap());

@@ -322,6 +322,11 @@ fn tell(s: &Sending, result: &str, note: &str) {
 pub async fn pass<P: Provider>(p: &P) {
     let Ok(kept) = all() else { return };
     for s in kept {
+        // Coin launches and feedback buys recover their exact `RouteCoins.Bought` units from the landed receipt before
+        // calling `inflight::done`; leave them for `launch_listed` / `stake_feedback_buys` to settle.
+        if s.key.starts_with("coin launch ") || s.key.starts_with("coin feedback-buy ") {
+            continue;
+        }
         if let Ok(Settled::Landed(s, _)) = settle(p, &s.key).await {
             if done(&s.key).is_ok() {
                 tell(&s, "done", "It landed after the node stopped waiting for it");

@@ -94,7 +94,7 @@ pub(super) async fn do_judge_and_stake(node: &Arc<Node>, a: &Agent, args: &Value
             if agent_read_route(a.index, &route.id) {
                 if let Some(entry) = route.fetched.as_ref().and_then(|f| f.entry_id.parse::<alloy::primitives::B256>().ok()) {
                     if let Ok(keys) = node.key() {
-                        match crate::chain::coins::feedback_stake_for_agent(&node.chain, keys, entry, a.index, a.cap_usdc).await {
+                        match crate::chain::coins::feedback_stake(&node.chain, keys, entry, Some((a.index, a.cap_usdc))).await {
                             Ok(Some(done)) => {
                                 out["next"] = json!(format!("Kept, and staked 1% of spendable balance in this route's coin as feedback (tx {}).", done.tx));
                             }

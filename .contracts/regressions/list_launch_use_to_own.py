@@ -45,8 +45,8 @@ def main() -> int:
             errors.append(f"store.rs: missing {sym}")
 
     judge_rs = read("unbrowse-node/app/src/api/judge.rs")
-    if "feedback_stake_for_agent(" not in judge_rs:
-        errors.append("api/judge.rs: do_judge does not trigger cap-bounded feedback_stake_for_agent on verdict right")
+    if "feedback_stake(" not in judge_rs:
+        errors.append("api/judge.rs: do_judge does not trigger feedback_stake on verdict right")
     if "route.fetched" not in judge_rs or "agent_read_route" not in judge_rs:
         errors.append("api/judge.rs: missing network route + per-agent content-read (agent_read_route) guard")
 
