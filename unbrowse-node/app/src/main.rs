@@ -1586,6 +1586,7 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
     let mut left_to = None;
     let tx = match entry {
         Some(e) => {
+            chain::settle_pending_show(&node.chain, e).await?;
             let on_chain = chain::entry_by_hash(&node.chain, e).await?.map(|(by, v)| (by, v.live));
             match listing::entry_step(on_chain, false, me, wallet) {
                 listing::EntryStep::Node => chain::delist_entry(&node.chain, node.key()?, e, &route.what).await?,

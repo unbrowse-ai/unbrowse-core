@@ -2983,16 +2983,21 @@ async fn usdc_only_list_launch_and_feedback_stake_on_a_local_chain() {
     let p = ProviderBuilder::new().connect_http(url());
     let dp = as_signer(deployer().unwrap()).await.unwrap();
 
-    // 0. Empty show_listings is a clean no-op.
+    // 0. Empty show_listings is a clean no-op, and a pending unmined show blocks settle_pending_show until its nonce is superseded or tx lands.
     let lister = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&lister).unwrap();
     let l_addr = owner_address(&lister).unwrap();
     assert!(show_listings(&chain, &lister, &[]).await.unwrap().is_none());
+    let fake_entry = FixedBytes::repeat_byte(0x77);
+    let fake_tx = FixedBytes::repeat_byte(0x88);
+    note_pending_show_for_test(fake_entry, l_addr, 0, fake_tx);
+    assert!(settle_pending_show(&chain, fake_entry).await.is_err(), "unmined show at current nonce blocks delist");
     // 1. USDC-only lister (0 UNB, $500 USDC): list_entry posts root + Listings.show, then launch_listed auto-swaps
     //    USDC -> UNB, launches the route coin, and stakes it immediately with no prior paid claim!
     USDC::new(d.usdc, &dp).faucet(l_addr, d.usdc_units(500.0)).send().await.unwrap().get_receipt().await.unwrap();
     assert_eq!(UNB::new(d.unb, &p).balanceOf(l_addr).call().await.unwrap(), U256::ZERO);
     list_entry(&chain, &lister, "route-usdc", "shop.example", "Search items").await.unwrap();
+    assert!(settle_pending_show(&chain, fake_entry).await.is_ok(), "superseded nonce clears stale pending show");
     let entry = test_entry("route-usdc");
     let sent = coins::launch_listed(&chain, &lister).await.expect("USDC-only auto-swap + launch + stake");
     assert_eq!(sent.len(), 2, "launch and stake went on without any prior UNB or paid claim: {sent:?}");
@@ -3043,7 +3048,7 @@ async fn usdc_only_list_launch_and_feedback_stake_on_a_local_chain() {
     coins::buy(&chain, &caller2, entry, 10.0).await.expect("bought coins for pending feedback retry");
     let c2_held = coins::RouteCoin::new(coin, &p).balanceOf(c2_addr).call().await.unwrap();
     coins::clear_feedback_staked();
-    coins::note_feedback_bought_for_test(d.coins.coin_stakes, coin, entry, 3600, c2_held);
+    coins::note_feedback_bought_for_test(d.coins.coin_stakes, coin, c2_addr, entry, 3600, c2_held);
     let retried = coins::launch_listed(&chain, &caller2).await.expect("background pass stakes pending feedback buy");
     assert_eq!(retried.len(), 1, "pending feedback buy staked on background pass: {retried:?}");
     let c2_lots = CoinStakes::new(d.coins.coin_stakes, &p).lotsOf(coin, c2_addr).call().await.unwrap();
