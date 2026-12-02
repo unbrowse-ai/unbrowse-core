@@ -723,7 +723,7 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
         // Still can't buy (a pushed price, a coin younger than the fetch's window): it waits for the next pass. Its swap
         // is held to UNB's pool's mean, so when that is what refused it the pool is sampled for the passes after.
         if call.call().await.is_err() {
-            let _ = super::sample_pool_if_held(chain, keys, "a parked coin buy").await;
+            let _ = super::sample_pool_if_held(chain, keys).await;
             continue;
         }
         let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
