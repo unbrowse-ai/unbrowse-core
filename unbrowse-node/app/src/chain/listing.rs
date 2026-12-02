@@ -178,6 +178,28 @@ pub fn domain_hash(domain: &str) -> FixedBytes<32> {
 }
 
 
+/// Shows `proven` listings to `Listings.show` so their entries are credited on chain immediately at list time
+/// (`decide.list-launch-and-use-to-own`, `coin.dev-buy`), allowing `RouteCoins.launch` to run in the same listing flow
+/// without waiting for a first paid claim. Returns `None` when nothing is left to show or the dry-run is refused.
+pub async fn show_listings(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &[crate::listing::Proven]) -> Result<Option<String>, String> {
+    if proven.is_empty() {
+        return Ok(None);
+    }
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let ls = listings_of(&p, &d).await?;
+    let shown: Vec<_> = proven.iter().filter_map(|pr| pr.shown().ok()).collect();
+    if shown.is_empty() {
+        return Ok(None);
+    }
+    let at = ListingsDigest::new(ls, &p);
+    let call = at.show(shown);
+    if call.call().await.is_err() {
+        return Ok(None);
+    }
+    Ok(Some(send!(call, "showing the listing on chain")))
+}
+
 /// Posts a listing root (R2.17, R2.19): anyone may, with no bond. Returns the transaction and the block the root is
 /// first recorded in, which a root posted before keeps.
 pub async fn post_root(chain: &Chain, keys: &(dyn KeyStore + Sync), root: FixedBytes<32>) -> Result<(String, u64), String> {

@@ -2854,10 +2854,29 @@ async fn the_listings_first_buy_launches_and_stakes_one_percent_of_the_wallets_u
     let (lister, e) = credited_lister(&chain, &payer, "route-f", 10_000.0).await;
     let me = owner_address(&lister).unwrap();
     let unb = UNB::new(d.unb, &p);
-    let held = unb.balanceOf(me).call().await.unwrap();
+    let usdc = USDC::new(d.usdc, &p);
+    let held_unb = unb.balanceOf(me).call().await.unwrap();
+    let held_usdc = usdc.balanceOf(me).call().await.unwrap();
+    let one_usdc = d.usdc_units(1.0);
+    let unb_per_usdc = UnbPool::new(d.pool, &p).steadyQuoteUnbOut(one_usdc).call().await.unwrap();
+    let expected = coins::plan_auto_stake(coins::AutoStakeInputs {
+        held_unb,
+        wallet_usdc: held_usdc,
+        gas_reserve_usdc: U256::ZERO,
+        unb_per_usdc,
+        one_usdc,
+        min_swap_usdc: d.usdc_units(coins::MIN_AUTO_SWAP_USDC),
+        bps: 100,
+    });
     let sent = coins::launch_listed(&chain, &lister).await.expect("launched");
     assert_eq!(sent.len(), 2, "the launch and the stake: {sent:?}");
-    assert_eq!(held - unb.balanceOf(me).call().await.unwrap(), coins::first_buy_units(held, 100), "1% of what the wallet held, exactly");
+    let after_unb = unb.balanceOf(me).call().await.unwrap();
+    let after_usdc = usdc.balanceOf(me).call().await.unwrap();
+    assert_eq!(held_usdc - after_usdc, expected.swap_usdc, "swapped exact USDC shortfall if any");
+    if expected.swap_usdc.is_zero() {
+        assert_eq!(held_unb - after_unb, expected.spend_unb, "1% of spendable wallet balance, exactly");
+    }
+    assert_eq!(usdc.allowance(me, d.pool).call().await.unwrap(), U256::ZERO, "no USDC pool allowance outlives the swap");
     let coin = RouteCoins::new(d.coins.route_coins, &p).coinOf(e).call().await.unwrap();
     assert_eq!(coin, coins::coin_address(d.coins.route_coins, d.coins.route_coin_implementation, e));
     let b = coins::first_buys();
@@ -2922,14 +2941,16 @@ async fn the_listings_first_buy_that_may_still_land_is_not_sent_again() {
     let p = ProviderBuilder::new().connect_http(url());
     let (lister, e) = credited_lister(&chain, &payer, "route-o", 10_000.0).await;
     let me = owner_address(&lister).unwrap();
+    let ls = as_signer(owner_signer(&lister).unwrap()).await.unwrap();
+    let usdc_bal = USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap();
+    if !usdc_bal.is_zero() {
+        USDC::new(d.usdc, &ls).transfer(deployer().unwrap().address(), usdc_bal).send().await.unwrap().get_receipt().await.unwrap();
+    }
     let unb = UNB::new(d.unb, &p);
     let held = unb.balanceOf(me).call().await.unwrap();
     let units = coins::first_buy_units(held, store::COIN_DEV_BUY_BPS);
     // Its allowance set ahead, as a launch's is in `a_launch_that_may_still_land`: the write held up is the launch.
-    {
-        let ls = as_signer(owner_signer(&lister).unwrap()).await.unwrap();
-        approve(&ls, &d, d.coins.route_coins, d.unb, me, units).await.unwrap();
-    }
+    approve(&ls, &d, d.coins.route_coins, d.unb, me, units).await.unwrap();
     stop_mining(&p).await;
     assert!(tokio::time::timeout(GIVES_UP, coins::launch_listed(&chain, &lister)).await.is_err(), "the launch waits to be mined");
     let again = tokio::time::timeout(GIVES_UP, coins::launch_listed(&chain, &lister)).await;
@@ -2943,6 +2964,56 @@ async fn the_listings_first_buy_that_may_still_land_is_not_sent_again() {
     let b = coins::first_buys();
     assert!(b.len() == 1 && b[0].launch_tx.as_deref().is_some_and(|t| !t.is_empty()) && b[0].stake_tx.is_some(), "{b:?}");
     assert_eq!(UNB::new(coin, &p).balanceOf(me).call().await.unwrap(), U256::ZERO, "what it bought is staked");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// End-to-end devnet test for `decide.list-launch-and-use-to-own`:
+/// 1. A USDC-only lister (0 UNB, $500 USDC) shows its listing, auto-swaps 1% USDC -> UNB, launches the coin, and stakes
+///    it with 0 leftover allowance.
+/// 2. A USDC-only caller (0 UNB, $500 USDC) feedback-stakes 1% (`feedback_stake`, `coin.use-to-own`) after verifying
+///    the route, and calling `feedback_stake` a second time for the same route sends 0 writes (once-per-route guard).
+/// `cargo test -p unbrowse-node-app usdc_only_list_launch_and_feedback_stake -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn usdc_only_list_launch_and_feedback_stake_on_a_local_chain() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, _payer) = payer_on_a_devnet("usdc-auto-stake", 0.01, 1).await;
+    let d = chain.deployed().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let dp = as_signer(deployer().unwrap()).await.unwrap();
+
+    // 1. USDC-only lister (0 UNB, $500 USDC): list_entry posts root + Listings.show, then launch_listed auto-swaps
+    //    USDC -> UNB, launches the route coin, and stakes it immediately with no prior paid claim!
+    let lister = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&lister).unwrap();
+    let l_addr = owner_address(&lister).unwrap();
+    USDC::new(d.usdc, &dp).faucet(l_addr, d.usdc_units(500.0)).send().await.unwrap().get_receipt().await.unwrap();
+    assert_eq!(UNB::new(d.unb, &p).balanceOf(l_addr).call().await.unwrap(), U256::ZERO);
+    list_entry(&chain, &lister, "route-usdc", "shop.example", "Search items").await.unwrap();
+    let entry = test_entry("route-usdc");
+    let sent = coins::launch_listed(&chain, &lister).await.expect("USDC-only auto-swap + launch + stake");
+    assert_eq!(sent.len(), 2, "launch and stake went on without any prior UNB or paid claim: {sent:?}");
+    let coin = RouteCoins::new(d.coins.route_coins, &p).coinOf(entry).call().await.unwrap();
+    assert_ne!(coin, Address::ZERO, "coin launched from USDC-only wallet");
+    assert_eq!(USDC::new(d.usdc, &p).allowance(l_addr, d.pool).call().await.unwrap(), U256::ZERO, "zero leftover pool allowance");
+    let l_lots = CoinStakes::new(d.coins.coin_stakes, &p).lotsOf(coin, l_addr).call().await.unwrap();
+    assert!(l_lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()), "lister's launch coins are staked");
+
+    // 2. USDC-only caller (0 UNB, $500 USDC): feedback_stake auto-swaps 1% USDC -> UNB, buys, and stakes once per route.
+    let caller = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&caller).unwrap();
+    let c_addr = owner_address(&caller).unwrap();
+    USDC::new(d.usdc, &dp).faucet(c_addr, d.usdc_units(500.0)).send().await.unwrap().get_receipt().await.unwrap();
+    let first = coins::feedback_stake(&chain, &caller, entry).await.expect("feedback stake").expect("staked");
+    assert!(!first.tx.is_empty());
+    let c_lots = CoinStakes::new(d.coins.coin_stakes, &p).lotsOf(coin, c_addr).call().await.unwrap();
+    assert!(c_lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()), "caller's feedback coins are staked");
+    assert_eq!(USDC::new(d.usdc, &p).allowance(c_addr, d.pool).call().await.unwrap(), U256::ZERO, "zero leftover pool allowance");
+    // Once-per-route guard: a second feedback_stake on the same route sends nothing.
+    let nonce_before = p.get_transaction_count(c_addr).await.unwrap();
+    assert!(coins::feedback_stake(&chain, &caller, entry).await.unwrap().is_none(), "never stakes twice for the same route");
+    assert_eq!(p.get_transaction_count(c_addr).await.unwrap(), nonce_before, "zero writes on repeat verdict right");
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -1181,12 +1181,20 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     post_pending(chain, keys, &mut book).await?;
     store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     let latest = book.latest(route_id).ok_or("the listing wasn't kept")?;
-    Ok(book.proven(latest))
+    let proven = book.proven(latest);
+    drop(_held);
+    // Listing = launching + staking (`decide.list-launch-and-use-to-own`, `coin.dev-buy`): now that `post_pending` has
+    // shown the listing on chain, launch and stake its route coin in the same flow.
+    if let Err(e) = chain::coins::launch_listed(chain, keys).await {
+        eprintln!("coins: {e}");
+    }
+    Ok(proven)
 }
 
 /// Puts every listing not yet under a posted root under one: sends their leaves to the reserve's poster when this node
 /// uses it, and takes any root it has posted holding them; else posts one root over them itself and records it with its
-/// leaf list. A post that failed before is made again here, with whatever was signed since.
+/// leaf list. Immediately shows newly rooted listings on `Listings.show` so each entry is credited on chain at list
+/// time (`decide.list-launch-and-use-to-own`). A post that failed before is made again here, with whatever was signed since.
 async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &mut Book) -> Result<(), String> {
     let leaves: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none() && k.signed()).map(|k| k.leaf).collect();
     if leaves.is_empty() {
@@ -1194,7 +1202,11 @@ async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
     }
     if let Some(at) = crate::reserve::endpoint() {
         crate::reserve::send(chain, keys, &at, &leaves).await?;
-        adopt(chain, book, &crate::reserve::fetch_roots(&at, 0).await?).await;
+        let placed = adopt(chain, book, &crate::reserve::fetch_roots(&at, 0).await?).await;
+        let proven: Vec<Proven> = book.listings.iter().filter(|k| placed.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect();
+        if let Err(e) = chain::show_listings(chain, keys, &proven).await {
+            eprintln!("listings: showing rooted listings: {e}");
+        }
         return Ok(());
     }
     let (root, _) = positional(&leaves);
@@ -1202,7 +1214,11 @@ async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
     for k in book.listings.iter_mut().filter(|k| k.root.is_none() && leaves.contains(&k.leaf)) {
         k.root = Some(root);
     }
-    book.roots.push(Posted { root, leaves, block, tx });
+    book.roots.push(Posted { root, leaves: leaves.clone(), block, tx });
+    let proven: Vec<Proven> = book.listings.iter().filter(|k| leaves.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect();
+    if let Err(e) = chain::show_listings(chain, keys, &proven).await {
+        eprintln!("listings: showing rooted listings: {e}");
+    }
     Ok(())
 }
 
