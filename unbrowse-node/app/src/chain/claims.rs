@@ -167,8 +167,86 @@ pub(super) fn ledger() -> Result<(std::sync::MutexGuard<'static, ()>, crate::sto
 /// each see the other's place.
 pub(super) static HELD: Mutex<std::collections::BTreeMap<(u32, u64), f64>> = Mutex::new(std::collections::BTreeMap::new());
 
+/// What feedback stakes in flight have set aside under an agent key's daily cap (`reserve_feedback_cap`), separate from
+/// `HELD` because feedback stakes pay from the wallet (not the settlement deposit) while still sharing the same daily cap.
+static FEEDBACK_HELD: Mutex<std::collections::BTreeMap<(u32, u64), f64>> = Mutex::new(std::collections::BTreeMap::new());
+
 pub(super) fn held() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<(u32, u64), f64>> {
     HELD.locked()
+}
+
+fn feedback_held() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<(u32, u64), f64>> {
+    FEEDBACK_HELD.locked()
+}
+
+/// An in-flight feedback stake's reservation under an agent key's daily cap, released on drop.
+#[derive(Debug)]
+pub struct FeedbackCapReserved {
+    agent: u32,
+    epoch: u64,
+    amount: f64,
+}
+
+impl FeedbackCapReserved {
+    /// Atomically persists `committed` USDC to disk (via `persist`) under the `LEDGER` lock used by `reserve` and
+    /// `write_line`, then reduces this in-memory hold by the same amount so `fb_in_flight + fb_spent` never
+    /// double-counts across an async swap or buy await.
+    pub fn commit_to_disk(&mut self, committed: f64, persist: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let _one = ledger()?;
+        persist()?;
+        let take = committed.clamp(0.0, self.amount);
+        if take > 0.0 {
+            let mut map = feedback_held();
+            if let Some(v) = map.get_mut(&(self.agent, self.epoch)) {
+                *v = (*v - take).max(0.0);
+                if *v <= 1e-12 {
+                    map.remove(&(self.agent, self.epoch));
+                }
+            }
+            self.amount = (self.amount - take).max(0.0);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FeedbackCapReserved {
+    fn drop(&mut self) {
+        let mut map = feedback_held();
+        if let Some(v) = map.get_mut(&(self.agent, self.epoch)) {
+            *v = (*v - self.amount).max(0.0);
+            if *v <= 1e-12 {
+                map.remove(&(self.agent, self.epoch));
+            }
+        }
+    }
+}
+
+/// Remaining daily spending cap for `agent` in `epoch`, accounting for claimed fees (`spent`), signed unclaimed
+/// receipts, in-flight paid fetches (`HELD`), in-flight feedback stakes (`FEEDBACK_HELD`), and persisted feedback buys.
+pub fn remaining_cap_for_agent(agent: u32, epoch: u64, spent: f64, cap: f64) -> Result<f64, String> {
+    let _one = ledger()?;
+    let all = receipts(agent, epoch)?;
+    let in_flight = held().get(&(agent, epoch)).copied().unwrap_or(0.0);
+    let fb_in_flight = feedback_held().get(&(agent, epoch)).copied().unwrap_or(0.0);
+    let fb_spent = super::coins::feedback_spent_by_agent(agent, epoch)?;
+    let signed: f64 = all.iter().filter(|r| r.passed).map(|r| r.amount).sum();
+    let pending: f64 = all.iter().filter(|r| r.passed && !r.claimed).map(|r| r.amount).sum();
+    let used = signed.max(spent + pending) + in_flight + fb_in_flight + fb_spent;
+    Ok((cap - used).max(0.0))
+}
+
+/// Atomically reserves `amount` USDC under `agent`'s daily cap in `epoch` before swapping/buying a feedback stake, so
+/// concurrent paid fetches and feedback stakes share one cap ledger and cannot exceed `cap` in either order.
+pub fn reserve_feedback_cap(agent: u32, epoch: u64, amount: f64, spent: f64, cap: f64) -> Result<FeedbackCapReserved, String> {
+    let _one = ledger()?;
+    let all = receipts(agent, epoch)?;
+    let in_flight = held().get(&(agent, epoch)).copied().unwrap_or(0.0);
+    let mut fb_places = feedback_held();
+    let fb_in_flight = fb_places.get(&(agent, epoch)).copied().unwrap_or(0.0);
+    let fb_spent = super::coins::feedback_spent_by_agent(agent, epoch)?;
+    within_cap(&all, spent, cap, in_flight + fb_in_flight + fb_spent + amount)?;
+    *fb_places.entry((agent, epoch)).or_default() += amount;
+    Ok(FeedbackCapReserved { agent, epoch, amount })
 }
 
 /// Changes an agent's receipt lines for an epoch as the file holds them now, and writes them back.
@@ -216,7 +294,9 @@ pub fn reserve(agent: u32, epoch: u64, amount: f64, spent: f64, cap: f64, deposi
     let all = receipts(agent, epoch)?;
     let mut places = held();
     let in_flight = places.get(&(agent, epoch)).copied().unwrap_or(0.0);
-    within_cap(&all, spent, cap, in_flight + amount)?;
+    let fb_in_flight = feedback_held().get(&(agent, epoch)).copied().unwrap_or(0.0);
+    let fb_spent = super::coins::feedback_spent_by_agent(agent, epoch)?;
+    within_cap(&all, spent, cap, in_flight + fb_in_flight + fb_spent + amount)?;
     covered_by(&dir().join("receipts"), epoch, amount, deposit, &places, same_payer(agent, epoch))?;
     // Calls running at once each hold a place: the reservation is what keeps them from both taking the last room.
     sut_sometimes!(in_flight > 0.0, "a paid call took its place under the cap while another call held one", &serde_json::json!({ "agent": agent, "epoch": epoch }));
@@ -444,7 +524,9 @@ pub(super) fn write_line(
     let mut all = receipts(agent, epoch)?;
     {
         let places = held();
-        within_cap(&all, spent, cap, places.get(&(agent, epoch)).copied().unwrap_or(0.0) + amount)?;
+        let fb_in_flight = feedback_held().get(&(agent, epoch)).copied().unwrap_or(0.0);
+        let fb_spent = super::coins::feedback_spent_by_agent(agent, epoch)?;
+        within_cap(&all, spent, cap, places.get(&(agent, epoch)).copied().unwrap_or(0.0) + fb_in_flight + fb_spent + amount)?;
         covered_by(&dir().join("receipts"), epoch, amount, deposit, &places, same_payer(agent, epoch))?;
     }
     let r = Receipt {

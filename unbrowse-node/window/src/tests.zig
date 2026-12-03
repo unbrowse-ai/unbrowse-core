@@ -3340,3 +3340,28 @@ test "simple mode screens render cleanly without protocol jargon" {
     try std.testing.expect(!t.hasText("Cookies"));
     snap(&t, "simple-vault");
 }
+
+test "wallet shows UNB balance alongside USDC only when UNB is held" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.finish_due = false;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+
+    a.store.put(.money, money_funded);
+    a.store.put(.wallet, "{\"address\":\"0x1234567890abcdef1234567890abcdef12345678\",\"held\":0.40,\"unb_held\":0,\"deposit\":3.80,\"pending_withdrawal\":0,\"withdraw_epoch\":0,\"epoch\":1,\"epoch_ends_in\":100,\"fee\":0.01,\"to_claim\":0,\"earned\":{\"entries\":0,\"staking\":0,\"lines\":0,\"by_day\":[]}}");
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Balance"));
+    try std.testing.expect(!t.hasText("UNB"));
+
+    a.store.put(.money, "{\"balance\":\"4.20\",\"available_to_spend\":\"4.20\",\"needed_to_start\":\"0.00\",\"add_funds_url\":null,\"payments\":\"open\",\"parts\":{\"at_address\":\"0.40\",\"kept_for_fees\":\"0.05\",\"deposit\":\"3.80\",\"account_deposit\":null,\"signed\":\"0.00\"},\"agents\":[],\"earnings\":{\"available\":\"0.00\"},\"first_buys\":[],\"unb_held\":\"12.5\",\"unb_usd\":\"6.25\"}");
+    t.settle(1);
+    try std.testing.expect(t.hasText("UNB"));
+    try std.testing.expect(t.containsText("12.5"));
+    try std.testing.expect(t.containsText("$6.25"));
+}
