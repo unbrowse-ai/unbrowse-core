@@ -1587,12 +1587,16 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
     let route = store::load_route(&id).ok_or("no such route")?;
     // A body a claim or `Listings.show` has credited to this wallet is delisted on the chain. Check the current marker
     // and every earlier entry listed under this route ID so a superseded body can never remain live or pending on chain,
-    // while skipping any entry still actively listed by another live local route that shares the same body.
-    let live_elsewhere: std::collections::BTreeSet<alloy::primitives::FixedBytes<32>> = store::load_routes()
-        .into_iter()
-        .filter(|r| r.id != id)
-        .filter_map(|r| r.listing.filter(|l| l.live)?.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok())
-        .collect();
+    // while skipping any entry (current or historical) still served by another live local route.
+    let mut live_elsewhere = std::collections::BTreeSet::new();
+    for r in store::load_routes().into_iter().filter(|r| r.id != id && r.listing.as_ref().is_some_and(|l| l.live)) {
+        if let Some(e) = r.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()) {
+            live_elsewhere.insert(e);
+        }
+        for e in listing::entries_for_route(&node.chain, &r.id) {
+            live_elsewhere.insert(e);
+        }
+    }
     let mut entries: Vec<alloy::primitives::FixedBytes<32>> = Vec::new();
     if let Some(e) = route.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()) {
         entries.push(e);
