@@ -197,11 +197,13 @@ fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
 /// A file is chosen before a keychain item is made: a home of the node's own (a scratch `UNBROWSE_HOME`, a test's)
 /// has no default keychain to make one in, and making one to find that out would refuse a node that never needed it.
 fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
-    if root_in_file() {
+    let loc = root_location();
+    if loc.in_file {
         let file = if DEV { store::home().join("devnet").join("root.key") } else { store::home().join("root.key") };
-        // The old item is taken over only from the owner's own folder: reading it is a convenience, so a keychain
-        // that can't be opened here is passed over rather than refusing the file the key is already in.
-        let migrate = if takes_keychain_key(&store::home(), &account_home()) {
+        // The old item is taken over only from the owner's own folder when the OS keystore wasn't already found
+        // missing or broken: reading it is a convenience, so a keychain that can't be opened here is passed over
+        // rather than refusing the file the key is kept in.
+        let migrate = if should_migrate_from_keychain(takes_keychain_key(&store::home(), &account_home()), loc.keychain_unreliable) {
             match KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
                 Ok(keychain) => Some(keychain),
                 Err(e) => {
@@ -281,15 +283,25 @@ fn takes_keychain_key(home: &std::path::Path, user_home: &std::path::Path) -> bo
     home == user_home.join(".unbrowse")
 }
 
+#[derive(Clone, Copy)]
+struct RootLocation {
+    in_file: bool,
+    keychain_unreliable: bool,
+}
+
+fn should_migrate_from_keychain(the_owners: bool, keychain_unreliable: bool) -> bool {
+    the_owners && !keychain_unreliable
+}
+
 /// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, a node in a folder of
 /// its own (a scratch `UNBROWSE_HOME`) that already holds the key's file or whose owner asked for one
 /// (`UNBROWSE_ROOT_KEY_FILE=1`), or a Linux machine with the key's file already there or no Secret Service to keep it.
-fn root_in_file() -> bool {
+fn root_location() -> RootLocation {
     // Decided once a run: on Linux the answer reads the keystore, and the vault asks on every sign-in. A file is used
     // when one is already there, or when the keystore can't round-trip a secret (it corrupts the key, or is absent) --
     // otherwise the node would write a root key it can never read back, with no way to notice or recover.
-    static IN_FILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IN_FILE.get_or_init(|| {
+    static LOC: std::sync::OnceLock<RootLocation> = std::sync::OnceLock::new();
+    *LOC.get_or_init(|| {
         // A folder that isn't the owner's own (`~/.unbrowse`) has a keystore account of its own (`keychain_account`),
         // and may keep its key in itself instead: a machine with no default keychain in that folder refuses the
         // keystore outright. A plain file is a weaker place for a real key, so a release build does that only when
@@ -298,12 +310,21 @@ fn root_in_file() -> bool {
         let asked = std::env::var("UNBROWSE_ROOT_KEY_FILE").is_ok_and(|v| v.trim() == "1");
         let file = store::home().join("root.key");
         let has_file = file.exists();
-        let in_file = root_goes_in_a_file(DEV, the_owners, asked, has_file, cfg!(target_os = "linux"), || cfg!(target_os = "linux") && !KeychainStore::reliable(KEYCHAIN_SERVICE));
+        let mut keychain_unreliable = false;
+        let in_file = root_goes_in_a_file(DEV, the_owners, asked, has_file, cfg!(target_os = "linux"), || {
+            let unreliable = cfg!(target_os = "linux") && !KeychainStore::reliable(KEYCHAIN_SERVICE);
+            keychain_unreliable = unreliable;
+            unreliable
+        });
         if let Some(warning) = ignored_key_file(DEV, the_owners, has_file, in_file, &file) {
             eprintln!("unbrowse-node: {warning}");
         }
-        in_file
+        RootLocation { in_file, keychain_unreliable }
     })
+}
+
+fn root_in_file() -> bool {
+    root_location().in_file
 }
 
 /// The rule `root_in_file` decides by. A dev build's key is always a file. A release build's is in the system's
@@ -5244,6 +5265,14 @@ mod tests {
         assert!(owners.contains("UNBROWSE_HOME=") && owners.contains("UNBROWSE_ROOT_KEY_FILE=1"), "{owners}");
         assert!(root_goes_in_a_file(false, false, true, false, false, || false), "what the hint names keeps the key in a file");
         assert!(keystore_hint(false).contains("UNBROWSE_ROOT_KEY_FILE=1"));
+    }
+
+    #[test]
+    fn an_unreliable_keystore_is_not_asked_to_migrate_a_file_key() {
+        assert!(!should_migrate_from_keychain(true, true), "a headless Linux box with no Secret Service must not query the keystore to migrate");
+        assert!(!should_migrate_from_keychain(false, false), "a scratch home never takes the owner's keychain key");
+        assert!(!should_migrate_from_keychain(false, true));
+        assert!(should_migrate_from_keychain(true, false), "a working OS keystore in the owner's folder still migrates");
     }
 
     /// In the owner's own folder the keystore keeps the key, and a `root.key` lying there does not take its place: any

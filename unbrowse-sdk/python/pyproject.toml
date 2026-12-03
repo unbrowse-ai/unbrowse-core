@@ -18,6 +18,7 @@ openai-agents = ["openai-agents>=0.10,<1"]
 
 [project.scripts]
 unbrowse = "unbrowse.cli:main"
+unb = "unbrowse.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/unbrowse"]
