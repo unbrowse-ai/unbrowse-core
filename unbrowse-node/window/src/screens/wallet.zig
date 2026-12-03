@@ -16,6 +16,7 @@ const description = "Top up USDC here to list routes and earn USDC when other ag
 const simple_description = "Top up USDC to share your app connections and earn when other users fetch them, and to pay for shared connections up to each app's daily limit.";
 const unavailable_description = "Your node's balance, daily agent limits, and earnings once payments are available on this network.";
 const simple_unavailable_description = "Your balance, daily app limits, and earnings once payments are available on this network.";
+const devnet_description = "Test mode: use Add test funds to try listing routes and paying for calls on your local devnet.";
 
 /// A decimal string of USDC from the node, as dollars.
 fn dollars(c: *ui.Context, s: []const u8) []const u8 {
@@ -67,16 +68,19 @@ pub fn view(a: *App, c: *ui.Context) void {
     const m = a.store.get(.money) orelse types.Money{};
     const w = a.store.get(.wallet) orelse types.Wallet{};
     const test_mode = a.devnet();
+    const is_test_payments = std.mem.eql(u8, m.payments, "test");
     const payments_closed = std.mem.eql(u8, m.payments, "not_open") or std.mem.eql(u8, m.payments, "offline") or std.mem.eql(u8, m.payments, "starting");
     const header_desc = if (payments_closed)
         (if (a.advanced()) unavailable_description else simple_unavailable_description)
+    else if (is_test_payments)
+        devnet_description
     else
         desc;
     {
         const h = look.header(c, "Money", header_desc);
         defer h.end();
         if (test_mode and look.secondary(c, "Add test funds", .{ .size = .md })) openMove(a, .faucet, w);
-        if (!payments_closed and look.primary(c, "Add funds", .{ .size = .md, .loading = a.store.isBusy("add") })) a.store.act(.generic, "add", "add_funds", "{}");
+        if (!payments_closed and !is_test_payments and look.primary(c, "Add funds", .{ .size = .md, .loading = a.store.isBusy("add") })) a.store.act(.generic, "add", "add_funds", "{}");
     }
     if (a.store.err(.money)) |e| if (!a.store.keychain) look.failText(c, e);
     // A rise in the balance between two reads is a top-up that landed: said for a minute.
