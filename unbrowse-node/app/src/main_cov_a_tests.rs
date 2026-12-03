@@ -571,7 +571,12 @@ fn the_wallet_command_says_the_address_of_the_key_the_node_has() {
     assert_eq!(wallet_show(false, false), 0);
     let lines = wallet_lines(&id.address);
     assert!(lines[0].ends_with(&id.address) && lines[1].contains("Arc wallet"), "{lines:?}");
-    assert!(lines.iter().any(|l| l.contains("Top up USDC on Arc here") && l.contains("list routes") && l.contains("earn USDC")), "{lines:?}");
+    let live_line = wallet_intro_line(&Ok(chain::Mode::Live(chain::Live {
+        net: &arc::ARC_MAINNET,
+        rpc: arc::ARC_MAINNET.rpc.parse().unwrap(),
+    })));
+    assert!(live_line.contains("Top up USDC on Arc here") && live_line.contains("list routes") && live_line.contains("earn USDC"), "{live_line}");
+    assert!(wallet_intro_line(&Ok(chain::Mode::Devnet)).contains("Local devnet test wallet"));
     assert!(lines.iter().any(|l| l.starts_with("linked wallet: none")), "{lines:?}");
     let who: alloy::primitives::Address = id.address.parse().unwrap();
     let short = short_of_gas_line(&arc::ARC_MAINNET, who, alloy::primitives::U256::ZERO, alloy::primitives::U256::from(1u64));

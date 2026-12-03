@@ -1171,18 +1171,26 @@ fn short_of_gas_line(net: &arc::Network, who: alloy::primitives::Address, have: 
     )
 }
 
+/// The third line of `wallet_lines`, tailored to whether the node is on devnet, a live network with Settlement open,
+/// or a live network where payments aren't open yet.
+fn wallet_intro_line(mode: &Result<chain::Mode, String>) -> &'static str {
+    match mode {
+        Ok(chain::Mode::Devnet) => "  with no sign-in. Local devnet test wallet; the devnet tops up its own gas.",
+        Ok(chain::Mode::Live(l)) if chain::network_file(l.net).ok().and_then(|f| f.deployment).is_some() => {
+            "  with no sign-in. Top up USDC on Arc here to register your node, list routes, and earn USDC when other agents use them (and pay for calls)."
+        }
+        Ok(chain::Mode::Live(_)) => "  with no sign-in. Payments aren't open on this network yet.",
+        Err(_) => "  with no sign-in. Send USDC on Arc here once connected.",
+    }
+}
+
 /// What plain `wallet` says, after the address: the linked owner, the network, and the address's gas there.
 fn wallet_lines(me: &str) -> Vec<String> {
     let mode = chain::chosen();
-    let is_devnet = matches!(mode, Ok(chain::Mode::Devnet));
     let mut out = vec![
         format!("this node's wallet: {me}"),
         "  an Arc wallet made from the node's own key: the node joins the network with it, pays its gas and earns into it,".into(),
-        if is_devnet {
-            "  with no sign-in. Local devnet test wallet; the devnet tops up its own gas.".into()
-        } else {
-            "  with no sign-in. Top up USDC on Arc here to register your node, list routes, and earn USDC when other agents use them (and pay for calls).".into()
-        },
+        wallet_intro_line(&mode).into(),
         "  `unbrowse-node wallet export` writes it out for another wallet app.".into(),
     ];
     out.push(match link::load(me) {
@@ -2119,12 +2127,17 @@ fn money_lines(v: &serde_json::Value) -> Vec<String> {
         Some("offline") => out.push("Payments offline: the node can't reach the network now; it tries again by itself.".into()),
         Some("starting") => out.push("Starting: the node is still connecting to the network.".into()),
         _ => {
-            let test = if v["payments"] == "test" { " (test mode)" } else { "" };
+            let is_test = v["payments"] == "test";
+            let test = if is_test { " (test mode)" } else { "" };
             out.push(format!("Balance: ${}{test}", s(&v["balance"])));
             out.push(format!("Available to spend: ${}", s(&v["available_to_spend"])));
             if needs_start {
                 out.push(format!("Add ${} to start.", s(&v["needed_to_start"])));
-                out.push("  Top up USDC to register your node, list routes, and earn USDC when other agents use them, plus pay for calls.".into());
+                if is_test {
+                    out.push("  Test mode: add test funds to try listing routes and paying for calls on your local devnet.".into());
+                } else {
+                    out.push("  Top up USDC to register your node, list routes, and earn USDC when other agents use them, plus pay for calls.".into());
+                }
             }
         }
     }
@@ -2135,7 +2148,7 @@ fn money_lines(v: &serde_json::Value) -> Vec<String> {
     out.push(format!("Earnings: ${} ready to take (`unbrowse-node coin` lists your route coins and what their stake earned)", s(&e["available"])));
     if let Some(url) = v["add_funds_url"].as_str() {
         out.push(format!("Add funds: {url}"));
-        if !needs_start {
+        if !needs_start && v["payments"] != "test" {
             out.push("  Top up USDC to list routes and earn USDC when other agents use them, and pay for calls.".into());
         }
     }

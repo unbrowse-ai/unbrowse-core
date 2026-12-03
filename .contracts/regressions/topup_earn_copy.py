@@ -62,6 +62,8 @@ check(
 )
 
 wallet_lits = string_literals(extract_fn(main_rs, "fn wallet_lines(")).lower()
+if "fn wallet_intro_line(" in main_rs:
+    wallet_lits += "\n" + string_literals(extract_fn(main_rs, "fn wallet_intro_line(")).lower()
 check(
     "top up usdc" in wallet_lits and "list routes" in wallet_lits and "earn usdc" in wallet_lits,
     "main.rs (wallet_lines): must mention topping up USDC to list routes and earn USDC",
