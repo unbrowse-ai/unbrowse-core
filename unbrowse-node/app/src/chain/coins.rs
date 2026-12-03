@@ -711,7 +711,7 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
     }
     let mut seen = BTreeSet::new();
     let mut sent = Vec::new();
-    let mut sample_err: Option<String> = None;
+    let mut held_own: Vec<(Address, Address)> = Vec::new();
     for l in logs(&p, filter, d.block, None).await? {
         let Ok(ev) = CoinFetch::BuyParked::decode_log(&l.inner) else { continue };
         if !completes_for(ev.payer, &own, others) || !seen.insert((ev.coin, ev.payer)) {
@@ -721,16 +721,11 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
             continue;
         }
         let call = f.completeBuy(ev.coin, ev.payer);
-        // Still can't buy (a pushed price, a coin younger than the fetch's window): it waits for the next pass. If the
-        // coin's own price record held back one of this node's own parked buys while it traded inside the window, sample
-        // it at most once per window so a continuously traded coin can catch up without idle passes burning gas.
+        // Still can't buy (a pushed price, a coin younger than the fetch's window): remember this node's own held buys
+        // and only sample them after every ready buy in this pass has had its chance at the daily gas budget.
         if call.call().await.is_err() {
             if own.contains(&ev.payer) {
-                if let Err(e) = sample_coin_if_held(chain, keys, ev.coin).await {
-                    if sample_err.is_none() {
-                        sample_err = Some(e);
-                    }
-                }
+                held_own.push((ev.coin, ev.payer));
             }
             continue;
         }
@@ -738,6 +733,12 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
         let tx = send!(call, "completing a parked coin buy");
         log("Completed a parked coin buy", "coin", None, &tx, Some(format!("the coins a fetch paid for, now staked for {:#x}", ev.payer)));
         sent.push(tx);
+    }
+    let mut sample_err: Option<String> = None;
+    for (coin, payer) in held_own {
+        if let Err(e) = sample_coin_if_held(chain, keys, coin, payer).await {
+            sample_err.get_or_insert(e);
+        }
     }
     if let Some(e) = sample_err {
         return Err(e);
@@ -830,16 +831,9 @@ fn read_last_coin_poke(key: (Address, Address)) -> Option<u64> {
     }
 }
 
-fn write_last_coin_poke(key: (Address, Address), at: Option<u64>) {
+fn write_last_coin_poke(key: (Address, Address), ts: u64) {
     if let Ok(mut m) = LAST_COIN_POKE.lock() {
-        match at {
-            Some(ts) => {
-                m.insert(key, ts);
-            }
-            None => {
-                m.remove(&key);
-            }
-        }
+        m.insert(key, ts);
     }
     let needle = format!("{:#x}:{:#x}=", key.0, key.1);
     let mut lines: Vec<String> = std::fs::read_to_string(last_coin_poke_path())
@@ -848,27 +842,29 @@ fn write_last_coin_poke(key: (Address, Address), at: Option<u64>) {
         .filter(|l| !l.is_empty() && !l.starts_with(&needle))
         .map(str::to_string)
         .collect();
-    if let Some(ts) = at {
-        lines.push(format!("{needle}{ts}"));
-    }
+    lines.push(format!("{needle}{ts}"));
     let path = last_coin_poke_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(&path, if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) });
+    let _ = std::fs::write(&path, format!("{}\n", lines.join("\n")));
 }
 
 /// Samples a route coin's price (`CoinFetch.poke`) after a parked buy (`completeBuy`) of this node's was refused, and
-/// only when the coin's own price record (`steadyPrice`) is why, the coin traded inside the fetch's window, and this
-/// node hasn't already sampled it inside that window (`samples_coin`). A coin idle for a window already reads its own
-/// spot price as its mean (`CoinFetch.referenceOf`), and `CoinFetch.poke` never updates `RouteCoins.lastTradeAt` and
-/// silently no-ops inside a window — so an idle node holding coins never samples them.
-pub async fn sample_coin_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync), coin: Address) -> Result<Option<String>, String> {
+/// only when the buy is still parked under the lock, the coin's own price record (`steadyPrice`) is why, the coin
+/// traded inside the fetch's window, and this node hasn't already sampled it inside that window (`samples_coin`). A
+/// coin idle for a window already reads its own spot price as its mean (`CoinFetch.referenceOf`), and `CoinFetch.poke`
+/// never updates `RouteCoins.lastTradeAt` and silently no-ops inside a window — so an idle node holding coins never
+/// samples them.
+pub async fn sample_coin_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync), coin: Address, payer: Address) -> Result<Option<String>, String> {
     let _poke_guard = COIN_POKE_LOCK.lock().await;
     let d = chain.deployed()?;
     let Ok(c) = coins_of(&d) else { return Ok(None) };
     let p = as_signer(owner_signer(keys)?).await?;
     let f = CoinFetch::new(c.coin_fetch, &p);
+    if f.parked(coin, payer).call().await.map_err(|e| e.to_string())?.is_zero() {
+        return Ok(None);
+    }
     let steady_price = f.steadyPrice(coin).call().await.unwrap_or(true);
     let last_trade_at = RouteCoins::new(c.route_coins, &p).lastTradeAt(coin).call().await.map_err(|e| e.to_string())?;
     let window = f.WINDOW().call().await.map(|w| w.to::<u64>()).unwrap_or(FETCH_WINDOW);
@@ -882,17 +878,10 @@ pub async fn sample_coin_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync), co
     if call.call().await.is_err() {
         return Ok(None);
     }
-    // Persist the sample timestamp before broadcast so restarts and uncertain receipts never send a duplicate poke inside WINDOW.
-    write_last_coin_poke(key, Some(now));
-    let tx = match (async { Ok::<_, String>(send!(call, "sampling a route coin's price")) }).await {
-        Ok(tx) => tx,
-        Err(e) => {
-            if !crate::rpc::unsettled(&e) {
-                write_last_coin_poke(key, last_poked_at);
-            }
-            return Err(e);
-        }
-    };
+    // Persist the sample timestamp before broadcast and keep it across uncertain send failures so restarts or lost
+    // broadcast responses never send a duplicate poke inside WINDOW.
+    write_last_coin_poke(key, now);
+    let tx = send!(call, "sampling a route coin's price");
     log("Sampled a route coin's price", "coin", None, &tx, Some(format!("{coin:#x}, so its parked buy waits on a fresh anchor")));
     Ok(Some(tx))
 }
@@ -1582,7 +1571,7 @@ mod tests {
         let mut writes = 0usize;
         for step in 0..1_500u64 {
             let now = 10_000 + step * 60;
-            if samples_coin(CoinSampling {
+            writes += usize::from(samples_coin(CoinSampling {
                 writing: false,
                 refused: false,
                 steady_price: false,
@@ -1590,9 +1579,7 @@ mod tests {
                 last_poked_at: None,
                 now,
                 window: FETCH_WINDOW,
-            }) {
-                writes += 1;
-            }
+            }));
         }
         assert_eq!(writes, 0, "a node with no refused parked buy sends zero CoinFetch.poke writes over a day");
     }
