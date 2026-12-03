@@ -575,7 +575,7 @@ fn the_wallet_command_says_the_address_of_the_key_the_node_has() {
         net: &arc::ARC_MAINNET,
         rpc: arc::ARC_MAINNET.rpc.parse().unwrap(),
     });
-    assert!(live_deployment_usable(&arc::ARC_MAINNET));
+    assert!(live_deployment(&arc::ARC_MAINNET).is_some());
     let live_line = wallet_intro_line(&Ok(live.clone()), true);
     assert!(live_line.contains("Top up USDC on Arc here") && live_line.contains("list routes") && live_line.contains("earn USDC"), "{live_line}");
     assert!(wallet_intro_line(&Ok(live.clone()), false).contains("Payments aren't open"));
@@ -589,6 +589,9 @@ fn the_wallet_command_says_the_address_of_the_key_the_node_has() {
     let high_need = alloy::primitives::U256::from(100_000_000_000_000_000u128); // 0.10 USDC
     let high_short = short_of_gas_line(&arc::ARC_MAINNET, who, alloy::primitives::U256::ZERO, high_need);
     assert!(high_short.contains("0.10 USDC"), "must raise suggested top-up when live gas exceeds IDENTITY_USDC: {high_short}");
+    let near_have = alloy::primitives::U256::from(90_000_000_000_000_000u128); // 0.09 USDC
+    let near_short = short_of_gas_line(&arc::ARC_MAINNET, who, near_have, high_need);
+    assert!(near_short.contains("0.01 USDC"), "partially funded wallet should be quoted only its shortfall: {near_short}");
     assert!(wallet_gas_note(&live, who, alloy::primitives::U256::ZERO, small_need, true).unwrap().contains("list routes"));
     assert!(wallet_gas_note(&live, who, alloy::primitives::U256::ZERO, high_need, false).unwrap().contains("0.10 USDC"));
     assert!(wallet_gas_note(&live, who, high_need, small_need, true).is_none());
