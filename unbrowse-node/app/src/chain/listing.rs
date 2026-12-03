@@ -339,11 +339,14 @@ pub async fn settle_pending_show(chain: &Chain, entry: FixedBytes<32>) -> Result
     Err(format!("showing entry {entry_hex} ({tx:#x}) has no proven receipt or proven replacement at nonce {}; wait for proof before delisting", ps.nonce))
 }
 
+/// Maximum entries per `Listings.show` transaction so an accumulated credit backlog never exceeds `MAX_WRITE_GAS`.
+const MAX_SHOW_BATCH: usize = 8;
+
 /// Shows `proven` listings to `Listings.show` so their entries are credited on chain immediately at list time
 /// (`decide.list-launch-and-use-to-own`, `coin.dev-buy`), allowing `RouteCoins.launch` to run in the same listing flow
 /// without waiting for a first paid claim. Persists `PendingShow` before broadcast so a timeout or crash never lets
-/// `delist_route` delete a route whose `show` transaction can still land, and continues showing unrelated ready
-/// listings even while one entry in the batch is still settling.
+/// `delist_route` delete a route whose `show` transaction can still land, chunks large backlogs so no batch exceeds
+/// `MAX_WRITE_GAS`, and continues showing unrelated ready listings even while one entry in the batch is still settling.
 pub async fn show_listings(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &[crate::listing::Proven]) -> Result<Option<String>, String> {
     if proven.is_empty() {
         return Ok(None);
@@ -377,31 +380,36 @@ pub async fn show_listings(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: 
     let p = as_signer(owner_signer(keys)?).await?;
     let ls = listings_of(&p, &d).await?;
     let at = ListingsDigest::new(ls, &p);
-    let call = at.show(shown);
-    call.call().await.map_err(|e| format!("showing the listing on chain: {e}"))?;
-    let receipt = {
-        use alloy::providers::WalletProvider as _;
-        let _writing = crate::rpc::write_turn().await;
-        let payer = call.provider.default_signer_address();
-        let wallet = call.provider.wallet().clone();
-        let entries_for_hook = shown_entries.clone();
-        crate::rpc::send_write_notifying(&call, payer, &wallet, None, "showing the listing on chain", move |s, n, tx, raw| note_pending_shows(&entries_for_hook, s, n, tx, raw)).await
-    };
-    match receipt {
-        Ok(r) => {
-            clear_pending_shows(&shown_entries);
-            if !r.status() {
-                return Err("showing the listing on chain was reverted".into());
+    let mut last_tx = String::new();
+    for (chunk_shown, chunk_entries) in shown.chunks(MAX_SHOW_BATCH).zip(shown_entries.chunks(MAX_SHOW_BATCH)) {
+        let call = at.show(chunk_shown.to_vec());
+        call.call().await.map_err(|e| format!("showing the listing on chain: {e}"))?;
+        let receipt = {
+            use alloy::providers::WalletProvider as _;
+            let _writing = crate::rpc::write_turn().await;
+            let payer = call.provider.default_signer_address();
+            let wallet = call.provider.wallet().clone();
+            let pinned = call.provider.wallet().chain();
+            let entries_for_hook = chunk_entries.to_vec();
+            crate::rpc::send_write_notifying(&call, payer, &wallet, pinned, "showing the listing on chain", move |s, n, tx, raw| note_pending_shows(&entries_for_hook, s, n, tx, raw)).await
+        };
+        match receipt {
+            Ok(r) => {
+                clear_pending_shows(chunk_entries);
+                if !r.status() {
+                    return Err("showing the listing on chain was reverted".into());
+                }
+                last_tx = format!("{:#x}", r.transaction_hash);
             }
-            if let Some(e) = pending_err {
-                return Err(e);
-            }
-            Ok(Some(format!("{:#x}", r.transaction_hash)))
+            // Once `on_signed` persisted `PendingShow` before broadcast, keep it on any error (even an ambiguous broadcast
+            // error where the RPC may still have forwarded the signed bytes) so `settle_pending_show` resolves it from the chain.
+            Err(e) => return Err(e),
         }
-        // Once `on_signed` persisted `PendingShow` before broadcast, keep it on any error (even an ambiguous broadcast
-        // error where the RPC may still have forwarded the signed bytes) so `settle_pending_show` resolves it from the chain.
-        Err(e) => Err(e),
     }
+    if let Some(e) = pending_err {
+        return Err(e);
+    }
+    Ok(Some(last_tx))
 }
 
 /// Posts a listing root (R2.17, R2.19): anyone may, with no bond. Returns the transaction and the block the root is
