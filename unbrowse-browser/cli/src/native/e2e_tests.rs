@@ -13668,16 +13668,27 @@ async fn e2e_recording_cursor_uses_page_coordinates_for_oopif() {
         .as_ref()
         .unwrap()
         .clone();
+    // Wait for a live screencast frame (beyond the seed screenshot captured before cursor
+    // overlay installation) so Chrome is actively streaming before the hover paints the cursor.
+    let before_screencast = captured.load(Ordering::Relaxed);
+    let mut tick: u64 = 0;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            if captured.load(Ordering::Relaxed) > 0 {
+            if captured.load(Ordering::Relaxed) > before_screencast {
                 break;
             }
+            tick += 1;
+            let _ = execute_command(
+                &json!({"action":"evaluate", "script":format!("document.body.style.outline = '{}px solid transparent'", tick % 2 + 1)}),
+                &mut state,
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("initial page frame should reach the recorder");
+    .expect("live screencast frame should reach the recorder before hover");
+    let before_hover = captured.load(Ordering::Relaxed);
     assert_success(
         &execute_command(
             &json!({"action":"hover", "selector":format!("@{reference}"), "inputMode":"human"}),
@@ -13685,6 +13696,24 @@ async fn e2e_recording_cursor_uses_page_coordinates_for_oopif() {
         )
         .await,
     );
+    // Wait for a post-hover screencast frame carrying the cursor inside the OOPIF, nudging a
+    // harmless main-frame repaint if the page stays static, then settle past the -sseof -0.1 window.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if captured.load(Ordering::Relaxed) > before_hover {
+                break;
+            }
+            tick += 1;
+            let _ = execute_command(
+                &json!({"action":"evaluate", "script":format!("document.body.style.outline = '{}px solid transparent'", tick % 2 + 1)}),
+                &mut state,
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("post-hover screencast frame should reach the recorder");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let stopped = execute_command(&json!({"action":"recording_stop"}), &mut state).await;
     assert_success(&execute_command(&json!({"action": "close"}), &mut state).await);
