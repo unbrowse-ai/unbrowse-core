@@ -1483,7 +1483,8 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
             return Err("this body's entry on the chain is another contributor's, so it stays theirs to list".into());
         }
     };
-    if !tx.is_empty() {
+    let relisted = !tx.is_empty();
+    if relisted {
         route = store::update_route(&id, |r| {
             if let Some(l) = r.listing.as_mut() {
                 l.live = true;
@@ -1493,6 +1494,11 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
         .ok_or("the route was deleted while it was listed; delist the entry")?;
     }
     drop(_book);
+    if relisted && store::load_settings().coin_dev_buy_bps > 0 {
+        if let Ok(keys) = node.key() {
+            let _ = chain::coins::launch_listed(&node.chain, keys).await;
+        }
+    }
     match listed {
         Some(p) => {
             peers::provide(node, &route.site).await;

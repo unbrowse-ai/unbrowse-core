@@ -1054,13 +1054,22 @@ async fn prepare_auto_stake_unb(
     let mut swapped_usdc = 0.0;
     if !plan.swap_usdc.is_zero() {
         let swap_usdc_f = d.usdc_f(plan.swap_usdc);
+        let swap_unb_target = (!unb_per_usdc.is_zero())
+            .then(|| plan.spend_unb.min(plan.swap_usdc.saturating_mul(unb_per_usdc) / one_usdc))
+            .filter(|u| !u.is_zero());
         // Atomically shift the swap's USDC spend from `cap_hold` (in-memory) to `COIN_FEEDBACK_BUYS` (on-disk)
         // BEFORE broadcast so a timed-out swap stays counted without double-counting against concurrent fetches,
-        // and carry `pending_swap_restore` so a later-reverted swap releases its cap charge.
-        if let (Some((fb_key, fb_entry, fb_delay)), Some((idx, epoch, _, _)), Some(hold)) = (feedback_ctx, agent_cap, cap_hold.as_mut()) {
-            let rec = FeedbackAgentSpend { agent: idx, epoch, spent_usdc: prior_same + swap_usdc_f };
-            let restore = FeedbackRestore { agent: idx, epoch, restore_usdc: prior_same };
-            hold.commit_to_disk(swap_usdc_f, || note_feedback_swap_started(fb_key, fb_entry, fb_delay, Some(rec), Some(restore)))?;
+        // carries `pending_swap_restore` for reverted swaps, and carries `resume_unb` so a late-landing swap finishes
+        // buying and staking automatically in `stake_feedback_buys`.
+        if let Some((fb_key, fb_entry, fb_delay)) = feedback_ctx {
+            match (agent_cap, cap_hold.as_mut()) {
+                (Some((idx, epoch, _, _)), Some(hold)) => {
+                    let rec = FeedbackAgentSpend { agent: idx, epoch, spent_usdc: prior_same + swap_usdc_f };
+                    let restore = FeedbackRestore { agent: idx, epoch, restore_usdc: prior_same };
+                    hold.commit_to_disk(swap_usdc_f, || note_feedback_swap_started(fb_key, fb_entry, fb_delay, Some(rec), Some(restore), swap_unb_target))?;
+                }
+                _ => note_feedback_swap_started(fb_key, fb_entry, fb_delay, None, None, swap_unb_target)?,
+            }
         }
         match swap_usdc_for_unb(chain, keys, plan.swap_usdc, tag, feedback_ctx, swap).await {
             Ok(true) => {
@@ -1068,8 +1077,9 @@ async fn prepare_auto_stake_unb(
             }
             Ok(false) => {
                 // Quote unavailable or zero: no swap was broadcast, so restore the pre-swap charge cleanly.
-                if let (Some((fb_key, fb_entry, fb_delay)), Some((idx, epoch, _, _))) = (feedback_ctx, agent_cap) {
-                    let _ = restore_feedback_attempt(fb_key, fb_entry, fb_delay, Some((idx, epoch)), prior_same);
+                if let Some((fb_key, fb_entry, fb_delay)) = feedback_ctx {
+                    let who = agent_cap.map(|(idx, epoch, _, _)| (idx, epoch));
+                    let _ = restore_feedback_attempt(fb_key, fb_entry, fb_delay, who, prior_same);
                 }
             }
             Err(e) => {
@@ -1090,7 +1100,16 @@ async fn prepare_auto_stake_unb(
     } else {
         0.0
     };
-    Ok((spend, spent_usdc, prior_same + swapped_usdc, cap_hold))
+    let committed_swap_usdc = prior_same + swapped_usdc;
+    let total_usdc = feedback_attempt_total(prior_same, swapped_usdc, spent_usdc);
+    Ok((spend, total_usdc, committed_swap_usdc, cap_hold))
+}
+
+/// Conservative total USDC charged to `(agent, epoch)` for a feedback-stake attempt: any prior landed spend on this
+/// route coin (`prior_same`) PLUS this attempt's spend (`max(swapped_usdc, spent_usdc)`), so a retry buying with other
+/// UNB after an earlier landed swap never undercounts against the agent's daily cap.
+fn feedback_attempt_total(prior_same: f64, swapped_usdc: f64, spent_usdc: f64) -> f64 {
+    prior_same + swapped_usdc.max(spent_usdc)
 }
 
 /// The listing's first buy for a wallet holding `held` UNB: `bps` basis points of it, rounded down.
@@ -1311,6 +1330,13 @@ pub struct FeedbackBuyRecord {
     /// times out and later settles as reverted/cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_swap_restore: Option<FeedbackRestore>,
+    /// UNB units from a landed feedback swap waiting to finish buying and staking automatically if the original
+    /// request exited after a swap timeout (`stake_feedback_buys`). Cleared once `buy_units` lands or the swap reverts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_unb: Option<String>,
+    /// True while `"swap-feedback-<entry>"` is in flight and waiting for `settle_feedback_inflight` to confirm or revert.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_swap: bool,
 }
 
 /// One agent's persisted USDC charge on a route coin in an epoch (`FeedbackBuyRecord::charges`).
@@ -1418,6 +1444,7 @@ fn upsert_feedback_buy(
     spend: Option<FeedbackAgentSpend>,
     pending_restore: Option<FeedbackRestore>,
     pending_swap_restore: Option<FeedbackRestore>,
+    resume_unb: Option<U256>,
 ) -> Result<(), String> {
     let _g = FEEDBACK_BUY_LOCK.lock().map_err(|_| "feedback buy lock poisoned".to_string())?;
     let mut all = load_feedback_buys()?;
@@ -1449,6 +1476,8 @@ fn upsert_feedback_buy(
         charges,
         pending_restore,
         pending_swap_restore,
+        resume_unb: resume_unb.filter(|u| !u.is_zero()).map(|u| u.to_string()),
+        pending_swap: pending_swap_restore.is_some() || resume_unb.is_some_and(|u| !u.is_zero()),
     });
     save_feedback_buys(&all)
 }
@@ -1485,6 +1514,8 @@ fn restore_feedback_attempt(key: FeedbackKey, entry: B256, delay: u64, who: Opti
             charges,
             pending_restore: None,
             pending_swap_restore: None,
+            resume_unb: None,
+            pending_swap: false,
         });
     }
     save_feedback_buys(&all)
@@ -1505,19 +1536,32 @@ fn restore_pending_feedback_buy(key: FeedbackKey, entry: B256, delay: u64) -> Re
     Ok(())
 }
 
-/// Releases any persisted `pending_swap_restore` swap charge once `"swap-feedback-<entry>"` settled without swapping.
+/// Releases any persisted `pending_swap_restore` swap charge (and `resume_unb`) once `"swap-feedback-<entry>"` settled without swapping.
 fn restore_pending_feedback_swap(key: FeedbackKey, entry: B256, delay: u64) -> Result<(), String> {
-    let pending = {
+    let found = {
         let _g = FEEDBACK_BUY_LOCK.lock().map_err(|_| "feedback buy lock poisoned".to_string())?;
         load_feedback_buys()?
             .into_iter()
             .find(|r| feedback_key_matches(r, key) && r.staked_tx.is_none() && r.bought.is_none())
-            .and_then(|r| r.pending_swap_restore)
+            .map(|r| (r.pending_swap_restore, r.resume_unb.is_some()))
     };
-    if let Some(r) = pending {
-        restore_feedback_attempt(key, entry, delay, Some((r.agent, r.epoch)), r.restore_usdc)?;
+    if let Some((pending, has_resume)) = found {
+        if let Some(r) = pending {
+            restore_feedback_attempt(key, entry, delay, Some((r.agent, r.epoch)), r.restore_usdc)?;
+        } else if has_resume {
+            restore_feedback_attempt(key, entry, delay, None, 0.0)?;
+        }
     }
     Ok(())
+}
+
+fn resume_feedback_unb(key: FeedbackKey) -> Result<Option<U256>, String> {
+    let _g = FEEDBACK_BUY_LOCK.lock().map_err(|_| "feedback buy lock poisoned".to_string())?;
+    Ok(load_feedback_buys()?
+        .into_iter()
+        .find(|r| feedback_key_matches(r, key) && r.staked_tx.is_none() && r.bought.is_none() && !r.pending_swap)
+        .and_then(|r| r.resume_unb.as_deref().and_then(|s| s.parse::<U256>().ok()))
+        .filter(|u| !u.is_zero()))
 }
 
 fn clear_pending_swap_restore(key: FeedbackKey, entry: B256, delay: u64) -> Result<(), String> {
@@ -1525,8 +1569,9 @@ fn clear_pending_swap_restore(key: FeedbackKey, entry: B256, delay: u64) -> Resu
     let mut all = load_feedback_buys()?;
     let mut changed = false;
     for r in &mut all {
-        if feedback_key_matches(r, key) && r.pending_swap_restore.is_some() {
+        if feedback_key_matches(r, key) && (r.pending_swap_restore.is_some() || r.pending_swap) {
             r.pending_swap_restore = None;
+            r.pending_swap = false;
             r.entry = format!("{entry:#x}");
             r.delay = delay;
             changed = true;
@@ -1573,7 +1618,9 @@ pub fn is_tracked_auto_coin_inflight(key: &str) -> bool {
     if let Some(entry_hex) = key.strip_prefix("swap-feedback-") {
         let Ok(_g) = FEEDBACK_BUY_LOCK.lock() else { return true };
         return match load_feedback_buys() {
-            Ok(all) => all.iter().any(|r| r.staked_tx.is_none() && r.pending_swap_restore.is_some() && r.entry.eq_ignore_ascii_case(entry_hex)),
+            Ok(all) => all
+                .iter()
+                .any(|r| r.staked_tx.is_none() && (r.pending_swap_restore.is_some() || r.pending_swap) && r.entry.eq_ignore_ascii_case(entry_hex)),
             Err(_) => true,
         };
     }
@@ -1582,23 +1629,30 @@ pub fn is_tracked_auto_coin_inflight(key: &str) -> bool {
 
 #[cfg(test)]
 fn note_feedback_buy_started(key: FeedbackKey, entry: B256, delay: u64, spend: Option<FeedbackAgentSpend>) -> Result<(), String> {
-    upsert_feedback_buy(key, entry, delay, None, None, spend, None, None)
+    upsert_feedback_buy(key, entry, delay, None, None, spend, None, None, None)
 }
 
-fn note_feedback_swap_started(key: FeedbackKey, entry: B256, delay: u64, spend: Option<FeedbackAgentSpend>, pending_swap_restore: Option<FeedbackRestore>) -> Result<(), String> {
-    upsert_feedback_buy(key, entry, delay, None, None, spend, None, pending_swap_restore)
+fn note_feedback_swap_started(
+    key: FeedbackKey,
+    entry: B256,
+    delay: u64,
+    spend: Option<FeedbackAgentSpend>,
+    pending_swap_restore: Option<FeedbackRestore>,
+    resume_unb: Option<U256>,
+) -> Result<(), String> {
+    upsert_feedback_buy(key, entry, delay, None, None, spend, None, pending_swap_restore, resume_unb)
 }
 
 fn note_feedback_buy_broadcast(key: FeedbackKey, entry: B256, delay: u64, spend: Option<FeedbackAgentSpend>, pending_restore: Option<FeedbackRestore>) -> Result<(), String> {
-    upsert_feedback_buy(key, entry, delay, None, None, spend, pending_restore, None)
+    upsert_feedback_buy(key, entry, delay, None, None, spend, pending_restore, None, None)
 }
 
 fn note_feedback_bought(key: FeedbackKey, entry: B256, delay: u64, bought: U256, spend: Option<FeedbackAgentSpend>) -> Result<(), String> {
-    upsert_feedback_buy(key, entry, delay, Some(bought), None, spend, None, None)
+    upsert_feedback_buy(key, entry, delay, Some(bought), None, spend, None, None, None)
 }
 
 fn mark_feedback_staked(key: FeedbackKey, entry: B256, tx: &str) -> Result<(), String> {
-    upsert_feedback_buy(key, entry, 0, None, Some(tx.to_string()), None, None, None)
+    upsert_feedback_buy(key, entry, 0, None, Some(tx.to_string()), None, None, None, None)
 }
 
 fn clear_feedback_bought(key: FeedbackKey) {
@@ -1687,11 +1741,15 @@ async fn settle_feedback_inflight(p: &impl Provider, key: FeedbackKey, coin: Add
         Settled::Landed(_, r) => {
             let mut recorded = false;
             if has_feedback_buy_record(key)? {
-                if let Some((_, coins)) = bought_in(&r, coin, key.2).filter(|(_, c)| !c.is_zero()) {
+                if !r.status() {
+                    restore_pending_feedback_buy(key, entry, delay)?;
+                } else {
+                    let coins = match bought_in(&r, coin, key.2).filter(|(_, c)| !c.is_zero()) {
+                        Some((_, c)) => c,
+                        None => RouteCoin::new(coin, p).balanceOf(key.2).call().await.unwrap_or(U256::ZERO),
+                    };
                     note_feedback_bought(key, entry, delay, coins, None)?;
                     recorded = true;
-                } else {
-                    restore_pending_feedback_buy(key, entry, delay)?;
                 }
             }
             inflight::done(&buy_key)?;
@@ -1749,12 +1807,32 @@ async fn stake_feedback_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec
                 let _ = mark_feedback_staked(key, entry, "none");
                 guard.commit();
             }
-            Ok(None) if !feedback_record_has_any_spend(key).unwrap_or(true) => {
-                if matches!(inflight::settle(&p, &format!("swap-feedback-{entry:#x}")).await, Ok(Settled::Clear)) {
+            Ok(None) => {
+                if let Some(resume_units) = resume_feedback_unb(key).ok().flatten() {
+                    let _swap = SWAP_LOCK.lock().await;
+                    let units = UNB::new(d.unb, &p).balanceOf(me).call().await.unwrap_or(U256::ZERO).min(resume_units);
+                    if units.is_zero() {
+                        let _ = restore_feedback_attempt(key, entry, delay, None, 0.0);
+                    } else {
+                        let buy_key = coin_key("feedback-buy", coin);
+                        let note = format!("Resumed feedback stake ({:.4} UNB) for entry {entry:#x} after swap landed", unb_f(units));
+                        if let Ok((_, newly_bought)) = buy_units(chain, keys, entry, units, "feedback-buy", false, Some(note)).await {
+                            let _ = note_feedback_bought(key, entry, delay, newly_bought, None);
+                            let _ = inflight::done(&buy_key);
+                            drop(_swap);
+                            if let Ok(done) = stake_units(chain, keys, entry, newly_bought, delay).await {
+                                let _ = mark_feedback_staked(key, entry, &done.tx);
+                                guard.commit();
+                                sent.push(done.tx);
+                            }
+                        }
+                    }
+                } else if !feedback_record_has_any_spend(key).unwrap_or(true)
+                    && matches!(inflight::settle(&p, &format!("swap-feedback-{entry:#x}")).await, Ok(Settled::Clear))
+                {
                     clear_feedback_bought(key);
                 }
             }
-            Ok(None) => {}
             Err(e) => eprintln!("coins: reading pending feedback buy of entry {entry:#x}: {e}"),
         }
     }
@@ -1832,11 +1910,10 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
             }
             None => None,
         };
-        let (units, spent_usdc, committed_swap_usdc, mut cap_hold) = prepare_auto_stake_unb(chain, keys, bps, cap_args, Some((key, entry, delay)), &format!("feedback-{entry:#x}"), &_swap).await?;
+        let (units, total_usdc, committed_swap_usdc, mut cap_hold) = prepare_auto_stake_unb(chain, keys, bps, cap_args, Some((key, entry, delay)), &format!("feedback-{entry:#x}"), &_swap).await?;
         if units.is_zero() {
             return Ok(None);
         }
-        let total_usdc = committed_swap_usdc.max(spent_usdc);
         let spend_rec = cap_args.map(|(agent, epoch, _, _)| FeedbackAgentSpend { agent, epoch, spent_usdc: total_usdc });
         let pending_restore = cap_args.map(|(agent, epoch, _, _)| FeedbackRestore { agent, epoch, restore_usdc: committed_swap_usdc });
         let note = format!(
@@ -2603,7 +2680,8 @@ mod tests {
             // Settling a timed-out reverted buy releases the buy-only charge back to the agent's cap.
             restore_pending_feedback_buy(key2, entry, 3600).unwrap();
             assert!(!feedback_record_has_any_spend(key2).unwrap());
-            // Settling a timed-out reverted swap releases the swap charge too, and suppresses inflight::pass while pending.
+            // Settling a timed-out swap clears pending_swap while keeping resume_unb ready for automatic buy+stake,
+            // whereas a reverted swap releases both the swap charge and resume_unb.
             let swap_key = format!("swap-feedback-{entry:#x}");
             note_feedback_swap_started(
                 key2,
@@ -2611,21 +2689,30 @@ mod tests {
                 3600,
                 Some(FeedbackAgentSpend { agent: 1, epoch: 42, spent_usdc: 0.05 }),
                 Some(FeedbackRestore { agent: 1, epoch: 42, restore_usdc: 0.0 }),
+                Some(U256::from(250u64)),
             )
             .unwrap();
             assert!(is_tracked_auto_coin_inflight(&swap_key));
+            assert_eq!(resume_feedback_unb(key2).unwrap(), None, "must not resume before swap settles");
             clear_pending_swap_restore(key2, entry, 3600).unwrap();
             assert!(!is_tracked_auto_coin_inflight(&swap_key));
+            assert_eq!(resume_feedback_unb(key2).unwrap(), Some(U256::from(250u64)));
             note_feedback_swap_started(
                 key2,
                 entry,
                 3600,
                 Some(FeedbackAgentSpend { agent: 1, epoch: 42, spent_usdc: 0.05 }),
                 Some(FeedbackRestore { agent: 1, epoch: 42, restore_usdc: 0.0 }),
+                Some(U256::from(250u64)),
             )
             .unwrap();
             restore_pending_feedback_swap(key2, entry, 3600).unwrap();
             assert!(!feedback_record_has_any_spend(key2).unwrap());
+            assert_eq!(resume_feedback_unb(key2).unwrap(), None);
+            // Retry after an earlier landed swap sums prior_same with the new attempt's spend so daily cap is never undercounted.
+            assert!((feedback_attempt_total(1.0, 0.0, 1.0) - 2.0).abs() < 1e-9);
+            assert!((feedback_attempt_total(0.0, 0.6, 1.0) - 1.0).abs() < 1e-9);
+            assert!((feedback_attempt_total(0.0, 1.0, 0.99) - 1.0).abs() < 1e-9);
             // Dropping an uncommitted hold releases its reservation cleanly back to the cap.
             let fb_uncommitted = super::claims::reserve_feedback_cap(1, 42, 0.05, 0.0, 1.0).expect("cap restored after cleanup");
             drop(fb_uncommitted);
