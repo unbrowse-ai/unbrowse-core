@@ -1162,20 +1162,11 @@ fn wallet_show(bare: bool, copy: bool) -> i32 {
     0
 }
 
-/// Settlement address named by `net`'s local network file when it records a route-coin deployment (`chain::network::usable`).
-fn live_deployment(net: &arc::Network) -> Option<alloy::primitives::Address> {
-    chain::network_file(net)
-        .ok()
-        .and_then(|f| f.deployment)
-        .filter(|d| d.coins.named())
-        .map(|d| d.settlement)
-}
-
-/// Recommended USDC transfer to close a gas shortfall without underfunding an empty node's identity registration.
+/// Recommended USDC transfer to close a gas shortfall while leaving enough after identity registration for an empty node.
 fn suggested_topup_usdc(have: alloy::primitives::U256, need: alloy::primitives::U256) -> f64 {
     let shortfall = (chain::gas_f(need.saturating_sub(have)) * 100.0).ceil() / 100.0;
     if have.is_zero() {
-        link::IDENTITY_USDC.max(shortfall)
+        link::IDENTITY_USDC + shortfall
     } else {
         shortfall.max(0.01)
     }
@@ -1222,10 +1213,6 @@ fn wallet_gas_note(mode: &chain::Mode, who: alloy::primitives::Address, have: al
 /// What plain `wallet` says, after the address: the linked owner, the network, and the address's gas there.
 fn wallet_lines(me: &str) -> Vec<String> {
     let mode = chain::chosen();
-    let settlement = match &mode {
-        Ok(chain::Mode::Live(l)) => live_deployment(l.net),
-        _ => None,
-    };
     let mut out = vec![
         format!("this node's wallet: {me}"),
         "  an Arc wallet made from the node's own key: the node joins the network with it, pays its gas and earns into it,".into(),
@@ -1252,22 +1239,32 @@ fn wallet_lines(me: &str) -> Vec<String> {
         Ok(a) => a,
         Err(_) => return out,
     };
-    let read = async {
-        use alloy::providers::Provider;
-        let p = rpc::ProviderBuilder::new().connect_http(rpc.clone());
-        let have = p.get_balance(who).await.map_err(|e| e.to_string())?;
-        let price = crate::chain::gas_price(&p).await?;
-        let has_code = match settlement {
-            Some(addr) => !p.get_code_at(addr).await.map_err(|e| e.to_string())?.is_empty(),
-            None => false,
-        };
-        Ok::<_, String>((have, price, has_code))
-    };
     let got = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())
-        .and_then(|rt| rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), read).await.map_err(|_| "no answer in 5 seconds".to_string()).and_then(|r| r) }));
+        .and_then(|rt| {
+            rt.block_on(async {
+                use alloy::providers::Provider;
+                let p = rpc::ProviderBuilder::new().connect_http(rpc.clone());
+                let (have, price) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let have = p.get_balance(who).await.map_err(|e| e.to_string())?;
+                    let price = crate::chain::gas_price(&p).await?;
+                    Ok::<_, String>((have, price))
+                })
+                .await
+                .map_err(|_| "no answer in 5 seconds".to_string())??;
+                // Verify Settlement conformance in a separate best-effort timeout so a slow/rate-limited probe never hides gas.
+                let usable = match &mode {
+                    chain::Mode::Live(l) => match chain::network_file(l.net).ok().and_then(|f| f.deployment.map(|d| (d, f.epoch_blocks))) {
+                        Some((d, eb)) => tokio::time::timeout(std::time::Duration::from_secs(5), chain::usable(&p, l.net, &d, eb)).await.is_ok_and(|r| r.is_ok()),
+                        None => false,
+                    },
+                    chain::Mode::Devnet => false,
+                };
+                Ok::<_, String>((have, price, usable))
+            })
+        });
     match (got, &mode) {
         (Ok((have, price, has_code)), mode) => {
             out[2] = wallet_intro_line(&Ok(mode.clone()), has_code).into();
