@@ -3039,6 +3039,9 @@ async fn usdc_only_list_launch_and_feedback_stake_on_a_local_chain() {
     assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 0.0))).await.unwrap().is_none(), "zero daily cap skips feedback stake");
 
     USDC::new(d.usdc, &dp).faucet(c_addr, d.usdc_units(500.0)).send().await.unwrap().get_receipt().await.unwrap();
+    // Ungranted agent (on-chain cap == 0) cannot feedback-stake even with a higher local cap.
+    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.unwrap().is_none(), "ungranted agent on-chain cap 0 blocks feedback stake");
+    authorize(&chain, &caller, 1, 50.0, 0).await.unwrap();
     assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 0.01))).await.unwrap().is_none(), "dust daily cap skips swap and stake");
     let first = coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.expect("feedback stake").expect("staked");
     assert!(!first.tx.is_empty());
