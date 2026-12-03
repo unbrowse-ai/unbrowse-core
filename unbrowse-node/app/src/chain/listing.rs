@@ -296,11 +296,12 @@ pub async fn settle_pending_show(chain: &Chain, entry: FixedBytes<32>) -> Result
         return Ok(());
     };
     let p = ProviderBuilder::new().connect_http(url());
+    let require_agreed = crate::rpc::second_rpc_state().0 == "named";
     if let Some(r) = p.get_transaction_receipt(tx).await.map_err(|e| e.to_string())? {
         let r = crate::rpc::finalized(&p, r).await.map_err(|_| format!("showing entry {entry_hex} ({tx:#x}) is waiting for finality; retry shortly"))?;
         let at = r.block_number.ok_or("the receipt names no block")?;
         let proven = match crate::proof::prove_on(&p, tx, at, None).await {
-            Ok(crate::proof::Inclusion::Proven(proven)) if proven.agreed => Some(proven.ran),
+            Ok(crate::proof::Inclusion::Proven(proven)) if !require_agreed || proven.agreed => Some(proven.ran),
             Ok(crate::proof::Inclusion::Proven(_)) | Ok(crate::proof::Inclusion::Unprovable(_)) => None,
             Err(_) => return Err(format!("showing entry {entry_hex} ({tx:#x}) could not be proven yet; retry shortly")),
         };
@@ -320,7 +321,7 @@ pub async fn settle_pending_show(chain: &Chain, entry: FixedBytes<32>) -> Result
         let Some(r) = p.get_transaction_receipt(h).await.map_err(|e| e.to_string())? else { continue };
         let Ok(r) = crate::rpc::finalized(&p, r).await else { continue };
         let Some(at) = r.block_number else { continue };
-        if matches!(crate::proof::prove_on(&p, h, at, None).await, Ok(crate::proof::Inclusion::Proven(other)) if other.agreed) {
+        if matches!(crate::proof::prove_on(&p, h, at, None).await, Ok(crate::proof::Inclusion::Proven(other)) if !require_agreed || other.agreed) {
             clear_pending_shows(&[entry]);
             return Ok(());
         }
