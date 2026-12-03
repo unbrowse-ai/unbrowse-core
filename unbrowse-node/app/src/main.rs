@@ -1686,6 +1686,13 @@ async fn mend_listings(node: St<'_>) {
     let Ok(keys) = node.key() else { return };
     let (Ok(me), Ok(wallet)) = (chain::owner_address(keys), listing::lister_wallet(&node.chain, keys).await) else { return };
     for r in store::load_routes() {
+        if r.listing.is_none() {
+            continue;
+        }
+        // Serialize each route's on-chain read and local marker update against `list_route`/`delist_route` (`BOOK`)
+        // so background reconciliation can never overwrite a concurrent relist or delist.
+        let _book = listing::lock_book().await;
+        let Some(r) = store::load_route(&r.id) else { continue };
         let Some(l) = &r.listing else { continue };
         let Ok(entry) = l.entry_id.parse::<alloy::primitives::FixedBytes<32>>() else { continue };
         // A chain that didn't answer: the next look reads it again.
