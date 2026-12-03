@@ -4363,6 +4363,35 @@ fn few_heaps() {
     }
 }
 
+/// Raises the soft open-file-descriptor limit (`RLIMIT_NOFILE`) on Unix before the node starts threads or listeners.
+/// macOS defaults `rlim_cur` to 256 (with `rlim_max` unlimited), which a networked node running libp2p, HTTP, and
+/// per-site browser proxies exhausts (`EMFILE` / `os error 24`). Capped at `10_240` on macOS (`OPEN_MAX`, since Darwin
+/// rejects `RLIM_INFINITY` in `rlim_cur`) and `65_536` on other Unixes, never exceeding `rlim_max`.
+#[cfg(unix)]
+fn desired_nofile_soft(cur: libc::rlim_t, max: libc::rlim_t) -> libc::rlim_t {
+    #[cfg(target_os = "macos")]
+    const FLOOR: libc::rlim_t = 10_240;
+    #[cfg(not(target_os = "macos"))]
+    const FLOOR: libc::rlim_t = 65_536;
+
+    let cap = if max == libc::RLIM_INFINITY { FLOOR } else { max.min(FLOOR) };
+    cur.max(cap)
+}
+
+fn raise_nofile_limit() {
+    #[cfg(unix)]
+    unsafe {
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+            let target = desired_nofile_soft(lim.rlim_cur, lim.rlim_max);
+            if target > lim.rlim_cur {
+                lim.rlim_cur = target;
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+            }
+        }
+    }
+}
+
 /// Whether the agent skill and the commands still have to be put in place: the terms are accepted (the owner's yes to
 /// Unbrowse running on this computer), and the skill this build carries isn't the one last installed here.
 fn install_due() -> bool {
@@ -4406,6 +4435,7 @@ fn main() {
     #[cfg(feature = "antithesis")]
     antithesis_sdk::antithesis_init();
     few_heaps();
+    raise_nofile_limit();
     let args: Vec<String> = std::env::args().collect();
     // `--from <tag>` alone runs the node, as no words do (`unbrowse start --from <tag>`): it is a start, not a command.
     let start = start_words(&args[1..]);
@@ -5603,6 +5633,27 @@ mod tests {
         println!("unbrowse.ai: picked {} {} {} by {by}", route.method, route.site, route.path);
         assert!(route.path.starts_with("/api/v1/sites"), "picked {}", route.path);
         store::delete_route(&route.id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raise_nofile_limit_raises_low_soft_limit_without_exceeding_hard_limit() {
+        assert_eq!(desired_nofile_soft(256, 4096), 4096);
+        assert_eq!(desired_nofile_soft(100_000, 200_000), 100_000);
+        assert!(desired_nofile_soft(256, libc::RLIM_INFINITY) >= 10_240);
+
+        raise_nofile_limit();
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
+        assert_eq!(rc, 0);
+        let expected = desired_nofile_soft(256, lim.rlim_max);
+        assert!(
+            lim.rlim_cur >= expected.min(lim.rlim_max),
+            "rlim_cur={} expected>={} (rlim_max={})",
+            lim.rlim_cur,
+            expected,
+            lim.rlim_max
+        );
     }
 }
 
