@@ -119,7 +119,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
-use unbrowse_core::{load_or_create, FileStore, KeyStore, KeychainStore};
+use unbrowse_core::{load_or_create, AgeKeyStore, AgeUnlock, FileStore, KeyStore, KeychainStore};
 use crate::sync::{Locked, Shared};
 
 /// Dev builds keep their key under a separate Keychain item, so testing never touches a
@@ -196,14 +196,43 @@ fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
 ///
 /// A file is chosen before a keychain item is made: a home of the node's own (a scratch `UNBROWSE_HOME`, a test's)
 /// has no default keychain to make one in, and making one to find that out would refuse a node that never needed it.
+fn keystore_passphrase_env() -> Option<String> {
+    std::env::var("UNBROWSE_KEYSTORE_PASSPHRASE").ok().filter(|p| !p.is_empty())
+}
+
+fn age_unlock_for(home: &Path, passphrase: Option<String>) -> AgeUnlock {
+    match passphrase.filter(|p| !p.is_empty()) {
+        Some(p) => AgeUnlock::passphrase(p),
+        None => AgeUnlock::machine_sealed(home.join(unbrowse_core::SEAL_FILE)),
+    }
+}
+
+/// Builds the local fallback keystore for `home`: dev builds keep `devnet/root.key` as a plain file for local devnet
+/// tooling; release builds keep an `age`-encrypted `keystore.age` (migrating any legacy `root.key` automatically).
+fn build_local_store(
+    dev: bool,
+    home: &Path,
+    migrate: Option<Box<dyn KeyStore + Send + Sync>>,
+    passphrase: Option<String>,
+) -> Box<dyn KeyStore + Send + Sync> {
+    if dev {
+        return Box::new(FileStore::with_migration(home.join("devnet").join("root.key"), migrate));
+    }
+    let path = home.join(unbrowse_core::KEYSTORE_FILE);
+    let legacy = home.join("root.key");
+    Box::new(unbrowse_core::Remembered::new(AgeKeyStore::new(path, age_unlock_for(home, passphrase), Some(legacy), migrate)))
+}
+
 fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
-    if root_in_file() {
-        let file = if DEV { store::home().join("devnet").join("root.key") } else { store::home().join("root.key") };
-        // The old item is taken over only from the owner's own folder: reading it is a convenience, so a keychain
-        // that can't be opened here is passed over rather than refusing the file the key is already in.
-        let migrate = if takes_keychain_key(&store::home(), &account_home()) {
+    let loc = root_location();
+    if loc.in_file {
+        let home = store::home();
+        // The old item is taken over only from the owner's own folder when the OS keystore wasn't already found
+        // missing or broken: reading it is a convenience, so a keychain that can't be opened here is passed over
+        // rather than refusing the local keystore.
+        let migrate: Option<Box<dyn KeyStore + Send + Sync>> = if should_migrate_from_keychain(takes_keychain_key(&home, &account_home()), loc.keychain_unreliable) {
             match KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
-                Ok(keychain) => Some(keychain),
+                Ok(keychain) => Some(Box::new(keychain)),
                 Err(e) => {
                     eprintln!("unbrowse-node: reading the system's keystore: {e}");
                     None
@@ -212,7 +241,25 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
         } else {
             None
         };
-        return Ok(Box::new(FileStore::new(file, migrate)));
+        if DEV {
+            return Ok(build_local_store(true, &home, migrate, None));
+        }
+        // Release fallback: unlock the age-encrypted keystore once per process (`vault.unlock-once`).
+        static HELD_AGE: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, Arc<unbrowse_core::Remembered<AgeKeyStore>>>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let path = home.join(unbrowse_core::KEYSTORE_FILE);
+        let mut held = HELD_AGE.locked();
+        if let Some(store) = held.get(&path) {
+            return Ok(Box::new(store.clone()));
+        }
+        let store = Arc::new(unbrowse_core::Remembered::new(AgeKeyStore::new(
+            path.clone(),
+            age_unlock_for(&home, keystore_passphrase_env()),
+            Some(home.join("root.key")),
+            migrate,
+        )));
+        held.insert(path, store.clone());
+        return Ok(Box::new(store));
     }
     // A node can't always reach the keystore: say what else it can do.
     let hint = keystore_hint(takes_keychain_key(&store::home(), &account_home()));
@@ -281,29 +328,50 @@ fn takes_keychain_key(home: &std::path::Path, user_home: &std::path::Path) -> bo
     home == user_home.join(".unbrowse")
 }
 
+#[derive(Clone, Copy)]
+struct RootLocation {
+    in_file: bool,
+    keychain_unreliable: bool,
+}
+
+fn should_migrate_from_keychain(the_owners: bool, keychain_unreliable: bool) -> bool {
+    the_owners && !keychain_unreliable
+}
+
 /// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, a node in a folder of
 /// its own (a scratch `UNBROWSE_HOME`) that already holds the key's file or whose owner asked for one
 /// (`UNBROWSE_ROOT_KEY_FILE=1`), or a Linux machine with the key's file already there or no Secret Service to keep it.
-fn root_in_file() -> bool {
+fn root_location() -> RootLocation {
     // Decided once a run: on Linux the answer reads the keystore, and the vault asks on every sign-in. A file is used
     // when one is already there, or when the keystore can't round-trip a secret (it corrupts the key, or is absent) --
     // otherwise the node would write a root key it can never read back, with no way to notice or recover.
-    static IN_FILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IN_FILE.get_or_init(|| {
+    static LOC: std::sync::OnceLock<RootLocation> = std::sync::OnceLock::new();
+    *LOC.get_or_init(|| {
         // A folder that isn't the owner's own (`~/.unbrowse`) has a keystore account of its own (`keychain_account`),
         // and may keep its key in itself instead: a machine with no default keychain in that folder refuses the
         // keystore outright. A plain file is a weaker place for a real key, so a release build does that only when
         // asked, or when the file is already there.
         let the_owners = takes_keychain_key(&store::home(), &account_home());
-        let asked = std::env::var("UNBROWSE_ROOT_KEY_FILE").is_ok_and(|v| v.trim() == "1");
-        let file = store::home().join("root.key");
-        let has_file = file.exists();
-        let in_file = root_goes_in_a_file(DEV, the_owners, asked, has_file, cfg!(target_os = "linux"), || cfg!(target_os = "linux") && !KeychainStore::reliable(KEYCHAIN_SERVICE));
-        if let Some(warning) = ignored_key_file(DEV, the_owners, has_file, in_file, &file) {
+        let asked = std::env::var("UNBROWSE_ROOT_KEY_FILE").is_ok_and(|v| v.trim() == "1") || keystore_passphrase_env().is_some();
+        let age_file = store::home().join(unbrowse_core::KEYSTORE_FILE);
+        let legacy_file = store::home().join("root.key");
+        let has_file = age_file.exists() || legacy_file.exists();
+        let shown_file = if age_file.exists() { &age_file } else { &legacy_file };
+        let mut keychain_unreliable = false;
+        let in_file = root_goes_in_a_file(DEV, the_owners, asked, has_file, cfg!(target_os = "linux"), || {
+            let unreliable = cfg!(target_os = "linux") && !KeychainStore::reliable(KEYCHAIN_SERVICE);
+            keychain_unreliable = unreliable;
+            unreliable
+        });
+        if let Some(warning) = ignored_key_file(DEV, the_owners, has_file, in_file, shown_file) {
             eprintln!("unbrowse-node: {warning}");
         }
-        in_file
+        RootLocation { in_file, keychain_unreliable }
     })
+}
+
+fn root_in_file() -> bool {
+    root_location().in_file
 }
 
 /// The rule `root_in_file` decides by. A dev build's key is always a file. A release build's is in the system's
@@ -799,11 +867,22 @@ fn wallet_restore(node: St, words: String) -> Result<RestoreView, String> {
     Ok(done)
 }
 
-/// Where a restore keeps the key it replaces: beside the root key, in the Keychain or in a file only its owner reads.
+fn aside_local(dev: bool, home: &Path, previous: &unbrowse_core::Address, passphrase: Option<String>) -> Box<dyn KeyStore> {
+    if dev {
+        return Box::new(FileStore::new(home.join("devnet").join(format!("root.key.replaced.{previous}")), None));
+    }
+    Box::new(AgeKeyStore::new(
+        home.join(format!("keystore.replaced.{previous}.age")),
+        age_unlock_for(home, passphrase),
+        None,
+        None,
+    ))
+}
+
+/// Where a restore keeps the key it replaces: beside the root key, in the Keychain or in a local keystore only its owner reads.
 fn aside(previous: &unbrowse_core::Address) -> Result<Box<dyn KeyStore>, unbrowse_core::RecoveryError> {
     if root_in_file() {
-        let dir = if DEV { store::home().join("devnet") } else { store::home() };
-        return Ok(Box::new(FileStore::new(dir.join(format!("root.key.replaced.{previous}")), None)));
+        return Ok(aside_local(DEV, &store::home(), previous, keystore_passphrase_env()));
     }
     Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &replaced_account(&root_account(), &previous.to_string()))?))
 }
@@ -5304,6 +5383,57 @@ mod tests {
         assert!(owners.contains("UNBROWSE_HOME=") && owners.contains("UNBROWSE_ROOT_KEY_FILE=1"), "{owners}");
         assert!(root_goes_in_a_file(false, false, true, false, false, || false), "what the hint names keeps the key in a file");
         assert!(keystore_hint(false).contains("UNBROWSE_ROOT_KEY_FILE=1"));
+    }
+
+    #[test]
+    fn an_unreliable_keystore_is_not_asked_to_migrate_a_file_key() {
+        assert!(!should_migrate_from_keychain(true, true), "a headless Linux box with no Secret Service must not query the keystore to migrate");
+        assert!(!should_migrate_from_keychain(false, false), "a scratch home never takes the owner's keychain key");
+        assert!(!should_migrate_from_keychain(false, true));
+        assert!(should_migrate_from_keychain(true, false), "a working OS keystore in the owner's folder still migrates");
+    }
+
+    #[test]
+    fn age_fallback_keystore_creates_encrypted_store_and_first_agent_key() {
+        let home = store::scratch_home("age-fallback-first-agent");
+        let store = build_local_store(false, &home, None, None);
+        let id = load_or_create(store.as_ref()).expect("release fallback creates age-encrypted keystore.age");
+        assert!(id.created);
+        let ks_path = home.join(unbrowse_core::KEYSTORE_FILE);
+        assert!(ks_path.exists(), "keystore.age must be written");
+        assert!(!home.join("root.key").exists(), "plaintext root.key must not be written");
+        let raw = std::fs::read(&ks_path).unwrap();
+        assert!(raw.starts_with(b"age-encryption.org/v1\n"), "keystore.age must use standard age v1 format");
+        let (agent, _setup) = agents::create(store.as_ref(), "grokbot", 5.0, 30, 7788).expect("creates agent key from age keystore");
+        assert_eq!(agent.name, "grokbot");
+        let reopened = build_local_store(false, &home, None, None);
+        assert_eq!(load_or_create(reopened.as_ref()).unwrap().address, id.address);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn age_fallback_keystore_supports_passphrase_and_migrates_legacy_root_key() {
+        let home = store::scratch_home("age-fallback-passphrase-migrate");
+        let legacy_path = home.join("root.key");
+        let legacy = FileStore::new(legacy_path.clone(), None);
+        let orig = load_or_create(&legacy).unwrap();
+        assert!(legacy_path.exists());
+
+        let store = build_local_store(false, &home, None, Some("headless-server-passphrase".into()));
+        let migrated = load_or_create(store.as_ref()).unwrap();
+        assert!(!migrated.created);
+        assert_eq!(migrated.address, orig.address);
+        assert!(!legacy_path.exists(), "legacy plaintext root.key removed after verified migration");
+        assert!(!home.join(unbrowse_core::SEAL_FILE).exists(), "passphrase mode keeps no .keystore.id on disk");
+        let raw = std::fs::read(home.join(unbrowse_core::KEYSTORE_FILE)).unwrap();
+        assert!(raw.starts_with(b"age-encryption.org/v1\n"));
+        assert!(String::from_utf8_lossy(&raw).contains("-> scrypt "));
+
+        let aside_store = aside_local(false, &home, &orig.address, Some("headless-server-passphrase".into()));
+        aside_store.set(&[7u8; 32]).unwrap();
+        let aside_path = home.join(format!("keystore.replaced.{}.age", orig.address));
+        assert!(std::fs::read(&aside_path).unwrap().starts_with(b"age-encryption.org/v1\n"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// In the owner's own folder the keystore keeps the key, and a `root.key` lying there does not take its place: any

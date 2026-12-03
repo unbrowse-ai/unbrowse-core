@@ -25,7 +25,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bridge } from "./mcp.js";
 import { OLD_SKILL_FILES } from "./old-skills.js";
@@ -398,9 +398,31 @@ function makeRunnable(dir: string, programs: string[]) {
   }
 }
 
+/** Looks up `program` on PATH, skipping any entry that resolves back to this CLI wrapper itself. */
+function resolveOnPathSkippingSelf(program: string): string | undefined {
+  const selfReal = realpathSync(fileURLToPath(import.meta.url));
+  const name = exe(program);
+  for (const entry of (process.env.PATH ?? "").split(delimiter)) {
+    if (!entry) continue;
+    const candidate = join(entry, name);
+    if (!existsSync(candidate)) continue;
+    try {
+      if (realpathSync(candidate) === selfReal) continue;
+    } catch {
+      continue;
+    }
+    return candidate;
+  }
+  return undefined;
+}
+
 function run(program: string, args: string[]): number {
   const dir = binDir();
-  const path = dir ? join(dir, exe(program)) : program;
+  const path = dir ? join(dir, exe(program)) : resolveOnPathSkippingSelf(program);
+  if (!path) {
+    console.error(`unbrowse: can't run ${program} (not found on PATH). ${missing(program)}`);
+    return 127;
+  }
   if (dir) makeRunnable(dir, PROGRAMS);
   const r = spawnSync(path, args, { stdio: "inherit" });
   if (r.error) {

@@ -459,6 +459,15 @@ class Cli(unittest.TestCase):
         self.assertEqual(execv.call_args_list[0].args, (str(found), [str(found), "whoami"]))
         self.assertEqual(execv.call_args_list[1].args, ("unbrowse-node", ["unbrowse-node"]), "found nowhere: its bare name, for the system to say")
 
+    def test_unb_wrapper_on_path_never_self_execs_when_no_programs_folder_exists(self):
+        path_dir = self.tmp / "shim"
+        wrapper = self.script(path_dir / "unb", "exit 0\n")
+        os.environ["PATH"] = str(path_dir)
+        with mock.patch.object(cli.sys, "argv", [str(wrapper), "mcp"]):
+            code, out, err = self.main("mcp")
+        self.assertEqual((code, out), (127, ""))
+        self.assertIn("unbrowse: can't run unb", err)
+
     def test_a_program_that_is_not_there_is_said_plainly_with_the_exit_code_127(self):
         os.environ["UNBROWSE_BIN"] = str(self.tmp / "nowhere")
         code, out, err = self.main("whoami")
