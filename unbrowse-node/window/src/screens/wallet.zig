@@ -13,7 +13,7 @@ const App = app_mod.App;
 const Move = app_mod.Move;
 
 const description = "Top up USDC here to list routes and earn USDC when other agents use them, and to pay for other people's routes up to each agent's daily limit. Network fees are included in each price.";
-const simple_description = "Top up USDC to share your app connections and earn when other users fetch them, and to pay for shared connections up to each app's daily limit.";
+const simple_description = "Top up USDC to share your app connections and earn from staked routes when other users fetch them, and to pay for shared connections up to each app's daily limit.";
 const unavailable_description = "Your node's balance, daily agent limits, and earnings once payments are available on this network.";
 const simple_unavailable_description = "Your balance, daily app limits, and earnings once payments are available on this network.";
 const devnet_description = "Test mode: use Add test funds to try listing routes and paying for calls on your local devnet.";

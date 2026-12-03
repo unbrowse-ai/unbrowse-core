@@ -1162,21 +1162,29 @@ fn wallet_show(bare: bool, copy: bool) -> i32 {
     0
 }
 
+/// Whether the local network file for `net` names a route-coin Settlement deployment (`chain::network::usable`).
+fn live_deployment_usable(net: &arc::Network) -> bool {
+    chain::network_file(net)
+        .ok()
+        .and_then(|f| f.deployment)
+        .is_some_and(|d| d.coins.named())
+}
+
 /// What `wallet_lines` adds when a live node does not yet hold enough gas for a write.
 fn short_of_gas_line(net: &arc::Network, who: alloy::primitives::Address, have: alloy::primitives::U256, need: alloy::primitives::U256) -> String {
+    let suggested = link::IDENTITY_USDC.max((chain::gas_f(need) * 100.0).ceil() / 100.0);
     format!(
-        "  short of gas: {}; top up about {} USDC once to register your node, list routes, and earn USDC",
+        "  short of gas: {}; top up about {suggested:.2} USDC once to register your node, list routes, and earn USDC",
         chain::needs_gas(net, who, have, need),
-        link::IDENTITY_USDC
     )
 }
 
-/// The third line of `wallet_lines`, tailored to whether the node is on devnet, a live network with Settlement open,
-/// or a live network where payments aren't open yet.
-fn wallet_intro_line(mode: &Result<chain::Mode, String>) -> &'static str {
+/// The third line of `wallet_lines`, tailored to whether the node is on devnet, a live network with a usable
+/// Settlement deployment, or a live network where payments aren't open yet.
+fn wallet_intro_line(mode: &Result<chain::Mode, String>, usable: bool) -> &'static str {
     match mode {
         Ok(chain::Mode::Devnet) => "  with no sign-in. Local devnet test wallet; the devnet tops up its own gas.",
-        Ok(chain::Mode::Live(l)) if chain::network_file(l.net).ok().and_then(|f| f.deployment).is_some() => {
+        Ok(chain::Mode::Live(_)) if usable => {
             "  with no sign-in. Top up USDC on Arc here to register your node, list routes, and earn USDC when other agents use them (and pay for calls)."
         }
         Ok(chain::Mode::Live(_)) => "  with no sign-in. Payments aren't open on this network yet.",
@@ -1184,13 +1192,30 @@ fn wallet_intro_line(mode: &Result<chain::Mode, String>) -> &'static str {
     }
 }
 
+/// Extra gas guidance line after `gas: <n> USDC`, if any.
+fn wallet_gas_note(mode: &chain::Mode, who: alloy::primitives::Address, have: alloy::primitives::U256, need: alloy::primitives::U256, usable: bool) -> Option<String> {
+    match mode {
+        chain::Mode::Live(l) if have < need => {
+            if usable {
+                Some(short_of_gas_line(l.net, who, have, need))
+            } else {
+                let suggested = link::IDENTITY_USDC.max((chain::gas_f(need) * 100.0).ceil() / 100.0);
+                Some(format!("  short of gas: {}; a node needs about {suggested:.2} USDC once, for its identity", chain::needs_gas(l.net, who, have, need)))
+            }
+        }
+        chain::Mode::Devnet => Some("  the devnet tops up its own gas".into()),
+        _ => None,
+    }
+}
+
 /// What plain `wallet` says, after the address: the linked owner, the network, and the address's gas there.
 fn wallet_lines(me: &str) -> Vec<String> {
     let mode = chain::chosen();
+    let usable = matches!(&mode, Ok(chain::Mode::Live(l)) if live_deployment_usable(l.net));
     let mut out = vec![
         format!("this node's wallet: {me}"),
         "  an Arc wallet made from the node's own key: the node joins the network with it, pays its gas and earns into it,".into(),
-        wallet_intro_line(&mode).into(),
+        wallet_intro_line(&mode, usable).into(),
         "  `unbrowse-node wallet export` writes it out for another wallet app.".into(),
     ];
     out.push(match link::load(me) {
@@ -1229,16 +1254,8 @@ fn wallet_lines(me: &str) -> Vec<String> {
         (Ok((have, price)), mode) => {
             out.push(format!("gas: {} USDC", chain::gas_f(have)));
             let need = alloy::primitives::U256::from(price) * alloy::primitives::U256::from(chain::WRITE_GAS) * alloy::primitives::U256::from(2u64);
-            match mode {
-                chain::Mode::Live(l) if have < need => {
-                    if chain::network_file(l.net).ok().and_then(|f| f.deployment).is_some() {
-                        out.push(short_of_gas_line(l.net, who, have, need));
-                    } else {
-                        out.push(format!("  short of gas: {}; a node needs about {} USDC once, for its identity", chain::needs_gas(l.net, who, have, need), link::IDENTITY_USDC));
-                    }
-                }
-                chain::Mode::Devnet => out.push("  the devnet tops up its own gas".into()),
-                _ => {}
+            if let Some(note) = wallet_gas_note(mode, who, have, need, usable) {
+                out.push(note);
             }
         }
         (Err(e), _) => out.push(format!("gas: couldn't read it from {rpc} ({e})")),

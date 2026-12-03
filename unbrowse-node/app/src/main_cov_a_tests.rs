@@ -571,16 +571,28 @@ fn the_wallet_command_says_the_address_of_the_key_the_node_has() {
     assert_eq!(wallet_show(false, false), 0);
     let lines = wallet_lines(&id.address);
     assert!(lines[0].ends_with(&id.address) && lines[1].contains("Arc wallet"), "{lines:?}");
-    let live_line = wallet_intro_line(&Ok(chain::Mode::Live(chain::Live {
+    let live = chain::Mode::Live(chain::Live {
         net: &arc::ARC_MAINNET,
         rpc: arc::ARC_MAINNET.rpc.parse().unwrap(),
-    })));
+    });
+    assert!(live_deployment_usable(&arc::ARC_MAINNET));
+    let live_line = wallet_intro_line(&Ok(live.clone()), true);
     assert!(live_line.contains("Top up USDC on Arc here") && live_line.contains("list routes") && live_line.contains("earn USDC"), "{live_line}");
-    assert!(wallet_intro_line(&Ok(chain::Mode::Devnet)).contains("Local devnet test wallet"));
+    assert!(wallet_intro_line(&Ok(live.clone()), false).contains("Payments aren't open"));
+    assert!(wallet_intro_line(&Ok(chain::Mode::Devnet), false).contains("Local devnet test wallet"));
+    assert!(wallet_intro_line(&Err("offline".into()), false).contains("once connected"));
     assert!(lines.iter().any(|l| l.starts_with("linked wallet: none")), "{lines:?}");
     let who: alloy::primitives::Address = id.address.parse().unwrap();
-    let short = short_of_gas_line(&arc::ARC_MAINNET, who, alloy::primitives::U256::ZERO, alloy::primitives::U256::from(1u64));
-    assert!(short.contains("list routes") && short.contains("earn USDC"), "{short}");
+    let small_need = alloy::primitives::U256::from(1u64);
+    let short = short_of_gas_line(&arc::ARC_MAINNET, who, alloy::primitives::U256::ZERO, small_need);
+    assert!(short.contains("0.05 USDC") && short.contains("list routes") && short.contains("earn USDC"), "{short}");
+    let high_need = alloy::primitives::U256::from(100_000_000_000_000_000u128); // 0.10 USDC
+    let high_short = short_of_gas_line(&arc::ARC_MAINNET, who, alloy::primitives::U256::ZERO, high_need);
+    assert!(high_short.contains("0.10 USDC"), "must raise suggested top-up when live gas exceeds IDENTITY_USDC: {high_short}");
+    assert!(wallet_gas_note(&live, who, alloy::primitives::U256::ZERO, small_need, true).unwrap().contains("list routes"));
+    assert!(wallet_gas_note(&live, who, alloy::primitives::U256::ZERO, high_need, false).unwrap().contains("0.10 USDC"));
+    assert!(wallet_gas_note(&live, who, high_need, small_need, true).is_none());
+    assert!(wallet_gas_note(&chain::Mode::Devnet, who, alloy::primitives::U256::ZERO, small_need, false).unwrap().contains("devnet tops up"));
 }
 
 /// `money` tells the owner that topping up USDC lets the node list routes and earn USDC (both before and after the
