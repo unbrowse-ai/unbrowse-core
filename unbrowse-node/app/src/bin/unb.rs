@@ -429,11 +429,16 @@ const CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The client unb asks the node with for what isn't signed (the node's proof of itself, its health), waiting `wait` for
 /// an answer. Like the signed client (`signed_client::plain`), it follows no redirect: a request to the node goes only
 /// to the address it was made for.
+const CLIENT_POOL_MAX_IDLE: usize = 2;
+const CLIENT_POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn client(wait: std::time::Duration) -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_WAIT)
         .timeout(wait)
+        .pool_max_idle_per_host(CLIENT_POOL_MAX_IDLE)
+        .pool_idle_timeout(Some(CLIENT_POOL_IDLE_TIMEOUT))
         .build()
         .expect("a client with only timeouts set builds")
 }
