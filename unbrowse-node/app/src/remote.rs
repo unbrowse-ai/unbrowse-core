@@ -526,7 +526,7 @@ async fn mcp_ask(node: Arc<Node>, arrival: String, public: bool, asked: Vec<(Str
 /// the gateway may ask them: long enough to add the URL to an app and connect it.
 pub const SIGN_IN_OPEN: Duration = Duration::from_secs(600);
 /// What a sign-in hears when the owner isn't expecting one.
-pub(crate) const NOT_EXPECTING_SIGN_IN: &str = "this node can't show its owner a dialog to ask about this sign-in: on its computer, open the Unbrowse app, or run `unbrowse-node remote sign-in` there, then connect the app again within 10 minutes";
+pub(crate) const NOT_EXPECTING_SIGN_IN: &str = "this node can't show its owner a dialog to ask about this sign-in: on its computer, open the Unbrowse app and press \"Adding it now? Let a sign-in ask\" on Agents, then connect the app again within 10 minutes";
 /// The most sign-ins that ask the owner each time the owner opens sign-ins.
 const SIGN_INS_PER_OPENING: usize = 5;
 /// Sign-ins nobody opened that may ask the owner in one hour (graph `gateway.sign-in-asks`).
@@ -622,7 +622,7 @@ fn sign_in_may_ask(open_until: u64, now: u64, screen: Result<(), String>) -> Res
         }
         let mut u = UNOPENED.lock().unwrap_or_else(|p| p.into_inner());
         if now < u.1 {
-            return Err("this node's owner said no to a sign-in in the last hour, so it isn't asking again for now: its owner lets one ask from the Unbrowse app (\"Adding it now? Let a sign-in ask\" on Agents) or with `unbrowse-node remote sign-in`".into());
+            return Err("this node's owner said no to a sign-in in the last hour, so it isn't asking again for now: its owner lets one ask from the Unbrowse app (\"Adding it now? Let a sign-in ask\" on Agents)".into());
         }
         u.0.retain(|t| now.saturating_sub(*t) < HOUR_MS);
         if u.0.len() >= UNOPENED_PER_HOUR {
@@ -1307,7 +1307,7 @@ mod tests {
         screen_in_test(false);
         let before = asks();
         let why = run(true).unwrap_err();
-        assert!(why.contains("can't show") && why.contains("remote sign-in"), "{why}");
+        assert!(why.contains("can't show") && why.contains("Let a sign-in ask"), "{why}");
         assert_eq!(asks(), before);
 
         // A screen: asked with nothing opened first, and a yes is a key for the gateway.
