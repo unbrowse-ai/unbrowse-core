@@ -1438,7 +1438,7 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     // A route delisted before takes a new version even of the same body, or a node that heard its withdrawal never
     // reads it as back (R2.16).
     let prev_listing = route.listing.clone();
-    let delist_before = DELIST_SEQ.load(std::sync::atomic::Ordering::Acquire);
+    let delist_before = delist_seq(&id);
     let again = route.listing.as_ref().is_some_and(|l| !l.live);
     let listed = match again {
         true => listing::republish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, STARTING_FEE).await?,
@@ -1452,9 +1452,9 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let entry_hex = format!("{entry:#x}");
     // Serialize entry-step read, relist write, and local listing marker update against concurrent `delist_route` (`BOOK`).
     let _book = listing::lock_book().await;
-    // If the owner delisted this route while `publish`/`republish` was finishing its launch/stake step, honour the later
+    // If the owner delisted THIS route while `publish`/`republish` was finishing its launch/stake step, honour the later
     // delist instead of flipping the local marker live again and sending `relistEntry`.
-    if DELIST_SEQ.load(std::sync::atomic::Ordering::Acquire) != delist_before {
+    if delist_seq(&id) != delist_before {
         if let Some(current) = store::load_route(&id).filter(|r| r.share == Some(false) && r.listing.as_ref().is_some_and(|l| !l.live)) {
             return Ok(current);
         }
@@ -1593,14 +1593,25 @@ fn wallet_sends(node: St<'_>, by: alloy::primitives::Address, entry: alloy::prim
     Ok(format!("{what}. {call}"))
 }
 
-static DELIST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Per-route delist generation counter so `list_route` only yields to a concurrent `delist_route` of the same route.
+static DELIST_SEQ: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> = std::sync::LazyLock::new(Default::default);
+
+fn delist_seq(route_id: &str) -> u64 {
+    DELIST_SEQ.lock().ok().and_then(|m| m.get(route_id).copied()).unwrap_or(0)
+}
+
+fn bump_delist_seq(route_id: &str) {
+    if let Ok(mut m) = DELIST_SEQ.lock() {
+        *m.entry(route_id.to_string()).or_insert(0) += 1;
+    }
+}
 
 /// Delists the route, and keeps it off the network: the node never lists it again by itself until the owner shares
 /// it again (`autolist::share_route`). An entry only the owner's wallet can delist answers an error saying what it sends:
 /// the node has done its part, and the network still shows the entry.
 async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let _book = listing::lock_book().await;
-    DELIST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
+    bump_delist_seq(&id);
     let route = store::load_route(&id).ok_or("no such route")?;
     // A body a claim or `Listings.show` has credited to this wallet is delisted on the chain. Check the current marker
     // and every earlier entry listed under this route ID so a superseded body can never remain live or pending on chain,
