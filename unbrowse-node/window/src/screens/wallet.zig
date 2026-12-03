@@ -104,7 +104,11 @@ pub fn view(a: *App, c: *ui.Context) void {
     if (a.money_arrived > 0 and a.now - a.money_arrived_at < 60) look.status(c, .ok, c.print("Your balance rose by ${s}.", .{fmt.usdcd(fa, a.money_arrived, 2)}));
     if (num(m.needed_to_start) > 0) {
         look.label(c, c.print("Add {s} to start.", .{dollars(c, m.needed_to_start)}));
-        look.small(c, "Top up USDC to cover your node's one-time registration so it can list routes and earn USDC when other agents use them, plus what your agents pay from.");
+        if (is_test_payments) {
+            look.small(c, "Use Add test funds above to fund your local devnet node.");
+        } else {
+            look.small(c, "Top up USDC to list routes and earn USDC when other agents use them, plus cover your node's registration and what your agents pay from.");
+        }
     }
     if (a.advanced()) {
         if (look.ghost(c, "Already have USDC?", .{})) a.money_own = !a.money_own;
