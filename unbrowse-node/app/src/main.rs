@@ -1230,7 +1230,13 @@ fn wallet_lines(me: &str) -> Vec<String> {
             out.push(format!("gas: {} USDC", chain::gas_f(have)));
             let need = alloy::primitives::U256::from(price) * alloy::primitives::U256::from(chain::WRITE_GAS) * alloy::primitives::U256::from(2u64);
             match mode {
-                chain::Mode::Live(l) if have < need => out.push(short_of_gas_line(l.net, who, have, need)),
+                chain::Mode::Live(l) if have < need => {
+                    if chain::network_file(l.net).ok().and_then(|f| f.deployment).is_some() {
+                        out.push(short_of_gas_line(l.net, who, have, need));
+                    } else {
+                        out.push(format!("  short of gas: {}; a node needs about {} USDC once, for its identity", chain::needs_gas(l.net, who, have, need), link::IDENTITY_USDC));
+                    }
+                }
                 chain::Mode::Devnet => out.push("  the devnet tops up its own gas".into()),
                 _ => {}
             }
@@ -2136,7 +2142,7 @@ fn money_lines(v: &serde_json::Value) -> Vec<String> {
                 if is_test {
                     out.push("  Test mode: add test funds to try listing routes and paying for calls on your local devnet.".into());
                 } else {
-                    out.push("  Top up USDC to register your node, list routes, and earn USDC when other agents use them, plus pay for calls.".into());
+                    out.push("  Top up USDC to list routes and earn USDC when other agents use them, plus cover registration and calls.".into());
                 }
             }
         }
