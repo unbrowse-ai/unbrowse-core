@@ -3170,6 +3170,176 @@ async fn usdc_only_list_launch_and_feedback_stake_on_a_local_chain() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// Crash-recovery and edge-path devnet test for `decide.list-launch-and-use-to-own`:
+/// 1. Resuming a landed feedback swap (`resume_unb`) finishes buying & staking in both `stake_feedback_buys`
+///    (background pass) and `feedback_stake` (interactive path), and clears cleanly when 0 UNB remains.
+/// 2. Settling landed `swap-feedback-*` and `coin feedback-buy *` inflight receipts recovers exact bought units
+///    before calling `inflight::done` while `inflight::pass` leaves tracked auto-coin writes alone.
+/// 3. Direct owner feedback stakes (`agent_cap = None`), exhausted daily caps, pending-buy staking in `feedback_stake`,
+///    corrupt/pending `Listings.show` records, and end-to-end `do_judge_and_stake` all work cleanly on chain.
+/// `cargo test -p unbrowse-node-app feedback_stake_resume_and_settle_recovery -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn feedback_stake_resume_and_settle_recovery_on_a_local_chain() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, _payer) = payer_on_a_devnet("fb-recovery", 0.01, 1).await;
+    let d = chain.deployed().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let dp = as_signer(deployer().unwrap()).await.unwrap();
+
+    // Launch a live route coin via USDC-only listing so all recovery paths below target a real on-chain coin.
+    let lister = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&lister).unwrap();
+    let l_addr = owner_address(&lister).unwrap();
+    USDC::new(d.usdc, &dp).faucet(l_addr, d.usdc_units(500.0)).send().await.unwrap().get_receipt().await.unwrap();
+    list_entry(&chain, &lister, "route-rec", "shop.example", "Search items").await.unwrap();
+    let entry = test_entry("route-rec");
+    let launched = coins::launch_listed(&chain, &lister).await.expect("launched");
+    assert_eq!(launched.len(), 2);
+    let coin = RouteCoins::new(d.coins.route_coins, &p).coinOf(entry).call().await.unwrap();
+    assert_ne!(coin, Address::ZERO);
+
+    // 0. Corrupt pending show clears cleanly; zero-amount swap returns Ok(false); show_listings surfaces pending error.
+    let bad_entry = FixedBytes::repeat_byte(0x91);
+    note_corrupt_pending_show_for_test(bad_entry);
+    assert!(settle_pending_show(&chain, bad_entry).await.is_ok(), "corrupt pending show clears cleanly");
+    assert!(!coins::swap_zero_for_test(&chain, &lister).await.unwrap(), "zero USDC swap is a no-op");
+    let shown_proven = crate::listing::load_book(&chain).latest("route-rec").and_then(|k| crate::listing::load_book(&chain).proven(k)).unwrap();
+    note_pending_show_for_test(entry, l_addr, 99, FixedBytes::repeat_byte(0x92));
+    assert!(show_listings(&chain, &lister, &[shown_proven]).await.is_err(), "pending show error surfaces from show_listings");
+    release_pending_show_by_key(&format!("listing-show {entry:#x}")).unwrap();
+
+    // 1. Background `stake_feedback_buys` resumes from `resume_unb` -> buys & stakes automatically.
+    let c4 = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&c4).unwrap();
+    let c4_addr = owner_address(&c4).unwrap();
+    USDC::new(d.usdc, &dp).faucet(c4_addr, d.usdc_units(10.0)).send().await.unwrap().get_receipt().await.unwrap();
+    UNB::new(d.unb, &dp).faucet(c4_addr, unb_units(50.0)).send().await.unwrap().get_receipt().await.unwrap();
+    coins::clear_feedback_staked();
+    coins::note_feedback_swap_for_test(d.coins.coin_stakes, coin, c4_addr, entry, 3600, unb_units(10.0), true);
+    let resumed_bg = coins::launch_listed(&chain, &c4).await.expect("background resume_unb buy+stake");
+    assert_eq!(resumed_bg.len(), 1, "background pass resumed swap -> bought & staked: {resumed_bg:?}");
+    let c4_lots = CoinStakes::new(d.coins.coin_stakes, &p).lotsOf(coin, c4_addr).call().await.unwrap();
+    assert!(c4_lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()));
+
+    // 2. Interactive `feedback_stake` resumes from `resume_unb` -> buys & stakes directly.
+    let c5 = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&c5).unwrap();
+    let c5_addr = owner_address(&c5).unwrap();
+    USDC::new(d.usdc, &dp).faucet(c5_addr, d.usdc_units(10.0)).send().await.unwrap().get_receipt().await.unwrap();
+    UNB::new(d.unb, &dp).faucet(c5_addr, unb_units(50.0)).send().await.unwrap().get_receipt().await.unwrap();
+    coins::clear_feedback_staked();
+    coins::note_feedback_swap_for_test(d.coins.coin_stakes, coin, c5_addr, entry, 3600, unb_units(10.0), true);
+    let resumed_fg = coins::feedback_stake(&chain, &c5, entry, None).await.expect("interactive resume_unb").expect("staked");
+    assert!(!resumed_fg.tx.is_empty());
+
+    // 3. `resume_unb` with 0 UNB held clears cleanly in both background and interactive paths.
+    let c6 = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&c6).unwrap();
+    let c6_addr = owner_address(&c6).unwrap();
+    coins::clear_feedback_staked();
+    coins::note_feedback_swap_for_test(d.coins.coin_stakes, coin, c6_addr, entry, 3600, unb_units(10.0), true);
+    assert!(coins::launch_listed(&chain, &c6).await.unwrap().is_empty());
+    coins::clear_feedback_staked();
+    coins::note_feedback_swap_for_test(d.coins.coin_stakes, coin, c6_addr, entry, 3600, unb_units(10.0), true);
+    assert!(coins::feedback_stake(&chain, &c6, entry, None).await.unwrap().is_none());
+
+    // 4. `feedback_stake` stakes already-bought `pending_feedback_buy` units directly without buying again.
+    let c7 = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&c7).unwrap();
+    let c7_addr = owner_address(&c7).unwrap();
+    USDC::new(d.usdc, &dp).faucet(c7_addr, d.usdc_units(10.0)).send().await.unwrap().get_receipt().await.unwrap();
+    UNB::new(d.unb, &dp).faucet(c7_addr, unb_units(50.0)).send().await.unwrap().get_receipt().await.unwrap();
+    let buy_done = coins::buy(&chain, &c7, entry, 10.0).await.expect("pre-bought coins");
+    let c7_held = coins::RouteCoin::new(coin, &p).balanceOf(c7_addr).call().await.unwrap();
+    coins::clear_feedback_staked();
+    coins::note_feedback_bought_for_test(d.coins.coin_stakes, coin, c7_addr, entry, 3600, c7_held);
+    let staked_pending = coins::feedback_stake(&chain, &c7, entry, None).await.expect("staked pending buy").expect("staked");
+    assert!(!staked_pending.tx.is_empty());
+
+    // 5. Landed `swap-feedback-*` and `coin feedback-buy *` inflight records: `inflight::pass` leaves them alone,
+    //    then `stake_feedback_buys` settles both receipts, extracts exact bought units, and stakes them.
+    let c8 = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&c8).unwrap();
+    let c8_addr = owner_address(&c8).unwrap();
+    USDC::new(d.usdc, &dp).faucet(c8_addr, d.usdc_units(10.0)).send().await.unwrap().get_receipt().await.unwrap();
+    UNB::new(d.unb, &dp).faucet(c8_addr, unb_units(50.0)).send().await.unwrap().get_receipt().await.unwrap();
+    let buy8 = coins::buy(&chain, &c8, entry, 10.0).await.expect("c8 pre-bought coins");
+    let buy8_tx: FixedBytes<32> = buy8.tx.parse().unwrap();
+    let swap_tx: FixedBytes<32> = buy_done.tx.parse().unwrap();
+    let swap_key = format!("swap-feedback-{entry:#x}");
+    let fb_buy_key = format!("coin feedback-buy {coin:#x}");
+    coins::clear_feedback_staked();
+    coins::note_feedback_swap_for_test(d.coins.coin_stakes, coin, c8_addr, entry, 3600, unb_units(10.0), false);
+    store::write_json(
+        &dir().join("sending.json"),
+        &unbrowse_files::SENDING,
+        &[
+            crate::inflight::Sending { key: swap_key.clone(), what: "swap".into(), signer: c8_addr, nonce: 0, tx: swap_tx, raw: Default::default(), at: store::now(), amount: 1.0, book: None, others: Vec::new(), told: false, watch: None },
+            crate::inflight::Sending { key: fb_buy_key.clone(), what: "buy".into(), signer: c8_addr, nonce: 1, tx: buy8_tx, raw: Default::default(), at: store::now(), amount: 1.0, book: None, others: Vec::new(), told: false, watch: None },
+        ],
+    )
+    .unwrap();
+    crate::inflight::pass(&p).await;
+    assert_eq!(crate::inflight::all().unwrap().len(), 2, "inflight::pass skips tracked auto-coin writes");
+    let settled_bg = coins::launch_listed(&chain, &c8).await.expect("settled inflight swap+buy and staked");
+    assert_eq!(settled_bg.len(), 1, "settled landed buy receipt and staked: {settled_bg:?}");
+    assert!(crate::inflight::all().unwrap().is_empty(), "inflight records cleared after receipt reconciliation");
+
+    // 6. Owner feedback stake with `agent_cap = None` on USDC-only wallet swaps, buys, and stakes cleanly.
+    let c9 = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&c9).unwrap();
+    let c9_addr = owner_address(&c9).unwrap();
+    USDC::new(d.usdc, &dp).faucet(c9_addr, d.usdc_units(500.0)).send().await.unwrap().get_receipt().await.unwrap();
+    coins::clear_feedback_staked();
+    let owner_fb = coins::feedback_stake(&chain, &c9, entry, None).await.expect("owner USDC-only feedback stake").expect("staked");
+    assert!(!owner_fb.tx.is_empty());
+
+    // 7. Exhausted daily cap (`remaining <= 0.0`) returns Ok(None) cleanly, and `do_judge_and_stake` stakes end-to-end
+    //    for an authorized local agent that read the network route.
+    let c10 = unbrowse_core::MemoryStore::default();
+    let c10_id = unbrowse_core::load_or_create(&c10).unwrap();
+    let c10_addr = owner_address(&c10).unwrap();
+    USDC::new(d.usdc, &dp).faucet(c10_addr, d.usdc_units(500.0)).send().await.unwrap().get_receipt().await.unwrap();
+    authorize(&chain, &c10, 1, 50.0, 0).await.unwrap();
+    let epoch = current_epoch(&chain).await.unwrap();
+    let other_coin = Address::repeat_byte(0xde);
+    coins::clear_feedback_staked();
+    coins::note_feedback_agent_spend_for_test(d.coins.coin_stakes, other_coin, c10_addr, FixedBytes::repeat_byte(0xdf), 3600, 1, epoch, 50.0);
+    assert!(coins::feedback_stake(&chain, &c10, entry, Some((1, 50.0))).await.unwrap().is_none(), "exhausted daily cap skips stake");
+    // Now run `do_judge_and_stake` with a fresh authorized agent (index 2, cap $50): first verdict right stakes, second is Ok(None).
+    authorize(&chain, &c10, 2, 50.0, 0).await.unwrap();
+    let (mut agent2, _) = crate::agents::create(&c10, "judge-agent", 50.0, 30, 7788).unwrap();
+    agent2.index = 2;
+    let route: store::Route = serde_json::from_value(serde_json::json!({
+        "id": "net-rec", "site": "shop.example", "what": "search items", "method": "GET", "path": "/api/items", "root": "https://shop.example/?q=lamps",
+        "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+        "fetched": { "entry_id": format!("{entry:#x}"), "route_id": "net-rec", "agent_id": "1", "content_id": "cid-rec", "listed_as": "search items", "fetched_at": 1 },
+        "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items?q={q}", "needs_browser": false,
+            "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
+    }))
+    .unwrap();
+    store::save_route(&route).unwrap();
+    crate::api::note_agent_call_for_test(agent2.index, &route, true);
+    let node = std::sync::Arc::new(crate::Node {
+        keys: Box::new(c10),
+        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: c10_id.address.to_checksum(), created: true }))),
+        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+        walks: crate::learn::Walks::default(),
+        chain,
+        chain_error: std::sync::Mutex::new(None),
+        events: crate::api::Events::default(),
+        net: std::sync::OnceLock::new(),
+        share: crate::share::Share::default(),
+    });
+    let first_judge = crate::api::judge_and_stake_for_test(&node, &agent2, &serde_json::json!({ "route_id": "net-rec", "verdict": "right" })).await.unwrap();
+    assert!(first_judge["next"].as_str().unwrap().contains("staked 1%"), "first verdict right feedback-staked: {first_judge}");
+    let second_judge = crate::api::judge_and_stake_for_test(&node, &agent2, &serde_json::json!({ "route_id": "net-rec", "verdict": "right" })).await.unwrap();
+    assert!(second_judge["next"].as_str().unwrap().starts_with("Kept:"), "repeat verdict right skips second stake: {second_judge}");
+    drop(node);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A route coin end to end on a devnet: its contributor launches it, a paid fetch buys and stakes it for the payer by
 /// itself, the payer and the serving contributor are checked, the entry ranks by the payer's stake (counted by its exit
 /// delay), the payer's own failed call takes its stake out of the rank and a passed one puts it back, a stake whose

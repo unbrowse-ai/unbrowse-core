@@ -490,6 +490,22 @@ pub(crate) fn note_pending_show_for_test(entry: FixedBytes<32>, signer: Address,
 }
 
 #[cfg(test)]
+pub(crate) fn note_corrupt_pending_show_for_test(entry: FixedBytes<32>) {
+    let _g = PENDING_SHOW_LOCK.lock().unwrap();
+    let mut kept = load_pending_shows().unwrap();
+    kept.push(PendingShow {
+        entry: format!("{entry:#x}"),
+        signer: "not-an-address".into(),
+        nonce: 0,
+        tx: "not-a-tx".into(),
+        raw: String::new(),
+        others: Vec::new(),
+        at: store::now(),
+    });
+    save_pending_shows(&kept).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

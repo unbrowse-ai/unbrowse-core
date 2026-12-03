@@ -2406,6 +2406,17 @@ mod tests {
         crate::owner_dialog::answer_in_test(Some(true));
         assert!(rt.block_on(owner(&node, "chain_kept_release", json!({ "key": "deposit" }))).is_ok());
         assert!(crate::inflight::all().unwrap().is_empty(), "let go on the owner's yes");
+
+        // A pending `Listings.show` record also asks the owner's dialog and releases via `chain_kept_release`.
+        let show_entry = alloy::primitives::FixedBytes::repeat_byte(0x55);
+        crate::chain::note_pending_show_for_test(show_entry, alloy::primitives::Address::repeat_byte(0x11), 9, alloy::primitives::FixedBytes::repeat_byte(0x66));
+        let show_key = format!("listing-show {show_entry:#x}");
+        crate::owner_dialog::answer_in_test(Some(false));
+        assert!(rt.block_on(owner(&node, "chain_kept_release", json!({ "key": show_key }))).is_err());
+        assert!(crate::owner_dialog::asked_in_test().iter().any(|q| q.contains("pending listing show") && q.contains("nonce 9")));
+        crate::owner_dialog::answer_in_test(Some(true));
+        assert!(rt.block_on(owner(&node, "chain_kept_release", json!({ "key": show_key }))).is_ok());
+        assert!(crate::chain::pending_show_by_key(&show_key).is_none(), "pending listing show released on owner's yes");
     }
 
     /// Confirming one of the owner's bounties spends its UNB on a coin: it waits on the owner's yes, whoever sends it
