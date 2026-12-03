@@ -2830,11 +2830,11 @@ test "after the node answers, each row says what happened in plain words" {
     // back.
     try t.clickText("Next");
     t.settle(1);
-    try std.testing.expect(t.hasText("Use ChatGPT or Claude on the web?"));
+    try std.testing.expect(t.hasText("Use ChatGPT, Claude or Gemini on the web?"));
     try std.testing.expect(!t.hasText("Connect your AI apps"));
     try t.clickText("Not now");
     t.settle(1);
-    try std.testing.expect(!t.hasText("Use ChatGPT or Claude on the web?"));
+    try std.testing.expect(!t.hasText("Use ChatGPT, Claude or Gemini on the web?"));
     // Setting up closes on You're set, with the first thing to try, and Open Unbrowse goes to the window.
     try std.testing.expect(t.hasText("You're set"));
     try t.clickText("Open Unbrowse");
@@ -2905,10 +2905,10 @@ test "with no agent found the connect screen says so in a line and goes on to Ch
     try std.testing.expect(!t.hasText("Connect"));
     try t.clickText("Next");
     t.settle(1);
-    try std.testing.expect(t.hasText("Use ChatGPT or Claude on the web?"));
+    try std.testing.expect(t.hasText("Use ChatGPT, Claude or Gemini on the web?"));
     try t.clickText("Not now");
     t.settle(1);
-    try std.testing.expect(!t.hasText("Connect your AI apps") and !t.hasText("Use ChatGPT or Claude on the web?"));
+    try std.testing.expect(!t.hasText("Connect your AI apps") and !t.hasText("Use ChatGPT, Claude or Gemini on the web?"));
     try std.testing.expect(t.hasText("You're set"));
     try t.clickText("Open Unbrowse");
     t.settle(1);
@@ -2938,7 +2938,7 @@ test "an agent set up per project is named with how, never ticked or sent" {
 const remote_off = "{\"on\":false,\"public\":false,\"gateway\":\"https://unbrowse.ai\",\"url\":\"https://unbrowse.ai/p/12D3KooWExampleNodePeer/mcp\",\"peer\":\"12D3KooWExampleNodePeer\",\"keys\":[]}";
 const remote_on = "{\"on\":true,\"public\":false,\"gateway\":\"https://unbrowse.ai\",\"url\":\"https://unbrowse.ai/p/12D3KooWExampleNodePeer/mcp\",\"peer\":\"12D3KooWExampleNodePeer\",\"keys\":[]}";
 
-test "the first run's web step turns the address on, then gives it with Claude's and ChatGPT's steps" {
+test "the first run's web step turns the address on, then gives it with Claude's, ChatGPT's and Gemini's steps" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -2953,8 +2953,8 @@ test "the first run's web step turns the address on, then gives it with Claude's
     // Skipping the agents on this Mac goes on to the web, not out.
     try t.clickText("Skip");
     t.settle(1);
-    try std.testing.expect(t.hasText("Use ChatGPT or Claude on the web?"));
-    try std.testing.expect(t.containsText("If you chat with ChatGPT or Claude in a browser or on your phone"));
+    try std.testing.expect(t.hasText("Use ChatGPT, Claude or Gemini on the web?"));
+    try std.testing.expect(t.containsText("If you chat with ChatGPT, Claude or Gemini in a browser or on your phone"));
     // Off: one button, and the address isn't shown until it is on.
     try std.testing.expect(!t.containsText("12D3KooWExampleNodePeer"));
     snap(&t, "test-connect-web-off");
@@ -2975,6 +2975,13 @@ test "the first run's web step turns the address on, then gives it with Claude's
     try std.testing.expect(t.containsText("Business, Enterprise and Edu"));
     try std.testing.expect(!t.hasText("Click +, then Add custom connector."));
     snap(&t, "test-connect-web-chatgpt");
+    try t.clickText("Gemini");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Click Create custom app."));
+    try std.testing.expect(t.hasText("Gemini opens a sign-in: allow it when Unbrowse asks on this Mac."));
+    try std.testing.expect(t.containsText("Google AI Pro or Ultra"));
+    try std.testing.expect(!t.hasText("Click +, then Add custom MCP server."));
+    snap(&t, "test-connect-web-gemini");
     // The node can be linked to the owner's Unbrowse account instead, so ChatGPT and Claude signed in to Unbrowse reach
     // it with no address to paste; it lets a sign-in ask too, for an owner who comes back to it later.
     try t.clickText("Link to my Unbrowse account");
@@ -2988,7 +2995,7 @@ test "the first run's web step turns the address on, then gives it with Claude's
     t.settle(1);
     // Open Unbrowse lands on the home screen, Agents, which holds the same panel.
     try std.testing.expectEqual(@import("app.zig").Screen.access, a.screen);
-    try std.testing.expect(t.hasText("ChatGPT and Claude on the web"));
+    try std.testing.expect(t.hasText("ChatGPT, Claude and Gemini on the web"));
     try std.testing.expect(t.hasText("Address on"));
 }
 
@@ -3008,13 +3015,13 @@ test "the window opens on Agents: the agents on this Mac, ChatGPT and Claude on 
     try std.testing.expect(t.hasText("Agents"));
     try std.testing.expect(t.hasText("On this Mac"));
     try std.testing.expect(t.hasText("1 agent found"));
-    try std.testing.expect(t.hasText("ChatGPT and Claude on the web"));
+    try std.testing.expect(t.hasText("ChatGPT, Claude and Gemini on the web"));
     try std.testing.expect(t.hasText("Address off"));
     try std.testing.expect(t.hasText("Turn on the address"));
     try std.testing.expect(t.hasText("Any other agent"));
     // The panels come in that order, top to bottom.
     const mac = t.findText("On this Mac").?.y;
-    const web = t.findText("ChatGPT and Claude on the web").?.y;
+    const web = t.findText("ChatGPT, Claude and Gemini on the web").?.y;
     const other = t.findText("Any other agent").?.y;
     try std.testing.expect(mac < web and web < other);
     snap(&t, "test-home-agents");
