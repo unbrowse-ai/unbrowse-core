@@ -7,9 +7,9 @@
 //!   earlier stake and buys and stakes for the payer in the same claim (`coin.fetch-pays`, `-buys`, `-stakes`). The
 //!   node sends nothing for it; it shows what its owner's wallets hold (`holdings`). A buy that couldn't run is parked
 //!   for (coin, payer): the claim pass completes the owner's own (`complete_own_buys`), never anyone else's unless
-//!   the owner turned `coin_complete_others` on, and samples a coin's price for the fetch's drift bound when one is due
-//!   (`poke_due`), as it does for UNB's pool. A route share Settlement held because its call failed is sent on for the
-//!   owner's own payers (`LeanSettlement.sendHeld`).
+//!   the owner turned `coin_complete_others` on, and samples a coin's price for the fetch's drift bound only when a
+//!   parked buy of its own is held back by that coin's price record (`sample_coin_if_held`). A route share Settlement
+//!   held because its call failed is sent on for the owner's own payers (`LeanSettlement.sendHeld`).
 //! - **The listing's first buy is on by default** (`decide.dev-buy-default-on`). Once an entry of the wallet's is first
 //!   credited on chain (its first claim, R2.18: the contract launches no uncredited entry), the node launches its coin
 //!   with `coin_dev_buy_bps` of the UNB the wallet holds then, 1% by default, and stakes what that buys for the owner
@@ -711,6 +711,8 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
     }
     let mut seen = BTreeSet::new();
     let mut sent = Vec::new();
+    let mut held_own: Vec<(Address, Address)> = Vec::new();
+    let mut buy_err: Option<String> = None;
     for l in logs(&p, filter, d.block, None).await? {
         let Ok(ev) = CoinFetch::BuyParked::decode_log(&l.inner) else { continue };
         if !completes_for(ev.payer, &own, others) || !seen.insert((ev.coin, ev.payer)) {
@@ -720,14 +722,33 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
             continue;
         }
         let call = f.completeBuy(ev.coin, ev.payer);
-        // Still can't buy (a pushed price, a coin younger than the fetch's window): it waits for the next pass.
+        // Still can't buy (a pushed price, a coin younger than the fetch's window): remember this node's own held buys
+        // and only sample them after every ready buy in this pass has had its chance at the daily gas budget.
         if call.call().await.is_err() {
+            if own.contains(&ev.payer) {
+                held_own.push((ev.coin, ev.payer));
+            }
             continue;
         }
         let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
-        let tx = send!(call, "completing a parked coin buy");
-        log("Completed a parked coin buy", "coin", None, &tx, Some(format!("the coins a fetch paid for, now staked for {:#x}", ev.payer)));
-        sent.push(tx);
+        match (async { Ok::<_, String>(send!(call, "completing a parked coin buy")) }).await {
+            Ok(tx) => {
+                log("Completed a parked coin buy", "coin", None, &tx, Some(format!("the coins a fetch paid for, now staked for {:#x}", ev.payer)));
+                sent.push(tx);
+            }
+            Err(e) => {
+                buy_err.get_or_insert(e);
+            }
+        }
+    }
+    let mut sample_err: Option<String> = None;
+    for (coin, payer) in held_own {
+        if let Err(e) = sample_coin_if_held(chain, keys, coin, payer).await {
+            sample_err.get_or_insert(e);
+        }
+    }
+    if let Some(e) = buy_err.or(sample_err) {
+        return Err(e);
     }
     Ok(sent)
 }
@@ -770,41 +791,129 @@ pub async fn send_own_held(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
     Ok(sent)
 }
 
-/// How long after its last sample a coin's price is sampled again for the fetch's drift bound (`CoinFetch.poke`): an
-/// eighth of the fetch's window, as UNB's pool is.
-pub const POKE_EVERY: u64 = FETCH_WINDOW / 8;
-
-/// Whether a coin whose price record last moved at `last` is due a sample at `now`.
-pub fn poke_due_at(last: u64, now: u64) -> bool {
-    now.saturating_sub(last) >= POKE_EVERY
+/// What decides whether the node samples a route coin's price on `CoinFetch.poke` (`samples_coin`): a write of this
+/// node's (`completeBuy`) was refused, the coin's own price record (`steadyPrice`) is why, the coin traded inside the
+/// fetch's window (after a quiet window `CoinFetch.referenceOf` already reads the spot price as its mean, so a sample
+/// moves nothing), and this node hasn't already sampled that coin inside the current window (`_poke` moves its anchor
+/// at most once a window and silently no-ops inside it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoinSampling {
+    pub writing: bool,
+    pub refused: bool,
+    pub steady_price: bool,
+    pub last_trade_at: u64,
+    pub last_poked_at: Option<u64>,
+    pub now: u64,
+    pub window: u64,
 }
 
-/// Samples the price of the coins the owner's wallets hold or stake, once a sample is due (`CoinFetch.poke`), as the
-/// claim pass samples UNB's pool: the fetch's buy is held to
-/// that record (`MAX_DRIFT_BPS` over `WINDOW`), so a node keeps the samples coming for the coins it buys.
-pub async fn poke_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec<String>, String> {
-    let d = chain.deployed()?;
-    let Ok(c) = coins_of(&d) else { return Ok(Vec::new()) };
-    let p = as_signer(owner_signer(keys)?).await?;
-    let me = p.default_signer_address();
-    let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
-    let rc = RouteCoins::new(c.route_coins, &p);
-    let mut sent = Vec::new();
-    for coin in coins_held(chain, me).await? {
-        let last = rc.lastTradeAt(coin).call().await.map_err(|e| e.to_string())?;
-        if !poke_due_at(last, now) {
-            continue;
-        }
-        let f = CoinFetch::new(c.coin_fetch, &p);
-        let call = f.poke(coin);
-        if call.call().await.is_err() {
-            continue;
-        }
-        let tx = send!(call, "sampling a route coin's price");
-        log("Sampled a route coin's price", "coin", None, &tx, Some(format!("{coin:#x}, so the fetch's next buy of it can read it")));
-        sent.push(tx);
+/// Whether the node sends `CoinFetch.poke` for a route coin.
+pub fn samples_coin(s: CoinSampling) -> bool {
+    s.writing
+        && s.refused
+        && !s.steady_price
+        && s.now >= s.last_trade_at
+        && s.now - s.last_trade_at < s.window
+        && s.last_poked_at.is_none_or(|p| s.now >= p && s.now - p >= s.window)
+}
+
+static LAST_COIN_POKE: LazyLock<std::sync::Mutex<HashMap<(Address, Address), u64>>> = LazyLock::new(Default::default);
+static COIN_POKE_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+fn last_coin_poke_path() -> std::path::PathBuf {
+    dir().join("coin-last-pokes.txt")
+}
+
+fn read_last_coin_poke(key: (Address, Address)) -> Option<u64> {
+    let from_mem = LAST_COIN_POKE.lock().ok().and_then(|m| m.get(&key).copied());
+    let needle = format!("{:#x}:{:#x}=", key.0, key.1);
+    let from_disk = std::fs::read_to_string(last_coin_poke_path()).ok().and_then(|s| {
+        s.lines()
+            .filter_map(|l| l.strip_prefix(&needle).and_then(|v| v.parse::<u64>().ok()))
+            .max()
+    });
+    match (from_mem, from_disk) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
     }
-    Ok(sent)
+}
+
+fn write_last_coin_poke(key: (Address, Address), at: Option<u64>) -> Result<(), String> {
+    let needle = format!("{:#x}:{:#x}=", key.0, key.1);
+    let mut lines: Vec<String> = std::fs::read_to_string(last_coin_poke_path())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with(&needle))
+        .map(str::to_string)
+        .collect();
+    if let Some(ts) = at {
+        lines.push(format!("{needle}{ts}"));
+    }
+    let path = last_coin_poke_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("creating coin poke ledger dir: {e}"))?;
+    }
+    let body = if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) };
+    let tmp = path.with_extension("txt.tmp");
+    std::fs::write(&tmp, body).map_err(|e| format!("writing coin poke ledger: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("replacing coin poke ledger: {e}"))?;
+    if let Ok(mut m) = LAST_COIN_POKE.lock() {
+        match at {
+            Some(ts) => {
+                m.insert(key, ts);
+            }
+            None => {
+                m.remove(&key);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Samples a route coin's price (`CoinFetch.poke`) after a parked buy (`completeBuy`) of this node's was refused, and
+/// only when the buy is still parked under the lock, the coin's own price record (`steadyPrice`) is why, the coin
+/// traded inside the fetch's window, and this node hasn't already sampled it inside that window (`samples_coin`). A
+/// coin idle for a window already reads its own spot price as its mean (`CoinFetch.referenceOf`), and `CoinFetch.poke`
+/// never updates `RouteCoins.lastTradeAt` and silently no-ops inside a window — so an idle node holding coins never
+/// samples them.
+pub async fn sample_coin_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync), coin: Address, payer: Address) -> Result<Option<String>, String> {
+    let _poke_guard = COIN_POKE_LOCK.lock().await;
+    let d = chain.deployed()?;
+    let Ok(c) = coins_of(&d) else { return Ok(None) };
+    let p = as_signer(owner_signer(keys)?).await?;
+    let f = CoinFetch::new(c.coin_fetch, &p);
+    if f.parked(coin, payer).call().await.map_err(|e| e.to_string())?.is_zero() {
+        return Ok(None);
+    }
+    let steady_price = f.steadyPrice(coin).call().await.unwrap_or(true);
+    let last_trade_at = RouteCoins::new(c.route_coins, &p).lastTradeAt(coin).call().await.map_err(|e| e.to_string())?;
+    let window = f.WINDOW().call().await.map(|w| w.to::<u64>()).unwrap_or(FETCH_WINDOW);
+    let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
+    let key = (c.coin_fetch, coin);
+    let last_poked_at = read_last_coin_poke(key);
+    if !samples_coin(CoinSampling { writing: true, refused: true, steady_price, last_trade_at, last_poked_at, now, window }) {
+        return Ok(None);
+    }
+    let call = f.poke(coin);
+    if call.call().await.is_err() {
+        return Ok(None);
+    }
+    // Persist the sample timestamp before broadcast so restarts or lost broadcast responses never send a duplicate
+    // poke inside WINDOW; only roll back if the write provably stopped pre-broadcast for lack of gas or daily budget.
+    write_last_coin_poke(key, Some(now))?;
+    let tx = match (async { Ok::<_, String>(send!(call, "sampling a route coin's price")) }).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            if super::stopped_for_gas(&e) || e.contains("gas_budget_usdc_per_day") {
+                let _ = write_last_coin_poke(key, last_poked_at);
+            }
+            return Err(e);
+        }
+    };
+    let sent_at = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.ok().flatten().map(|b| b.header.timestamp).unwrap_or(now).max(now);
+    let _ = write_last_coin_poke(key, Some(sent_at));
+    log("Sampled a route coin's price", "coin", None, &tx, Some(format!("{coin:#x}, so its parked buy waits on a fresh anchor")));
+    Ok(Some(tx))
 }
 
 /// One launch the listing's first buy made (`coin_dev_buy_bps`), as the owner is shown it on Money (`first_buys`).
@@ -1488,10 +1597,63 @@ mod tests {
     }
 
     #[test]
-    fn a_coin_is_poked_once_a_sample_is_due() {
-        assert!(!poke_due_at(1_000, 1_000 + POKE_EVERY - 1));
-        assert!(poke_due_at(1_000, 1_000 + POKE_EVERY));
-        assert!(!poke_due_at(2_000, 1_000), "a clock behind the record isn't due");
+    fn an_idle_node_holding_coins_never_samples_them() {
+        let mut writes = 0usize;
+        for step in 0..1_500u64 {
+            let now = 10_000 + step * 60;
+            writes += usize::from(samples_coin(CoinSampling {
+                writing: false,
+                refused: false,
+                steady_price: false,
+                last_trade_at: 1_000,
+                last_poked_at: None,
+                now,
+                window: FETCH_WINDOW,
+            }));
+        }
+        assert_eq!(writes, 0, "a node with no refused parked buy sends zero CoinFetch.poke writes over a day");
+    }
+
+    #[test]
+    fn a_coin_is_sampled_only_when_unsteady_inside_the_window_and_not_recently_poked() {
+        let base = CoinSampling {
+            writing: true,
+            refused: true,
+            steady_price: false,
+            last_trade_at: 1_000,
+            last_poked_at: None,
+            now: 1_000 + 60,
+            window: FETCH_WINDOW,
+        };
+        assert!(samples_coin(base), "refused parked buy on an unsteady coin inside the window samples once");
+        assert!(!samples_coin(CoinSampling { writing: false, ..base }), "never without a write of this node's");
+        assert!(!samples_coin(CoinSampling { refused: false, ..base }), "never when the write was not refused");
+        assert!(!samples_coin(CoinSampling { steady_price: true, ..base }), "never when the coin's price is already steady");
+        assert!(!samples_coin(CoinSampling { now: 1_000 + FETCH_WINDOW, ..base }), "idle coin past WINDOW already reads spot as mean");
+        assert!(!samples_coin(CoinSampling { now: 999, ..base }), "a clock behind last_trade_at never samples");
+        assert!(
+            !samples_coin(CoinSampling { last_poked_at: Some(1_000 + 10), now: 1_000 + FETCH_WINDOW - 1, ..base }),
+            "never a second poke inside the same window"
+        );
+        assert!(
+            !samples_coin(CoinSampling { last_poked_at: Some(2_000), now: 1_500, ..base }),
+            "a clock behind last_poked_at never samples"
+        );
+        assert!(
+            samples_coin(CoinSampling {
+                last_trade_at: 1_000 + FETCH_WINDOW,
+                last_poked_at: Some(1_000 + 10),
+                now: 1_000 + 10 + FETCH_WINDOW,
+                ..base
+            }),
+            "a continuously trading coin still unsteady a full window later samples again"
+        );
+        let _home = store::scratch_home("coin-poke-ledger");
+        let k = (Address::repeat_byte(0x11), Address::repeat_byte(0x22));
+        write_last_coin_poke(k, Some(1_234)).unwrap();
+        assert_eq!(read_last_coin_poke(k), Some(1_234));
+        write_last_coin_poke(k, None).unwrap();
+        assert_eq!(read_last_coin_poke(k), None);
     }
 
     #[test]
