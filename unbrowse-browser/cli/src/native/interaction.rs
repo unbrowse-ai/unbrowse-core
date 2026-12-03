@@ -132,6 +132,10 @@ pub async fn hover(
     .await?;
     let offset =
         session_viewport_offset(client, session_id, &effective_session_id, iframe_sessions).await?;
+    let (x, y) = (x + offset.0, y + offset.1);
+    // Resolve the element in its own renderer, but move the pointer through
+    // the page. Chrome can then hit-test across frame boundaries and route
+    // the move to the renderer whose cursor overlay will be captured.
     client
         .send_command_typed::<_, Value>(
             "Input.dispatchMouseEvent",
@@ -146,10 +150,10 @@ pub async fn hover(
                 delta_y: None,
                 modifiers: None,
             },
-            Some(&effective_session_id),
+            Some(session_id),
         )
         .await?;
-    Ok((x + offset.0, y + offset.1))
+    Ok((x, y))
 }
 
 pub async fn fill(
