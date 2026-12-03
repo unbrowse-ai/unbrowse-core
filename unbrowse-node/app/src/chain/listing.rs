@@ -376,6 +376,7 @@ pub async fn show_listings(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: 
         return Ok(None);
     }
     let d = chain.deployed()?;
+    let read_p = ProviderBuilder::new().connect_http(url());
     let mut shown = Vec::new();
     let mut shown_entries = Vec::new();
     let mut pending_err: Option<String> = None;
@@ -387,7 +388,10 @@ pub async fn show_listings(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: 
             }
             continue;
         }
-        if super::entry_by_hash(chain, entry).await?.is_some() {
+        // Only skip `Listings.show` once the entry's credit is finalized (`SETTLED`): an unfinalized claim at `Latest`
+        // can reorg out and would otherwise poison `SHOWN_LEAVES` until restart.
+        let credited = LeanSettlement::new(d.settlement, &read_p).entry(entry).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())?;
+        if credited.contributor != Address::ZERO {
             continue;
         }
         if let Ok(s) = pr.shown() {

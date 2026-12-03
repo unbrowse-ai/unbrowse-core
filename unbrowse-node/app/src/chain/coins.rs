@@ -1817,13 +1817,16 @@ async fn stake_feedback_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec
                         let buy_key = coin_key("feedback-buy", coin);
                         let note = format!("Resumed feedback stake ({:.4} UNB) for entry {entry:#x} after swap landed", unb_f(units));
                         if let Ok((_, newly_bought)) = buy_units(chain, keys, entry, units, "feedback-buy", false, Some(note)).await {
-                            let _ = note_feedback_bought(key, entry, delay, newly_bought, None);
-                            let _ = inflight::done(&buy_key);
-                            drop(_swap);
-                            if let Ok(done) = stake_units(chain, keys, entry, newly_bought, delay).await {
-                                let _ = mark_feedback_staked(key, entry, &done.tx);
-                                guard.commit();
-                                sent.push(done.tx);
+                            // Only clear `inflight` AFTER `note_feedback_bought` succeeds so a persistence failure never
+                            // leaves `resume_unb` active without the in-flight receipt to prevent a second buy.
+                            if note_feedback_bought(key, entry, delay, newly_bought, None).is_ok() {
+                                let _ = inflight::done(&buy_key);
+                                drop(_swap);
+                                if let Ok(done) = stake_units(chain, keys, entry, newly_bought, delay).await {
+                                    let _ = mark_feedback_staked(key, entry, &done.tx);
+                                    guard.commit();
+                                    sent.push(done.tx);
+                                }
                             }
                         }
                     }
@@ -1891,6 +1894,21 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
     } else if has_bought_feedback_record(key)? {
         // A feedback buy already landed for this route coin and the owner no longer holds those coins: never buy again.
         return Ok(None);
+    } else if let Some(resume_units) = resume_feedback_unb(key)? {
+        // An earlier feedback swap already landed and was charged to the daily cap: finish buying with those proceeds
+        // directly instead of replanning and charging the same funds twice.
+        let _swap = SWAP_LOCK.lock().await;
+        let units = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?.min(resume_units);
+        if units.is_zero() {
+            let _ = restore_feedback_attempt(key, entry, delay, None, 0.0);
+            return Ok(None);
+        }
+        let note = format!("Resumed feedback stake ({:.4} UNB) for entry {entry:#x} after swap landed", unb_f(units));
+        let (_, newly_bought) = buy_units(chain, keys, entry, units, "feedback-buy", false, Some(note)).await?;
+        note_feedback_bought(key, entry, delay, newly_bought, None)?;
+        inflight::done(&buy_key)?;
+        drop(_swap);
+        newly_bought
     } else {
         let _swap = SWAP_LOCK.lock().await;
         let cap_args = match agent_cap {
