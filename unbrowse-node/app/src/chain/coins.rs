@@ -831,10 +831,7 @@ fn read_last_coin_poke(key: (Address, Address)) -> Option<u64> {
     }
 }
 
-fn write_last_coin_poke(key: (Address, Address), ts: u64) {
-    if let Ok(mut m) = LAST_COIN_POKE.lock() {
-        m.insert(key, ts);
-    }
+fn write_last_coin_poke(key: (Address, Address), at: Option<u64>) -> Result<(), String> {
     let needle = format!("{:#x}:{:#x}=", key.0, key.1);
     let mut lines: Vec<String> = std::fs::read_to_string(last_coin_poke_path())
         .unwrap_or_default()
@@ -842,12 +839,26 @@ fn write_last_coin_poke(key: (Address, Address), ts: u64) {
         .filter(|l| !l.is_empty() && !l.starts_with(&needle))
         .map(str::to_string)
         .collect();
-    lines.push(format!("{needle}{ts}"));
+    if let Some(ts) = at {
+        lines.push(format!("{needle}{ts}"));
+    }
     let path = last_coin_poke_path();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|e| format!("creating coin poke ledger dir: {e}"))?;
     }
-    let _ = std::fs::write(&path, format!("{}\n", lines.join("\n")));
+    let body = if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) };
+    std::fs::write(&path, body).map_err(|e| format!("writing coin poke ledger: {e}"))?;
+    if let Ok(mut m) = LAST_COIN_POKE.lock() {
+        match at {
+            Some(ts) => {
+                m.insert(key, ts);
+            }
+            None => {
+                m.remove(&key);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Samples a route coin's price (`CoinFetch.poke`) after a parked buy (`completeBuy`) of this node's was refused, and
@@ -878,10 +889,20 @@ pub async fn sample_coin_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync), co
     if call.call().await.is_err() {
         return Ok(None);
     }
-    // Persist the sample timestamp before broadcast and keep it across uncertain send failures so restarts or lost
-    // broadcast responses never send a duplicate poke inside WINDOW.
-    write_last_coin_poke(key, now);
-    let tx = send!(call, "sampling a route coin's price");
+    // Persist the sample timestamp before broadcast so restarts or lost broadcast responses never send a duplicate
+    // poke inside WINDOW; only roll back if the write provably stopped pre-broadcast for lack of gas.
+    write_last_coin_poke(key, Some(now))?;
+    let tx = match (async { Ok::<_, String>(send!(call, "sampling a route coin's price")) }).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            if super::stopped_for_gas(&e) {
+                let _ = write_last_coin_poke(key, last_poked_at);
+            }
+            return Err(e);
+        }
+    };
+    let sent_at = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.ok().flatten().map(|b| b.header.timestamp).unwrap_or(now).max(now);
+    let _ = write_last_coin_poke(key, Some(sent_at));
     log("Sampled a route coin's price", "coin", None, &tx, Some(format!("{coin:#x}, so its parked buy waits on a fresh anchor")));
     Ok(Some(tx))
 }
@@ -1618,6 +1639,12 @@ mod tests {
             }),
             "a continuously trading coin still unsteady a full window later samples again"
         );
+        let _home = store::scratch_home("coin-poke-ledger");
+        let k = (Address::repeat_byte(0x11), Address::repeat_byte(0x22));
+        write_last_coin_poke(k, Some(1_234)).unwrap();
+        assert_eq!(read_last_coin_poke(k), Some(1_234));
+        write_last_coin_poke(k, None).unwrap();
+        assert_eq!(read_last_coin_poke(k), None);
     }
 
     #[test]
