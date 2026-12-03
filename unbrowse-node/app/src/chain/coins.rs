@@ -1709,6 +1709,27 @@ pub(crate) fn note_feedback_started_for_test(coin_stakes: Address, coin: Address
     note_feedback_buy_started((coin_stakes, coin, wallet), entry, delay, None).unwrap();
 }
 
+#[cfg(test)]
+pub(crate) fn note_feedback_swap_for_test(coin_stakes: Address, coin: Address, wallet: Address, entry: B256, delay: u64, resume_unb: U256, settled_swap: bool) {
+    let key = (coin_stakes, coin, wallet);
+    note_feedback_swap_started(key, entry, delay, None, None, Some(resume_unb)).unwrap();
+    if settled_swap {
+        clear_pending_swap_restore(key, entry, delay).unwrap();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn note_feedback_agent_spend_for_test(coin_stakes: Address, coin: Address, wallet: Address, entry: B256, delay: u64, agent: u32, epoch: u64, spent_usdc: f64) {
+    let key = (coin_stakes, coin, wallet);
+    note_feedback_buy_started(key, entry, delay, Some(FeedbackAgentSpend { agent, epoch, spent_usdc })).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) async fn swap_zero_for_test(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<bool, String> {
+    let swap = SWAP_LOCK.lock().await;
+    swap_usdc_for_unb(chain, keys, U256::ZERO, "zero-test", None, &swap).await
+}
+
 /// Reserves `(coin_stakes, coin, wallet)` in `FEEDBACK_STAKED` across the entire async check-swap-buy-stake flow so
 /// concurrent `verdict: "right"` calls for the same route coin cannot stake twice. Releases the reservation on drop
 /// unless `commit()` is called (when stake already exists on chain or after staking lands).
@@ -2833,6 +2854,35 @@ mod tests {
         assert_eq!(ROUTE_COIN.unstake_delay, 86_400);
         assert_eq!((ROUTE_COIN.bounty_lister_share_bps, ROUTE_COIN.bounty_use_cap_bps), (5_000, 500));
         assert_eq!(whole_units(ROUTE_COIN.supply), U256::from(10u64).pow(U256::from(27u64)));
+    }
+
+    /// Recovery helpers restore partial agent charges, clear un-capped pending swaps, and fail closed when tracking files are corrupt.
+    #[test]
+    fn feedback_recovery_helpers_cover_restore_and_fail_closed_tracking() {
+        let _home = store::scratch_home("feedback-recovery-helpers");
+        let key = (Address::repeat_byte(0xaa), Address::repeat_byte(0xbb), Address::repeat_byte(0xcc));
+        let entry = B256::repeat_byte(0xdd);
+
+        // Partial restore keeps the prior landed spend (`restore_usdc > 0.0`) instead of erasing it.
+        note_feedback_buy_started(key, entry, 3600, Some(FeedbackAgentSpend { agent: 7, epoch: 10, spent_usdc: 1.50 })).unwrap();
+        restore_feedback_attempt(key, entry, 3600, Some((7, 10)), 0.40).unwrap();
+        assert!((feedback_spent_by_agent(7, 10).unwrap() - 0.40).abs() < 1e-9);
+
+        // Pending swap without an agent restore record (`pending_swap: true`, `pending_swap_restore: None`) clears cleanly.
+        let key_owner = (Address::repeat_byte(0xaa), Address::repeat_byte(0xbe), Address::repeat_byte(0xcc));
+        note_feedback_swap_started(key_owner, entry, 3600, None, None, Some(U256::from(500u64))).unwrap();
+        assert_eq!(resume_feedback_unb(key_owner).unwrap(), None);
+        restore_pending_feedback_swap(key_owner, entry, 3600).unwrap();
+        assert!(!has_feedback_buy_record(key_owner).unwrap());
+        clear_pending_swap_restore(key_owner, entry, 3600).unwrap();
+
+        // Corrupt tracking files fail closed (`true`) so `inflight::pass` never drops a tracked auto-coin write early.
+        std::fs::create_dir_all(crate::chain::dir()).unwrap();
+        std::fs::write(first_buys_path(), b"{not json").unwrap();
+        std::fs::write(feedback_buys_path(), b"{not json").unwrap();
+        assert!(is_tracked_auto_coin_inflight(&coin_key("launch", entry)));
+        assert!(is_tracked_auto_coin_inflight(&coin_key("feedback-buy", key.1)));
+        assert!(is_tracked_auto_coin_inflight(&format!("swap-feedback-{entry:#x}")));
     }
 
     /// The stake book reads each of CoinStakes' four records from its log, and nothing else.

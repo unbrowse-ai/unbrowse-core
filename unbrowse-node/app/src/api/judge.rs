@@ -63,7 +63,7 @@ static AGENT_READ_NETWORK: std::sync::LazyLock<std::sync::Mutex<std::collections
 /// Records that the agent identified by `agent_index` successfully called and received content from network route
 /// `route`, authorizing only that agent's subsequent `unbrowse_judge(verdict: "right")` to trigger post-read feedback
 /// staking (`coin.use-to-own`).
-pub(super) fn note_agent_call(agent_index: u32, route: &store::Route, ok: bool) {
+pub(crate) fn note_agent_call(agent_index: u32, route: &store::Route, ok: bool) {
     if ok && route.fetched.is_some() {
         if let Ok(mut s) = AGENT_READ_NETWORK.lock() {
             s.insert((agent_index, route.id.clone()));
@@ -85,7 +85,7 @@ fn load_for_judge(id: &str) -> Option<store::Route> {
 /// (`route.fetched` + `agent_read_route`, recorded on `r.ok == true` in `api::call::run_route`) confirms
 /// `verdict: "right"`, triggers post-read 1% feedback staking (`coin.use-to-own`) bounded by the agent's remaining
 /// daily spending cap (`a.cap_usdc`). Remote/gateway/public keys and $0-cap or revoked agents never trigger spending.
-pub(super) async fn do_judge_and_stake(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, Fail> {
+pub(crate) async fn do_judge_and_stake(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, Fail> {
     let mut out = do_judge(a, args)?;
     let wrong = text_arg(args, "verdict") == "wrong";
     let id = text_arg(args, "route_id");

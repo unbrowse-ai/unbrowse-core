@@ -47,6 +47,8 @@ mod goal;
 mod pages;
 mod call;
 mod judge;
+#[cfg(test)]
+pub(crate) use judge::{do_judge_and_stake as judge_and_stake_for_test, note_agent_call as note_agent_call_for_test};
 mod open;
 mod peers;
 mod mcp;
