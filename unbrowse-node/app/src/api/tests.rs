@@ -148,14 +148,14 @@ fn a_start_makes_everything_in_the_nodes_folder_this_users_alone() {
     use std::os::unix::fs::PermissionsExt;
     let home = store::scratch_home("node-folder-private");
     std::fs::create_dir_all(home.join("profiles")).unwrap();
-    for f in ["root.key", "vault.sealed.json", "passkeys.json"] {
+    for f in ["root.key", "keystore.age", ".keystore.id", "vault.sealed.json", "passkeys.json"] {
         std::fs::write(home.join(f), "x").unwrap();
         std::fs::set_permissions(home.join(f), std::fs::Permissions::from_mode(0o644)).unwrap();
     }
     std::fs::set_permissions(home.join("profiles"), std::fs::Permissions::from_mode(0o755)).unwrap();
     write_owner_token("tok").unwrap();
     let mode = |f: &str| std::fs::metadata(home.join(f)).unwrap().permissions().mode() & 0o777;
-    for f in ["root.key", "vault.sealed.json", "passkeys.json", "owner.token"] {
+    for f in ["root.key", "keystore.age", ".keystore.id", "vault.sealed.json", "passkeys.json", "owner.token"] {
         assert_eq!(mode(f), 0o600, "{f}");
     }
     assert_eq!(mode("profiles"), 0o700);

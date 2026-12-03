@@ -346,11 +346,46 @@ def open_app() -> int:
     return 0
 
 
+def _is_self_wrapper(candidate: Path, argv0: Optional[Path]) -> bool:
+    try:
+        if argv0 is not None and candidate.resolve() == argv0:
+            return True
+        if candidate.stat().st_size < 4096:
+            head = candidate.read_bytes()
+            if b"\x00" not in head and b"unbrowse.cli" in head:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _which_skipping_self(program: str) -> Optional[str]:
+    """Looks up `program` on PATH, skipping any entry that resolves to this CLI entrypoint itself."""
+    argv0 = Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else None
+    name = exe(program)
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        candidate = Path(entry) / name
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        if _is_self_wrapper(candidate, argv0):
+            continue
+        return str(candidate)
+    return None
+
+
 def run(program: str, args: List[str]) -> int:
     d = bin_dir()
-    path = str(d / exe(program)) if d else (shutil.which(program) or program)
     if d:
+        path = str(d / exe(program))
         make_runnable(d, PROGRAMS)
+    else:
+        found = _which_skipping_self(program)
+        if found is None and sys.argv and sys.argv[0] and Path(sys.argv[0]).stem == program:
+            print(f"unbrowse: can't run {program} (not found on PATH).{passed_over()} {missing(program)}", file=sys.stderr)
+            return 127
+        path = found or program
     try:
         # Windows has no exec: the program runs as a child, and its exit code is this one's.
         if WINDOWS:
