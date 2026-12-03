@@ -1191,15 +1191,19 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     if let Some(prev_entry) = prev_listing.as_ref().and_then(|l| l.entry_id.parse::<FixedBytes<32>>().ok()).filter(|p| *p != entry) {
         chain::settle_pending_show(chain, prev_entry).await?;
     }
-    // Persist the local listing marker BEFORE `post_pending` posts a root or calls `Listings.show`, so even if the
-    // node stops mid-publish or during coin launch, restart still knows the entry ID for `delist_route` and blocks
-    // `delete_route` from orphaning a live on-chain entry.
+    // Persist a brand-new entry ID BEFORE `post_pending` posts a root or calls `Listings.show`, so even if the node
+    // stops mid-publish or during coin launch, restart still knows the entry ID for `delist_route` and blocks
+    // `delete_route` from orphaning a live on-chain entry. Keep an existing delisted marker (`live: false`) unchanged
+    // until `list_route` finishes `relistEntry`, so background `mend_listings` cannot race an early `live: true`.
     let marker = store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: store::now(), live: true };
-    let _ = store::update_route(route_id, |r| {
-        if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&marker.entry_id)) {
-            r.listing = Some(marker);
-        }
-    })?;
+    let relisting_same_entry = prev_listing.as_ref().is_some_and(|l| !l.live && l.entry_id.eq_ignore_ascii_case(&marker.entry_id));
+    if !relisting_same_entry {
+        let _ = store::update_route(route_id, |r| {
+            if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&marker.entry_id)) {
+                r.listing = Some(marker);
+            }
+        })?;
+    }
     if let Err(e) = post_pending(chain, keys, &mut book, Some(latest_kept.leaf)).await {
         if !crate::rpc::unsettled(&e) && book.latest(route_id).is_none_or(|k| k.root.is_none()) {
             let _ = store::update_route(route_id, |r| r.listing = prev_listing);

@@ -336,8 +336,31 @@ pub async fn settle_pending_show(chain: &Chain, entry: FixedBytes<32>) -> Result
         }
         return Err(format!("showing entry {entry_hex} ({tx:#x}) is still pending on chain; wait for it to settle before delisting"));
     }
-    // Nonce advanced without a proven receipt or a proven replacement of the node's own: never clear on one RPC's word.
-    Err(format!("showing entry {entry_hex} ({tx:#x}) has no proven receipt or proven replacement at nonce {}; wait for proof before delisting", ps.nonce))
+    // Nonce advanced without a proven receipt or a proven replacement of the node's own: never clear on one RPC's word,
+    // but let the owner release it through `chain_kept_release` after verifying an external replacement on chain.
+    Err(format!(
+        "showing entry {entry_hex} ({tx:#x}) has no proven receipt or proven replacement at nonce {}; once verified on chain, release it with `unbrowse-node chain kept release \"listing-show {entry_hex}\"`",
+        ps.nonce
+    ))
+}
+
+/// Looks up a pending `Listings.show` record by its `chain_kept_release` key (`"listing-show <entry_hex>"`).
+pub fn pending_show_by_key(key: &str) -> Option<PendingShow> {
+    let entry_hex = key.strip_prefix("listing-show ")?;
+    load_pending_shows().ok()?.into_iter().find(|p| p.entry.eq_ignore_ascii_case(entry_hex))
+}
+
+/// Releases a pending `Listings.show` record on the owner's explicit `chain_kept_release` confirmation.
+pub fn release_pending_show_by_key(key: &str) -> Result<Option<PendingShow>, String> {
+    let Some(entry_hex) = key.strip_prefix("listing-show ") else {
+        return Ok(None);
+    };
+    let entry: FixedBytes<32> = entry_hex.parse().map_err(|_| format!("invalid listing-show entry key: {key}"))?;
+    let Some(ps) = pending_show_by_key(key) else {
+        return Err(format!("no pending show of {key} is kept"));
+    };
+    clear_pending_shows(&[entry]);
+    Ok(Some(ps))
 }
 
 /// Maximum entries per `Listings.show` transaction so an accumulated credit backlog never exceeds `MAX_WRITE_GAS`.
@@ -493,7 +516,12 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].others, vec![format!("{other:#x}")]);
         assert!(settle_pending_show(&chain, entry).await.is_err(), "pending show blocks delist while unsettled");
-        clear_pending_shows(&[entry]);
-        assert!(settle_pending_show(&chain, entry).await.is_ok(), "cleared show allows delist");
+        let release_key = format!("listing-show {entry:#x}");
+        assert!(pending_show_by_key(&release_key).is_some());
+        assert_eq!(release_pending_show_by_key("deposit").unwrap(), None);
+        assert!(release_pending_show_by_key("listing-show not-hex").is_err());
+        assert!(release_pending_show_by_key(&release_key).unwrap().is_some(), "owner release clears pending show");
+        assert!(release_pending_show_by_key(&release_key).is_err(), "releasing absent show errors");
+        assert!(settle_pending_show(&chain, entry).await.is_ok(), "released show allows delist");
     }
 }

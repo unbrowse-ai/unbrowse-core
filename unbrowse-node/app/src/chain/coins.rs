@@ -1537,18 +1537,19 @@ fn restore_pending_feedback_buy(key: FeedbackKey, entry: B256, delay: u64) -> Re
 }
 
 /// Releases any persisted `pending_swap_restore` swap charge (and `resume_unb`) once `"swap-feedback-<entry>"` settled without swapping.
+/// Never erases `resume_unb` for a swap that already confirmed (`!pending_swap && pending_swap_restore.is_none()`).
 fn restore_pending_feedback_swap(key: FeedbackKey, entry: B256, delay: u64) -> Result<(), String> {
     let found = {
         let _g = FEEDBACK_BUY_LOCK.lock().map_err(|_| "feedback buy lock poisoned".to_string())?;
         load_feedback_buys()?
             .into_iter()
-            .find(|r| feedback_key_matches(r, key) && r.staked_tx.is_none() && r.bought.is_none())
-            .map(|r| (r.pending_swap_restore, r.resume_unb.is_some()))
+            .find(|r| feedback_key_matches(r, key) && r.staked_tx.is_none() && r.bought.is_none() && (r.pending_swap || r.pending_swap_restore.is_some()))
+            .map(|r| (r.pending_swap_restore, r.pending_swap))
     };
-    if let Some((pending, has_resume)) = found {
+    if let Some((pending, pending_swap)) = found {
         if let Some(r) = pending {
             restore_feedback_attempt(key, entry, delay, Some((r.agent, r.epoch)), r.restore_usdc)?;
-        } else if has_resume {
+        } else if pending_swap {
             restore_feedback_attempt(key, entry, delay, None, 0.0)?;
         }
     }
@@ -1744,10 +1745,9 @@ async fn settle_feedback_inflight(p: &impl Provider, key: FeedbackKey, coin: Add
                 if !r.status() {
                     restore_pending_feedback_buy(key, entry, delay)?;
                 } else {
-                    let coins = match bought_in(&r, coin, key.2).filter(|(_, c)| !c.is_zero()) {
-                        Some((_, c)) => c,
-                        None => RouteCoin::new(coin, p).balanceOf(key.2).call().await.unwrap_or(U256::ZERO),
-                    };
+                    // Never fall back to `balanceOf` when a landed receipt omits a decodable `Bought` event: recording
+                    // `U256::ZERO` preserves the cap charge and blocks a second buy without staking unrelated manual coins.
+                    let coins = bought_in(&r, coin, key.2).map(|(_, c)| c).unwrap_or(U256::ZERO);
                     note_feedback_bought(key, entry, delay, coins, None)?;
                     recorded = true;
                 }
@@ -2696,6 +2696,8 @@ mod tests {
             assert_eq!(resume_feedback_unb(key2).unwrap(), None, "must not resume before swap settles");
             clear_pending_swap_restore(key2, entry, 3600).unwrap();
             assert!(!is_tracked_auto_coin_inflight(&swap_key));
+            // A Clear check after restart must NOT erase `resume_unb` for an already-confirmed swap.
+            restore_pending_feedback_swap(key2, entry, 3600).unwrap();
             assert_eq!(resume_feedback_unb(key2).unwrap(), Some(U256::from(250u64)));
             note_feedback_swap_started(
                 key2,

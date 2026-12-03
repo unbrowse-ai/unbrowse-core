@@ -135,7 +135,13 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
                     w.nonce,
                     crate::store::now().saturating_sub(w.at) / 60
                 ),
-                None => format!("Something on this computer is asking Unbrowse to forget a write it signed, \"{key}\", which it doesn't keep. {only}"),
+                None => match crate::chain::pending_show_by_key(&key) {
+                    Some(ps) => format!(
+                        "Something on this computer is asking Unbrowse to forget a pending listing show ({}, nonce {}): if it may still land, delisting could miss it. {only} Allow it only once you have checked on the chain that its nonce was replaced.",
+                        ps.tx, ps.nonce
+                    ),
+                    None => format!("Something on this computer is asking Unbrowse to forget a write it signed, \"{key}\", which it doesn't keep. {only}"),
+                },
             })
         }
         "wallet_phrase" => Some(format!("Something on this computer is asking Unbrowse for this node's recovery phrase, which opens its wallet. {only}")),
@@ -1077,7 +1083,13 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || json!({ "type": "object" }),
         sdk_ts: "chainKeptRelease",
         sdk_py: "chain_kept_release",
-        run: |_, a| Box::pin(async move { out(crate::inflight::let_go_by_owner(&arg::<String>(a, "key")?)?) }),
+        run: |_, a| Box::pin(async move {
+            let key = arg::<String>(a, "key")?;
+            if let Some(ps) = crate::chain::release_pending_show_by_key(&key)? {
+                return out(ps);
+            }
+            out(crate::inflight::let_go_by_owner(&key)?)
+        }),
     },
     OwnerCommand {
         name: "wallet_send",
