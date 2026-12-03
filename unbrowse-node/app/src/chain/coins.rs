@@ -712,6 +712,7 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
     let mut seen = BTreeSet::new();
     let mut sent = Vec::new();
     let mut held_own: Vec<(Address, Address)> = Vec::new();
+    let mut buy_err: Option<String> = None;
     for l in logs(&p, filter, d.block, None).await? {
         let Ok(ev) = CoinFetch::BuyParked::decode_log(&l.inner) else { continue };
         if !completes_for(ev.payer, &own, others) || !seen.insert((ev.coin, ev.payer)) {
@@ -730,9 +731,15 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
             continue;
         }
         let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
-        let tx = send!(call, "completing a parked coin buy");
-        log("Completed a parked coin buy", "coin", None, &tx, Some(format!("the coins a fetch paid for, now staked for {:#x}", ev.payer)));
-        sent.push(tx);
+        match (async { Ok::<_, String>(send!(call, "completing a parked coin buy")) }).await {
+            Ok(tx) => {
+                log("Completed a parked coin buy", "coin", None, &tx, Some(format!("the coins a fetch paid for, now staked for {:#x}", ev.payer)));
+                sent.push(tx);
+            }
+            Err(e) => {
+                buy_err.get_or_insert(e);
+            }
+        }
     }
     let mut sample_err: Option<String> = None;
     for (coin, payer) in held_own {
@@ -740,7 +747,7 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
             sample_err.get_or_insert(e);
         }
     }
-    if let Some(e) = sample_err {
+    if let Some(e) = buy_err.or(sample_err) {
         return Err(e);
     }
     Ok(sent)
@@ -847,7 +854,9 @@ fn write_last_coin_poke(key: (Address, Address), at: Option<u64>) -> Result<(), 
         std::fs::create_dir_all(parent).map_err(|e| format!("creating coin poke ledger dir: {e}"))?;
     }
     let body = if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) };
-    std::fs::write(&path, body).map_err(|e| format!("writing coin poke ledger: {e}"))?;
+    let tmp = path.with_extension("txt.tmp");
+    std::fs::write(&tmp, body).map_err(|e| format!("writing coin poke ledger: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("replacing coin poke ledger: {e}"))?;
     if let Ok(mut m) = LAST_COIN_POKE.lock() {
         match at {
             Some(ts) => {
@@ -890,12 +899,12 @@ pub async fn sample_coin_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync), co
         return Ok(None);
     }
     // Persist the sample timestamp before broadcast so restarts or lost broadcast responses never send a duplicate
-    // poke inside WINDOW; only roll back if the write provably stopped pre-broadcast for lack of gas.
+    // poke inside WINDOW; only roll back if the write provably stopped pre-broadcast for lack of gas or daily budget.
     write_last_coin_poke(key, Some(now))?;
     let tx = match (async { Ok::<_, String>(send!(call, "sampling a route coin's price")) }).await {
         Ok(tx) => tx,
         Err(e) => {
-            if super::stopped_for_gas(&e) {
+            if super::stopped_for_gas(&e) || e.contains("gas_budget_usdc_per_day") {
                 let _ = write_last_coin_poke(key, last_poked_at);
             }
             return Err(e);
