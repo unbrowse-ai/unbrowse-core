@@ -50,7 +50,7 @@ Download the desktop app for your computer (always points to the latest release)
 
 Checksums (`SHA256SUMS`) and standalone archives are on [the latest release](https://github.com/unbrowse-ai/unbrowse/releases/latest).
 
-Open the app to start the local node (`http://127.0.0.1:7788/mcp`). Its **Agents** screen automatically connects installed clients (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, OpenCode, Hermes, OpenClaw, and more — [full list](docs/guides/connect-your-agent.md#agents-the-app-connects)) and gives ChatGPT and Claude on the web a remote address for your node.
+Open the app to start the local node (`http://127.0.0.1:7788/mcp`). Its **Agents** screen automatically connects installed clients (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, OpenCode, Hermes, OpenClaw, and more — [full list](docs/guides/connect-your-agent.md#agents-the-app-connects)) and gives ChatGPT, Claude and Gemini on the web a remote address for your node.
 
 - **macOS:** Open the `.dmg`, drag Unbrowse to Applications, and open it (signed and notarized).
 - **Windows:** Run the installer (installs per-user with no admin prompt; if SmartScreen prompts, choose *More info → Run anyway*).
