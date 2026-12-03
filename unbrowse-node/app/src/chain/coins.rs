@@ -711,6 +711,7 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
     }
     let mut seen = BTreeSet::new();
     let mut sent = Vec::new();
+    let mut sample_err: Option<String> = None;
     for l in logs(&p, filter, d.block, None).await? {
         let Ok(ev) = CoinFetch::BuyParked::decode_log(&l.inner) else { continue };
         if !completes_for(ev.payer, &own, others) || !seen.insert((ev.coin, ev.payer)) {
@@ -721,16 +722,27 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
         }
         let call = f.completeBuy(ev.coin, ev.payer);
         // Still can't buy (a pushed price, a coin younger than the fetch's window): it waits for the next pass. If the
-        // coin's own price record is what held it back while it traded inside the window, sample it at most once per
-        // window so a continuously traded coin can catch up without idle passes burning gas.
+        // coin's own price record held back one of this node's own parked buys while it traded inside the window, sample
+        // it at most once per window so a continuously traded coin can catch up without idle passes burning gas.
         if call.call().await.is_err() {
-            let _ = sample_coin_if_held(chain, keys, ev.coin).await;
+            if own.contains(&ev.payer) {
+                if let Err(e) = sample_coin_if_held(chain, keys, ev.coin).await {
+                    if sample_err.is_none() {
+                        sample_err = Some(e);
+                    }
+                }
+            }
             continue;
         }
         let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
         let tx = send!(call, "completing a parked coin buy");
         log("Completed a parked coin buy", "coin", None, &tx, Some(format!("the coins a fetch paid for, now staked for {:#x}", ev.payer)));
         sent.push(tx);
+    }
+    if sent.is_empty() {
+        if let Some(e) = sample_err {
+            return Err(e);
+        }
     }
     Ok(sent)
 }
@@ -800,6 +812,7 @@ pub fn samples_coin(s: CoinSampling) -> bool {
 }
 
 static LAST_COIN_POKE: LazyLock<std::sync::Mutex<HashMap<(Address, Address), u64>>> = LazyLock::new(Default::default);
+static COIN_POKE_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
 /// Samples a route coin's price (`CoinFetch.poke`) after a parked buy (`completeBuy`) of this node's was refused, and
 /// only when the coin's own price record (`steadyPrice`) is why, the coin traded inside the fetch's window, and this
@@ -807,6 +820,7 @@ static LAST_COIN_POKE: LazyLock<std::sync::Mutex<HashMap<(Address, Address), u64
 /// spot price as its mean (`CoinFetch.referenceOf`), and `CoinFetch.poke` never updates `RouteCoins.lastTradeAt` and
 /// silently no-ops inside a window — so an idle node holding coins never samples them.
 pub async fn sample_coin_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync), coin: Address) -> Result<Option<String>, String> {
+    let _poke_guard = COIN_POKE_LOCK.lock().await;
     let d = chain.deployed()?;
     let Ok(c) = coins_of(&d) else { return Ok(None) };
     let p = as_signer(owner_signer(keys)?).await?;
