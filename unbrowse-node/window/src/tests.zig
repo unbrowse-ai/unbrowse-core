@@ -3307,6 +3307,10 @@ test "with payments not open the badge shows the count and no dead top-up" {
     try std.testing.expect(!t.containsText("Top up"));
     try std.testing.expectError(error.TextNotFound, t.clickText("$0.00  Top up"));
     try std.testing.expectEqualStrings("", a.store.lastLog());
+    // Money screen itself must also avoid encouraging deposits when payments are not open.
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(!t.containsText("Top up USDC"));
 }
 
 test "simple mode screens render cleanly without protocol jargon" {
