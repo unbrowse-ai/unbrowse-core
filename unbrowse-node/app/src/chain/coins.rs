@@ -739,10 +739,8 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
         log("Completed a parked coin buy", "coin", None, &tx, Some(format!("the coins a fetch paid for, now staked for {:#x}", ev.payer)));
         sent.push(tx);
     }
-    if sent.is_empty() {
-        if let Some(e) = sample_err {
-            return Err(e);
-        }
+    if let Some(e) = sample_err {
+        return Err(e);
     }
     Ok(sent)
 }
@@ -814,6 +812,52 @@ pub fn samples_coin(s: CoinSampling) -> bool {
 static LAST_COIN_POKE: LazyLock<std::sync::Mutex<HashMap<(Address, Address), u64>>> = LazyLock::new(Default::default);
 static COIN_POKE_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
+fn last_coin_poke_path() -> std::path::PathBuf {
+    dir().join("coin-last-pokes.txt")
+}
+
+fn read_last_coin_poke(key: (Address, Address)) -> Option<u64> {
+    let from_mem = LAST_COIN_POKE.lock().ok().and_then(|m| m.get(&key).copied());
+    let needle = format!("{:#x}:{:#x}=", key.0, key.1);
+    let from_disk = std::fs::read_to_string(last_coin_poke_path()).ok().and_then(|s| {
+        s.lines()
+            .filter_map(|l| l.strip_prefix(&needle).and_then(|v| v.parse::<u64>().ok()))
+            .max()
+    });
+    match (from_mem, from_disk) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn write_last_coin_poke(key: (Address, Address), at: Option<u64>) {
+    if let Ok(mut m) = LAST_COIN_POKE.lock() {
+        match at {
+            Some(ts) => {
+                m.insert(key, ts);
+            }
+            None => {
+                m.remove(&key);
+            }
+        }
+    }
+    let needle = format!("{:#x}:{:#x}=", key.0, key.1);
+    let mut lines: Vec<String> = std::fs::read_to_string(last_coin_poke_path())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with(&needle))
+        .map(str::to_string)
+        .collect();
+    if let Some(ts) = at {
+        lines.push(format!("{needle}{ts}"));
+    }
+    let path = last_coin_poke_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) });
+}
+
 /// Samples a route coin's price (`CoinFetch.poke`) after a parked buy (`completeBuy`) of this node's was refused, and
 /// only when the coin's own price record (`steadyPrice`) is why, the coin traded inside the fetch's window, and this
 /// node hasn't already sampled it inside that window (`samples_coin`). A coin idle for a window already reads its own
@@ -830,7 +874,7 @@ pub async fn sample_coin_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync), co
     let window = f.WINDOW().call().await.map(|w| w.to::<u64>()).unwrap_or(FETCH_WINDOW);
     let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
     let key = (c.coin_fetch, coin);
-    let last_poked_at = LAST_COIN_POKE.lock().ok().and_then(|m| m.get(&key).copied());
+    let last_poked_at = read_last_coin_poke(key);
     if !samples_coin(CoinSampling { writing: true, refused: true, steady_price, last_trade_at, last_poked_at, now, window }) {
         return Ok(None);
     }
@@ -838,10 +882,17 @@ pub async fn sample_coin_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync), co
     if call.call().await.is_err() {
         return Ok(None);
     }
-    let tx = send!(call, "sampling a route coin's price");
-    if let Ok(mut m) = LAST_COIN_POKE.lock() {
-        m.insert(key, now);
-    }
+    // Persist the sample timestamp before broadcast so restarts and uncertain receipts never send a duplicate poke inside WINDOW.
+    write_last_coin_poke(key, Some(now));
+    let tx = match (async { Ok::<_, String>(send!(call, "sampling a route coin's price")) }).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            if !crate::rpc::unsettled(&e) {
+                write_last_coin_poke(key, last_poked_at);
+            }
+            return Err(e);
+        }
+    };
     log("Sampled a route coin's price", "coin", None, &tx, Some(format!("{coin:#x}, so its parked buy waits on a fresh anchor")));
     Ok(Some(tx))
 }
