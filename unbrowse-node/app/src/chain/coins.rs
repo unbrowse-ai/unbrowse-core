@@ -989,7 +989,7 @@ async fn swap_usdc_for_unb(
     if !receipt.status() {
         return Err("swapping USDC for UNB was reverted".into());
     }
-    let after = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let after = UNB::new(d.unb, &p).balanceOf(me).call().await.unwrap_or(before);
     let got = after.saturating_sub(before);
     log("Swapped USDC for UNB", "coin", Some(unb_f(got)), &tx_hash(&receipt), Some(format!("converted ${:.2} USDC into {:.4} UNB for automatic staking", usdc_f, unb_f(got))));
     Ok(true)
@@ -1073,10 +1073,10 @@ async fn prepare_auto_stake_unb(
                 }
             }
             Err(e) => {
-                if let (Some((fb_key, fb_entry, fb_delay)), Some((idx, epoch, _, _))) = (feedback_ctx, agent_cap) {
+                if let Some((fb_key, fb_entry, fb_delay)) = feedback_ctx {
                     let swap_key = format!("swap-{tag}");
                     if !crate::rpc::unsettled(&e) && matches!(inflight::settle(&p, &swap_key).await, Ok(Settled::Clear)) {
-                        let _ = restore_feedback_attempt(fb_key, fb_entry, fb_delay, Some((idx, epoch)), prior_same);
+                        let _ = restore_pending_feedback_swap(fb_key, fb_entry, fb_delay);
                     }
                 }
                 return Err(e);
@@ -1819,6 +1819,11 @@ pub async fn feedback_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
             Some((idx, cap)) => {
                 let epoch = super::current_epoch(chain).await?;
                 let (on_chain_spent, on_chain_cap) = super::agent_spend(chain, keys, idx, epoch).await?;
+                let payer = super::payer_of(keys, idx, epoch)?;
+                let agent_addr = super::agent_signer(keys, idx)?.address();
+                if super::check_agent(chain, payer, agent_addr).await.is_err() {
+                    return Ok(None);
+                }
                 let effective_cap = cap.min(on_chain_cap);
                 if !(effective_cap.is_finite() && effective_cap > 0.0) {
                     return Ok(None);
