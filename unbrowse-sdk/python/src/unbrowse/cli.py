@@ -32,15 +32,15 @@ from unbrowse._old_skills import OLD_SKILL_FILES
 HERE = Path(__file__).resolve().parent
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
 NODE_COMMANDS = {
-    "agent", "browser", "chain", "bounty", "coin", "domain", "earnings", "max-fetch", "money", "network", "nodes", "onboard", "passkey", "reports", "restart", "session", "share", "sign-in", "telemetry", "terms", "update",
+    "agent", "browser", "chain", "bounty", "coin", "domain", "earnings", "login", "max-fetch", "money", "network", "nodes", "onboard", "passkey", "reports", "restart", "session", "share", "sign-in", "sign-up", "telemetry", "terms", "update",
     "vault", "wallet", "agent-user", "checkout", "confirm", "passphrase", "remote",
 }
 WINDOWS = sys.platform == "win32"
 
-USAGE = """usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]
+USAGE = """usage: unbrowse app | unbrowse start | unbrowse onboard | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]
        unbrowse call <id> [name=value ...] | unbrowse logins | unbrowse whoami | unbrowse connect
        unbrowse agent new | unbrowse vault ... | unbrowse session ... | unbrowse passkey ... | unbrowse wallet ... | unbrowse max-fetch [usdc] | unbrowse coin ... | unbrowse bounty post|confirm|settle|release|refund|list|show|auto ... | unbrowse nodes [grant]
-       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-in [--wallet <address>]
+       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-up | unbrowse login | unbrowse sign-in [--wallet <address>]
        unbrowse browser [status] | unbrowse browser install [--from <path>] | unbrowse browser remove [--chromium] | unbrowse browser fetch on|off
        unbrowse skill [dir] | unbrowse where
 The node runs without a browser: search, call and whoami need none. Learning a page or browsing one needs it, and the

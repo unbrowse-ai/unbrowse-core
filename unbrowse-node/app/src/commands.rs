@@ -348,12 +348,17 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "link_start",
-        description: "Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there.",
-        input: none,
+        description: "Opens the website's sign-up or login page in the owner's browser and waits for the wallet the owner signs with there. Optional mode ('signup' or 'login') hints the page's initial framing.",
+        input: || args(json!({ "mode": { "type": ["string", "null"] } }), &[]),
         returns: || r("LinkStart"),
         sdk_ts: "linkStart",
         sdk_py: "link_start",
-        run: |node, _| Box::pin(async move { out(link::start(node).await?) }),
+        run: |node, a| {
+            Box::pin(async move {
+                let mode = link::AuthMode::parse(arg::<Option<String>>(a, "mode")?.as_deref())?;
+                out(link::start_with(node, mode).await?)
+            })
+        },
     },
     OwnerCommand {
         name: "link_message",

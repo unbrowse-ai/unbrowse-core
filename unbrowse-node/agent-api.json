@@ -8340,10 +8340,17 @@
     },
     {
       "command": "link_start",
-      "description": "Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there.",
+      "description": "Opens the website's sign-up or login page in the owner's browser and waits for the wallet the owner signs with there. Optional mode ('signup' or 'login') hints the page's initial framing.",
       "input": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "required": []
       },
       "returns": {

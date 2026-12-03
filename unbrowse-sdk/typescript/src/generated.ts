@@ -1392,7 +1392,7 @@ export interface OwnerCommandTypes {
     result: LinkMessage;
   };
   link_start: {
-    args: Record<string, never>;
+    args: { mode?: string | null };
     result: LinkStart;
   };
   link_status: {
@@ -2052,9 +2052,9 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"link_message">>("link_message", { owner });
   }
 
-  /** Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there. */
-  linkStart(): Promise<LinkStart> {
-    return this.command<OwnerResult<"link_start">>("link_start");
+  /** Opens the website's sign-up or login page in the owner's browser and waits for the wallet the owner signs with there. Optional mode ('signup' or 'login') hints the page's initial framing. */
+  linkStart(mode?: string | null): Promise<LinkStart> {
+    return this.command<OwnerResult<"link_start">>("link_start", { mode });
   }
 
   /** The owner's wallet this node is linked to, if any, and whether a sign-in is being waited on. */

@@ -19,10 +19,10 @@ an ordinary Arc wallet (§1). It joins the network with that wallet; nobody sign
    with no UNB opens nothing, and the route still lists and earns. Raising the share past the default asks the
    owner in the node's own dialog (`decide.dev-buy-default-on`).
 
-The window opens first on the terms, with the choice to keep the node off the network; the node joins only once the
-owner presses Open my node (`window/src/screens/first_run.zig`). On a new node (terms never answered before) it asks
-next for a sign-in, which opens the sign-in page in the browser and lets the owner through once the wallet is linked;
-"Skip for now", at the foot, goes straight to the window with no wallet linked (`window/src/screens/sign_in.zig`).
+The window opens first on Welcome and the terms, with the choice to keep the node off the network; the node joins only once the
+owner presses Agree and continue (`window/src/screens/first_run.zig`). On a new node (terms never answered before) it asks
+next to **Sign up** or **Log in** in the browser (optional), letting the owner through once linked, or **Skip for now**
+to go straight on with no account linked (`window/src/screens/sign_in.zig`).
 
 - [1. Install and start](#1-install-and-start)
 - [2. Linking a wallet, optional](#2-linking-a-wallet-optional)
@@ -119,21 +119,22 @@ draw on its deposit; `unbrowse-node nodes`, run before unlinking, lists them.
   in place of an API key. These events name the node's address and your account's address, never a site, route or
   input. A node with no link sends none. [PRIVACY.md](../PRIVACY.md) says the same.
 
-**Where to link one.** The window: the sign-in a new node asks for after its terms, or later Money, Advanced, "Link a
-wallet".
-A shell: `unbrowse-node sign-in`. No window is needed for any of these: on a machine with no browser it prints the
-page's address to open on any device, and `unbrowse-node sign-in --key-file <path>` signs with a wallet key the owner
+**Where to link one.** The window: the optional **Sign up or log in** step a new node offers after its terms, or later in Settings (Account) or Money (Advanced).
+A shell: `unbrowse sign-up`, `unbrowse login`, or `unbrowse-node sign-in`. No window is needed for any of these: on a machine with no browser it prints the
+page's address to open on any device, and `unbrowse-node login --key-file <path>` signs with a wallet key the owner
 keeps in a file of their own (`chmod 600`), here, with nothing else to open. The flow is one module the shell and any
 other front end share (`unbrowse-node/app/src/login.rs`).
 
-**From nothing to signed in, on one terminal.** `unbrowse-node onboard` walks a new owner through every step with no
-window: it starts the node if none runs here (in the background, its output in `node.log` in the node's home), sets
-the owner passphrase where the machine has no screen (offered where it has one), shows the terms and takes them when
-`accept` is typed (`--keep-off` keeps the node off the peer network), asks how to sign in (the website, a wallet key
-file, or a wallet that signs elsewhere, whose signature is pasted back), and answers the node's question for the
-owner's yes on the same terminal. A step done already is skipped, so running it again carries on where it stopped.
-`unbrowse-node onboard status` says where each step stands, and exits 0 only when the node runs and is signed in
-(`unbrowse-node/app/src/onboard.rs`).
+**Guided terminal setup, with optional sign up and login.** `unbrowse-node onboard` (or `unbrowse onboard`) walks a new owner through every step with no
+window: it starts the node if none runs here (in the background, its output in `node.log` in the node's home), offers
+an owner passphrase on headless machines (required only if linking an account there), shows the terms and takes them when
+`accept` is typed (`--keep-off` keeps the node off the peer network), then offers an optional account step: **Sign up**
+(`--sign-up`), **Log in** (`--login`), a wallet key file (`--key-file`), a wallet that signs elsewhere (`--wallet`), or
+**Skip for now** (option `5` / Enter / `--skip-sign-in` / `--no-sign-in`, also the non-interactive default when no auth
+flag is given). When linking an account, it answers the node's question for the owner's yes on the same terminal. A step
+done already is skipped, so running it again carries on where it stopped.
+`unbrowse-node onboard status` says where each step stands, and exits 0 once the node runs and current terms are
+acknowledged (`unbrowse-node/app/src/onboard.rs`).
 
 **Advanced: the account underneath, and bringing your own.** The account is a wallet Privy keeps for you, and the
 message it signs is a plain EIP-191 one, so any wallet signs it on any chain. To use a wallet of your own instead,

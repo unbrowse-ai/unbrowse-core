@@ -2195,9 +2195,9 @@ class OwnerCommands:
         """Starts a sign-in with the owner's own wallet: the message that wallet signs (EIP-191) naming this node, and the nonce the node drew for it."""
         return self.command("link_message", {"owner": owner})
 
-    def link_start(self) -> LinkStart:
-        """Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there."""
-        return self.command("link_start")
+    def link_start(self, mode: Optional[str] = None) -> LinkStart:
+        """Opens the website's sign-up or login page in the owner's browser and waits for the wallet the owner signs with there. Optional mode ('signup' or 'login') hints the page's initial framing."""
+        return self.command("link_start", _args({}, mode=mode))
 
     def link_status(self) -> OwnerLink:
         """The owner's wallet this node is linked to, if any, and whether a sign-in is being waited on."""

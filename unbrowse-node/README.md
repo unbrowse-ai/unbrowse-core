@@ -301,9 +301,11 @@ The node runs a local Anvil devnet in `~/.unbrowse/devnet` in source builds (tes
 ```bash
 unbrowse-node wallet                     # the node's address, optional linked wallet, network, and balance
 unbrowse-node wallet address --copy      # copy the address alone
-unbrowse-node onboard                    # interactive CLI setup: start node, passphrase, terms, optional wallet link
+unbrowse-node onboard                    # interactive CLI setup: start node, passphrase, terms, optional sign up / login
 unbrowse-node onboard status             # check onboarding status
-unbrowse-node sign-in                    # optional: link a payout wallet (email/Google or --wallet <address>)
+unbrowse-node sign-up                    # optional: create an Unbrowse account and link this node
+unbrowse-node login                      # optional: log in to an Unbrowse account (email/Google or --wallet <address>)
+unbrowse-node sign-in                    # alias for login / sign-up
 unbrowse-node share                      # inspect or change automatic route sharing
 unbrowse-node network [on|off|light|full]
 ```

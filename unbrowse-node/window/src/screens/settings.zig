@@ -166,7 +166,7 @@ fn mappingSimple(a: *App, c: *ui.Context, s: anytype) void {
 
 /// Simple Mode Account & Updates.
 fn accountAndUpdates(a: *App, c: *ui.Context, auto_update: bool) void {
-    const sec = section(c, "Account & Updates", "Sign in to link your account and keep Unbrowse up to date.");
+    const sec = section(c, "Account & Updates", "Sign up or log in to link your account, and keep Unbrowse up to date.");
     defer sec.end();
     if (a.store.get(.link_status)) |l| {
         if (l.owner) |owner| {
@@ -236,7 +236,7 @@ fn remote(a: *App, c: *ui.Context) void {
 /// A linked wallet, which is optional: signed in with email or Google in the browser, linked to this node by one
 /// signature. The node needs none: it is on the network with its own wallet (spec §86).
 fn account(a: *App, c: *ui.Context) void {
-    const sec = section(c, "Your account", "Your node needs no account to run. Sign in with email or Google in your browser and it earns under your account, and withdrawals go there. This node keeps only the signature that links them.");
+    const sec = section(c, "Your account", "Your node needs no account to run. Sign up or log in with email or Google in your browser and it earns under your account, and withdrawals go there. This node keeps only the signature that links them.");
     defer sec.end();
     const l = a.store.get(.link_status) orelse return look.body(c, "Reading…");
     if (l.owner) |owner| {

@@ -1361,12 +1361,12 @@ fn a_new_owner_onboards_from_a_clean_home_on_one_terminal_with_no_window() {
     assert!(before.out.contains("node: not running") && before.out.contains("signed in: no") && before.out.contains("not acknowledged"), "{}", before.out);
 
     let mut on = OnTerminal::start(&home, port, &["onboard"]);
-    let shown = on.wait_for("Signing in needs one");
+    let shown = on.wait_for("Set an owner passphrase now? [y/N]");
     let node = Started(shown.split("(pid ").nth(1).and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next()).and_then(|p| p.parse().ok()));
     assert!(node.0.is_some() && shown.contains("1/6 node: started"), "{shown}");
     assert!(answers(port), "the node it started answers on its port");
+    on.type_line("y");
     let shown = on.wait_for("to allow it, or press Enter");
-    assert!(shown.contains("Signing in needs one"), "with no screen the passphrase is asked for, said why: {shown}");
     let code = shown.rsplit("Type ").next().and_then(|t| t.split_whitespace().next()).unwrap().to_string();
     on.type_line(&code);
     on.wait_for("A new owner passphrase");
@@ -1384,11 +1384,11 @@ fn a_new_owner_onboards_from_a_clean_home_on_one_terminal_with_no_window() {
     on.type_line("accept");
     on.wait_for("3/6 terms 2026-11-01: acknowledged; the node joins the peer network");
 
-    on.wait_for("Type 1, 2 or 3");
-    on.type_line("4");
-    on.wait_for("that isn't 1, 2 or 3");
-    on.wait_for_times("Type 1, 2 or 3", 2);
-    on.type_line("2");
+    on.wait_for("Choose 1-5, or press Enter to skip");
+    on.type_line("9");
+    on.wait_for("that isn't 1, 2, 3, 4, 5 or skip");
+    on.wait_for_times("Choose 1-5, or press Enter to skip", 2);
+    on.type_line("3");
     on.wait_for("The key file's path");
     // Made now, with the node up: a node starting tightens what is in its home.
     let loose = home.join("loose.key");
@@ -1410,7 +1410,7 @@ fn a_new_owner_onboards_from_a_clean_home_on_one_terminal_with_no_window() {
     assert_eq!(code, Some(0), "{shown}");
     assert!(shown.contains("done: this node is set up"), "{shown}");
     assert!(shown.contains("5/6 agent apps: ") && shown.contains("6/6 web address: off"), "the apps and the web address, asked nothing with no flag: {shown}");
-    let wallet = shown.lines().find_map(|l| l.trim().strip_prefix("4/6 signed in as ")).unwrap_or_else(|| panic!("{shown}")).to_string();
+    let wallet = shown.lines().find_map(|l| l.trim().strip_prefix("4/6 account: signed in as ")).unwrap_or_else(|| panic!("{shown}")).to_string();
     assert!(wallet.starts_with("0x") && wallet.len() == 42, "{shown}");
     assert!(!shown.contains(KEY), "the key is never said");
 
@@ -1423,7 +1423,7 @@ fn a_new_owner_onboards_from_a_clean_home_on_one_terminal_with_no_window() {
     let (code, shown) = on.ended();
     assert_eq!(code, Some(0), "{shown}");
     assert!(!shown.contains("Type "), "nothing is asked: {shown}");
-    for done in ["1/6 node: running", "2/6 owner passphrase: set already", "3/6 terms 2026-11-01: acknowledged already", format!("4/6 signed in already as {wallet}").as_str()] {
+    for done in ["1/6 node: running", "2/6 owner passphrase: set already", "3/6 terms 2026-11-01: acknowledged already", format!("4/6 account: signed in already as {wallet}").as_str()] {
         assert!(shown.contains(done), "{done}: {shown}");
     }
     drop(node);

@@ -1123,9 +1123,11 @@ fn own_usage() -> ExitCode {
         "usage: unbrowse <command>\n\n\
          Commands:\n\
          \x20 app      Open the Unbrowse desktop app\n\
+         \x20 onboard  Guided setup (includes optional sign up and login)\n\
          \x20 connect  Connect your AI apps (Claude, Cursor, ChatGPT, and more)\n\
          \x20 status   Check whether Unbrowse is running\n\
-         \x20 sign-in  Sign in to your Unbrowse account\n\
+         \x20 sign-up  Create an Unbrowse account (optional)\n\
+         \x20 login    Log in to your Unbrowse account (optional)\n\
          \x20 update   Check for and install updates\n\n\
          Run 'unbrowse --help-all' for developer and protocol commands."
     );
@@ -1137,8 +1139,8 @@ fn own_usage_all() -> ExitCode {
     println!(
         "usage: unbrowse app | unbrowse start [--from <tag>] | unbrowse install [--skill] [--commands] [--dry-run] | unbrowse skill [dir] | unbrowse where\n\
          \x20      unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words] | unbrowse call <id> [name=value …]\n\
-         \x20      unbrowse connect | unbrowse mcp [--agent <n|first>] | unbrowse agent new | unbrowse vault … | unbrowse session …\n\
-         \x20      unbrowse update [channel …] | unbrowse restart | unbrowse share … | unbrowse sign-in … | unbrowse browser …\n\
+         \x20      unbrowse onboard … | unbrowse connect | unbrowse mcp [--agent <n|first>] | unbrowse agent new | unbrowse vault … | unbrowse session …\n\
+         \x20      unbrowse update [channel …] | unbrowse restart | unbrowse share … | unbrowse sign-up | unbrowse login | unbrowse sign-in … | unbrowse browser …\n\
          The node's own commands are read by the node, so every word the node takes is an unbrowse command too."
     );
     ExitCode::SUCCESS
