@@ -799,7 +799,12 @@ impl Ref {
 /// domain. Written by hand from what each publishes, never guessed from a shared name: a domain that only looks like
 /// one of these (`amazon.xyz`) is another site, and so is every site not listed.
 const OFFICIAL_SITES: &[&[&str]] = &[
-    &["amazon.com", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.it", "amazon.es", "amazon.ca", "amazon.co.jp", "amazon.com.au", "amazon.in", "amazon.sg"],
+    &[
+        "amazon.com", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.it", "amazon.es",
+        "amazon.ca", "amazon.co.jp", "amazon.com.au", "amazon.in", "amazon.sg", "amazon.com.sg",
+        "amazon.nl", "amazon.pl", "amazon.se", "amazon.com.be", "amazon.com.br", "amazon.com.mx",
+        "amazon.com.tr", "amazon.ae", "amazon.sa", "amazon.eg", "amazon.co.za", "amazon.ie",
+    ],
     &["google.com", "youtube.com"],
     &["microsoft.com", "live.com", "office.com", "microsoftonline.com"],
     &["apple.com", "icloud.com"],
@@ -2357,10 +2362,15 @@ mod tests {
     #[test]
     fn a_login_saved_for_one_official_domain_fills_on_the_sites_other_official_domains() {
         let com = Ref::parse("vault:amazon.com:me").unwrap();
-        for twin in ["amazon.co.uk", "www.amazon.de", "smile.amazon.co.jp", "amazon.com.au"] {
+        for twin in ["amazon.co.uk", "www.amazon.de", "smile.amazon.co.jp", "amazon.com.au", "amazon.sg", "www.amazon.com.sg"] {
             assert!(com.fits(twin), "{twin} is an official Amazon domain");
         }
         assert!(com.fits_page("https://www.amazon.co.uk/ap/signin") && !com.fits_page("http://www.amazon.co.uk/ap/signin"), "https only, as on its own site");
+        let com_sg = Ref::parse("vault:amazon.com.sg:me").unwrap();
+        assert!(com_sg.fits_page("https://www.amazon.sg/ap/signin"), "amazon.com.sg login fills on amazon.sg");
+        let sg = Ref::parse("vault:amazon.sg:me").unwrap();
+        assert!(sg.fits_page("https://www.amazon.com.sg/ap/signin"), "amazon.sg login fills on amazon.com.sg");
+        assert!(!com_sg.fits("amazon.com.sg.evil.example"));
         let uk = Ref::parse("vault:amazon.co.uk:me").unwrap();
         assert!(uk.fits("amazon.com") && uk.fits("amazon.de"), "the other way round too");
         for fake in ["amazon.co.uk.evil.example", "amazon.xyz", "amazon-co-uk.com", "amazoon.com", "notamazon.de", "amazon.evil.example", "co.uk"] {
