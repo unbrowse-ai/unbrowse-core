@@ -1528,11 +1528,19 @@ test "a node that can't start yet says the one amount that starts it; sharing is
     t.settle(1);
     try std.testing.expect(t.hasText("Sharing is on"));
     try std.testing.expect(t.hasText("Add $0.80 to start"));
+    try std.testing.expect(t.containsText("Top up USDC"));
+    try std.testing.expect(t.containsText("earn USDC"));
     try std.testing.expect(!t.containsText("gas"));
     try t.clickText("Add funds");
     try std.testing.expectEqualStrings("add_funds {}", a.store.lastLog());
     try t.clickText("Got it");
     try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"share_notice_seen\":true") != null);
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Add $0.80 to start."));
+    try std.testing.expect(t.containsText("Top up USDC"));
+    try std.testing.expect(t.containsText("earn USDC"));
+    try std.testing.expect(!t.containsText("gas"));
 }
 
 const money_empty = "{\"balance\":\"0.00\",\"available_to_spend\":\"0.00\",\"needed_to_start\":\"0.80\",\"add_funds_url\":\"https://unbrowse.ai/fund/#node=0x1234567890abcdef1234567890abcdef12345678&chain=5042002&min=0.80&nonce=n1\",\"payments\":\"open\"," ++
@@ -3299,6 +3307,10 @@ test "with payments not open the badge shows the count and no dead top-up" {
     try std.testing.expect(!t.containsText("Top up"));
     try std.testing.expectError(error.TextNotFound, t.clickText("$0.00  Top up"));
     try std.testing.expectEqualStrings("", a.store.lastLog());
+    // Money screen itself must also avoid encouraging deposits when payments are not open.
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(!t.containsText("Top up USDC"));
 }
 
 test "simple mode screens render cleanly without protocol jargon" {

@@ -1,0 +1,22 @@
+{
+  "claim": "CLI (unbrowse-node money, wallet) and desktop Wallet/Overview top-up copy clearly state that topping up USDC lets the node register, list routes, and earn USDC when other agents use them",
+  "test": [
+    "python3",
+    "-I",
+    ".contracts/regressions/topup_earn_copy.py"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/main.rs",
+    "unbrowse-node/window/src/screens/wallet.zig",
+    "unbrowse-node/window/src/screens/overview.zig",
+    "unbrowse-node/window/src/look.zig"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/topup_earn_copy.py"
+  ],
+  "qualified": {
+    "at": "2026-12-02T04:14:31.099835+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

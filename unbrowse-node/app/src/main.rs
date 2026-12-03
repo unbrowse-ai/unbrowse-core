@@ -1162,18 +1162,68 @@ fn wallet_show(bare: bool, copy: bool) -> i32 {
     0
 }
 
+/// Recommended USDC transfer to close a gas shortfall while leaving enough after identity registration for an empty node.
+fn suggested_topup_usdc(have: alloy::primitives::U256, need: alloy::primitives::U256) -> f64 {
+    let shortfall = (chain::gas_f(need.saturating_sub(have)) * 100.0).ceil() / 100.0;
+    if have.is_zero() {
+        link::IDENTITY_USDC + shortfall
+    } else {
+        shortfall.max(0.01)
+    }
+}
+
+/// What `wallet_lines` adds when a live node does not yet hold enough gas for a write.
+fn short_of_gas_line(net: &arc::Network, who: alloy::primitives::Address, have: alloy::primitives::U256, need: alloy::primitives::U256) -> String {
+    let suggested = suggested_topup_usdc(have, need);
+    format!(
+        "  short of gas: {}; top up about {suggested:.2} USDC once to register your node, list routes, and earn USDC",
+        chain::needs_gas(net, who, have, need),
+    )
+}
+
+/// The third line of `wallet_lines`, tailored to whether the node is on devnet, a live network with a verified
+/// Settlement deployment, or a live network where payments aren't open yet.
+fn wallet_intro_line(mode: &Result<chain::Mode, String>, usable: bool) -> &'static str {
+    match mode {
+        Ok(chain::Mode::Devnet) => "  with no sign-in. Local devnet test wallet; the devnet tops up its own gas.",
+        Ok(chain::Mode::Live(_)) if usable => {
+            "  with no sign-in. Top up USDC on Arc here to register your node, list routes, and earn USDC when other agents fetch them (and pay for calls)."
+        }
+        Ok(chain::Mode::Live(_)) => "  with no sign-in. Payments aren't open on this network yet.",
+        Err(_) => "  with no sign-in. Send USDC on Arc here once connected.",
+    }
+}
+
+/// Extra gas guidance line after `gas: <n> USDC`, if any.
+fn wallet_gas_note(mode: &chain::Mode, who: alloy::primitives::Address, have: alloy::primitives::U256, need: alloy::primitives::U256, usable: bool) -> Option<String> {
+    match mode {
+        chain::Mode::Live(l) if have < need => {
+            if usable {
+                Some(short_of_gas_line(l.net, who, have, need))
+            } else {
+                let suggested = suggested_topup_usdc(have, need);
+                Some(format!("  short of gas: {}; a node needs about {suggested:.2} USDC once, for its identity", chain::needs_gas(l.net, who, have, need)))
+            }
+        }
+        chain::Mode::Devnet => Some("  the devnet tops up its own gas".into()),
+        _ => None,
+    }
+}
+
 /// What plain `wallet` says, after the address: the linked owner, the network, and the address's gas there.
 fn wallet_lines(me: &str) -> Vec<String> {
+    let mode = chain::chosen();
     let mut out = vec![
         format!("this node's wallet: {me}"),
         "  an Arc wallet made from the node's own key: the node joins the network with it, pays its gas and earns into it,".into(),
-        "  with no sign-in. Send USDC on Arc here. `unbrowse-node wallet export` writes it out for another wallet app.".into(),
+        wallet_intro_line(&mode, false).into(),
+        "  `unbrowse-node wallet export` writes it out for another wallet app.".into(),
     ];
     out.push(match link::load(me) {
         Some(l) => format!("linked wallet: {} (withdrawals go there)", l.owner),
         None => "linked wallet: none; the node pays and earns with its own wallet (`unbrowse-node sign-in` links another)".into(),
     });
-    let mode = match chain::chosen() {
+    let mode = match mode {
         Ok(m) => m,
         Err(e) => {
             out.push(format!("network: {e}"));
@@ -1189,29 +1239,47 @@ fn wallet_lines(me: &str) -> Vec<String> {
         Ok(a) => a,
         Err(_) => return out,
     };
-    let read = async {
-        use alloy::providers::Provider;
-        let p = rpc::ProviderBuilder::new().connect_http(rpc.clone());
-        let have = p.get_balance(who).await.map_err(|e| e.to_string())?;
-        let price = crate::chain::gas_price(&p).await?;
-        Ok::<_, String>((have, price))
-    };
     let got = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())
-        .and_then(|rt| rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), read).await.map_err(|_| "no answer in 5 seconds".to_string()).and_then(|r| r) }));
+        .and_then(|rt| {
+            rt.block_on(async {
+                use alloy::providers::Provider;
+                let p = rpc::ProviderBuilder::new().connect_http(rpc.clone());
+                let (have, price) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let have = p.get_balance(who).await.map_err(|e| e.to_string())?;
+                    let price = crate::chain::gas_price(&p).await?;
+                    Ok::<_, String>((have, price))
+                })
+                .await
+                .map_err(|_| "no answer in 5 seconds".to_string())??;
+                // Verify Settlement conformance in a separate best-effort timeout so a slow/rate-limited probe never hides gas.
+                let usable = match &mode {
+                    chain::Mode::Live(l) => match chain::network_file(l.net).ok().and_then(|f| f.deployment.map(|d| (d, f.epoch_blocks))) {
+                        Some((d, eb)) => tokio::time::timeout(std::time::Duration::from_secs(5), chain::usable(&p, l.net, &d, eb)).await.is_ok_and(|r| r.is_ok()),
+                        None => false,
+                    },
+                    chain::Mode::Devnet => false,
+                };
+                Ok::<_, String>((have, price, usable))
+            })
+        });
     match (got, &mode) {
-        (Ok((have, price)), mode) => {
+        (Ok((have, price, has_code)), mode) => {
+            out[2] = wallet_intro_line(&Ok(mode.clone()), has_code).into();
             out.push(format!("gas: {} USDC", chain::gas_f(have)));
             let need = alloy::primitives::U256::from(price) * alloy::primitives::U256::from(chain::WRITE_GAS) * alloy::primitives::U256::from(2u64);
-            match mode {
-                chain::Mode::Live(l) if have < need => out.push(format!("  short of gas: {}; a node that only earns needs about {} USDC once, for its identity", chain::needs_gas(l.net, who, have, need), link::IDENTITY_USDC)),
-                chain::Mode::Devnet => out.push("  the devnet tops up its own gas".into()),
-                _ => {}
+            if let Some(note) = wallet_gas_note(mode, who, have, need, has_code) {
+                out.push(note);
             }
         }
-        (Err(e), _) => out.push(format!("gas: couldn't read it from {rpc} ({e})")),
+        (Err(e), _) => {
+            if matches!(&mode, chain::Mode::Live(_)) {
+                out[2] = wallet_intro_line(&Err(e.clone()), false).into();
+            }
+            out.push(format!("gas: couldn't read it from {rpc} ({e})"));
+        }
     }
     out
 }
@@ -2092,32 +2160,52 @@ fn browser_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Formats `unbrowse-node money` output from the owner `money` JSON payload.
+/// Keeps `Add $<n> to start.` and `Add funds: <url>` on their own lines so callers (`parseMoney`) can parse them.
+fn money_lines(v: &serde_json::Value) -> Vec<String> {
+    let s = |k: &serde_json::Value| k.as_str().unwrap_or("0.00").to_string();
+    let mut out = Vec::new();
+    let needs_start = s(&v["needed_to_start"]) != "0.00";
+    match v["payments"].as_str() {
+        Some("not_open") => out.push("Payments aren't open on this network yet.".into()),
+        Some("offline") => out.push("Payments offline: the node can't reach the network now; it tries again by itself.".into()),
+        Some("starting") => out.push("Starting: the node is still connecting to the network.".into()),
+        _ => {
+            let is_test = v["payments"] == "test";
+            let test = if is_test { " (test mode)" } else { "" };
+            out.push(format!("Balance: ${}{test}", s(&v["balance"])));
+            out.push(format!("Available to spend: ${}", s(&v["available_to_spend"])));
+            if needs_start {
+                out.push(format!("Add ${} to start.", s(&v["needed_to_start"])));
+                if is_test {
+                    out.push("  Test mode: add test funds to try listing routes and paying for calls on your local devnet.".into());
+                } else {
+                    out.push("  Top up USDC to list routes and earn USDC when other agents use them, plus cover registration and calls.".into());
+                }
+            }
+        }
+    }
+    for a in v["agents"].as_array().into_iter().flatten() {
+        out.push(format!("  {}: ${} of a ${} daily limit spent today", a["name"].as_str().unwrap_or_default(), s(&a["spent_today"]), s(&a["daily_limit"])));
+    }
+    let e = &v["earnings"];
+    out.push(format!("Earnings: ${} ready to take (`unbrowse-node coin` lists your route coins and what their stake earned)", s(&e["available"])));
+    if let Some(url) = v["add_funds_url"].as_str() {
+        out.push(format!("Add funds: {url}"));
+        if !needs_start && v["payments"] != "test" {
+            out.push("  Top up USDC to list routes and earn USDC when other agents use them, and pay for calls.".into());
+        }
+    }
+    out
+}
+
 /// `unbrowse-node money`: the balance in dollars, what agents can spend, what starts the node, each agent's daily
 /// limit, earnings, and where to add funds (`money`).
 fn money_cli() -> i32 {
     match owner_call("money", serde_json::json!({})) {
         Ok(v) => {
-            let s = |k: &serde_json::Value| k.as_str().unwrap_or("0.00").to_string();
-            match v["payments"].as_str() {
-                Some("not_open") => println!("Payments aren't open on this network yet."),
-                Some("offline") => println!("Payments offline: the node can't reach the network now; it tries again by itself."),
-                Some("starting") => println!("Starting: the node is still connecting to the network."),
-                _ => {
-                    let test = if v["payments"] == "test" { " (test mode)" } else { "" };
-                    println!("Balance: ${}{test}", s(&v["balance"]));
-                    println!("Available to spend: ${}", s(&v["available_to_spend"]));
-                    if s(&v["needed_to_start"]) != "0.00" {
-                        println!("Add ${} to start.", s(&v["needed_to_start"]));
-                    }
-                }
-            }
-            for a in v["agents"].as_array().into_iter().flatten() {
-                println!("  {}: ${} of a ${} daily limit spent today", a["name"].as_str().unwrap_or_default(), s(&a["spent_today"]), s(&a["daily_limit"]));
-            }
-            let e = &v["earnings"];
-            println!("Earnings: ${} ready to take (`unbrowse-node coin` lists your route coins and what their stake earned)", s(&e["available"]));
-            if let Some(url) = v["add_funds_url"].as_str() {
-                println!("Add funds: {url}");
+            for line in money_lines(&v) {
+                println!("{line}");
             }
             0
         }
