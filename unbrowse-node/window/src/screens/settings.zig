@@ -303,7 +303,7 @@ pub fn shareHint(mode: []const u8) []const u8 {
 
 /// Share routes I learn: which routes the node lists by itself, and delisting them all.
 fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64) void {
-    const sec = section(c, "Share routes I learn", "Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing costs you nothing: the node signs each listing, and the first payment for it puts it on the chain. It shares a bounded number a day.");
+    const sec = section(c, "Share routes I learn", "Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing costs you nothing: the node signs each listing, and the first payment for it puts it on the chain.");
     defer sec.end();
     {
         const r = ui.div(c).row().gap(4).itemsCenter();
@@ -317,8 +317,12 @@ fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64) void {
             }
         }
     }
-    const day: f64 = per_day orelse if (std.mem.eql(u8, mode, "all")) 20 else if (std.mem.eql(u8, mode, "off")) 0 else 5;
-    look.small(c, if (std.mem.eql(u8, mode, "off")) shareHint(mode) else c.print("{s} At most {d} a day.", .{ shareHint(mode), @as(u64, @intFromFloat(day)) }));
+    look.small(c, if (std.mem.eql(u8, mode, "off"))
+        shareHint(mode)
+    else if (per_day) |day|
+        c.print("{s} At most {d} a day.", .{ shareHint(mode), @as(u64, @intFromFloat(day)) })
+    else
+        shareHint(mode));
     const r = ui.div(c).row().wFull().gap(8).itemsCenter();
     defer r.end();
     if (look.secondary(c, "Delist every route", .{ .loading = a.store.isBusy("delist_all") })) a.store.act(.generic, "delist_all", "delist_all", "{}");

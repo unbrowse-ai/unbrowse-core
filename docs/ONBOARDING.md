@@ -208,7 +208,7 @@ Arc's own CCTP v2 or Gateway (`other_chains`). A write the node can't pay for is
 4. **Join the network.** With its own wallet, no sign-in: the node registers itself once, from its balance, publishes
    where it is, and joins ([NETWORK.md](NETWORK.md)).
 5. **List.** Once the node is on the network, after it has shown you which routes it will share, in the default `used` mode a
-   route is listed once your agents have used it successfully on 3 days or 5 times, at most 5 a day; the first
+   route is listed once your agents have used it successfully on 3 days or 5 times; the first
    listing sets the node's fee to $0.01 ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 6. **Earn.** Another node's agent fetches your route and its use passes, and the usage is collected automatically.
    65% of the fee is the route's share. Before route staking opens on your entry, that share is owed to you in USDC as its

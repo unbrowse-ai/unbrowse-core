@@ -1734,6 +1734,18 @@
         "coin": {
           "type": "string"
         },
+        "site": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "what": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "bps": {
           "type": "integer"
         },
@@ -1768,6 +1780,8 @@
       "required": [
         "entry",
         "coin",
+        "site",
+        "what",
         "bps",
         "unb",
         "coins",
@@ -2205,6 +2219,24 @@
         "entry": {
           "type": "string"
         },
+        "site": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "what": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "state": {
           "type": "string",
           "enum": [
@@ -2249,6 +2281,9 @@
       "required": [
         "coin",
         "entry",
+        "site",
+        "what",
+        "route_id",
         "state",
         "held",
         "lots",
@@ -4881,7 +4916,10 @@
           "$ref": "#/types/ShareMode"
         },
         "per_day": {
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "listed_today": {
           "type": "integer"

@@ -530,11 +530,12 @@ fn the_network_command_says_where_the_peer_network_stands_and_sets_it() {
 fn the_share_command_sets_which_routes_the_node_lists() {
     let home = home("share");
     assert!(run(&home, &["share"]).out.starts_with("used: the node lists the routes your agents keep using"));
-    assert!(run(&home, &["share", "all"]).out.starts_with("all: the node lists every route it learns once it has run successfully, at most 20 a day"));
+    assert_eq!(run(&home, &["share", "all"]).out, "all: the node lists every route it learns once it has run successfully\n");
     assert!(run(&home, &["share", "status"]).out.starts_with("all: the node lists every route the node learns"));
     assert!(run(&home, &["share", "used"]).out.starts_with("used: the node lists a route once your agents keep using it"));
     assert!(run(&home, &["share", "off"]).out.starts_with("off: the node lists nothing by itself; what is listed stays listed"));
     assert_eq!(run(&home, &["share", "per-day", "5"]).out, "from now the node lists at most 5 routes a day by itself\n");
+    assert_eq!(run(&home, &["share", "per-day", "none"]).out, "from now the node has no daily listing limit\n");
     let r = run(&home, &["share", "per-day", "x"]);
     assert_eq!((r.code, r.err.as_str()), (Some(1), "the most routes listed a day is a whole number, zero or more\n"));
     let r = run(&home, &["share", "route", "x", "on"]);
