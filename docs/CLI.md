@@ -274,7 +274,7 @@ Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 | `share` \| `share status` | The mode, today's listings against the cap, what stops listing now, and each route's standing (`shared`, `not yet: used on 1 of 3 days, 2 of 5 runs`, `kept off by you` and so on). From the running node, or from the files when it isn't running |
 | `share used` \| `share all` \| `share off` | Sets the mode; at once. `off` delists nothing |
 | `share route <id> on\|off` | Shares one route (even before it has earned it) or keeps it off the network from now on; what is listed stays listed until delisted (R2.14a) |
-| `share per-day <n>` | The most routes the node lists by itself in a day |
+| `share per-day <n\|none>` | Sets an optional daily listing cap, or `none` / `unlimited` for no daily cap (the default) |
 | `share delist` | **Running node.** Delists every route this node lists, each kept off until shared again |
 
 ### sign-in

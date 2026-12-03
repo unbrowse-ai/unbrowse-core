@@ -44,7 +44,7 @@ export type Session = W.Session;
 /**
  * The owner's settings. `max_fetch_usdc` is the most the node pays, in USDC, to fetch one route another contributor
  * lists: agents spend up to it on their own, and 0 uses only free routes and the node's own. `share_routes` says which
- * routes the node lists by itself; `list_per_day` caps them (unset: the mode's own).
+ * routes the node lists by itself; `list_per_day` optionally caps them (unset: no daily limit).
  */
 export type Settings = W.Settings;
 

@@ -329,8 +329,8 @@ shares grows at a pace they can review:
 
 | Mode | Lists | A day, unless the owner sets `list_per_day` |
 |---|---|---|
-| `used` (the default) | a route once the node's agents keep using it: passed on 3 different days, or 5 times (`DAYS_EARNED`, `RUNS_EARNED`). The most used first | 5 |
-| `all` | every route, once it has run successfully once | 20 |
+| `used` (the default) | a route once the node's agents keep using it: passed on 3 different days, or 5 times (`DAYS_EARNED`, `RUNS_EARNED`). The most used first | unlimited |
+| `all` | every route, once it has run successfully once | unlimited |
 | `off` | nothing by itself | 0 |
 
 A release can change the default for fresh installs with `UNBROWSE_SHARE_DEFAULT` at build time

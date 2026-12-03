@@ -831,6 +831,11 @@ pub async fn poke_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec
 pub struct FirstBuy {
     pub entry: String,
     pub coin: String,
+    /// The site (domain) and description of the route whose coin was launched, when known locally.
+    #[serde(default)]
+    pub site: Option<String>,
+    #[serde(default)]
+    pub what: Option<String>,
     /// The share of the wallet's UNB it spent, in basis points, and the UNB that was.
     pub bps: u32,
     pub unb: f64,
@@ -1206,12 +1211,27 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
             continue;
         }
         let coin = coin_address(c.route_coins, c.route_coin_implementation, entry);
-        let mut record = FirstBuy { entry: format!("{entry:#x}"), coin: format!("{coin:#x}"), bps, unb: unb_f(units), coins: 0.0, units: "0".into(), delay, launch_tx: None, stake_tx: None, at: store::now() };
+        let label = route_labels(&d).remove(&entry);
+        let mut record = FirstBuy {
+            entry: format!("{entry:#x}"),
+            coin: format!("{coin:#x}"),
+            site: label.as_ref().map(|l| l.site.clone()),
+            what: label.as_ref().map(|l| l.what.clone()),
+            bps,
+            unb: unb_f(units),
+            coins: 0.0,
+            units: "0".into(),
+            delay,
+            launch_tx: None,
+            stake_tx: None,
+            at: store::now(),
+        };
         let mut kept = first_buys();
         kept.push(record.clone());
         keep_first_buys(&kept)?;
+        let described = label.as_ref().map(|l| format!("{} ({}, entry {entry:#x})", l.what, l.site)).unwrap_or_else(|| format!("entry {entry:#x}"));
         let told = format!(
-            "Your listing's first buy: {}% of your spendable wallet balance ({} UNB) launched entry {entry:#x}'s coin, and the coins it bought are staked for you with a {delay} s exit delay (`unbrowse-node coin dev-buy` sets the share; 0 turns it off)",
+            "Your listing's first buy: {}% of your spendable wallet balance ({} UNB) launched {described}'s coin, and the coins it bought are staked for you with a {delay} s exit delay (`unbrowse-node coin dev-buy` sets the share; 0 turns it off)",
             f64::from(bps) / 100.0,
             unb_f(units)
         );
@@ -2014,11 +2034,48 @@ pub struct LotView {
     pub ready_at: u64,
 }
 
+/// Human-readable route identity for an on-chain entry, resolved locally from this node's routes, listing books, and
+/// held routes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteLabel {
+    pub site: String,
+    pub what: String,
+    pub route_id: Option<String>,
+}
+
+/// Resolves every entry this node knows about (`held.json`, `known-listings-*.json`, `listings-*.json`, and local
+/// `routes/*.json`) to its site, description, and optional local route id. Local routes win over listings book entries,
+/// which win over held routes.
+pub fn route_labels(d: &Deployment) -> HashMap<B256, RouteLabel> {
+    let mut labels: HashMap<B256, RouteLabel> = HashMap::new();
+    for h in store::load_held() {
+        if let Ok(entry) = h.entry_id.parse::<B256>() {
+            labels.insert(entry, RouteLabel { site: h.site, what: h.description, route_id: None });
+        }
+    }
+    for (entry, (site, what)) in crate::listing::held_names(d) {
+        labels.insert(entry, RouteLabel { site, what, route_id: None });
+    }
+    for r in store::load_routes() {
+        let entry_str = r.listing.as_ref().map(|l| l.entry_id.as_str()).or_else(|| r.fetched.as_ref().map(|f| f.entry_id.as_str()));
+        if let Some(entry) = entry_str.and_then(|s| s.parse::<B256>().ok()) {
+            labels.insert(entry, RouteLabel { site: r.site, what: r.what, route_id: Some(r.id) });
+        }
+    }
+    labels
+}
+
 /// What a wallet holds of one coin, for the Money screen.
 #[derive(Clone, Debug, Serialize)]
 pub struct Holding {
     pub coin: String,
     pub entry: String,
+    /// The site (domain) of the route this coin is for, when this node knows its route or listing.
+    pub site: Option<String>,
+    /// What the route does (its description), when this node knows its route or listing.
+    pub what: Option<String>,
+    /// This node's local route id for this entry, if the route is kept on this node.
+    pub route_id: Option<String>,
     /// `RouteCoins.stateOf`: "trading" or "not launched".
     pub state: &'static str,
     /// Unstaked coins in the wallet.
@@ -2094,6 +2151,7 @@ pub async fn holdings_of(chain: &Chain, who: Address) -> Result<Holdings, String
         unb_usd: unb_usd(&p, &d).await,
         ..Holdings::default()
     };
+    let labels = route_labels(&d);
     for coin in coins_held(chain, who).await? {
         let Ok(v) = verify_coin_at(&p, &d, coin).await else { continue };
         let held = RouteCoin::new(coin, &p).balanceOf(who).call().await.map_err(e)?;
@@ -2102,9 +2160,13 @@ pub async fn holdings_of(chain: &Chain, who: Address) -> Result<Holdings, String
         let latest = st.latestPassed(v.entry, who).call().await.map_err(e)?;
         let price = unb_f(rc.priceOf(coin).call().await.map_err(e)?);
         let staked: U256 = lots.iter().fold(U256::ZERO, |a, l| a + l.earning + l.pending + l.unstaking);
+        let label = labels.get(&v.entry);
         out.coins.push(Holding {
             coin: format!("{coin:#x}"),
             entry: format!("{:#x}", v.entry),
+            site: label.map(|l| l.site.clone()),
+            what: label.map(|l| l.what.clone()),
+            route_id: label.and_then(|l| l.route_id.clone()),
             state: state_name(rc.stateOf(coin).call().await.map_err(e)?),
             held: unb_f(held),
             lots: lots.iter().map(|l| LotView { delay: l.delay, earning: unb_f(l.earning), pending: unb_f(l.pending), unstaking: unb_f(l.unstaking), ready_at: l.readyAt }).collect(),
@@ -2654,9 +2716,9 @@ mod tests {
         let launch_key = coin_key("launch", entry);
         assert!(is_tracked_auto_coin_inflight(&fb_key));
         assert!(!is_tracked_auto_coin_inflight(&launch_key), "manual launch without pending FirstBuy recovers in inflight::pass");
-        keep_first_buys(&[FirstBuy { entry: format!("{entry:#x}"), coin: format!("{:#x}", key.1), bps: 100, unb: 1.0, coins: 0.0, units: String::new(), delay: 3600, launch_tx: None, stake_tx: None, at: 1 }]).unwrap();
+        keep_first_buys(&[FirstBuy { entry: format!("{entry:#x}"), coin: format!("{:#x}", key.1), site: None, what: None, bps: 100, unb: 1.0, coins: 0.0, units: String::new(), delay: 3600, launch_tx: None, stake_tx: None, at: 1 }]).unwrap();
         assert!(is_tracked_auto_coin_inflight(&launch_key), "auto first-buy launch with pending FirstBuy waits for launch_listed");
-        keep_first_buys(&[FirstBuy { entry: format!("{entry:#x}"), coin: format!("{:#x}", key.1), bps: 100, unb: 1.0, coins: 1.0, units: "1".into(), delay: 3600, launch_tx: Some("0x1".into()), stake_tx: None, at: 1 }]).unwrap();
+        keep_first_buys(&[FirstBuy { entry: format!("{entry:#x}"), coin: format!("{:#x}", key.1), site: None, what: None, bps: 100, unb: 1.0, coins: 1.0, units: "1".into(), delay: 3600, launch_tx: Some("0x1".into()), stake_tx: None, at: 1 }]).unwrap();
         assert!(!is_tracked_auto_coin_inflight(&launch_key));
         assert!(!is_tracked_auto_coin_inflight("deposit 1"));
         // Without a proven `bought` receipt, balance increases (e.g. independent coin transfer) are NEVER staked.
@@ -2778,5 +2840,77 @@ mod tests {
         assert_eq!(stake_event(&as_log(noted.encode_log_data())), Some(StakeEvent::Noted { entry, wallet, epoch: 4, passed: false }));
         let other = CoinStakes::FetchDelaySet { wallet, delay: 60 };
         assert_eq!(stake_event(&as_log(other.encode_log_data())), None);
+    }
+
+    #[test]
+    fn route_coin_holdings_carry_route_site_and_description() {
+        let _home = store::scratch_home("route-coin-labels");
+        let d = Deployment { chain_id: 31337, settlement: Address::repeat_byte(0x5e), ..Deployment::default() };
+        let e_local = B256::repeat_byte(0x11);
+        let e_held = B256::repeat_byte(0x22);
+        let e_unknown = B256::repeat_byte(0x33);
+
+        let mut local_route: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "r-hn",
+            "site": "hn.algolia.com",
+            "what": "Search Hacker News stories",
+            "method": "GET",
+            "path": "/api/v1/search",
+            "root": "https://hn.algolia.com/",
+            "inputs": [],
+            "steps": 1,
+            "browser_assisted": false,
+            "write": false,
+            "provisional": false,
+            "learned_at": 1,
+            "graph": { "steps": [], "provisional": false }
+        }))
+        .unwrap();
+        local_route.listing = Some(store::Listing { entry_id: format!("{e_local:#x}"), tx: String::new(), listed_at: 1, live: true });
+        store::save_route(&local_route).unwrap();
+
+        store::save_held(&[store::HeldRoute {
+            entry_id: format!("{e_held:#x}"),
+            site: "crates.io".into(),
+            contributor: format!("{:#x}", Address::repeat_byte(0xaa)),
+            description: "Search Rust crates".into(),
+            fee: 0.01,
+            held_at: 1,
+        }])
+        .unwrap();
+
+        let labels = route_labels(&d);
+        assert_eq!(
+            labels.get(&e_local),
+            Some(&RouteLabel { site: "hn.algolia.com".into(), what: "Search Hacker News stories".into(), route_id: Some("r-hn".into()) })
+        );
+        assert_eq!(
+            labels.get(&e_held),
+            Some(&RouteLabel { site: "crates.io".into(), what: "Search Rust crates".into(), route_id: None })
+        );
+        assert_eq!(labels.get(&e_unknown), None);
+
+        let holding = Holding {
+            coin: format!("{:#x}", Address::repeat_byte(0xc1)),
+            entry: format!("{e_local:#x}"),
+            site: labels.get(&e_local).map(|l| l.site.clone()),
+            what: labels.get(&e_local).map(|l| l.what.clone()),
+            route_id: labels.get(&e_local).and_then(|l| l.route_id.clone()),
+            state: "trading",
+            held: 10.0,
+            lots: vec![],
+            owed_usdc: 0.0,
+            parked_usdc: 0.0,
+            checked: true,
+            latest_passed: true,
+            price: 0.01,
+            value_unb: 0.1,
+            value_usd: Some(0.05),
+        };
+        let v = serde_json::to_value(&holding).unwrap();
+        assert_eq!(v["site"], "hn.algolia.com");
+        assert_eq!(v["what"], "Search Hacker News stories");
+        assert_eq!(v["route_id"], "r-hn");
+        crate::apischema::check(&crate::apischema::r("Holding"), &v, &crate::apischema::types()).unwrap();
     }
 }
