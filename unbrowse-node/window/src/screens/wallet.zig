@@ -88,13 +88,6 @@ pub fn view(a: *App, c: *ui.Context) void {
         const balance = ui.motion.number(c, "balance", @floatCast(num(m.balance)), look.change);
         look.stat(c, "Balance", dollars(c, c.print("{d:.2}", .{balance})), "", c.print("{s} available to spend now", .{dollars(c, m.available_to_spend)}), true);
         c.end();
-        const unb_val = if (num(m.unb_held) > 0) num(m.unb_held) else w.unb_held;
-        if (unb_val > 0) {
-            card(c);
-            const sub = if (m.unb_usd) |usd| c.print("about {s}", .{dollars(c, usd)}) else "Used for route coin staking";
-            look.stat(c, "UNB", c.print("{s} UNB", .{fmt.unb(fa, unb_val)}), "", sub, false);
-            c.end();
-        }
     }
     if (a.money_arrived > 0 and a.now - a.money_arrived_at < 60) look.status(c, .ok, c.print("Your balance rose by ${s}.", .{fmt.usdcd(fa, a.money_arrived, 2)}));
     if (num(m.needed_to_start) > 0) {

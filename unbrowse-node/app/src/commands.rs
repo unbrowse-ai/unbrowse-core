@@ -47,16 +47,6 @@ fn args(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required })
 }
 
-/// Decodes a `save_settings` payload while preserving stored `coin_feedback_stake_bps` when omitted by an older client,
-/// so saving an unrelated setting never silently re-enables feedback staking after the owner turned it off.
-fn decode_settings(raw: &Value) -> Result<store::Settings, String> {
-    let mut s: store::Settings = serde_json::from_value(raw.clone()).map_err(|e| format!("settings: {e}"))?;
-    if raw.get("coin_feedback_stake_bps").is_none() {
-        s.coin_feedback_stake_bps = store::load_settings().coin_feedback_stake_bps;
-    }
-    Ok(s)
-}
-
 fn none() -> Value {
     args(json!({}), &[])
 }
@@ -135,13 +125,7 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
                     w.nonce,
                     crate::store::now().saturating_sub(w.at) / 60
                 ),
-                None => match crate::chain::pending_show_by_key(&key) {
-                    Some(ps) => format!(
-                        "Something on this computer is asking Unbrowse to forget a pending listing show ({}, nonce {}): if it may still land, delisting could miss it. {only} Allow it only once you have checked on the chain that its nonce was replaced.",
-                        ps.tx, ps.nonce
-                    ),
-                    None => format!("Something on this computer is asking Unbrowse to forget a write it signed, \"{key}\", which it doesn't keep. {only}"),
-                },
+                None => format!("Something on this computer is asking Unbrowse to forget a write it signed, \"{key}\", which it doesn't keep. {only}"),
             })
         }
         "wallet_phrase" => Some(format!("Something on this computer is asking Unbrowse for this node's recovery phrase, which opens its wallet. {only}")),
@@ -246,7 +230,7 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             let was = store::load_settings().coin_dev_buy_bps;
             let to = a.get("bps").and_then(Value::as_u64);
             to.is_none_or(|b| b > u64::from(was.max(store::COIN_DEV_BUY_BPS))).then(|| {
-                format!("Something on this computer is asking Unbrowse to launch the coin of each entry it lists with a first buy of {} basis points (hundredths of a percent) of your spendable wallet balance (UNB plus USDC above the gas reserve, auto-swapping missing USDC to UNB), by itself (now {was}; {} by default). {only}", number("bps"), store::COIN_DEV_BUY_BPS)
+                format!("Something on this computer is asking Unbrowse to launch the coin of each entry it lists with a first buy of {} basis points (hundredths of a percent) of your wallet's UNB, by itself (now {was}; {} by default). {only}", number("bps"), store::COIN_DEV_BUY_BPS)
             })
         }
         "save_settings" => raised_limits(a.get("settings")?).map(|raised| format!("Something on this computer is asking Unbrowse to change what it does without asking: {raised}. {only}")),
@@ -551,12 +535,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("Settings"),
         sdk_ts: "saveSettings",
         sdk_py: "save_settings",
-        run: |_, a| {
-            Box::pin(async move {
-                let raw: Value = arg(a, "settings")?;
-                out(save_settings(decode_settings(&raw)?)?)
-            })
-        },
+        run: |_, a| Box::pin(async move { out(save_settings(arg(a, "settings")?)?) }),
     },
     // ---- routes ----
     OwnerCommand {
@@ -1083,13 +1062,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || json!({ "type": "object" }),
         sdk_ts: "chainKeptRelease",
         sdk_py: "chain_kept_release",
-        run: |_, a| Box::pin(async move {
-            let key = arg::<String>(a, "key")?;
-            if let Some(ps) = crate::chain::release_pending_show_by_key(&key)? {
-                return out(ps);
-            }
-            out(crate::inflight::let_go_by_owner(&key)?)
-        }),
+        run: |_, a| Box::pin(async move { out(crate::inflight::let_go_by_owner(&arg::<String>(a, "key")?)?) }),
     },
     OwnerCommand {
         name: "wallet_send",
@@ -2336,14 +2309,6 @@ mod tests {
         lower["max_fetch_usdc"] = json!(kept.max_fetch_usdc / 2.0);
         assert!(rt.block_on(owner(&node, "save_settings", json!({ "settings": lower }))).is_ok());
         assert_eq!(crate::owner_dialog::asked_in_test().len(), 10, "nothing was asked for a lower limit");
-        // An older client that omits `coin_feedback_stake_bps` keeps the stored 0 rather than silently resetting to 100.
-        let mut off = store::load_settings();
-        off.coin_feedback_stake_bps = 0;
-        store::save_settings(&off).unwrap();
-        let mut omitted = serde_json::to_value(&off).unwrap();
-        omitted.as_object_mut().unwrap().remove("coin_feedback_stake_bps");
-        assert_eq!(decode_settings(&omitted).unwrap().coin_feedback_stake_bps, 0, "omitted field preserves stored zero");
-        store::save_settings(&kept).unwrap();
         // Nor does a switch that lets routes reach this computer's network or puts the stake behind the node's own acts
         // go on, or the coin listing default go up, without the owner's yes (external security review round 4).
         // Nor anything else that lets the node spend more, sooner, or on another chain (security re-audit CHAIN-6).
@@ -2351,7 +2316,6 @@ mod tests {
             ("private_network", json!(true), "own network"),
             ("bounty_auto", json!(true), "bounty"),
             ("coin_dev_buy_bps", json!(kept.coin_dev_buy_bps + 100), "larger first buy of your UNB"),
-            ("coin_feedback_stake_bps", json!(kept.coin_feedback_stake_bps + 100), "judges it right"),
             ("coin_complete_others", json!(true), "parked coin buys"),
             ("deposit_floor_usdc", json!(kept.deposit_floor_usdc + 100.0), "into the deposit"),
             ("gas_reserve_usdc", json!(0.0), "keep less USDC back"),
