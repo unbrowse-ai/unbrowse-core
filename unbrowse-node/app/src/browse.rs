@@ -307,6 +307,7 @@ fn browser_gone(site: &str) {
     LAST.locked().retain(|(_, s)| s != site);
     forget_approvals(site, None);
     scripts_closed(site, None);
+    unbrowse_learn::proxy::release(&site_of(site));
 }
 
 /// Looks over every site's tabs for ones gone idle, with no command needed to ask: a page handed to an agent that never
