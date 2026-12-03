@@ -234,6 +234,7 @@ fn heard(door: &RemoteDoor, ask: unbrowse_net::McpAsk) -> (u16, Value) {
 /// a call.
 #[test]
 fn the_gateway_signs_an_app_in_through_the_door_only_on_the_owners_yes() {
+    let _one = super::sign_in_tests_one_at_a_time();
     let _home = store::scratch_home("remote-door-authorize");
     turn_on("https://unbrowse.ai").unwrap();
     let door = RemoteDoor { node: node(), arrival: "unbrowse.ai".into(), public: false };

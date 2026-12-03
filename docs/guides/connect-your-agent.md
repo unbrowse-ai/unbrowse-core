@@ -130,7 +130,8 @@ client registration), the node asks its owner in its own dialog, and a yes makes
 days, revocable in Settings). A sign-in asks the owner whenever the node can show a dialog, with nothing to press first
 (graph `gateway.sign-in-asks`): one at a time, at most three an hour that the owner didn't start, and none for an hour
 after a no. With no dialog possible (no screen), the sign-in is refused and the page the person waits on says why; the
-owner then presses "Adding it now? Let a sign-in ask" on Agents, which lets one ask for the next 10 minutes.
+owner turns the address off and on again (Settings, "Use this node from anywhere"), which lets one ask for the next 10
+minutes.
 
 In the window: Agents, **ChatGPT, Claude and Gemini on the web**, **Turn on the address**, **Copy address** (the first run
 offers the same as its second step). From a shell: `unbrowse-node remote on`, which prints the address.

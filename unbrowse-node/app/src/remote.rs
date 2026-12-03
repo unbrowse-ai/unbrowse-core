@@ -526,7 +526,7 @@ async fn mcp_ask(node: Arc<Node>, arrival: String, public: bool, asked: Vec<(Str
 /// the gateway may ask them: long enough to add the URL to an app and connect it.
 pub const SIGN_IN_OPEN: Duration = Duration::from_secs(600);
 /// What a sign-in hears when the owner isn't expecting one.
-pub(crate) const NOT_EXPECTING_SIGN_IN: &str = "this node can't show its owner a dialog to ask about this sign-in: on its computer, open the Unbrowse app and press \"Adding it now? Let a sign-in ask\" on Agents, then connect the app again within 10 minutes";
+pub(crate) const NOT_EXPECTING_SIGN_IN: &str = "this node can't show its owner a dialog to ask about this sign-in: on its computer, turn the address off and on again in the Unbrowse app (Settings, \"Use this node from anywhere\"), then connect the app again within 10 minutes";
 /// The most sign-ins that ask the owner each time the owner opens sign-ins.
 const SIGN_INS_PER_OPENING: usize = 5;
 /// Sign-ins nobody opened that may ask the owner in one hour (graph `gateway.sign-in-asks`).
@@ -622,11 +622,11 @@ fn sign_in_may_ask(open_until: u64, now: u64, screen: Result<(), String>) -> Res
         }
         let mut u = UNOPENED.lock().unwrap_or_else(|p| p.into_inner());
         if now < u.1 {
-            return Err("this node's owner said no to a sign-in in the last hour, so it isn't asking again for now: its owner lets one ask from the Unbrowse app (\"Adding it now? Let a sign-in ask\" on Agents)".into());
+            return Err("this node's owner said no to a sign-in in the last hour, so it isn't asking again for now: its owner lets one ask now if they turn the address off and on again in the Unbrowse app (Settings, \"Use this node from anywhere\")".into());
         }
         u.0.retain(|t| now.saturating_sub(*t) < HOUR_MS);
         if u.0.len() >= UNOPENED_PER_HOUR {
-            return Err("too many sign-ins asked of this node in the last hour: try again later, or its owner lets one ask from the Unbrowse app (\"Adding it now? Let a sign-in ask\" on Agents)".into());
+            return Err("too many sign-ins asked of this node in the last hour: try again later, or its owner lets one ask now if they turn the address off and on again in the Unbrowse app (Settings, \"Use this node from anywhere\")".into());
         }
         u.0.push(now);
         s.2 = true;
@@ -640,7 +640,7 @@ fn sign_in_may_ask(open_until: u64, now: u64, screen: Result<(), String>) -> Res
         return Err("the owner is being asked about another sign-in: try again in a minute".into());
     }
     if s.1 >= SIGN_INS_PER_OPENING {
-        return Err("too many sign-ins asked of this node since its owner opened sign-ins: its owner lets one ask again from the Unbrowse app (\"Adding it now? Let a sign-in ask\" on Agents)".into());
+        return Err("too many sign-ins asked of this node since its owner opened sign-ins: its owner lets one ask again if they turn the address off and on again in the Unbrowse app (Settings, \"Use this node from anywhere\")".into());
     }
     s.1 += 1;
     s.2 = true;
@@ -673,6 +673,14 @@ pub(crate) fn screen_in_test(on: bool) {
 }
 
 /// Forgets the sign-ins nobody opened that asked the owner this hour, and any quiet after a no: a test starts clean.
+/// The sign-in state (`SIGN_INS`, `UNOPENED`) is the process's, so a test that drives a sign-in holds this for its whole
+/// run: run side by side, one test's open question or hour of asks is another's refusal.
+#[cfg(test)]
+pub(crate) fn sign_in_tests_one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 #[cfg(test)]
 pub(crate) fn unopened_reset() {
     *UNOPENED.lock().unwrap_or_else(|p| p.into_inner()) = (Vec::new(), 0);
@@ -1237,6 +1245,7 @@ mod tests {
     /// sign-ins asking; a no is a denial with no key; and past a few asks in one opening the node refuses without asking.
     #[test]
     fn a_sign_in_asks_the_owner_only_while_they_expect_one_and_a_yes_is_a_key_for_the_gateway() {
+        let _one = sign_in_tests_one_at_a_time();
         let _home = store::scratch_home("remote-sign-in");
         let node = node_for_test();
         turn_on("https://unbrowse.ai").unwrap();
@@ -1290,6 +1299,7 @@ mod tests {
     /// possible (no screen), the refusal says why and what the owner does instead.
     #[test]
     fn a_sign_in_asks_whenever_the_owner_can_be_shown_a_dialog_and_a_refusal_says_why() {
+        let _one = sign_in_tests_one_at_a_time();
         let _home = store::scratch_home("remote-sign-in-anytime");
         let node = node_for_test();
         turn_on("https://unbrowse.ai").unwrap();
@@ -1307,7 +1317,7 @@ mod tests {
         screen_in_test(false);
         let before = asks();
         let why = run(true).unwrap_err();
-        assert!(why.contains("can't show") && why.contains("Let a sign-in ask"), "{why}");
+        assert!(why.contains("can't show") && why.contains("Use this node from anywhere"), "{why}");
         assert_eq!(asks(), before);
 
         // A screen: asked with nothing opened first, and a yes is a key for the gateway.
