@@ -3419,24 +3419,40 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
 /// - `sign-in --key-file <path>` signs with the wallet key in that file (the owner's alone), here: nothing else needed.
 ///
 /// Then it says what linking does and shows which routes the node will share, which the first listing waits for.
+fn sign_in_way(default_mode: Option<link::AuthMode>, args: &[&str]) -> Result<(login::Way, &'static str), String> {
+    let usage = || "usage: unbrowse-node sign-in|sign-up|login [--sign-up | --login | --wallet <address> [--nonce <nonce> --signature <0x…>] | --key-file <path>]".to_string();
+    let mode_way = |m: Option<link::AuthMode>| match m {
+        Some(link::AuthMode::SignUp) => (login::Way::SignUp, "sign up"),
+        Some(link::AuthMode::Login) => (login::Way::Login, "log in"),
+        None => (login::Way::Website, "sign in"),
+    };
+    match args {
+        [] => Ok(mode_way(default_mode)),
+        ["--sign-up"] => Ok(mode_way(Some(link::AuthMode::SignUp))),
+        ["--login"] => Ok(mode_way(Some(link::AuthMode::Login))),
+        ["--wallet", owner] => Ok((login::Way::Message { owner: (*owner).to_string() }, "log in")),
+        ["--wallet", owner, "--nonce", nonce, "--signature", sig] => Ok((login::Way::Signed { owner: (*owner).to_string(), nonce: (*nonce).to_string(), signature: (*sig).to_string() }, "log in")),
+        ["--key-file", path] => Ok((login::Way::Key(login::key_from_file(std::path::Path::new(path))?), "log in")),
+        _ => Err(usage()),
+    }
+}
+
 fn sign_in_cli(args: &[String]) -> i32 {
+    sign_in_cli_with(None, args)
+}
+
+fn sign_in_cli_with(default_mode: Option<link::AuthMode>, args: &[String]) -> i32 {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = (|| -> Result<(), String> {
-        let way = match a.as_slice() {
-            [] => login::Way::Website,
-            ["--wallet", owner] => login::Way::Message { owner: owner.to_string() },
-            ["--wallet", owner, "--nonce", nonce, "--signature", sig] => login::Way::Signed { owner: owner.to_string(), nonce: nonce.to_string(), signature: sig.to_string() },
-            ["--key-file", path] => login::Way::Key(login::key_from_file(std::path::Path::new(path))?),
-            _ => return Err("usage: unbrowse-node sign-in [--wallet <address> [--nonce <nonce> --signature <0x…>] | --key-file <path>]".into()),
-        };
+        let (way, verb) = sign_in_way(default_mode, &a)?;
         let said = &mut |step: login::Step| match step {
             login::Step::Page { url, opened } => {
-                println!("sign in with email or Google at {url}");
+                println!("{verb} with email or Google at {url}");
                 if opened {
                     println!("(opened in your browser)");
                 }
             }
-            login::Step::Waiting => println!("waiting for you to sign in…"),
+            login::Step::Waiting => println!("waiting for you to {verb}…"),
             login::Step::Asking { owner } => println!("linking {owner}: allow it in the dialog the node opens, or, on a machine with no screen, with `unbrowse-node confirm` on its terminal"),
         };
         match login::sign_in(&owner_call_within, way, &login::Waits::default(), said)? {
@@ -4472,9 +4488,9 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 31] = [
+const NODE_COMMAND_WORDS: [&str; 33] = [
     "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty", "domain",
-    "passkey", "session", "wallet", "share", "sign-in", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
+    "passkey", "session", "wallet", "share", "sign-in", "sign-up", "login", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
 /// Whether the words after the program's name start the node, and the source tag they give: `Some(None)` for no
@@ -4672,6 +4688,12 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("sign-in") {
         std::process::exit(sign_in_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("sign-up") {
+        std::process::exit(sign_in_cli_with(Some(link::AuthMode::SignUp), &args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("login") {
+        std::process::exit(sign_in_cli_with(Some(link::AuthMode::Login), &args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("onboard") {
         std::process::exit(onboard::cli(&args[2..]));
@@ -5863,6 +5885,30 @@ mod tests {
         if lim.rlim_max != libc::RLIM_INFINITY {
             assert!(lim.rlim_cur <= lim.rlim_max);
         }
+    }
+
+    #[test]
+    fn cli_routes_sign_up_and_login_commands() {
+        assert!(NODE_COMMAND_WORDS.contains(&"sign-up"));
+        assert!(NODE_COMMAND_WORDS.contains(&"login"));
+        assert!(NODE_COMMAND_WORDS.contains(&"sign-in"));
+        assert!(NODE_COMMAND_WORDS.contains(&"onboard"));
+
+        let (way, verb) = sign_in_way(Some(link::AuthMode::SignUp), &[]).unwrap();
+        assert!(matches!(way, login::Way::SignUp));
+        assert_eq!(verb, "sign up");
+
+        let (way, verb) = sign_in_way(Some(link::AuthMode::Login), &[]).unwrap();
+        assert!(matches!(way, login::Way::Login));
+        assert_eq!(verb, "log in");
+
+        let (way, _) = sign_in_way(None, &["--sign-up"]).unwrap();
+        assert!(matches!(way, login::Way::SignUp));
+
+        let (way, _) = sign_in_way(None, &["--login"]).unwrap();
+        assert!(matches!(way, login::Way::Login));
+
+        assert!(sign_in_way(None, &["--bogus"]).is_err());
     }
 }
 
