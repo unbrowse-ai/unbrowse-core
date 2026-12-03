@@ -610,7 +610,8 @@ setting where both exist.
 | Variable | What it does |
 |---|---|
 | `UNBROWSE_HOME` | Where the node keeps everything, instead of `~/.unbrowse`. A dev build (or a Linux node keeping its key in a file) in any other folder makes a root key of its own; only `~/.unbrowse` takes over the Keychain's |
-| `UNBROWSE_ROOT_KEY_FILE` | `1` has a release build in a folder of its own (`UNBROWSE_HOME`) keep its root key in `<home>/root.key`, readable by its user alone, instead of the system's keystore. Unset, a release build's key is in the keystore, under an account of that folder's own (never the one `~/.unbrowse` uses), unless `<home>/root.key` is already there, which is always the key; a dev build's is always a file |
+| `UNBROWSE_ROOT_KEY_FILE` | `1` has a release build in a folder of its own (`UNBROWSE_HOME`) keep its root key in its built-in `age`-encrypted `<home>/keystore.age`, readable by its user alone, instead of the system's keystore. Unset, a release build's key is in the keystore, under an account of that folder's own (never the one `~/.unbrowse` uses), unless `<home>/keystore.age` (or legacy `<home>/root.key`, migrated automatically) is already there; a dev build's is always `devnet/root.key` |
+| `UNBROWSE_KEYSTORE_PASSPHRASE` | Optional passphrase for the built-in `age`-encrypted fallback keystore (`<home>/keystore.age`): encrypts it with `age::scrypt` and keeps no unlock file (`.keystore.id`) on disk |
 | `UNBROWSE_DOOR_PASS` | `1` lets the node run a refusal page's own scripts in its sandbox to earn the cookie a browser would, on a walk and on a call. Off by default: the page is a site's code, and the sandbox it runs in is not an isolate |
 | `UNBROWSE_CHAIN` | The chain, over the `chain` setting: `devnet`, `arc-testnet`, `arc-mainnet` |
 | `UNBROWSE_RPC` | A live network's RPC, instead of the one `app/src/arc.rs` names |
