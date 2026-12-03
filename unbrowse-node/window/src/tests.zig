@@ -1997,6 +1997,7 @@ test "earnings show staking and contributing apart, paid whole, and Cash out tak
 
 const entry_one = "0x1111111111111111111111111111111111111111111111111111111111111111";
 const holdings_some = "{\"wallet\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"coins\":[{\"coin\":\"0x00000000000000000000000000000000000c0101\",\"entry\":\"" ++ entry_one ++ "\"," ++
+    "\"site\":\"crates.io\",\"what\":\"Search Rust crates\",\"route_id\":\"r1\"," ++
     "\"state\":\"trading\",\"held\":250,\"lots\":[{\"delay\":86400,\"earning\":1200,\"pending\":300,\"unstaking\":0,\"ready_at\":0}," ++
     "{\"delay\":604800,\"earning\":0,\"pending\":0,\"unstaking\":400,\"ready_at\":1000}],\"owed_usdc\":0.012," ++
     "\"parked_usdc\":0.5,\"checked\":true,\"latest_passed\":true,\"price\":0.002,\"value_unb\":4.3,\"value_usd\":2.15}],\"owed_as_contributor_usdc\":0.0033,\"fetch_delay\":86400,\"unb_usd\":0.5}";
@@ -2021,10 +2022,11 @@ test "route coins are listed under Advanced in place of the security hold: what 
     try std.testing.expect(t.hasText("4.30"));
     // Beside their UNB, an estimate in dollars at the UNB pool's steady price (R1.30).
     try std.testing.expect(t.hasText("1 route coin, staked or not, at today's prices, about $2.15. Their value can change"));
-    try std.testing.expect(!t.hasText("0x1111…1111"));
+    try std.testing.expect(!t.containsText("0x1111…1111"));
     a.money_advanced = true;
     t.settle(1);
-    try std.testing.expect(t.hasText("0x1111…1111"));
+    try std.testing.expect(t.hasText("Search Rust crates"));
+    try std.testing.expect(t.hasText("crates.io  0x1111…1111"));
     try std.testing.expect(t.hasText("Trading"));
     try std.testing.expect(t.containsText("4.30 UNB at today's prices, about $2.15"));
     try std.testing.expect(t.hasText("250.00 coins not staked"));
@@ -2053,6 +2055,47 @@ test "route coins are listed under Advanced in place of the security hold: what 
     try std.testing.expect(t.containsText("Not earning: its stake earns once you have checked the entry"));
     // With no steady price from the UNB pool there is no dollar estimate: nothing is guessed.
     try std.testing.expect(!t.containsText("about $"));
+    // Without route metadata, the entry falls back cleanly to the short entry hash.
+    try std.testing.expect(t.hasText("0x1111…1111"));
+}
+
+test "listing uses the default fee without setting one on chain and settings show no 5-per-day cap" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/q\",\"root\":\"crates.io\",\"inputs\":[],\"steps\":1,\"yours\":false,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}]");
+    a.store.put(.routes_on_chain, "[]");
+    a.store.put(.chain_status, "{\"up\":true,\"error\":null}");
+    a.store.put(.wallet, "{\"fee\":0,\"pricing\":{\"auto\":true,\"floor\":0.0001,\"ceiling\":1,\"lines\":0},\"split\":{\"contributor\":65,\"site\":30,\"burn\":5}}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 2400 });
+    defer t.deinit();
+
+    // My routes -> List dialog enables List it immediately with default $0.010 fee.
+    a.go(.routes);
+    t.settle(1);
+    try t.clickText("List");
+    t.settle(1);
+    try std.testing.expect(t.containsText("$0.010 a fetch (default)"));
+    try std.testing.expect(!t.containsText("Your node has no fee yet"));
+    try t.clickText("List it");
+    try std.testing.expectEqualStrings("list_route {\"id\":\"r1\"}", a.store.lastLog());
+
+    // Money -> Advanced -> Your price shows default 0.010 USDC instead of "No fee set on the chain".
+    a.go(.wallet);
+    a.money_advanced = true;
+    a.store.put(.wallet, "{\"fee\":0,\"pricing\":{\"auto\":true,\"floor\":0.0001,\"ceiling\":1,\"lines\":0},\"split\":{\"contributor\":65,\"site\":30,\"burn\":5}}");
+    t.settle(1);
+    try std.testing.expect(t.containsText("0.010 USDC a fetch (default)"));
+    try std.testing.expect(!t.containsText("No fee set on the chain"));
+
+    // Settings -> Share routes I learn shows no 5-per-day cap by default.
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expect(!t.containsText("At most 5 a day"));
+    try std.testing.expect(!t.containsText("bounded number a day"));
 }
 
 test "before the account's permission runs out, Money's Advanced asks to renew it in one step" {

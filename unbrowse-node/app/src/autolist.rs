@@ -208,10 +208,14 @@ fn today() -> Result<Today, String> {
     Ok(store::read_json_strict::<Today>(&today_path(), &unbrowse_files::AUTOLIST)?.on(store::now() / 86_400))
 }
 
-/// Which of the ready routes this pass lists: at most [`PER_TICK`], and no more than today leaves under the cap.
-pub fn this_pass(ready: &[String], per_day: u32, listed_today: u32) -> Vec<String> {
-    let left = per_day.saturating_sub(listed_today) as usize;
-    ready.iter().take(left.min(PER_TICK)).cloned().collect()
+/// Which of the ready routes this pass lists: at most [`PER_TICK`], and when a daily cap is set, no more than today
+/// leaves under it. When `per_day` is `None` (the default), there is no daily cap.
+pub fn this_pass(ready: &[String], per_day: Option<u32>, listed_today: u32) -> Vec<String> {
+    let take = match per_day {
+        Some(cap) => (cap.saturating_sub(listed_today) as usize).min(PER_TICK),
+        None => PER_TICK,
+    };
+    ready.iter().take(take).cloned().collect()
 }
 
 /// What the loop knows between passes: why it last stopped, whether it said so, and the routes whose listing failed.
@@ -379,7 +383,8 @@ pub fn retry_now() {
 #[derive(Serialize)]
 pub struct View {
     pub mode: ShareMode,
-    pub per_day: u32,
+    /// Optional daily listing cap (`None` when uncapped, the default while sharing is on; `Some(0)` when off).
+    pub per_day: Option<u32>,
     pub listed_today: u32,
     pub blocked: Option<Blocked>,
     pub routes: Vec<RouteView>,
@@ -479,15 +484,15 @@ fn view_of(routes: Vec<Route>) -> View {
     // What the window shows; the pass that lists refuses an unreadable count (`today`).
     let day = today().unwrap_or_default();
     let per_day = s.list_per_day();
-    // Those today's cap leaves for later, and those a stop holds back, are said so.
-    let room = per_day.saturating_sub(day.listed) as usize;
+    // Those an explicit daily cap leaves for later, and those a stop holds back, are said so.
+    let room = per_day.map(|cap| cap.saturating_sub(day.listed) as usize);
     for (i, id) in ready.iter().enumerate() {
         let w = if let Some((_, e)) = st.failed.get(id) {
             Waiting::Failed { error: e.clone() }
         } else if let Some(b) = &st.blocked {
             Waiting::Blocked { reason: b.clone() }
-        } else if i >= room {
-            Waiting::CapReached { per_day }
+        } else if let Some(cap) = per_day.filter(|_| room.is_some_and(|r| i >= r)) {
+            Waiting::CapReached { per_day: cap }
         } else {
             Waiting::Queued
         };
@@ -740,7 +745,7 @@ mod tests {
         book.listings.push(kept("spread", Some(alloy::primitives::FixedBytes::repeat_byte(1)), "0x01"));
         book.listings.push(kept("unsigned", None, ""));
         let row = |id: &str| RouteView { standing: Waiting::Listed, id: id.into(), site: String::new(), what: String::new(), share: None, passed: 0, days: 0 };
-        let mut v = View { mode: ShareMode::Used, per_day: 1, listed_today: 0, blocked: None, routes: vec![row("waits"), row("spread"), row("unsigned")] };
+        let mut v = View { mode: ShareMode::Used, per_day: Some(1), listed_today: 0, blocked: None, routes: vec![row("waits"), row("spread"), row("unsigned")] };
         unspread(&mut v, &book, false);
         assert_eq!(v.routes[0].standing, Waiting::Unspread { poster: false });
         assert_eq!(v.routes[1].standing, Waiting::Listed);
@@ -920,18 +925,39 @@ mod tests {
         assert_eq!(plan(&routes, &mode(ShareMode::All), SIGNED_IN).0, ["most", "some", "few"]);
     }
 
-    /// Each pass lists a few, and the day's cap holds whatever is waiting: the rest are said to wait for it.
+    /// Default sharing has no daily cap (removing the 5/day limit), while an explicit owner cap still holds.
+    #[test]
+    fn default_sharing_has_no_daily_listing_cap() {
+        let ready: Vec<String> = (0..10).map(|i| format!("r{i}")).collect();
+        assert_eq!(Settings::default().list_per_day(), None, "no daily listing limit by default");
+        assert_eq!(ShareMode::Used.per_day(), None);
+        assert_eq!(ShareMode::All.per_day(), None);
+        assert_eq!(ShareMode::Off.per_day(), Some(0));
+        assert_eq!(this_pass(&ready, None, 0), ["r0", "r1"], "a pass still paces at PER_TICK");
+        assert_eq!(this_pass(&ready, None, 5), ["r0", "r1"], "no stop after 5 listings in a day");
+        assert_eq!(this_pass(&ready, None, 100), ["r0", "r1"], "uncapped across the day");
+
+        let _home = store::scratch_home("autolist-uncapped-view");
+        store::save_settings(&Settings { share_routes: ShareMode::All, share_previewed: true, list_per_day: None, ..Settings::default() }).unwrap();
+        let today_num = store::now() / 86_400;
+        store::write_json(&today_path(), &unbrowse_files::AUTOLIST, &Today { day: today_num, listed: 10 }).unwrap();
+        let routes: Vec<Route> = (0..7).map(|i| Route { local: Some(false), ..route(&format!("r{i}"), &format!("s{i}.example"), 6, 3) }).collect();
+        let v = view_of(routes);
+        assert_eq!(v.per_day, None);
+        assert!(v.routes.iter().all(|r| !matches!(r.standing, Waiting::CapReached { .. })), "no route hits CapReached when uncapped: {:?}", v.routes.iter().map(|r| &r.standing).collect::<Vec<_>>());
+    }
+
+    /// Each pass lists a few, and when the owner sets an explicit daily cap it holds.
     #[test]
     fn the_daily_cap_holds() {
         let ready: Vec<String> = (0..10).map(|i| format!("r{i}")).collect();
-        assert_eq!(this_pass(&ready, 5, 0), ["r0", "r1"], "a pass lists at most PER_TICK");
-        assert_eq!(this_pass(&ready, 5, 4), ["r0"], "one left today");
-        assert!(this_pass(&ready, 5, 5).is_empty(), "the cap is reached");
-        assert!(this_pass(&ready, 5, 9).is_empty());
+        assert_eq!(this_pass(&ready, Some(5), 0), ["r0", "r1"], "a pass lists at most PER_TICK");
+        assert_eq!(this_pass(&ready, Some(5), 4), ["r0"], "one left today");
+        assert!(this_pass(&ready, Some(5), 5).is_empty(), "the cap is reached");
+        assert!(this_pass(&ready, Some(5), 9).is_empty());
         assert_eq!(Settings::default().list_per_day(), ShareMode::Used.per_day());
-        assert!(ShareMode::Used.per_day() < ShareMode::All.per_day(), "listing everything is allowed more a day");
-        assert_eq!(Settings { list_per_day: Some(1), ..mode(ShareMode::All) }.list_per_day(), 1, "the owner's number wins");
-        assert_eq!(Settings { list_per_day: Some(9), ..mode(ShareMode::Off) }.list_per_day(), 0, "off lists nothing");
+        assert_eq!(Settings { list_per_day: Some(1), ..mode(ShareMode::All) }.list_per_day(), Some(1), "the owner's number wins");
+        assert_eq!(Settings { list_per_day: Some(9), ..mode(ShareMode::Off) }.list_per_day(), Some(0), "off lists nothing");
         // A new day starts the count again; the same day keeps it, a restart included.
         assert_eq!(Today { day: 3, listed: 5 }.on(3).listed, 5);
         assert_eq!(Today { day: 3, listed: 5 }.on(4), Today { day: 4, listed: 0 });

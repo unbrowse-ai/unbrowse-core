@@ -327,6 +327,8 @@ export type Fields = {
 export type FirstBuy = {
   entry: string;
   coin: string;
+  site: string | null;
+  what: string | null;
   bps: number;
   unb: number;
   coins: number;
@@ -380,6 +382,9 @@ export type HandsPage = { site: string; url: string; walk: string; width: number
 export type Holding = {
   coin: string;
   entry: string;
+  site: string | null;
+  what: string | null;
+  route_id: string | null;
   state: "trading" | "not launched";
   held: number;
   lots: CoinLot[];
@@ -744,7 +749,7 @@ export type ShareStanding =
   | { why: "failed"; error: string };
 export type ShareStatus = {
   mode: ShareMode;
-  per_day: number;
+  per_day: number | null;
   listed_today: number;
   blocked: ShareBlocked | null;
   routes: ShareRoute[];

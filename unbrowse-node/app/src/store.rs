@@ -1895,13 +1895,12 @@ pub enum ShareMode {
 }
 
 impl ShareMode {
-    /// The listing writes a day the node makes by itself when the owner sets no number: few when it lists what is
-    /// used, more when the owner opted in to listing everything.
-    pub fn per_day(self) -> u32 {
+    /// Default daily listing cap when the owner sets no explicit `list_per_day`: none (unlimited) while sharing is on,
+    /// `Some(0)` when sharing is off.
+    pub fn per_day(self) -> Option<u32> {
         match self {
-            ShareMode::Used => 5,
-            ShareMode::All => 20,
-            ShareMode::Off => 0,
+            ShareMode::Used | ShareMode::All => None,
+            ShareMode::Off => Some(0),
         }
     }
 }
@@ -1923,12 +1922,13 @@ impl<'de> Deserialize<'de> for ShareMode {
 }
 
 impl Settings {
-    /// The listing writes a day the node makes by itself.
-    pub fn list_per_day(&self) -> u32 {
+    /// Optional daily listing cap: `Some(0)` when sharing is off, the owner's explicit `list_per_day` when set, or
+    /// the mode's default (`None`, no daily limit) when unset.
+    pub fn list_per_day(&self) -> Option<u32> {
         if self.share_routes == ShareMode::Off {
-            return 0;
+            return Some(0);
         }
-        self.list_per_day.unwrap_or(self.share_routes.per_day())
+        self.list_per_day.or_else(|| self.share_routes.per_day())
     }
 }
 

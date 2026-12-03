@@ -624,6 +624,8 @@ class Fields(_FieldsRequired, total=False):
 class FirstBuy(TypedDict):
     entry: str
     coin: str
+    site: Optional[str]
+    what: Optional[str]
     bps: int
     unb: float
     coins: float
@@ -766,6 +768,9 @@ class HandsPage(TypedDict):
 class Holding(TypedDict):
     coin: str
     entry: str
+    site: Optional[str]
+    what: Optional[str]
+    route_id: Optional[str]
     state: Literal["trading", "not launched"]
     held: float
     lots: List[CoinLot]
@@ -1634,7 +1639,7 @@ class ShareStandingUnspread(TypedDict):
 
 class ShareStatus(TypedDict):
     mode: ShareMode
-    per_day: int
+    per_day: Optional[int]
     listed_today: int
     blocked: Optional[ShareBlocked]
     routes: List[ShareRoute]

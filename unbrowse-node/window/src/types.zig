@@ -283,7 +283,7 @@ pub const ShareRoute = struct {
     reason: std.json.Value = .null,
     @"error": []const u8 = "",
 };
-pub const ShareStatus = struct { mode: []const u8 = "used", per_day: f64 = 0, listed_today: f64 = 0, routes: []const ShareRoute = &.{} };
+pub const ShareStatus = struct { mode: []const u8 = "used", per_day: ?f64 = null, listed_today: f64 = 0, routes: []const ShareRoute = &.{} };
 /// What the node's key lacks for gas on a live chain.
 pub const GasShort = wire.GasShort;
 /// What the node's own key needs in USDC on a live chain (no sponsor, spec §76): `short` is null on the devnet and
@@ -305,6 +305,9 @@ pub const CoinLot = struct { delay: f64 = 0, earning: f64 = 0, pending: f64 = 0,
 pub const Holding = struct {
     coin: []const u8 = "",
     entry: []const u8 = "",
+    site: ?[]const u8 = null,
+    what: ?[]const u8 = null,
+    route_id: ?[]const u8 = null,
     state: []const u8 = "",
     held: f64 = 0,
     lots: []const CoinLot = &.{},

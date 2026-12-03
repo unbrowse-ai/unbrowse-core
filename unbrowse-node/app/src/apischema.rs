@@ -270,7 +270,7 @@ pub fn types() -> Map<String, Value> {
         ),
         (
             "FirstBuy",
-            all(json!({ "entry": s(), "coin": s(), "bps": int(), "unb": num(), "coins": num(), "units": s(), "delay": int(),
+            all(json!({ "entry": s(), "coin": s(), "site": s_null(), "what": s_null(), "bps": int(), "unb": num(), "coins": num(), "units": s(), "delay": int(),
                 "launch_tx": s_null(), "stake_tx": s_null(), "at": int() })),
         ),
         ("AddFunds", all(json!({ "url": s(), "opened": yes() }))),
@@ -308,7 +308,7 @@ pub fn types() -> Map<String, Value> {
         ),
         (
             "ShareStatus",
-            all(json!({ "mode": r("ShareMode"), "per_day": int(), "listed_today": int(), "blocked": or_null(r("ShareBlocked")), "routes": list(r("ShareRoute")) })),
+            all(json!({ "mode": r("ShareMode"), "per_day": int_null(), "listed_today": int(), "blocked": or_null(r("ShareBlocked")), "routes": list(r("ShareRoute")) })),
         ),
         ("NodeInfo", all(json!({ "name": s(), "version": s(), "api_port": int(), "dev": yes(), "terms_version": s() }))),
         ("TermsText", all(json!({ "version": s(), "terms": s(), "privacy": s() }))),
@@ -349,7 +349,7 @@ pub fn types() -> Map<String, Value> {
         ("CoinLot", all(json!({ "delay": int(), "earning": num(), "pending": num(), "unstaking": num(), "ready_at": int() }))),
         (
             "Holding",
-            all(json!({ "coin": s(), "entry": s(), "state": one_of(&["trading", "not launched"]), "held": num(), "lots": list(r("CoinLot")),
+            all(json!({ "coin": s(), "entry": s(), "site": s_null(), "what": s_null(), "route_id": s_null(), "state": one_of(&["trading", "not launched"]), "held": num(), "lots": list(r("CoinLot")),
                 "owed_usdc": num(), "parked_usdc": num(), "checked": yes(), "latest_passed": yes(), "price": num(), "value_unb": num(), "value_usd": num_null() })),
         ),
         ("Holdings", all(json!({ "wallet": s(), "coins": list(r("Holding")), "owed_as_contributor_usdc": num(), "fetch_delay": int(), "unb_usd": num_null() }))),
