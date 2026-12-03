@@ -943,19 +943,27 @@ static SWAP_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::defa
 
 /// Swaps exact `usdc_in` USDC from the owner's wallet into UNB through the deployment's verified UNB/USDC pool
 /// (`UnbPool` / `V4UnbPool`), while the caller holds `SWAP_LOCK`, guarded by `steadyQuoteUnbOut`, `TRADE_SLIPPAGE_BPS`,
-/// `inflight`, and an exact allowance taken back after (`decide.list-launch-and-use-to-own`). Returns the UNB units
-/// received.
-async fn swap_usdc_for_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), usdc_in: U256, tag: &str, _swap: &tokio::sync::MutexGuard<'_, ()>) -> Result<U256, String> {
+/// `inflight`, and an exact allowance taken back after (`decide.list-launch-and-use-to-own`). Returns `Ok(true)` once
+/// a swap transaction has landed (reconciling `pending_swap_restore` before clearing `inflight`), or `Ok(false)` when
+/// no swap was broadcast (zero amount, missing pool, or unavailable quote).
+async fn swap_usdc_for_unb(
+    chain: &Chain,
+    keys: &(dyn KeyStore + Sync),
+    usdc_in: U256,
+    tag: &str,
+    feedback_ctx: Option<(FeedbackKey, B256, u64)>,
+    _swap: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<bool, String> {
     let d = chain.deployed()?;
     if d.pool == Address::ZERO || usdc_in.is_zero() {
-        return Ok(U256::ZERO);
+        return Ok(false);
     }
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
     let pool = UnbPool::new(d.pool, &p);
     let quoted = pool.steadyQuoteUnbOut(usdc_in).call().await.unwrap_or(U256::ZERO);
     if quoted.is_zero() {
-        return Ok(U256::ZERO);
+        return Ok(false);
     }
     let key = format!("swap-{tag}");
     clear_to_send(&p, &key).await?;
@@ -968,6 +976,15 @@ async fn swap_usdc_for_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), usdc_in:
     let sent: Result<_, String> = async { Ok(crate::rpc::once!(call, &key, usdc_f, None, watch, "swapping USDC for UNB")) }.await;
     allowance_after(&p, &sent, d.pool, d.usdc, me, "the USDC swap it was for may still land").await?;
     let receipt = sent?;
+    // Reconcile `pending_swap_restore` BEFORE `inflight::done` so a crash or post-swap RPC failure never lets
+    // recovery mistake a confirmed swap for a reverted one.
+    if let Some((fb_key, fb_entry, fb_delay)) = feedback_ctx {
+        if receipt.status() {
+            clear_pending_swap_restore(fb_key, fb_entry, fb_delay)?;
+        } else {
+            restore_pending_feedback_swap(fb_key, fb_entry, fb_delay)?;
+        }
+    }
     inflight::done(&key)?;
     if !receipt.status() {
         return Err("swapping USDC for UNB was reverted".into());
@@ -975,7 +992,7 @@ async fn swap_usdc_for_unb(chain: &Chain, keys: &(dyn KeyStore + Sync), usdc_in:
     let after = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     let got = after.saturating_sub(before);
     log("Swapped USDC for UNB", "coin", Some(unb_f(got)), &tx_hash(&receipt), Some(format!("converted ${:.2} USDC into {:.4} UNB for automatic staking", usdc_f, unb_f(got))));
-    Ok(got)
+    Ok(true)
 }
 
 /// Reads wallet UNB + USDC above the gas reserve (excluding funds the owner already withdrew to this address,
@@ -1045,19 +1062,26 @@ async fn prepare_auto_stake_unb(
             let restore = FeedbackRestore { agent: idx, epoch, restore_usdc: prior_same };
             hold.commit_to_disk(swap_usdc_f, || note_feedback_swap_started(fb_key, fb_entry, fb_delay, Some(rec), Some(restore)))?;
         }
-        if let Err(e) = swap_usdc_for_unb(chain, keys, plan.swap_usdc, tag, swap).await {
-            if let (Some((fb_key, fb_entry, fb_delay)), Some((idx, epoch, _, _))) = (feedback_ctx, agent_cap) {
-                let swap_key = format!("swap-{tag}");
-                if !crate::rpc::unsettled(&e) && matches!(inflight::settle(&p, &swap_key).await, Ok(Settled::Clear)) {
+        match swap_usdc_for_unb(chain, keys, plan.swap_usdc, tag, feedback_ctx, swap).await {
+            Ok(true) => {
+                swapped_usdc = swap_usdc_f;
+            }
+            Ok(false) => {
+                // Quote unavailable or zero: no swap was broadcast, so restore the pre-swap charge cleanly.
+                if let (Some((fb_key, fb_entry, fb_delay)), Some((idx, epoch, _, _))) = (feedback_ctx, agent_cap) {
                     let _ = restore_feedback_attempt(fb_key, fb_entry, fb_delay, Some((idx, epoch)), prior_same);
                 }
             }
-            return Err(e);
+            Err(e) => {
+                if let (Some((fb_key, fb_entry, fb_delay)), Some((idx, epoch, _, _))) = (feedback_ctx, agent_cap) {
+                    let swap_key = format!("swap-{tag}");
+                    if !crate::rpc::unsettled(&e) && matches!(inflight::settle(&p, &swap_key).await, Ok(Settled::Clear)) {
+                        let _ = restore_feedback_attempt(fb_key, fb_entry, fb_delay, Some((idx, epoch)), prior_same);
+                    }
+                }
+                return Err(e);
+            }
         }
-        if let Some((fb_key, fb_entry, fb_delay)) = feedback_ctx {
-            let _ = clear_pending_swap_restore(fb_key, fb_entry, fb_delay);
-        }
-        swapped_usdc = swap_usdc_f;
     }
     let held_now = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     let spend = plan.spend_unb.min(held_now);

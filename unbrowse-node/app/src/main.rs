@@ -1597,14 +1597,17 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
             live_elsewhere.insert(e);
         }
     }
+    // Delist older historical entries BEFORE the current marker so a partial failure leaves the current marker live
+    // on chain (preventing `mend_listings` from marking the route delisted while an older entry is still live).
     let mut entries: Vec<alloy::primitives::FixedBytes<32>> = Vec::new();
-    if let Some(e) = route.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()) {
-        entries.push(e);
-    }
+    let current = route.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok());
     for e in listing::entries_for_route(&node.chain, &id) {
-        if !entries.contains(&e) {
+        if current != Some(e) && !entries.contains(&e) {
             entries.push(e);
         }
+    }
+    if let Some(e) = current {
+        entries.push(e);
     }
     entries.retain(|e| !live_elsewhere.contains(e));
     let me = chain::owner_address(node.key()?)?;
