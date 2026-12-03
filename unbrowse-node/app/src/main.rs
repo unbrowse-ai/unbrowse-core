@@ -4401,11 +4401,52 @@ fn install_on(m: &legacy::Machine, programs: &std::path::Path) {
     }
 }
 
+/// Minimum open-file soft limit the node asks the OS for at startup. macOS launches GUI apps and launchd services
+/// with a 256-descriptor soft limit (and an unlimited hard limit), which a node serving multiple agents and browser
+/// proxy tunnels exhausts quickly (`os error 24: Too many open files`). `10_240` matches macOS `OPEN_MAX`, which
+/// `setrlimit(RLIMIT_NOFILE)` accepts without `EINVAL`.
+#[cfg(unix)]
+const NOFILE_FLOOR: u64 = if cfg!(target_os = "macos") { 10_240 } else { 65_536 };
+
+/// Computes the new `RLIMIT_NOFILE` soft limit to request for `(cur, max)` and platform infinity sentinel: raises
+/// `cur` up to `NOFILE_FLOOR` without exceeding a finite `max`, and never lowers a limit already above the floor.
+#[cfg(unix)]
+fn desired_nofile_soft(cur: u64, max: u64, infinite: u64) -> Option<u64> {
+    let target = if max == infinite { NOFILE_FLOOR } else { NOFILE_FLOOR.min(max) };
+    (target > cur).then_some(target)
+}
+
+/// Raises the process's soft open-file limit before starting listeners, browser proxies, or agent workers.
+fn raise_nofile_limit() {
+    #[cfg(unix)]
+    {
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `lim` is a valid out-pointer to `libc::rlimit`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+            return;
+        }
+        let cur = u64::from(lim.rlim_cur);
+        let max = u64::from(lim.rlim_max);
+        let inf = u64::from(libc::RLIM_INFINITY);
+        let Some(next) = desired_nofile_soft(cur, max, inf) else { return };
+        lim.rlim_cur = next.try_into().unwrap_or(lim.rlim_max);
+        // SAFETY: `lim` was filled by `getrlimit`, preserves `rlim_max`, and keeps `rlim_cur <= rlim_max`.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) } != 0 {
+            let fallback = 4_096u64.min(if max == inf { u64::MAX } else { max });
+            if fallback > cur && fallback < next {
+                lim.rlim_cur = fallback.try_into().unwrap_or(lim.rlim_max);
+                let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
+            }
+        }
+    }
+}
+
 fn main() {
     // Registers the harness's assertion catalog before anything can reach an assertion.
     #[cfg(feature = "antithesis")]
     antithesis_sdk::antithesis_init();
     few_heaps();
+    raise_nofile_limit();
     let args: Vec<String> = std::env::args().collect();
     // `--from <tag>` alone runs the node, as no words do (`unbrowse start --from <tag>`): it is a start, not a command.
     let start = start_words(&args[1..]);
@@ -5603,6 +5644,31 @@ mod tests {
         println!("unbrowse.ai: picked {} {} {} by {by}", route.method, route.site, route.path);
         assert!(route.path.starts_with("/api/v1/sites"), "picked {}", route.path);
         store::delete_route(&route.id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raise_nofile_limit_raises_low_soft_limit_without_exceeding_hard_limit() {
+        let inf = u64::from(libc::RLIM_INFINITY);
+        assert_eq!(desired_nofile_soft(256, inf, inf), Some(NOFILE_FLOOR));
+        assert_eq!(desired_nofile_soft(256, 4_096, inf), Some(4_096));
+        assert_eq!(desired_nofile_soft(NOFILE_FLOOR, inf, inf), None);
+        assert_eq!(desired_nofile_soft(NOFILE_FLOOR + 1_000, inf, inf), None);
+        assert_eq!(desired_nofile_soft(512, 512, inf), None);
+
+        raise_nofile_limit();
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
+        assert_eq!(rc, 0);
+        let expected_min = if lim.rlim_max == libc::RLIM_INFINITY {
+            4_096u64.min(NOFILE_FLOOR)
+        } else {
+            u64::from(lim.rlim_max).min(4_096)
+        };
+        assert!(u64::from(lim.rlim_cur) >= expected_min, "soft limit {} below expected floor {expected_min}", lim.rlim_cur);
+        if lim.rlim_max != libc::RLIM_INFINITY {
+            assert!(lim.rlim_cur <= lim.rlim_max);
+        }
     }
 }
 
