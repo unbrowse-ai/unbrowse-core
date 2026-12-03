@@ -1173,17 +1173,23 @@ fn short_of_gas_line(net: &arc::Network, who: alloy::primitives::Address, have: 
 
 /// What plain `wallet` says, after the address: the linked owner, the network, and the address's gas there.
 fn wallet_lines(me: &str) -> Vec<String> {
+    let mode = chain::chosen();
+    let is_devnet = matches!(mode, Ok(chain::Mode::Devnet));
     let mut out = vec![
         format!("this node's wallet: {me}"),
         "  an Arc wallet made from the node's own key: the node joins the network with it, pays its gas and earns into it,".into(),
-        "  with no sign-in. Top up USDC on Arc here to register your node, list routes, and earn USDC when other agents use them (and pay for calls).".into(),
+        if is_devnet {
+            "  with no sign-in. Local devnet test wallet; the devnet tops up its own gas.".into()
+        } else {
+            "  with no sign-in. Top up USDC on Arc here to register your node, list routes, and earn USDC when other agents use them (and pay for calls).".into()
+        },
         "  `unbrowse-node wallet export` writes it out for another wallet app.".into(),
     ];
     out.push(match link::load(me) {
         Some(l) => format!("linked wallet: {} (withdrawals go there)", l.owner),
         None => "linked wallet: none; the node pays and earns with its own wallet (`unbrowse-node sign-in` links another)".into(),
     });
-    let mode = match chain::chosen() {
+    let mode = match mode {
         Ok(m) => m,
         Err(e) => {
             out.push(format!("network: {e}"));

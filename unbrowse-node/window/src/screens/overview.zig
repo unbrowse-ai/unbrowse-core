@@ -238,11 +238,19 @@ fn startFunds(a: *App, c: *ui.Context) void {
     const m = a.store.get(.money) orelse return;
     const need = std.fmt.parseFloat(f64, m.needed_to_start) catch 0;
     if (need <= 0 or m.add_funds_url == null) return;
-    const p = look.panel(c, c.print("Add ${s} to start", .{m.needed_to_start}), if (a.devnet()) "Test mode" else "Needed");
+    const test_mode = std.mem.eql(u8, m.payments, "test");
+    const p = look.panel(c, c.print("Add ${s} to start", .{m.needed_to_start}), if (test_mode) "Test mode" else "Needed");
     defer p.end();
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
+    if (test_mode) {
+        look.body(c, "This node is running on a local devnet. Use Add test funds on Money to try listing routes and paying for calls; Arc transfers do not credit devnet balances.");
+        const r = ui.div(c).row().gap(8).itemsCenter();
+        defer r.end();
+        if (look.primary(c, "Open Money", .{})) a.go(.wallet);
+        return;
+    }
     look.body(c, "Top up USDC by card, Apple Pay, bank, or crypto. It covers your node's one-time registration so it can list routes and earn USDC when other agents use them, plus what your agents spend; network fees are included in each price.");
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
