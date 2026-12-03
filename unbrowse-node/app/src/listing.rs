@@ -1237,12 +1237,15 @@ fn leaf_shown(leaf: &FixedBytes<32>) -> bool {
     SHOWN_LEAVES.lock().is_ok_and(|s| s.contains(leaf))
 }
 
-/// True only while `route_id` still exists locally, is marked live, and its local listing marker points at `entry`,
-/// so background `Listings.show` retries never credit a delisted, deleted, or superseded body whose entry `delist_route`
-/// would no longer track.
+/// True only while `route_id` still exists locally, is marked live, its local listing marker points at `entry`, and
+/// its site has not opted out (`optout::known_refusal`), so background `Listings.show` retries never credit a delisted,
+/// deleted, superseded, or opted-out body.
 fn is_locally_live(route_id: &str, entry: FixedBytes<32>) -> bool {
     let want = format!("{entry:#x}");
-    store::load_route(route_id).is_some_and(|r| r.listing.as_ref().is_some_and(|l| l.live && l.entry_id.eq_ignore_ascii_case(&want)))
+    store::load_route(route_id).is_some_and(|r| {
+        r.listing.as_ref().is_some_and(|l| l.live && l.entry_id.eq_ignore_ascii_case(&want))
+            && crate::optout::known_refusal(&r).is_none()
+    })
 }
 
 /// Shows every rooted live latest listing (plus the exact `active` leaf currently being published) not yet confirmed
