@@ -325,7 +325,7 @@ peer stops answering: [NETWORK.md](NETWORK.md).
 
 The node lists the routes it learns without being asked (`autolist.rs`), within limits set by gas: in the default
 `used` mode a route is listed once the node's agents have used it successfully on 3 days or 5 times, the most used
-first, at most 2 a minute and 5 a day; `all` lists every route that has run once, 20 a day; `off` lists none. A route
+first, at most 2 a minute (no daily cap unless `list_per_day` is set); `all` lists every route that has run once; `off` lists none. A route
 is never listed if it was learned from the owner's own browsing, is another contributor's body, reaches an excluded
 site, was kept off by the owner, or its body would carry anything of the session (`recipe::of_route`). What a body
 holds, how a listing is signed and checked, and how a caller pays for, keeps and runs one: [SHARING.md](SHARING.md).

@@ -361,8 +361,8 @@ credits the body's entry to its contributor. A wallet with no gas lists, and is 
 (R3.22). `share_routes` has three modes:
 
 - **`used`** (the default): the node lists only routes its agents keep using. A route has to have run successfully on
-  3 different days, or 5 times (`DAYS_EARNED`, `RUNS_EARNED`). The most used go first, at most 5 listings a day.
-- **`all`** (opt-in): every learned route is listed after its first successful run, at most 20 a day.
+  3 different days, or 5 times (`DAYS_EARNED`, `RUNS_EARNED`). The most used go first, with no daily limit unless you set `list_per_day`.
+- **`all`** (opt-in): every learned route is listed after its first successful run, with no daily limit unless you set `list_per_day`.
 - **`off`**: nothing is listed. Turning sharing off delists nothing; `delist_route` delists one route, `delist_all`
   every one.
 

@@ -1395,7 +1395,7 @@ async fn advance_day(node: St<'_>) -> Result<(), String> {
 
 /// The fee a node starts at when its owner hasn't set one: the client's suggested detail fee (`fees.suggested_detail`).
 /// The protocol sets no price (R3.30); auto pricing moves it from here.
-const STARTING_FEE: f64 = 0.01;
+const STARTING_FEE: f64 = chain::DEFAULT_FEE_USDC;
 
 /// Lists the route at the node's fee. The price belongs to the node: one that has none yet starts at the suggested fee.
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
@@ -1567,7 +1567,7 @@ async fn reprice(node: &Node) -> Result<(), String> {
     }
     let (lines, block) = chain::paid_since(&node.chain, node.key()?, p.block).await?;
     let listed = store::load_routes().iter().any(|r| r.listing.as_ref().is_some_and(|l| l.live));
-    let fee = chain::fee_of(&node.chain, node.key()?).await?;
+    let fee = chain::effective_fee(chain::fee_of(&node.chain, node.key()?).await?);
     let market = peers::market_fee(node).await;
     let before = p.lines;
     let send = p.look(epoch, block, lines, fee, market, listed);
@@ -1770,6 +1770,8 @@ async fn routes_on_chain(node: St<'_>) -> Result<Vec<RouteChain>, String> {
     let mut out = Vec::new();
     let held: std::collections::HashSet<String> = store::load_held().into_iter().map(|h| h.entry_id.to_ascii_lowercase()).collect();
     let mine = chain::coins::holdings(&node.chain, node.key()?).await.unwrap_or_default();
+    let book = listing::load_book(&node.chain);
+    let deployed = node.chain.deployed().ok();
     let routes = store::load_routes();
     let ids: Vec<alloy::primitives::FixedBytes<32>> = routes
         .iter()
@@ -1784,12 +1786,16 @@ async fn routes_on_chain(node: St<'_>) -> Result<Vec<RouteChain>, String> {
             Some(id) => chain::entry_by_hash(&node.chain, id).await?.map(|(_, e)| e),
             None => None,
         };
+        let listed_price = deployed
+            .as_ref()
+            .and_then(|d| book.latest(&r.id).and_then(|k| k.listing.terms.price.units()).map(|u| d.usdc_f(u)))
+            .unwrap_or(0.0);
         let h = id.and_then(|id| mine.coins.iter().find(|h| h.entry.parse::<alloy::primitives::FixedBytes<32>>().ok() == Some(id)));
         out.push(RouteChain {
             id: r.id,
             listed: e.is_some(),
             live: e.as_ref().is_some_and(|e| e.live),
-            fee: e.map(|e| e.fee).unwrap_or(0.0),
+            fee: e.map(|e| e.fee).unwrap_or(0.0).max(listed_price),
             held: entry.as_ref().is_some_and(|x| held.contains(&x.to_ascii_lowercase())),
             coin: h.map(|h| h.coin.clone()),
             staked: h.map_or(0.0, |h| h.lots.iter().map(|l| l.earning + l.pending).sum()),
@@ -3177,16 +3183,25 @@ fn share_cli(args: &[String]) -> i32 {
             s.share_routes = mode;
             // Choosing a mode is the notice's point made: it needn't be shown again.
             s.share_notice_seen = true;
-            store::save_settings(&s).map(|_| match mode {
-                store::ShareMode::Used => println!(
-                    "used: the node lists a route once your agents keep using it (passed on {} days or {} times), the most used first, at most {} a day",
-                    autolist::DAYS_EARNED, autolist::RUNS_EARNED, s.list_per_day()
-                ),
-                store::ShareMode::All => println!("all: the node lists every route it learns once it has run successfully, at most {} a day", s.list_per_day()),
-                store::ShareMode::Off => println!("off: the node lists nothing by itself; what is listed stays listed (`unbrowse-node share delist` delists it all)"),
+            store::save_settings(&s).map(|_| {
+                let cap_note = s.list_per_day().map(|n| format!(", at most {n} a day")).unwrap_or_default();
+                match mode {
+                    store::ShareMode::Used => println!(
+                        "used: the node lists a route once your agents keep using it (passed on {} days or {} times), the most used first{cap_note}",
+                        autolist::DAYS_EARNED, autolist::RUNS_EARNED
+                    ),
+                    store::ShareMode::All => println!("all: the node lists every route it learns once it has run successfully{cap_note}"),
+                    store::ShareMode::Off => println!("off: the node lists nothing by itself; what is listed stays listed (`unbrowse-node share delist` delists it all)"),
+                }
             })
         }
         ["route", id, on @ ("on" | "off")] => share_route_cli(id, *on == "on"),
+        ["per-day", "none" | "unlimited"] => {
+            let _held = store::settings_held();
+            let mut s = store::load_settings();
+            s.list_per_day = None;
+            store::save_settings(&s).map(|_| println!("from now the node has no daily listing limit"))
+        }
         ["per-day", n] => match n.trim().parse::<u32>() {
             Ok(n) => {
                 let _held = store::settings_held();
@@ -3224,7 +3239,11 @@ fn share_show() -> Result<(), String> {
         "all" => "every route the node learns, once it has run successfully".into(),
         _ => "nothing by itself".into(),
     };
-    println!("{mode}: the node lists {how}; {} of {} listings today", v["listed_today"], v["per_day"]);
+    if let Some(cap) = v["per_day"].as_u64() {
+        println!("{mode}: the node lists {how}; {} of {cap} listings today", v["listed_today"]);
+    } else {
+        println!("{mode}: the node lists {how}; {} listed today (no daily limit)", v["listed_today"]);
+    }
     if let Some(b) = v["blocked"].as_object() {
         println!("waiting: {}", b.get("message").or(b.get("error")).and_then(|m| m.as_str()).unwrap_or_else(|| b.get("kind").and_then(|k| k.as_str()).unwrap_or("")));
     }
