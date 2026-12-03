@@ -236,14 +236,16 @@ Where the root key and the vault's sealed secrets live depends on whether the OS
 
 ```mermaid
 flowchart TB
-    start["Node start (Linux)"] --> q{"root.key file exists,<br/>or keystore can't<br/>round-trip a secret?"}
-    q -->|yes| file["File: ~/.unbrowse/root.key (0600)<br/>vault secrets sealed in a file under the root key"]
+    start["Node start (Linux)"] --> q{"keystore.age / root.key exists,<br/>or keystore can't<br/>round-trip a secret?"}
+    q -->|yes| file["Built-in age keystore: ~/.unbrowse/keystore.age (0600)<br/>(machine-sealed PQ age key, or scrypt via UNBROWSE_KEYSTORE_PASSPHRASE)<br/>vault secrets sealed under the root key"]
     q -->|no| ks["OS keystore<br/>(Secret Service / Keychain / Credential Manager)"]
 ```
 
 The round-trip check writes a probe secret, reads it back and compares: some Linux keyrings *accept* a secret and
-return other bytes, which would leave the node holding a key it can't read. When that happens the node keeps the key —
-and the vault — in a file instead. macOS/Windows and healthy Linux keyrings keep using the OS keystore.
+return other bytes, which would leave the node holding a key it can't read. When the OS keystore is missing or
+unreliable, release builds automatically create Unbrowse's built-in `age` v0.13 encrypted keystore
+(`~/.unbrowse/keystore.age`, mode `0600`, migrating any legacy plaintext `root.key` and removing the plaintext file
+after verified read-back). macOS/Windows and healthy Linux keyrings keep using the OS keystore.
 
 > **Recovery phrase.** A new node's root key is made from 12 seed words at the standard Ethereum path
 > `m/44'/60'/0'/0/0` (`crates/core/src/seed.rs`), so the same 12 words open the same address in MetaMask, Rabby or any

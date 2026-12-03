@@ -278,7 +278,7 @@ pub fn keep_private(path: &std::path::Path) -> Result<(), KeystoreError> {
 /// The user this process runs as, without a C call: `/proc/self` belongs to it on Linux; where there is no `/proc`
 /// (macOS, the BSDs) a file this process has just made belongs to it.
 #[cfg(unix)]
-fn this_user() -> Option<u32> {
+pub(crate) fn this_user() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/proc/self").ok().map(|m| m.uid()).or_else(made_file_owner)
 }
