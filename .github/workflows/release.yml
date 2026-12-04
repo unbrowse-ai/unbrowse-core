@@ -134,7 +134,11 @@ jobs:
             echo "Publishing npm + signed updates for $version from published release $FROM_RELEASE (tag $tag_sha)"
             exit 0
           fi
-          version=$(sh .github/scripts/release-version.sh "$REF" "$RUN")
+          npm_latest=""
+          if [ "$REF" = refs/heads/staging ]; then
+            npm_latest=$(python3 -I -c 'import json, urllib.request; req = urllib.request.Request("https://registry.npmjs.org/unbrowse", headers={"Accept": "application/vnd.npm.install-v1+json"}); print(json.loads(urllib.request.urlopen(req, timeout=15).read().decode()).get("dist-tags", {}).get("latest", ""))' 2>/dev/null || true)
+          fi
+          version=$(NPM_LATEST="$npm_latest" sh .github/scripts/release-version.sh "$REF" "$RUN")
           case $REF in
             refs/tags/*) channel=production npm_tag=latest ;;
             refs/heads/release/*) channel=preproduction npm_tag=next ;;
@@ -158,9 +162,10 @@ jobs:
         run: |
           status=0
           set -- --repo "$GITHUB_REPOSITORY" --sha "$SHA" --event push --skip-run "$GITHUB_RUN_ID" --wait 3600
-          # Release candidates (preproduction) require CI, Coverage, and Promotion gate green on this release branch;
-          # multi-hour live-site promotion benchmarks (Gate bank, Gate 1k) gate promotion to main (`production`), not RC builds.
-          if [ "$CHANNEL" = preproduction ]; then
+          # Staging and release-candidate builds require CI, Coverage, and Promotion gate green on this branch;
+          # multi-hour live-site promotion benchmarks (Gate bank, Gate 1k) gate promotion to main (`production`), not
+          # staging or RC builds (UNB-374: staging releases timed out at 3600s waiting on Gate 1k / Gate bank).
+          if [ "$CHANNEL" = preproduction ] || [ "$CHANNEL" = staging ]; then
             set -- "$@" --branch "${REF#refs/heads/}" \
               --require-workflow "CI" --require-workflow "Coverage" --require-workflow "Promotion gate" \
               --ignore-workflow "Gate 1k" --ignore-workflow "Gate bank"

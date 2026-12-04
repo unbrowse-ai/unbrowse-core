@@ -1,0 +1,64 @@
+# Cross-OS npm install gate (UNB-374, 4 Dec 2026 fresh-install benchmark):
+# Packs `unbrowse` and `@unbrowse/<platform>` from the PR, installs into clean HOMEs with npm 10 and npm 11
+# (default scripts and --ignore-scripts), verifies both `unbrowse` and `unb` bins, lazy skill install, one-line
+# missing-platform message, `unbrowse connect --yes`, `unbrowse --version`, and `unbrowse do` on a local fixture.
+# Linux runs on Boat; macOS and Windows run on GitHub-hosted runners. Holds no secrets and never uses the Deck pool.
+name: NPM install gate
+
+on:
+  pull_request:
+    branches: [staging, main, "release/**"]
+  push:
+    branches: [staging, "release/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: npm-install-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  npm-install:
+    name: npm install (${{ matrix.platform }})
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, platform: linux-x64, runner: boat-large }
+          - { os: macos, platform: darwin-arm64, runner: macos-15 }
+          - { os: windows, platform: win32-x64, runner: windows-2025 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: unbrowse-node -> target
+      - name: Build unbrowse-node and unb
+        working-directory: unbrowse-node
+        run: cargo build --locked --bin unbrowse-node --bin unb
+      - name: Pack, install (npm 10 & 11, scripts on/off), and run stranger CLI checks
+        run: node .github/scripts/npm-install-gate.mjs --platform "${{ matrix.platform }}"
