@@ -347,9 +347,11 @@ A route is listed only when all of these hold (`autolist::plan`, `blocked`):
   delisted before (a delisted route comes back only when they share it again);
 - it can be shared at all: not another contributor's body, and `of_route` takes its body (a route from the owner's own
   browsing is shared as its recipe, with placeholders);
-- the node can list: its key is unlocked, it is on the peer network, Settlement is deployed, and its key can pay the
-  gas ([ONBOARDING.md §3](ONBOARDING.md#3-paying-your-own-way)). When it can't, it says so once on the log and tries
-  again each pass; a sign-in wakes it at once (`retry_now`).
+- the node can list: its key is unlocked, it is on the peer network, and Settlement is deployed. Money is not required
+  to list (`decide.listing-budget-opt-in`): a `$0` wallet (or one whose opt-in `listing_budget_usdc_per_day` is spent)
+  skips upfront `Listings.show` / `coin.dev-buy` spend and still lists for free so it earns USDC directly (on a chain
+  requiring a one-time ERC-8004 registration, a wallet without an identity yet waits until it has one;
+  [ONBOARDING.md §3](ONBOARDING.md#3-paying-your-own-way)).
 
 Each minute's pass lists at most 2 (`PER_TICK`) and no more than the day's cap leaves; the day's count is kept in
 `~/.unbrowse/autolist.json`, so a restart never resets it, and a listing is counted before its write. A listing that

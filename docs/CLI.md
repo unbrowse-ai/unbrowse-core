@@ -275,6 +275,7 @@ Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 | `share used` \| `share all` \| `share off` | Sets the mode; at once. `off` delists nothing |
 | `share route <id> on\|off` | Shares one route (even before it has earned it) or keeps it off the network from now on; what is listed stays listed until delisted (R2.14a) |
 | `share per-day <n\|none>` | Sets an optional daily listing cap, or `none` / `unlimited` for no daily cap (the default) |
+| `share budget [<dollars>\|none]` | Shows or sets an opt-in daily USDC budget for route-listing spend (coin dev-buy + listing gas; `none` / `unlimited` by default, `decide.listing-budget-opt-in`). With `$0` or once spent, routes still list for free without upfront spend |
 | `share delist` | **Running node.** Delists every route this node lists, each kept off until shared again |
 
 ### sign-in

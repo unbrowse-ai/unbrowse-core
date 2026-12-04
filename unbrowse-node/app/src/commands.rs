@@ -51,8 +51,12 @@ fn args(properties: Value, required: &[&str]) -> Value {
 /// so saving an unrelated setting never silently re-enables feedback staking after the owner turned it off.
 fn decode_settings(raw: &Value) -> Result<store::Settings, String> {
     let mut s: store::Settings = serde_json::from_value(raw.clone()).map_err(|e| format!("settings: {e}"))?;
+    let kept = store::load_settings();
     if raw.get("coin_feedback_stake_bps").is_none() {
-        s.coin_feedback_stake_bps = store::load_settings().coin_feedback_stake_bps;
+        s.coin_feedback_stake_bps = kept.coin_feedback_stake_bps;
+    }
+    if raw.get("listing_budget_usdc_per_day").is_none() {
+        s.listing_budget_usdc_per_day = kept.listing_budget_usdc_per_day;
     }
     Ok(s)
 }
@@ -2339,10 +2343,14 @@ mod tests {
         // An older client that omits `coin_feedback_stake_bps` keeps the stored 0 rather than silently resetting to 100.
         let mut off = store::load_settings();
         off.coin_feedback_stake_bps = 0;
+        off.listing_budget_usdc_per_day = Some(5.0);
         store::save_settings(&off).unwrap();
         let mut omitted = serde_json::to_value(&off).unwrap();
         omitted.as_object_mut().unwrap().remove("coin_feedback_stake_bps");
-        assert_eq!(decode_settings(&omitted).unwrap().coin_feedback_stake_bps, 0, "omitted field preserves stored zero");
+        omitted.as_object_mut().unwrap().remove("listing_budget_usdc_per_day");
+        let decoded = decode_settings(&omitted).unwrap();
+        assert_eq!(decoded.coin_feedback_stake_bps, 0, "omitted field preserves stored zero");
+        assert_eq!(decoded.listing_budget_usdc_per_day, Some(5.0), "omitted listing budget preserves stored cap");
         store::save_settings(&kept).unwrap();
         // Nor does a switch that lets routes reach this computer's network or puts the stake behind the node's own acts
         // go on, or the coin listing default go up, without the owner's yes (external security review round 4).

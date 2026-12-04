@@ -133,6 +133,9 @@ pub const App = struct {
     /// The per-fetch maximum as the owner types it, seeded from the node's settings (`seed`).
     max_fetch_field: ui.TextBuffer = .{},
     max_fetch_seen: Text = .{},
+    /// The optional daily route-listing USDC budget as the owner types it, seeded from the node's settings (`seed`).
+    listing_budget_field: ui.TextBuffer = .{},
+    listing_budget_seen: Text = .{},
     /// The first buy the node launches the owner's entries' coins with, as the owner types it, seeded from the node's
     /// settings (`seed`).
     dev_buy_field: ui.TextBuffer = .{},
