@@ -1,7 +1,7 @@
 //! `unb`: the node from a shell, for agents and scripts. It talks to the node app's local API with an agent's token
 //! (`UNBROWSE_NODE`, `UNBROWSE_AGENT_TOKEN`, both from the setup the app shows when it makes the key).
 //!
-//!   unb do <goal words...> [--url <page>] [name=value ...] [--fields <path,path> | --fields '*']
+//!   unb do <goal words...> [--url <page>] [name=value ...] [--fields <path,path> | --fields '*'] [--browser auto|if_present|never] [--wait <seconds>] [--ask <id>]
 //!                                           what you want: the route that does it, or one learned from the page
 //!   unb search [words]                      routes this node knows
 //!   unb call <route id> [name=value ...] [--browser auto|never]
@@ -91,7 +91,7 @@ mod connect;
 #[allow(dead_code)]
 mod install;
 
-const UNB_USAGE: &str = "usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] [--wait <seconds>] [--ask <id>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|tools|web|connect_site <host>] | unb install [--skill] [--commands] [--dry-run] | unb skill [dir] | unb where | unb app | unb start [<words>…] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]";
+const UNB_USAGE: &str = "usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] [--browser auto|if_present|never] [--wait <seconds>] [--ask <id>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|tools|web|connect_site <host>] | unb install [--skill] [--commands] [--dry-run] | unb skill [dir] | unb where | unb app | unb start [<words>…] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]";
 
 /// Default wall-clock budget `unb do` spends waiting/polling for a slow ask (`how: "working"`),
 /// matching the node's live walk wall (`LIVE_WALL = 120 s`).
@@ -115,7 +115,7 @@ fn subcommand_help(args: &[String]) -> Option<&'static str> {
         return None;
     }
     Some(match first {
-        "do" => "usage: unb do <goal words...> [--url <page>] [name=value ...] [--fields <path,...> | --fields '*'] [--wait <seconds>] [--ask <id>]",
+        "do" => "usage: unb do <goal words...> [--url <page>] [name=value ...] [--fields <path,...> | --fields '*'] [--browser auto|if_present|never] [--wait <seconds>] [--ask <id>]",
         "search" => "usage: unb search [words]",
         "call" => "usage: unb call <route id> [name=value ...] [--fields <path,...>] [--browser auto|never]",
         "browse" => "usage: unb browse <command...> [--site <site>] [--goal <words>] [--session <name>]",
@@ -703,14 +703,18 @@ fn request_with(args: &[String], stdin: &mut dyn FnMut() -> Option<String>) -> O
         }
         Some("open") if args.len() >= 2 => Req::Get("/v1/open".into(), Some(args[1].clone())),
         Some("do") if args.len() >= 2 => {
-            let (goal, url, inputs, fields, ask_id, wait_ms) = do_parts(&args[1..])?;
-            let body = if let Some(ask_id) = ask_id {
-                json!({ "ask": ask_id, "wait_ms": wait_ms })
+            let p = do_parts(&args[1..])?;
+            let body = if let Some(ask_id) = p.ask_id {
+                json!({ "ask": ask_id, "wait_ms": p.wait_ms })
             } else {
-                if goal.is_empty() && url.is_none() && inputs.is_empty() {
+                if p.goal.is_empty() && p.url.is_none() && p.inputs.is_empty() {
                     return None;
                 }
-                json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs, "session": env_session(), "fields": fields, "wait_ms": wait_ms })
+                let mut body = json!({ "goal": p.goal.join(" "), "url": p.url.unwrap_or_default(), "inputs": p.inputs, "session": env_session(), "fields": p.fields, "wait_ms": p.wait_ms });
+                if let Some(browser) = p.browser {
+                    body["browser"] = json!(browser);
+                }
+                body
             };
             Req::Post("/v1/do".into(), body)
         }
@@ -808,12 +812,23 @@ fn env_session() -> String {
     std::env::var("UNB_SESSION").unwrap_or_default()
 }
 
-/// Parses `unb do` arguments, extracting `--ask <id>` and `--wait <seconds>` alongside `parts`.
-#[allow(clippy::type_complexity)]
-fn do_parts(args: &[String]) -> Option<(Vec<String>, Option<String>, serde_json::Map<String, Value>, Vec<String>, Option<String>, u64)> {
+struct DoParts {
+    goal: Vec<String>,
+    url: Option<String>,
+    inputs: serde_json::Map<String, Value>,
+    fields: Vec<String>,
+    ask_id: Option<String>,
+    wait_ms: u64,
+    browser: Option<String>,
+}
+
+/// Parses `unb do` arguments, extracting `--ask <id>`, `--wait <seconds>`, and `--browser <auto|if_present|never>`
+/// alongside `parts`.
+fn do_parts(args: &[String]) -> Option<DoParts> {
     let mut rest_args = Vec::with_capacity(args.len());
     let mut ask_id = None;
     let mut wait_secs = DO_WAIT_SECS;
+    let mut browser = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -831,11 +846,25 @@ fn do_parts(args: &[String]) -> Option<(Vec<String>, Option<String>, serde_json:
                 }
                 wait_secs = secs.min(DO_MAX_WAIT_SECS);
             }
+            "--browser" => {
+                let mode = it.next()?.trim();
+                if !matches!(mode, "auto" | "if_present" | "never") {
+                    return None;
+                }
+                browser = Some(mode.to_string());
+            }
+            s if s.starts_with("--browser=") => {
+                let mode = s["--browser=".len()..].trim();
+                if !matches!(mode, "auto" | "if_present" | "never") {
+                    return None;
+                }
+                browser = Some(mode.to_string());
+            }
             _ => rest_args.push(a.clone()),
         }
     }
     let (goal, url, inputs, fields) = parts(&rest_args);
-    Some((goal, url, inputs, fields, ask_id, wait_secs * 1000))
+    Some(DoParts { goal, url, inputs, fields, ask_id, wait_ms: wait_secs * 1000, browser })
 }
 
 fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<String, Value>, Vec<String>) {
@@ -2156,6 +2185,33 @@ mod tests {
         assert_eq!(path, "/v1/routes/id/call");
         assert_eq!(body["browser"], "never");
         assert_eq!(body["inputs"]["q"], "lamps");
+    }
+
+    #[test]
+    fn do_can_pass_its_browser_policy() {
+        let a = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let Some(Req::Post(path, body)) = request(&a(&["do", "get fixture title", "--url", "http://127.0.0.1:9/", "--browser", "never"])) else {
+            panic!("a do request")
+        };
+        assert_eq!(path, "/v1/do");
+        assert_eq!(body["goal"], "get fixture title");
+        assert_eq!(body["url"], "http://127.0.0.1:9/");
+        assert_eq!(body["browser"], "never");
+
+        let Some(Req::Post(_, body)) = request(&a(&["do", "--browser=if_present", "find", "lamps"])) else { panic!("do =if_present") };
+        assert_eq!(body["goal"], "find lamps");
+        assert_eq!(body["browser"], "if_present");
+
+        let Some(Req::Post(_, body)) = request(&a(&["do", "find", "lamps", "--browser", "auto"])) else { panic!("do auto") };
+        assert_eq!(body["browser"], "auto");
+
+        let Some(Req::Post(_, body)) = request(&a(&["do", "find", "lamps"])) else { panic!("do default") };
+        assert!(body.get("browser").is_none(), "omits browser when unset: {body}");
+
+        assert!(request(&a(&["do", "find", "lamps", "--browser"])).is_none());
+        assert!(request(&a(&["do", "find", "lamps", "--browser", "bogus"])).is_none());
+        assert!(request(&a(&["do", "find", "lamps", "--browser="])).is_none());
+        assert!(request(&a(&["do", "--browser", "never"])).is_none());
     }
 
     /// A grant for an agent that isn't a number, and a connect that is given a flag it doesn't have, say the usage and

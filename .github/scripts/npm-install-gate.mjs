@@ -8,7 +8,7 @@
 // Usage:
 //   node .github/scripts/npm-install-gate.mjs --node <path> --unb <path> [--platform <os-arch>] [--npm10 <path>] [--npm11 <path>]
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -59,6 +59,37 @@ function runCmd(bin, args, opts = {}) {
     stderr: (r.stderr || "").trim(),
     error: r.error ? r.error.message : null,
   };
+}
+
+// Async variant so in-process servers (like `fixtureServer`) keep serving requests on the event loop.
+function runCmdAsync(bin, args, opts = {}) {
+  const t0 = Date.now();
+  const useCmd = IS_WIN && (bin.toLowerCase().endsWith(".cmd") || bin === "npm" || bin === "npx");
+  const cmd = useCmd ? process.env.ComSpec || "cmd.exe" : bin;
+  const fullArgs = useCmd ? ["/d", "/c", bin, ...args] : args;
+  const timeout = opts.timeout ?? 180_000;
+  return new Promise((done) => {
+    const child = spawn(cmd, fullArgs, { env: opts.env, cwd: opts.cwd, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (code, error = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      done({ code, ms: Date.now() - t0, stdout: stdout.trim(), stderr: stderr.trim(), error });
+    };
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    child.on("error", (err) => finish(null, err.message));
+    child.on("close", (code) => finish(code));
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      finish(null, `timed out after ${timeout}ms`);
+    }, timeout);
+  });
 }
 
 function cleanEnv(home, extra = {}) {
@@ -327,8 +358,8 @@ async function main() {
       assert.fail(`unbrowse --version failed unexpectedly (exit ${ver.code}): ${ver.stdout} ${ver.stderr}`);
     }
 
-    // `unbrowse do` against local fixture page (Fix A / UNB-372 fixes token loop after connect).
-    const doRes = runCmd(unbrowseLive, ["do", "get fixture title", "--url", fixtureUrl, "--browser", "never"], {
+    // `unbrowse do` against local fixture page (async so the event loop stays free to serve `fixtureServer`).
+    const doRes = await runCmdAsync(unbrowseLive, ["do", "get fixture title", "--url", fixtureUrl, "--browser", "never"], {
       env: liveEnv,
       timeout: 30_000,
     });

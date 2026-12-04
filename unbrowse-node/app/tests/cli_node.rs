@@ -1858,6 +1858,19 @@ fn first_run_slow_do_waits_for_working_ask_and_prints_collect_command_on_timeout
     assert_eq!(out3["how"], "called");
     let _ = srv3.join().unwrap();
 
+    // Part D: `unb do ... --browser never` sends `browser: "never"` without leaking flags into `goal`.
+    let (port4, srv4) = fake_signed_node(TOK, 2, |_, _, body| {
+        assert_eq!(body["goal"], "get fixture title", "browser flag must not leak into goal: {body}");
+        assert_eq!(body["url"], "http://127.0.0.1:9/");
+        assert_eq!(body["browser"], "never");
+        serde_json::json!({ "code": "browser_missing", "declined": true, "outcome": "browser_declined", "error": "browser: never declined" }).to_string()
+    });
+    let r4 = unb(&home, port4, Some(TOK), &["do", "get fixture title", "--url", "http://127.0.0.1:9/", "--browser", "never"], "");
+    assert_eq!(r4.code, Some(1), "error reply exits 1 with structured JSON: {}{}", r4.out, r4.err);
+    let out4: serde_json::Value = serde_json::from_str(&r4.out).unwrap_or_else(|e| panic!("{e}: {}", r4.out));
+    assert_eq!(out4["outcome"], "browser_declined");
+    let _ = srv4.join().unwrap();
+
     let _ = std::fs::remove_dir_all(&home);
 }
 
