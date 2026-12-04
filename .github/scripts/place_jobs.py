@@ -161,26 +161,9 @@ def pool_state(pool, get, repo, this_run, now, runner_token_get=None, slots=None
     return free, f"{slots} slots, {running} running, {waiting} waiting (no runner token: online not known)"
 
 
-def _fallback_spec(spec):
-    """Optional override for the Linux fallback (a JSON string like '\"boat\"' or a JSON label list)."""
-    if not spec or not spec.strip():
-        return None
-    value = json.loads(spec)
-    if isinstance(value, str) and value.strip():
-        return value
-    if isinstance(value, list) and value and all(isinstance(v, str) and v.strip() for v in value):
-        return value
-    raise ValueError(f"not a runs-on fallback value: {spec!r}")
-
-
-def place(requests, pools, states, fork, repo=GATED_IN, fallbacks=None):
+def place(requests, pools, states, fork, repo=GATED_IN):
     """[(job, kind)] -> {job: runs-on}, {job: why}. Free slots go to the jobs in the order asked. A mac-only job with no
     own Mac is None (skipped) outside GATED_IN, and refused in it."""
-    fb = dict(FALLBACK)
-    if not fork and fallbacks:
-        for k, v in fallbacks.items():
-            if k in fb and v is not None:
-                fb[k] = v
     free = {kind: state[0] for kind, state in states.items()}
     placed, why = {}, {}
     for job, kind in requests:
@@ -202,18 +185,18 @@ def place(requests, pools, states, fork, repo=GATED_IN, fallbacks=None):
             else:
                 placed[job], why[job] = own, f"only Lewis's Mac, never a hosted one (Lewis, 28 Nov 2026); it waits for it: {state}"
             continue
-        if kind not in fb:
+        if kind not in FALLBACK:
             raise ValueError(f"{job}: unknown pool {kind!r}")
         pool = pools.get(kind)
         if fork:
             placed[job], why[job] = FALLBACK[kind], "a fork's pull request never runs on a local runner"
         elif pool is None:
-            placed[job], why[job] = fb[kind], f"no {kind} pool is set"
+            placed[job], why[job] = FALLBACK[kind], f"no {kind} pool is set"
         elif free.get(kind, 0) > 0:
             free[kind] -= 1
             placed[job], why[job] = pool, f"a free {kind} runner: {states[kind][1]}"
         else:
-            placed[job], why[job] = fb[kind], f"no free {kind} runner: {states[kind][1]}"
+            placed[job], why[job] = FALLBACK[kind], f"no free {kind} runner: {states[kind][1]}"
     return placed, why
 
 
@@ -274,14 +257,8 @@ def main(argv, env):
         print(f"::warning::Could not read the local runners ({type(error).__name__}: {error}); every job goes to its hosted fallback")
         pools, states = {}, {}
     try:
-        fb_linux = _fallback_spec(env.get("FALLBACK_LINUX", ""))
-    except ValueError as error:
-        fb_linux = None
-        print(f"::warning::FALLBACK_LINUX is invalid ({error}); using default hosted fallback")
-    fallbacks = {"linux": fb_linux, "mac": fb_linux} if fb_linux is not None else None
-    try:
         placed, why = place(requests, dict(pools, **{MAC_ONLY: own_mac}), states, fork,
-                            env.get("GITHUB_REPOSITORY") or GATED_IN, fallbacks=fallbacks)
+                            env.get("GITHUB_REPOSITORY") or GATED_IN)
     except ValueError as error:
         print(f"::error::{error}")
         raise SystemExit(1) from error

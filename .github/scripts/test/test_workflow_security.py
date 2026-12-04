@@ -63,11 +63,6 @@ SAME_REPO_GUARD = "(github.event_name != 'pull_request' || github.event.pull_req
 PLACED = re.compile(r"^\$\{\{ fromJSON\(needs\.place\.outputs(?:\.(\w+)|\[format\('(\w+)\{0\}', matrix\.(\w+)\)\])\) \}\}$")
 # Hosted machines: Boat's VMs and GitHub's (no Sengi or Blacksmith since 30 Nov 2026). Every other job (build, unit, lint, coverage) runs on one of these.
 HOSTED = re.compile(r"^(boat(-(small|large|xlarge))?(/[^\s]+)*|ubuntu-[\d.]+(-arm)?|macos-[\d.]+|windows-\d{4})$")
-# Two-way Boat <-> Steam Machine routing on private unbrowse-core (always falls back to Boat on any other repo).
-ROUTED_LINUX = re.compile(
-    r"^\$\{\{ fromJSON\(\(github\.repository == 'unbrowse-ai/unbrowse-core' && vars\.CI_LINUX_(SMALL|MEDIUM|LARGE)\) \|\| '\"(boat-small|boat|boat-large)\"'\) \}\}$"
-)
-HOSTED_OR_ROUTED = re.compile(f"(?:{HOSTED.pattern})|(?:{ROUTED_LINUX.pattern})")
 # Environments holding the keys that sign what users install, or publish it.
 SHIP_ENVIRONMENTS = {"release", "targets-cosign"}
 # Workflows whose builds users install (release.yml: the programs, the installers and the Mac app; updates.yml: the
@@ -148,8 +143,8 @@ def _credential_free_problems(doc, text):
         if not isinstance(permissions, dict) or set(permissions.items()) - {("contents", "read")}:
             problems.append(f"{name}: permissions beyond contents: read")
         for runner in _runners(job):
-            if _on_the_pool(runner) or not HOSTED_OR_ROUTED.match(str(runner)):
-                problems.append(f"{name}: runs on {runner}, not a hosted or core-routed machine")
+            if _on_the_pool(runner) or not HOSTED.match(str(runner)):
+                problems.append(f"{name}: runs on {runner}, not a hosted machine")
         if re.search(r"\bgh\s+(?:pr|api|issue)\b|pull-requests:", str(job)):
             problems.append(f"{name}: talks to GitHub")
         for step in job.get("steps", []):
@@ -939,10 +934,10 @@ class WorkflowSecurityTest(unittest.TestCase):
                     elif _by_hand_on_the_pool(job, runner):
                         by_hand += 1
                     else:
-                        self.assertRegex(str(runner), HOSTED_OR_ROUTED, f"{where} runs on {runner}, which has no fallback")
+                        self.assertRegex(str(runner), HOSTED, f"{where} runs on {runner}, which has no fallback")
             if "place" in jobs:
                 place = jobs["place"]
-                self.assertRegex(str(place.get("runs-on")), HOSTED_OR_ROUTED, f"{path.name}: the place job runs on a hosted or core-routed machine")
+                self.assertRegex(str(place.get("runs-on")), HOSTED, f"{path.name}: the place job runs on a hosted machine")
                 self.assertEqual(place.get("permissions"), {"actions": "read", "contents": "read"}, f"{path.name}: place reads only")
         self.assertGreaterEqual(placed, 11, "the placed agent jobs were found")
 
@@ -1061,7 +1056,7 @@ class WorkflowSecurityTest(unittest.TestCase):
                     for runner in _runners(job):
                         if runner is None and "uses" in job:
                             continue
-                        self.assertFalse(_on_the_pool(runner) or bool(ROUTED_LINUX.match(str(runner))), f"{path.name}:{name} runs on {runner}")
+                        self.assertFalse(_on_the_pool(runner), f"{path.name}:{name} runs on {runner}")
 
     # pr-check.yml (UNB-235): the checks that need no model, on every pull request into staging or main, draft or ready.
     # Its point is that it holds nothing: each rule below fails when it starts to.
@@ -1101,7 +1096,7 @@ class WorkflowSecurityTest(unittest.TestCase):
             "an environment": text.replace("    name: Journey coverage\n", "    name: Journey coverage\n    environment: pr-agent-checks\n", 1),
             "a write permission": text.replace("permissions:\n      contents: read", "permissions:\n      contents: write", 1),
             "a saved cache": text.replace("actions/cache/restore@", "actions/cache@", 1),
-            "Lewis's machine": re.sub(r"runs-on: [^\n]+", "runs-on: [self-hosted, linux, x64]", text, count=1),
+            "Lewis's machine": text.replace("runs-on: boat-small", "runs-on: [self-hosted, linux, x64]", 1),
             "the head": text.replace("DRAFT: ${{ github.event.pull_request.draft }}", "DRAFT: ${{ github.event.pull_request.head.ref }}"),
             "a kept token": text.replace("persist-credentials: false", "persist-credentials: true", 1),
         }
@@ -1132,7 +1127,7 @@ class WorkflowSecurityTest(unittest.TestCase):
             for name, job in (yaml.safe_load(text).get("jobs") or {}).items():
                 for runner in _runners(job):
                     r = str(runner)
-                    boat += (r == "boat" or r.startswith("boat-") or bool(ROUTED_LINUX.match(r)))
+                    boat += (r == "boat" or r.startswith("boat-"))
         self.assertEqual(on_old, [], "a job still runs on Sengi or Blacksmith")
         self.assertEqual(name_tests, [], "a step tells the pool apart by a Blacksmith runner name")
         self.assertGreater(boat, 0)
