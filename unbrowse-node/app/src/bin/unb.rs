@@ -1087,7 +1087,12 @@ const OWN_WORDS: &[&str] = &[
 
 /// Whether this program was run as `unbrowse`, the name a person types, rather than `unb`.
 fn named(program: &str) -> bool {
-    std::path::Path::new(program).file_name().map(|n| n == "unbrowse").unwrap_or(false)
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case("unbrowse") || name.eq_ignore_ascii_case("unbrowse.exe")
+    } else {
+        name == "unbrowse" || name.eq_ignore_ascii_case("unbrowse.exe")
+    }
 }
 
 /// The half of an install nobody types first: the app, the node, where the programs are, the skill, and the install
@@ -1202,19 +1207,36 @@ fn where_it_is() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `unb install [--skill] [--commands] [--dry-run]`: what the app does on first run, from a shell.
+/// `unb install [--skill] [--commands] [--remove-commands] [--dry-run]`: what the app does on first run, from a shell.
 fn install(args: &[String]) -> ExitCode {
     let dry = args.iter().any(|a| a == "--dry-run");
-    let parts = install::Parts {
-        skill: !args.iter().any(|a| a == "--commands"),
-        commands: !args.iter().any(|a| a == "--skill"),
-    };
+    let remove = args.iter().any(|a| a == "--remove-commands");
     for a in args {
-        if !matches!(a.as_str(), "--skill" | "--commands" | "--dry-run") {
+        if !matches!(a.as_str(), "--skill" | "--commands" | "--remove-commands" | "--dry-run") {
             eprintln!("usage: unb install [--skill] [--commands] [--dry-run]");
             return ExitCode::from(2);
         }
     }
+    if remove {
+        if args.iter().any(|a| matches!(a.as_str(), "--skill" | "--commands")) {
+            eprintln!("usage: unb install [--skill] [--commands] [--dry-run]");
+            return ExitCode::from(2);
+        }
+        return match install::remove_commands(&programs_dir(), dry) {
+            Ok(placed) => {
+                println!("{}", serde_json::to_string_pretty(&placed).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("unb: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let parts = install::Parts {
+        skill: !args.iter().any(|a| a == "--commands"),
+        commands: !args.iter().any(|a| a == "--skill"),
+    };
     let done = install::run(&legacy::Machine::here(""), &programs_dir(), parts, dry);
     println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
     println!("{}", done.said());

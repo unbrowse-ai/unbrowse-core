@@ -11,9 +11,11 @@
 //!   terminal is needed. A folder this wrote, unchanged since, is replaced whole; anything else there is the owner's
 //!   (their own skill of that name, or a copy they edited) and is moved to `unbrowse-kept` beside the skills folder,
 //!   never deleted, so the agent doesn't load the old copy as a second skill.
-//! - **The commands.** `unb`, `unbrowse-node` and `unbrowse` in `~/.local/bin`, each a link to the program of the
-//!   install that is running: `unbrowse` is `unb` under the name a person types (see `bin/unb.rs`). Where `~/.local/bin`
-//!   isn't on the PATH this shell reads, one guarded line is added to the file it reads at login.
+//! - **The commands.** On Unix, `unb`, `unbrowse-node` and `unbrowse` in `~/.local/bin`, each a link to the program of
+//!   the install that is running: `unbrowse` is `unb` under the name a person types (see `bin/unb.rs`). Where
+//!   `~/.local/bin` isn't on the PATH this shell reads, one guarded line is added to the file it reads at login. On
+//!   Windows, `unbrowse.exe` is placed beside `unb.exe` (as an NTFS hard link, falling back to a copy) and the install
+//!   folder is added to the signed-in user's `HKCU\Environment\Path` (with `WM_SETTINGCHANGE` broadcast).
 //!
 //! Every part is idempotent: a skill already as this program carries it and a link already pointing at these programs
 //! are left alone and reported as unchanged, so a start may check every time.
@@ -40,7 +42,11 @@ const RECORD: &str = ".unbrowse-installed.json";
 const KEPT: &str = "unbrowse-kept";
 
 /// The folder the commands go in: the one this machine's shells look in that needs no administrator.
+#[cfg(not(windows))]
 const BIN: &str = ".local/bin";
+
+/// The registry value that holds the signed-in user's PATH on Windows.
+const WINDOWS_PATH_KEY: &str = r"HKCU\Environment\Path";
 
 /// The file name of the skill's one file.
 const SKILL_FILE: &str = "SKILL.md";
@@ -107,6 +113,9 @@ impl Done {
         }
         match (&self.commands[..], &self.path_file) {
             ([], _) => said.push("the commands are where the installer put them".to_string()),
+            (list, Some(p)) if p.changed && p.at == Path::new(WINDOWS_PATH_KEY) => {
+                said.push(format!("{} are on your PATH: added to {}", names(list), p.at.display()))
+            }
             (list, Some(p)) if p.changed => said.push(format!("{} are on your PATH: one line added to {}", names(list), p.at.display())),
             (list, _) => said.push(format!("{} are on your PATH", names(list))),
         }
@@ -274,17 +283,28 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 /// The commands an install puts on the PATH, each pointing at the program of the install that is running, and the folder
-/// they go in. A link needs a privilege Windows doesn't give an ordinary program: there the commands stay in the folder
-/// the installer put them in, and the run says so.
+/// they go in. On Unix they are symlinks in `~/.local/bin`; on Windows the programs stay in their install folder (which
+/// `ensure_windows_path` adds to `HKCU\Environment\Path`), with `unbrowse.exe` hard-linked beside `unb.exe`.
 pub fn commands(home: &Path, programs: &Path, dry: bool) -> Result<(Vec<Placed>, PathBuf), String> {
-    let bin = home.join(BIN);
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = home;
+        let clean = PathBuf::from(clean_windows_dir(programs));
+        let mut placed = vec![
+            Placed { what: "unb".into(), at: clean.join("unb.exe"), kept: None, changed: false, note: None },
+            Placed { what: "unbrowse-node".into(), at: clean.join("unbrowse-node.exe"), kept: None, changed: false, note: None },
+        ];
+        placed.push(ensure_windows_alias(&clean, dry)?);
+        Ok((placed, clean))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (programs, dry);
-        return Ok((Vec::new(), bin));
+        Ok((Vec::new(), home.join(BIN)))
     }
     #[cfg(unix)]
     {
+        let bin = home.join(BIN);
         let mut placed = Vec::new();
         let want = |name: &str| if name == "unbrowse" { programs.join(exe("unb")) } else { programs.join(exe(name)) };
         for name in ["unb", "unbrowse-node", "unbrowse"] {
@@ -323,8 +343,396 @@ pub fn commands(home: &Path, programs: &Path, dry: bool) -> Result<(Vec<Placed>,
 }
 
 /// A program's file name here: Windows' end in `.exe`.
+#[cfg(unix)]
 fn exe(name: &str) -> String {
-    if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
+    name.to_string()
+}
+
+/// Strips Windows' `\\?\` / `\\?\UNC\` verbatim prefix (from `fs::canonicalize`) and trailing separators (keeping a
+/// drive root's `C:\`) so a folder written into `HKCU\Environment\Path` is readable by `cmd.exe`, PowerShell and tools.
+#[cfg(any(windows, test))]
+pub(crate) fn clean_windows_dir(dir: &Path) -> String {
+    let raw = dir.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    trim_windows_trailing_sep(&stripped).to_string()
+}
+
+#[cfg(any(windows, test))]
+fn trim_windows_trailing_sep(s: &str) -> &str {
+    let mut out = s.trim();
+    while out.ends_with('\\') || out.ends_with('/') {
+        if out.len() == 3 && out.as_bytes()[1] == b':' {
+            break;
+        }
+        out = &out[..out.len() - 1];
+    }
+    out
+}
+
+/// Whether two Windows `Path` entries name the same directory, ignoring surrounding quotes, trailing separators, slash
+/// direction and ASCII case (and expanding `vars` on `entry` for comparison only, never mutating stored `%VAR%` text).
+#[cfg(any(windows, test))]
+pub(crate) fn windows_path_entry_eq(entry: &str, dir: &str, vars: &[(&str, &str)]) -> bool {
+    let norm = |s: &str, expand: bool| {
+        let s = s.trim();
+        let s = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(s);
+        let mut owned = s.to_string();
+        if expand {
+            for &(name, val) in vars {
+                if !val.is_empty() {
+                    let needle = format!("%{name}%");
+                    owned = replace_ascii_case_insensitive(&owned, &needle, val);
+                }
+            }
+        }
+        trim_windows_trailing_sep(&owned).replace('/', "\\")
+    };
+    let na = norm(entry, true);
+    let nb = norm(dir, false);
+    !na.is_empty() && na.eq_ignore_ascii_case(&nb)
+}
+
+#[cfg(any(windows, test))]
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return haystack.to_string();
+    }
+    let hay_low = haystack.to_ascii_lowercase();
+    let ned_low = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut start = 0;
+    while let Some(rel) = hay_low[start..].find(&ned_low) {
+        let idx = start + rel;
+        out.push_str(&haystack[start..idx]);
+        out.push_str(replacement);
+        start = idx + needle.len();
+    }
+    out.push_str(&haystack[start..]);
+    out
+}
+
+/// Appends `dir` to a Windows `;`-delimited `Path` registry value when absent, preserving existing entries and `%VAR%`
+/// placeholders untouched (arbitrary length; never truncated to 1024 chars). Returns `None` when already present.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_path_add_with_env(current: &str, dir: &str, vars: &[(&str, &str)]) -> Option<String> {
+    let dir = trim_windows_trailing_sep(dir);
+    if dir.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = current.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.iter().any(|p| windows_path_entry_eq(p, dir, vars)) {
+        return None;
+    }
+    parts.push(dir);
+    Some(parts.join(";"))
+}
+
+/// `windows_path_add_with_env` without extra variable expansion.
+#[cfg(test)]
+pub(crate) fn windows_path_add(current: &str, dir: &str) -> Option<String> {
+    windows_path_add_with_env(current, dir, &[])
+}
+
+/// Removes every entry matching `dir` from a Windows `;`-delimited `Path` registry value, preserving all other entries.
+/// Returns `None` when absent; returns `Some("")` when `dir` was the only entry.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_path_remove_with_env(current: &str, dir: &str, vars: &[(&str, &str)]) -> Option<String> {
+    let dir = trim_windows_trailing_sep(dir);
+    if dir.is_empty() {
+        return None;
+    }
+    let all: Vec<&str> = current.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let kept: Vec<&str> = all.iter().copied().filter(|p| !windows_path_entry_eq(p, dir, vars)).collect();
+    if kept.len() == all.len() {
+        return None;
+    }
+    Some(kept.join(";"))
+}
+
+/// `windows_path_remove_with_env` without extra variable expansion.
+#[cfg(test)]
+pub(crate) fn windows_path_remove(current: &str, dir: &str) -> Option<String> {
+    windows_path_remove_with_env(current, dir, &[])
+}
+
+/// Ensures `unbrowse.exe` sits beside `unb.exe` in `programs` (as an NTFS hard link, falling back to a copy when hard
+/// links aren't supported). Leaves any non-Unbrowse file already at `unbrowse.exe` untouched and reports it.
+#[cfg(any(windows, test))]
+pub(crate) fn ensure_windows_alias(programs: &Path, dry: bool) -> Result<Placed, String> {
+    let src = programs.join("unb.exe");
+    let dst = programs.join("unbrowse.exe");
+    if !src.is_file() {
+        return Ok(Placed { what: "unbrowse".into(), at: dst, kept: None, changed: false, note: None });
+    }
+    if exists(&dst) || is_link(&dst) {
+        if same_file_bytes(&src, &dst) {
+            return Ok(Placed { what: "unbrowse".into(), at: dst, kept: None, changed: false, note: None });
+        }
+        return Ok(Placed {
+            what: "unbrowse".into(),
+            at: dst,
+            kept: None,
+            changed: false,
+            note: Some("a program of its own is there, so it is left as it is".into()),
+        });
+    }
+    if !dry && fs::hard_link(&src, &dst).is_err() {
+        fs::copy(&src, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    Ok(Placed { what: "unbrowse".into(), at: dst, kept: None, changed: true, note: None })
+}
+
+#[cfg(any(windows, test))]
+fn same_file_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else { return false };
+    let (Ok(ma), Ok(mb)) = (fa.metadata(), fb.metadata()) else { return false };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    let mut ba = [0u8; 64 * 1024];
+    let mut bb = [0u8; 64 * 1024];
+    loop {
+        let Ok(na) = fa.read(&mut ba) else { return false };
+        if na == 0 {
+            return true;
+        }
+        if fb.read_exact(&mut bb[..na]).is_err() || ba[..na] != bb[..na] {
+            return false;
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_path {
+    use std::path::{Path, PathBuf};
+
+    use super::{clean_windows_dir, windows_path_add_with_env, windows_path_remove_with_env, Placed, WINDOWS_PATH_KEY};
+
+    fn env_vars() -> Vec<(String, String)> {
+        ["LOCALAPPDATA", "USERPROFILE"]
+            .into_iter()
+            .filter_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| (k.to_string(), v)))
+            .collect()
+    }
+
+    #[cfg(not(test))]
+    mod reg {
+        use std::ptr;
+
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+            HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+            REG_VALUE_TYPE,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+        };
+
+        struct Key(HKEY);
+        impl Drop for Key {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    unsafe {
+                        RegCloseKey(self.0);
+                    }
+                }
+            }
+        }
+
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        fn open_env(write: bool) -> Result<Option<Key>, String> {
+            let subkey = wide("Environment");
+            let mut key: HKEY = 0;
+            let status = if write {
+                unsafe {
+                    RegCreateKeyExW(
+                        HKEY_CURRENT_USER,
+                        subkey.as_ptr(),
+                        0,
+                        ptr::null(),
+                        REG_OPTION_NON_VOLATILE,
+                        KEY_QUERY_VALUE | KEY_SET_VALUE,
+                        ptr::null(),
+                        &mut key,
+                        ptr::null_mut(),
+                    )
+                }
+            } else {
+                unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) }
+            };
+            if !write && status == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if status != ERROR_SUCCESS {
+                return Err(format!("HKCU\\Environment: Windows error {status}"));
+            }
+            Ok(Some(Key(key)))
+        }
+
+        fn read_path(key: HKEY) -> Result<(String, REG_VALUE_TYPE), String> {
+            let name = wide("Path");
+            let mut reg_type: REG_VALUE_TYPE = REG_EXPAND_SZ;
+            let mut bytes: u32 = 0;
+            let status = unsafe {
+                RegQueryValueExW(key, name.as_ptr(), ptr::null(), &mut reg_type, ptr::null_mut(), &mut bytes)
+            };
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok((String::new(), REG_EXPAND_SZ));
+            }
+            if status != ERROR_SUCCESS && status != ERROR_MORE_DATA {
+                return Err(format!("reading HKCU\\Environment\\Path: Windows error {status}"));
+            }
+            for _ in 0..4 {
+                let mut buf = vec![0u16; (bytes as usize).div_ceil(2) + 1];
+                let mut actual_bytes = (buf.len() * 2) as u32;
+                let status = unsafe {
+                    RegQueryValueExW(
+                        key,
+                        name.as_ptr(),
+                        ptr::null(),
+                        &mut reg_type,
+                        buf.as_mut_ptr().cast::<u8>(),
+                        &mut actual_bytes,
+                    )
+                };
+                if status == ERROR_MORE_DATA {
+                    bytes = actual_bytes;
+                    continue;
+                }
+                if status != ERROR_SUCCESS {
+                    return Err(format!("reading HKCU\\Environment\\Path: Windows error {status}"));
+                }
+                let units = (actual_bytes as usize) / 2;
+                let slice = &buf[..units.min(buf.len())];
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let keep_type = if reg_type == REG_SZ || reg_type == REG_EXPAND_SZ { reg_type } else { REG_EXPAND_SZ };
+                return Ok((String::from_utf16_lossy(&slice[..end]), keep_type));
+            }
+            Err("reading HKCU\\Environment\\Path: value kept growing".into())
+        }
+
+        fn write_path(key: HKEY, value: &str, reg_type: REG_VALUE_TYPE) -> Result<(), String> {
+            let name = wide("Path");
+            let status = if value.is_empty() {
+                let s = unsafe { RegDeleteValueW(key, name.as_ptr()) };
+                if s == ERROR_FILE_NOT_FOUND { ERROR_SUCCESS } else { s }
+            } else {
+                let data = wide(value);
+                unsafe {
+                    RegSetValueExW(
+                        key,
+                        name.as_ptr(),
+                        0,
+                        reg_type,
+                        data.as_ptr().cast::<u8>(),
+                        (data.len() * 2) as u32,
+                    )
+                }
+            };
+            if status != ERROR_SUCCESS {
+                return Err(format!("writing HKCU\\Environment\\Path: Windows error {status}"));
+            }
+            Ok(())
+        }
+
+        fn broadcast_environment_change() {
+            let env = wide("Environment");
+            let mut result: usize = 0;
+            unsafe {
+                SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    0,
+                    env.as_ptr() as isize,
+                    SMTO_ABORTIFHUNG,
+                    5_000,
+                    &mut result,
+                );
+            }
+        }
+
+        pub(super) fn update(dry: bool, transform: impl FnOnce(&str) -> Option<String>) -> Result<bool, String> {
+            let (current, reg_type) = match open_env(false)? {
+                Some(key) => read_path(key.0)?,
+                None => (String::new(), REG_EXPAND_SZ),
+            };
+            let Some(updated) = transform(&current) else {
+                return Ok(false);
+            };
+            if !dry {
+                let key = open_env(true)?.ok_or_else(|| "HKCU\\Environment could not be opened for writing".to_string())?;
+                write_path(key.0, &updated, reg_type)?;
+                broadcast_environment_change();
+            }
+            Ok(true)
+        }
+    }
+
+    #[cfg(test)]
+    mod reg {
+        use std::sync::Mutex;
+
+        static TEST_PATH: Mutex<String> = Mutex::new(String::new());
+
+        pub(super) fn update(dry: bool, transform: impl FnOnce(&str) -> Option<String>) -> Result<bool, String> {
+            let mut guard = TEST_PATH.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(updated) = transform(&guard) else {
+                return Ok(false);
+            };
+            if !dry {
+                *guard = updated;
+            }
+            Ok(true)
+        }
+    }
+
+    pub(super) fn ensure(programs: &Path, dry: bool) -> Result<Placed, String> {
+        let dir = clean_windows_dir(programs);
+        if dir.is_empty() {
+            return Err("install folder is empty".into());
+        }
+        let owned = env_vars();
+        let vars: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let changed = reg::update(dry, |current| windows_path_add_with_env(current, &dir, &vars))?;
+        Ok(Placed { what: "PATH".into(), at: PathBuf::from(WINDOWS_PATH_KEY), kept: None, changed, note: None })
+    }
+
+    pub(super) fn remove(programs: &Path, dry: bool) -> Result<Placed, String> {
+        let dir = clean_windows_dir(programs);
+        if dir.is_empty() {
+            return Err("install folder is empty".into());
+        }
+        let owned = env_vars();
+        let vars: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let changed = reg::update(dry, |current| windows_path_remove_with_env(current, &dir, &vars))?;
+        Ok(Placed { what: "PATH".into(), at: PathBuf::from(WINDOWS_PATH_KEY), kept: None, changed, note: None })
+    }
+}
+
+/// Removes Unbrowse's install folder from the signed-in user's PATH on Windows (`unb install --remove-commands`, called
+/// by the NSIS uninstaller before deleting `unb.exe`). No-op on Unix.
+#[allow(dead_code)] // Called by bin/unb.rs; main.rs shares this module.
+pub fn remove_commands(programs: &Path, dry: bool) -> Result<Option<Placed>, String> {
+    #[cfg(windows)]
+    {
+        win_path::remove(programs, dry).map(Some)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (programs, dry);
+        Ok(None)
+    }
 }
 
 #[cfg(unix)]
@@ -334,6 +742,7 @@ fn symlink(to: &Path, at: &Path) -> Result<(), String> {
 
 /// The file this machine's shell reads at login, and the line that puts `~/.local/bin` on its PATH. A shell this doesn't
 /// know by name is a POSIX one whose login file is `~/.profile`.
+#[cfg(any(not(windows), test))]
 fn shell_line(home: &Path) -> (PathBuf, &'static str) {
     let shell = std::env::var("SHELL").unwrap_or_default();
     let shell = Path::new(&shell).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -350,6 +759,7 @@ fn shell_line(home: &Path) -> (PathBuf, &'static str) {
 
 /// Adds the PATH line to the file the shell reads, when it isn't there already: one guarded line, appended, and the file
 /// it went to is what the run says. A file already naming `~/.local/bin` is left alone, whatever put it there.
+#[cfg(any(not(windows), test))]
 pub fn ensure_path(home: &Path, dry: bool) -> Result<Placed, String> {
     let (file, line) = shell_line(home);
     let now = read(&file).unwrap_or_default();
@@ -410,7 +820,11 @@ pub fn run(m: &Machine, programs: &Path, parts: Parts, dry: bool) -> Done {
     if done.commands.is_empty() {
         return done;
     }
-    match ensure_path(&m.home, dry) {
+    #[cfg(windows)]
+    let path_res = win_path::ensure(&programs, dry);
+    #[cfg(not(windows))]
+    let path_res = ensure_path(&m.home, dry);
+    match path_res {
         Ok(p) => done.path_file = Some(p),
         Err(e) => done.skipped = Some(e),
     }

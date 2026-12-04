@@ -152,6 +152,7 @@ fn the_commands_are_links_to_the_programs_of_the_install_that_made_them() {
 
 /// The PATH line goes in once, into the file this shell reads, and a file that already names `~/.local/bin` is left
 /// exactly as it was, whatever put the line there.
+#[cfg(unix)]
 #[test]
 fn a_path_line_goes_in_once_and_a_shell_that_has_it_is_left_alone() {
     let _shell = ShellGuard::lock(Some("/bin/zsh"));
@@ -351,4 +352,112 @@ fn a_path_line_that_cant_be_written_is_said() {
     assert_eq!(done.commands.len(), 3, "{done:?}");
     assert!(done.path_file.is_none(), "{done:?}");
     assert!(done.skipped.is_some(), "{done:?}");
+}
+
+/// Windows PATH directory cleaning strips `\\?\` / `\\?\UNC\` verbatim prefixes and trailing separators while preserving
+/// drive roots (`C:\`).
+#[test]
+fn windows_clean_dir_strips_verbatim_prefixes_and_trailing_separators() {
+    assert_eq!(
+        clean_windows_dir(Path::new(r"\\?\C:\Users\Lewis\AppData\Local\Programs\Unbrowse\")),
+        r"C:\Users\Lewis\AppData\Local\Programs\Unbrowse"
+    );
+    assert_eq!(
+        clean_windows_dir(Path::new(r"\\?\UNC\fileserver\tools\Unbrowse\\")),
+        r"\\fileserver\tools\Unbrowse"
+    );
+    assert_eq!(clean_windows_dir(Path::new(r"C:\")), r"C:\");
+    assert_eq!(clean_windows_dir(Path::new(r"C:\\\")), r"C:\");
+}
+
+/// Adding Unbrowse's folder to Windows user `PATH` is idempotent (case-insensitive, trailing-backslash-insensitive,
+/// quote-insensitive, env-var-aware), preserves `%VAR%` placeholders unexpanded, and never truncates long PATHs (>1024).
+#[test]
+fn windows_path_add_is_idempotent_preserves_env_vars_and_handles_long_paths() {
+    let target = r"C:\Users\Lewis\AppData\Local\Programs\Unbrowse";
+    assert_eq!(windows_path_add("", target).as_deref(), Some(target));
+    assert_eq!(
+        windows_path_add(r"%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;", target).as_deref(),
+        Some(r"%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;C:\Users\Lewis\AppData\Local\Programs\Unbrowse")
+    );
+    // Already present with different casing, quotes, trailing slash or forward slashes: no duplicate.
+    assert_eq!(windows_path_add(r#"C:\Bin;"c:\users\lewis\appdata\local\programs\unbrowse\";C:\Tools"#, target), None);
+    assert_eq!(windows_path_add(r"C:/Users/Lewis/AppData/Local/Programs/Unbrowse/", target), None);
+    // Already present via %LOCALAPPDATA%: matched without expanding stored text.
+    let vars = [("LOCALAPPDATA", r"C:\Users\Lewis\AppData\Local")];
+    assert_eq!(
+        windows_path_add_with_env(r"%USERPROFILE%\bin;%LOCALAPPDATA%\Programs\Unbrowse", target, &vars),
+        None
+    );
+    // Long PATH (> 2,500 chars) survives intact without NSIS's 1024-char truncation.
+    let long_prefix: String = (0..60).map(|i| format!(r"C:\Tools\VeryLongToolDirectoryNumber{i:02}\bin")).collect::<Vec<_>>().join(";");
+    assert!(long_prefix.len() > 2048);
+    let added = windows_path_add(&long_prefix, target).expect("appended to long PATH");
+    assert!(added.starts_with(&long_prefix));
+    assert!(added.ends_with(target));
+    assert_eq!(windows_path_add(&added, target), None);
+}
+
+/// Removing Unbrowse's folder from Windows user `PATH` deletes only matching entries and leaves everything else intact.
+#[test]
+fn windows_path_remove_deletes_only_matching_entries() {
+    let target = r"C:\Users\Lewis\AppData\Local\Programs\Unbrowse";
+    assert_eq!(windows_path_remove(r"%USERPROFILE%\bin;C:\Tools", target), None);
+    assert_eq!(windows_path_remove(target, target).as_deref(), Some(""));
+    assert_eq!(
+        windows_path_remove(
+            r#"%USERPROFILE%\bin;"c:\users\lewis\appdata\local\programs\unbrowse\";C:\Tools"#,
+            target
+        )
+        .as_deref(),
+        Some(r"%USERPROFILE%\bin;C:\Tools")
+    );
+    let vars = [("LOCALAPPDATA", r"C:\Users\Lewis\AppData\Local")];
+    assert_eq!(
+        windows_path_remove_with_env(r"%LOCALAPPDATA%\Programs\Unbrowse;C:\Tools", target, &vars).as_deref(),
+        Some(r"C:\Tools")
+    );
+}
+
+/// On Windows, `ensure_windows_alias` places `unbrowse.exe` beside `unb.exe`, is idempotent on repeat runs, respects
+/// `--dry-run`, and never overwrites a different program already at `unbrowse.exe`.
+#[test]
+fn windows_alias_creates_idempotent_unbrowse_exe_and_preserves_foreign_file() {
+    let (_s, m) = machine("win-alias", &[]);
+    let dir = &m.programs[0];
+    std::fs::write(dir.join("unb.exe"), b"unb-binary-bytes").unwrap();
+
+    let dry = ensure_windows_alias(dir, true).unwrap();
+    assert!(dry.changed);
+    assert!(!dir.join("unbrowse.exe").exists(), "dry run writes nothing");
+
+    let first = ensure_windows_alias(dir, false).unwrap();
+    assert!(first.changed);
+    assert!(first.note.is_none());
+    assert_eq!(std::fs::read(dir.join("unbrowse.exe")).unwrap(), b"unb-binary-bytes");
+
+    let second = ensure_windows_alias(dir, false).unwrap();
+    assert!(!second.changed);
+    assert!(second.note.is_none());
+
+    // A non-Unbrowse program already at unbrowse.exe is left untouched and noted.
+    std::fs::remove_file(dir.join("unbrowse.exe")).unwrap();
+    std::fs::write(dir.join("unbrowse.exe"), b"somebody-elses-program").unwrap();
+    let foreign = ensure_windows_alias(dir, false).unwrap();
+    assert!(!foreign.changed);
+    assert!(foreign.note.is_some());
+    assert_eq!(std::fs::read(dir.join("unbrowse.exe")).unwrap(), b"somebody-elses-program");
+
+    // Done::said() describes Windows registry PATH additions cleanly without saying "one line added".
+    let done = Done {
+        commands: vec![
+            Placed { what: "unb".into(), at: dir.join("unb.exe"), kept: None, changed: false, note: None },
+            Placed { what: "unbrowse".into(), at: dir.join("unbrowse.exe"), kept: None, changed: true, note: None },
+        ],
+        path_file: Some(Placed { what: "PATH".into(), at: PathBuf::from(WINDOWS_PATH_KEY), kept: None, changed: true, note: None }),
+        ..Done::default()
+    };
+    let said = done.said();
+    assert!(said.contains(r"added to HKCU\Environment\Path"), "{said}");
+    assert!(!said.contains("one line added"), "{said}");
 }
