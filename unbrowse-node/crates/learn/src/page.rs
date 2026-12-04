@@ -249,15 +249,6 @@ pub fn holds_the_page(state: &Value, text: &str) -> bool {
     held * 2 >= all
 }
 
-/// Whether a JSON value lists a record anywhere in it: a list that holds an object.
-fn lists_a_record(v: &Value) -> bool {
-    match v {
-        Value::Array(a) => a.iter().any(|x| x.is_object() || lists_a_record(x)),
-        Value::Object(m) => m.values().any(lists_a_record),
-        _ => false,
-    }
-}
-
 /// Every text and number in a JSON value, as text.
 fn strings(v: &Value, out: &mut Vec<String>, depth: usize) {
     if depth > 64 {
@@ -305,27 +296,15 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&
     let embedded = crate::trace::embedded_json_value_like(body, shaped);
     let like_it = |state: &Value| shaped.is_some_and(|l| crate::trace::shares_top_keys(state, l));
     let said = format!("{}\n{}", page["title"].as_str().unwrap_or_default(), page["text"].as_str().unwrap_or_default());
-    let named: Vec<&str> = asked.iter().copied().filter(|v| v.trim().chars().count() >= 3 && !crate::slots::is_flag(v)).collect();
     let drawn_from = |state: &Value| {
         let state = state.to_string();
-        named.iter().any(|v| crate::trace::carries_text(&state, v) && !says_most_of(&said, v))
-    };
-    // A page that says the ask back is about it. A state that never says it and lists no record is something else the
-    // page carries (a shop's checkout settings, its feature flags), however little the page says beside it: the page
-    // answers. An app shell says nothing of the ask, and a state that lists records may name them in its own words, so
-    // both keep their state.
-    let deaf_to_the_ask = |state: &Value| {
-        let mut values = Vec::new();
-        strings(state, &mut values, 0);
-        let held = values.join("\n");
-        named.iter().any(|v| says_most_of(&said, v)) && !named.iter().any(|v| says_most_of(&held, v)) && !lists_a_record(state)
+        asked.iter().filter(|v| v.trim().chars().count() >= 3 && !crate::slots::is_flag(v)).any(|v| crate::trace::carries_text(&state, v) && !says_most_of(&said, v))
     };
     match embedded {
         Some(state) if like_it(&state) => (state, false),
         // A reader sees the page's prices. A state that holds the page's words and none of the prices its text shows is
         // the frame the page drew them in, and the text answers.
         Some(state) if prices_only_in_text(&state, page["text"].as_str().unwrap_or_default()) => (page, true),
-        Some(state) if deaf_to_the_ask(&state) => (page, true),
         Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => (state, false),
         _ => (page, true),
     }
@@ -765,38 +744,6 @@ mod tests {
         assert!(says_most_of("SIN to HND, one way", "flights from SIN to TYO one way"));
         assert!(!says_most_of("Welcome to our site", "flights from SIN to TYO one way"));
         assert_eq!(says_most_of("bangkok hotels", "bangkok"), crate::trace::carries_text("bangkok hotels", "bangkok"));
-    }
-
-    /// A shop's search page that found one thing, or nothing, says little: too little to judge a state against. It
-    /// embeds the shop's payment settings and its feature flags as JSON scripts, which say nothing of the search and
-    /// list no record. The page says the ask back ("1 result for a620"), so the page is the answer, never the
-    /// settings. An app shell, whose text says nothing of the ask, still answers with its state, and a short page's
-    /// state that lists records still answers.
-    #[test]
-    fn a_short_page_that_says_the_ask_answers_over_a_state_that_never_does() {
-        let page = |title: &str, body: &str, state: &str| format!(
-            r#"<html><head><title>{title}</title>
-            <script id="payments" type="application/json">{{"shopId":101,"countryCode":"SG","currencyCode":"SGD","merchantCapabilities":["supports3DS"],"merchantName":"The Shop Pte Ltd","requiredBillingContactFields":["postalAddress","email","phone"],"shippingType":"shipping","supportedNetworks":["visa","masterCard","amex"],"total":{{"type":"pending","label":"The Shop Pte Ltd","amount":"1.00"}}}}</script>
-            <script id="features" type="application/json">{{"betas":["rich-media-storefront"],"locale":"en"}}</script>{state}</head>
-            <body><main>{body}</main></body></html>"#
-        );
-        let one = page("Search: 1 results found for \"a620\"", r#"<h1>Results for "a620"</h1><a href="/products/board-a620m">Prime A620M board</a> $129.00"#, "");
-        let base = url::Url::parse("https://shop.example/search?q=a620").unwrap();
-        let (v, is_read) = answer_asked(&one, &base, &["a620"]);
-        assert!(is_read, "the page answers, not its payment settings: {v}");
-        assert!(v["text"].as_str().unwrap().contains("Prime A620M board"), "{v}");
-        let none = page("Search: 0 results found for \"arc b580\"", r#"<h1>No results for "arc b580"</h1>"#, "");
-        let base = url::Url::parse("https://shop.example/search?q=arc+b580").unwrap();
-        let (v, is_read) = answer_like(&none, &base, None, &["arc b580"]);
-        assert!(is_read && v.get("merchantName").is_none(), "a search that found nothing answers with its page: {v}");
-
-        let shell = page("Shop", "Loading…", r#"<script id="state" type="application/json">{"query":{"q":"a620"},"products":[{"name":"Prime A620M board","price":"129.00"}],"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}</script>"#);
-        let base = url::Url::parse("https://shop.example/search?q=a620").unwrap();
-        let (v, is_read) = answer_asked(&shell, &base, &["a620"]);
-        assert!(!is_read && v["products"][0]["name"] == "Prime A620M board", "an app shell's state answers: {v}");
-        let listed = page("Search: 1 results found for \"a620\"", r#"<h1>Results for "a620"</h1>"#, r#"<script id="results" type="application/json">{"products":[{"name":"Prime board","price":"129.00"},{"name":"Prime board II","price":"139.00"}],"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}</script>"#);
-        let (v, is_read) = answer_asked(&listed, &base, &["a620"]);
-        assert!(!is_read && v["products"].as_array().is_some_and(|p| p.len() == 2), "a state that lists records answers: {v}");
     }
 
     #[test]
