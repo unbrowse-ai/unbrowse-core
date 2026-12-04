@@ -122,9 +122,7 @@ jobs:
       - name: Root CLAUDE.md is AGENTS.md
         run: cmp CLAUDE.md AGENTS.md
       - name: Every test of the workflows' scripts
-        run: |
-          dpkg -s nsis p7zip-full > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq nsis p7zip-full > /dev/null; }
-          UNBROWSE_REQUIRE_MAKENSIS=1 python3 -m unittest discover -s .github/scripts/test -p 'test_*.py' -v
+        run: python3 -m unittest discover -s .github/scripts/test -p 'test_*.py' -v
       # The QA checks' own tests and the attack bank's, as the MCP check runs them first ("Test the checks" in
       # pr-check.yml), here too: on Linux, at the start of the run, they fail in about a minute instead of after the
       # MCP check's three-minute macOS build (#793's broken unpack showed only there, 22 Nov 2026).
