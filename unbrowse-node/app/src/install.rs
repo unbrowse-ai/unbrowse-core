@@ -906,16 +906,25 @@ mod win_path {
             let (current, reg_type) = read_path(key.0)?;
             match transform(&current, recorded.as_deref(), reg_type == REG_EXPAND_SZ) {
                 Some(updated) => {
-                    write_string(key.0, "Path", &updated, reg_type, r"HKCU\Environment\Path")?;
-                    broadcast_environment_change();
                     match owner_op {
                         OwnerOp::Record(dir) => {
+                            // Persist ownership before mutating PATH so an ownership-write failure or an interrupted
+                            // broadcast never strands an unowned entry; roll back if writing PATH itself fails.
                             save_owners(&windows_path_owners_add(recorded.as_deref(), dir))?;
+                            if let Err(e) = write_string(key.0, "Path", &updated, reg_type, r"HKCU\Environment\Path") {
+                                let _ = save_owners(recorded.as_deref().unwrap_or_default());
+                                return Err(e);
+                            }
+                            broadcast_environment_change();
                         }
                         OwnerOp::RequireAndClear(dir) => {
-                            if let Some(next_owners) = windows_path_owners_remove(recorded.as_deref(), dir) {
-                                save_owners(&next_owners)?;
-                            }
+                            write_string(key.0, "Path", &updated, reg_type, r"HKCU\Environment\Path")?;
+                            let clear_res = match windows_path_owners_remove(recorded.as_deref(), dir) {
+                                Some(next_owners) => save_owners(&next_owners),
+                                None => Ok(()),
+                            };
+                            broadcast_environment_change();
+                            clear_res?;
                         }
                     }
                     Ok(true)
