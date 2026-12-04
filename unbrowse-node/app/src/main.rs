@@ -3299,7 +3299,7 @@ fn share_cli(args: &[String]) -> i32 {
             let spent = listing_budget::spent_today_usdc();
             match s.listing_budget() {
                 None => println!("unlimited (no daily listing budget set; ${} spent today). Run `unbrowse-node share budget <dollars>` to opt in.", money::usdc(spent)),
-                Some(b) if b == 0.0 => println!("$0/day: routes list for free without dev-buy or upfront spend (${} spent today)", money::usdc(spent)),
+                Some(0.0) => println!("$0/day: routes list for free without dev-buy or upfront spend (${} spent today)", money::usdc(spent)),
                 Some(b) => println!("${}/day (${} spent today; once spent, routes still list for free without upfront spend)", money::usdc(b), money::usdc(spent)),
             }
             Ok(())
@@ -4565,12 +4565,12 @@ fn install_on(m: &legacy::Machine, programs: &std::path::Path) {
 /// proxy tunnels exhausts quickly (`os error 24: Too many open files`). `10_240` matches macOS `OPEN_MAX`, which
 /// `setrlimit(RLIMIT_NOFILE)` accepts without `EINVAL`.
 #[cfg(unix)]
-const NOFILE_FLOOR: u64 = if cfg!(target_os = "macos") { 10_240 } else { 65_536 };
+const NOFILE_FLOOR: libc::rlim_t = if cfg!(target_os = "macos") { 10_240 } else { 65_536 };
 
 /// Computes the new `RLIMIT_NOFILE` soft limit to request for `(cur, max)` and platform infinity sentinel: raises
 /// `cur` up to `NOFILE_FLOOR` without exceeding a finite `max`, and never lowers a limit already above the floor.
 #[cfg(unix)]
-fn desired_nofile_soft(cur: u64, max: u64, infinite: u64) -> Option<u64> {
+fn desired_nofile_soft(cur: libc::rlim_t, max: libc::rlim_t, infinite: libc::rlim_t) -> Option<libc::rlim_t> {
     let target = if max == infinite { NOFILE_FLOOR } else { NOFILE_FLOOR.min(max) };
     (target > cur).then_some(target)
 }
@@ -4584,16 +4584,17 @@ fn raise_nofile_limit() {
         if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
             return;
         }
-        let cur = u64::from(lim.rlim_cur);
-        let max = u64::from(lim.rlim_max);
-        let inf = u64::from(libc::RLIM_INFINITY);
+        let cur = lim.rlim_cur;
+        let max = lim.rlim_max;
+        let inf = libc::RLIM_INFINITY;
         let Some(next) = desired_nofile_soft(cur, max, inf) else { return };
-        lim.rlim_cur = next.try_into().unwrap_or(lim.rlim_max);
+        lim.rlim_cur = next;
         // SAFETY: `lim` was filled by `getrlimit`, preserves `rlim_max`, and keeps `rlim_cur <= rlim_max`.
         if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) } != 0 {
-            let fallback = 4_096u64.min(if max == inf { u64::MAX } else { max });
+            let fallback_floor: libc::rlim_t = 4_096;
+            let fallback = fallback_floor.min(if max == inf { libc::rlim_t::MAX } else { max });
             if fallback > cur && fallback < next {
-                lim.rlim_cur = fallback.try_into().unwrap_or(lim.rlim_max);
+                lim.rlim_cur = fallback;
                 let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
             }
         }
@@ -5865,7 +5866,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn raise_nofile_limit_raises_low_soft_limit_without_exceeding_hard_limit() {
-        let inf = u64::from(libc::RLIM_INFINITY);
+        let inf = libc::RLIM_INFINITY;
         assert_eq!(desired_nofile_soft(256, inf, inf), Some(NOFILE_FLOOR));
         assert_eq!(desired_nofile_soft(256, 4_096, inf), Some(4_096));
         assert_eq!(desired_nofile_soft(NOFILE_FLOOR, inf, inf), None);
@@ -5876,12 +5877,13 @@ mod tests {
         let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
         assert_eq!(rc, 0);
+        let fallback_floor: libc::rlim_t = 4_096;
         let expected_min = if lim.rlim_max == libc::RLIM_INFINITY {
-            4_096u64.min(NOFILE_FLOOR)
+            fallback_floor.min(NOFILE_FLOOR)
         } else {
-            u64::from(lim.rlim_max).min(4_096)
+            lim.rlim_max.min(fallback_floor)
         };
-        assert!(u64::from(lim.rlim_cur) >= expected_min, "soft limit {} below expected floor {expected_min}", lim.rlim_cur);
+        assert!(lim.rlim_cur >= expected_min, "soft limit {} below expected floor {expected_min}", lim.rlim_cur);
         if lim.rlim_max != libc::RLIM_INFINITY {
             assert!(lim.rlim_cur <= lim.rlim_max);
         }
