@@ -64,6 +64,14 @@ class UnbDoBrowserFlagTests(unittest.TestCase):
             "npm-install-gate.mjs must not block its own event loop with spawnSync while fixtureServer serves unbrowse do",
         )
 
+    def test_connect_e2e_expects_exit_2_without_terminal(self) -> None:
+        script = (ROOT / "unbrowse-node" / "scripts" / "connect-e2e.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            '[ "$rc" -eq 2 ]',
+            script,
+            "connect-e2e.sh must assert exit 2 when `unb connect` runs without a terminal or --yes (UNB-372)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
