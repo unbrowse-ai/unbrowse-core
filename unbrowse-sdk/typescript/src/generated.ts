@@ -323,6 +323,7 @@ export type Fields = {
   whole: boolean;
   add?: string;
   copies?: string[];
+  goal_left_out?: string[];
 };
 export type FirstBuy = {
   entry: string;

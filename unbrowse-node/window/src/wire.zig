@@ -345,6 +345,7 @@ pub const Fields = struct {
     whole: bool = false,
     add: []const u8 = "",
     copies: []const []const u8 = &.{},
+    goal_left_out: []const []const u8 = &.{},
 };
 
 pub const FirstBuy = struct {
