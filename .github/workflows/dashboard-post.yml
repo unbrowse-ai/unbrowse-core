@@ -33,7 +33,7 @@ permissions: {}
 jobs:
   post:
     name: Dashboard
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 10
     permissions:
       actions: read
