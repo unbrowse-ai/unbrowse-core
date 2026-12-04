@@ -1239,7 +1239,7 @@ pub fn browser_cookie_list(answer: &str) -> Option<Vec<serde_json::Value>> {
 pub fn ask_cookies(ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Result<String, MintError> {
     let mut last = String::new();
     for _ in 0..COOKIE_ASKS {
-        match ab(&["--json", "cookies", "get"]) {
+        match ab(EVERY_COOKIE) {
             Ok(answer) if browser_answered(&answer) => return Ok(answer),
             Ok(answer) => last = format!("an answer in another shape ({} bytes)", answer.len()),
             Err(e) => last = e.to_string(),
@@ -1247,6 +1247,13 @@ pub fn ask_cookies(ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Result<
     }
     Err(MintError::Browser(format!("the browser didn't say which cookies it holds, asked {COOKIE_ASKS} times ({last}): no session is kept on the capture's word alone")))
 }
+
+/// The browser asked for every cookie it holds (`cookies get --all`, DevTools' `Network.getAllCookies`), not only those
+/// the page in front of it would send: a session set on a path below the page (eatigo's `Path=/v2/eatigo` while the
+/// page is `/en/...`) is still the site's session, and asked page by page it read as gone and left the jar. Each
+/// cookie keeps its own path in what the jar notes of it, so a call sends it only where the browser would. A browser
+/// that predates `--all` reads it as `cookies get` and answers as before.
+pub const EVERY_COOKIE: &[&str] = &["--json", "cookies", "get", "--all"];
 
 /// How many times a walk asks its browser which cookies it holds before it gives up.
 pub const COOKIE_ASKS: usize = 3;
@@ -2327,7 +2334,7 @@ mod tests {
             let _ = a_mint(program, &dir).mint_by_program(&url::Url::parse("https://site.example/").unwrap());
             let said = std::fs::read_to_string(&log).unwrap();
             assert!(said.lines().last().is_some_and(|l| l.ends_with(" close")), "{page}: {said}");
-            assert!(!said.contains("--all"), "another walk's browser is left open: {said}");
+            assert!(!said.contains("close --all"), "another walk's browser is left open: {said}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
