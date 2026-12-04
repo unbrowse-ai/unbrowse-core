@@ -425,7 +425,7 @@ jobs:
       id-token: write
       contents: read
     name: Coverage, settlement (reported apart)
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM) || '"boat"') }}
     timeout-minutes: 45
     continue-on-error: true
     env:
@@ -489,7 +489,7 @@ jobs:
     name: Coverage, window (reported apart)
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true')) }}
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM) || '"boat"') }}
     # A local slot unpacks zig once into its own tool cache; that first unpack took 15 minutes on the pool's USB drive.
     timeout-minutes: 40
     continue-on-error: true

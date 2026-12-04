@@ -87,6 +87,19 @@ class FailoverDecisionTest(unittest.TestCase):
         self.assertEqual(streak, 0)
         self.assertIn("failover->steam", why)
 
+    def test_boat_capped_isolates_heavy_tiers_to_steam_heavy_slot_when_available(self):
+        cur = {"CI_LINUX_SMALL": rf.STEAM_JSON, "CI_LINUX_MEDIUM": rf.BOAT_MEDIUM_JSON, "CI_LINUX_LARGE": rf.BOAT_LARGE_JSON}
+        desired, streak, why = rf.decide_targets(False, 4, cur, 2, steam_heavy_online=1)
+        self.assertEqual(
+            desired,
+            {"CI_LINUX_SMALL": rf.STEAM_JSON, "CI_LINUX_MEDIUM": rf.STEAM_HEAVY_JSON, "CI_LINUX_LARGE": rf.STEAM_HEAVY_JSON},
+        )
+        self.assertEqual(streak, 0)
+        self.assertIn("1 heavy slot", why)
+        # While slot 1 briefly restarts between ephemeral jobs (steam_heavy_online=0, slots 2-4 online), keep heavy pinned.
+        d_restarting, _, _ = rf.decide_targets(False, 3, desired, 0, steam_heavy_online=0)
+        self.assertEqual(d_restarting, desired)
+
     def test_boat_recovery_requires_two_consecutive_healthy_probes(self):
         cur = {"CI_LINUX_SMALL": rf.STEAM_JSON, "CI_LINUX_MEDIUM": rf.STEAM_JSON, "CI_LINUX_LARGE": rf.STEAM_JSON}
         # First healthy probe: hold heavy on Steam, streak 0 -> 1.
