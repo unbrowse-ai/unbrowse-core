@@ -240,7 +240,7 @@ fn answeredNew(a: *App, t: *ui.Tester, height: f32) !void {
     t.settle(1);
 }
 
-test "a new node's owner is asked to sign in once the terms are answered, and signing in lets them through" {
+test "a new node's owner is offered optional sign up and log in once the terms are answered, and linking lets them through" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -249,30 +249,41 @@ test "a new node's owner is asked to sign in once the terms are answered, and si
     try answeredNew(a, &t, 780);
     defer t.deinit();
     try std.testing.expect(!t.hasText("The short version"));
-    try std.testing.expect(t.hasText("Sign in"));
+    try std.testing.expect(t.hasText("Sign up or log in"));
+    try std.testing.expect(t.hasText("Sign up"));
+    try std.testing.expect(t.hasText("Log in"));
     try std.testing.expect(t.hasText("Skip for now"));
     // Nothing behind it yet: no sidebar, no node card.
     try std.testing.expect(!t.hasText("Online"));
     try std.testing.expect(!t.hasText("My routes"));
     snap(&t, "test-sign-in");
-    // Seeing it sends nothing; Sign in opens the page through the node, as Money's Link a wallet does.
+    // Seeing it sends nothing; Sign up opens the page in signup mode, Log in in login mode.
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
-    try t.clickText("Continue in your browser");
-    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
+    try t.clickText("Sign up");
+    try std.testing.expectEqualStrings("link_start {\"mode\":\"signup\"}", a.store.lastLog());
     // The node couldn't open the browser: the page is there to copy, while the node waits on it.
     var arena = scratch();
     defer arena.deinit();
-    a.done(.{ .tag = .link_start, .label = "link_start", .ok = true, .text = "{\"url\":\"https://unbrowse.ai/link?nonce=n1\",\"opened\":false}", .arena = arena.allocator() });
+    a.done(.{ .tag = .link_start, .label = "link_start", .ok = true, .text = "{\"url\":\"https://unbrowse.ai/link#node=0x1&nonce=n1&mode=signup\",\"opened\":false}", .arena = arena.allocator() });
+    a.store.running_n = 0;
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":true,\"error\":null}");
     t.settle(1);
     try std.testing.expect(t.hasText("Waiting for you to finish in your browser…"));
-    try std.testing.expect(t.hasText("https://unbrowse.ai/link?nonce=n1"));
-    try std.testing.expect(t.hasText("Start again"));
+    try std.testing.expect(t.hasText("https://unbrowse.ai/link#node=0x1&nonce=n1&mode=signup"));
+    try std.testing.expect(t.hasText("Open sign-up again"));
+    // Clicking Log in switches to login mode cleanly.
+    try t.clickText("Log in");
+    try std.testing.expectEqualStrings("link_start {\"mode\":\"login\"}", a.store.lastLog());
+    a.done(.{ .tag = .link_start, .label = "link_start", .ok = true, .text = "{\"url\":\"https://unbrowse.ai/link#node=0x1&nonce=n2&mode=login\",\"opened\":true}", .arena = arena.allocator() });
+    a.store.running_n = 0;
+    t.settle(1);
+    try std.testing.expect(t.hasText("Open login again"));
+    try std.testing.expect(t.hasText("Copy link"));
     // Why the last one failed shows where it was asked for.
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":\"the sign-in wasn't finished in 15 minutes; start it again\"}");
     t.settle(1);
     try std.testing.expect(t.hasText("the sign-in wasn't finished in 15 minutes; start it again"));
-    try std.testing.expect(!t.hasText("https://unbrowse.ai/link?nonce=n1"));
+    try std.testing.expect(!t.hasText("Copy link"));
     // The wallet lands (the node's identity event reads link_status again): the window, signed in.
     a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
     t.settle(2);
@@ -3268,7 +3279,7 @@ test "setting up a new node goes step by step, its stepper filling and each step
     // Welcome first: what Unbrowse does for the owner and how long setting up takes, with the steps ahead.
     try std.testing.expect(t.hasText("Let your AI use any website"));
     try std.testing.expect(t.containsText("about two minutes"));
-    for ([_][]const u8{ "Welcome", "Terms", "Sign in", "Your AI apps", "ChatGPT and Claude", "Done" }) |step| try std.testing.expect(t.hasText(step));
+    for ([_][]const u8{ "Welcome", "Terms", "Account", "Your AI apps", "ChatGPT and Claude", "Done" }) |step| try std.testing.expect(t.hasText(step));
     snap(&t, "test-onboard-welcome");
     try t.clickText("Get started");
     t.frame();
@@ -3291,8 +3302,10 @@ test "setting up a new node goes step by step, its stepper filling and each step
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
     a.store.put(.settings, canned[1][1]);
     t.settle(2);
-    // Signing in is a step of its own, with an ordinary way past it.
-    try std.testing.expect(t.hasText("Sign in to Unbrowse"));
+    // Optional sign up or log in is a step of its own, with Skip for now right beside them.
+    try std.testing.expect(t.hasText("Sign up or log in"));
+    try std.testing.expect(t.hasText("Sign up"));
+    try std.testing.expect(t.hasText("Log in"));
     snap(&t, "test-onboard-sign-in");
     try t.clickText("Skip for now");
     t.settle(2);
