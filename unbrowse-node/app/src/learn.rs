@@ -8076,6 +8076,8 @@ mod trial;
 
 #[cfg(test)]
 mod corpus;
+#[cfg(test)]
+mod goal_subject_picks;
 
 mod sitegraph;
 mod links;
