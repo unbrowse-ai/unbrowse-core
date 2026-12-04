@@ -377,9 +377,12 @@ which costs more gas than a plain claim, once (about 130,000 more before the rou
 paid by whoever sends it.
 
 **What the listing's first buy costs.** When a listing of the wallet's is credited, the node launches its coin with 1%
-of the wallet's UNB at that moment and stakes the coins for the owner (`coin_dev_buy`; 0 turns it off). The launch is
-one write, about 309,000 gas (0.0077 USDC), and the UNB it spends becomes coins the owner holds. A wallet with no UNB
-launches nothing, and the route still lists and earns its contributor the route share.
+of spendable wallet balance (UNB plus USDC above the gas reserve) and stakes the coins for the owner (`coin_dev_buy`;
+0 turns it off). The owner may opt in to a daily USDC route-listing budget (`listing_budget_usdc_per_day`, unset /
+unlimited by default, `decide.listing-budget-opt-in`) that caps combined daily dev-buy and listing gas spend. A wallet
+with `$0` — or one whose opt-in daily listing budget is spent (including `$0`) — skips eager `Listings.show` and
+`coin.dev-buy` and still lists routes for free so the contributor earns USDC whole from paid fetches
+(`Listings.showAndClaim`, R2.18).
 
 | Mode | A day at the cap | A typical day (assumed) |
 |---|---|---|

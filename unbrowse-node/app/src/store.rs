@@ -1548,6 +1548,11 @@ pub struct Settings {
     /// The most listing writes the node makes by itself in a day; `None` is the mode's own (`ShareMode::per_day`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_per_day: Option<u32>,
+    /// Optional daily USDC budget for total route-listing spend in a day (coin launch `coin.dev-buy` + listing gas,
+    /// `decide.listing-budget-opt-in`). `None` by default (unlimited): routes can list freely. Once spent (or `$0`),
+    /// routes still list for free without upfront spend so the contributor earns USDC directly.
+    #[serde(default)]
+    pub listing_budget_usdc_per_day: Option<f64>,
     /// Whether the node's calls may follow a public name to an address inside this network (an intranet whose
     /// public names resolve privately). Off: a name pointed inside is refused (`unbrowse_learn::egress`).
     #[serde(default)]
@@ -1725,6 +1730,9 @@ pub enum Loosens {
     Up,
     /// A larger number past the default the owner decided on: up to the default (turning it back on, say) isn't asked.
     UpPast(u64),
+    /// An optional cap where `None` is unlimited: opting in or lowering tightens (not asked); raising or removing back
+    /// to `None` loosens (asked).
+    UpOrUnset,
     /// A smaller number: what the node keeps back.
     Down,
     /// Turning it on.
@@ -1746,6 +1754,7 @@ pub const SPENDING: &[(&str, Loosens, &str)] = &[
     ("claim_gas_share", Loosens::Up, "let a claim's network fee take more of what it pays"),
     ("max_gas_price_gwei", Loosens::Up, "raise the most it pays a unit of gas"),
     ("gas_budget_usdc_per_day", Loosens::Up, "raise what it spends on network fees a day"),
+    ("listing_budget_usdc_per_day", Loosens::UpOrUnset, "raise or remove the daily USDC budget for route listings"),
     ("list_per_day", Loosens::Up, "list more routes a day, each paying gas"),
     ("gas_reserve_usdc", Loosens::Down, "keep less USDC back for its own network fees"),
     ("bounty_auto", Loosens::On, "take bounty steps for you"),
@@ -1774,6 +1783,12 @@ pub fn loosened(now: &serde_json::Value, to: &serde_json::Value) -> Vec<String> 
                 (_, None) => !new.is_null() || !old.is_null(),
                 (o, Some(n)) => !n.is_finite() || n > o.unwrap_or(0.0).max(*d as f64),
             },
+            Loosens::UpOrUnset => match (num(old), num(new)) {
+                (None, None) => !new.is_null(),
+                (None, Some(n)) => !n.is_finite() || n < 0.0,
+                (Some(_), None) => true,
+                (Some(o), Some(n)) => !n.is_finite() || n < 0.0 || n > o,
+            },
             Loosens::Down => match (num(old), num(new)) {
                 (Some(o), Some(n)) => !n.is_finite() || n < o,
                 _ => new != old,
@@ -1783,7 +1798,7 @@ pub fn loosened(now: &serde_json::Value, to: &serde_json::Value) -> Vec<String> 
         };
         if looser {
             out.push(match way {
-                Loosens::Up | Loosens::UpPast(_) | Loosens::Down => format!("{what} from {old} to {new}"),
+                Loosens::Up | Loosens::UpPast(_) | Loosens::UpOrUnset | Loosens::Down => format!("{what} from {old} to {new}"),
                 Loosens::On => what.to_string(),
                 Loosens::Any => format!("{what}: from {old} to {new}"),
             });
@@ -1921,6 +1936,16 @@ impl<'de> Deserialize<'de> for ShareMode {
     }
 }
 
+/// An optional daily route-listing USDC budget the owner may opt in to: `None` (unlimited by default) or a finite
+/// sum of USDC, zero or more (`decide.listing-budget-opt-in`).
+pub fn check_listing_budget(usdc: Option<f64>) -> Result<Option<f64>, String> {
+    match usdc {
+        None => Ok(None),
+        Some(v) if v.is_finite() && v >= 0.0 => Ok(Some(v)),
+        Some(_) => Err("the daily route-listing budget is a sum of USDC, zero or more, or unset (unlimited)".into()),
+    }
+}
+
 impl Settings {
     /// Optional daily listing cap: `Some(0)` when sharing is off, the owner's explicit `list_per_day` when set, or
     /// the mode's default (`None`, no daily limit) when unset.
@@ -1929,6 +1954,12 @@ impl Settings {
             return Some(0);
         }
         self.list_per_day.or_else(|| self.share_routes.per_day())
+    }
+
+    /// Optional daily USDC budget for route-listing spend (`None` = unlimited by default). A corrupt/non-finite/negative
+    /// value fails closed to `Some(0.0)` so the node spends nothing upfront on listing.
+    pub fn listing_budget(&self) -> Option<f64> {
+        self.listing_budget_usdc_per_day.map(|v| if v.is_finite() && v >= 0.0 { v } else { 0.0 })
     }
 }
 
@@ -1953,6 +1984,7 @@ impl Default for Settings {
             share_previewed: false,
             share_preview_told: None,
             list_per_day: None,
+            listing_budget_usdc_per_day: None,
             private_network: false,
             terms_accepted: None,
             advanced: None,
@@ -3038,6 +3070,45 @@ mod home_tests {
     #[test]
     fn the_program_closes_an_idle_browser_no_sooner_than_its_tabs() {
         assert!(unbrowse_learn::mint::PROGRAM_IDLE >= crate::browse::TAB_IDLE);
+    }
+
+    /// `listing_budget_usdc_per_day` is opt-in (`None` / unlimited by default): opting in or lowering tightens without
+    /// asking the owner, while raising or removing a set budget loosens and asks (`decide.listing-budget-opt-in`).
+    #[test]
+    fn listing_budget_is_opt_in_unlimited_by_default_and_tightening_needs_no_prompt() {
+        let def = Settings::default();
+        assert_eq!(def.listing_budget_usdc_per_day, None);
+        assert_eq!(def.listing_budget(), None);
+        assert_eq!(check_listing_budget(None).unwrap(), None);
+        assert_eq!(check_listing_budget(Some(0.0)).unwrap(), Some(0.0));
+        assert_eq!(check_listing_budget(Some(2.5)).unwrap(), Some(2.5));
+        assert!(check_listing_budget(Some(-1.0)).is_err());
+        assert!(check_listing_budget(Some(f64::NAN)).is_err());
+        assert!(check_listing_budget(Some(f64::INFINITY)).is_err());
+
+        let unlimited = serde_json::to_value(&def).unwrap();
+        assert!(unlimited.get("listing_budget_usdc_per_day").is_some_and(serde_json::Value::is_null), "serializes explicit null so removals are visible to loosened()");
+        // Opting in (None -> Some(5.0) or None -> Some(0.0)) tightens: no owner prompt.
+        assert!(loosened(&unlimited, &serde_json::json!({ "listing_budget_usdc_per_day": 5.0 })).is_empty());
+        assert!(loosened(&unlimited, &serde_json::json!({ "listing_budget_usdc_per_day": 0.0 })).is_empty());
+        assert!(loosened(&unlimited, &serde_json::json!({ "listing_budget_usdc_per_day": null })).is_empty());
+
+        let capped = serde_json::to_value(Settings { listing_budget_usdc_per_day: Some(5.0), ..Settings::default() }).unwrap();
+        // Lowering (5.0 -> 2.0 or 0.0) tightens: no owner prompt.
+        assert!(loosened(&capped, &serde_json::json!({ "listing_budget_usdc_per_day": 2.0 })).is_empty());
+        assert!(loosened(&capped, &serde_json::json!({ "listing_budget_usdc_per_day": 0.0 })).is_empty());
+        assert!(loosened(&capped, &serde_json::json!({ "listing_budget_usdc_per_day": 5.0 })).is_empty());
+        // Raising (5.0 -> 10.0) or removing back to unlimited (5.0 -> null) loosens: asks the owner.
+        let raised = loosened(&capped, &serde_json::json!({ "listing_budget_usdc_per_day": 10.0 }));
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert!(raised[0].contains("daily USDC budget for route listings"), "{raised:?}");
+        let removed = loosened(&capped, &serde_json::json!({ "listing_budget_usdc_per_day": null }));
+        assert_eq!(removed.len(), 1, "{removed:?}");
+        assert!(removed[0].contains("daily USDC budget for route listings"), "{removed:?}");
+
+        // Corrupt negative/non-finite setting fails closed to Some(0.0) (no upfront spend).
+        let bad = Settings { listing_budget_usdc_per_day: Some(-3.0), ..Settings::default() };
+        assert_eq!(bad.listing_budget(), Some(0.0));
     }
 }
 

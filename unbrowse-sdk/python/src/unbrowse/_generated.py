@@ -1469,6 +1469,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     bounty_auto: bool
     keep_card_codes: bool
     accept_bearer: bool
+    listing_budget_usdc_per_day: Optional[float]
 
 
 class SearchArgs(TypedDict, total=False):
@@ -1529,6 +1530,7 @@ class _SettingsRequired(TypedDict):
     bounty_auto: bool
     keep_card_codes: bool
     accept_bearer: bool
+    listing_budget_usdc_per_day: Optional[float]
 
 
 class Settings(_SettingsRequired, total=False):
@@ -1641,6 +1643,8 @@ class ShareStatus(TypedDict):
     mode: ShareMode
     per_day: Optional[int]
     listed_today: int
+    listing_budget_usdc_per_day: Optional[float]
+    listing_spent_today_usdc: float
     blocked: Optional[ShareBlocked]
     routes: List[ShareRoute]
 
