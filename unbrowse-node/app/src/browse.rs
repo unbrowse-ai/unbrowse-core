@@ -2872,6 +2872,8 @@ fn closed(sockets: &Path, site: &str) {
     // A fresh launch starts as it always does: a window is for the step that found a door refusing this client, and
     // it is set again by that step after this (`open_in_a_window`).
     WINDOWED.locked().retain(|s| s != site);
+    // Its log starts again with its next launch: a refusal is read from that step's own mark.
+    READ_FOR_NO_WINDOW.locked().retain(|(s, _)| s != site);
 }
 
 /// Sites whose browser this node opened with a window because a door refused a client with none: read by `cli` on
@@ -2897,6 +2899,41 @@ pub fn open_in_a_window(site: &str) {
 pub fn relaunch_in_a_window(site: &str) {
     closed(&sockets(), site);
     open_in_a_window(site);
+}
+
+/// Pages a door shows, answered 200, to a browser it refuses for running with no window, as (host, end of the path).
+/// Google's sign-in: "Couldn't sign you in: this browser or app may not be secure" (eatigo.com's "Sign in with Google",
+/// 4 December 2026, Chrome 158 headless). The same address in the same Chrome with a window went on to the account's
+/// own check, twice each way, and kept clean Google cookies and an honest user agent did not change the headless answer.
+const REFUSES_NO_WINDOW: &[(&str, &str)] = &[("accounts.google.com", "/signin/rejected")];
+
+/// Whether `url` is a page a door shows a browser it refuses for having no window (`REFUSES_NO_WINDOW`).
+pub fn refuses_no_window(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| REFUSES_NO_WINDOW.iter().any(|(host, end)| u.host_str() == Some(*host) && u.path().ends_with(end)))
+}
+
+/// How far each site's browsing log has been read for such a page. A step reads on from where the last one stopped:
+/// Google's refusal loads a moment after the click that sent the address, once that click's reply has gone, so the
+/// next step is the one that finds it.
+static READ_FOR_NO_WINDOW: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+/// Whether `site`'s browser showed a page refusing it for having no window since the last read, else since `mark` (the
+/// step's own): a page the browser loaded (a document), each found once.
+pub fn refused_no_window_since(site: &str, mark: u64) -> bool {
+    let end = log_mark(site);
+    let mut read = READ_FOR_NO_WINDOW.locked();
+    let from = read.iter().find(|(s, _)| s == site).map(|(_, at)| *at).filter(|at| *at <= end).map_or(mark, |at| at.min(mark));
+    let lines = lines_since(site, from);
+    let to = from + lines.len() as u64;
+    match read.iter_mut().find(|(s, _)| s == site) {
+        Some(r) => r.1 = to,
+        None => read.push((site.to_string(), to)),
+    }
+    drop(read);
+    lines
+        .lines()
+        .filter(|l| REFUSES_NO_WINDOW.iter().any(|(_, end)| l.contains(end)))
+        .any(|l| exchange_lines(l).any(|(kind, v)| kind == "Document" && v["entry"]["request"]["url"].as_str().is_some_and(refuses_no_window)))
 }
 
 /// Whether a landing is one a door makes to a client it refuses before it looks at the page: no answer at all
@@ -3794,6 +3831,45 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         closed(&dir, site);
         assert!(!windowed(site), "a fresh launch starts headless again");
+    }
+
+    /// Seen on eatigo.com, 4 December 2026: "Sign in with Google" reached the agent, the agent typed the owner's
+    /// address and pressed Next, and Google answered 200 with a page of its own, "Couldn't sign you in: this browser or
+    /// app may not be secure" (`/v3/signin/rejected`). The same address in the same browser with a window went on to the
+    /// account's own check, twice each way. That page is a door refusing a browser with no window, read from the
+    /// browsing log, from where the last read stopped: Google loads it after the click's reply has gone, so the next
+    /// step is the one that finds it.
+    #[test]
+    fn a_sign_in_that_refuses_a_browser_with_no_window_is_read_from_the_log() {
+        assert!(refuses_no_window("https://accounts.google.com/v3/signin/rejected?app_domain=https%3A%2F%2Featigo.com"));
+        assert!(refuses_no_window("https://accounts.google.com/signin/rejected"));
+        assert!(!refuses_no_window("https://accounts.google.com/v3/signin/identifier?flowName=GeneralOAuthLite"), "the sign-in itself");
+        assert!(!refuses_no_window("https://accounts.google.com/v3/signin/challenge/pk"), "the account's own check");
+        assert!(!refuses_no_window("https://shop.example/v3/signin/rejected"), "another site's page of that name");
+        assert!(!refuses_no_window("https://accounts.google.com.shop.example/signin/rejected"), "a host that only starts like Google's");
+
+        let site = "no-window-refusal.example";
+        let log = capture_dir().join(format!("{}.jsonl", session_of(site)));
+        std::fs::create_dir_all(capture_dir()).unwrap();
+        std::fs::write(&log, "").unwrap();
+        let doc = |url: &str, status: u64| format!("{}\n", serde_json::json!({ "type": "exchange", "resourceType": "Document", "entry": { "request": { "url": url, "method": "GET" }, "response": { "status": status } } }));
+        let append = |line: String| std::fs::OpenOptions::new().append(true).open(&log).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes())).unwrap();
+        append(doc("https://accounts.google.com/v3/signin/identifier?x=1", 200));
+        assert!(!refused_no_window_since(site, 0), "the sign-in page is no refusal");
+        // The click's reply has gone; Google's refusal loads after it, before the next step takes its mark.
+        append(doc("https://accounts.google.com/v3/signin/identifier?x=1", 302));
+        append(doc("https://accounts.google.com/v3/signin/rejected?app_domain=x", 200));
+        assert!(refused_no_window_since(site, log_mark(site)), "the next step finds it, from where the last read stopped");
+        assert!(!refused_no_window_since(site, log_mark(site)), "found once: the read goes on past it");
+        // A script's fetch of that address is no page the browser shows.
+        append(format!("{}\n", serde_json::json!({ "type": "exchange", "resourceType": "Fetch", "entry": { "request": { "url": "https://accounts.google.com/v3/signin/rejected" }, "response": { "status": 200 } } })));
+        assert!(!refused_no_window_since(site, log_mark(site)), "a fetch is not the page");
+        // A closed browser's log starts again: the read starts from the step's own mark.
+        closed(&sockets(), site);
+        std::fs::write(&log, "").unwrap();
+        append(doc("https://accounts.google.com/v3/signin/rejected", 200));
+        assert!(refused_no_window_since(site, 0), "a new log is read from the step's mark");
+        closed(&sockets(), site);
     }
 
     /// External security review (round 4 follow-up, untangle 2026-11-06): every check of where a script ran fails
