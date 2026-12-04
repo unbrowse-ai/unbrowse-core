@@ -355,6 +355,13 @@ pub fn thing_holding(answer: &Value, fields: &[Field], thing: &str) -> Holding {
 /// embedded state as JSON records, or what it renders, by how many times it shows each shaped field. A rendered
 /// field without a shape can't be told from its text, so a page counts as holding the goal by its shapes alone.
 pub fn page_holding(page: &Value, fields: &[Field], asked: &[String]) -> Holding {
+    page_holding_for(page, fields, asked, false)
+}
+
+/// What a page holds of `fields` for a goal that asks for one thing (`one`, [`wants_one`]) or for a list. A list is
+/// shown [`FEWEST`] times before a page holds it; one thing's date or price is shown once. An article's page shows its
+/// one date in its dateline, never five times (4 Dec 2026 fresh-install benchmark, T24).
+pub fn page_holding_for(page: &Value, fields: &[Field], asked: &[String], one: bool) -> Holding {
     let from_state = page.get("state").filter(|s| !s.is_null()).map(|s| holding(s, fields, asked));
     let text = page.get("text").and_then(|t| t.as_str()).unwrap_or_default();
     // Read for a look as written: a price's currency code is in capitals (`SGD 331`), and lowered it is a word.
@@ -371,7 +378,7 @@ pub fn page_holding(page: &Value, fields: &[Field], asked: &[String]) -> Holding
             Shape::ReleaseVersion => usize::from(page_shows_release(page["title"].as_str().unwrap_or_default(), text)),
             Shape::Plain => 0,
         };
-        let needed = if f.shape == Shape::ReleaseVersion { 1 } else { FEWEST };
+        let needed = if f.shape == Shape::ReleaseVersion || one && matches!(f.shape, Shape::Money | Shape::Date) { 1 } else { FEWEST };
         if shown >= needed {
             rendered.covered.push(f.word.clone());
             rendered.shaped += 1;

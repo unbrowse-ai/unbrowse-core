@@ -109,3 +109,36 @@ fn an_article_page_rendered_on_the_server_answers_from_its_own_html_with_its_byl
     assert!(text.contains("4 Dec 2026"), "the dateline is read with the article");
     assert!(text.contains("OpenAI is missing its internal revenue targets"), "the article's body");
 }
+
+/// The scoring change itself, on the two cuts: the goal names one of the site's sections (`flight`, `hotel`), and a
+/// call whose own address or request names another section and never the goal's is read as about that other thing.
+/// The fare calendar, the results page and the results' own search call are not.
+#[test]
+fn a_call_naming_another_of_the_sites_sections_is_read_as_about_that_other_thing() {
+    let about = |name: &str| {
+        let Cut { url, goal, trace } = cut(name);
+        let site = url::Url::parse(&url).expect("the page").host_str().expect("a host").to_string();
+        let (asked, others) = goal_sections(&trace, &site, &goal);
+        let elsewhere: Vec<String> = trace
+            .exchanges
+            .iter()
+            .filter(|e| about_another_section(e, &asked, &others))
+            .map(|e| format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), e.url.path()))
+            .collect();
+        (asked, trace, elsewhere)
+    };
+
+    let (asked, trace, elsewhere) = about("flights-page-with-a-hotels-price-strip.json");
+    assert!(asked.contains("flight"), "the ask names the flights section: {asked:?}");
+    assert!(elsewhere.iter().any(|c| c.contains("/hotels/indicativeprices/")), "the hotels strip is about hotels: {elsewhere:?}");
+    for e in &trace.exchanges {
+        let path = e.url.path();
+        if path.contains("/calendar/") || path.contains("/pricecalendar") || e.is_main_document() {
+            assert!(!elsewhere.iter().any(|c| c.ends_with(path)), "{path} is about the flights asked: {elsewhere:?}");
+        }
+    }
+
+    let (asked, _, elsewhere) = about("hotels-search-with-a-things-to-do-banner.json");
+    assert!(asked.contains("hotel"), "the ask names the hotels section: {asked:?}");
+    assert_eq!(elsewhere, vec!["POST secure.booking.com/xps/dist".to_string()], "only the attractions banner is about something else");
+}

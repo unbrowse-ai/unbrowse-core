@@ -3930,6 +3930,51 @@ fn names_the_goal(e: &Exchange, goal: &str) -> bool {
     subject.iter().any(|w| said.iter().any(|p| p.starts_with(w.as_str())))
 }
 
+/// The site's sections the goal names, and the site's other sections (`page::sections`, read off the walked page's own
+/// document): both empty when the goal names none of them. Words that ask rather than name (`search`, `list`) are no
+/// section here, so a site's `/search` never marks its own search call as being about something else.
+fn goal_sections(trace: &Trace, site: &str, goal: &str) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
+    use unbrowse_learn::page;
+    let document = trace.exchanges.iter().find(|e| {
+        e.is_main_document() && e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site)) && e.response_body.as_deref().is_some_and(page::is_html)
+    });
+    let Some(document) = document else { return Default::default() };
+    let sections = page::sections(document.response_body.as_deref().unwrap_or_default(), &document.url);
+    let asked: std::collections::BTreeSet<String> = subject_words(goal).iter().map(|w| page::singular(w)).filter(|w| sections.contains(w)).collect();
+    if asked.is_empty() {
+        return Default::default();
+    }
+    let named = sections.iter().cloned().collect::<Vec<_>>().join(" ");
+    let others = subject_words(&named).iter().map(|w| page::singular(w)).filter(|w| sections.contains(w) && !asked.contains(w)).collect();
+    (asked, others)
+}
+
+/// Whether a call is about another of the site's sections than the goal's: its own words (its path, its query's
+/// values, the names its request sends: `IN_FEED_ATTRACTION_BANNER`) name one of `others` and none of `asked`. The
+/// page's own document is the page asked for, never about something else.
+fn about_another_section(e: &Exchange, asked: &std::collections::BTreeSet<String>, others: &std::collections::BTreeSet<String>) -> bool {
+    if asked.is_empty() || others.is_empty() || e.is_main_document() {
+        return false;
+    }
+    fn names(v: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) if s.chars().count() <= 80 && !s.contains(char::is_whitespace) => out.extend(path_words(s)),
+            serde_json::Value::Array(a) if depth < 6 => a.iter().take(16).for_each(|x| names(x, depth + 1, out)),
+            serde_json::Value::Object(o) if depth < 6 => o.values().for_each(|x| names(x, depth + 1, out)),
+            _ => {}
+        }
+    }
+    let mut words = path_words(e.url.path());
+    for (_, value) in e.url.query_pairs() {
+        words.extend(path_words(&value));
+    }
+    if let Some(sent) = e.request_body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok()) {
+        names(&sent, 0, &mut words);
+    }
+    let words: std::collections::BTreeSet<String> = words.iter().map(|w| unbrowse_learn::page::singular(&w.to_lowercase())).collect();
+    words.iter().any(|w| others.contains(w)) && !words.iter().any(|w| asked.contains(w))
+}
+
 /// The walked page's address, host and path, as a beacon would send it back: `www.sistic.com.sg/search-results`.
 fn page_address(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
@@ -4745,7 +4790,7 @@ fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String], goal: &str
     if unbrowse_learn::page::is_markup(content_type, body) && serde_json::from_str::<serde_json::Value>(body).is_err() {
         let values: Vec<&str> = asked.iter().map(String::as_str).collect();
         return match unbrowse_learn::page::answer_asked(body, &e.url, &values) {
-            (page, true) => goal::page_holding(&page, fields, asked),
+            (page, true) => goal::page_holding_for(&page, fields, asked, wants_one(goal)),
             (state, false) => {
                 let held = goal::holding_for_goal(&state, fields, asked, goal);
                 if (!held.has_shapes() || !held.has_record_fields(goal, fields)) && fields.iter().any(|f| f.shape == goal::Shape::Link) {
@@ -4857,6 +4902,22 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     let names_value = |i: usize| query_values.iter().any(|v| carries_text(answer_of(&trace.exchanges[i]).as_ref(), v));
     if held.iter().any(|(_, _, i, _)| on_site(*i)) {
         held.retain(|(_, _, i, _)| on_site(*i) || names_value(*i));
+    }
+    // A site that sells several things names each in its own links (`/flights`, `/hotels`, `/attractions`), and a page
+    // for one of them loads strips of the others beside its answer: a hotels price strip on a flights page, a "Things to
+    // do" banner on a hotels search. Where the goal names one of the site's sections, a call whose own address or request
+    // names another and never the goal's is about that other thing: no answer while a call that isn't is held (4 Dec 2026
+    // fresh-install benchmark, T21 kept hotel prices for flights, T22 theme-park tickets for hotels).
+    let (asked_sections, other_sections) = goal_sections(trace, &view.site, goal);
+    let elsewhere = |i: usize| about_another_section(&trace.exchanges[i], &asked_sections, &other_sections);
+    if held.iter().any(|(_, _, i, _)| !elsewhere(*i)) {
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            for (_, _, i, _) in held.iter().filter(|(_, _, i, _)| elsewhere(*i)) {
+                let e = &trace.exchanges[*i];
+                eprintln!("   [held] {} {}{}: about another of the site's sections than the goal's ({})", e.method, e.url.host_str().unwrap_or_default(), e.url.path(), asked_sections.iter().cloned().collect::<Vec<_>>().join(", "));
+            }
+        }
+        held.retain(|(_, _, i, _)| !elsewhere(*i));
     }
     let bytes_of = |i: usize| view.candidates.iter().find(|c| c.index == i).map(|c| c.bytes).unwrap_or(0);
     let shape_of = |i: usize| view.candidates.iter().find(|c| c.index == i).map(|c| c.shape.as_str()).unwrap_or("");
