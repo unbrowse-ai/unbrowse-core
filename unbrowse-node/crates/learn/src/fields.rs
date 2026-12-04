@@ -1195,6 +1195,21 @@ pub struct Shown {
     /// its path, so nothing is left out unsaid: the fields under them are not listed in `more`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<String>,
+    /// The fields left out that the goal names (a price, a link, a date it asked for), each by its path, to name in
+    /// `fields` on the next call: a reply that leaves one out says so, and is not the whole of what was asked.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub goal_left_out: Vec<String>,
+    /// How many of the goal's fields the answer holds, and how many of those `data` holds.
+    #[serde(skip)]
+    pub goal_held: (usize, usize),
+}
+
+impl Shown {
+    /// Whether `data` holds none of the fields the goal names while the answer holds some: such a reply answers
+    /// nothing that was asked, whatever it holds.
+    pub fn answers_none_of_the_goal(&self) -> bool {
+        self.goal_held.0 > 0 && self.goal_held.1 == 0
+    }
 }
 
 /// The most left-out fields a reply lists.
@@ -1268,7 +1283,7 @@ pub fn shown_for_read(answer: &Value, all: Vec<Field>, defaults: &[String], aske
     // A page read off its rendered text (title, text, links, and no state) is its text: trimming it leaves nothing.
     let rendered = answer.get("text").is_some() && answer.get("title").is_some() && answer.get("state").is_none_or(Value::is_null);
     if small || rendered || asked_for.iter().any(|a| a == ALL) || defaults.is_empty() {
-        return (answer.clone(), Shown { returned: vec![ALL.to_string()], more: Vec::new(), more_total: 0, whole: true, add: None, copies: Vec::new() });
+        return (answer.clone(), Shown { returned: vec![ALL.to_string()], more: Vec::new(), more_total: 0, whole: true, add: None, copies: Vec::new(), goal_left_out: Vec::new(), goal_held: (0, 0) });
     }
     let wanted = goal::fields(goal_text);
     let copied: Vec<MarkedCopy> = copies(&all).into_iter().filter(|c| !asked_for_copy(c, &wanted)).collect();
@@ -1325,7 +1340,7 @@ pub fn shown_for_read(answer: &Value, all: Vec<Field>, defaults: &[String], aske
     let more_total = more.len();
     more.truncate(MORE_LISTED);
     let add = if left_out.is_empty() { ADD } else { ADD_WITH_COPIES };
-    (kept, Shown { returned: keep, more, more_total, whole: false, add: Some(add), copies: left_out })
+    (kept, Shown { returned: keep, more, more_total, whole: false, add: Some(add), copies: left_out, goal_left_out: Vec::new(), goal_held: (0, 0) })
 }
 
 #[cfg(test)]
