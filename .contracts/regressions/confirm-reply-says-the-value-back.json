@@ -1,0 +1,20 @@
+{
+  "claim": "A confirming browse never replies with a read of the walk that neither holds records nor says the asked value back (a page's payment settings) when another read of the same walk does; where nothing was found, the read of the route the ask was for answers",
+  "test": [
+    ".contracts/regressions/node_test.sh",
+    "learn::confirm::tests::a_read_that_never_says_the_value_back_never_answers_for_one_that_does"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/learn/confirm.rs"
+  ],
+  "role": "source",
+  "against": "898edbb1",
+  "verifier_inputs": [
+    ".contracts/regressions/node_test.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-04T12:27:19.687463+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
