@@ -513,12 +513,29 @@ pub(crate) fn windows_path_add(current: &str, dir: &str) -> Option<String> {
     windows_path_add_with_env(current, dir, &[])
 }
 
-/// Whether `recorded_owner` (saved in `HKCU\Software\Unbrowse\PathAdded` when setup appended to user `PATH`) matches
-/// `dir`. Only an entry Unbrowse itself added is removed on uninstall, so a pre-existing tools folder stays on `PATH`.
+/// Whether `recorded_owners` (the `;`-delimited list saved in `HKCU\Software\Unbrowse\PathAdded` when setup appended
+/// to user `PATH`) contains `dir`. Only entries Unbrowse itself added are removed on uninstall, so a pre-existing tools
+/// folder stays on `PATH` and multiple installs track ownership independently.
 #[cfg(any(windows, test))]
-pub(crate) fn windows_path_is_owned(recorded_owner: Option<&str>, dir: &str) -> bool {
-    let Some(owner) = recorded_owner else { return false };
-    windows_path_entry_eq(owner, dir, &[])
+pub(crate) fn windows_path_is_owned(recorded_owners: Option<&str>, dir: &str) -> bool {
+    let Some(owners) = recorded_owners else { return false };
+    split_windows_path(owners).into_iter().any(|p| windows_path_entry_eq(p, dir, &[]))
+}
+
+/// Appends `dir` to the `;`-delimited `PathAdded` ownership list without duplicating an existing entry or overwriting
+/// other Unbrowse install folders.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_path_owners_add(recorded_owners: Option<&str>, dir: &str) -> String {
+    let current = recorded_owners.unwrap_or_default();
+    windows_path_add_with_env(current, dir, &[]).unwrap_or_else(|| current.to_string())
+}
+
+/// Removes `dir` from the `;`-delimited `PathAdded` ownership list, preserving any other owned folders. Returns `None`
+/// when `dir` was not recorded, or `Some("")` when `dir` was the last recorded folder.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_path_owners_remove(recorded_owners: Option<&str>, dir: &str) -> Option<String> {
+    let current = recorded_owners?;
+    windows_path_remove_with_env(current, dir, &[])
 }
 
 /// Removes every entry matching `dir` from a Windows `;`-delimited `Path` registry value, preserving all other entries.
@@ -612,14 +629,14 @@ mod win_path {
     use std::path::{Path, PathBuf};
 
     use super::{
-        clean_windows_dir, is_windows_version_cache_dir, windows_path_add_for_value, windows_path_is_owned,
-        windows_path_remove_owned, Placed, WINDOWS_PATH_KEY,
+        clean_windows_dir, is_windows_version_cache_dir, windows_path_add_for_value, windows_path_owners_add,
+        windows_path_owners_remove, windows_path_remove_owned, Placed, WINDOWS_PATH_KEY,
     };
 
     enum OwnerOp<'a> {
-        /// Record `dir` as owned only when `ensure` appends it to `HKCU\Environment\Path`.
+        /// Add `dir` to the `PathAdded` list only when `ensure` appends it to `HKCU\Environment\Path`.
         Record(&'a str),
-        /// Require `PathAdded` to match `dir` before removing, and clear it once `dir` is removed or absent.
+        /// Require `PathAdded` to include `dir` before removing, and drop only `dir` from `PathAdded`.
         RequireAndClear(&'a str),
     }
 
@@ -647,7 +664,7 @@ mod win_path {
             SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
         };
 
-        use super::{windows_path_is_owned, OwnerOp};
+        use super::{windows_path_owners_add, windows_path_owners_remove, OwnerOp};
 
         const OWNER_SUBKEY: &str = r"Software\Unbrowse";
         const OWNER_VALUE: &str = "PathAdded";
@@ -861,6 +878,14 @@ mod win_path {
             }
         }
 
+        fn save_owners(owners: &str) -> Result<(), String> {
+            if owners.is_empty() {
+                clear_owner()
+            } else {
+                write_owner(owners)
+            }
+        }
+
         pub(super) fn update(
             dry: bool,
             owner_op: OwnerOp<'_>,
@@ -884,15 +909,21 @@ mod win_path {
                     write_string(key.0, "Path", &updated, reg_type, r"HKCU\Environment\Path")?;
                     broadcast_environment_change();
                     match owner_op {
-                        OwnerOp::Record(dir) => write_owner(dir)?,
-                        OwnerOp::RequireAndClear(_) => clear_owner()?,
+                        OwnerOp::Record(dir) => {
+                            save_owners(&windows_path_owners_add(recorded.as_deref(), dir))?;
+                        }
+                        OwnerOp::RequireAndClear(dir) => {
+                            if let Some(next_owners) = windows_path_owners_remove(recorded.as_deref(), dir) {
+                                save_owners(&next_owners)?;
+                            }
+                        }
                     }
                     Ok(true)
                 }
                 None => {
                     if let OwnerOp::RequireAndClear(dir) = owner_op {
-                        if windows_path_is_owned(recorded.as_deref(), dir) {
-                            clear_owner()?;
+                        if let Some(next_owners) = windows_path_owners_remove(recorded.as_deref(), dir) {
+                            save_owners(&next_owners)?;
                         }
                     }
                     Ok(false)
@@ -905,15 +936,15 @@ mod win_path {
     mod reg {
         use std::sync::Mutex;
 
-        use super::{windows_path_is_owned, OwnerOp};
+        use super::{windows_path_owners_add, windows_path_owners_remove, OwnerOp};
 
         struct TestState {
             path: String,
             expands_env: bool,
-            owner: Option<String>,
+            owners: Option<String>,
         }
 
-        static TEST_STATE: Mutex<TestState> = Mutex::new(TestState { path: String::new(), expands_env: true, owner: None });
+        static TEST_STATE: Mutex<TestState> = Mutex::new(TestState { path: String::new(), expands_env: true, owners: None });
 
         pub(super) fn update(
             dry: bool,
@@ -921,13 +952,19 @@ mod win_path {
             transform: impl FnOnce(&str, Option<&str>, bool) -> Option<String>,
         ) -> Result<bool, String> {
             let mut state = TEST_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            match transform(&state.path, state.owner.as_deref(), state.expands_env) {
+            match transform(&state.path, state.owners.as_deref(), state.expands_env) {
                 Some(updated) => {
                     if !dry {
                         state.path = updated;
                         match owner_op {
-                            OwnerOp::Record(dir) => state.owner = Some(dir.to_string()),
-                            OwnerOp::RequireAndClear(_) => state.owner = None,
+                            OwnerOp::Record(dir) => {
+                                state.owners = Some(windows_path_owners_add(state.owners.as_deref(), dir));
+                            }
+                            OwnerOp::RequireAndClear(dir) => {
+                                if let Some(next_owners) = windows_path_owners_remove(state.owners.as_deref(), dir) {
+                                    state.owners = (!next_owners.is_empty()).then_some(next_owners);
+                                }
+                            }
                         }
                     }
                     Ok(true)
@@ -935,8 +972,8 @@ mod win_path {
                 None => {
                     if !dry {
                         if let OwnerOp::RequireAndClear(dir) = owner_op {
-                            if windows_path_is_owned(state.owner.as_deref(), dir) {
-                                state.owner = None;
+                            if let Some(next_owners) = windows_path_owners_remove(state.owners.as_deref(), dir) {
+                                state.owners = (!next_owners.is_empty()).then_some(next_owners);
                             }
                         }
                     }

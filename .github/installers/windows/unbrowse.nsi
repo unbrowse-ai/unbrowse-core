@@ -118,5 +118,6 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall Unbrowse.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
-  DeleteRegKey HKCU "Software\Unbrowse"
+  DeleteRegValue HKCU "Software\Unbrowse" "InstallDir"
+  DeleteRegKey /ifempty HKCU "Software\Unbrowse"
 SectionEnd

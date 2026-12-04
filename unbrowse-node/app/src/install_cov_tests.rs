@@ -486,6 +486,27 @@ fn windows_path_remove_deletes_only_matching_entries() {
         .as_deref(),
         Some(r"%LOCALAPPDATA%\Programs\Unbrowse")
     );
+    // Registering a second Unbrowse folder (e.g. an extracted ZIP alongside NSIS) preserves ownership of both folders
+    // independently, so uninstalling the first removes its entry while keeping ownership of the second intact.
+    let zip_dir = r"D:\Tools\unbrowse-zip";
+    let owners_one = windows_path_owners_add(None, target);
+    assert_eq!(owners_one, target);
+    let owners_two = windows_path_owners_add(Some(&owners_one), zip_dir);
+    assert_eq!(owners_two, format!("{target};{zip_dir}"));
+    assert_eq!(windows_path_owners_add(Some(&owners_two), target), owners_two, "duplicate owner add is a no-op");
+    assert!(windows_path_is_owned(Some(&owners_two), target));
+    assert!(windows_path_is_owned(Some(&owners_two), zip_dir));
+    assert!(!windows_path_is_owned(Some(&owners_two), r"C:\Tools"));
+    let path_both = format!(r"C:\Bin;{target};{zip_dir}");
+    let path_after_nsis = windows_path_remove_owned(&path_both, target, Some(&owners_two), &vars, true).unwrap();
+    assert_eq!(path_after_nsis, format!(r"C:\Bin;{zip_dir}"));
+    let owners_after_nsis = windows_path_owners_remove(Some(&owners_two), target).unwrap();
+    assert_eq!(owners_after_nsis, zip_dir);
+    assert_eq!(windows_path_owners_remove(None, target), None);
+    let path_after_zip =
+        windows_path_remove_owned(&path_after_nsis, zip_dir, Some(&owners_after_nsis), &vars, true).unwrap();
+    assert_eq!(path_after_zip, r"C:\Bin");
+    assert_eq!(windows_path_owners_remove(Some(&owners_after_nsis), zip_dir).as_deref(), Some(""));
     // `remove_commands` runs cleanly without touching skills or failing on Unix.
     let (_s, m) = machine("win-remove-parts", &[]);
     let removed = run(&m, &m.programs[0], Parts { skill: false, commands: false, remove_commands: true }, true);

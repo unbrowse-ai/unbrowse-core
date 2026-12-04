@@ -120,6 +120,8 @@ class WindowsInstallerUserPathTests(unittest.TestCase):
             "install --remove-commands must run before deleting unb.exe",
         )
         self.assertIn('Delete "$INSTDIR\\unbrowse.exe"', uninstall_body)
+        self.assertIn('DeleteRegValue HKCU "Software\\Unbrowse" "InstallDir"', uninstall_body)
+        self.assertIn('DeleteRegKey /ifempty HKCU "Software\\Unbrowse"', uninstall_body)
 
     def test_nsis_compiles_with_makensis_when_available(self) -> None:
         if not (shutil.which("makensis") and shutil.which("7z")):
