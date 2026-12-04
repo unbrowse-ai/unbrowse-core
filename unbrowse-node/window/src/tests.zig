@@ -196,7 +196,7 @@ test "keeping the node off on the first-run screen is the answer the node gets" 
     t.settle(1);
     try t.clickText("Share what my Unbrowse learns with other Unbrowse users");
     t.settle(1);
-    try std.testing.expect(t.containsText("Everything stays on this computer"));
+    try std.testing.expect(t.containsText("Your routes stay on this computer"));
     try t.clickText("Agree and continue");
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":true}", a.store.lastLog());
 }
