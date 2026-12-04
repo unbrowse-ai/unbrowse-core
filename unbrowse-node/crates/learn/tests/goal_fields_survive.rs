@@ -101,7 +101,7 @@ fn a_reply_that_leaves_out_what_the_goal_names_says_so() {
     assert!(shown.goal_left_out.iter().any(|p| p.starts_with("results[].salary")), "the salary left out is named: {:?}", shown.goal_left_out);
     assert!(shown.add.is_some_and(|a| a.contains("goal_left_out")), "{:?}", shown.add);
     assert!(!shown.answers_none_of_the_goal(), "titles are one of the goal's fields");
-    let scores = ["results[].title_match_score", "results[].score"].map(String::from);
+    let scores = ["results[].uuid", "results[].score"].map(String::from);
     let (_, shown) = fields::shown_for_read(&a, all, &scores, &[], goal);
-    assert!(shown.answers_none_of_the_goal(), "scores answer none of titles, companies or salaries: {:?}", shown.returned);
+    assert!(shown.answers_none_of_the_goal(), "an id and a score answer none of titles, companies or salaries: {:?}", shown.returned);
 }
