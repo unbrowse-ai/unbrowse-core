@@ -314,7 +314,7 @@ Full details: [Payments, Staking & UNB](../docs/concepts/payments-and-unb.md), [
 
 ## Usage telemetry
 
-On by default in a release build (whether the peer network is on or off), off in a dev build (`UNBROWSE_TELEMETRY=1` turns it on there). At each start the
+On by default in a release build, off in a dev build (`UNBROWSE_TELEMETRY=1` turns it on there). At each start the
 node says on stderr whether it is on and how to turn it off. `unbrowse-node telemetry [on | off]` shows or sets the
 choice, kept in `~/.unbrowse/telemetry.json` with the random install id; `UNBROWSE_TELEMETRY=0` overrides the file;
 `UNBROWSE_TELEMETRY_URL` sends elsewhere. An event is which tool ran, how it ended, how long it took, the version, the

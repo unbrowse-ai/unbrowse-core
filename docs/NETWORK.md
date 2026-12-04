@@ -548,17 +548,17 @@ Off the network the node, whether or not it joined before (`link::on_network`):
 
 - writes no node ad, registers no identity, publishes nothing, provides nothing;
 - lists nothing, by itself or when asked (`autolist::Blocked::NetworkOff`, `list_route`);
-- grants no agent key on the chain;
+- grants no agent key on the chain, and sends no telemetry and no bug report (what it queued waits);
 - keeps what it learns on it for good, also after it joins again (R2.8);
 - can't fetch another node's body, so a network route fails with "the node isn't on the peer network";
-- still learns, calls its own routes, claims what its agents paid for (`claim_loop` runs either way), and sends usage telemetry and bug reports according to their own switches (`telemetry off` / `reports off` turn them off).
+- still learns, calls its own routes, and claims what its agents paid for (`claim_loop` runs either way).
 
-The switch keeps what the node shares on the machine; it doesn't stop the node's chain work or its telemetry/bug-report switches. That is the owner's rule
+The switch keeps what the node shares on the machine; it doesn't stop the node's chain work. That is the owner's rule
 (audit TRUST-03.6, `chain_pass_runs`): off the network the chain pass runs as it does on it, whenever the identity is
 unlocked. It claims what agents paid before their window closes, keeps the stake `autostake` put on the routes it
 uses and tops up its deposit (`top_up`). Each of those is a write from the node's own wallet to the chain, so
-off the network the node still sends to the chain (and telemetry/reports if enabled), and to nothing of the peer
-network. Settings says so beside the switch.
+off the network the node still sends to the chain, and to nothing else of the network. Settings says so beside the
+switch.
 
 A search still asks the chain for listed entries matching the words (`network::search_network`), the work an index
 node does, so an agent may still see network routes it can't fetch.
