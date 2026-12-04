@@ -63,6 +63,7 @@ mod keychain_logins;
 mod inflight;
 mod leak;
 mod learn;
+mod listing_budget;
 mod listing;
 mod link;
 mod login;
@@ -628,6 +629,7 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
     if !(settings.gas_budget_usdc_per_day.is_finite() && settings.gas_budget_usdc_per_day >= 0.0) {
         return Err("the network fees the node spends a day is a sum of USDC, zero or more".into());
     }
+    store::check_listing_budget(settings.listing_budget_usdc_per_day)?;
     store::save_settings(&settings)?;
     unbrowse_learn::egress::allow_private(settings.private_network);
     Ok(settings)
@@ -1552,7 +1554,7 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let on_chain = chain::entry_by_hash(&node.chain, entry).await?.map(|(by, e)| (by, e.live));
     let tx = match listing::entry_step(on_chain, true, me, wallet) {
         listing::EntryStep::Nothing => String::new(),
-        listing::EntryStep::Node => chain::relist_entry(&node.chain, node.key()?, entry, &route.what).await?,
+        listing::EntryStep::Node => listing_budget::within_listing_gas_budget(chain::relist_entry(&node.chain, node.key()?, entry, &route.what)).await?,
         listing::EntryStep::Wallet(by) => {
             let _ = store::update_route(&id, |r| r.listing = prev_listing);
             return Err(wallet_sends(node, by, entry, true)?);
@@ -1589,7 +1591,8 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
         None if listing::load_book(&node.chain).latest(&id).is_some_and(|k| !k.signed()) => {
             eprintln!("listing: {id} waits for your wallet to sign it before it spreads")
         }
-        None => eprintln!("listing: {id} waits for the reserve's next root before it spreads"),
+        None if reserve::endpoint().is_some() => eprintln!("listing: {id} waits for the reserve's next root before it spreads"),
+        None => eprintln!("listing: {id} is signed and waits for a root (reserve poster, gas, or tomorrow's listing budget) before it spreads"),
     }
     node.events.emit("activity", ());
     Ok(route)
@@ -3247,7 +3250,8 @@ fn max_fetch_cli(args: &[String]) -> i32 {
 ///   unbrowse-node share [status]            the mode, today's listings against the cap, and where each route stands
 ///   unbrowse-node share used|all|off        list the routes agents keep using (the default), every route, or none
 ///   unbrowse-node share route <id> on|off   share one route, or keep it off the network (what is listed stays listed)
-///   unbrowse-node share per-day <n>         the most routes the node lists by itself in a day
+///   unbrowse-node share per-day <n|none>    the most routes the node lists by itself in a day (none = unlimited)
+///   unbrowse-node share budget [<usdc>|none]  opt-in daily USDC budget for route listings (dev-buy + gas; none = unlimited)
 ///   unbrowse-node share delist              delist every route this node lists, and keep each off until shared again
 ///
 /// The running node reads the mode on every pass, so a change holds at once. Turning sharing off delists nothing.
@@ -3290,12 +3294,43 @@ fn share_cli(args: &[String]) -> i32 {
             }
             Err(_) => Err("the most routes listed a day is a whole number, zero or more".into()),
         },
+        ["budget"] => {
+            let s = store::load_settings();
+            let spent = listing_budget::spent_today_usdc();
+            match s.listing_budget() {
+                None => println!("unlimited (no daily listing budget set; ${} spent today). Run `unbrowse-node share budget <dollars>` to opt in.", money::usdc(spent)),
+                Some(b) if b == 0.0 => println!("$0/day: routes list for free without dev-buy or upfront spend (${} spent today)", money::usdc(spent)),
+                Some(b) => println!("${}/day (${} spent today; once spent, routes still list for free without upfront spend)", money::usdc(b), money::usdc(spent)),
+            }
+            Ok(())
+        }
+        ["budget", "none" | "unlimited"] => {
+            let _held = store::settings_held();
+            let mut s = store::load_settings();
+            s.listing_budget_usdc_per_day = None;
+            store::save_settings(&s).map(|_| println!("from now the node has no daily USDC route-listing budget (unlimited)"))
+        }
+        ["budget", usdc] => match usdc.trim().trim_start_matches('$').parse::<f64>().ok().and_then(|v| store::check_listing_budget(Some(v)).ok()).flatten() {
+            Some(b) => {
+                let _held = store::settings_held();
+                let mut s = store::load_settings();
+                s.listing_budget_usdc_per_day = Some(b);
+                store::save_settings(&s).map(|_| {
+                    if b == 0.0 {
+                        println!("$0/day: from now routes list for free without dev-buy or upfront spend");
+                    } else {
+                        println!("${}/day: from now route listings spend at most this much USDC per day (dev-buy + gas), and still list for free once spent", money::usdc(b));
+                    }
+                })
+            }
+            None => Err("the daily route-listing budget is a sum of dollars, zero or more (e.g. 5 or 0), or `none`".into()),
+        },
         ["delist"] => owner_call("delist_all", serde_json::json!({})).map(|v| {
             let n = v.as_array().map(Vec::len).unwrap_or(0);
             println!("delisted {n} route{}; each stays off the network until you share it again", if n == 1 { "" } else { "s" });
         }),
         _ => {
-            eprintln!("usage: unbrowse-node share [status | used | all | off | route <id> on|off | per-day <n> | delist]");
+            eprintln!("usage: unbrowse-node share [status | used | all | off | route <id> on|off | per-day <n|none> | budget [<dollars>|none] | delist]");
             return 2;
         }
     };
@@ -3322,6 +3357,16 @@ fn share_show() -> Result<(), String> {
         println!("{mode}: the node lists {how}; {} of {cap} listings today", v["listed_today"]);
     } else {
         println!("{mode}: the node lists {how}; {} listed today (no daily limit)", v["listed_today"]);
+    }
+    let spent_today = v["listing_spent_today_usdc"].as_f64().unwrap_or(0.0);
+    if let Some(budget) = v["listing_budget_usdc_per_day"].as_f64() {
+        if budget == 0.0 {
+            println!("listing budget: $0/day (lists for free without dev-buy or upfront spend; ${} spent today)", money::usdc(spent_today));
+        } else {
+            println!("listing budget: ${}/day (${} spent today; once spent, routes still list for free)", money::usdc(budget), money::usdc(spent_today));
+        }
+    } else {
+        println!("listing budget: unlimited (${} spent today; opt in with `unbrowse-node share budget <dollars>`)", money::usdc(spent_today));
     }
     if let Some(b) = v["blocked"].as_object() {
         println!("waiting: {}", b.get("message").or(b.get("error")).and_then(|m| m.as_str()).unwrap_or_else(|| b.get("kind").and_then(|k| k.as_str()).unwrap_or("")));

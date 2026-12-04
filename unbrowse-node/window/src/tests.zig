@@ -781,6 +781,36 @@ test "the per-fetch maximum shows in Settings and saves into the node's own sett
     try std.testing.expectEqual(@as(?f64, null), @import("screens/settings.zig").maxFetch("lots"));
 }
 
+test "daily route-listing budget is opt-in (unlimited by default) in Settings and saves or clears cleanly" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1600 });
+    defer t.deinit();
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expectEqual(@as(?f64, null), a.store.get(.settings).?.listing_budget_usdc_per_day);
+    try std.testing.expect(t.hasText("Daily route-listing budget, $ (optional)"));
+    try std.testing.expectEqualStrings("", a.listing_budget_field.text());
+
+    // Opting in to $5/day saves listing_budget_usdc_per_day into settings.
+    a.listing_budget_field.set("5");
+    t.settle(1);
+    try t.clickText("Save budget");
+    const saved = a.store.lastLog();
+    try std.testing.expect(std.mem.startsWith(u8, saved, "save_settings {\"settings\":{"));
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"listing_budget_usdc_per_day\":5") != null);
+
+    // Invalid inputs never parse as a budget.
+    try std.testing.expectEqual(@as(?f64, 0), @import("screens/settings.zig").listingBudget("0"));
+    try std.testing.expectEqual(@as(?f64, 2.5), @import("screens/settings.zig").listingBudget("$2.5"));
+    try std.testing.expectEqual(@as(?f64, null), @import("screens/settings.zig").listingBudget(""));
+    try std.testing.expectEqual(@as(?f64, null), @import("screens/settings.zig").listingBudget("-1"));
+}
+
 test "a new agent key's setup is shown once and wiped on close" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);

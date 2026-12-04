@@ -247,7 +247,14 @@ async fn blocked(node: &Node) -> Option<Blocked> {
     if crate::reserve::endpoint().is_some() {
         return None;
     }
-    match chain::gas_short(node.key().ok()?).await {
+    // Money is never required to list routes (`decide.listing-budget-opt-in`): when this node can sign listings
+    // without an ERC-8004 registration write (devnet, linked wallet, or already-registered identity), never block
+    // listing for gas.
+    let keys = node.key().ok()?;
+    if crate::listing::has_free_identity(&node.chain, keys).await {
+        return None;
+    }
+    match chain::gas_short(keys).await {
         Ok(Some(g)) => Some(Blocked::NoGas { have: g.have, need: g.need, message: g.why }),
         // A chain that didn't answer: this pass lists nothing, the next asks again.
         Err(error) => Some(Blocked::NoSettlement { error }),
@@ -386,6 +393,10 @@ pub struct View {
     /// Optional daily listing cap (`None` when uncapped, the default while sharing is on; `Some(0)` when off).
     pub per_day: Option<u32>,
     pub listed_today: u32,
+    /// Optional daily USDC budget for route-listing spend (dev-buy + listing gas); `None` when unlimited (default).
+    pub listing_budget_usdc_per_day: Option<f64>,
+    /// Total USDC spent on route listings today (dev-buy + listing gas).
+    pub listing_spent_today_usdc: f64,
     pub blocked: Option<Blocked>,
     pub routes: Vec<RouteView>,
 }
@@ -510,7 +521,15 @@ fn view_of(routes: Vec<Route>) -> View {
             days: r.stats.pass_days,
         })
         .collect();
-    View { mode: s.share_routes, per_day, listed_today: day.listed, blocked: st.blocked.clone(), routes }
+    View {
+        mode: s.share_routes,
+        per_day,
+        listed_today: day.listed,
+        listing_budget_usdc_per_day: s.listing_budget(),
+        listing_spent_today_usdc: crate::listing_budget::spent_today_usdc(),
+        blocked: st.blocked.clone(),
+        routes,
+    }
 }
 
 /// The owner's say on one route (R2.14a): on shares it (even one they delisted before, and in `used` mode before it
@@ -745,7 +764,15 @@ mod tests {
         book.listings.push(kept("spread", Some(alloy::primitives::FixedBytes::repeat_byte(1)), "0x01"));
         book.listings.push(kept("unsigned", None, ""));
         let row = |id: &str| RouteView { standing: Waiting::Listed, id: id.into(), site: String::new(), what: String::new(), share: None, passed: 0, days: 0 };
-        let mut v = View { mode: ShareMode::Used, per_day: Some(1), listed_today: 0, blocked: None, routes: vec![row("waits"), row("spread"), row("unsigned")] };
+        let mut v = View {
+            mode: ShareMode::Used,
+            per_day: Some(1),
+            listed_today: 0,
+            listing_budget_usdc_per_day: None,
+            listing_spent_today_usdc: 0.0,
+            blocked: None,
+            routes: vec![row("waits"), row("spread"), row("unsigned")],
+        };
         unspread(&mut v, &book, false);
         assert_eq!(v.routes[0].standing, Waiting::Unspread { poster: false });
         assert_eq!(v.routes[1].standing, Waiting::Listed);
