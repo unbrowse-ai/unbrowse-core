@@ -39,7 +39,7 @@ jobs:
        github.event.workflow_run.conclusion != 'cancelled' &&
        github.event.workflow_run.conclusion != 'skipped' &&
        github.event.workflow_run.conclusion != 'startup_failure')
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 15
     permissions:
       actions: read

@@ -17,7 +17,7 @@ permissions: {}
 jobs:
   signal:
     name: Signal
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 2
     steps:
       - name: Pass
