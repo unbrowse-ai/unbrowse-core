@@ -495,6 +495,15 @@ class Cli(unittest.TestCase):
                 self.assertEqual(out, cli.USAGE + "\n")
         self.assertIn("usage: unbrowse app | unbrowse start", cli.USAGE)
 
+    # 4 Dec 2026 fresh-install benchmark (UNB-372), Fix A item 1:
+    def test_version_flag_prints_version_and_returns_0_without_an_agent_token(self):
+        from unbrowse import __version__
+        for flag in ("--version", "-V"):
+            with self.subTest(flag):
+                code, out, err = self.main(flag)
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(out, f"unbrowse {__version__}\n")
+
     def test_an_unchecked_app_is_warned_of_on_every_run_even_one_that_only_prints_the_usage(self):
         os.environ["UNBROWSE_UNCHECKED_APP"] = str(self.app("mine", "2.0.0"))
         code, out, err = self.main("help")

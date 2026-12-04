@@ -405,6 +405,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args or args[0] in ("help", "--help", "-h"):
         print(USAGE)
         return 0
+    if args[0] in ("--version", "-V"):
+        from . import __version__
+        print(f"unbrowse {__version__}")
+        return 0
     if args[0] == "where":
         d = bin_dir()
         print(d if d else "on PATH")
