@@ -1886,6 +1886,31 @@ fn first_run_connect_yes_starts_background_browser_fetch_and_reports_in_one_line
     let v: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
     assert_eq!(v["state"], "missing", "precondition: browser should be missing: {v}");
 
+    // First, with `browser fetch off`, connect --yes must not start fetching the browser.
+    let _ = ask(&node, &["browser", "fetch", "off"]);
+    let o_off = Command::new(std::env::var_os("CARGO_BIN_EXE_unb").expect("unb bin"))
+        .args(["connect", "--yes"])
+        .env("UNBROWSE_HOME", &home)
+        .env("HOME", &home)
+        .env("PATH", &tools)
+        .env("UNBROWSE_CLAUDE", &fake_claude)
+        .env("UNBROWSE_NODE", format!("http://127.0.0.1:{}", node.port))
+        .env("UNBROWSE_SYSTEM_BROWSERS", "0")
+        .env("UNBROWSE_BROWSER", &no_browser)
+        .env_remove("UNBROWSE_PORT")
+        .env_remove("CODEX_HOME")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let combined_off = format!("{}{}", String::from_utf8_lossy(&o_off.stdout), String::from_utf8_lossy(&o_off.stderr));
+    assert_eq!(o_off.status.code(), Some(0), "{combined_off}");
+    assert!(!combined_off.contains("Fetching the browser in the background"), "fetch off must not fetch: {combined_off}");
+    let who_off = unb(&home, node.port, None, &["whoami"], "");
+    let who_off_json: serde_json::Value = serde_json::from_str(&who_off.out).unwrap();
+    assert_eq!(who_off_json["browser"], "missing", "fetch off must leave browser missing: {who_off_json}");
+
+    // Now with `browser fetch on`, connect --yes starts the background download and reports it in one line.
+    let _ = ask(&node, &["browser", "fetch", "on"]);
     let o = Command::new(std::env::var_os("CARGO_BIN_EXE_unb").expect("unb bin"))
         .args(["connect", "--yes"])
         .env("UNBROWSE_HOME", &home)
@@ -1894,7 +1919,7 @@ fn first_run_connect_yes_starts_background_browser_fetch_and_reports_in_one_line
         .env("UNBROWSE_CLAUDE", &fake_claude)
         .env("UNBROWSE_NODE", format!("http://127.0.0.1:{}", node.port))
         .env("UNBROWSE_SYSTEM_BROWSERS", "0")
-        .env("UNBROWSE_BROWSER", home.join("no-browser"))
+        .env("UNBROWSE_BROWSER", &no_browser)
         .env_remove("UNBROWSE_PORT")
         .env_remove("CODEX_HOME")
         .stdin(Stdio::null())
@@ -1906,32 +1931,14 @@ fn first_run_connect_yes_starts_background_browser_fetch_and_reports_in_one_line
         combined.contains("Fetching the browser in the background"),
         "connect --yes must report background browser fetch in one line: {combined}"
     );
-    // The node's background fetch thread logs a `browser: ` line when it runs.
-    let wait = Instant::now() + Duration::from_secs(10);
-    while !node.said().iter().any(|l| l.contains("browser:")) && Instant::now() < wait {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(node.said().iter().any(|l| l.contains("browser:")), "node should have started background browser download: {:#?}", node.said());
-
-    // When `browser fetch off` is set, connect --yes does not start fetching the browser.
-    let _ = ask(&node, &["browser", "fetch", "off"]);
-    let o2 = Command::new(std::env::var_os("CARGO_BIN_EXE_unb").expect("unb bin"))
-        .args(["connect", "--yes"])
-        .env("UNBROWSE_HOME", &home)
-        .env("HOME", &home)
-        .env("PATH", &tools)
-        .env("UNBROWSE_CLAUDE", &fake_claude)
-        .env("UNBROWSE_NODE", format!("http://127.0.0.1:{}", node.port))
-        .env("UNBROWSE_SYSTEM_BROWSERS", "0")
-        .env("UNBROWSE_BROWSER", home.join("no-browser"))
-        .env_remove("UNBROWSE_PORT")
-        .env_remove("CODEX_HOME")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    let combined2 = format!("{}{}", String::from_utf8_lossy(&o2.stdout), String::from_utf8_lossy(&o2.stderr));
-    assert_eq!(o2.status.code(), Some(0), "{combined2}");
-    assert!(!combined2.contains("Fetching the browser in the background"), "fetch off must not fetch: {combined2}");
+    // The node sets `state = "installing"` synchronously before spawning the background fetch thread,
+    // and logs `browser: ...` once the thread finishes (or fails offline). Either proves the fetch started.
+    let who_on = unb(&home, node.port, None, &["whoami"], "");
+    let who_on_json: serde_json::Value = serde_json::from_str(&who_on.out).unwrap();
+    let started = who_on_json["browser"] == "installing"
+        || who_on_json["browser"] == "present"
+        || node.said().iter().any(|l| l.contains("browser:"));
+    assert!(started, "node should have started background browser download (whoami={who_on_json}, log={:#?})", node.said());
 
     node.stop();
     let _ = std::fs::remove_dir_all(&home);
