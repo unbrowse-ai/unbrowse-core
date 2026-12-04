@@ -1222,20 +1222,14 @@ fn install(args: &[String]) -> ExitCode {
             eprintln!("usage: unb install [--skill] [--commands] [--dry-run]");
             return ExitCode::from(2);
         }
-        return match install::remove_commands(&programs_dir(), dry) {
-            Ok(placed) => {
-                println!("{}", serde_json::to_string_pretty(&placed).unwrap_or_default());
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("unb: {e}");
-                ExitCode::FAILURE
-            }
-        };
+        let done = install::run(&legacy::Machine::here(""), &programs_dir(), install::Parts::REMOVE_COMMANDS, dry);
+        println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
+        return if done.skipped.is_some() { ExitCode::FAILURE } else { ExitCode::SUCCESS };
     }
     let parts = install::Parts {
         skill: !args.iter().any(|a| a == "--commands"),
         commands: !args.iter().any(|a| a == "--skill"),
+        remove_commands: false,
     };
     let done = install::run(&legacy::Machine::here(""), &programs_dir(), parts, dry);
     println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
@@ -1263,7 +1257,7 @@ fn skill(args: &[String]) -> ExitCode {
             }
         },
         None => {
-            let done = install::run(&legacy::Machine::here(""), &programs_dir(), install::Parts { skill: true, commands: false }, dry);
+            let done = install::run(&legacy::Machine::here(""), &programs_dir(), install::Parts { skill: true, commands: false, remove_commands: false }, dry);
             println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
             println!("{}", done.said());
             ExitCode::SUCCESS
