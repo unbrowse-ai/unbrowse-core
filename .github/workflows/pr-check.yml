@@ -72,9 +72,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Tools the local runner may lack
+      - name: Tools and cargo cache on the local runner pool
         if: startsWith(runner.name, 'steam-machine')
-        run: dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
+        run: |
+          dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
+          for w in unbrowse-node unbrowse-browser/cli; do
+            d="$STEAM_MACHINE_CARGO_TARGET_DIR/$(echo "$w" | tr / -)"
+            mkdir -p "$d" && ln -sfn "$d" "$w/target"
+          done
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
@@ -88,6 +93,7 @@ jobs:
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !startsWith(runner.name, 'steam-machine') }}
         with:
           path: |
             ~/.cargo/registry/index

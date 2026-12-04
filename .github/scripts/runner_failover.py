@@ -35,6 +35,8 @@ from pathlib import Path
 DEFAULT_REPO = "unbrowse-ai/unbrowse-core"
 STEAM_LABELS = ["self-hosted", "Linux", "X64", "steam-machine"]
 STEAM_JSON = json.dumps(STEAM_LABELS, separators=(",", ":"))
+STEAM_HEAVY_LABELS = ["self-hosted", "Linux", "X64", "steam-machine-heavy"]
+STEAM_HEAVY_JSON = json.dumps(STEAM_HEAVY_LABELS, separators=(",", ":"))
 BOAT_SMALL_JSON = json.dumps("boat-small")
 BOAT_MEDIUM_JSON = json.dumps("boat")
 BOAT_LARGE_JSON = json.dumps("boat-large")
@@ -137,12 +139,15 @@ def decide_targets(
     *,
     policy: str = "steam_small_boat_heavy",
     recovery_hysteresis: int = 2,
+    steam_heavy_online: int = 0,
 ) -> tuple[dict[str, str], int, str]:
     """Pure transition function matching `spec/app/runner_failover.qnt`."""
     steam_ok = steam_online > 0
     cur_small = current.get("CI_LINUX_SMALL") or BOAT_SMALL_JSON
     cur_med = current.get("CI_LINUX_MEDIUM") or BOAT_MEDIUM_JSON
     cur_lrg = current.get("CI_LINUX_LARGE") or BOAT_LARGE_JSON
+    already_heavy_pinned = (cur_med == STEAM_HEAVY_JSON) or (cur_lrg == STEAM_HEAVY_JSON)
+    steam_heavy_target = STEAM_HEAVY_JSON if (steam_heavy_online > 0 or already_heavy_pinned) else STEAM_JSON
 
     if not boat_ok and not steam_ok:
         return (
@@ -152,10 +157,11 @@ def decide_targets(
         )
 
     if not boat_ok and steam_ok:
+        heavy_note = f", {steam_heavy_online} heavy slot(s)" if steam_heavy_online > 0 else ""
         return (
-            {"CI_LINUX_SMALL": STEAM_JSON, "CI_LINUX_MEDIUM": STEAM_JSON, "CI_LINUX_LARGE": STEAM_JSON},
+            {"CI_LINUX_SMALL": STEAM_JSON, "CI_LINUX_MEDIUM": steam_heavy_target, "CI_LINUX_LARGE": steam_heavy_target},
             0,
-            f"failover->steam: Boat unavailable, {steam_online} steam-machine runner(s) online",
+            f"failover->steam: Boat unavailable, {steam_online} steam-machine runner(s) online{heavy_note}",
         )
 
     if boat_ok and not steam_ok:
@@ -168,7 +174,7 @@ def decide_targets(
     # Both Boat and Steam Machine are healthy.
     if policy == "steam_all":
         return (
-            {"CI_LINUX_SMALL": STEAM_JSON, "CI_LINUX_MEDIUM": STEAM_JSON, "CI_LINUX_LARGE": STEAM_JSON},
+            {"CI_LINUX_SMALL": STEAM_JSON, "CI_LINUX_MEDIUM": steam_heavy_target, "CI_LINUX_LARGE": steam_heavy_target},
             recovery_hysteresis,
             f"steady(steam_all): {steam_online} steam-machine runner(s) online",
         )
@@ -197,7 +203,7 @@ def decide_targets(
     next_streak = min(recovery_hysteresis, boat_recovery_streak + 1) if heavy_currently_steam else recovery_hysteresis
     if heavy_currently_steam and next_streak < recovery_hysteresis:
         return (
-            {"CI_LINUX_SMALL": STEAM_JSON, "CI_LINUX_MEDIUM": STEAM_JSON, "CI_LINUX_LARGE": STEAM_JSON},
+            {"CI_LINUX_SMALL": STEAM_JSON, "CI_LINUX_MEDIUM": steam_heavy_target, "CI_LINUX_LARGE": steam_heavy_target},
             next_streak,
             f"hysteresis({next_streak}/{recovery_hysteresis}): Boat recovering, holding heavy tiers on Steam",
         )
@@ -227,7 +233,7 @@ def probe_boat(boat_bin: str, min_day_headroom: int = 10) -> tuple[bool, str]:
         return False, f"boat probe error: {exc}"
 
 
-def probe_steam(gh_bin: str, repo: str) -> tuple[int, int, str]:
+def probe_steam(gh_bin: str, repo: str) -> tuple[int, int, int, str]:
     try:
         proc = subprocess.run(
             [gh_bin, "api", f"repos/{repo}/actions/runners?per_page=100"],
@@ -239,12 +245,14 @@ def probe_steam(gh_bin: str, repo: str) -> tuple[int, int, str]:
         )
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["non-zero exit"]
-            return 0, 0, f"gh runners api exit {proc.returncode}: {err[0]}"
+            return 0, 0, 0, f"gh runners api exit {proc.returncode}: {err[0]}"
         data = json.loads(proc.stdout)
-        online, idle = count_online_steam(data.get("runners") or [])
-        return online, idle, f"{online} online, {idle} idle"
+        runners = data.get("runners") or []
+        online, idle = count_online_steam(runners)
+        heavy_online, _ = count_online_steam(runners, ("self-hosted", "linux", "x64", "steam-machine-heavy"))
+        return online, idle, heavy_online, f"{online} online ({heavy_online} heavy), {idle} idle"
     except Exception as exc:  # noqa: BLE001
-        return 0, 0, f"steam probe error: {exc}"
+        return 0, 0, 0, f"steam probe error: {exc}"
 
 
 def read_repo_vars(gh_bin: str, repo: str) -> dict[str, str]:
@@ -375,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
     boat_bin = find_bin("boat", (Path.home() / ".local/bin/boat",))
 
     boat_ok, boat_why = probe_boat(boat_bin, min_day_headroom=args.min_day_headroom)
-    steam_online, steam_idle, steam_why = probe_steam(gh_bin, args.repo)
+    steam_online, steam_idle, steam_heavy_online, steam_why = probe_steam(gh_bin, args.repo)
     current = read_repo_vars(gh_bin, args.repo)
     state = load_state(args.state_file)
     prev_streak = int(state.get("boat_recovery_streak", 0))
@@ -387,6 +395,7 @@ def main(argv: list[str] | None = None) -> int:
         prev_streak,
         policy=args.policy,
         recovery_hysteresis=args.hysteresis,
+        steam_heavy_online=steam_heavy_online,
     )
     changes = {k: v for k, v in desired.items() if current.get(k) != v}
     now = dt.datetime.now(dt.timezone.utc).isoformat()
@@ -398,6 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         "boat_ok": boat_ok,
         "boat_why": boat_why,
         "steam_online": steam_online,
+        "steam_heavy_online": steam_heavy_online,
         "steam_idle": steam_idle,
         "steam_why": steam_why,
         "boat_recovery_streak": next_streak,
