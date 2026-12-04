@@ -1222,7 +1222,12 @@ fn install(args: &[String]) -> ExitCode {
             eprintln!("usage: unb install [--skill] [--commands] [--dry-run]");
             return ExitCode::from(2);
         }
-        let done = install::run(&legacy::Machine::here(""), &programs_dir(), install::Parts::REMOVE_COMMANDS, dry);
+        let done = install::run(
+            &legacy::Machine::here(""),
+            &programs_dir(),
+            install::Parts { skill: false, commands: false, remove_commands: true },
+            dry,
+        );
         println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
         return if done.skipped.is_some() { ExitCode::FAILURE } else { ExitCode::SUCCESS };
     }
