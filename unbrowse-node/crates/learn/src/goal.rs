@@ -587,14 +587,23 @@ fn image_word(word: &str) -> bool {
 /// A page can show its release in its heading, a version label tied to the document, or a supported tag row.
 fn page_shows_release(title: &str, text: &str) -> bool {
     let name = title.split_whitespace().next().unwrap_or_default();
+    let is_release = |version: &str| {
+        let version = version.trim().trim_end_matches('.');
+        release_parts(version).is_some_and(|parts| version.starts_with(['v', 'V']) || !dotted_day(parts))
+    };
     let heading = |line: &str| {
         line.trim().split_once(char::is_whitespace).is_some_and(|(subject, version)| {
-            let version = version.trim();
-            subject.eq_ignore_ascii_case(name)
-                && release_parts(version).is_some_and(|parts| version.starts_with(['v', 'V']) || !dotted_day(parts))
+            subject.eq_ignore_ascii_case(name) && is_release(version)
         })
     };
-    if heading(title) || text.lines().find(|line| !line.trim().is_empty()).is_some_and(|line| heading(line) || labelled_release(line)) {
+    let non_empty: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    if heading(title)
+        || non_empty.first().is_some_and(|line| heading(line) || labelled_release(line))
+        || non_empty.windows(2).any(|pair| {
+            let (first, next) = (pair[0], pair[1]);
+            (first.eq_ignore_ascii_case(name) || is_release_label(first)) && is_release(next)
+        })
+    {
         return true;
     }
     // A rendered tag list may put its comma separators on separate lines.
@@ -626,11 +635,17 @@ fn tag_heading(line: &str, name: &str) -> Option<bool> {
         || rest.strip_prefix(" for ").is_some_and(|subject| subject.eq_ignore_ascii_case(name)))
 }
 
+fn is_release_label(label: &str) -> bool {
+    matches!(
+        label.trim().trim_end_matches(':').trim().to_ascii_lowercase().as_str(),
+        "latest version" | "latest release" | "latest tag" | "current version" | "current release" | "current tag"
+    )
+}
+
 fn labelled_release(line: &str) -> bool {
     let line = line.trim();
     let Some((label, value)) = line.split_once(':').or_else(|| line.rsplit_once(char::is_whitespace)) else { return false };
-    matches!(label.trim().to_ascii_lowercase().as_str(), "latest version" | "latest release" | "latest tag" | "current version" | "current release" | "current tag")
-        && release_version_token(value.trim().trim_end_matches('.'))
+    is_release_label(label) && release_version_token(value.trim().trim_end_matches('.'))
 }
 
 fn release_version_token(value: &str) -> bool {
@@ -1243,5 +1258,49 @@ mod tests {
         assert_eq!(h.covered, ["description", "stars", "forks", "default", "branch"]);
         assert_eq!(h.records, 1);
         assert!(!h.echoes);
+    }
+
+    /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-376): the npm `react` package page stopped learning
+    /// for "latest published version" because the rendered page puts the package name and release version on adjacent
+    /// lines (`react\n19.3.1\n•\nPublic\n• Published`) rather than on one line.
+    #[test]
+    fn npm_react_multiline_version_heading_holds_latest_published_version() {
+        let goal = fields("latest published version of the react npm package");
+        let page = json!({
+            "title": "react - npm",
+            "state": null,
+            "text": "react\n19.3.1\n•\nPublic\n• Published\n2 months ago\nReadme\nReact is a JavaScript library.",
+            "links": []
+        });
+        let h = page_holding(&page, &goal, &["react".to_string()]);
+        assert!(h.has_shapes(), "multiline subject + release version must satisfy ReleaseVersion: {h:?}");
+
+        // Generalizes to another site that splits a version label and its release number across lines.
+        let other_goal = fields("latest published version of widget");
+        let other = json!({
+            "title": "widget — packages",
+            "state": null,
+            "text": "Overview\nLatest version\n2.4.0\nMIT License",
+            "links": []
+        });
+        let h_other = page_holding(&other, &other_goal, &["widget".to_string()]);
+        assert!(h_other.has_shapes(), "multiline release label + version must satisfy ReleaseVersion: {h_other:?}");
+
+        // Negative checks: a dotted date on the next line or prose with no release version must still fail.
+        let date_page = json!({
+            "title": "bulletin - daily",
+            "state": null,
+            "text": "bulletin\n2026.12.04\nMorning edition",
+            "links": []
+        });
+        assert!(!page_holding(&date_page, &fields("latest published version of bulletin"), &[]).has_shapes());
+
+        let no_ver = json!({
+            "title": "react - npm",
+            "state": null,
+            "text": "react\nPublic\nReadme\nReact is a JavaScript library.",
+            "links": []
+        });
+        assert!(!page_holding(&no_ver, &goal, &["react".to_string()]).has_shapes());
     }
 }
