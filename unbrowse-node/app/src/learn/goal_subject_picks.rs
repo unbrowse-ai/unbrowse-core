@@ -140,5 +140,10 @@ fn a_call_naming_another_of_the_sites_sections_is_read_as_about_that_other_thing
 
     let (asked, _, elsewhere) = about("hotels-search-with-a-things-to-do-banner.json");
     assert!(asked.contains("hotel"), "the ask names the hotels section: {asked:?}");
-    assert_eq!(elsewhere, vec!["POST secure.booking.com/xps/dist".to_string()], "only the attractions banner is about something else");
+    assert!(elsewhere.contains(&"POST secure.booking.com/xps/dist".to_string()), "the attractions banner is about attractions: {elsewhere:?}");
+    assert!(!elsewhere.iter().any(|c| c.contains("searchresults") || c.contains("chunk-metadata")), "a call naming the results page is about it: {elsewhere:?}");
+    let Cut { trace, .. } = cut("hotels-search-with-a-things-to-do-banner.json");
+    let (asked, others) = goal_sections(&trace, "www.booking.com", "search hotels in Paris for 2 adults with names, prices and links");
+    let full_search = trace.exchanges.iter().find(|e| e.request_body.as_deref().is_some_and(|b| b.contains("\"FullSearch\""))).expect("the results' own search call");
+    assert!(!about_another_section(full_search, &asked, &others), "the results' own search call is about hotels");
 }

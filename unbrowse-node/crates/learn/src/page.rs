@@ -728,6 +728,41 @@ mod tests {
     }
     use super::*;
 
+    /// An article's own aside that holds its byline (`<address>`) is the article's, read with it; the share bar inside
+    /// it and the site's sidebar outside the article stay out (4 Dec 2026 fresh-install benchmark, T24: the Guardian's
+    /// byline and dateline sat in the article's aside and the page read as holding no date).
+    #[test]
+    fn an_articles_own_byline_aside_is_read_with_the_article() {
+        let base = url::Url::parse("https://news.example/tech/2026/dec/04/a-story").unwrap();
+        let body = r#"<html><head><title>A story</title></head><body><main><article>
+            <h1>A story headline</h1>
+            <aside><address>By Jo Writer</address><details><summary>Thu 4 Dec 2026 10.00 GMT</summary></details>
+              <nav>Share on Facebook</nav></aside>
+            <p>The story's first paragraph.</p>
+            </article></main><aside>Most viewed elsewhere</aside></body></html>"#;
+        let text = read(body, &base)["text"].as_str().unwrap_or_default().to_string();
+        assert!(text.contains("By Jo Writer") && text.contains("Thu 4 Dec 2026"), "{text}");
+        assert!(text.contains("first paragraph"), "{text}");
+        assert!(!text.contains("Share on Facebook"), "the share bar is chrome: {text}");
+        assert!(!text.contains("Most viewed"), "the site's sidebar is chrome: {text}");
+        let plain = r#"<html><body><main><article><h1>Another</h1><aside>Related links</aside><p>Body.</p></article></main></body></html>"#;
+        assert!(!read(plain, &base)["text"].as_str().unwrap_or_default().contains("Related links"), "an aside with no byline stays out");
+    }
+
+    /// A site's sections are the first path pieces of its own links, singular, words of four letters or more; another
+    /// site's links, numbers and short pieces are none.
+    #[test]
+    fn a_sites_sections_are_read_off_its_own_links() {
+        let base = url::Url::parse("https://www.travel.example/transport/flights/sin/bkk/").unwrap();
+        let body = r#"<html><body><nav><a href="/flights">Flights</a><a href="/hotels/">Hotels</a>
+            <a href="https://www.travel.example/carhire">Car hire</a><a href="/attractions/index.html">Things to do</a>
+            <a href="/en/help">Help</a><a href="/2026">Archive</a><a href="https://other.example/news">News</a></nav></body></html>"#;
+        let got: Vec<String> = sections(body, &base).into_iter().collect();
+        assert_eq!(got, vec!["attraction", "carhire", "flight", "hotel"]);
+        assert_eq!(singular("class"), "class");
+        assert_eq!(singular("bus"), "bus");
+    }
+
     /// A page asked about twice is parsed once, and the second answer is the first's; another page, or the same page at
     /// another address, is read for itself.
     #[test]

@@ -3944,8 +3944,10 @@ fn goal_sections(trace: &Trace, site: &str, goal: &str) -> (std::collections::BT
     if asked.is_empty() {
         return Default::default();
     }
+    // The page's own address names the page asked for (`/searchresults.html`): a call that names it is about the page.
+    let own: std::collections::BTreeSet<String> = path_words(document.url.path()).iter().map(|w| page::singular(&w.to_lowercase())).collect();
     let named = sections.iter().cloned().collect::<Vec<_>>().join(" ");
-    let others = subject_words(&named).iter().map(|w| page::singular(w)).filter(|w| sections.contains(w) && !asked.contains(w)).collect();
+    let others = subject_words(&named).iter().map(|w| page::singular(w)).filter(|w| sections.contains(w) && !asked.contains(w) && !own.contains(w)).collect();
     (asked, others)
 }
 
@@ -4906,19 +4908,19 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     // A site that sells several things names each in its own links (`/flights`, `/hotels`, `/attractions`), and a page
     // for one of them loads strips of the others beside its answer: a hotels price strip on a flights page, a "Things to
     // do" banner on a hotels search. Where the goal names one of the site's sections, a call whose own address or request
-    // names another and never the goal's is about that other thing: no answer while a call that isn't is held (4 Dec 2026
+    // names another and never the goal's is about that other thing, and no answer (4 Dec 2026
     // fresh-install benchmark, T21 kept hotel prices for flights, T22 theme-park tickets for hotels).
     let (asked_sections, other_sections) = goal_sections(trace, &view.site, goal);
     let elsewhere = |i: usize| about_another_section(&trace.exchanges[i], &asked_sections, &other_sections);
-    if held.iter().any(|(_, _, i, _)| !elsewhere(*i)) {
-        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-            for (_, _, i, _) in held.iter().filter(|(_, _, i, _)| elsewhere(*i)) {
-                let e = &trace.exchanges[*i];
-                eprintln!("   [held] {} {}{}: about another of the site's sections than the goal's ({})", e.method, e.url.host_str().unwrap_or_default(), e.url.path(), asked_sections.iter().cloned().collect::<Vec<_>>().join(", "));
-            }
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        for (_, _, i, _) in held.iter().filter(|(_, _, i, _)| elsewhere(*i)) {
+            let e = &trace.exchanges[*i];
+            eprintln!("   [held] {} {}{}: about another of the site's sections than the goal's ({})", e.method, e.url.host_str().unwrap_or_default(), e.url.path(), asked_sections.iter().cloned().collect::<Vec<_>>().join(", "));
         }
-        held.retain(|(_, _, i, _)| !elsewhere(*i));
     }
+    // Even when nothing else is held: hotel prices kept for a flights ask answered `ok` with no flight in it, and an
+    // honest "needs clicks or typing" beats that.
+    held.retain(|(_, _, i, _)| !elsewhere(*i));
     let bytes_of = |i: usize| view.candidates.iter().find(|c| c.index == i).map(|c| c.bytes).unwrap_or(0);
     let shape_of = |i: usize| view.candidates.iter().find(|c| c.index == i).map(|c| c.shape.as_str()).unwrap_or("");
     // A page whose own markup says the value is the answer's home; a few-hundred-byte answer beside it says nothing of
