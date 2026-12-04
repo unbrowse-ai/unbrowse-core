@@ -268,6 +268,20 @@ class Main(unittest.TestCase):
         with self.assertRaises(ValueError):
             pj._labels("[1]")
 
+    def test_fallback_linux_override_routes_overflow_when_boat_capped_but_never_for_forks(self):
+        steam = ["self-hosted", "Linux", "X64", "steam-machine"]
+        placed, _, _ = self.run_main(
+            ["qa=linux", "skills=linux"],
+            {"GITHUB_REPOSITORY": CORE, "FALLBACK_LINUX": json.dumps(steam)},
+        )
+        self.assertEqual(placed, {"qa": steam, "skills": steam})
+        # A fork PR always falls back to hosted Boat, even when FALLBACK_LINUX is set to steam-machine.
+        fork_placed, _, _ = self.run_main(
+            ["qa=linux", "skills=linux"],
+            {"GITHUB_REPOSITORY": CORE, "FORK": "true", "FALLBACK_LINUX": json.dumps(steam)},
+        )
+        self.assertEqual(fork_placed, {"qa": pj.FALLBACK["linux"], "skills": pj.FALLBACK["linux"]})
+
 
 if __name__ == "__main__":
     unittest.main()
