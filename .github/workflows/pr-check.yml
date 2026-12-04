@@ -34,7 +34,7 @@ permissions: {}
 jobs:
   scope:
     name: What this change reaches (PR check)
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -64,7 +64,7 @@ jobs:
     name: MCP check (no model)
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') }}
-    runs-on: boat-large
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_LARGE) || '"boat-large"') }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -72,6 +72,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Tools the local runner may lack
+        if: startsWith(runner.name, 'steam-machine')
+        run: dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
@@ -270,7 +273,7 @@ jobs:
   # Journey coverage, as qa.yml's `coverage` job runs it: no model, no build, no secret.
   coverage:
     name: Journey coverage
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -292,7 +295,7 @@ jobs:
     name: PR check (no credential)
     needs: [scope, check, coverage]
     if: always()
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5
     permissions: {}
     steps:

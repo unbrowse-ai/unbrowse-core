@@ -45,7 +45,7 @@ jobs:
       pull-requests: read
     name: What this change reaches (coverage)
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 10
     outputs:
       settlement: ${{ steps.scope.outputs.settlement }}
@@ -90,7 +90,7 @@ jobs:
     name: Coverage, node
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
-    runs-on: boat-large
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_LARGE) || '"boat-large"') }}
     timeout-minutes: 75
     env:
       AGENT_BROWSER_NO_SANDBOX: "1"
@@ -210,7 +210,7 @@ jobs:
     name: Coverage, browser (${{ matrix.part }})
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true')) }}
-    runs-on: boat
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM) || '"boat"') }}
     timeout-minutes: 60
     # The engine (6 minutes on staging 549788a0) and the CLI (15) side by side: one job ran both, 21.5 minutes, the
     # longest check of a push (UNB-235). Each writes its own files, and the report reads both by the cov-* pattern.
@@ -348,7 +348,7 @@ jobs:
       contents: read
     name: Coverage, TypeScript SDK
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: boat
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM) || '"boat"') }}
     timeout-minutes: 20
     defaults:
       run:
@@ -390,7 +390,7 @@ jobs:
       contents: read
     name: Coverage, Python SDK
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 20
     defaults:
       run:
@@ -425,7 +425,7 @@ jobs:
       id-token: write
       contents: read
     name: Coverage, settlement (reported apart)
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 45
     continue-on-error: true
     env:
@@ -489,7 +489,7 @@ jobs:
     name: Coverage, window (reported apart)
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true')) }}
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     # A local slot unpacks zig once into its own tool cache; that first unpack took 15 minutes on the pool's USB drive.
     timeout-minutes: 40
     continue-on-error: true
@@ -561,7 +561,7 @@ jobs:
       id-token: write
       contents: read
     name: Coverage, per part
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -657,7 +657,7 @@ jobs:
       contents: read
       actions: read
     name: Coverage, ratchet
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -724,7 +724,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled()) }}
     permissions: {}
     name: Coverage verdict
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5
     steps:
       - name: Every coverage job passed
@@ -753,7 +753,7 @@ jobs:
       id-token: write
       contents: read
     name: Coverage, behaviour
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -800,7 +800,7 @@ jobs:
       id-token: write
       pull-requests: write
     name: Coverage, on the pull request
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
