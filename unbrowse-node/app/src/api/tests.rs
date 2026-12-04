@@ -5140,7 +5140,11 @@ fn a_warm_reply_is_judged_before_its_fields_are_projected() {
     assert_eq!(reply["result"]["browser"], false);
     let item = &reply["result"]["data"]["items"][0];
     assert_eq!(item["title"], "Desk lamp 0");
-    assert!(item.get("price").is_none(), "{item}");
+    // Projected after it was judged: the long text no field names is left out. Fields chosen before that hold none of
+    // what the goal names (its price) are chosen again, so the price comes back (UNB-373, 4 Dec 2026 fresh-install
+    // benchmark: a reply of titles alone for a goal of prices was `ok`).
+    assert!(item.get("about").is_none(), "{item}");
+    assert_eq!(item["price"], 25, "{item}");
     let _ = std::fs::remove_dir_all(&home);
 }
 

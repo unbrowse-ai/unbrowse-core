@@ -619,6 +619,7 @@ class _FieldsRequired(TypedDict):
 class Fields(_FieldsRequired, total=False):
     add: str
     copies: List[str]
+    goal_left_out: List[str]
 
 
 class FirstBuy(TypedDict):
