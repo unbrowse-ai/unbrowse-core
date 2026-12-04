@@ -33,7 +33,7 @@ import { OLD_SKILL_FILES } from "./old-skills.js";
 const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
 const NODE_COMMANDS = new Set([
-  "agent", "browser", "chain", "bounty", "coin", "domain", "earnings", "max-fetch", "money", "nodes", "onboard", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "telemetry", "terms", "update",
+  "agent", "browser", "chain", "bounty", "coin", "domain", "earnings", "login", "max-fetch", "money", "nodes", "onboard", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "sign-up", "telemetry", "terms", "update",
   "vault", "wallet", "agent-user", "checkout", "confirm", "passphrase", "remote",
 ]);
 
@@ -439,12 +439,12 @@ function main(args: string[]): number {
     case "--help":
     case "-h":
       console.log(
-        "usage: unbrowse app | unbrowse start [--from <tag>] | unbrowse update [channel stable|canary|auto] | unbrowse restart\n" +
+        "usage: unbrowse app | unbrowse start [--from <tag>] | unbrowse onboard | unbrowse update [channel stable|canary|auto] | unbrowse restart\n" +
           "       unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words]\n" +
           "       unbrowse call <id> [name=value …] | unbrowse logins | unbrowse whoami | unbrowse connect\n" +
           "       unbrowse mcp [--agent <n|first>] (the node's MCP server over stdio, for an agent's MCP config)\n" +
           "       unbrowse agent new | unbrowse vault … | unbrowse session … | unbrowse passkey … | unbrowse wallet … | unbrowse skill [dir] | unbrowse where\n" +
-          "       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-in [--wallet <address>]\n" +
+          "       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-up | unbrowse login | unbrowse sign-in [--wallet <address>]\n" +
           "       unbrowse browser [status] | unbrowse browser install [--from <path>] | unbrowse browser remove [--chromium] | unbrowse browser fetch on|off\n" +
           "The node runs without a browser: search, call and whoami need none. Learning a page or browsing one needs it, and the\n" +
           "node fetches it then (unless `unbrowse browser fetch off`), or `unbrowse browser install` gets it now.",

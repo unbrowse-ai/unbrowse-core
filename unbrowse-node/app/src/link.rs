@@ -79,14 +79,46 @@ impl PageGrant {
     }
 }
 
+/// Initial framing for the website auth page (`#mode=signup` or `#mode=login`): both create an account on first visit
+/// or open an existing one in Privy, and the hint only tailors the page's heading and primary button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthMode {
+    SignUp,
+    Login,
+}
+
+impl AuthMode {
+    pub fn parse(raw: Option<&str>) -> Result<Option<Self>, String> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(None),
+            Some(s) if s.eq_ignore_ascii_case("signup") || s.eq_ignore_ascii_case("sign-up") => Ok(Some(Self::SignUp)),
+            Some(s) if s.eq_ignore_ascii_case("login") || s.eq_ignore_ascii_case("log-in") || s.eq_ignore_ascii_case("sign-in") => Ok(Some(Self::Login)),
+            Some(other) => Err(format!("mode {other:?} must be \"signup\" or \"login\"")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SignUp => "signup",
+            Self::Login => "login",
+        }
+    }
+}
+
 /// The sign-in page, and with `grants`, the agent grants the owner's wallet sends in the same flow as its signature, so
 /// the node's agents pay from the wallet's deposit at once (§76.2 item 4). With `renew`, the page only sends the
 /// grants: the node is linked already, and the owner renews its keys' grants in one step (§76.2 item 3).
 pub fn page_with(site: &str, node: &str, nonce: &str, fund: Option<u64>, grants: &[PageGrant], renew: bool) -> String {
+    page_with_mode(site, node, nonce, fund, grants, renew, None)
+}
+
+/// Same as [`page_with`], with an optional `mode` fragment (`signup` or `login`).
+pub fn page_with_mode(site: &str, node: &str, nonce: &str, fund: Option<u64>, grants: &[PageGrant], renew: bool, mode: Option<AuthMode>) -> String {
     let fund = fund.map(|id| format!("&fund={id}")).unwrap_or_default();
     let grants = if grants.is_empty() { String::new() } else { format!("&grants={}", grants.iter().map(PageGrant::fragment).collect::<Vec<_>>().join(",")) };
     let renew = if renew { "&renew=1" } else { "" };
-    format!("{site}/link/#node={}&nonce={nonce}{fund}{grants}{renew}", node.to_lowercase())
+    let mode = mode.map(|m| format!("&mode={}", m.as_str())).unwrap_or_default();
+    format!("{site}/link/#node={}&nonce={nonce}{fund}{grants}{renew}{mode}", node.to_lowercase())
 }
 
 /// The page that adds funds to this node (the landing's `/fund`, which mounts Circle's Arc Onramp Kit): the node's
@@ -447,9 +479,14 @@ async fn needs_funds(node: St<'_>) -> Result<Option<crate::chain::GasShort>, Str
     crate::chain::gas_short(node.key()?).await
 }
 
-/// `link_start`: a fresh nonce, the sign-in page opened in the owner's browser, and the node waiting for what the
-/// owner signs there. Starting again drops the earlier wait.
+/// `link_start`: a fresh nonce, the sign-up / login page opened in the owner's browser, and the node waiting for what
+/// the owner signs there. Starting again drops the earlier wait.
 pub async fn start(node: St<'_>) -> Result<Value, String> {
+    start_with(node, None).await
+}
+
+/// Same as [`start`], with an optional `mode` (`signup` or `login`) carried in the URL fragment.
+pub async fn start_with(node: St<'_>, mode: Option<AuthMode>) -> Result<Value, String> {
     let me = crate::identity(node)?.address;
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
@@ -463,7 +500,7 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
     // The same visit links this node to the owner's account for apps signed in to the gateway's /mcp (ChatGPT, Claude):
     // the page names it (`own=`), and the node asks the owner in its own dialog before it is linked.
     let own = crate::remote::own_for_sign_in(&site).map(|p| format!("&own={p}")).unwrap_or_default();
-    let url = format!("{}{own}", page_with(&site, &me, &nonce, fund, &[], false));
+    let url = format!("{}{own}", page_with_mode(&site, &me, &nonce, fund, &[], false, mode));
     waiting().began(&nonce);
     let opened = open(&url).is_ok();
     let n = node.clone();
@@ -1259,5 +1296,24 @@ mod tests {
         for not_web in ["-a Calculator", "file:///etc/passwd", "javascript:alert(1)", "x&calc"] {
             assert!(opener(Os::Windows, not_web).is_err() && opener(Os::Mac, not_web).is_err(), "{not_web}");
         }
+    }
+
+    #[test]
+    fn link_start_mode_appends_signup_or_login_to_fragment() {
+        assert_eq!(AuthMode::parse(None), Ok(None));
+        assert_eq!(AuthMode::parse(Some("")), Ok(None));
+        assert_eq!(AuthMode::parse(Some("signup")), Ok(Some(AuthMode::SignUp)));
+        assert_eq!(AuthMode::parse(Some("sign-up")), Ok(Some(AuthMode::SignUp)));
+        assert_eq!(AuthMode::parse(Some("login")), Ok(Some(AuthMode::Login)));
+        assert_eq!(AuthMode::parse(Some("log-in")), Ok(Some(AuthMode::Login)));
+        assert_eq!(AuthMode::parse(Some("sign-in")), Ok(Some(AuthMode::Login)));
+        assert!(AuthMode::parse(Some("bogus")).is_err());
+
+        let plain = page_with_mode("https://unbrowse.ai", "0xABC", "n1", None, &[], false, None);
+        assert_eq!(plain, "https://unbrowse.ai/link/#node=0xabc&nonce=n1");
+        let signup = page_with_mode("https://unbrowse.ai", "0xABC", "n1", None, &[], false, Some(AuthMode::SignUp));
+        assert_eq!(signup, "https://unbrowse.ai/link/#node=0xabc&nonce=n1&mode=signup");
+        let login = page_with_mode("https://unbrowse.ai", "0xABC", "n1", None, &[], false, Some(AuthMode::Login));
+        assert_eq!(login, "https://unbrowse.ai/link/#node=0xabc&nonce=n1&mode=login");
     }
 }

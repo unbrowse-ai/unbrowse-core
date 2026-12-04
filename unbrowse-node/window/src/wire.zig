@@ -1485,7 +1485,7 @@ pub fn Input(comptime c: Command) type {
         .import_session => struct { host: ?[]const u8 = null },
         .keep_card_codes => struct { on: ?bool = null },
         .link_message => struct { owner: ?[]const u8 = null },
-        .link_start => struct {},
+        .link_start => struct { mode: ?[]const u8 = null },
         .link_status => struct {},
         .link_wallet => struct { owner: ?[]const u8 = null, nonce: ?[]const u8 = null, signature: ?[]const u8 = null },
         .list_route => struct { id: ?[]const u8 = null },
