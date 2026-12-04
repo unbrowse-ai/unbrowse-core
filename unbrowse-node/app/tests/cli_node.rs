@@ -369,9 +369,9 @@ fn run(home: &Path, args: &[&str]) -> Ran {
 }
 
 /// Every word a shell can give the node as a command.
-const COMMAND_WORDS: [&str; 33] = [
+const COMMAND_WORDS: [&str; 31] = [
     "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty",
-    "domain", "passkey", "session", "wallet", "share", "sign-in", "sign-up", "login", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
+    "domain", "passkey", "session", "wallet", "share", "sign-in", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
 /// C02 (the node's part): `unbrowse-node --help`, `-h` and `help` say how to run the node and name every command the node
@@ -1125,7 +1125,7 @@ fn the_chain_commands_say_when_the_chain_is_not_up_and_check_their_arguments_fir
     assert_eq!((r.code, r.err.as_str()), (Some(2), "usage: unbrowse-node agent bearer [on | off]\n"));
     let r = ask(&node, &["sign-in", "bogus"]);
     assert_eq!(r.code, Some(1));
-    assert!(r.err.contains("usage: unbrowse-node sign-in|sign-up|login ["), "{}", r.err);
+    assert!(r.err.contains("usage: unbrowse-node sign-in [--wallet <address>"), "{}", r.err);
     let r = ask(&node, &["passphrase"]);
     assert_eq!(r.code, Some(1));
     assert!(r.err.contains("this needs a terminal to type the owner passphrase on"), "{}", r.err);
