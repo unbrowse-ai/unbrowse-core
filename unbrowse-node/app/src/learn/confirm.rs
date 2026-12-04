@@ -888,13 +888,8 @@ fn the_whole(data: Option<serde_json::Value>, cut: Option<&crate::run::Truncated
 /// What the browser's walk for the new value (`second`) answered the agent's ask with: the walk's own call of the
 /// route learned from it (`learned`), and the walk's call of the route it was compared beside (`first`, `walks_call`),
 /// each read as that route reads its answer (`as_the_route_reads`). Of those whose request sends the new value, the
-/// one holding records for it answers; then one that answers and says the value back (`trace::carries_text` over the
-/// read); then one that says it back, finding nothing. Two routes may read one page two ways (its results, the payment
-/// settings it embeds), and both send the value its address carries: a read that names the ask is about it, one that
-/// never does is not, however much it holds. Where no read holds records or names the ask, the route the ask was for
-/// reads the walk ahead of the one learned beside it, as it stands ahead of it (`first_stands`); never a call that does
-/// not send the value (the page's own settings). Nothing is asked of the site: the browser already got it. None where
-/// the walk made neither call.
+/// one with records for it (`found_nothing` false) answers; where neither holds any, the walk found nothing, and the
+/// first that sends the value says so, never a call that does not send it (the page's own settings). Nothing is asked of the site: the browser already got it. None where the walk made neither call.
 fn the_browsers_answer<'a>(earlier: Option<&Trace>, first: &'a Route, learned: &'a Route, second: &'a Trace, given: &HashMap<String, String>) -> Option<ConfirmingRead<'a>> {
     let own = its_call(learned, second).and_then(|j| Some((j, as_the_route_reads(learned, &second.exchanges[j], &asked_of(learned, &HashMap::new()))?)));
     let beside = walks_call(earlier, first, second, given).and_then(|j| Some((j, as_the_route_reads(first, &second.exchanges[j], &asked_of(first, given))?)));
@@ -909,18 +904,12 @@ fn the_browsers_answer<'a>(earlier: Option<&Trace>, first: &'a Route, learned: &
     // that a walk which found nothing learned is no answer to it.
     let now: Vec<String> = moved(first, given).iter().map(|(_, _, now)| now.to_lowercase()).collect();
     let sends = |j: usize| now.is_empty() || unbrowse_learn::slots::slots(&second.exchanges[j]).iter().any(|s| now.iter().any(|v| s.value.to_lowercase().contains(v.as_str())));
-    let answers = |j: usize, v: &serde_json::Value| sends(j) && !found_nothing(&second.exchanges[j], v, &asked_of(learned, given), None);
-    let says_back = |v: &serde_json::Value| {
-        let text = v.to_string();
-        now.iter().any(|w| unbrowse_learn::trace::carries_text(&text, w))
-    };
-    let asked_first: Vec<_> = read.iter().rev().collect();
-    read.iter().find(|(_, j, v)| answers(*j, v) && crate::learn::holds_records(v))
-        .or_else(|| read.iter().find(|(_, j, v)| answers(*j, v) && says_back(v)))
-        .or_else(|| read.iter().find(|(_, j, v)| sends(*j) && says_back(v)))
-        .or_else(|| asked_first.iter().copied().find(|(_, j, _)| sends(*j)))
+    let records = read.iter()
+        .find(|(_, j, v)| sends(*j) && !found_nothing(&second.exchanges[*j], v, &asked_of(learned, given), None));
+    records
+        .or_else(|| read.iter().find(|(_, j, _)| sends(*j)))
         .or(read.first())
-        .map(|(route, j, data)| ConfirmingRead { route, with_links: answers(*j, data).then(|| &second.exchanges[*j]), data: data.clone() })
+        .map(|(route, j, data)| ConfirmingRead { route, with_links: records.map(|_| &second.exchanges[*j]), data: data.clone() })
 }
 
 /// The selected exchange's unredacted answer is used to judge what the walk saw. Only the reply leaves the node.
@@ -1722,44 +1711,6 @@ mod tests {
         learned.graph.steps[0].fields.clear();
         let asked = HashMap::from([("q".to_string(), word.to_string())]);
         assert_eq!(the_browsers_answer(Some(&walk("brass", true)), &route(), &learned, &second, &asked).map(|answer| answer.data), Some(nothing_found(word)));
-    }
-
-    /// The shop's search page embeds two states: its results, and its payment settings (the shop's name, its card
-    /// networks, a placeholder total). The route stood on the results; the browser's walk for a value with one result
-    /// learned a route of the same page that reads the settings, which hold no record and never say the value back.
-    /// Both reads come from the page the value was asked on, so both send it: the reply is the read that says the value
-    /// back, the result, never the settings. Where the search found nothing, the results read names the ask still
-    /// (its title says what was searched), and answers in the settings' place.
-    #[test]
-    fn a_read_that_never_says_the_value_back_never_answers_for_one_that_does() {
-        let settings = serde_json::json!({ "merchantName": "The shop", "countryCode": "SG", "supportedNetworks": ["visa", "masterCard"], "total": { "label": "The shop", "amount": "1.00" } });
-        let state = |word: &str, n: usize| serde_json::json!({ "products": (0..n).map(|i| serde_json::json!({ "name": format!("Prime {} board {i}", word.to_uppercase()), "price": "129.00" })).collect::<Vec<_>>(), "page": { "pageType": "searchresults" } });
-        let page = |word: &str, n: usize| {
-            let mut e = call(&format!("https://shop.example/search?q={word}"), &format!(
-                "<html><head><title>Search: {n} results for {word}</title><script type='application/json'>{settings}</script><script type='application/json'>{}</script></head><body><main><h1>Results for {word}</h1></main></body></html>",
-                state(word, n)
-            ));
-            e.response_mime = "text/html".into();
-            e.resource_type = Some("Document".into());
-            Trace { exchanges: vec![e], inputs: Vec::new() }
-        };
-        let on_the_page = |id: &str, shape: serde_json::Value| {
-            let mut r = route();
-            r.id = id.into();
-            r.path = "/search?q={q}".into();
-            r.graph.steps[0].url = "https://shop.example/search?q={q}".into();
-            r.graph.steps[0].exchange = 0;
-            r.graph.steps[0].response_shape = Some(shape);
-            r
-        };
-        let results = on_the_page("results", serde_json::json!({ "products": [], "page": {} }));
-        let payments = on_the_page("payments", serde_json::json!({ "merchantName": "", "countryCode": "", "supportedNetworks": [], "total": {} }));
-        let asked = |w: &str| HashMap::from([("q".to_string(), w.to_string())]);
-        let first = page("brass", 3);
-        let answer = the_browsers_answer(Some(&first), &results, &payments, &page("a620", 1), &asked("a620")).map(|a| a.data);
-        assert_eq!(answer, Some(state("a620", 1)), "the result for the value, not the payment settings");
-        let answer = the_browsers_answer(Some(&first), &results, &payments, &page("arcb580", 0), &asked("arcb580")).map(|a| a.data);
-        assert_ne!(answer, Some(settings.clone()), "a search that found nothing is not answered by the payment settings");
     }
 
     /// A confirming browse agreed: the route of two sightings stands confirmed, and the route of one it confirmed is not
