@@ -346,7 +346,6 @@ password is the window's alone.
 
 | Command | What it does |
 |---|---|
-| `unbrowse --version`, `-V` | Prints the CLI version without needing a running node or an agent token |
 | `unbrowse app` | Opens the window, which starts the node when none is running |
 | `unbrowse start` | `unbrowse-node`: runs the node without the window. It serves agents at once and stays off the peer network, saying so, until `unbrowse terms accept` |
 | `unbrowse install [--skill] [--commands] [--dry-run]` | What the app puts in place on its first start after the terms are accepted: the skill in the skills folder of every agent found here, `unb`, `unbrowse-node` and `unbrowse` on your PATH (linked into `~/.local/bin` with one guarded login-shell line on Unix, or `unbrowse.exe` placed beside `unb.exe` and the install folder added to `HKCU\Environment\Path` on Windows). `--dry-run` writes nothing and says what it would do; `--skill` or `--commands` does one half (`install.rs`) |
@@ -359,10 +358,10 @@ password is the window's alone.
 
 ## 4. `unb`, the agents' shell client
 
-`unb` talks to the node's agent API with an agent's token: `UNBROWSE_AGENT_TOKEN` when set, otherwise the granted token for the node's first agent (`~/.unbrowse/bridges/first`, written by `unbrowse connect` / `unb grant`), and `UNBROWSE_NODE` for the node
+`unb` talks to the node's agent API with an agent's token: `UNBROWSE_AGENT_TOKEN`, and `UNBROWSE_NODE` for the node
 (default `http://127.0.0.1:7788`). Before it sends the token, it asks the node to prove it is the node the token is for
 (`GET /v1/node/proof`), so a process that took the port never sees the token. It prints the node's JSON reply, and
-exits 1 when the reply has an `error`. `--version` / `-V` and `<command> --help` need no token.
+exits 1 when the reply has an `error`.
 
 `install`, `skill`, `where`, `app` and `start` are the exceptions: they touch the node's files or its own start and
 need no token, so a person can run them before any agent key exists. The app's install links this program as both `unb`
@@ -371,7 +370,7 @@ one of the commands below) is passed to `unbrowse-node`, so `unbrowse vault …`
 
 | Command | Sends |
 |---|---|
-| `unb do <goal words…> [--url <page>] [name=value …] [--wait <seconds>] [--ask <id>]` | `POST /v1/do`. Waits and polls `how: "working"` replies up to 120 s by default (`--wait` up to 300 s); if still running, prints `unbrowse do --ask <id>` to collect the answer |
+| `unb do <goal words…> [--url <page>] [name=value …]` | `POST /v1/do` |
 | `unb search [words]` | `GET /v1/routes?q=` |
 | `unb call <route id> [name=value …]` | `POST /v1/routes/{id}/call` |
 | `unb browse <command…> [--site <site>] [--goal <words>]` | `POST /v1/browse` |
@@ -381,7 +380,7 @@ one of the commands below) is passed to `unbrowse-node`, so `unbrowse vault …`
 | `unb whoami` | `GET /v1/whoami` |
 | `unb judge <route id> <right\|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,…>] [--writes\|--reads]` | `POST /v1/routes/{id}/judge` (`--writes`: calling it changes the site, so it is held as a write, R1.25; `--reads` takes that back) |
 | `unb report <kind> <summary…> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]` | `POST /v1/report` |
-| `unb connect [agent index] [--dry-run] [--yes]` | Starts the node if it isn't running, checks agent `index` (default: the key the node made itself) is live on it, prompts for terms on a terminal (or prints `unbrowse terms accept` with `--yes`, never accepting silently), starts the background browser fetch when missing and auto-fetch is on, and registers the agent with Claude Code as `unb mcp --agent <index\|first>`, so no command line or config holds its token. First it shows what an older Unbrowse left on the machine (Claude Code user and local scope, the old plugin, Codex, Cursor, VS Code, Gemini, Zed, the old sign-in files), each as hosted, your node or not ours, with a key shown by its last 4 characters only. It backs the old entries up to `~/.unbrowse/migration/<UTC time>/` (private; it holds their keys), checks the new entry answers `initialize` and `tools/list`, adds it as `unbrowse-next`, removes each old entry by name and scope, then renames it `unbrowse`. An entry that isn't Unbrowse's is never touched. A failed check changes nothing. Without a terminal it exits non-zero naming `unbrowse connect --yes`; `--dry-run` shows the plan and exits 0 |
+| `unb connect [agent index] [--dry-run] [--yes]` | Starts the node if it isn't running, checks agent `index` (default: the key the node made itself) is live on it, and registers it with Claude Code as `unb mcp --agent <index\|first>`, so no command line or config holds its token. First it shows what an older Unbrowse left on the machine (Claude Code user and local scope, the old plugin, Codex, Cursor, VS Code, Gemini, Zed, the old sign-in files), each as hosted, your node or not ours, with a key shown by its last 4 characters only. It backs the old entries up to `~/.unbrowse/migration/<UTC time>/` (private; it holds their keys), checks the new entry answers `initialize` and `tools/list`, adds it as `unbrowse-next`, removes each old entry by name and scope, then renames it `unbrowse`. An entry that isn't Unbrowse's is never touched. A failed check changes nothing. Without a terminal it only shows the plan unless `--yes`; `--dry-run` only shows it |
 | `unb connect --client <client\|all>` | Writes the node's first agent into each client named (again, or a comma list; `all` for every one found here) as `unb mcp --agent first` with `UNBROWSE_NODE`, never a token: Claude Code through `claude mcp add` when `claude` is on the PATH, else in `~/.claude.json`; the others in their own config files, in the shape each reads. Clients: `claude-code`, `claude-desktop`, `cursor`, `codex`, `vscode`, `windsurf`, `devin`, `gemini-cli`, `antigravity`, `qwen-code`, `copilot-cli`, `factory-droid`, `kiro`, `warp`, `amp`, `opencode`, `kilo-code`, `augment`, `junie`, `cline`, `roo-code`, `lm-studio`, `hermes`, `openclaw`; only an installed one is written ([where each keeps it](guides/connect-your-agent.md#agents-the-app-connects)). Each entry is checked (`initialize`, `tools/list`) before anything is written; every file is backed up beside itself (`.before-unbrowse-<time>`, private) and recorded under `~/.unbrowse/connect/`. An `unbrowse` entry that isn't Unbrowse's is left alone. The window's Connect screen does the same (`agent_connect`) |
 | `unb connect --undo --client <…>` | Puts back what the window's Connect or `connect --client` last changed: the whole file while nothing else changed it since, else only the `unbrowse` entry |
 | `unb connect --undo [<time>] [--purge]` | Puts back what connect replaced (the newest backup, or the one named) and removes the node's entry; `--purge` then deletes the backup |

@@ -532,12 +532,6 @@ function main(args: string[]): number {
           "node fetches it then (unless `unbrowse browser fetch off`), or `unbrowse browser install` gets it now.",
       );
       return 0;
-    case "--version":
-    case "-V": {
-      const { version } = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8")) as { version: string };
-      console.log(`unbrowse ${version}`);
-      return 0;
-    }
     case "where":
       console.log(binDir() ?? "on PATH");
       return 0;

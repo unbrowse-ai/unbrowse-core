@@ -118,10 +118,6 @@ fn parse(args: &[&str]) -> Result<Asked, String> {
 /// `unbrowse-node onboard …`.
 pub fn cli(args: &[String]) -> i32 {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
-    if matches!(a.as_slice(), ["--help"] | ["-h"] | ["help"]) {
-        println!("{USAGE}");
-        return 0;
-    }
     if a == ["status"] {
         let (lines, ready) = status();
         for l in lines {
@@ -176,16 +172,14 @@ fn onboard(asked: Asked) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether this process has an interactive terminal on stdin and can reach the controlling tty.
-/// Checking stdin prevents blocking on `/dev/tty` when stdin is redirected (e.g. `< /dev/null` or an agent pipe).
+/// Whether this process has a terminal of its own to ask on (`tty`): an agent's shell has none.
 fn terminal() -> bool {
-    use std::io::IsTerminal;
-    std::io::stdin().is_terminal() && tty::say("").is_ok()
+    tty::say("").is_ok()
 }
 
 /// Says `text` on the terminal, or, with none (an agent's shell), on standard output: what is said needs no answer.
 fn say(text: &str) -> Result<(), String> {
-    if !terminal() || tty::say(text).is_err() {
+    if tty::say(text).is_err() {
         print!("{text}");
     }
     Ok(())
@@ -347,7 +341,7 @@ fn terms_step(keep_off: bool, accepted_on_the_command_line: bool) -> Result<(), 
     }
     if !terminal() {
         return Err(format!(
-            "the terms need the owner's yes and this shell has no terminal to ask on: once they have read them ({}) and agree, run `unbrowse terms accept` (or `unbrowse onboard --accept-terms`)",
+            "the terms need the owner's yes and this shell has no terminal to ask on: once they have read them ({}) and agree, run onboard again with --accept-terms",
             crate::setup::TERMS_PAGE
         ));
     }

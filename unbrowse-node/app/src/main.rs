@@ -4727,10 +4727,6 @@ fn main() {
     // Started with no words, or `--from <tag>` alone, it runs the node. Anything else is a command it doesn't have, or a
     // request for help: neither starts a node (a second one, behind the one already serving, fights it for the port).
     if let (None, Some(word)) = (&start, args.get(1)) {
-        if matches!(word.as_str(), "--version" | "-V") {
-            println!("unbrowse-node {}", env!("CARGO_PKG_VERSION"));
-            std::process::exit(0);
-        }
         let help = matches!(word.as_str(), "--help" | "-h" | "help");
         let out = format!(
             "usage: unbrowse-node [--from <tag>]  run the node (the app starts it); the tag says where the install came from\n       unbrowse-node <command> …       one of: {}\n",
