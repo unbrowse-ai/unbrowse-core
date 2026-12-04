@@ -387,11 +387,16 @@ fn windows_path_add_is_idempotent_preserves_env_vars_and_handles_long_paths() {
     // Already present with different casing, quotes, trailing slash or forward slashes: no duplicate.
     assert_eq!(windows_path_add(r#"C:\Bin;"c:\users\lewis\appdata\local\programs\unbrowse\";C:\Tools"#, target), None);
     assert_eq!(windows_path_add(r"C:/Users/Lewis/AppData/Local/Programs/Unbrowse/", target), None);
-    // Already present via %LOCALAPPDATA%: matched without expanding stored text; empty vars and non-matching text ok.
+    // Already present via %LOCALAPPDATA% in REG_EXPAND_SZ: matched without expanding stored text.
     let vars = [("LOCALAPPDATA", r"C:\Users\Lewis\AppData\Local"), ("EMPTY", "")];
     assert_eq!(
-        windows_path_add_with_env(r"%USERPROFILE%\bin;%LOCALAPPDATA%\Programs\Unbrowse", target, &vars),
+        windows_path_add_for_value(r"%USERPROFILE%\bin;%LOCALAPPDATA%\Programs\Unbrowse", target, &vars, true),
         None
+    );
+    // In REG_SZ Windows does NOT expand %LOCALAPPDATA%, so a literal placeholder must not block appending the real dir.
+    assert_eq!(
+        windows_path_add_for_value(r"%LOCALAPPDATA%\Programs\Unbrowse", target, &vars, false).as_deref(),
+        Some(r"%LOCALAPPDATA%\Programs\Unbrowse;C:\Users\Lewis\AppData\Local\Programs\Unbrowse")
     );
     assert_eq!(replace_ascii_case_insensitive("abc", "", "x"), "abc");
     assert_eq!(replace_ascii_case_insensitive("ab", "abcd", "x"), "ab");
@@ -444,9 +449,46 @@ fn windows_path_remove_deletes_only_matching_entries() {
         windows_path_remove_with_env(r"%LOCALAPPDATA%\Programs\Unbrowse;C:\Tools", target, &vars).as_deref(),
         Some(r"C:\Tools")
     );
-    // Parts::REMOVE_COMMANDS runs cleanly without touching skills or failing on Unix.
+    // Uninstall only removes a PATH entry Unbrowse itself added; pre-existing tools folders stay untouched.
+    assert!(!windows_path_is_owned(None, r"C:\Tools"));
+    assert!(!windows_path_is_owned(Some(target), r"C:\Tools"));
+    assert!(windows_path_is_owned(Some(r"c:/users/lewis/appdata/local/programs/unbrowse/"), target));
+    assert_eq!(
+        windows_path_remove_owned(r"C:\Bin;C:\Tools", r"C:\Tools", None, &vars, true),
+        None,
+        "pre-existing tools folder already on PATH must not be removed on uninstall"
+    );
+    assert_eq!(
+        windows_path_remove_owned(r"C:\Bin;C:\Tools", r"C:\Tools", Some(target), &vars, true),
+        None,
+        "unrelated recorded owner must not authorise removing another PATH entry"
+    );
+    assert_eq!(
+        windows_path_remove_owned(
+            r"C:\Bin;C:\Users\Lewis\AppData\Local\Programs\Unbrowse",
+            target,
+            Some(target),
+            &vars,
+            true
+        )
+        .as_deref(),
+        Some(r"C:\Bin")
+    );
+    // In REG_SZ, owned uninstall removes only the literal directory Unbrowse added, preserving literal %LOCALAPPDATA%.
+    assert_eq!(
+        windows_path_remove_owned(
+            r"%LOCALAPPDATA%\Programs\Unbrowse;C:\Users\Lewis\AppData\Local\Programs\Unbrowse",
+            target,
+            Some(target),
+            &vars,
+            false
+        )
+        .as_deref(),
+        Some(r"%LOCALAPPDATA%\Programs\Unbrowse")
+    );
+    // `remove_commands` runs cleanly without touching skills or failing on Unix.
     let (_s, m) = machine("win-remove-parts", &[]);
-    let removed = run(&m, &m.programs[0], Parts::REMOVE_COMMANDS, true);
+    let removed = run(&m, &m.programs[0], Parts { skill: false, commands: false, remove_commands: true }, true);
     assert!(removed.skipped.is_none(), "{removed:?}");
     assert!(removed.skill.is_empty());
 }

@@ -85,8 +85,6 @@ pub struct Parts {
 impl Parts {
     /// Both: what the app does on first run and `unb install` does with no flag.
     pub const ALL: Parts = Parts { skill: true, commands: true, remove_commands: false };
-    /// Removes Unbrowse's install folder from the signed-in user's PATH on Windows (`unb install --remove-commands`).
-    pub const REMOVE_COMMANDS: Parts = Parts { skill: false, commands: false, remove_commands: true };
 }
 
 /// What a run of the install did, or (dry) would do.
@@ -496,10 +494,31 @@ pub(crate) fn windows_path_add_with_env(current: &str, dir: &str, vars: &[(&str,
     Some(parts.join(";"))
 }
 
+/// Appends `dir` to a Windows `Path` registry value, expanding `vars` only when the registry value expands `%VAR%`
+/// placeholders (`REG_EXPAND_SZ`, `expands_env == true`). In a `REG_SZ` value Windows leaves `%LOCALAPPDATA%` literal,
+/// so a literal placeholder does not register `dir`.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_path_add_for_value(
+    current: &str,
+    dir: &str,
+    vars: &[(&str, &str)],
+    expands_env: bool,
+) -> Option<String> {
+    windows_path_add_with_env(current, dir, if expands_env { vars } else { &[] })
+}
+
 /// `windows_path_add_with_env` without extra variable expansion.
 #[cfg(test)]
 pub(crate) fn windows_path_add(current: &str, dir: &str) -> Option<String> {
     windows_path_add_with_env(current, dir, &[])
+}
+
+/// Whether `recorded_owner` (saved in `HKCU\Software\Unbrowse\PathAdded` when setup appended to user `PATH`) matches
+/// `dir`. Only an entry Unbrowse itself added is removed on uninstall, so a pre-existing tools folder stays on `PATH`.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_path_is_owned(recorded_owner: Option<&str>, dir: &str) -> bool {
+    let Some(owner) = recorded_owner else { return false };
+    windows_path_entry_eq(owner, dir, &[])
 }
 
 /// Removes every entry matching `dir` from a Windows `;`-delimited `Path` registry value, preserving all other entries.
@@ -516,6 +535,22 @@ pub(crate) fn windows_path_remove_with_env(current: &str, dir: &str, vars: &[(&s
         return None;
     }
     Some(kept.join(";"))
+}
+
+/// Removes `dir` from a Windows `Path` registry value only when `recorded_owner` confirms Unbrowse itself added `dir`,
+/// expanding `vars` only when the registry value is `REG_EXPAND_SZ` (`expands_env == true`).
+#[cfg(any(windows, test))]
+pub(crate) fn windows_path_remove_owned(
+    current: &str,
+    dir: &str,
+    recorded_owner: Option<&str>,
+    vars: &[(&str, &str)],
+    expands_env: bool,
+) -> Option<String> {
+    if !windows_path_is_owned(recorded_owner, dir) {
+        return None;
+    }
+    windows_path_remove_with_env(current, dir, if expands_env { vars } else { &[] })
 }
 
 /// `windows_path_remove_with_env` without extra variable expansion.
@@ -577,9 +612,16 @@ mod win_path {
     use std::path::{Path, PathBuf};
 
     use super::{
-        clean_windows_dir, is_windows_version_cache_dir, windows_path_add_with_env, windows_path_remove_with_env,
-        Placed, WINDOWS_PATH_KEY,
+        clean_windows_dir, is_windows_version_cache_dir, windows_path_add_for_value, windows_path_is_owned,
+        windows_path_remove_owned, Placed, WINDOWS_PATH_KEY,
     };
+
+    enum OwnerOp<'a> {
+        /// Record `dir` as owned only when `ensure` appends it to `HKCU\Environment\Path`.
+        Record(&'a str),
+        /// Require `PathAdded` to match `dir` before removing, and clear it once `dir` is removed or absent.
+        RequireAndClear(&'a str),
+    }
 
     fn env_vars() -> Vec<(String, String)> {
         ["LOCALAPPDATA", "USERPROFILE"]
@@ -604,6 +646,11 @@ mod win_path {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
         };
+
+        use super::{windows_path_is_owned, OwnerOp};
+
+        const OWNER_SUBKEY: &str = r"Software\Unbrowse";
+        const OWNER_VALUE: &str = "PathAdded";
 
         struct Key(HKEY);
         impl Drop for Key {
@@ -661,8 +708,8 @@ mod win_path {
             s.encode_utf16().chain(std::iter::once(0)).collect()
         }
 
-        fn open_env(write: bool) -> Result<Option<Key>, String> {
-            let subkey = wide("Environment");
+        fn open_subkey(subkey_name: &str, write: bool) -> Result<Option<Key>, String> {
+            let subkey = wide(subkey_name);
             let mut key: HKEY = 0;
             let status = if write {
                 unsafe {
@@ -685,23 +732,23 @@ mod win_path {
                 return Ok(None);
             }
             if status != ERROR_SUCCESS {
-                return Err(format!("HKCU\\Environment: Windows error {status}"));
+                return Err(format!("HKCU\\{subkey_name}: Windows error {status}"));
             }
             Ok(Some(Key(key)))
         }
 
-        fn read_path(key: HKEY) -> Result<(String, REG_VALUE_TYPE), String> {
-            let name = wide("Path");
+        fn read_string(key: HKEY, value_name: &str, label: &str) -> Result<Option<(String, REG_VALUE_TYPE)>, String> {
+            let name = wide(value_name);
             let mut reg_type: REG_VALUE_TYPE = REG_EXPAND_SZ;
             let mut bytes: u32 = 0;
             let status = unsafe {
                 RegQueryValueExW(key, name.as_ptr(), ptr::null(), &mut reg_type, ptr::null_mut(), &mut bytes)
             };
             if status == ERROR_FILE_NOT_FOUND {
-                return Ok((String::new(), REG_EXPAND_SZ));
+                return Ok(None);
             }
             if status != ERROR_SUCCESS && status != ERROR_MORE_DATA {
-                return Err(format!("reading HKCU\\Environment\\Path: Windows error {status}"));
+                return Err(format!("reading {label}: Windows error {status}"));
             }
             for _ in 0..4 {
                 let mut buf = vec![0u16; (bytes as usize).div_ceil(2) + 1];
@@ -721,19 +768,24 @@ mod win_path {
                     continue;
                 }
                 if status != ERROR_SUCCESS {
-                    return Err(format!("reading HKCU\\Environment\\Path: Windows error {status}"));
+                    return Err(format!("reading {label}: Windows error {status}"));
                 }
                 let units = (actual_bytes as usize) / 2;
                 let slice = &buf[..units.min(buf.len())];
                 let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                let keep_type = if reg_type == REG_SZ || reg_type == REG_EXPAND_SZ { reg_type } else { REG_EXPAND_SZ };
-                return Ok((String::from_utf16_lossy(&slice[..end]), keep_type));
+                return Ok(Some((String::from_utf16_lossy(&slice[..end]), reg_type)));
             }
-            Err("reading HKCU\\Environment\\Path: value kept growing".into())
+            Err(format!("reading {label}: value kept growing"))
         }
 
-        fn write_path(key: HKEY, value: &str, reg_type: REG_VALUE_TYPE) -> Result<(), String> {
-            let name = wide("Path");
+        fn write_string(
+            key: HKEY,
+            value_name: &str,
+            value: &str,
+            reg_type: REG_VALUE_TYPE,
+            label: &str,
+        ) -> Result<(), String> {
+            let name = wide(value_name);
             let status = if value.is_empty() {
                 let s = unsafe { RegDeleteValueW(key, name.as_ptr()) };
                 if s == ERROR_FILE_NOT_FOUND { ERROR_SUCCESS } else { s }
@@ -751,9 +803,46 @@ mod win_path {
                 }
             };
             if status != ERROR_SUCCESS {
-                return Err(format!("writing HKCU\\Environment\\Path: Windows error {status}"));
+                return Err(format!("writing {label}: Windows error {status}"));
             }
             Ok(())
+        }
+
+        fn read_path(key: HKEY) -> Result<(String, REG_VALUE_TYPE), String> {
+            match read_string(key, "Path", r"HKCU\Environment\Path")? {
+                None => Ok((String::new(), REG_EXPAND_SZ)),
+                Some((value, reg_type)) => {
+                    let keep_type = if reg_type == REG_SZ || reg_type == REG_EXPAND_SZ { reg_type } else { REG_EXPAND_SZ };
+                    Ok((value, keep_type))
+                }
+            }
+        }
+
+        fn read_owner() -> Result<Option<String>, String> {
+            let Some(key) = open_subkey(OWNER_SUBKEY, false)? else {
+                return Ok(None);
+            };
+            Ok(read_string(key.0, OWNER_VALUE, r"HKCU\Software\Unbrowse\PathAdded")?.map(|(v, _)| v))
+        }
+
+        fn write_owner(dir: &str) -> Result<(), String> {
+            let key = open_subkey(OWNER_SUBKEY, true)?
+                .ok_or_else(|| r"HKCU\Software\Unbrowse could not be opened for writing".to_string())?;
+            write_string(key.0, OWNER_VALUE, dir, REG_SZ, r"HKCU\Software\Unbrowse\PathAdded")
+        }
+
+        fn clear_owner() -> Result<(), String> {
+            let subkey = wide(OWNER_SUBKEY);
+            let mut key: HKEY = 0;
+            let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key) };
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            if status != ERROR_SUCCESS {
+                return Err(format!("HKCU\\{OWNER_SUBKEY}: Windows error {status}"));
+            }
+            let key = Key(key);
+            write_string(key.0, OWNER_VALUE, "", REG_SZ, r"HKCU\Software\Unbrowse\PathAdded")
         }
 
         fn broadcast_environment_change() {
@@ -772,23 +861,43 @@ mod win_path {
             }
         }
 
-        pub(super) fn update(dry: bool, transform: impl FnOnce(&str) -> Option<String>) -> Result<bool, String> {
+        pub(super) fn update(
+            dry: bool,
+            owner_op: OwnerOp<'_>,
+            transform: impl FnOnce(&str, Option<&str>, bool) -> Option<String>,
+        ) -> Result<bool, String> {
             if dry {
-                let current = match open_env(false)? {
-                    Some(key) => read_path(key.0)?.0,
-                    None => String::new(),
+                let recorded = read_owner()?;
+                let (current, reg_type) = match open_subkey("Environment", false)? {
+                    Some(key) => read_path(key.0)?,
+                    None => (String::new(), REG_EXPAND_SZ),
                 };
-                return Ok(transform(&current).is_some());
+                return Ok(transform(&current, recorded.as_deref(), reg_type == REG_EXPAND_SZ).is_some());
             }
             let _lock = PathLock::acquire()?;
-            let key = open_env(true)?.ok_or_else(|| "HKCU\\Environment could not be opened for writing".to_string())?;
+            let recorded = read_owner()?;
+            let key = open_subkey("Environment", true)?
+                .ok_or_else(|| "HKCU\\Environment could not be opened for writing".to_string())?;
             let (current, reg_type) = read_path(key.0)?;
-            let Some(updated) = transform(&current) else {
-                return Ok(false);
-            };
-            write_path(key.0, &updated, reg_type)?;
-            broadcast_environment_change();
-            Ok(true)
+            match transform(&current, recorded.as_deref(), reg_type == REG_EXPAND_SZ) {
+                Some(updated) => {
+                    write_string(key.0, "Path", &updated, reg_type, r"HKCU\Environment\Path")?;
+                    broadcast_environment_change();
+                    match owner_op {
+                        OwnerOp::Record(dir) => write_owner(dir)?,
+                        OwnerOp::RequireAndClear(_) => clear_owner()?,
+                    }
+                    Ok(true)
+                }
+                None => {
+                    if let OwnerOp::RequireAndClear(dir) = owner_op {
+                        if windows_path_is_owned(recorded.as_deref(), dir) {
+                            clear_owner()?;
+                        }
+                    }
+                    Ok(false)
+                }
+            }
         }
     }
 
@@ -796,17 +905,44 @@ mod win_path {
     mod reg {
         use std::sync::Mutex;
 
-        static TEST_PATH: Mutex<String> = Mutex::new(String::new());
+        use super::{windows_path_is_owned, OwnerOp};
 
-        pub(super) fn update(dry: bool, transform: impl FnOnce(&str) -> Option<String>) -> Result<bool, String> {
-            let mut guard = TEST_PATH.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(updated) = transform(&guard) else {
-                return Ok(false);
-            };
-            if !dry {
-                *guard = updated;
+        struct TestState {
+            path: String,
+            expands_env: bool,
+            owner: Option<String>,
+        }
+
+        static TEST_STATE: Mutex<TestState> = Mutex::new(TestState { path: String::new(), expands_env: true, owner: None });
+
+        pub(super) fn update(
+            dry: bool,
+            owner_op: OwnerOp<'_>,
+            transform: impl FnOnce(&str, Option<&str>, bool) -> Option<String>,
+        ) -> Result<bool, String> {
+            let mut state = TEST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            match transform(&state.path, state.owner.as_deref(), state.expands_env) {
+                Some(updated) => {
+                    if !dry {
+                        state.path = updated;
+                        match owner_op {
+                            OwnerOp::Record(dir) => state.owner = Some(dir.to_string()),
+                            OwnerOp::RequireAndClear(_) => state.owner = None,
+                        }
+                    }
+                    Ok(true)
+                }
+                None => {
+                    if !dry {
+                        if let OwnerOp::RequireAndClear(dir) = owner_op {
+                            if windows_path_is_owned(state.owner.as_deref(), dir) {
+                                state.owner = None;
+                            }
+                        }
+                    }
+                    Ok(false)
+                }
             }
-            Ok(true)
         }
     }
 
@@ -826,7 +962,9 @@ mod win_path {
         }
         let owned = env_vars();
         let vars: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let changed = reg::update(dry, |current| windows_path_add_with_env(current, &dir, &vars))?;
+        let changed = reg::update(dry, OwnerOp::Record(&dir), |current, _owner, expands_env| {
+            windows_path_add_for_value(current, &dir, &vars, expands_env)
+        })?;
         Ok(Placed { what: "PATH".into(), at: PathBuf::from(WINDOWS_PATH_KEY), kept: None, changed, note: None })
     }
 
@@ -837,7 +975,9 @@ mod win_path {
         }
         let owned = env_vars();
         let vars: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let changed = reg::update(dry, |current| windows_path_remove_with_env(current, &dir, &vars))?;
+        let changed = reg::update(dry, OwnerOp::RequireAndClear(&dir), |current, owner, expands_env| {
+            windows_path_remove_owned(current, &dir, owner, &vars, expands_env)
+        })?;
         Ok(Placed { what: "PATH".into(), at: PathBuf::from(WINDOWS_PATH_KEY), kept: None, changed, note: None })
     }
 }
