@@ -22,7 +22,7 @@ there's no Chromium, the first time a goal needs a browser ([the-browser.md](../
 
 | Way | What you get | The agent skill | The `unbrowse` command |
 |---|---|---|---|
-| `npm install -g unbrowse` | the node, `unb` and the window for this machine, as the optional dependency `@unbrowse/<platform>-<arch>`, plus the client and the skill; no browser | put in `~/.claude/skills/unbrowse` when `~/.claude` exists (`cli.ts` `postinstall`) | yes |
+| `npm install -g unbrowse` | the node, `unb` and the window for this machine, as the optional dependency `@unbrowse/<platform>-<arch>`, plus the client and the skill; no browser | put lazily in `~/.claude/skills/unbrowse` on the first `unbrowse` run when `~/.claude` exists (`cli.ts` `ensureSkillInstalled`; no `postinstall` script) | yes |
 | The release's wheel, `unbrowse-<v>-py3-none-<machine>.whl` | the same, for Python | not placed: run `unbrowse skill` | yes |
 | `unbrowse-<v>-py3-none-any.whl` | the Python client alone, for any other machine | not placed | yes, but it finds no programs |
 | The Mac disk image or `Unbrowse-<v>-macos-<arch>.zip` | `Unbrowse.app`: the window, with the node and `unb` in `Contents/MacOS`; the browser comes when a goal needs it | put in the skills folder of every agent found on this machine, from the copy the app carries: on the first start after the terms are accepted, and again when a newer version carries a different skill | yes: `unb`, `unbrowse-node` and `unbrowse` in `~/.local/bin`, from the same start |

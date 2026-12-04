@@ -1152,7 +1152,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         spec.loader.exec_module(place_jobs)
         for kind, fb in place_jobs.FALLBACK.items():
             self.assertTrue(fb == "boat" or fb.startswith("boat-"), f"FALLBACK[{kind}]={fb} uses raw GitHub runner")
-        cross_os_only = {"release.yml", "installers-device-test.yml"}
+        cross_os_only = {"release.yml", "installers-device-test.yml", "npm-install-gate.yml"}
         oidc_only = {"release.yml", "updates.yml"}
         raw_gh = re.compile(r"^(ubuntu-|macos-|windows-)")
         offenders = []
@@ -1233,6 +1233,26 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertFalse(any(t.startswith("pull_request") for t in _triggers(doc)), name)
             self.assertEqual(doc["jobs"]["dashboard"]["uses"], "./.github/workflows/dashboard-post.yml", name)
             self.assertEqual(doc["jobs"]["dashboard"]["permissions"], {"actions": "read", "contents": "read"}, name)
+
+    def test_npm_install_gate_runs_on_pr_into_staging_across_linux_macos_and_windows(self):
+        # 4 Dec 2026 fresh-install benchmark (UNB-374): npm install -g unbrowse must be gated on PRs into staging
+        # across Linux (Boat), macOS (GitHub-hosted), and Windows (GitHub-hosted) with no secrets or local pool.
+        gate_path = ROOT / ".github/workflows/npm-install-gate.yml"
+        self.assertTrue(gate_path.is_file(), "missing .github/workflows/npm-install-gate.yml")
+        text = gate_path.read_text()
+        doc = yaml.safe_load(text)
+        triggers = _triggers(doc)
+        self.assertIn("pull_request", triggers)
+        pr_branches = (triggers["pull_request"] or {}).get("branches") or []
+        self.assertIn("staging", pr_branches)
+        self.assertNotIn("secrets.", text, "npm install gate holds no secrets")
+        self.assertEqual(doc.get("permissions"), {})
+        runners = [str(r) for job in (doc.get("jobs") or {}).values() for r in _runners(job)]
+        self.assertTrue(any(r.startswith("boat") for r in runners), f"expected Linux on Boat: {runners}")
+        self.assertTrue(any(r.startswith("macos-") for r in runners), f"expected macOS GitHub runner: {runners}")
+        self.assertTrue(any(r.startswith("windows-") for r in runners), f"expected Windows GitHub runner: {runners}")
+        for r in runners:
+            self.assertFalse(_on_the_pool(r), f"npm install gate must not run on local pool: {r}")
 
 
 if __name__ == "__main__":
