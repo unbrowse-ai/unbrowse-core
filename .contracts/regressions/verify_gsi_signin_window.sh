@@ -14,6 +14,6 @@ if ! out=$(RUST_MIN_STACK=16777216 CARGO_INCREMENTAL=0 cargo test --locked --bin
   exit 1
 fi
 echo "$out" | grep -E "^test |test result"
-ran=$(echo "$out" | grep -c -E "^test .* \.\.\. ok$" || true)
+ran=$(echo "$out" | awk '/^test .* \.\.\. ok$/ { n++ } END { print n + 0 }')
 [ "$ran" -ge 4 ] || { echo "only $ran of the 4 tests ran"; exit 1; }
 echo "gsi-signin-window: $ran tests ok"
