@@ -56,6 +56,14 @@ class UnbDoBrowserFlagTests(unittest.TestCase):
             "docs/CLI.md must document --browser on unb do",
         )
 
+    def test_npm_install_gate_uses_async_spawn_for_in_process_fixture_server(self) -> None:
+        gate = (ROOT / ".github" / "scripts" / "npm-install-gate.mjs").read_text(encoding="utf-8")
+        self.assertIn(
+            'await runCmdAsync(unbrowseLive, ["do",',
+            gate,
+            "npm-install-gate.mjs must not block its own event loop with spawnSync while fixtureServer serves unbrowse do",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
