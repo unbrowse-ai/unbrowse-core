@@ -3271,7 +3271,7 @@ pub fn cookies_answer(site: &str) -> String {
     if !running(site) {
         return String::new();
     }
-    let Ok(out) = run(site, None, unbrowse_learn::mint::EVERY_COOKIE) else { return String::new() };
+    let Ok(out) = run(site, None, &["--json", "cookies", "get"]) else { return String::new() };
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
