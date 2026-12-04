@@ -1681,7 +1681,7 @@ pub(super) fn holds_goal(data: &Value, goal: &str) -> bool {
     let page = data.get("text").is_some() && data.get("title").is_some();
     let holds = |h: read::Holding| h.has_shapes() && h.has_record_fields(goal, &fields);
     if page {
-        let rendered = read::page_holding(data, &fields, &[]);
+        let rendered = read::page_holding_for(data, &fields, &[], read::wants_one(goal));
         return (rendered.has_shapes() && read::has_rendered_links(data)) || holds(rendered) || state.is_some_and(|s| holds(read::holding_for_goal(s, &fields, &[], goal)));
     }
     holds(read::holding_for_goal(data, &fields, &[], goal))

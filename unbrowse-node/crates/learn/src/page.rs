@@ -85,7 +85,7 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     // The page's chrome is not its answer: a search's results sit below a header's menu and a footer's links, and a
     // menu of a hundred labels would spend the text budget before the results are reached (Food Network's search
     // answered with its own navigation). Scripts and styles were already out; nav, header, footer and aside go too.
-    let skipped = chrome(&doc, CHROME);
+    let skipped = with_bylines(&doc, chrome(&doc, CHROME));
     let text_under = |root: scraper::ElementRef<'_>| {
         let mut text = String::new();
         for node in root.descendants() {
@@ -156,6 +156,56 @@ const CONTROLS: &str = "label, option, select, button, textarea, input";
 
 /// The elements a page sets its text in blocks of: one block is one thing it says (a line of a result, a heading).
 const BLOCKS: [&str; 26] = ["p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th", "dd", "dt", "div", "section", "article", "tr", "ul", "ol", "table", "main", "figure", "figcaption", "blockquote", "pre", "dl", "form"];
+
+/// The sections a page's site names in its own links, menus and footers included: the first piece of the path of each
+/// link to the page's own site (`/flights`, `/hotels`, `/attractions/index.html`), when it is one word of letters, four
+/// or more, lowercased and without a plural `s`. A site that sells several things links to each of them; a word of one
+/// of them in a call's own address says which of them the call is about.
+pub fn sections(body: &str, base: &url::Url) -> std::collections::BTreeSet<String> {
+    let doc = Html::parse_document(body);
+    let sel = Selector::parse("a[href]").expect("static selector");
+    let host = base.host_str().unwrap_or_default();
+    doc.select(&sel)
+        .filter_map(|a| base.join(a.value().attr("href")?).ok())
+        .filter(|u| u.host_str().is_some_and(|h| crate::identity::same_site(h, host)))
+        .filter_map(|u| {
+            let first = u.path_segments()?.find(|p| !p.is_empty())?.to_lowercase();
+            let word = first.strip_suffix(".html").or_else(|| first.strip_suffix(".htm")).unwrap_or(&first).to_string();
+            (word.chars().count() >= 4 && word.chars().all(|c| c.is_ascii_alphabetic())).then(|| singular(&word))
+        })
+        .collect()
+}
+
+/// A word without its plural `s` (`hotels`, `attractions`), as [`sections`] and its readers compare words.
+pub fn singular(word: &str) -> String {
+    match word.strip_suffix('s') {
+        Some(stem) if !word.ends_with("ss") && stem.chars().count() >= 3 => stem.to_string(),
+        _ => word.to_string(),
+    }
+}
+
+/// `skipped` less an article's own aside that holds its byline: an `<address>` there names the article's author (the
+/// HTML standard's contact for its nearest article), and its dateline sits beside it. That aside is the article's, not
+/// the frame every page of the site repeats; what is chrome inside it (a share bar's nav, a script) stays out. A news
+/// article set its author and date there, and the page read as holding no date (4 Dec 2026 fresh-install benchmark,
+/// T24).
+fn with_bylines(doc: &Html, mut skipped: std::collections::HashSet<ego_tree::NodeId>) -> std::collections::HashSet<ego_tree::NodeId> {
+    let asides = Selector::parse("article aside").expect("static selector");
+    let byline = Selector::parse("address").expect("static selector");
+    let inner = Selector::parse(CHROME).expect("static selector");
+    for aside in doc.select(&asides) {
+        let framed = aside.parent().is_some_and(|p| skipped.contains(&p.id()));
+        if framed || aside.select(&byline).next().is_none() {
+            continue;
+        }
+        let nested: std::collections::HashSet<ego_tree::NodeId> =
+            aside.select(&inner).filter(|e| e.id() != aside.id()).flat_map(|e| e.descendants().map(|n| n.id())).collect();
+        for n in aside.descendants().filter(|n| !nested.contains(&n.id())) {
+            skipped.remove(&n.id());
+        }
+    }
+    skipped
+}
 
 /// Every node under an element `selector` names.
 fn chrome(doc: &Html, selector: &str) -> std::collections::HashSet<ego_tree::NodeId> {
