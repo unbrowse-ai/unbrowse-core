@@ -449,6 +449,10 @@ class Gh:
             raise RuntimeError(f"gh api {path}: {out.stderr.strip()[:300]}")
         return _decode_pages(out.stdout)
 
+    def post(self, path, payload):
+        return subprocess.run(["gh", "api", "-X", "POST", path, "--input", "-"], input=json.dumps(payload),
+                              capture_output=True, text=True, env=self.env)
+
 
 def _decode_pages(text):
     dec = json.JSONDecoder()
@@ -464,10 +468,6 @@ def _decode_pages(text):
         else:
             items.append(page)
     return items
-
-    def post(self, path, payload):
-        return subprocess.run(["gh", "api", "-X", "POST", path, "--input", "-"], input=json.dumps(payload),
-                              capture_output=True, text=True, env=self.env)
 
 
 def _human(user):
