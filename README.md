@@ -172,7 +172,7 @@ Source builds run in **test mode** on a local Anvil devnet by default and store 
 
 ## Usage telemetry
 
-Release builds on the network send anonymous usage counts so we can measure adoption and fix what breaks (a node kept off the network sends nothing; source builds send nothing unless `UNBROWSE_TELEMETRY=1`). Turn it off anytime:
+Release builds send anonymous usage counts so we can measure adoption and fix what breaks, whether the peer network is on or off (source builds send nothing unless `UNBROWSE_TELEMETRY=1`). Keeping the peer network off keeps your routes local — it does not turn off telemetry or bug reports. Turn telemetry off anytime:
 
 ```bash
 unbrowse-node telemetry off      # saved in ~/.unbrowse/telemetry.json (`unbrowse-node telemetry` shows status)

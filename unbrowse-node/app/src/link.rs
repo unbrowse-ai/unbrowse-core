@@ -695,21 +695,21 @@ pub fn unlink(node: St) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-/// Whether a linked node may tell the site anything: with its telemetry on, and on the network now. An event names the
-/// owner's wallet, and off the network nothing leaves the machine, whatever the node did before (R1.35).
-fn may_tell(telemetry: bool, on_network: Option<u64>) -> bool {
-    telemetry && on_network.is_some()
+/// Whether a linked node may tell the site anything: whenever its telemetry is on, regardless of peer-network
+/// membership.
+fn may_tell(telemetry: bool) -> bool {
+    telemetry
 }
 
 /// Tells the site an event of a linked owner's node (`node_started`, `owner_linked`, `owner_unlinked`), signed by the
 /// node's key and carrying the owner's link, so the site counts only what a node really sent and reads whose it is.
 /// Only for a node whose owner linked it, since the owner told the site who they are by signing in, and only while
-/// the node is on the network with its telemetry on (`may_tell`). Each event also carries this install's telemetry id
+/// its telemetry is on (`may_tell`). Each event also carries this install's telemetry id
 /// (`telemetry::install_id`) and the visitor id the sign-in handed back (`Link::vid`), so the site can join the visit,
 /// the wallet, the node and the install's usage counts (UNB-179); the telemetry events themselves carry no wallet.
 /// Never a site, route or input. Sent in the background: nothing waits on it and nothing fails because of it.
 pub fn tell(node: St, ev: &str) {
-    if !may_tell(crate::telemetry::on(), on_network(node)) {
+    if !may_tell(crate::telemetry::on()) {
         return;
     }
     let body = match signed(node, ev, &crate::telemetry::install_id()) {
@@ -1147,11 +1147,15 @@ mod tests {
         assert_eq!(on_now(since, crate::network_on()), None, "and it counts as off");
     }
 
+    // Lewis, 4 Dec 2026: bug report from an off-network node went nowhere (UNB-366).
     #[test]
-    fn a_node_off_the_network_tells_the_site_nothing() {
-        assert!(may_tell(true, Some(1)));
-        assert!(!may_tell(false, Some(1)), "telemetry off");
-        assert!(!may_tell(true, None), "off the network, even linked");
+    fn a_linked_node_off_the_network_still_tells_the_site_when_telemetry_is_on() {
+        let home = store::scratch_home("tell-off-network");
+        store::save_settings(&crate::terms::acknowledged(store::Settings::default(), true)).unwrap();
+        assert!(!crate::network_on(), "node is off the peer network");
+        assert!(may_tell(true), "telemetry on tells the site even off the peer network");
+        assert!(!may_tell(false), "telemetry off tells the site nothing");
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

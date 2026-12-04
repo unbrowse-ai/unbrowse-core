@@ -2474,8 +2474,9 @@ fn agent_cap_cli(args: &[String]) -> i32 {
 }
 
 /// Whether the node joins the peer network: the current terms acknowledged, and the owner not keeping it off. What
-/// joins, announces, lists, grants or reports goes by it; the chain pass (`claim_loop`) never does, by the owner's
-/// rule (`chain_pass_runs`): off the network the node still claims, stakes and tops up.
+/// joins, announces, lists or grants goes by it; telemetry and bug reports follow their own switches, and the chain
+/// pass (`claim_loop`) runs either way by the owner's rule (`chain_pass_runs`): off the network the node still claims,
+/// stakes and tops up.
 pub fn network_on() -> bool {
     terms::standing(&store::load_settings()) == terms::Standing::Joins
 }
