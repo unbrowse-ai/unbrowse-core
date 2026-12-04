@@ -965,6 +965,7 @@ pub const Settings = struct {
     bounty_auto: bool = false,
     keep_card_codes: bool = false,
     accept_bearer: bool = false,
+    listing_budget_usdc_per_day: ?f64 = null,
 };
 
 pub const Setup = struct {
@@ -1002,6 +1003,8 @@ pub const ShareStatus = struct {
     mode: ShareMode = "",
     per_day: ?f64 = null,
     listed_today: f64 = 0,
+    listing_budget_usdc_per_day: ?f64 = null,
+    listing_spent_today_usdc: f64 = 0,
     blocked: ?ShareBlocked = null,
     routes: []const ShareRoute = &.{},
 };

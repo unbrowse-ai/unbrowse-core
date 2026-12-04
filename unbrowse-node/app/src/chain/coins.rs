@@ -1002,6 +1002,112 @@ async fn swap_usdc_for_unb(
     Ok(true)
 }
 
+/// Reads the live inputs that size an automatic route-coin stake (`coin.dev-buy` or `coin.use-to-own`):
+/// wallet UNB, wallet USDC (excluding `paid_out_here`), gas reserve, pool quote for 1 USDC, and dust floor.
+pub(crate) async fn auto_stake_inputs(chain: &Chain, keys: &(dyn KeyStore + Sync), bps: u32) -> Result<AutoStakeInputs, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let me = owner_signer(keys)?.address();
+    let held_unb = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let paid_out = super::wallet::paid_out_here()?;
+    let wallet_usdc = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?.saturating_sub(paid_out);
+    let gas_reserve_usdc = d.usdc_units(super::wallet::gas_keep(chain, &p, &d).await?);
+    let one_usdc = d.usdc_units(1.0);
+    let unb_per_usdc = if d.pool != Address::ZERO { UnbPool::new(d.pool, &p).steadyQuoteUnbOut(one_usdc).call().await.unwrap_or(U256::ZERO) } else { U256::ZERO };
+    Ok(AutoStakeInputs {
+        held_unb,
+        wallet_usdc,
+        gas_reserve_usdc,
+        unb_per_usdc,
+        one_usdc,
+        min_swap_usdc: d.usdc_units(MIN_AUTO_SWAP_USDC),
+        bps,
+    })
+}
+
+/// Prepared `coin.dev-buy` launch bounded by any opt-in daily listing budget (`decide.listing-budget-opt-in`).
+struct PreparedDevBuy {
+    units: U256,
+    principal_micros: u64,
+    swapped_micros: u64,
+    swap_gas_wei: U256,
+    launch_gas_cap_wei: U256,
+    hold: crate::listing_budget::ListingHold,
+}
+
+/// Plans, reserves against `listing-spend.json`, and swaps missing USDC -> UNB for a listing's `coin.dev-buy`,
+/// respecting `Settings::listing_budget_usdc_per_day` (`None` = unlimited by default). Returns `Ok(None)` cleanly
+/// when the wallet has `$0` / below dust floor or today's opt-in daily listing budget is spent.
+async fn prepare_dev_buy_unb(
+    chain: &Chain,
+    keys: &(dyn KeyStore + Sync),
+    bps: u32,
+    budget: Option<f64>,
+    tag: &str,
+    swap: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<Option<PreparedDevBuy>, String> {
+    let d = chain.deployed()?;
+    let spent = crate::listing_budget::spent_today()?;
+    let inputs = auto_stake_inputs(chain, keys, bps).await?;
+    let gas_headroom = crate::listing_budget::estimate_dev_buy_gas_micros().await;
+    let (plan, est_charge_micros) = crate::listing_budget::plan_dev_buy(inputs, budget, spent.spent_micros, gas_headroom);
+    if plan.spend_unb.is_zero() {
+        return Ok(None);
+    }
+    let hold = crate::listing_budget::ListingHold::reserve(est_charge_micros, budget)?;
+    let total_gas_cap = if live().is_some() && budget.is_some() {
+        crate::listing_budget::micros_to_gas_wei(gas_headroom)
+    } else {
+        U256::MAX
+    };
+    let mut swapped_micros = 0u64;
+    let mut swap_gas_wei = U256::ZERO;
+    if !plan.swap_usdc.is_zero() {
+        let swap_usdc_f = d.usdc_f(plan.swap_usdc);
+        let (swapped, gas_used) = crate::rpc::within_budget(total_gas_cap, swap_usdc_for_unb(chain, keys, plan.swap_usdc, tag, None, swap)).await;
+        swap_gas_wei = gas_used;
+        match swapped {
+            Ok(true) => swapped_micros = crate::listing_budget::cost_to_micros(swap_usdc_f),
+            Ok(false) => {}
+            Err(e) => {
+                if crate::rpc::unsettled(&e) {
+                    hold.keep_reserved();
+                } else {
+                    let gas_m = if live().is_some() { crate::listing_budget::gas_wei_to_micros(swap_gas_wei) } else { 0 };
+                    hold.commit_actual(gas_m);
+                }
+                return Err(e);
+            }
+        }
+    }
+    let p = ProviderBuilder::new().connect_http(url());
+    let me = match owner_signer(keys) {
+        Ok(s) => s.address(),
+        Err(e) => {
+            let gas_m = if live().is_some() { crate::listing_budget::gas_wei_to_micros(swap_gas_wei) } else { 0 };
+            hold.commit_actual(swapped_micros.saturating_add(gas_m));
+            return Err(e);
+        }
+    };
+    let held_now = match UNB::new(d.unb, &p).balanceOf(me).call().await {
+        Ok(b) => b,
+        Err(e) => {
+            let gas_m = if live().is_some() { crate::listing_budget::gas_wei_to_micros(swap_gas_wei) } else { 0 };
+            hold.commit_actual(swapped_micros.saturating_add(gas_m));
+            return Err(e.to_string());
+        }
+    };
+    let units = plan.spend_unb.min(held_now);
+    if units.is_zero() {
+        let gas_m = if live().is_some() { crate::listing_budget::gas_wei_to_micros(swap_gas_wei) } else { 0 };
+        hold.commit_actual(swapped_micros.saturating_add(gas_m));
+        return Ok(None);
+    }
+    let principal_micros = crate::listing_budget::unb_to_usdc_micros_ceil(units, inputs.unb_per_usdc).unwrap_or(0).max(swapped_micros);
+    let launch_gas_cap_wei = if total_gas_cap == U256::MAX { U256::MAX } else { total_gas_cap.saturating_sub(swap_gas_wei) };
+    Ok(Some(PreparedDevBuy { units, principal_micros, swapped_micros, swap_gas_wei, launch_gas_cap_wei, hold }))
+}
+
 /// Reads wallet UNB + USDC above the gas reserve (excluding funds the owner already withdrew to this address,
 /// `paid_out_here`), plans the stake via `plan_auto_stake` (or `cap_auto_stake` when `agent_cap` bounds an
 /// agent-triggered feedback stake, reserving the estimated USDC under `claims::reserve_feedback_cap` BEFORE swapping),
@@ -1020,21 +1126,9 @@ async fn prepare_auto_stake_unb(
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let me = owner_signer(keys)?.address();
-    let held_unb = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
-    let paid_out = super::wallet::paid_out_here()?;
-    let wallet_usdc = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?.saturating_sub(paid_out);
-    let gas_reserve_usdc = d.usdc_units(super::wallet::gas_keep(chain, &p, &d).await?);
-    let one_usdc = d.usdc_units(1.0);
-    let unb_per_usdc = if d.pool != Address::ZERO { UnbPool::new(d.pool, &p).steadyQuoteUnbOut(one_usdc).call().await.unwrap_or(U256::ZERO) } else { U256::ZERO };
-    let inputs = AutoStakeInputs {
-        held_unb,
-        wallet_usdc,
-        gas_reserve_usdc,
-        unb_per_usdc,
-        one_usdc,
-        min_swap_usdc: d.usdc_units(MIN_AUTO_SWAP_USDC),
-        bps,
-    };
+    let inputs = auto_stake_inputs(chain, keys, bps).await?;
+    let one_usdc = inputs.one_usdc;
+    let unb_per_usdc = inputs.unb_per_usdc;
     let (plan, mut cap_hold) = match agent_cap {
         Some((idx, epoch, on_chain_spent, cap)) => {
             let remaining = super::claims::remaining_cap_for_agent(idx, epoch, on_chain_spent, cap)?;
@@ -1182,10 +1276,12 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
     sent.extend(stake_first_buys(chain, keys).await);
     sent.extend(stake_feedback_buys(chain, keys).await);
 
-    let bps = store::load_settings().coin_dev_buy_bps;
+    let settings = store::load_settings();
+    let bps = settings.coin_dev_buy_bps;
     if bps == 0 {
         return Ok(sent);
     }
+    let listing_budget = settings.listing_budget();
     let delay = fetch_delay(chain, keys).await?.max(1);
     let settlement = LeanSettlement::new(d.settlement, &p);
     for (entry, contributor, _) in super::discovery::credited(&p, &d, d.block, None).await? {
@@ -1206,10 +1302,13 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
         if on_chain.contributor != me || !on_chain.live {
             continue;
         }
-        let (units, _, _, _) = prepare_auto_stake_unb(chain, keys, bps, None, None, &format!("dev-buy-{entry:#x}"), &_swap).await?;
-        if units.is_zero() {
-            continue;
-        }
+        let prepared = match prepare_dev_buy_unb(chain, keys, bps, listing_budget, &format!("dev-buy-{entry:#x}"), &_swap).await {
+            Ok(Some(p)) => p,
+            Ok(None) => continue,
+            Err(e) if crate::listing_budget::stopped_for_budget(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        let PreparedDevBuy { units, principal_micros, swapped_micros, swap_gas_wei, launch_gas_cap_wei, hold } = prepared;
         let coin = coin_address(c.route_coins, c.route_coin_implementation, entry);
         let label = route_labels(&d).remove(&entry);
         let mut record = FirstBuy {
@@ -1228,20 +1327,30 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
         };
         let mut kept = first_buys();
         kept.push(record.clone());
-        keep_first_buys(&kept)?;
+        if let Err(e) = keep_first_buys(&kept) {
+            let gas_m = if live().is_some() { crate::listing_budget::gas_wei_to_micros(swap_gas_wei) } else { 0 };
+            hold.commit_actual(swapped_micros.saturating_add(gas_m));
+            return Err(e);
+        }
         let described = label.as_ref().map(|l| format!("{} ({}, entry {entry:#x})", l.what, l.site)).unwrap_or_else(|| format!("entry {entry:#x}"));
         let told = format!(
             "Your listing's first buy: {}% of your spendable wallet balance ({} UNB) launched {described}'s coin, and the coins it bought are staked for you with a {delay} s exit delay (`unbrowse-node coin dev-buy` sets the share; 0 turns it off)",
             f64::from(bps) / 100.0,
             unb_f(units)
         );
-        let result = launch_units(chain, keys, entry, units, Some(told)).await;
+        let (result, launch_gas_wei) = crate::rpc::within_budget(launch_gas_cap_wei, launch_units(chain, keys, entry, units, Some(told))).await;
+        let total_gas_micros = if live().is_some() {
+            crate::listing_budget::gas_wei_to_micros(swap_gas_wei.saturating_add(launch_gas_wei))
+        } else {
+            0
+        };
         drop(_swap);
         drop(_book);
         let mut kept = first_buys();
         let at = kept.iter().position(|b| b.entry == record.entry && b.launch_tx.is_none());
         match result {
             Ok((done, coins)) => {
+                hold.commit_actual(principal_micros.saturating_add(total_gas_micros));
                 (record.coins, record.units, record.launch_tx) = (unb_f(coins), coins.to_string(), Some(done.tx.clone()));
                 if let Some(i) = at {
                     kept[i] = record;
@@ -1250,8 +1359,12 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
                 sent.push(done.tx);
             }
             // Kept: it may still land, and a later pass takes it up.
-            Err(e) if crate::rpc::unsettled(&e) => eprintln!("coins: the first buy of entry {entry:#x} may still land: {e}"),
+            Err(e) if crate::rpc::unsettled(&e) => {
+                hold.keep_reserved();
+                eprintln!("coins: the first buy of entry {entry:#x} may still land: {e}");
+            }
             Err(e) => {
+                hold.commit_actual(swapped_micros.saturating_add(total_gas_micros));
                 if let Some(i) = at {
                     kept.remove(i);
                     keep_first_buys(&kept)?;

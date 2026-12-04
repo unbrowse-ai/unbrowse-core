@@ -308,7 +308,15 @@ pub fn types() -> Map<String, Value> {
         ),
         (
             "ShareStatus",
-            all(json!({ "mode": r("ShareMode"), "per_day": int_null(), "listed_today": int(), "blocked": or_null(r("ShareBlocked")), "routes": list(r("ShareRoute")) })),
+            all(json!({
+                "mode": r("ShareMode"),
+                "per_day": int_null(),
+                "listed_today": int(),
+                "listing_budget_usdc_per_day": num_null(),
+                "listing_spent_today_usdc": num(),
+                "blocked": or_null(r("ShareBlocked")),
+                "routes": list(r("ShareRoute"))
+            })),
         ),
         ("NodeInfo", all(json!({ "name": s(), "version": s(), "api_port": int(), "dev": yes(), "terms_version": s() }))),
         ("TermsText", all(json!({ "version": s(), "terms": s(), "privacy": s() }))),
@@ -526,7 +534,7 @@ pub fn types() -> Map<String, Value> {
 /// read past.
 pub fn settings(taking: bool) -> Value {
     let (s, int, num, yes) = (json!({ "type": "string" }), json!({ "type": "integer" }), json!({ "type": "number" }), json!({ "type": "boolean" }));
-    let props = json!({
+    let mut props = json!({
         "map_while_browsing": yes, "hold_routes": yes, "signed_in_calls": yes, "paused": yes, "api_port": int, "storage_gb": num,
         "excluded": list(s.clone()),
         "proxies": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -541,6 +549,7 @@ pub fn settings(taking: bool) -> Value {
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "chain_chosen": yes, "max_fetch_usdc": num, "deposit_floor_usdc": num, "coin_dev_buy_bps": { "type": "integer" }, "coin_feedback_stake_bps": { "type": "integer" }, "coin_complete_others": yes,
         "gas_reserve_usdc": num, "max_gas_price_gwei": num, "gas_budget_usdc_per_day": num, "check_rpc": { "type": ["string", "null"] }, "claim_gas_share": num, "bounty_auto": yes, "keep_card_codes": yes, "accept_bearer": yes
     });
+    props.as_object_mut().unwrap().insert("listing_budget_usdc_per_day".into(), json!({ "type": ["number", "null"] }));
     if taking {
         return open(props, &["map_while_browsing", "hold_routes", "signed_in_calls", "paused", "api_port", "storage_gb", "excluded"]);
     }

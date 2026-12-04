@@ -720,6 +720,7 @@ export type Settings = {
   bounty_auto: boolean;
   keep_card_codes: boolean;
   accept_bearer: boolean;
+  listing_budget_usdc_per_day: number | null;
 };
 export type Setup = {
   steps: SetupStep[];
@@ -751,6 +752,8 @@ export type ShareStatus = {
   mode: ShareMode;
   per_day: number | null;
   listed_today: number;
+  listing_budget_usdc_per_day: number | null;
+  listing_spent_today_usdc: number;
   blocked: ShareBlocked | null;
   routes: ShareRoute[];
 };
@@ -1552,6 +1555,7 @@ export interface OwnerCommandTypes {
         bounty_auto?: boolean;
         keep_card_codes?: boolean;
         accept_bearer?: boolean;
+        listing_budget_usdc_per_day?: number | null;
       };
     };
     result: Settings;

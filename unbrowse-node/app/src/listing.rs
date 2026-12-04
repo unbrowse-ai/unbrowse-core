@@ -370,6 +370,20 @@ async fn wallet_identity(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), own
     Ok(agent_id.map(|a| (w, a)))
 }
 
+/// Whether this node can sign listings without sending a one-time ERC-8004 registration transaction:
+/// true on chains without an ERC-8004 registry, when listing under a linked wallet with an identity, or when this
+/// node's own wallet already holds an ERC-8004 identity (`decide.listing-budget-opt-in`).
+pub async fn has_free_identity(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> bool {
+    let Ok(own) = chain::owner_address(keys) else { return false };
+    if erc8004::registry_of(chain).is_none() {
+        return true;
+    }
+    if wallet_identity(chain, keys, own).await.ok().flatten().is_some() {
+        return true;
+    }
+    erc8004::identity_of(chain, own).await.ok().flatten().is_some()
+}
+
 /// The first version a node takes for a route under an identity (R2.14). The node that holds the identity's key starts
 /// at 1. Every other node under the identity starts at a place of its own, drawn from its own address, so two nodes that
 /// learned one route never sign two bodies under one version of it: that pair, signed by one wallet, is the fraud R6.15
@@ -1255,6 +1269,10 @@ fn is_locally_live(route_id: &str, entry: FixedBytes<32>) -> bool {
 /// Shows every rooted live latest listing (plus the exact `active` leaf currently being published) not yet confirmed
 /// credited via `Listings.show`, caching shown leaves only once on-chain credit is confirmed so transient RPC failures
 /// automatically retry on the next pass (`decide.list-launch-and-use-to-own`).
+///
+/// Skips cleanly with zero gas spent when the wallet has `$0` (no upfront funds for `coin.dev-buy`) or when an opt-in
+/// daily listing budget (`listing_budget_usdc_per_day`) is exhausted (`decide.listing-budget-opt-in`): the rooted
+/// listing still spreads and earns USDC directly via the payer's `Listings.showAndClaim` (R2.18).
 async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &Book, active: Option<FixedBytes<32>>) -> bool {
     let pending: Vec<(FixedBytes<32>, Proven)> = book
         .listings
@@ -1270,8 +1288,11 @@ async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
     if pending.is_empty() {
         return false;
     }
+    if !crate::listing_budget::wallet_can_fund_upfront_listing(chain, keys).await {
+        return false;
+    }
     let proven: Vec<Proven> = pending.iter().map(|(_, p)| p.clone()).collect();
-    match chain::show_listings(chain, keys, &proven).await {
+    match crate::listing_budget::within_listing_gas_budget(chain::show_listings(chain, keys, &proven)).await {
         Ok(Some(tx)) => {
             if let Ok(mut s) = SHOWN_LEAVES.lock() {
                 for (leaf, _) in pending {
@@ -1281,6 +1302,7 @@ async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
             !tx.is_empty()
         }
         Ok(None) => false,
+        Err(e) if chain::stopped_for_gas(&e) || crate::listing_budget::stopped_for_budget(&e) => false,
         Err(e) => {
             eprintln!("listings: showing rooted listings: {e}");
             false
@@ -1356,8 +1378,21 @@ async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
         show_unshown(chain, keys, book, active).await;
         return Ok(());
     }
+    if !crate::listing_budget::allows_root_post_gas()? {
+        // Opt-in daily listing budget is spent ($0 remaining): keep the signed listing queued without spending gas
+        // (`decide.listing-budget-opt-in`).
+        return Ok(());
+    }
     let (root, _) = positional(&leaves);
-    let (tx, block) = chain::post_root(chain, keys, root).await?;
+    let (tx, block) = match crate::listing_budget::within_listing_gas_budget(chain::post_root(chain, keys, root)).await {
+        Ok(posted) => posted,
+        // `$0` wallet (no gas) or daily listing budget exhausted: keep the signed listing queued without failing so
+        // it roots automatically once a reserve poster, tiny gas, or tomorrow's listing budget is available.
+        Err(e) if chain::stopped_for_gas(&e) || crate::listing_budget::stopped_for_budget(&e) => {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     for k in book.listings.iter_mut().filter(|k| k.root.is_none() && leaves.contains(&k.leaf)) {
         k.root = Some(root);
     }
