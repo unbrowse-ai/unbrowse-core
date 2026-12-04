@@ -1714,12 +1714,6 @@
           "items": {
             "type": "string"
           }
-        },
-        "goal_left_out": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
         }
       },
       "required": [

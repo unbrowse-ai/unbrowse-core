@@ -895,7 +895,6 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             let stale = !held
                 || unbrowse_learn::fields::misses_the_records(&route.fields, &all)
                 || unbrowse_learn::fields::records_gone(&route.fields, &all)
-                || unbrowse_learn::fields::misses_the_goal(&route.fields, &all, &route.what)
                 || route.stats.fields_rule < unbrowse_learn::fields::DEFAULTS_RULE;
             // What the call drew is what it answers with: the links of the markup it carried are the defaults,
             // whatever was chosen from the flags and notes around it, unless an agent said which fields are.
@@ -918,18 +917,10 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             };
             let (v, s) = shown_of_read(&route, &values, WholeAnswer { data: v, rendered_links, answered_with_data }, all, defaults, asked_for);
             let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
-            // A reply that holds none of the fields its goal names, while the answer holds them, answers nothing that
-            // was asked: it is not ok, and says which fields to ask for (UNB-373: a search's page title alone came back
-            // `ok` for a goal of titles and links). Fields an agent chose are the agent's to judge.
-            let misses = asked_for.is_empty() && !route.judged.fields && s.answers_none_of_the_goal();
-            let told = misses.then(|| format!(
-                "the reply holds none of the fields the goal asks for ({}): call again with fields naming them, from fields.goal_left_out, or [\"*\"] for the whole answer",
-                s.goal_left_out.join(", ")
-            ));
             shown = Some(s);
             let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
             truncated = cut.map(|cut| Truncated::of(&route.id, cut, more.clone()));
-            (told.is_none(), Some(v), told.clone(), told)
+            (true, Some(v), None, None)
         }
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
     };
