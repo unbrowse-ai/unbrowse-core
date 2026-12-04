@@ -8,7 +8,7 @@ file itself is the source.
 
 | Install | The skill |
 |---|---|
-| `npm install -g unbrowse` | copied into `~/.claude/skills/unbrowse` when `~/.claude` exists (`unbrowse-sdk/typescript/src/cli.ts`, `postinstall`); never fails the install |
+| `npm install -g unbrowse` | copied lazily into `~/.claude/skills/unbrowse` on the first `unbrowse` run when `~/.claude` exists (`unbrowse-sdk/typescript/src/cli.ts`, `ensureSkillInstalled`); no `postinstall` script, so npm 11+ and `--ignore-scripts` work cleanly |
 | The Mac app (disk image or zip) | carried in the binary (`unbrowse-node/app/src/install.rs`) and put in the skills folder of every agent found on this machine: the first start after the terms are accepted, again when a newer version carries a different skill, and on `unbrowse install`, `unb install` or the setup step `tools` |
 | A release archive (`.tar.gz`, `.zip`) | the same: the node does it on its first start after the terms are accepted |
 | A release wheel (`pip install unbrowse-<v>-…whl`) | carried in the package, not placed: run `unbrowse skill` |
