@@ -47,8 +47,8 @@ class WindowsInstallerUserPathTests(unittest.TestCase):
         assert m is not None
         self.assertGreaterEqual(
             int(m.group(1)),
-            4,
-            f"expected >=4 install.rs windows_* tests to run, got {m.group(1)}:\n{lib_res.stdout}",
+            5,
+            f"expected >=5 install.rs windows_* tests to run, got {m.group(1)}:\n{lib_res.stdout}",
         )
 
         bin_res = run(
@@ -81,7 +81,7 @@ class WindowsInstallerUserPathTests(unittest.TestCase):
 
     def test_cargo_toml_enables_windows_registry_and_broadcast_features(self) -> None:
         cargo_toml = (ROOT / "unbrowse-node" / "app" / "Cargo.toml").read_text(encoding="utf-8")
-        for feat in ("Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_Security"):
+        for feat in ("Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security"):
             self.assertIn(feat, cargo_toml, f"unbrowse-node/app/Cargo.toml must enable {feat}")
 
     def test_nsis_installer_wires_user_path_safely_without_1024_char_truncation(self) -> None:

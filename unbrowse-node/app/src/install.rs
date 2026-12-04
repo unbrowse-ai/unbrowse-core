@@ -79,11 +79,14 @@ pub struct Placed {
 pub struct Parts {
     pub skill: bool,
     pub commands: bool,
+    pub remove_commands: bool,
 }
 
 impl Parts {
     /// Both: what the app does on first run and `unb install` does with no flag.
-    pub const ALL: Parts = Parts { skill: true, commands: true };
+    pub const ALL: Parts = Parts { skill: true, commands: true, remove_commands: false };
+    /// Removes Unbrowse's install folder from the signed-in user's PATH on Windows (`unb install --remove-commands`).
+    pub const REMOVE_COMMANDS: Parts = Parts { skill: false, commands: false, remove_commands: true };
 }
 
 /// What a run of the install did, or (dry) would do.
@@ -289,11 +292,22 @@ pub fn commands(home: &Path, programs: &Path, dry: bool) -> Result<(Vec<Placed>,
     #[cfg(windows)]
     {
         let _ = home;
-        let clean = PathBuf::from(clean_windows_dir(programs));
+        let clean_str = clean_windows_dir(programs);
+        let clean = PathBuf::from(&clean_str);
         let mut placed = vec![
             Placed { what: "unb".into(), at: clean.join("unb.exe"), kept: None, changed: false, note: None },
             Placed { what: "unbrowse-node".into(), at: clean.join("unbrowse-node.exe"), kept: None, changed: false, note: None },
         ];
+        if is_windows_version_cache_dir(&clean_str, Some(&unbrowse_files::private::home())) {
+            placed.push(Placed {
+                what: "unbrowse".into(),
+                at: clean.join("unbrowse.exe"),
+                kept: None,
+                changed: false,
+                note: None,
+            });
+            return Ok((placed, clean));
+        }
         placed.push(ensure_windows_alias(&clean, dry)?);
         Ok((placed, clean))
     }
@@ -417,19 +431,68 @@ fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &st
     out
 }
 
+/// Splits a Windows `;`-delimited `Path` registry value respecting `"..."`-quoted segments so an install folder
+/// containing a semicolon (e.g. `"C:\Tools;Portable\Unbrowse"`) stays intact instead of breaking into fragments.
+#[cfg(any(windows, test))]
+pub(crate) fn split_windows_path(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                let seg = raw[start..idx].trim();
+                if !seg.is_empty() {
+                    parts.push(seg);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// Whether `dir` sits inside an auto-update version cache (`~/.unbrowse/versions/<version>` or `<home>/versions/...`):
+/// adding a cached version dir to `HKCU\Environment\Path` would survive NSIS uninstall of `$INSTDIR`.
+#[cfg(any(windows, test))]
+pub(crate) fn is_windows_version_cache_dir(dir: &str, unbrowse_home: Option<&Path>) -> bool {
+    let norm = trim_windows_trailing_sep(dir).replace('/', "\\").to_ascii_lowercase();
+    if norm.contains(r"\.unbrowse\versions\") || norm.ends_with(r"\.unbrowse\versions") {
+        return true;
+    }
+    if let Some(home) = unbrowse_home {
+        let base = clean_windows_dir(&home.join("versions")).replace('/', "\\").to_ascii_lowercase();
+        if !base.is_empty() && (norm == base || norm.starts_with(&format!("{base}\\"))) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Appends `dir` to a Windows `;`-delimited `Path` registry value when absent, preserving existing entries and `%VAR%`
-/// placeholders untouched (arbitrary length; never truncated to 1024 chars). Returns `None` when already present.
+/// placeholders untouched (arbitrary length; never truncated to 1024 chars). Quotes `dir` if it contains `;`.
+/// Returns `None` when already present.
 #[cfg(any(windows, test))]
 pub(crate) fn windows_path_add_with_env(current: &str, dir: &str, vars: &[(&str, &str)]) -> Option<String> {
     let dir = trim_windows_trailing_sep(dir);
     if dir.is_empty() {
         return None;
     }
-    let mut parts: Vec<&str> = current.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let mut parts: Vec<String> = split_windows_path(current).into_iter().map(str::to_string).collect();
     if parts.iter().any(|p| windows_path_entry_eq(p, dir, vars)) {
         return None;
     }
-    parts.push(dir);
+    if dir.contains(';') {
+        parts.push(format!("\"{dir}\""));
+    } else {
+        parts.push(dir.to_string());
+    }
     Some(parts.join(";"))
 }
 
@@ -447,7 +510,7 @@ pub(crate) fn windows_path_remove_with_env(current: &str, dir: &str, vars: &[(&s
     if dir.is_empty() {
         return None;
     }
-    let all: Vec<&str> = current.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let all = split_windows_path(current);
     let kept: Vec<&str> = all.iter().copied().filter(|p| !windows_path_entry_eq(p, dir, vars)).collect();
     if kept.len() == all.len() {
         return None;
@@ -513,7 +576,10 @@ fn same_file_bytes(a: &Path, b: &Path) -> bool {
 mod win_path {
     use std::path::{Path, PathBuf};
 
-    use super::{clean_windows_dir, windows_path_add_with_env, windows_path_remove_with_env, Placed, WINDOWS_PATH_KEY};
+    use super::{
+        clean_windows_dir, is_windows_version_cache_dir, windows_path_add_with_env, windows_path_remove_with_env,
+        Placed, WINDOWS_PATH_KEY,
+    };
 
     fn env_vars() -> Vec<(String, String)> {
         ["LOCALAPPDATA", "USERPROFILE"]
@@ -526,12 +592,15 @@ mod win_path {
     mod reg {
         use std::ptr;
 
-        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+        };
         use windows_sys::Win32::System::Registry::{
             RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
             HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
             REG_VALUE_TYPE,
         };
+        use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
         };
@@ -542,6 +611,47 @@ mod win_path {
                 if self.0 != 0 {
                     unsafe {
                         RegCloseKey(self.0);
+                    }
+                }
+            }
+        }
+
+        /// Named per-session mutex serializing read-modify-write updates to `HKCU\Environment\Path` across Unbrowse
+        /// processes (`setup.exe`, `unb.exe`, `unbrowse-node.exe`) while holding a single open registry key handle.
+        struct PathLock {
+            handle: HANDLE,
+            locked: bool,
+        }
+
+        impl PathLock {
+            fn acquire() -> Result<Self, String> {
+                let name = wide(r"Local\UnbrowseUserPathLock");
+                let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+                if handle == 0 {
+                    return Err("could not create Local\\UnbrowseUserPathLock mutex".into());
+                }
+                let wait = unsafe { WaitForSingleObject(handle, 10_000) };
+                if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                    Ok(Self { handle, locked: true })
+                } else {
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    Err(format!("timed out waiting for Local\\UnbrowseUserPathLock ({wait})"))
+                }
+            }
+        }
+
+        impl Drop for PathLock {
+            fn drop(&mut self) {
+                if self.locked {
+                    unsafe {
+                        ReleaseMutex(self.handle);
+                    }
+                }
+                if self.handle != 0 {
+                    unsafe {
+                        CloseHandle(self.handle);
                     }
                 }
             }
@@ -663,18 +773,21 @@ mod win_path {
         }
 
         pub(super) fn update(dry: bool, transform: impl FnOnce(&str) -> Option<String>) -> Result<bool, String> {
-            let (current, reg_type) = match open_env(false)? {
-                Some(key) => read_path(key.0)?,
-                None => (String::new(), REG_EXPAND_SZ),
-            };
+            if dry {
+                let current = match open_env(false)? {
+                    Some(key) => read_path(key.0)?.0,
+                    None => String::new(),
+                };
+                return Ok(transform(&current).is_some());
+            }
+            let _lock = PathLock::acquire()?;
+            let key = open_env(true)?.ok_or_else(|| "HKCU\\Environment could not be opened for writing".to_string())?;
+            let (current, reg_type) = read_path(key.0)?;
             let Some(updated) = transform(&current) else {
                 return Ok(false);
             };
-            if !dry {
-                let key = open_env(true)?.ok_or_else(|| "HKCU\\Environment could not be opened for writing".to_string())?;
-                write_path(key.0, &updated, reg_type)?;
-                broadcast_environment_change();
-            }
+            write_path(key.0, &updated, reg_type)?;
+            broadcast_environment_change();
             Ok(true)
         }
     }
@@ -702,6 +815,15 @@ mod win_path {
         if dir.is_empty() {
             return Err("install folder is empty".into());
         }
+        if is_windows_version_cache_dir(&dir, Some(&unbrowse_files::private::home())) {
+            return Ok(Placed {
+                what: "PATH".into(),
+                at: PathBuf::from(WINDOWS_PATH_KEY),
+                kept: None,
+                changed: false,
+                note: Some("running from an auto-update cache; user PATH keeps the installed folder".into()),
+            });
+        }
         let owned = env_vars();
         let vars: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let changed = reg::update(dry, |current| windows_path_add_with_env(current, &dir, &vars))?;
@@ -717,21 +839,6 @@ mod win_path {
         let vars: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let changed = reg::update(dry, |current| windows_path_remove_with_env(current, &dir, &vars))?;
         Ok(Placed { what: "PATH".into(), at: PathBuf::from(WINDOWS_PATH_KEY), kept: None, changed, note: None })
-    }
-}
-
-/// Removes Unbrowse's install folder from the signed-in user's PATH on Windows (`unb install --remove-commands`, called
-/// by the NSIS uninstaller before deleting `unb.exe`). No-op on Unix.
-#[allow(dead_code)] // Called by bin/unb.rs; main.rs shares this module.
-pub fn remove_commands(programs: &Path, dry: bool) -> Result<Option<Placed>, String> {
-    #[cfg(windows)]
-    {
-        win_path::remove(programs, dry).map(Some)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (programs, dry);
-        Ok(None)
     }
 }
 
@@ -785,6 +892,14 @@ pub fn ensure_path(home: &Path, dry: bool) -> Result<Placed, String> {
 /// the shell doesn't have it. `dry` writes nothing and says what it would do.
 pub fn run(m: &Machine, programs: &Path, parts: Parts, dry: bool) -> Done {
     let mut done = Done { dry, ..Done::default() };
+    if parts.remove_commands {
+        #[cfg(windows)]
+        match win_path::remove(programs, dry) {
+            Ok(p) => done.path_file = Some(p),
+            Err(e) => done.skipped = Some(e),
+        }
+        return done;
+    }
     if parts.skill {
         for (client, skills) in readers(m) {
             if !skills.is_dir() && !dry {
