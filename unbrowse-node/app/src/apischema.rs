@@ -105,7 +105,7 @@ pub fn types() -> Map<String, Value> {
         ("AnswerField", obj(json!({ "path": s(), "kind": one_of(&["text", "long text", "number", "true/false", "money", "link", "date", "address", "list", "object", "empty"]), "example": s() }), &["path", "kind"])),
         (
             "Fields",
-            obj(json!({ "returned": list(s()), "more": list(r("AnswerField")), "more_total": int(), "whole": yes(), "add": s(), "copies": list(s()), "goal_left_out": list(s()) }), &["returned", "more", "more_total", "whole"]),
+            obj(json!({ "returned": list(s()), "more": list(r("AnswerField")), "more_total": int(), "whole": yes(), "add": s(), "copies": list(s()) }), &["returned", "more", "more_total", "whole"]),
         ),
         (
             "CallResult",
