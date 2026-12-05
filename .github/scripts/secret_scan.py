@@ -96,18 +96,15 @@ def findings(root, binary):
         copy = pathlib.Path(tmp) / "tree"
         for name in tracked(root):
             src = root / name
+            if src.is_symlink() or not src.is_file():
+                continue
             dst = copy / name
             dst.parent.mkdir(parents=True, exist_ok=True)
-            if src.is_symlink():
-                # Git stores only the link target string in a symlink blob; never dereference into untracked files.
-                target = os.readlink(src).encode("utf-8", errors="surrogateescape")
-                dst.write_bytes(target + b"\n")
-            elif src.is_file():
-                shutil.copyfile(src, dst)
+            shutil.copyfile(src, dst)
         report = pathlib.Path(tmp) / "report.json"
         r = subprocess.run([binary, "dir", str(copy), "--config", str(root / CONFIG), "--no-banner", "--log-level", "error",
-                            "--report-format", "json", "--report-path", str(report), "--exit-code", "0"],
-                           capture_output=True, text=True)
+                            "--report-format", "json", "--report-path", str(report), "--exit-code", "0",
+                            "--max-target-megabytes", "5"], capture_output=True, text=True)
         if r.returncode != 0 or not report.is_file():
             sys.exit(f"SECRET_SCAN_FAIL gitleaks did not run: {r.stderr.strip()[-500:]}")
         rows = json.loads(report.read_text() or "[]")

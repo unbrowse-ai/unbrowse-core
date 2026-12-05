@@ -1828,10 +1828,8 @@ fn read_reply_markup(route: &store::Route, data: serde_json::Value, asked_for: &
         let asks_links = wanted.iter().any(|field| field.shape == goal::Shape::Link);
         let answered = if asks_links {
             holding.has_shapes() && holding.has_record_fields(&route.what, wanted)
-        } else if goal::wants_one(&route.what) {
-            !holding.covered.is_empty() && holding.has_shapes()
         } else {
-            !holding.covered.is_empty() && holding.has_shapes() && holding.records >= 3
+            !holding.covered.is_empty() && holding.has_shapes()
         };
         if answered {
             return (data, Vec::new());

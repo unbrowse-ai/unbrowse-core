@@ -4044,7 +4044,7 @@ fn names_the_goal(e: &Exchange, goal: &str) -> bool {
 /// The site's sections the goal names, and the site's other sections (`page::sections`, read off the walked page's own
 /// document): both empty when the goal names none of them. Words that ask rather than name (`search`, `list`) are no
 /// section here, so a site's `/search` never marks its own search call as being about something else.
-fn goal_sections(trace: &Trace, site: &str, goal: &str, query_values: &[String]) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
+fn goal_sections(trace: &Trace, site: &str, goal: &str) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
     use unbrowse_learn::page;
     let document = trace.exchanges.iter().find(|e| {
         e.is_main_document() && e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site)) && e.response_body.as_deref().is_some_and(page::is_html)
@@ -4055,69 +4055,31 @@ fn goal_sections(trace: &Trace, site: &str, goal: &str, query_values: &[String])
     if asked.is_empty() {
         return Default::default();
     }
-    // The page's own address and caller's query values name the page asked for (`/searchresults.html`,
-    // `?destination=Tours`): a call echoing the page's path or searched destination is about this ask, not another section.
-    let mut own: std::collections::BTreeSet<String> = path_words(document.url.path())
-        .into_iter()
-        .chain(document.url.query_pairs().flat_map(|(_, v)| path_words(&v)))
-        .map(|w| page::singular(&w.to_lowercase()))
-        .collect();
-    for v in query_values {
-        own.extend(path_words(v).into_iter().map(|w| page::singular(&w.to_lowercase())));
-    }
+    // The page's own address names the page asked for (`/searchresults.html`): a call that names it is about the page.
+    let own: std::collections::BTreeSet<String> = path_words(document.url.path()).iter().map(|w| page::singular(&w.to_lowercase())).collect();
     let named = sections.iter().cloned().collect::<Vec<_>>().join(" ");
     let others = subject_words(&named).iter().map(|w| page::singular(w)).filter(|w| sections.contains(w) && !asked.contains(w) && !own.contains(w)).collect();
     (asked, others)
 }
 
-/// Whether a call is about another of the site's sections than the goal's: its own path, a section-selecting query
-/// parameter (`?vertical=hotels`, `?category=tours`), or a non-sort/non-search JSON request identifier
-/// (`placement_name: "IN_FEED_ATTRACTION_BANNER"`) names one of `others` and none of `asked`. Ordinary sort/filter or
-/// search-input parameters (`?sort=popular`, `?destination=Tours`) do not name another section. The page's own
-/// document is the page asked for, never about something else.
+/// Whether a call is about another of the site's sections than the goal's: its own words (its path, its query's
+/// values, the names its request sends: `IN_FEED_ATTRACTION_BANNER`) name one of `others` and none of `asked`. The
+/// page's own document is the page asked for, never about something else.
 fn about_another_section(e: &Exchange, asked: &std::collections::BTreeSet<String>, others: &std::collections::BTreeSet<String>) -> bool {
     if asked.is_empty() || others.is_empty() || e.is_main_document() {
         return false;
-    }
-    fn key_norm(k: &str) -> String {
-        k.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
-    }
-    fn is_section_param(k: &str) -> bool {
-        matches!(
-            key_norm(k).as_str(),
-            "section" | "vertical" | "category" | "type" | "product" | "placement" | "placementname"
-            | "widget" | "service" | "module" | "op" | "operation" | "operationname" | "opname"
-            | "action" | "target" | "entity" | "domain" | "channel" | "kind"
-        )
-    }
-    fn is_sort_or_input_key(k: &str) -> bool {
-        matches!(
-            key_norm(k).as_str(),
-            "sort" | "sortby" | "order" | "orderby" | "dir" | "direction"
-            | "q" | "query" | "search" | "searchstring" | "keyword" | "term"
-            | "destination" | "origin" | "city" | "location" | "from" | "to"
-            | "locale" | "lang" | "language" | "currency" | "page" | "limit" | "offset" | "cursor"
-        )
     }
     fn names(v: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
         match v {
             serde_json::Value::String(s) if s.chars().count() <= 80 && !s.contains(char::is_whitespace) => out.extend(path_words(s)),
             serde_json::Value::Array(a) if depth < 6 => a.iter().take(16).for_each(|x| names(x, depth + 1, out)),
-            serde_json::Value::Object(o) if depth < 6 => {
-                for (k, x) in o {
-                    if !is_sort_or_input_key(k) {
-                        names(x, depth + 1, out);
-                    }
-                }
-            }
+            serde_json::Value::Object(o) if depth < 6 => o.values().for_each(|x| names(x, depth + 1, out)),
             _ => {}
         }
     }
     let mut words = path_words(e.url.path());
-    for (key, value) in e.url.query_pairs() {
-        if is_section_param(&key) {
-            words.extend(path_words(&value));
-        }
+    for (_, value) in e.url.query_pairs() {
+        words.extend(path_words(&value));
     }
     if let Some(sent) = e.request_body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok()) {
         names(&sent, 0, &mut words);
@@ -5077,7 +5039,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     // do" banner on a hotels search. Where the goal names one of the site's sections, a call whose own address or request
     // names another and never the goal's is about that other thing, and no answer (4 Dec 2026
     // fresh-install benchmark, T21 kept hotel prices for flights, T22 theme-park tickets for hotels).
-    let (asked_sections, other_sections) = goal_sections(trace, &view.site, goal, query_values);
+    let (asked_sections, other_sections) = goal_sections(trace, &view.site, goal);
     let elsewhere = |i: usize| about_another_section(&trace.exchanges[i], &asked_sections, &other_sections);
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         for (_, _, i, _) in held.iter().filter(|(_, _, i, _)| elsewhere(*i)) {
