@@ -921,7 +921,7 @@ class WorkflowSecurityTest(unittest.TestCase):
                     continue
                 checked += 1
                 where = f"{path.name}:{name}"
-                if not PLACED.match(str(job.get("runs-on"))) and str(job.get("runs-on")) != OPT_IN_WINDOWS:
+                if not PLACED.match(str(job.get("runs-on"))) and str(job.get("runs-on")) not in (ROUTED_MAC, OPT_IN_WINDOWS):
                     self.assertNotIn("${{", str(job.get("runs-on")).replace("${{ matrix.runner }}", ""), f"{where}: a runs-on expression this test can't read")
                 cond = str(job.get("if", ""))
                 self.assertTrue(_opens_with(cond, SAME_REPO_GUARD) or _opens_with(cond, PR_GUARD), f"{where}: its `if` opens with the same-repository guard")

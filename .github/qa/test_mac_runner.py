@@ -31,7 +31,7 @@ def jobs(text):
             continue
         elif line.startswith("    runs-on:"):
             found[job]["runs_on"] = line
-        elif step is None and re.match(r"^          - .*runner:", line):
+        elif step is None and re.match(r"^\s+(?:-\s+.*)?runner:", line):
             found[job]["matrix"].append(line)
         elif re.match(r"^      - ", line):
             step = [line]
@@ -87,8 +87,9 @@ class MacRunner(unittest.TestCase):
                 checked += 1
                 with self.subTest(workflow=name, job=job):
                     self.assertEqual(node_before_setup(j["steps"]), [])
-        # Two since qa.yml and pr-agent-checks.yml moved to Linux Steam Machines + Boat (#1111); gate-bank full & bank.yml remain.
-        self.assertGreaterEqual(checked, 2, "the jobs that can run on the Mac were found")
+        # Three: gate-bank.yml, bank.yml, and npm-install-gate.yml's darwin-arm64 job (UNB-343).
+        self.assertGreaterEqual(checked, 3, "the jobs that can run on the Mac were found")
+        self.assertIn("npm-install-macos", may_run_on_the_mac((ROOT / ".github/workflows/npm-install-gate.yml").read_text()))
 
     def test_no_qa_job_or_script_talks_to_the_owners_port(self):
         for path in [ROOT / ".github/workflows" / n for n in WORKFLOWS] + [
@@ -105,12 +106,18 @@ class MacRunner(unittest.TestCase):
             for job, j in jobs(text).items():
                 if job not in may_run_on_the_mac(text):
                     continue
-                starts = [i for i, step in enumerate(j["steps"]) if re.search(r"(start|scratch)-node\.sh", code(step))]
+                starts = [
+                    i for i, step in enumerate(j["steps"])
+                    if re.search(r"(start|scratch)-node\.sh|npm-install-gate\.mjs", code(step))
+                ]
                 if not starts:
                     continue
                 with self.subTest(workflow=name, job=job):
-                    stops = [i for i, step in enumerate(j["steps"]) if "stop-left-nodes.sh" in code(step)]
-                    self.assertTrue(stops and stops[0] < starts[0], "no stop-left-nodes.sh step before the first node starts")
+                    stops = [
+                        i for i, step in enumerate(j["steps"])
+                        if "stop-left-nodes.sh" in code(step) or 'pkill -f "unbrowse-npm-gate-' in code(step)
+                    ]
+                    self.assertTrue(stops and stops[0] < starts[0], "no leftover-node stop step before the first node starts")
 
     def test_a_cli_install_before_setup_node_is_caught(self):
         workflow = (
