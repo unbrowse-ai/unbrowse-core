@@ -119,12 +119,12 @@ jobs:
           # The gate bank's slice runs on Lewis's Mac on every event, and only there (Lewis, 28 Nov 2026: "run slices
           # only on my Mac"): a hosted Mac's data-centre address is refused by sites the slice asks (run 46116646462).
           OWN_MAC: ${{ vars.MAC_RUNNER }}
+          OWN_LINUX: ${{ vars.LINUX_POOL }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
           FALLBACK_LINUX: ${{ github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM || '' }}
-        # All agent jobs (slice, QA shards, MCP check, skills) run the Linux build on the free Linux self-hosted pool
-        # first, falling back to Boat when busy (never on Lewis's Mac). Headless jobs go first so the two window
-        # shards (qa2, qa4) prefer Boat where Xvfb can be installed if absent on a self-hosted Linux runner.
-        run: python3 -I .github/scripts/place_jobs.py slice=linux check=linux qa1=linux qa3=linux skills=linux qa2=linux qa4=linux
+        # Slice stays on Lewis's residential Linux pool (`linux-only`, never datacenter Boat IP, never Lewis's Mac).
+        # Other agent jobs use free Linux pool first, falling back to Boat when busy.
+        run: python3 -I .github/scripts/place_jobs.py slice=linux-only check=linux qa1=linux qa3=linux skills=linux qa2=linux qa4=linux
 
   # A push to staging whose tree already passed these checks on its pull request does not run them again (UNB-166,
   # Lewis, 21 Nov 2026): pr-agent-checks.yml ran the MCP check, Claude QA and the slice on the pull request's merge
@@ -171,6 +171,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     outputs:
       digest: ${{ steps.pack.outputs.digest }}
     steps:
@@ -244,12 +246,16 @@ jobs:
       - name: Pack the build
         id: pack
         run: |
+          if command -v strip >/dev/null 2>&1; then
+            strip --strip-debug unbrowse-node/target/debug/unbrowse-node unbrowse-node/target/debug/unb \
+              unbrowse-browser/cli/target/debug/agent-browser || true
+          fi
           tar -cf "$RUNNER_TEMP/node-build.tar" \
             unbrowse-node/target/debug/unbrowse-node unbrowse-node/target/debug/unb \
             unbrowse-browser/cli/target/debug/agent-browser unbrowse-node/window/zig-out
           digest=$(shasum -a 256 "$RUNNER_TEMP/node-build.tar" | cut -d' ' -f1)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          ls -l "$RUNNER_TEMP/node-build.tar"
+          ls -lh "$RUNNER_TEMP/node-build.tar"
           echo "sha256 $digest"
       - name: R2 artifact (qa-node-build)
         working-directory: ${{ github.workspace }}
@@ -702,6 +708,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     outputs:
       key: ${{ steps.inputs.outputs.key }}
       pass: ${{ steps.score.outputs.pass }}

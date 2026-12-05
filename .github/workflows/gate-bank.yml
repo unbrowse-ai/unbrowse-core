@@ -176,6 +176,7 @@ jobs:
           # only on my Mac"): a hosted Mac's data-centre address is refused by sites the slice asks (run 46116646462).
           SCOPE: ${{ steps.shards.outputs.scope }}
           OWN_MAC: ${{ vars.MAC_RUNNER }}
+          OWN_LINUX: ${{ vars.LINUX_POOL }}
           # top1k: one pinned kind of runner, never placed, so the run is held to a floor taken on the same kind: a
           # data centre's address is walled where a home one is not (bank.yml's 16 of 30 hard sites, on Blacksmith's Macs).
           PINNED: ${{ inputs.scope == 'top1k' && (vars.GATE_1K_RUNNER || 'boat') || '' }}
@@ -183,7 +184,7 @@ jobs:
           if [ -n "$PINNED" ]; then
             python3 -I -c 'import json, sys; print("bank=" + json.dumps(sys.argv[1])); print("runner=" + sys.argv[1])' "$PINNED" | tee -a "$GITHUB_OUTPUT"
           elif [ "$SCOPE" = slice ]; then
-            python3 -I .github/scripts/place_jobs.py bank=linux
+            python3 -I .github/scripts/place_jobs.py bank=linux-only
           elif [ -n "$PLACED" ]; then
             # A runs-on label or label list, nothing else.
             python3 -I -c 'import json, sys; v = json.loads(sys.argv[1]); assert isinstance(v, str) or (isinstance(v, list) and v and all(isinstance(x, str) for x in v))' "$PLACED"
@@ -396,9 +397,9 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
-            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
+            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
             (
-              [ "$round" -gt 0 ] && sleep $((round * 5))
+              [ "$round" -gt 0 ] && sleep $((round * 2))
               folder="$runs/round-$round"
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               for f in "$folder"/*.args; do
@@ -454,9 +455,9 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
-            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
+            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
             (
-              [ "$round" -gt 0 ] && sleep $((round * 5))
+              [ "$round" -gt 0 ] && sleep $((round * 2))
               folder="$runs/round-$round"
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               if [ -d "$folder/warm" ]; then
@@ -550,9 +551,9 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
-            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
+            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
             (
-              [ "$round" -gt 0 ] && sleep $((round * 5))
+              [ "$round" -gt 0 ] && sleep $((round * 2))
               folder="$runs/round-$round"
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               for f in "$folder"/*.args; do
@@ -610,9 +611,9 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
-            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
+            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
             (
-              [ "$round" -gt 0 ] && sleep $((round * 5))
+              [ "$round" -gt 0 ] && sleep $((round * 2))
               folder="$runs/round-$round"
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               if [ -d "$folder/warm" ]; then

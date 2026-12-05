@@ -850,7 +850,7 @@ async fn ask_for_login(node: &Arc<Node>, a: &Agent, args: &[String], site: &str,
         return Err((StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")));
     }
     let watching = node.events.clone();
-    crate::hands::reach_owner(move || watching.watchers(), crate::hands::open_window, crate::hands::WINDOW_WAIT)
+    crate::hands::reach_owner_with(move || watching.watchers(), crate::hands::open_window_watching, crate::hands::WINDOW_WAIT)
         .await
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let why = format!("add the login for {} on {} to the vault", r.account, r.site);
@@ -929,7 +929,7 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     // (the daemon hub's Telegram bot, calling `remote_answers` with `via`) reaches them too.
     let watching = node.events.clone();
     let away = crate::hands::away_there() && crate::owner_dialog::remote_answers(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore)).on;
-    crate::hands::reach_owner(move || watching.watchers() + usize::from(away), crate::hands::open_window, crate::hands::WINDOW_WAIT)
+    crate::hands::reach_owner_with(move || watching.watchers() + usize::from(away), crate::hands::open_window_watching, crate::hands::WINDOW_WAIT)
         .await
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     store::log_activity(&store::Activity {
