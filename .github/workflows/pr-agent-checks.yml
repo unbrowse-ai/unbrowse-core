@@ -117,10 +117,11 @@ jobs:
           OWN_MAC: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
           FALLBACK_LINUX: ${{ github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM || '' }}
-        # All agent jobs (slice, QA shards, skills) run the Linux build on the free Linux self-hosted pool first,
-        # falling back to Boat only when busy (never on Lewis's Mac). Headless jobs go first so the two window
-        # shards (qa2, qa4) prefer Boat where Xvfb can be installed if absent on a self-hosted Linux runner.
-        run: python3 -I .github/scripts/place_jobs.py slice=linux qa1=linux qa3=linux skills=linux qa2=linux qa4=linux
+        # The gate bank's slice runs on Lewis's Mac and nowhere else (`mac-only`; Lewis, 5 Dec 2026, back to 28 Nov's
+        # "run slices only on my Mac"), and builds the node there (the slice job below). The QA shards and skills run
+        # the Linux build on the free Linux self-hosted pool first, falling back to Boat only when busy. Headless jobs
+        # go first so the two window shards (qa2, qa4) prefer Boat where Xvfb can be installed if absent.
+        run: python3 -I .github/scripts/place_jobs.py slice=mac-only qa1=linux qa3=linux skills=linux qa2=linux qa4=linux
 
   # The credential's rules, checked on this pull request's own workflows before any job that holds it starts: a pull
   # request that breaks them never reaches the credential here (its change to the test is in the diff for review).
@@ -607,11 +608,13 @@ jobs:
           npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: R2 artifact (pr-node-build)
+        if: ${{ runner.os == 'Linux' }}
         working-directory: ${{ github.workspace }}
         env:
           CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
         run: python3 -I .github/scripts/ci_artifact.py get --name "pr-node-build" --path "${{ runner.temp }}/node-build"
       - name: Unpack the build this run made
+        if: ${{ runner.os == 'Linux' }}
         env:
           DIGEST: ${{ needs.build.outputs.digest }}
         run: |
@@ -620,6 +623,29 @@ jobs:
           # A debug node looks for its browser where it was built (browse.rs binary()); this build may come from another
           # runner (a hosted Mac's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
           # checks come back "blocked: browser_missing" and its verdict still passes (staging QA 44917313753).
+          browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
+          test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
+          echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
+      # On Lewis's Mac (the slice's only place) the run's Linux build can't run: build here, as gate-bank.yml's bank job
+      # does on a different OS than its caller's build.
+      - if: ${{ runner.os != 'Linux' }}
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - if: ${{ runner.os != 'Linux' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
+      - if: ${{ runner.os != 'Linux' && steps.vendor.outputs.cache-hit != 'true' }}
+        working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - name: Build the node and its browser
+        if: ${{ runner.os != 'Linux' }}
+        run: |
+          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
           browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
           test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
           echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"

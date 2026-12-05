@@ -963,19 +963,23 @@ class WorkflowSecurityTest(unittest.TestCase):
 
 
     def test_the_gate_slice_runs_only_on_lewiss_mac_never_a_hosted_runner(self):
-        # Lewis, 1 Dec 2026: "make it not run on my mac". The gate slice runs the Linux build on the Linux pool
-        # (falling back to Boat when busy), never on Lewis's Mac.
+        # Lewis, 5 Dec 2026, back to "run slices only on my Mac" (28 Nov), over 1 Dec's "make it not run on my mac":
+        # on the Linux pool Ticketmaster and Carousell refuse the slice's tasks and every staging gate said
+        # PROMOTION_REFUSED (staging QA 47383881008, 47261229581). Each place step that hands out the slice, run as
+        # GitHub runs it with nothing about the runners readable (a Mac asleep, busy or unknown reads the same).
         wf = ROOT / ".github/workflows"
         checked = 0
+        # pr-agent-checks.yml: its own slice job.
         doc = yaml.safe_load((wf / "pr-agent-checks.yml").read_text())
         names = _placed_outputs(doc["jobs"]["slice"])
         self.assertEqual(names, ["slice"], "the slice job reads its place job's slice output")
         out = _run_place_step(doc, {})
-        self.assertEqual(json.loads(out[_place_output(doc, "slice")]), "boat", "pr-agent-checks.yml")
+        self.assertEqual(json.loads(out[_place_output(doc, "slice")]), OWN_MAC, "pr-agent-checks.yml")
         checked += 1
+        # qa.yml hands its slice to gate-bank.yml, which must put it on the Mac whatever a caller hands it.
         qa = yaml.safe_load((wf / "qa.yml").read_text())
         handed = _run_place_step(qa, {})[_place_output(qa, "slice")]
-        self.assertEqual(json.loads(handed), "boat", "qa.yml's place job")
+        self.assertEqual(json.loads(handed), OWN_MAC, "qa.yml's place job")
         gate = yaml.safe_load((wf / "gate-bank.yml").read_text())
         self.assertEqual(_placed_outputs(gate["jobs"]["bank"]), ["bank"])
         steps = [s.get("id") for s in gate["jobs"]["place"]["steps"]]
@@ -983,14 +987,26 @@ class WorkflowSecurityTest(unittest.TestCase):
         for placed in [handed, json.dumps("macos-15"), json.dumps(["macos-15"]), ""]:
             with self.subTest(runs_on=placed):
                 out = _run_place_step(gate, {"PLACED": placed, "SCOPE": "slice"})
-                self.assertEqual(json.loads(out[_place_output(gate, "bank")]), "boat", "gate-bank.yml, scope slice")
+                self.assertEqual(json.loads(out[_place_output(gate, "bank")]), OWN_MAC, "gate-bank.yml, scope slice")
                 checked += 1
         self.assertEqual(checked, 5)
+        # On the Mac the slice can't run the Linux build the run made: pr-agent-checks.yml's slice job builds there, as
+        # gate-bank.yml's bank job does, and unpacks the Linux build only on Linux.
+        steps = doc["jobs"]["slice"]["steps"]
+        linux_only = [s for s in steps if "node-build" in str(s.get("name", "")) + str(s.get("run", ""))]
+        self.assertTrue(linux_only, "the slice job unpacks the run's build on Linux")
+        for s in linux_only:
+            self.assertIn("runner.os == 'Linux'", str(s.get("if", "")), f"{s.get('name')}: only on Linux")
+        built = [s for s in steps if "cargo build" in str(s.get("run", ""))]
+        self.assertTrue(built and all("runner.os != 'Linux'" in str(s.get("if", "")) for s in built),
+                        "the slice job builds the node and its browser where it runs on the Mac")
+        # The whole bank (nightly, a release branch) still falls back to a hosted Mac when Lewis's is not free.
         out = _run_place_step(gate, {"PLACED": "", "SCOPE": "full"})
         self.assertEqual(json.loads(out[_place_output(gate, "bank")]), "boat")
 
     def test_the_public_mirror_skips_the_slice_and_core_without_a_mac_fails(self):
-        # Since slice runs on the Linux pool (not mac-only), placement succeeds even with no Mac configured.
+        # Core with no Mac fails placement loudly; another repository with no Mac skips the slice with a notice; core
+        # with a Mac gets lewis-mbp's labels (test above). Never a hosted runner anywhere.
         wf = ROOT / ".github/workflows"
         pr = yaml.safe_load((wf / "pr-agent-checks.yml").read_text())
         qa = yaml.safe_load((wf / "qa.yml").read_text())
@@ -999,10 +1015,17 @@ class WorkflowSecurityTest(unittest.TestCase):
                  (gate, {"PLACED": "", "SCOPE": "slice"}, "bank", "gate-bank.yml")]
         for doc, given, name, where in cases:
             with self.subTest(workflow=where):
-                code, out, _ = _place_step_run(doc, given, CORE, None)
-                self.assertEqual(code, 0, f"{where}: linux slice placement should succeed without a Mac")
-                self.assertNotEqual(json.loads(out[_place_output(doc, name)]), OWN_MAC, where)
+                code, out, said = _place_step_run(doc, given, CORE, None)
+                self.assertNotEqual(code, 0, f"{where}: core with no own Mac must fail placement")
+                self.assertIn("::error::", said)
+                code, out, said = _place_step_run(doc, given, PUBLIC, None)
+                self.assertEqual(code, 0, said)
+                self.assertEqual(out.get(_place_output(doc, name)), "", f"{where}: the slice's place is empty there")
+                self.assertIn("gate slice skipped: this repo has no own Mac; the same tree was gated in unbrowse-ai/unbrowse-core", said)
                 self.assertNotIn("macos-15", out.get(_place_output(doc, name), ""))
+                code, out, _ = _place_step_run(doc, given, CORE, OWN_MAC)
+                self.assertEqual((code, json.loads(out[_place_output(doc, name)])), (0, OWN_MAC), where)
+        # An empty place skips the job, before its runs-on is read.
         self.assertIn("needs.place.outputs.slice != ''", str(pr["jobs"]["slice"]["if"]))
         self.assertIn("needs.place.outputs.bank != ''", str(gate["jobs"]["bank"]["if"]))
 

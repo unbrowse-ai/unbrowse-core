@@ -121,10 +121,12 @@ jobs:
           OWN_MAC: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
           FALLBACK_LINUX: ${{ github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM || '' }}
-        # All agent jobs (slice, QA shards, MCP check, skills) run the Linux build on the free Linux self-hosted pool
-        # first, falling back to Boat when busy (never on Lewis's Mac). Headless jobs go first so the two window
-        # shards (qa2, qa4) prefer Boat where Xvfb can be installed if absent on a self-hosted Linux runner.
-        run: python3 -I .github/scripts/place_jobs.py slice=linux check=linux qa1=linux qa3=linux skills=linux qa2=linux qa4=linux
+        # The gate bank's slice runs on Lewis's Mac and nowhere else (`mac-only`; Lewis, 5 Dec 2026, back to 28 Nov's
+        # "run slices only on my Mac"): from the Linux pool Ticketmaster and Carousell refuse its tasks and the gate says
+        # PROMOTION_REFUSED (staging QA 47383881008). The other agent jobs (QA shards, MCP check, skills) run the Linux
+        # build on the free Linux self-hosted pool first, falling back to Boat when busy. Headless jobs go first so the
+        # two window shards (qa2, qa4) prefer Boat where Xvfb can be installed if absent on a self-hosted Linux runner.
+        run: python3 -I .github/scripts/place_jobs.py slice=mac-only check=linux qa1=linux qa3=linux skills=linux qa2=linux qa4=linux
 
   # A push to staging whose tree already passed these checks on its pull request does not run them again (UNB-166,
   # Lewis, 21 Nov 2026): pr-agent-checks.yml ran the MCP check, Claude QA and the slice on the pull request's merge

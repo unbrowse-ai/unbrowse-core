@@ -1,0 +1,21 @@
+{
+  "claim": "The gate bank's slice runs on Lewis's Mac (mac-only) from qa.yml, pr-agent-checks.yml and gate-bank.yml, never on the Linux pool or a hosted runner, and builds the node there instead of unpacking the Linux build",
+  "test": [
+    "sh",
+    ".contracts/regressions/gate_slice_on_mac.sh"
+  ],
+  "inputs": [
+    ".github/workflows/qa.yml",
+    ".github/workflows/pr-agent-checks.yml",
+    ".github/workflows/gate-bank.yml"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/gate_slice_on_mac.sh",
+    ".github/scripts/test/test_workflow_security.py"
+  ],
+  "qualified": {
+    "at": "2026-12-05T04:11:08.705738+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
