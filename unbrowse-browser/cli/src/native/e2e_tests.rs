@@ -13662,7 +13662,33 @@ async fn e2e_recording_cursor_uses_page_coordinates_for_oopif() {
         )
         .await,
     );
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let captured = state
+        .recording_state
+        .shared_captured_count
+        .as_ref()
+        .unwrap()
+        .clone();
+    // Wait for the first live screencast frame (counter >= 2: 1 is the pre-overlay seed screenshot)
+    // so Chrome is actively streaming before the hover paints the cursor.
+    let mut tick: u64 = 0;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if captured.load(Ordering::Relaxed) >= 2 {
+                break;
+            }
+            tick += 1;
+            let color = if tick % 2 == 0 { "#fefefe" } else { "#ffffff" };
+            let _ = execute_command(
+                &json!({"action":"evaluate", "script":format!("document.documentElement.style.background = '{color}'")}),
+                &mut state,
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("live screencast frame should reach the recorder before hover");
+    let before_hover = captured.load(Ordering::Relaxed);
     assert_success(
         &execute_command(
             &json!({"action":"hover", "selector":format!("@{reference}"), "inputMode":"human"}),
@@ -13670,7 +13696,26 @@ async fn e2e_recording_cursor_uses_page_coordinates_for_oopif() {
         )
         .await,
     );
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Wait for a post-hover screencast frame carrying the cursor inside the OOPIF, nudging a
+    // subtle background repaint if the page stays static, then settle past the -sseof -0.1 window.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if captured.load(Ordering::Relaxed) > before_hover {
+                break;
+            }
+            tick += 1;
+            let color = if tick % 2 == 0 { "#fefefe" } else { "#ffffff" };
+            let _ = execute_command(
+                &json!({"action":"evaluate", "script":format!("document.documentElement.style.background = '{color}'")}),
+                &mut state,
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("post-hover screencast frame should reach the recorder");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let stopped = execute_command(&json!({"action":"recording_stop"}), &mut state).await;
     assert_success(&execute_command(&json!({"action": "close"}), &mut state).await);
     server.abort();
@@ -13692,13 +13737,10 @@ async fn e2e_recording_cursor_uses_page_coordinates_for_oopif() {
         .unwrap();
     assert!(output.status.success());
     let image = image::load_from_memory(&output.stdout).unwrap().to_rgb8();
+    let pixel = image.get_pixel(314, 224).0;
     assert!(
-        image
-            .get_pixel(314, 224)
-            .0
-            .iter()
-            .all(|channel| *channel > 180),
-        "the cursor should be visible inside the out-of-process iframe"
+        pixel.iter().all(|channel| *channel > 180),
+        "the cursor should be visible inside the out-of-process iframe; got {pixel:?}"
     );
 }
 
