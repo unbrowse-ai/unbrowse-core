@@ -5,7 +5,8 @@
   ],
   "inputs": [
     "unbrowse-node/app/src/listing_budget.rs",
-    "unbrowse-node/app/src/chain/coins.rs"
+    "unbrowse-node/app/src/chain/coins.rs",
+    "unbrowse-node/app/src/rpc.rs"
   ],
   "role": "source",
   "against": "b31b60d9",
