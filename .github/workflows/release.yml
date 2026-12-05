@@ -173,7 +173,7 @@ jobs:
           # Re-publishing npm + signed updates from an already-built GitHub Release still requires CI green on the
           # release commit, while ignoring earlier failed Release runs on that tag.
           if [ -n "$FROM_RELEASE" ]; then
-            set -- "$@" --ignore-workflow "Release"
+            set -- "$@" --require-workflow "CI" --ignore-workflow "Release"
           fi
           python3 -I .github/scripts/checks_green.py sha "$@" || status=$?
           if [ "$status" != 0 ]; then

@@ -243,12 +243,29 @@ class TheReleaseReadsTheCommitsOwnChecks(unittest.TestCase):
             self.assertIn("Coverage: skipped (required)", got_req_skip.stderr)
             got_opt_skip = sha(fake_gh(d, [fs]), "--branch", "staging", "--require-workflow", "CI", "--ignore-workflow", "Gate 1k")
             self.assertEqual(got_opt_skip.returncode, 0, got_opt_skip.stdout + got_opt_skip.stderr)
+            # Re-publishing from a tag (--require-workflow CI --ignore-workflow Release) must still fail when only QA ran.
+            repub_no_ci = {
+                "workflow_runs": [
+                    {"id": 10, "name": "QA", "event": "push", "head_branch": "main", "status": "completed", "conclusion": "success", "run_attempt": 1, "created_at": "2026-12-05T01:00:00Z", "html_url": "https://example/10"},
+                    {"id": 11, "name": "Release", "event": "push", "head_branch": "v13.20.0", "status": "completed", "conclusion": "failure", "run_attempt": 1, "created_at": "2026-12-05T01:05:00Z", "html_url": "https://example/11"},
+                ]
+            }
+            fr = d / "repub_no_ci.json"
+            fr.write_text(json.dumps(repub_no_ci))
+            got_repub_no_ci = sha(fake_gh(d, [fr]), "--require-workflow", "CI", "--ignore-workflow", "Release")
+            self.assertEqual(got_repub_no_ci.returncode, 1)
+            self.assertIn("CI: did not run", got_repub_no_ci.stderr)
 
     def test_release_yml_only_requires_workflows_that_actually_run_on_push_and_promotion_gate_handles_dispatch(self):
         rel = yaml.safe_load((WORKFLOWS / "release.yml").read_text())
         gate = next(s for s in rel["jobs"]["version"]["steps"] if s.get("name") == "Every check on this commit is green")
         req_names = re.findall(r'--require-workflow\s+"([^"]+)"', gate["run"])
         self.assertTrue(req_names, "release.yml must require workflows")
+        self.assertRegex(
+            gate["run"],
+            r'if \[ -n "\$FROM_RELEASE" \]; then\s+set -- "\$@" --require-workflow "CI" --ignore-workflow "Release"',
+            "release.yml FROM_RELEASE republish gate must require CI while ignoring prior Release runs",
+        )
         push_workflows = {}
         for wf_path in WORKFLOWS.glob("*.yml"):
             doc = yaml.safe_load(wf_path.read_text())
