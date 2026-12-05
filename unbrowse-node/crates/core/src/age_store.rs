@@ -296,7 +296,13 @@ fn decode_hex_field(path: &Path, field: &str, value: &str) -> Result<Zeroizing<V
         .map_err(|e| KeystoreError::Unavailable(format!("{}: invalid {field} hex: {e}", path.display())))
 }
 
-struct StoreLock(#[allow(dead_code)] std::fs::File);
+struct StoreLock(std::fs::File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 /// Cross-process OS advisory file lock serializing first-run initialization, migration, and updates to `keystore.age`
 /// and `.keystore.id` across concurrent processes sharing the same home directory. Because the lock file is never
