@@ -74,14 +74,23 @@ def unpacks_checked(steps, artifact, digest):
     return problems
 
 
+# Jobs that build the node where they run, on Lewis's Mac only, beside the one Linux build (see BuildOnce).
+MAC_BUILDS = {"pr-agent-checks.yml": {"slice"}}
+
+
 class BuildOnce(unittest.TestCase):
     def test_one_job_builds_and_the_others_unpack_what_it_built(self):
         for name, built in BUILT_ONCE.items():
             text = read(name)
             found = jobs(text)
-            builders = {job for job, j in found.items() if any("cargo build" in code(s) for s in j["steps"])}
+            # A build step that runs only off Linux builds for the Mac, the one place the run's Linux build can't run: the
+            # gate bank's slice on Lewis's Mac (Lewis, 5 Dec 2026), the only such job.
+            mac_only = lambda s: "runner.os != 'Linux'" in s.split("run:", 1)[0]
+            builders = {job for job, j in found.items() if any("cargo build" in code(s) and not mac_only(s) for s in j["steps"])}
+            on_the_mac = {job for job, j in found.items() if any("cargo build" in code(s) and mac_only(s) for s in j["steps"])}
             with self.subTest(workflow=name):
                 self.assertEqual(builders, {b for b, _, _ in built}, "one job builds the node for each platform")
+                self.assertLessEqual(on_the_mac, MAC_BUILDS.get(name, set()), "only the slice builds for the Mac")
             for builder, artifact, users in built:
                 with self.subTest(workflow=name, build=builder):
                     build = "\n".join(found[builder]["steps"])
