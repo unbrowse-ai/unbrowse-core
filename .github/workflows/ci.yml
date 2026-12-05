@@ -121,6 +121,11 @@ jobs:
       # Root CLAUDE.md and AGENTS.md are one file, so every agent reads the same rules (UNB-235).
       - name: Root CLAUDE.md is AGENTS.md
         run: cmp CLAUDE.md AGENTS.md
+      # No key, session, home folder or account name in any tracked file (UNB-383, 5 Dec 2026): this tree is copied to
+      # the public repository. gitleaks pinned by version and sha256; known-fake test values are in
+      # .github/secret-scan-allowlist, by fingerprint and reason. Prints SECRET_SCAN_OK or fails the job.
+      - name: No secret in the tracked tree (gitleaks)
+        run: python3 -I .github/scripts/secret_scan.py
       - name: Every test of the workflows' scripts
         run: |
           dpkg -s nsis p7zip-full > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq nsis p7zip-full > /dev/null; }
