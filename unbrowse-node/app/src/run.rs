@@ -1778,7 +1778,21 @@ pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Valu
 /// the browser answered (a walk or a confirming browse) or the route's own call did. It once said that in an
 /// `answered_by` the schema never published, and left out `ms`, `paid_usdc`, `paid_unb`, `possible_commit` and
 /// `retry`: every learned `unbrowse_do` broke its schema (QA's MCP check, UNB-235).
-pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], mut answer: WholeAnswer, ms: u64, browser: bool) -> serde_json::Value {
+pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], answer: WholeAnswer, ms: u64, browser: bool) -> serde_json::Value {
+    as_a_reply_with_learned(route, values, asked_for, answer, ms, browser).0
+}
+
+/// [`as_a_reply`], together with any default fields freshly chosen for `route` (before `add_rendered_links` appends
+/// rendered anchors), so a cold learn that serves the walk's own answer can persist the exact defaults it chose and
+/// keep replay aligned with cold (UNB-392).
+pub(crate) fn as_a_reply_with_learned(
+    route: &store::Route,
+    values: &HashMap<String, String>,
+    asked_for: &[String],
+    mut answer: WholeAnswer,
+    ms: u64,
+    browser: bool,
+) -> (serde_json::Value, Option<Vec<String>>) {
     use unbrowse_learn::goal;
     let data = result_record_view(route, answer.data, asked_for);
     let wanted = goal::fields(&route.what);
@@ -1793,22 +1807,38 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
         && (route.judged.fields || route.stats.fields_rule >= unbrowse_learn::fields::DEFAULTS_RULE)
         && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len()
         && !unbrowse_learn::fields::misses_the_records(&route.fields, &all)
-        && !unbrowse_learn::fields::records_gone(&route.fields, &all);
+        && !unbrowse_learn::fields::records_gone(&route.fields, &all)
+        && !unbrowse_learn::fields::misses_the_goal(&route.fields, &all, &route.what);
+    let mut learned_fields = None;
     let defaults = if !route.judged.fields && !links_drawn.is_empty() {
+        if route.fields != links_drawn {
+            learned_fields = Some(links_drawn.clone());
+        }
         links_drawn
     } else if held {
         route.fields.clone()
     } else {
-        let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
+        let asked: Vec<String> = route
+            .inputs
+            .iter()
+            .filter(|i| !i.secret && !i.file)
+            .filter_map(|i| values.get(&i.name).cloned())
+            .filter(|v| !unbrowse_learn::slots::bound_by_key(v))
+            .collect();
         let d = unbrowse_learn::fields::defaults_on(&all, &route.what, &asked, &route.root);
-        unbrowse_learn::fields::page_defaults(&answer.data, d, &asked)
+        let d = unbrowse_learn::fields::page_defaults(&answer.data, d, &asked);
+        if !route.judged.fields && !d.is_empty() && answer.data.to_string().len() >= unbrowse_learn::fields::WHOLE_UNDER {
+            learned_fields = Some(d.clone());
+        }
+        d
     };
     let (v, shown) = shown_of_read(route, values, answer, all, defaults, asked_for);
     let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
     let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
     let truncated = cut.map(|cut| Truncated::of(&route.id, cut, None));
     let error = cut_error(&route.what, truncated.as_ref(), &v);
-    serde_json::json!({ "ok": error.is_none(), "ms": ms, "data": v, "error": error, "paid_usdc": null, "paid_unb": null, "possible_commit": false, "retry": null, "truncated": truncated, "fields": shown, "browser": browser })
+    let reply = serde_json::json!({ "ok": error.is_none(), "ms": ms, "data": v, "error": error, "paid_usdc": null, "paid_unb": null, "possible_commit": false, "retry": null, "truncated": truncated, "fields": shown, "browser": browser });
+    (reply, learned_fields)
 }
 
 fn cut_error(goal: &str, truncated: Option<&Truncated>, data: &serde_json::Value) -> Option<String> {

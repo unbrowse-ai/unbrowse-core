@@ -519,7 +519,10 @@ fn keys(path: &str) -> Vec<&str> {
 /// exist and the goal does not ask for them, `headlines` matches `title` keys, variation and short-name checks traverse
 /// parameterised cache keys (`search()`), and a constant/all-zero money field never beats a varying or non-zero field
 /// for the asked thing (2026-12-05, UNB-377, UNB-378, UNB-382).
-pub const DEFAULTS_RULE: u32 = 12;
+/// 13: single-item goals ignore i18n/translation resource subtrees and deprioritise the page's own site/host name and
+/// interleave wanted words round-robin (reserving room for the record's own name), and a search's `saying` list never
+/// hijacks `main_list` when it holds none of the goal's asked fields while a multi-record list does (2026-12-05, UNB-392).
+pub const DEFAULTS_RULE: u32 = 13;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
 /// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the
@@ -901,12 +904,62 @@ fn looks_like(field: &Field, shape: Shape) -> bool {
     }
 }
 
+const I18N_ANCESTOR_EXACT: [&str; 7] = ["i18n", "l10n", "intl", "translations", "localization", "localizations", "locales"];
+const I18N_BUNDLE_QUALIFIERS: [&str; 10] = ["context", "bundle", "resources", "resource", "dict", "dictionary", "catalog", "messages", "strings", "map"];
+
+/// The page's own registrable domain label (`"acme"` from `https://www.acme.example/...`): a plain goal word matching
+/// the site's own name tells where to look, not which metadata or translation keys to fill the reply with ahead of the
+/// asked field.
+fn site_label(page: &str) -> Option<String> {
+    let host = url::Url::parse(page).ok()?.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let domain = psl::domain_str(&host)?;
+    let label = domain.split('.').next()?;
+    (label.chars().count() >= 2 && label.chars().any(char::is_alphabetic)).then(|| label.to_string())
+}
+
+/// Whether `path` sits inside an i18n/translation resource subtree (`translationContext.i18n.translations.resources.*`,
+/// `i18nBundle.*`, `locales.*`). Inspects ancestor keys before the leaf so a record's own localized-name leaf
+/// (`nameLocalized.localizedStringWithTranslationPreference`) is never treated as a translation bundle.
+fn is_i18n_path(path: &str) -> bool {
+    let ks = keys(path);
+    if ks.len() < 2 {
+        return false;
+    }
+    ks[..ks.len() - 1].iter().any(|k| {
+        let words = name_words(k);
+        words.iter().any(|w| I18N_ANCESTOR_EXACT.contains(&w.as_str()))
+            || (words.iter().any(|w| w == "translation") && words.iter().any(|w| I18N_BUNDLE_QUALIFIERS.contains(&w.as_str())))
+    })
+}
+
+fn goal_wants_i18n(goal_text: &str) -> bool {
+    goal_text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .flat_map(name_words)
+        .any(|w| matches!(w.as_str(), "i18n" | "l10n" | "intl" | "translation" | "translations" | "translate" | "locale" | "locales" | "localization" | "localizations"))
+}
+
+/// Whether `path` sits inside an HTTP request-envelope subtree (`requestContext.headers.*`, `headers.*`) echoed into
+/// SSR page state rather than the thing's own data.
+fn is_request_meta(path: &str) -> bool {
+    let ks = keys(path);
+    if ks.len() < 2 {
+        return false;
+    }
+    ks[..ks.len() - 1].iter().any(|k| {
+        let words = name_words(k);
+        words.iter().any(|w| w == "headers") || (words.iter().any(|w| w == "request") && words.iter().any(|w| w == "context"))
+    })
+}
+
 /// For a goal about one thing, the fields of that thing's own record the goal names, and the record's name. The record
 /// is an object outside every list that holds, as a value of its own, what the route was asked (`id: "tt0111161"`), or
 /// the last piece of its page's address when it was asked nothing; of several, the one holding most of the goal's
-/// fields, and of those the deepest (the record itself before the page around it). Its own fields are those with no list between it and them: the lists beside it (the titles like it, each with
-/// a rating of its own) and inside it (its videos) are other things. Nothing when no record names the thing, or the one
-/// that does holds none of the goal's fields.
+/// distinct non-site fields, and of those the deepest (the record itself before the page around it). Its own fields are
+/// those with no list between it and them: the lists beside it (the titles like it, each with a rating of its own) and
+/// inside it (its videos) are other things. Nothing when no record names the thing, or the one that does holds none of
+/// the goal's fields.
 fn things_own(usable: &[&Field], wanted: &[goal::Field], asked: &[String], page: &str) -> Vec<String> {
     let things: Vec<String> = if asked.is_empty() { goal::thing_of(page).into_iter().collect() } else { asked.to_vec() };
     let things: Vec<&str> = things.iter().map(|t| t.trim()).filter(|t| t.chars().count() >= 3).collect();
@@ -914,12 +967,20 @@ fn things_own(usable: &[&Field], wanted: &[goal::Field], asked: &[String], page:
     let names_it = |f: &Field| f.whole.as_deref().or(f.example.as_deref()).is_some_and(|v| things.iter().any(|t| v.trim().eq_ignore_ascii_case(t)));
     let mut records: Vec<&str> = usable.iter().filter(|f| outside(f) && names_it(f)).map(|f| parent(&f.path).unwrap_or("")).collect();
     records.dedup();
-    let own = |r: &str| -> Vec<&Field> { usable.iter().copied().filter(|f| outside(f) && (r.is_empty() || under(&f.path, r)) && f.path != r).collect() };
+    let site = site_label(page);
+    let primary_wanted: Vec<&goal::Field> = wanted
+        .iter()
+        .filter(|w| w.shape != Shape::Plain || !site.as_deref().is_some_and(|s| exact_word(s, &w.word)))
+        .collect();
+    let own = |r: &str| -> Vec<&Field> {
+        usable.iter().copied().filter(|f| outside(f) && (r.is_empty() || under(&f.path, r)) && f.path != r).collect()
+    };
     let rest = |f: &Field, r: &str| -> String { if r.is_empty() { f.path.clone() } else { f.path[r.len() + 1..].to_string() } };
-    let named_for = |r: &str| -> Vec<&Field> {
+    let named_for = |r: &str, active: &[&goal::Field]| -> (usize, Vec<&Field>) {
         let fields = own(r);
-        let mut out: Vec<&Field> = Vec::new();
-        for w in wanted {
+        let mut buckets: Vec<Vec<&Field>> = Vec::with_capacity(active.len());
+        let mut content_words = 0usize;
+        for w in active {
             let mut by_word: Vec<&Field> = fields
                 .iter()
                 .copied()
@@ -931,32 +992,71 @@ fn things_own(usable: &[&Field], wanted: &[goal::Field], asked: &[String], page:
             if by_word.iter().any(|f| keys(&rest(f, r)).iter().any(|k| name_words(k).iter().any(|x| exact_word(x, &w.word)))) {
                 by_word.retain(|f| keys(&rest(f, r)).iter().any(|k| name_words(k).iter().any(|x| exact_word(x, &w.word))));
             }
-            for f in by_word {
-                if !out.iter().any(|g| g.path == f.path) {
-                    out.push(f);
+            let mut seen_w: std::collections::HashSet<&str> = by_word.iter().map(|f| f.path.as_str()).collect();
+            for f in fields.iter().copied().filter(|f| f.kind != "long text" && looks_like(f, w.shape)) {
+                if seen_w.insert(f.path.as_str()) {
+                    by_word.push(f);
                 }
             }
-            for f in fields.iter().copied().filter(|f| f.kind != "long text" && looks_like(f, w.shape)) {
-                if !out.iter().any(|g| g.path == f.path) {
-                    out.push(f);
+            if by_word.is_empty() {
+                continue;
+            }
+            // Prefer real data over echoed HTTP request headers, leaf-key matches over ancestor-only matches,
+            // non-`__typename` fields, and shallower fields within the record.
+            by_word.sort_by_key(|f| {
+                let leaf_match = name_words(leaf(&f.path)).iter().any(|x| same_word(x, &w.word)) || looks_like(f, w.shape);
+                (is_request_meta(&f.path), leaf(&f.path) == "__typename", !leaf_match, keys(&rest(f, r)).len())
+            });
+            if by_word.iter().any(|f| !is_request_meta(&f.path)) {
+                content_words += 1;
+            }
+            buckets.push(by_word);
+        }
+        // Interleave buckets round-robin so one noisy word cannot fill all MOST_DEFAULTS slots before the asked field.
+        let mut out: Vec<&Field> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let max_len = buckets.iter().map(Vec::len).max().unwrap_or(0);
+        for idx in 0..max_len {
+            for bucket in &buckets {
+                if let Some(&f) = bucket.get(idx) {
+                    if seen.insert(f.path.as_str()) {
+                        out.push(f);
+                    }
                 }
             }
         }
-        out
+        (content_words, out)
     };
-    let Some((record, fields)) = records
-        .into_iter()
-        .map(|r| (r, named_for(r)))
-        .filter(|(_, held)| !held.is_empty())
-        .max_by_key(|(r, held)| (held.len(), keys(r).len()))
-    else {
+    let all_wanted: Vec<&goal::Field> = wanted.iter().collect();
+    let pick = |active: &[&goal::Field]| {
+        records
+            .iter()
+            .copied()
+            .map(|r| {
+                let (covered, held) = named_for(r, active);
+                (r, covered, held)
+            })
+            .filter(|(_, _, held)| !held.is_empty())
+            .max_by_key(|(r, covered, _)| (*covered, keys(r).len()))
+    };
+    let Some((record, _, fields)) = pick(&primary_wanted).or_else(|| {
+        (primary_wanted.len() < all_wanted.len()).then(|| pick(&all_wanted)).flatten()
+    }) else {
         return Vec::new();
     };
     let mut out: Vec<String> = fields.iter().map(|f| f.path.clone()).collect();
-    let mut names: Vec<&Field> = own(record).into_iter().filter(|f| can_name(f) && name_words(leaf(&f.path)).last().is_some_and(|w| NAMES.contains(&w.as_str()))).collect();
+    let mut names: Vec<&Field> = own(record)
+        .into_iter()
+        .filter(|f| !is_request_meta(&f.path) && can_name(f) && name_words(leaf(&f.path)).last().is_some_and(|w| NAMES.contains(&w.as_str())))
+        .collect();
     names.sort_by_key(|f| keys(&rest(f, record)).len());
-    let names = top_names(names.into_iter());
-    out.extend(names.into_iter().map(|f| f.path.clone()).filter(|p| !fields.iter().any(|f| &f.path == p)));
+    let extra_names: Vec<String> = top_names(names.into_iter())
+        .into_iter()
+        .map(|f| f.path.clone())
+        .filter(|p| !out.iter().any(|o| o == p))
+        .collect();
+    out.truncate(MOST_DEFAULTS.saturating_sub(extra_names.len()));
+    out.extend(extra_names);
     out.truncate(MOST_DEFAULTS);
     out
 }
@@ -982,6 +1082,11 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     let a_copy = |f: &Field| copied.iter().any(|c| under(&f.path, &c.part));
     let usable: Vec<&Field> =
         fields.iter().filter(|f| f.kind != "empty" && f.kind != "object" && (f.kind != "address" || goal_says(goal_text, &f.path)) && !in_a_menu(f) && !a_copy(f)).collect();
+    let usable: Vec<&Field> = if !goal_wants_i18n(goal_text) && usable.iter().any(|f| !is_i18n_path(&f.path)) {
+        usable.into_iter().filter(|f| !is_i18n_path(&f.path)).collect()
+    } else {
+        usable
+    };
     if goal::wants_one(goal_text) {
         let own = things_own(&usable, &wanted, &asked, page);
         if !own.is_empty() {
@@ -994,10 +1099,63 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     // records say back what was asked, anywhere inside them: a page's state holds bigger lists beside its results (a
     // catalog of every category, a filter's every brand), and the biggest was taken for the answer while the results
     // went unread. A record's words may sit deep in its parts (a card's `infoFields[].fields[].paragraph.text`): every
-    // list on the way down to them says the search back.
+    // list on the way down to them says the search back. A filter-state list that echoes the search string while
+    // holding none of the goal's asked fields (or none of its shaped money/date/version fields) must not hijack
+    // `main_list` away from a multi-record results list that holds them.
     let says_back = |f: &Field| !asked.is_empty() && f.whole.as_deref().or(f.example.as_deref()).is_some_and(|e| asked.iter().any(|a| e.to_lowercase().contains(a.as_str())));
     let saying: std::collections::HashSet<&str> = usable.iter().filter(|f| says_back(f)).flat_map(|f| lists_on_the_way(&f.path)).collect();
-    let main_list = richest_list_of(&usable, Some(&saying)).or_else(|| richest_list(&usable));
+    let mut list_stats: std::collections::HashMap<&str, (usize, bool)> = std::collections::HashMap::new();
+    let mut list_wanted_mask: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+    for f in &usable {
+        let rec = records_of(&f.path);
+        if !rec.is_empty() {
+            let entry = list_stats.entry(rec).or_insert((0, true));
+            entry.0 += 1;
+            entry.1 &= f.sole;
+        }
+        let mut mask = 0u64;
+        for (bit, w) in wanted.iter().take(64).enumerate() {
+            if holds(f, w) {
+                mask |= 1u64 << bit;
+            }
+        }
+        if mask != 0 {
+            for l in lists_on_the_way(&f.path) {
+                *list_wanted_mask.entry(l).or_default() |= mask;
+            }
+        }
+    }
+    let multi_lists: std::collections::HashSet<&str> = list_stats
+        .iter()
+        .filter(|(l, (_, sole))| !*sole && list_stats.iter().filter(|(m, _)| m.starts_with(*l)).map(|(_, (n, _))| *n).sum::<usize>() >= 3)
+        .map(|(l, _)| *l)
+        .collect();
+    let shaped_mask: u64 = wanted
+        .iter()
+        .take(64)
+        .enumerate()
+        .filter(|(_, w)| matches!(w.shape, Shape::Money | Shape::Date | Shape::ReleaseVersion))
+        .fold(0u64, |acc, (bit, _)| acc | (1u64 << bit));
+    let all_shaped: std::collections::HashSet<&str> = if shaped_mask != 0 {
+        multi_lists.iter().copied().filter(|l| (list_wanted_mask.get(l).copied().unwrap_or(0) & shaped_mask) != 0).collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let all_wanted: std::collections::HashSet<&str> =
+        multi_lists.iter().copied().filter(|l| list_wanted_mask.get(l).copied().unwrap_or(0) != 0).collect();
+    let main_list = if !all_shaped.is_empty() {
+        let saying_shaped: std::collections::HashSet<&str> = saying.iter().copied().filter(|l| all_shaped.contains(l)).collect();
+        richest_list_of(&usable, Some(&saying_shaped))
+            .or_else(|| richest_list_of(&usable, Some(&all_shaped)))
+            .or_else(|| richest_list(&usable))
+    } else if !all_wanted.is_empty() {
+        let saying_wanted: std::collections::HashSet<&str> = saying.iter().copied().filter(|l| all_wanted.contains(l)).collect();
+        richest_list_of(&usable, Some(&saying_wanted))
+            .or_else(|| richest_list_of(&usable, Some(&all_wanted)))
+            .or_else(|| richest_list(&usable))
+    } else {
+        richest_list_of(&usable, Some(&saying)).or_else(|| richest_list(&usable))
+    };
     // A look the goal asks for is the record's own: the nearest such field to the record's top, a list on the way
     // counted as a step down. A record's parts (each artist's pictures, each presale's start and end) have that look
     // too, and taken with it they filled the reply, which was then cut short of the records the page lists.
@@ -2837,6 +2995,207 @@ mod tests {
         assert!(
             chosen.iter().any(|p| p.contains("structuredDisplayPrice")),
             "multi-record stays list must keep listing prices: {chosen:?}"
+        );
+    }
+
+    /// 4 Dec 2026 fresh-install benchmark / 5 Dec 2026 post-C+F+G rerun (T30, UNB-392):
+    /// an IMDb title page answers its rating (`9.3`), not site-brand header or i18n translation strings.
+    #[test]
+    fn an_imdb_title_page_answers_its_rating_not_translation_strings() {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/answers/title-state-and-titles-like-it.json"),
+        )
+        .unwrap();
+        let mut answer: Value = serde_json::from_str(&text).unwrap();
+        let mut resources = Map::new();
+        for key in [
+            "accountSettings_email_preferences_imdb_info_account_only_label",
+            "accountSettings_email_preferences_imdb_info_page_title",
+            "accountSettings_email_preferences_imdb_info_send_me_radio_label",
+            "accountSettings_imdb_faq_link_text",
+            "accountSettings_imdb_pro_account_link_text",
+            "chart_imdb_charts",
+            "chart_sidebar_insights_avg_imdb",
+            "chart_sidebar_insights_avg_imdb_aria",
+            "chart_sidebar_insights_avg_imdb_star_aria",
+            "common_affiliate_update_imdb_policy",
+            "common_ariaLabels_IMDbRating",
+            "common_imdb_app",
+            "common_imdb_pro",
+            "common_sort_by_imdb_rating",
+            "conversionPage_imdb_account_label",
+            "footer_imdb_copyright",
+            "user_profile_imdb_watch_history",
+            "user_settings_imdb_notifications",
+        ] {
+            resources.insert(key.into(), json!(format!("IMDb rating: {{rating}} ({key})")));
+        }
+        resources.insert("common_title".into(), json!("Title"));
+        resources.insert("accountSettings_privacy_settings_ratings_heading".into(), json!("Ratings"));
+        resources.insert("accountSettings_blocked_users_count".into(), json!("{count} blocked users"));
+        resources.insert("active_user_card_logged_out_body".into(), json!("Sign in"));
+        let page_props = answer["props"]["pageProps"].as_object_mut().unwrap();
+        page_props.insert(
+            "requestContext".into(),
+            json!({
+                "headers": {
+                    "x-amzn-waf-imdb-opf-present": "true",
+                    "user-agent": "Mozilla/5.0"
+                }
+            }),
+        );
+        page_props.insert(
+            "translationContext".into(),
+            json!({ "i18n": { "translations": { "default": { "resources": Value::Object(resources) } } } }),
+        );
+        let goal = "IMDb user rating out of 10 for The Shawshank Redemption";
+        let page = "https://www.imdb.com/title/tt0111161/";
+        let chosen = defaults_on(&paths(&answer), goal, &["title".into(), "tt0111161".into()], page);
+        assert!(
+            chosen.iter().any(|p| p == "props.pageProps.aboveTheFoldData.ratingsSummary.aggregateRating"),
+            "IMDb title page must keep aggregateRating 9.3, got: {chosen:?}"
+        );
+        assert!(
+            !chosen.iter().any(|p| p.contains("translationContext.i18n.translations")),
+            "i18n translation templates must not crowd out the rating, got: {chosen:?}"
+        );
+        assert_eq!(
+            project(&answer, &chosen)["props"]["pageProps"]["aboveTheFoldData"]["ratingsSummary"]["aggregateRating"],
+            9.3
+        );
+
+        // General check on a non-IMDb Next.js single-item page with brand config + i18n keys ahead of its score.
+        let mut brand_config = Map::new();
+        let mut i18n_strings = Map::new();
+        for i in 0..18 {
+            brand_config.insert(format!("acme_banner_{i}"), json!(format!("Acme feature {i}")));
+            i18n_strings.insert(format!("acme_score_label_{i}"), json!(format!("Acme score: {{score}} {i}")));
+        }
+        let other = json!({
+            "props": {
+                "pageProps": {
+                    "slug": "elden-ring",
+                    "siteConfig": Value::Object(brand_config),
+                    "i18n": { "translations": { "resources": Value::Object(i18n_strings) } },
+                    "item": {
+                        "id": "elden-ring",
+                        "title": "Elden Ring",
+                        "scoreSummary": { "userScore": 9.1, "criticScore": 96 }
+                    }
+                }
+            }
+        });
+        let other_chosen = defaults_on(
+            &paths(&other),
+            "Acme user score out of 10 for Elden Ring",
+            &["game".into(), "elden-ring".into()],
+            "https://www.acme.example/game/elden-ring/",
+        );
+        assert!(
+            other_chosen.iter().any(|p| p == "props.pageProps.item.scoreSummary.userScore"),
+            "brand/i18n keys must not crowd out asked score on another Next.js page: {other_chosen:?}"
+        );
+        assert!(
+            !other_chosen.iter().any(|p| p.contains(".i18n.translations.")),
+            "i18n translation keys must not be returned on another Next.js page: {other_chosen:?}"
+        );
+    }
+
+    /// 4 Dec 2026 fresh-install benchmark / 5 Dec 2026 post-C+F+G rerun (T11, UNB-392):
+    /// when a stay search replay only echoes the city query in `filters.filterState[]` while stay titles name wards,
+    /// the filter array must not hijack `main_list` and crowd `searchResults[].title` / `mapSearchResults[].title` out.
+    #[test]
+    fn stay_search_results_keep_listing_titles_when_only_filter_chips_echo_the_city() {
+        let stay = |id: usize, title: &str, name: &str, price: &str, total: &str| json!({
+            "title": title,
+            "nameLocalized": { "localizedStringWithTranslationPreference": name },
+            "avgRatingA11yLabel": format!("4.8{id} out of 5 average rating"),
+            "demandStayListing": { "id": format!("listing-{id}"), "nameLocale": "en-SG" },
+            "contextualPictures": [{ "picture": format!("https://img.stays.example/{id}.jpg") }],
+            "structuredDisplayPrice": {
+                "primaryLine": {
+                    "price": total,
+                    "accessibilityLabel": format!("{total} for 5 nights"),
+                    "orderedComponents": [{ "originalPrice": "$520 SGD" }, { "discountedPrice": total }]
+                },
+                "explanationData": {
+                    "priceDetails": [{
+                        "items": [
+                            { "priceString": price, "description": format!("5 nights x {price}") },
+                            { "priceString": "-$30 SGD", "description": "Long stay discount" }
+                        ]
+                    }]
+                }
+            }
+        });
+        let stays = vec![
+            stay(1, "Rental unit in Naniwa Ward", "Namba 1 Station Apartment", "$104 SGD", "$484 SGD"),
+            stay(2, "Serviced apartment in Nishinari Ward", "Hotel THE ONE Shin-imamiya", "$82 SGD", "$390 SGD"),
+            stay(3, "Studio in Chuo Ward", "WONZ HOTEL Double Room", "$95 SGD", "$445 SGD"),
+            stay(4, "Guest room in Kita Ward", "Umeda Sky Loft", "$110 SGD", "$520 SGD"),
+        ];
+        let answer = json!({
+            "niobeClientData": [[
+                "StaysSearch:replay",
+                {
+                    "data": {
+                        "presentation": {
+                            "staysSearch": {
+                                "results": {
+                                    "filters": {
+                                        "filterState": [
+                                            { "key": "query", "value": { "stringValue": "Osaka", "__typename": "StringFilterValue" } },
+                                            { "key": "placeId", "value": { "stringValue": "ChIJ4eIGNFXmAGAR5y9q5G7BW8U", "__typename": "StringFilterValue" } },
+                                            { "key": "searchMode", "value": { "stringValue": "regular_search", "__typename": "StringFilterValue" } },
+                                            { "key": "tab", "value": { "stringValue": "homes", "__typename": "StringFilterValue" } }
+                                        ]
+                                    },
+                                    "searchResults": stays,
+                                    "staysSearchAnnouncements": [
+                                        { "media": { "lottie": { "iconUrl": "https://assets.stays.example/a.json" } } },
+                                        { "media": { "lottie": { "iconUrl": "https://assets.stays.example/b.json" } } }
+                                    ],
+                                    "sectionConfiguration": {
+                                        "pageTitleSections": {
+                                            "sections": [
+                                                { "sectionData": { "educationMessage": { "animatedIcon": { "iconUrl": "https://assets.stays.example/c.json" } } } },
+                                                { "sectionData": { "educationMessage": { "animatedIcon": { "iconUrl": "https://assets.stays.example/d.json" } } } }
+                                            ]
+                                        },
+                                        "interleavedSections": {
+                                            "sections": [
+                                                { "sectionData": { "content": { "text": { "title": "$70 - $1,200" } } } },
+                                                { "sectionData": { "content": { "text": { "title": "$90 - $1,500" } } } }
+                                            ]
+                                        }
+                                    }
+                                },
+                                "mapResults": {
+                                    "mapSearchResults": stays
+                                }
+                            }
+                        }
+                    }
+                }
+            ]]
+        });
+        let chosen = defaults_on(
+            &paths(&answer),
+            "search stays in Osaka with listing names, prices and links",
+            &["Osaka".into(), "homes".into()],
+            "https://www.stays.example/s/Osaka/homes",
+        );
+        assert!(
+            !chosen.iter().any(|p| p.contains("filterState")),
+            "filterState must not hijack main_list, got: {chosen:?}"
+        );
+        assert!(
+            chosen.iter().any(|p| p.ends_with("searchResults[].title") || p.ends_with("mapSearchResults[].title")),
+            "stay search must keep searchResults[].title or mapSearchResults[].title, got: {chosen:?}"
+        );
+        assert!(
+            chosen.iter().any(|p| p.contains("structuredDisplayPrice")),
+            "stay search must keep stay prices, got: {chosen:?}"
         );
     }
 }
