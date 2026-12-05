@@ -86,6 +86,24 @@ class SecretScan(unittest.TestCase):
             lines, ok = secret_scan.scan(top, self.binary)
             self.assertTrue(ok, lines)
 
+    def test_tracked_symlinks_and_large_files_are_scanned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            top = repo(pathlib.Path(tmp) / "r", {"a.txt": "x\n"})
+            (top / "link_home").symlink_to(FAKE_HOME)
+            (top / "link_token").symlink_to(f"../{FAKE_TOKEN}")
+            outside = pathlib.Path(tmp) / "outside.txt"
+            outside.write_text(f'TOKEN = "{FAKE_TOKEN}"\n')
+            (top / "link_outside").symlink_to("../outside.txt")
+            (top / "big.txt").write_text(("a" * 6_000_000) + f'\nTOKEN = "{FAKE_TOKEN}"\n')
+            subprocess.run(["git", "add", "-A"], cwd=top, check=True)
+            lines, ok = secret_scan.scan(top, self.binary)
+            self.assertFalse(ok)
+            joined = "\n".join(lines)
+            self.assertIn("link_home:1: home-folder", joined)
+            self.assertIn("link_token:1: github-pat", joined)
+            self.assertNotIn("link_outside", joined, "untracked symlink targets must not be read or copied")
+            self.assertIn("big.txt:2: github-pat", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

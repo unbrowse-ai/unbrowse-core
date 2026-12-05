@@ -6985,3 +6985,114 @@ fn steve_qa_a_place_id_the_site_listed_is_never_said_as_the_session() {
     let _ = std::fs::remove_dir_all(&home);
     assert!(heard.contains(&link), "UNB-300: a listed place's id was said as the session: {heard}");
 }
+
+#[test]
+fn a_single_item_goal_accepts_a_rendered_page_with_one_dateline() {
+    let body: &'static str = Box::leak(
+        json!({
+            "title": "Release Report",
+            "text": "Release Report\nPublished 2026-12-05\nSummary of the release findings."
+        })
+        .to_string()
+        .into_boxed_str(),
+    );
+    let (home, rt, node, agent, port) = node_and_site("single-dateline-page", vec![(200, body)]);
+    let url = format!("http://127.0.0.1:{port}/articles/release-report");
+    let route: store::Route = serde_json::from_value(json!({
+        "id": "single-dateline-page", "site": "127.0.0.1", "what": "read the article date", "method": "GET", "path": "/articles/release-report", "root": url,
+        "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
+        "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/articles/release-report"), "needs_browser": false, "fields": [] }] }
+    }))
+    .unwrap();
+    store::save_route(&route).unwrap();
+    let ask = DoBody {
+        goal: "get the publication date of the article".into(),
+        url: format!("http://127.0.0.1:{port}/articles/release-report"),
+        inputs: HashMap::new(),
+        session: String::new(),
+        browser: "never".into(),
+        fields: Vec::new(),
+        many: true,
+        budget_usdc: None,
+    };
+    let reply = rt.block_on(do_goal(&node, &agent, ask)).expect("rendered page with one date answers wants_one goal");
+    assert_eq!((reply["how"].as_str(), reply["route"]["id"].as_str()), (Some("called"), Some("single-dateline-page")), "{reply}");
+    assert_eq!(reply["result"]["browser"], false, "{reply}");
+    assert!(reply["result"]["data"].to_string().contains("2026-12-05"), "{reply}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn structured_non_link_replies_keep_their_fields_over_embedded_markup() {
+    let markup: String = (0..24)
+        .map(|i| format!(r#"<p><a href="/docs/section-{i}">Section {i} documentation guide with extra detail to cross markup threshold</a></p>"#))
+        .collect();
+    let repo_body: &'static str = Box::leak(
+        json!({
+            "payload": {
+                "repo": {
+                    "repoName": "serde",
+                    "stargazerCount": 11108,
+                    "star": { "viewerHasStarred": false, "canStar": false },
+                    "readmeHtml": format!("<article><h1>Serde</h1>{markup}</article>")
+                }
+            }
+        })
+        .to_string()
+        .into_boxed_str(),
+    );
+    let (home, rt, node, agent, port) = node_and_site("non-link-one", vec![(200, repo_body)]);
+    let url = format!("http://127.0.0.1:{port}/repo?q=lamps");
+    let mut route = a_lamps_route_on("non-link-one", port);
+    route.what = "get repository stars".into();
+    route.root = url.clone();
+    store::save_route(&route).unwrap();
+    let ask = DoBody {
+        goal: "get repository stars".into(),
+        url,
+        inputs: HashMap::new(),
+        session: String::new(),
+        browser: "never".into(),
+        fields: Vec::new(),
+        many: true,
+        budget_usdc: None,
+    };
+    let reply = rt.block_on(do_goal(&node, &agent, ask)).expect("single-item structured JSON answers stars goal");
+    assert_eq!(reply["how"], "called", "{reply}");
+    assert_eq!(reply["result"]["data"]["payload"]["repo"]["stargazerCount"], 11108, "{reply}");
+    let _ = std::fs::remove_dir_all(&home);
+
+    let list_body: &'static str = Box::leak(
+        json!({
+            "items": [
+                { "name": "Desk Lamp", "price": "$29.00" },
+                { "name": "Floor Lamp", "price": "$59.00" },
+                { "name": "Wall Sconce", "price": "$45.00" },
+                { "name": "Table Lamp", "price": "$39.00" }
+            ],
+            "promoHtml": format!("<section>{markup}</section>")
+        })
+        .to_string()
+        .into_boxed_str(),
+    );
+    let (home2, rt2, node2, agent2, port2) = node_and_site("non-link-list", vec![(200, list_body)]);
+    let url2 = format!("http://127.0.0.1:{port2}/shop?q=lamps");
+    let mut route2 = a_lamps_route_on("non-link-list", port2);
+    route2.what = "list product names and prices".into();
+    route2.root = url2.clone();
+    store::save_route(&route2).unwrap();
+    let ask2 = DoBody {
+        goal: "list product names and prices".into(),
+        url: url2,
+        inputs: HashMap::new(),
+        session: String::new(),
+        browser: "never".into(),
+        fields: Vec::new(),
+        many: true,
+        budget_usdc: None,
+    };
+    let reply2 = rt2.block_on(do_goal(&node2, &agent2, ask2)).expect("list structured JSON answers prices goal");
+    assert_eq!(reply2["how"], "called", "{reply2}");
+    assert_eq!(reply2["result"]["data"]["items"].as_array().map(Vec::len), Some(4), "{reply2}");
+    let _ = std::fs::remove_dir_all(&home2);
+}
