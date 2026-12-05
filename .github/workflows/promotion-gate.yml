@@ -26,7 +26,7 @@ jobs:
     permissions:
       contents: read
     name: Promotion gate, harness
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/')) }}
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,7 +50,7 @@ jobs:
           [ "$status" = 1 ] || { echo "::error::the gate did not refuse the 17 November baseline (exit $status)"; exit 1; }
 
   release:
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'pull_request' && github.base_ref == 'main' && !startsWith(github.head_ref, 'revert/')) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'pull_request' && github.base_ref == 'main') }}
     permissions:
       contents: read
       actions: read

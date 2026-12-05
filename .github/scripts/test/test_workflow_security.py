@@ -32,7 +32,7 @@ def _triggers(doc):
     return dict(on)
 
 
-def _evaluate(expr, draft, same_repo, head_ref="feat/x"):
+def _evaluate(expr, draft, same_repo):
     """A job's `if` for one pull request, every other operand at its most permissive (true).
 
     GitHub's && binds tighter than ||, as Python's and/or do; status functions (always(), success()) are true.
@@ -40,8 +40,6 @@ def _evaluate(expr, draft, same_repo, head_ref="feat/x"):
     expr = expr.strip()
     if expr.startswith("${{") and expr.endswith("}}"):
         expr = expr[3:-2]
-    expr = expr.replace("startsWith(github.head_ref, 'revert/')", repr(head_ref.startswith("revert/")))
-    expr = expr.replace("startsWith(github.ref, 'refs/heads/revert/')", "False")
     expr = expr.replace("github.event.pull_request.draft", repr(draft))
     expr = expr.replace("github.event.pull_request.head.repo.full_name == github.repository", repr(same_repo))
     expr = re.sub(r"\b(?:always|success|failure|cancelled)\(\)", "True", expr)
@@ -126,8 +124,6 @@ def _opens_with(cond, guard):
 def _runs_for_a_fork(cond):
     """A job's `if` on a fork's ready pull request, every other operand at its most permissive."""
     cond = cond.replace("github.event_name != 'pull_request'", "false").replace("github.event_name == 'pull_request'", "true")
-    cond = cond.replace("startsWith(github.head_ref, 'revert/')", "false")
-    cond = cond.replace("startsWith(github.ref, 'refs/heads/revert/')", "false")
     cond = re.sub(r"\b(?:startsWith|endsWith|contains)\([^()]*\)", "true", cond)
     return _evaluate(cond, False, False)
 
@@ -139,10 +135,7 @@ def _credential_free_problems(doc, text):
     problems = []
     if re.search(r"\$\{\{\s*secrets\.", text):
         problems.append("names a secret")
-    # Only job-level `if:` expressions may skip `revert/*` via `!startsWith(github.head_ref, 'revert/')`;
-    # no step, env, checkout, or other field may read the pull request's head.
-    without_revert_if = re.sub(r"(?m)^(    if:[^\n]*)!startsWith\(github\.head_ref, 'revert/'\)", r"\1", text)
-    if re.search(r"pull_request\.head|refs/pull/|github\.head_ref", without_revert_if):
+    if re.search(r"pull_request\.head|refs/pull/|github\.head_ref", text):
         problems.append("reads the pull request's head")
     if doc.get("permissions") != {}:
         problems.append("workflow permissions are not {}")
@@ -797,7 +790,6 @@ class WorkflowSecurityTest(unittest.TestCase):
             for draft, same_repo in ((True, True), (False, False), (True, False)):
                 self.assertFalse(_evaluate(cond, draft, same_repo), f"job {name} runs for draft={draft} same_repo={same_repo}")
             self.assertTrue(_evaluate(cond, False, True), f"job {name} never runs on a ready same-repo pull request")
-            self.assertFalse(_evaluate(cond, False, True, head_ref="revert/0123456789ab"), f"job {name} runs on a revert/* PR")
 
     def test_pr_agent_checks_the_credential_is_only_in_its_environment(self):
         jobs = self._pr_doc()["jobs"]
@@ -826,12 +818,10 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertIn("security", [needs] if isinstance(needs, str) else needs, f"job {name} starts before the security test passed")
         self.assertNotIn("secrets", str(jobs["build"]))
         self.assertNotIn("environment", jobs["build"])
-        # The pull request's head is read for two things only: which repository it came from, and job-level `if:` skips
-        # on `revert/*` branches (never in steps, env, or checkouts).
+        # The pull request's head is read for one thing only: which repository it came from.
         text = PR_AGENT_CHECKS.read_text()
         self.assertEqual(set(re.findall(r"pull_request\.head\.[\w.]+", text)), {"pull_request.head.repo.full_name"})
-        without_revert_if = re.sub(r"(?m)^(    if:[^\n]*)startsWith\(github\.head_ref, 'revert/'\)", r"\1", text)
-        self.assertNotRegex(without_revert_if, r"refs/pull/|github\.head_ref")
+        self.assertNotRegex(text, r"refs/pull/|github\.head_ref")
         # No other workflow may use the environment, so only these guarded runs can reach what it holds.
         for workflow in [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]:
             if workflow == PR_AGENT_CHECKS:
@@ -865,12 +855,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         jobs = self._pr_doc()["jobs"]
         verdict = jobs["verdict"]
         self.assertEqual(verdict["name"], "PR agent checks")
-        self.assertEqual(
-            verdict["if"],
-            "always() && !(github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'revert/'))",
-        )
-        self.assertTrue(_evaluate(verdict["if"], False, False, head_ref="revert/evil"), "a fork named revert/* must still run verdict")
-        self.assertFalse(_evaluate(verdict["if"], False, True, head_ref="revert/0123456789ab"), "same-repo revert/* skips verdict")
+        self.assertEqual(verdict["if"], "always()")
         self.assertEqual(verdict.get("permissions"), {})
         self.assertNotIn("secrets", str(verdict))
         self.assertNotIn("environment", verdict)
@@ -1092,13 +1077,12 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertIn("github.event.pull_request.number", doc["concurrency"]["group"])
         jobs = doc["jobs"]
         self.assertEqual(set(jobs), {"scope", "check", "coverage", "verdict"})
-        # A draft is the point: no job waits for ready (only `revert/*` PRs are skipped), so nothing is held back for want of a credential.
+        # A draft is the point: no job waits for ready, so nothing is held back for want of a credential.
         for name in ("scope", "coverage"):
-            self.assertEqual(jobs[name].get("if"), "${{ !startsWith(github.head_ref, 'revert/') }}", f"job {name} skips more than revert/*")
+            self.assertNotIn("if", jobs[name], f"job {name} is skipped for some pull requests")
         self.assertIn("needs.scope.result != 'success' || needs.scope.outputs.qa == 'true'", jobs["check"]["if"])
-        self.assertIn("!startsWith(github.head_ref, 'revert/')", jobs["check"]["if"])
         self.assertNotIn("draft", jobs["check"]["if"])
-        self.assertEqual(jobs["verdict"]["if"], "${{ always() && !startsWith(github.head_ref, 'revert/') }}")
+        self.assertEqual(jobs["verdict"]["if"], "always()")
         self.assertEqual(jobs["verdict"]["needs"], ["scope", "check", "coverage"])
         run = jobs["verdict"]["steps"][-1]["run"]
         self.assertIn("length == 3", run)
@@ -1119,7 +1103,6 @@ class WorkflowSecurityTest(unittest.TestCase):
             "a saved cache": text.replace("actions/cache/restore@", "actions/cache@", 1),
             "Lewis's machine": re.sub(r"runs-on: [^\n]+", "runs-on: [self-hosted, linux, x64]", text, count=1),
             "the head": text.replace("DRAFT: ${{ github.event.pull_request.draft }}", "DRAFT: ${{ github.event.pull_request.head.ref }}"),
-            "head_ref in a step": text.replace("DRAFT: ${{ github.event.pull_request.draft }}", "DRAFT: ${{ github.head_ref }}"),
             "a kept token": text.replace("persist-credentials: false", "persist-credentials: true", 1),
         }
         for what, bad in planted.items():

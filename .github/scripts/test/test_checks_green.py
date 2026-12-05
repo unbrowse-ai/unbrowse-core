@@ -249,7 +249,7 @@ esac
             self.assertEqual(shown.stdout, "one", "the branch holds the tree from before the commit")
             calls = log.read_text()
             self.assertIn(f"pr create --repo o/r --base staging --head {branch}", calls)
-            self.assertNotIn("workflow run", calls, "revert PRs must not start CI")
+            self.assertIn(f"workflow run ci.yml --repo o/r --ref {branch}", calls)
             self.assertNotIn("merge", calls.replace("pr create", ""), "it merges nothing")
 
 
