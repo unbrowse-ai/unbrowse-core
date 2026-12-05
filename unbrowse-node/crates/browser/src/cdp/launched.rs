@@ -145,32 +145,55 @@ fn command_line_names_profile(cmdline: &str, profile: &str, case_insensitive: bo
         (cmdline.into(), needle.into())
     };
     let bytes = hay.as_bytes();
-    let mut quote_at = vec![None; bytes.len() + 1];
-    let mut active: Option<u8> = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        quote_at[i] = active;
-        if matches!(b, b'"' | b'\'') {
-            if active == Some(b) {
-                active = None;
-            } else if active.is_none() {
-                active = Some(b);
+    // Collect balanced quoted spans `(open, close)` that begin at an argument/value boundary and end at a closing
+    // quote followed by end-of-line, whitespace, or a path separator. Unmatched literal apostrophes in Unix `ps`
+    // output (e.g. `/Users/O'Brien/Chrome` or `/opt/Chrome 'Beta/chrome`) do not open a span, balanced earlier quotes
+    // (e.g. `/opt/Chromium 'Beta'/chrome`) close before the profile flag, and an unrelated quoted argument that merely
+    // mentions the profile inside text (e.g. `"--label=backup of C:\profiles\try-1 today"`) encloses the match so it
+    // is rejected unless the quoted span itself is `"path"` or `"--flag=path"`.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let at_open_boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'=');
+        if matches!(b, b'"' | b'\'') && at_open_boundary {
+            let mut j = i + 1;
+            let mut found_close = None;
+            while j < bytes.len() {
+                if bytes[j] == b
+                    && (j + 1 == bytes.len()
+                        || matches!(bytes[j + 1], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'\\'))
+                {
+                    found_close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(close) = found_close {
+                spans.push((i, close));
+                i = close + 1;
+                continue;
             }
         }
+        i += 1;
     }
-    quote_at[bytes.len()] = active;
     let mut start = 0;
     while let Some(rel) = hay[start..].find(pat.as_ref()) {
         let at = start + rel;
         let end = at + pat.len();
         let after_sep = if matches!(bytes.get(end).copied(), Some(b'\\' | b'/')) { end + 1 } else { end };
-        let matched = match quote_at[at] {
-            Some(q) => {
-                let before_ok = at > 0 && (bytes[at - 1] == q || bytes[at - 1] == b'=');
-                let after_ok = bytes.get(after_sep).copied() == Some(q);
-                before_ok && after_ok
+        let before = if at >= 4 && &bytes[at - 4..at] == br"\\?\" { at - 4 } else { at };
+        let enclosed = spans.iter().find(|&&(open, close)| open < at && after_sep <= close).copied();
+        let matched = match enclosed {
+            Some((open, close)) => {
+                let starts_value = before == open + 1
+                    || (before > open + 1
+                        && bytes[before - 1] == b'='
+                        && !bytes[open + 1..before - 1].iter().any(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n')));
+                starts_value && after_sep == close
             }
             None => {
-                let before_ok = at == 0 || matches!(bytes[at - 1], b' ' | b'\t' | b'=');
+                let before_ok = before == 0 || matches!(bytes[before - 1], b' ' | b'\t' | b'=');
                 let after_ok = matches!(bytes.get(after_sep).copied(), None | Some(b' ' | b'\t' | b'\r' | b'\n'));
                 before_ok && after_ok
             }
@@ -451,6 +474,84 @@ mod every_system_tests {
                 false
             ),
             "non-ASCII prefix mismatch must advance cleanly along UTF-8 char boundaries"
+        );
+    }
+
+    /// Regression (Nov 27 vs staging, B3): Unix `ps -o command=` output with an apostrophe in `$HOME` (e.g. `O'Brien`)
+    /// must not trip quote tracking, and Windows command lines carrying a `\\?\` verbatim prefix must still match.
+    #[test]
+    fn command_line_names_profile_handles_apostrophe_paths_and_windows_verbatim_prefix() {
+        assert!(
+            command_line_names_profile(
+                "/Users/O'Brien/Chrome --user-data-dir=/Users/O'Brien/.unbrowse/profiles/shop.example --headless",
+                "/Users/O'Brien/.unbrowse/profiles/shop.example",
+                false
+            ),
+            "apostrophe in Unix ps command line must not open an unmatched quote"
+        );
+        assert!(
+            command_line_names_profile(
+                "/opt/Chromium 'Beta'/chrome --user-data-dir=/tmp/profile --headless",
+                "/tmp/profile",
+                false
+            ),
+            "quoted directory segment in executable path must not hide the real profile"
+        );
+        assert!(
+            !command_line_names_profile(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" "--user-data-dir=C:\My Profiles\try-1 backup""#,
+                r"C:\My Profiles\try-1",
+                true
+            ),
+            "quoted whole flag with sibling suffix must still be rejected"
+        );
+        assert!(
+            command_line_names_profile(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir=\\?\C:\profiles\try-1 --headless"#,
+                r"C:\profiles\try-1",
+                true
+            ),
+            "unquoted Windows \\\\?\\ verbatim prefix in cmdline must match profile"
+        );
+        assert!(
+            command_line_names_profile(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="\\?\C:\profiles\my shop" --headless"#,
+                r"C:\profiles\my shop",
+                true
+            ),
+            "quoted Windows \\\\?\\ verbatim prefix in cmdline must match profile"
+        );
+        assert!(
+            !command_line_names_profile(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="\\?\C:\profiles\try-1 backup" --headless"#,
+                r"C:\profiles\try-1",
+                true
+            ),
+            "quoted Windows \\\\?\\ sibling path must still be rejected"
+        );
+        assert!(
+            !command_line_names_profile(
+                r#"backup.exe "--label=backup of C:\profiles\try-1 today""#,
+                r"C:\profiles\try-1",
+                true
+            ),
+            "profile mentioned inside an unrelated quoted argument must not authorize killing the process"
+        );
+        assert!(
+            !command_line_names_profile(
+                r#"backup.exe "prefix --user-data-dir=C:\profiles\try-1""#,
+                r"C:\profiles\try-1",
+                true
+            ),
+            "flag text after whitespace inside a quoted argument must not match"
+        );
+        assert!(
+            command_line_names_profile(
+                "/opt/Chrome 'Beta/chrome --user-data-dir=/Users/O'Brien/.unbrowse/profiles/shop.example --headless",
+                "/Users/O'Brien/.unbrowse/profiles/shop.example",
+                false
+            ),
+            "unmatched leading quote in executable plus apostrophe in profile path must still match"
         );
     }
 
