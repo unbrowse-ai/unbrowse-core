@@ -85,7 +85,7 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     // The page's chrome is not its answer: a search's results sit below a header's menu and a footer's links, and a
     // menu of a hundred labels would spend the text budget before the results are reached (Food Network's search
     // answered with its own navigation). Scripts and styles were already out; nav, header, footer and aside go too.
-    let skipped = chrome(&doc, CHROME);
+    let skipped = with_bylines(&doc, chrome(&doc, CHROME));
     let text_under = |root: scraper::ElementRef<'_>| {
         let mut text = String::new();
         for node in root.descendants() {
@@ -156,6 +156,56 @@ const CONTROLS: &str = "label, option, select, button, textarea, input";
 
 /// The elements a page sets its text in blocks of: one block is one thing it says (a line of a result, a heading).
 const BLOCKS: [&str; 26] = ["p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th", "dd", "dt", "div", "section", "article", "tr", "ul", "ol", "table", "main", "figure", "figcaption", "blockquote", "pre", "dl", "form"];
+
+/// The sections a page's site names in its own links, menus and footers included: the first piece of the path of each
+/// link to the page's own site (`/flights`, `/hotels`, `/attractions/index.html`), when it is one word of letters, four
+/// or more, lowercased and without a plural `s`. A site that sells several things links to each of them; a word of one
+/// of them in a call's own address says which of them the call is about.
+pub fn sections(body: &str, base: &url::Url) -> std::collections::BTreeSet<String> {
+    let doc = Html::parse_document(body);
+    let sel = Selector::parse("a[href]").expect("static selector");
+    let host = base.host_str().unwrap_or_default();
+    doc.select(&sel)
+        .filter_map(|a| base.join(a.value().attr("href")?).ok())
+        .filter(|u| u.host_str().is_some_and(|h| crate::identity::same_site(h, host)))
+        .filter_map(|u| {
+            let first = u.path_segments()?.find(|p| !p.is_empty())?.to_lowercase();
+            let word = first.strip_suffix(".html").or_else(|| first.strip_suffix(".htm")).unwrap_or(&first).to_string();
+            (word.chars().count() >= 4 && word.chars().all(|c| c.is_ascii_alphabetic())).then(|| singular(&word))
+        })
+        .collect()
+}
+
+/// A word without its plural `s` (`hotels`, `attractions`), as [`sections`] and its readers compare words.
+pub fn singular(word: &str) -> String {
+    match word.strip_suffix('s') {
+        Some(stem) if !word.ends_with("ss") && stem.chars().count() >= 3 => stem.to_string(),
+        _ => word.to_string(),
+    }
+}
+
+/// `skipped` less an article's own aside that holds its byline: an `<address>` there names the article's author (the
+/// HTML standard's contact for its nearest article), and its dateline sits beside it. That aside is the article's, not
+/// the frame every page of the site repeats; what is chrome inside it (a share bar's nav, a script) stays out. A news
+/// article set its author and date there, and the page read as holding no date (4 Dec 2026 fresh-install benchmark,
+/// T24).
+fn with_bylines(doc: &Html, mut skipped: std::collections::HashSet<ego_tree::NodeId>) -> std::collections::HashSet<ego_tree::NodeId> {
+    let asides = Selector::parse("article aside").expect("static selector");
+    let byline = Selector::parse("address").expect("static selector");
+    let inner = Selector::parse(CHROME).expect("static selector");
+    for aside in doc.select(&asides) {
+        let framed = aside.parent().is_some_and(|p| skipped.contains(&p.id()));
+        if framed || aside.select(&byline).next().is_none() {
+            continue;
+        }
+        let nested: std::collections::HashSet<ego_tree::NodeId> =
+            aside.select(&inner).filter(|e| e.id() != aside.id()).flat_map(|e| e.descendants().map(|n| n.id())).collect();
+        for n in aside.descendants().filter(|n| !nested.contains(&n.id())) {
+            skipped.remove(&n.id());
+        }
+    }
+    skipped
+}
 
 /// Every node under an element `selector` names.
 fn chrome(doc: &Html, selector: &str) -> std::collections::HashSet<ego_tree::NodeId> {
@@ -677,6 +727,41 @@ mod tests {
         }
     }
     use super::*;
+
+    /// An article's own aside that holds its byline (`<address>`) is the article's, read with it; the share bar inside
+    /// it and the site's sidebar outside the article stay out (4 Dec 2026 fresh-install benchmark, T24: the Guardian's
+    /// byline and dateline sat in the article's aside and the page read as holding no date).
+    #[test]
+    fn an_articles_own_byline_aside_is_read_with_the_article() {
+        let base = url::Url::parse("https://news.example/tech/2026/dec/04/a-story").unwrap();
+        let body = r#"<html><head><title>A story</title></head><body><main><article>
+            <h1>A story headline</h1>
+            <aside><address>By Jo Writer</address><details><summary>Thu 4 Dec 2026 10.00 GMT</summary></details>
+              <nav>Share on Facebook</nav></aside>
+            <p>The story's first paragraph.</p>
+            </article></main><aside>Most viewed elsewhere</aside></body></html>"#;
+        let text = read(body, &base)["text"].as_str().unwrap_or_default().to_string();
+        assert!(text.contains("By Jo Writer") && text.contains("Thu 4 Dec 2026"), "{text}");
+        assert!(text.contains("first paragraph"), "{text}");
+        assert!(!text.contains("Share on Facebook"), "the share bar is chrome: {text}");
+        assert!(!text.contains("Most viewed"), "the site's sidebar is chrome: {text}");
+        let plain = r#"<html><body><main><article><h1>Another</h1><aside>Related links</aside><p>Body.</p></article></main></body></html>"#;
+        assert!(!read(plain, &base)["text"].as_str().unwrap_or_default().contains("Related links"), "an aside with no byline stays out");
+    }
+
+    /// A site's sections are the first path pieces of its own links, singular, words of four letters or more; another
+    /// site's links, numbers and short pieces are none.
+    #[test]
+    fn a_sites_sections_are_read_off_its_own_links() {
+        let base = url::Url::parse("https://www.travel.example/transport/flights/sin/bkk/").unwrap();
+        let body = r#"<html><body><nav><a href="/flights">Flights</a><a href="/hotels/">Hotels</a>
+            <a href="https://www.travel.example/carhire">Car hire</a><a href="/attractions/index.html">Things to do</a>
+            <a href="/en/help">Help</a><a href="/2026">Archive</a><a href="https://other.example/news">News</a></nav></body></html>"#;
+        let got: Vec<String> = sections(body, &base).into_iter().collect();
+        assert_eq!(got, vec!["attraction", "carhire", "flight", "hotel"]);
+        assert_eq!(singular("class"), "class");
+        assert_eq!(singular("bus"), "bus");
+    }
 
     /// A page asked about twice is parsed once, and the second answer is the first's; another page, or the same page at
     /// another address, is read for itself.

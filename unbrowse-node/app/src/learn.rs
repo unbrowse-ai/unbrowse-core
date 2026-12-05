@@ -3930,6 +3930,53 @@ fn names_the_goal(e: &Exchange, goal: &str) -> bool {
     subject.iter().any(|w| said.iter().any(|p| p.starts_with(w.as_str())))
 }
 
+/// The site's sections the goal names, and the site's other sections (`page::sections`, read off the walked page's own
+/// document): both empty when the goal names none of them. Words that ask rather than name (`search`, `list`) are no
+/// section here, so a site's `/search` never marks its own search call as being about something else.
+fn goal_sections(trace: &Trace, site: &str, goal: &str) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
+    use unbrowse_learn::page;
+    let document = trace.exchanges.iter().find(|e| {
+        e.is_main_document() && e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site)) && e.response_body.as_deref().is_some_and(page::is_html)
+    });
+    let Some(document) = document else { return Default::default() };
+    let sections = page::sections(document.response_body.as_deref().unwrap_or_default(), &document.url);
+    let asked: std::collections::BTreeSet<String> = subject_words(goal).iter().map(|w| page::singular(w)).filter(|w| sections.contains(w)).collect();
+    if asked.is_empty() {
+        return Default::default();
+    }
+    // The page's own address names the page asked for (`/searchresults.html`): a call that names it is about the page.
+    let own: std::collections::BTreeSet<String> = path_words(document.url.path()).iter().map(|w| page::singular(&w.to_lowercase())).collect();
+    let named = sections.iter().cloned().collect::<Vec<_>>().join(" ");
+    let others = subject_words(&named).iter().map(|w| page::singular(w)).filter(|w| sections.contains(w) && !asked.contains(w) && !own.contains(w)).collect();
+    (asked, others)
+}
+
+/// Whether a call is about another of the site's sections than the goal's: its own words (its path, its query's
+/// values, the names its request sends: `IN_FEED_ATTRACTION_BANNER`) name one of `others` and none of `asked`. The
+/// page's own document is the page asked for, never about something else.
+fn about_another_section(e: &Exchange, asked: &std::collections::BTreeSet<String>, others: &std::collections::BTreeSet<String>) -> bool {
+    if asked.is_empty() || others.is_empty() || e.is_main_document() {
+        return false;
+    }
+    fn names(v: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) if s.chars().count() <= 80 && !s.contains(char::is_whitespace) => out.extend(path_words(s)),
+            serde_json::Value::Array(a) if depth < 6 => a.iter().take(16).for_each(|x| names(x, depth + 1, out)),
+            serde_json::Value::Object(o) if depth < 6 => o.values().for_each(|x| names(x, depth + 1, out)),
+            _ => {}
+        }
+    }
+    let mut words = path_words(e.url.path());
+    for (_, value) in e.url.query_pairs() {
+        words.extend(path_words(&value));
+    }
+    if let Some(sent) = e.request_body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok()) {
+        names(&sent, 0, &mut words);
+    }
+    let words: std::collections::BTreeSet<String> = words.iter().map(|w| unbrowse_learn::page::singular(&w.to_lowercase())).collect();
+    words.iter().any(|w| others.contains(w)) && !words.iter().any(|w| asked.contains(w))
+}
+
 /// The walked page's address, host and path, as a beacon would send it back: `www.sistic.com.sg/search-results`.
 fn page_address(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
@@ -4430,9 +4477,22 @@ fn page_asks_for_person(e: &Exchange) -> bool {
     })
 }
 
+fn goal_asks_to_sign_in(goal: &str) -> bool {
+    let words: Vec<String> = goal
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    words.iter().any(|w| matches!(w.as_str(), "login" | "signin" | "authenticate"))
+        || words.windows(2).any(|pair| matches!((pair[0].as_str(), pair[1].as_str()), ("log" | "sign", "in")))
+}
+
 fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &str, trace: &Trace) -> Option<String> {
     if page_asks_for_person(e) {
         return Some("the page asks for a person: it is the site's check, not the page that was asked for".into());
+    }
+    if e.is_main_document() && !goal_asks_to_sign_in(goal) && unbrowse_learn::answer::is_sign_in_wall(e) {
+        return Some("the page is a sign-in wall, not the answer asked for".into());
     }
     // A page that links nowhere and says nothing of what was asked is a check or a wall: read back, it fails the call
     // (`page::a_check_not_the_page`), so it is never kept as the route that answers. A page as served that says none of
@@ -4745,7 +4805,7 @@ fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String], goal: &str
     if unbrowse_learn::page::is_markup(content_type, body) && serde_json::from_str::<serde_json::Value>(body).is_err() {
         let values: Vec<&str> = asked.iter().map(String::as_str).collect();
         return match unbrowse_learn::page::answer_asked(body, &e.url, &values) {
-            (page, true) => goal::page_holding(&page, fields, asked),
+            (page, true) => goal::page_holding_for(&page, fields, asked, wants_one(goal)),
             (state, false) => {
                 let held = goal::holding_for_goal(&state, fields, asked, goal);
                 if (!held.has_shapes() || !held.has_record_fields(goal, fields)) && fields.iter().any(|f| f.shape == goal::Shape::Link) {
@@ -4858,6 +4918,22 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     if held.iter().any(|(_, _, i, _)| on_site(*i)) {
         held.retain(|(_, _, i, _)| on_site(*i) || names_value(*i));
     }
+    // A site that sells several things names each in its own links (`/flights`, `/hotels`, `/attractions`), and a page
+    // for one of them loads strips of the others beside its answer: a hotels price strip on a flights page, a "Things to
+    // do" banner on a hotels search. Where the goal names one of the site's sections, a call whose own address or request
+    // names another and never the goal's is about that other thing, and no answer (4 Dec 2026
+    // fresh-install benchmark, T21 kept hotel prices for flights, T22 theme-park tickets for hotels).
+    let (asked_sections, other_sections) = goal_sections(trace, &view.site, goal);
+    let elsewhere = |i: usize| about_another_section(&trace.exchanges[i], &asked_sections, &other_sections);
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        for (_, _, i, _) in held.iter().filter(|(_, _, i, _)| elsewhere(*i)) {
+            let e = &trace.exchanges[*i];
+            eprintln!("   [held] {} {}{}: about another of the site's sections than the goal's ({})", e.method, e.url.host_str().unwrap_or_default(), e.url.path(), asked_sections.iter().cloned().collect::<Vec<_>>().join(", "));
+        }
+    }
+    // Even when nothing else is held: hotel prices kept for a flights ask answered `ok` with no flight in it, and an
+    // honest "needs clicks or typing" beats that.
+    held.retain(|(_, _, i, _)| !elsewhere(*i));
     let bytes_of = |i: usize| view.candidates.iter().find(|c| c.index == i).map(|c| c.bytes).unwrap_or(0);
     let shape_of = |i: usize| view.candidates.iter().find(|c| c.index == i).map(|c| c.shape.as_str()).unwrap_or("");
     // A page whose own markup says the value is the answer's home; a few-hundred-byte answer beside it says nothing of
@@ -8076,6 +8152,8 @@ mod trial;
 
 #[cfg(test)]
 mod corpus;
+#[cfg(test)]
+mod goal_subject_picks;
 
 mod sitegraph;
 mod links;
@@ -11851,6 +11929,68 @@ mod tests {
         assert!(why.is_some_and(|w| w.contains("asks for a password") && w.contains("Sign in first")));
         let page = walked("GET", "https://club.example/about", "<html><body><p>About the club</p></body></html>", true);
         assert_eq!(page_detoured(&Trace { exchanges: vec![page], inputs: Vec::new() }, url), None);
+    }
+
+    /// 5 Dec 2026 benchmark rerun (UNB-382): a public jobs search redirected to `/` ("Log In or Sign Up" OAuth
+    /// wall with no password input, plus geolocated footer links mentioning the location) was kept as a route and
+    /// answered `ok: true`. A sign-in wall must never be kept as a route for a non-sign-in goal.
+    #[test]
+    fn a_search_redirected_to_an_oauth_sign_in_wall_is_never_kept_as_a_route() {
+        let _home = store::scratch_home("oauth-sign-in-wall");
+        let url = "https://jobs.example/jobs/search/?keywords=data%20scientist&location=Singapore";
+        let goal = "search public data scientist job postings in Singapore with titles and companies";
+        let wall_html = format!(
+            "<!doctype html><html><head><title>JobsNet: Log In or Sign Up</title></head><body>\
+             <nav><a href=\"https://jobs.example/login?fromSignIn=true\">Sign in</a></nav>\
+             <main><h1>Welcome to your professional community</h1>\
+             <form class=\"google-auth\" action=\"https://jobs.example/uas/login-submit\" method=\"post\">\
+             <input type=\"hidden\" name=\"loginCsrfParam\" value=\"tok\"></form>\
+             <a href=\"https://jobs.example/login\">Sign in with email</a>\
+             <section><h2>Suggested searches</h2>\
+             <a href=\"https://jobs.example/jobs/engineering-jobs-singapore\">Engineering jobs in Singapore</a>\
+             <a href=\"https://jobs.example/jobs/finance-jobs-singapore\">Finance jobs in Singapore</a>\
+             <a href=\"https://jobs.example/jobs/marketing-jobs-singapore\">Marketing jobs in Singapore</a>\
+             <a href=\"https://jobs.example/jobs/sales-jobs-singapore\">Sales jobs in Singapore</a>\
+             <a href=\"https://jobs.example/jobs/support-jobs-singapore\">Support jobs in Singapore</a>\
+             <p>{}</p></section></main></body></html>",
+            "Connect with colleagues and discover opportunities. ".repeat(30)
+        );
+        let wall = walked("GET", "https://jobs.example/", &wall_html, true);
+        let trace = Trace { exchanges: vec![wall.clone()], inputs: Vec::new() };
+        let unreached = page_unreached(&trace, url);
+        assert!(
+            matches!(unreached, Some(Unlearned::SignIn(_, "answer.sent_to_sign_in"))),
+            "redirect to OAuth sign-in wall at / must be rejected as SignIn, got: {unreached:?}"
+        );
+        let walks = Walks::default();
+        let id = walk_id(url);
+        keep_walk(&mut walks.0.locked(), id.clone(), Walk {
+            url: url.into(),
+            trace: Arc::new(trace),
+            probes: Vec::new(),
+            recording: None,
+            at: std::time::Instant::now(),
+            addresses: Some(vec![url.into(), "https://jobs.example/".into()]),
+        });
+        let res = pick_and_keep(&walks, url, goal, "You", &id, &|_| {}, None, true);
+        assert!(
+            matches!(res, Err(Unlearned::SignIn(..))),
+            "OAuth sign-in wall must never be kept as a route, got: {:?}",
+            res.map(|(r, _)| r.path)
+        );
+
+        // Same-URL sign-in wall (no redirect) for a non-sign-in goal must also be rejected by `fails_goal`,
+        // while a sign-in goal asking for that page is allowed.
+        let same_url = "https://jobs.example/";
+        let same_trace = Trace { exchanges: vec![wall.clone()], inputs: Vec::new() };
+        assert!(
+            fails_goal(&wall, goal, same_url, &[], same_url, &same_trace).is_some(),
+            "same-URL sign-in wall must fail a non-sign-in goal"
+        );
+        assert!(
+            fails_goal(&wall, "sign in to JobsNet", same_url, &[], same_url, &same_trace).is_none(),
+            "a sign-in goal on the sign-in page itself must not be rejected as a sign-in wall"
+        );
     }
 
     /// A signed-out SPA that serves an HTML shell and client-side redirects (`history.pushState`) to `/login` or

@@ -355,6 +355,13 @@ pub fn thing_holding(answer: &Value, fields: &[Field], thing: &str) -> Holding {
 /// embedded state as JSON records, or what it renders, by how many times it shows each shaped field. A rendered
 /// field without a shape can't be told from its text, so a page counts as holding the goal by its shapes alone.
 pub fn page_holding(page: &Value, fields: &[Field], asked: &[String]) -> Holding {
+    page_holding_for(page, fields, asked, false)
+}
+
+/// What a page holds of `fields` for a goal that asks for one thing (`one`, [`wants_one`]) or for a list. A list is
+/// shown [`FEWEST`] times before a page holds it; one thing's date or price is shown once. An article's page shows its
+/// one date in its dateline, never five times (4 Dec 2026 fresh-install benchmark, T24).
+pub fn page_holding_for(page: &Value, fields: &[Field], asked: &[String], one: bool) -> Holding {
     let from_state = page.get("state").filter(|s| !s.is_null()).map(|s| holding(s, fields, asked));
     let text = page.get("text").and_then(|t| t.as_str()).unwrap_or_default();
     // Read for a look as written: a price's currency code is in capitals (`SGD 331`), and lowered it is a word.
@@ -371,7 +378,7 @@ pub fn page_holding(page: &Value, fields: &[Field], asked: &[String]) -> Holding
             Shape::ReleaseVersion => usize::from(page_shows_release(page["title"].as_str().unwrap_or_default(), text)),
             Shape::Plain => 0,
         };
-        let needed = if f.shape == Shape::ReleaseVersion { 1 } else { FEWEST };
+        let needed = if f.shape == Shape::ReleaseVersion || one && matches!(f.shape, Shape::Money | Shape::Date) { 1 } else { FEWEST };
         if shown >= needed {
             rendered.covered.push(f.word.clone());
             rendered.shaped += 1;
@@ -601,7 +608,10 @@ fn page_shows_release(title: &str, text: &str) -> bool {
         || non_empty.first().is_some_and(|line| heading(line) || labelled_release(line))
         || non_empty.windows(2).any(|pair| {
             let (first, next) = (pair[0], pair[1]);
-            (first.eq_ignore_ascii_case(name) || is_release_label(first)) && is_release(next)
+            // npm sets the release at the head of the next line: `react`, then `19.3.1 • Public • Published` (4 Dec
+            // 2026 fresh-install benchmark, T16).
+            let leads = || first.eq_ignore_ascii_case(name) && next.split_whitespace().next().is_some_and(is_release);
+            (first.eq_ignore_ascii_case(name) || is_release_label(first)) && is_release(next) || leads()
         })
     {
         return true;
@@ -1165,6 +1175,16 @@ mod tests {
         assert!(names_a_cost("prices") && names_a_cost("fare") && !names_a_cost("feet") && !names_a_cost("priceless"));
     }
 
+    /// An article shows its one date once, in its dateline; a goal for one thing holds it there, while a list still
+    /// needs its dates shown many times (4 Dec 2026 fresh-install benchmark, T24).
+    #[test]
+    fn a_one_thing_goal_holds_a_date_its_page_shows_once() {
+        let ask = fields("article headline, author, date and body text");
+        let page = serde_json::json!({"title": "A story", "text": "A story headline\nBy Jo Writer\nThu 4 December 2026 10.00 GMT\nThe story's first paragraph.", "links": []});
+        assert!(page_holding_for(&page, &ask, &[], true).has_shapes(), "one article, one date");
+        assert!(!page_holding(&page, &ask, &[]).has_shapes(), "a list needs its dates shown many times");
+    }
+
     /// A page's text that writes its prices with a currency code (`SGD 331`) holds prices: the code is read in the
     /// capitals it is written in.
     #[test]
@@ -1294,6 +1314,12 @@ mod tests {
             "links": []
         });
         assert!(!page_holding(&date_page, &fields("latest published version of bulletin"), &[]).has_shapes());
+
+        // npm's own page as it reads: the release leads the line under the name (4 Dec 2026 fresh-install benchmark, T16).
+        let npm = json!({"title": "react - npm", "state": null, "text": "react\n19.3.1 • Public • Published 2 months ago\nReadme", "links": []});
+        assert!(page_holding(&npm, &goal, &["react".to_string()]).has_shapes(), "the release leads the next line");
+        let dated = json!({"title": "bulletin - daily", "state": null, "text": "bulletin\n2026.12.04 • Morning edition", "links": []});
+        assert!(!page_holding(&dated, &fields("latest published version of bulletin"), &[]).has_shapes(), "a dotted date leading the line is no release");
 
         let no_ver = json!({
             "title": "react - npm",
