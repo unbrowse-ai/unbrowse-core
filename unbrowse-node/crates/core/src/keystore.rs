@@ -22,6 +22,16 @@ pub trait KeyStore {
     fn seed(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError>;
     /// Keeps `entropy` as the key's seed words. Empty removes them.
     fn set_seed(&self, entropy: &[u8]) -> Result<(), KeystoreError>;
+    /// Atomically initializes the key and seed words if no key is stored yet, returning `Ok(Some(existing))` when
+    /// another caller already stored one, or `Ok(None)` when `(entropy, secret)` was stored by this call.
+    fn init_if_absent(&self, entropy: &[u8], secret: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        if let Some(existing) = self.get()? {
+            return Ok(Some(existing));
+        }
+        self.set_seed(entropy)?;
+        self.set(secret)?;
+        Ok(None)
+    }
 }
 
 /// One item in the OS keystore, named by service and account.
@@ -383,6 +393,25 @@ impl<S: KeyStore> KeyStore for Remembered<S> {
     fn set_seed(&self, entropy: &[u8]) -> Result<(), KeystoreError> {
         self.store.set_seed(entropy)
     }
+
+    fn init_if_absent(&self, entropy: &[u8], secret: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        let mut held = self.held();
+        match &*held {
+            Held::Key(key) => return Ok(Some(key.clone())),
+            Held::Refused(said) => return Err(KeystoreError::Unavailable(said.clone())),
+            Held::Nothing => {}
+        }
+        match self.store.init_if_absent(entropy, secret)? {
+            Some(existing) => {
+                *held = Held::Key(existing.clone());
+                Ok(Some(existing))
+            }
+            None => {
+                *held = Held::Key(Zeroizing::new(secret.to_vec()));
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// One store shared by everything in a process that reads the key: what one reader's first read holds, every other
@@ -402,6 +431,10 @@ impl<S: KeyStore + ?Sized> KeyStore for std::sync::Arc<S> {
 
     fn set_seed(&self, entropy: &[u8]) -> Result<(), KeystoreError> {
         (**self).set_seed(entropy)
+    }
+
+    fn init_if_absent(&self, entropy: &[u8], secret: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        (**self).init_if_absent(entropy, secret)
     }
 }
 

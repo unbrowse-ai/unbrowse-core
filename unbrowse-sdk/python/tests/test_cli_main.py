@@ -495,6 +495,11 @@ class Cli(unittest.TestCase):
                 self.assertEqual(out, cli.USAGE + "\n")
         self.assertIn("usage: unbrowse app | unbrowse start", cli.USAGE)
 
+    def test_help_all_prints_usage_and_returns_0(self):
+        code, out, err = self.main("--help-all")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, cli.USAGE + "\n")
+
     # 4 Dec 2026 fresh-install benchmark (UNB-372), Fix A item 1:
     def test_version_flag_prints_version_and_returns_0_without_an_agent_token(self):
         from unbrowse import __version__

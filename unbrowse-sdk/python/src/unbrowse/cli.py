@@ -402,7 +402,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     unchecked = unchecked_app()[1]
     if unchecked:
         print(unchecked, file=sys.stderr)
-    if not args or args[0] in ("help", "--help", "-h"):
+    if not args or args[0] in ("help", "--help", "-h", "--help-all"):
         print(USAGE)
         return 0
     if args[0] in ("--version", "-V"):

@@ -24,7 +24,7 @@ pub fn view(a: *App, c: *ui.Context) void {
             const sec = section(c, "General", "Control whether Unbrowse is active and whether you earn by sharing your APIs.");
             defer sec.end();
             toggle(a, c, "Pause Unbrowse", "AI apps get a clear refusal while paused.", s.paused, "paused");
-            shareSimple(a, c, s.share_routes);
+            shareSimple(a, c, s.share_routes, s.peer_network);
         }
         look.rule(c);
         payingSimple(a, c, s.max_fetch_usdc);
@@ -102,17 +102,35 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
 }
 
-/// Simple Mode sharing toggle: On ("used") or Off ("off").
-fn shareSimple(a: *App, c: *ui.Context, mode: []const u8) void {
+/// Whether Simple Mode's sharing toggle is active: requires both the peer network and a non-"off" sharing mode.
+pub fn simpleShareOn(mode: []const u8, peer_network: bool) bool {
+    return peer_network and !std.mem.eql(u8, mode, "off");
+}
+
+/// Applies Simple Mode's sharing toggle, re-enabling `peer_network` in the same save when turning sharing back on.
+pub fn setSimpleShare(a: *App, on: bool, peer_network: bool) void {
+    if (on and !peer_network) {
+        a.store.patchSettingsPair("peer_network", .{ .bool = true }, "share_routes", .{ .string = "used" });
+    } else {
+        a.saveSetting("share_routes", .{ .string = if (on) "used" else "off" });
+    }
+}
+
+/// Simple Mode sharing toggle: On ("used") or Off ("off"), reflecting peer_network so opting out on first run
+/// never appears as active sharing; turning it on also rejoins the peer network in one save.
+fn shareSimple(a: *App, c: *ui.Context, mode: []const u8, peer_network: bool) void {
     ui.key(c, "share_simple");
     const r = ui.div(c).row().wFull().gap(16).itemsStart();
     defer r.end();
     const w = ui.div(c).column().grow().gap(2);
     look.label(c, "Make money sharing your APIs");
-    look.small(c, "Share site connections you learn so other users can pay to use them. Your logins never leave your computer.");
+    look.small(c, if (peer_network)
+        "Share site connections you learn so other users can pay to use them. Your logins never leave your computer."
+    else
+        "Sharing is off, so your connections stay on this computer. Turning this on shares site connections you learn so other users can pay to use them.");
     w.end();
-    var v = !std.mem.eql(u8, mode, "off");
-    if (look.toggle(c, &v)) a.saveSetting("share_routes", .{ .string = if (v) "used" else "off" });
+    var v = simpleShareOn(mode, peer_network);
+    if (look.toggle(c, &v)) setSimpleShare(a, v, peer_network);
 }
 
 /// Simple Mode per-request spend limit.
