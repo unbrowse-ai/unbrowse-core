@@ -371,7 +371,7 @@ one of the commands below) is passed to `unbrowse-node`, so `unbrowse vault …`
 
 | Command | Sends |
 |---|---|
-| `unb do <goal words…> [--url <page>] [name=value …] [--browser auto\|if_present\|never] [--wait <seconds>] [--ask <id>]` | `POST /v1/do`. Waits and polls `how: "working"` replies up to 120 s by default (`--wait` up to 300 s); if still running, prints `unbrowse do --ask <id>` to collect the answer (`--browser never` skips browser launch/fetch) |
+| `unb do <goal words…> [--url <page>] [name=value …] [--wait <seconds>] [--ask <id>]` | `POST /v1/do`. Waits and polls `how: "working"` replies up to 120 s by default (`--wait` up to 300 s); if still running, prints `unbrowse do --ask <id>` to collect the answer |
 | `unb search [words]` | `GET /v1/routes?q=` |
 | `unb call <route id> [name=value …]` | `POST /v1/routes/{id}/call` |
 | `unb browse <command…> [--site <site>] [--goal <words>]` | `POST /v1/browse` |
