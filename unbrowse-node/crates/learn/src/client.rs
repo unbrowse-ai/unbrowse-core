@@ -1479,6 +1479,9 @@ impl RouteClient {
                 self.save_jar();
                 return (Ok(v), first_ledger);
             }
+            if self.heal_held {
+                return (first, first_ledger);
+            }
         }
         // What the sighting changed may be only the session (a door's credential): the same chain, called again with
         // it, is the cheapest answer. Only a chain that still fails is rebuilt from the sighting. Nothing was sent by
@@ -2494,6 +2497,22 @@ impl Fetch for Runner {
 
     fn allows(&self, req: &Request) -> Result<(), ReplayError> {
         self.transport.allows(req)
+    }
+
+    fn cache_scope(&self, req: &Request) -> Option<u64> {
+        // Foreign routes run under the owner's session checks (`under_owner`, `replaced_by`) and never reuse
+        // process-global cached bootstrap replies across calls.
+        if self.owner.is_some() || self.ended().is_some() || !self.in_scope(&req.url) {
+            return None;
+        }
+        use std::hash::{Hash, Hasher};
+        let with_cookies = self.with_session_cookies(req);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.home.hash(&mut h);
+        let mut headers: Vec<(String, &str)> = with_cookies.headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.as_str())).collect();
+        headers.sort();
+        headers.hash(&mut h);
+        Some(h.finish())
     }
 
     fn browser_made(&self, exchange: usize) -> bool {
@@ -7933,6 +7952,130 @@ mod client_state_tests {
         let mut free = Held { fetch: Box::new(Reply(200, "text/html", "<html></html>")), within: None };
         assert!(free.fetch_unredirected(&at("https://collector.example.net/x")).is_ok());
         assert!(free.allows(&at("https://collector.example.net/x")).is_ok());
+    }
+
+    /// Regression (Nov 27 vs staging): process-global `kept` reply cache must isolate entries by the effective session
+    /// cookies / scope attached by `Runner::send` and must never serve cached replies for steps that set cookies
+    /// without updating the caller's jar.
+    #[test]
+    fn cached_bootstrap_replies_are_isolated_by_session_cookies_and_skip_set_cookie_steps() {
+        struct SessionSite;
+        impl Fetch for SessionSite {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let cookie = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone()).unwrap_or_default();
+                if req.url.path() == "/api/boot" {
+                    let who = if cookie.contains("sid=alice") { "alice-tok" } else if cookie.contains("sid=bob") { "bob-tok" } else { "anon-tok" };
+                    return Ok(Exchange {
+                        method: "GET".into(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: 200,
+                        response_headers: vec![("content-type".into(), "application/json".into())],
+                        response_body: Some(format!(r#"{{"token":"{who}"}}"#)), response_mime: "application/json".into(),
+                        resource_type: Some("XHR".into()), main_frame: None,
+                    });
+                }
+                if req.url.path() == "/api/boot-cookie" {
+                    return Ok(Exchange {
+                        method: "GET".into(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: 200,
+                        response_headers: vec![("content-type".into(), "application/json".into()), ("set-cookie".into(), "csrf=fresh-csrf; Path=/".into())],
+                        response_body: Some(r#"{"token":"ok"}"#.into()), response_mime: "application/json".into(),
+                        resource_type: Some("XHR".into()), main_frame: None,
+                    });
+                }
+                let tok = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-token")).map(|(_, v)| v.clone()).unwrap_or_default();
+                let has_csrf = cookie.contains("csrf=fresh-csrf");
+                Ok(Exchange {
+                    method: "GET".into(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(format!(r#"{{"seen_token":"{tok}","has_csrf":{has_csrf}}}"#)), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+        }
+        let g: crate::graph::Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://cache-iso.example.com/api/boot", "needs_browser": false, "lifetime": 600, "fields": [] },
+            { "exchange": 1, "method": "GET", "status": 200, "url": "https://cache-iso.example.com/api/data", "needs_browser": false,
+              "fields": [{ "loc": { "in": "header", "key": "x-token" }, "class": "derived", "origin": { "exchange": 0, "url": "https://cache-iso.example.com/api/boot", "at": { "from": "json", "pointer": "/token" } } }] }
+        ]})).unwrap();
+        let mut alice = RouteClient::new(g.clone());
+        alice.jar = HashMap::from([("sid".into(), "alice".into())]);
+        alice.wire = Some(|| Box::new(SessionSite));
+        let a = alice.call(&HashMap::new()).expect("alice succeeds");
+        assert_eq!(a["seen_token"], "alice-tok");
+
+        let mut bob = RouteClient::new(g.clone());
+        bob.jar = HashMap::from([("sid".into(), "bob".into())]);
+        bob.wire = Some(|| Box::new(SessionSite));
+        let b = bob.call(&HashMap::new()).expect("bob succeeds");
+        assert_eq!(b["seen_token"], "bob-tok", "bob must never receive alice's cached bootstrap token: {b}");
+
+        let mut foreign = RouteClient::new(g)
+            .with_root("https://cache-iso.example.com/", "GET", "/api/data")
+            .with_egress(crate::egress::Egress::Foreign)
+            .consented();
+        foreign.jar = HashMap::from([("sid".into(), "alice".into())]);
+        foreign.wire = Some(|| Box::new(SessionSite));
+        let f = foreign.call(&HashMap::new()).expect("foreign route bypasses shared cache cleanly");
+        assert_eq!(f["seen_token"], "anon-tok", "foreign route must bypass kept cache and never receive alice's cached bootstrap token: {f}");
+
+        // A bootstrap step whose response sets a cookie must ensure a second caller still gets that cookie in its jar.
+        let g_cookie: crate::graph::Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://cache-iso.example.com/api/boot-cookie", "needs_browser": false, "lifetime": 600, "fields": [] },
+            { "exchange": 1, "method": "GET", "status": 200, "url": "https://cache-iso.example.com/api/data", "needs_browser": false,
+              "fields": [{ "loc": { "in": "header", "key": "x-token" }, "class": "derived", "origin": { "exchange": 0, "url": "https://cache-iso.example.com/api/boot-cookie", "at": { "from": "json", "pointer": "/token" } } }] }
+        ]})).unwrap();
+        let mut first = RouteClient::new(g_cookie.clone());
+        first.wire = Some(|| Box::new(SessionSite));
+        assert_eq!(first.call(&HashMap::new()).unwrap()["has_csrf"], true);
+        let mut second = RouteClient::new(g_cookie);
+        second.wire = Some(|| Box::new(SessionSite));
+        assert_eq!(second.call(&HashMap::new()).unwrap()["has_csrf"], true, "a Set-Cookie bootstrap step must not skip cookie capture via cache");
+    }
+
+    /// Regression (Nov 27 vs staging): when `holding_the_heal` lets a `NeedsBrowser` failure through ONLY to read
+    /// `the_browsers_own_answer`, and the browser sighting does not contain that target call, `call_with_ledger` must
+    /// return the original error immediately rather than falling through to `self.run` and `rebuilt()`.
+    #[test]
+    fn a_held_heal_for_needs_browser_never_falls_through_to_rebuild_when_browser_has_no_answer() {
+        static HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        HITS.store(0, std::sync::atomic::Ordering::SeqCst);
+        struct FailOnce;
+        impl Fetch for FailOnce {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> { self.fetch(req) }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: 404,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(r#"{"error":"bad sig"}"#.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+        }
+        let g: crate::graph::Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "url": "https://held-nb.example/api/search", "needs_browser": false,
+            "fields": [{ "loc": { "in": "header", "key": "x-req-id" }, "class": "unconfirmed", "value": "walked-id" }]
+        }]}))
+        .unwrap();
+        let empty_sighting = crate::trace::Trace {
+            exchanges: vec![Exchange {
+                method: "GET".into(), url: "https://held-nb.example/".parse().unwrap(), request_headers: vec![], request_body: None, status: 200,
+                response_headers: vec![("content-type".into(), "text/html".into())],
+                response_body: Some("<html><body>Nothing here</body></html>".into()), response_mime: "text/html".into(),
+                resource_type: Some("Document".into()), main_frame: Some(true),
+            }],
+            inputs: vec![],
+        };
+        SIGHTED_IN_TEST.with(|t| *t.borrow_mut() = Some(empty_sighting));
+        let mut client = RouteClient::new(g)
+            .with_root("https://held-nb.example/", "GET", "/api/search")
+            .with_browser("in-process")
+            .holding_the_heal();
+        client.wire = Some(|| Box::new(FailOnce));
+        let (res, _) = client.call_with_ledger(&HashMap::new());
+        assert!(matches!(res, Err(ReplayError::NeedsBrowser { .. })), "expected original NeedsBrowser error, got {res:?}");
+        assert_eq!(HITS.load(std::sync::atomic::Ordering::SeqCst), 1, "held heal must not re-run plain HTTP after browser sighting lacked the target answer");
     }
 }
 

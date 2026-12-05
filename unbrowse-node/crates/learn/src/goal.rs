@@ -103,10 +103,10 @@ pub fn wants_one(goal: &str) -> bool {
     // for never saying it. The head word is the first that isn't an article or a verb of asking; the endings that look
     // plural and are not (`status`, `analysis`, `gas`, `chaos`) and a number's pieces are left out.
     let lead = ["the", "a", "an", "me", "please", "get", "read", "give", "fetch", "retrieve", "check", "look", "for"];
-    let modifiers = [
+    let list_modifiers = [
         "top", "best", "latest", "recent", "breaking", "trending", "popular", "featured", "new", "hot", "upcoming",
-        "current", "main", "today", "daily", "live", "published",
     ];
+    let point_modifiers = ["current", "main", "today", "daily", "live", "published"];
     let preps = ["of", "in", "for", "from", "on", "at", "about", "with", "without", "by", "to", "and", "or", "plus"];
     let plural = |w: &str| {
         w.chars().count() >= 4
@@ -114,18 +114,18 @@ pub fn wants_one(goal: &str) -> bool {
             && !["ss", "us", "is", "as", "os"].iter().any(|e| w.ends_with(e))
             && w.chars().any(|c| c.is_alphabetic())
     };
-    let start = words.iter().position(|w| !lead.contains(&w.as_str()));
-    let head = start.and_then(|i| {
+    let start = words.iter().position(|w| !lead.contains(&w.as_str()) && !point_modifiers.contains(&w.as_str()));
+    let head_is_plural = start.is_some_and(|i| {
         let rest = &words[i..];
         let first = &rest[0];
-        if modifiers.contains(&first.as_str()) || !first.chars().any(|c| c.is_alphabetic()) {
+        if list_modifiers.contains(&first.as_str()) || !first.chars().any(|c| c.is_alphabetic()) {
             let end = rest.iter().position(|w| preps.contains(&w.as_str())).unwrap_or(rest.len());
-            rest[..end].iter().rev().find(|w| w.chars().any(|c| c.is_alphabetic()))
+            rest[..end].iter().any(|w| plural(w))
         } else {
-            Some(first)
+            plural(first)
         }
     });
-    !words.iter().any(|w| lists.contains(&w.as_str()) && !(w == "show" && shows_one_release)) && !head.is_some_and(|w| plural(w))
+    !words.iter().any(|w| lists.contains(&w.as_str()) && !(w == "show" && shows_one_release)) && !head_is_plural
 }
 
 /// The shape a field's word names. The word, not a site: what a price, a link or a date looks like is the same
@@ -1465,5 +1465,25 @@ mod tests {
         assert!(h.identifies_records, "must pick the identified stays list over the echoing filter chips: {h:?}");
         assert!(h.has_shapes_for(goal_text, &f), "must satisfy has_shapes_for even when <50% of stays repeat 'Osaka': {h:?}");
         assert_eq!(h.records, 5);
+    }
+
+    /// Regression (Nov 27 vs staging): point-in-time modifiers (`current`, `live`, `published`) before a singular entity
+    /// plus its plural attribute (`get current repository stars`, `get current weather conditions`) ask for one thing,
+    /// while plural targets directly after them (`get current prices`, `get live scores`) or ranking modifiers (`get top
+    /// news headlines`, `get current top headlines`) still ask for a list.
+    #[test]
+    fn point_in_time_modifiers_before_a_singular_entity_keep_wants_one_true() {
+        assert!(wants_one("get current repository stars"));
+        assert!(wants_one("get live repository stars"));
+        assert!(wants_one("get current weather conditions in Singapore"));
+        assert!(wants_one("get published crate downloads"));
+        assert!(!wants_one("get current prices"));
+        assert!(!wants_one("get live scores"));
+        assert!(!wants_one("get current top headlines"));
+        assert!(!wants_one("get top news headlines"));
+        assert!(!wants_one("get latest tech stories in Asia"));
+        assert!(!wants_one("get top 10 movies of 2026"));
+        assert!(!wants_one("top posts this week with titles and scores"));
+        assert!(wants_one("get latest bitcoin price today"));
     }
 }

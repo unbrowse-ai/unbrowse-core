@@ -831,7 +831,11 @@ fn enclosing_module(src: &str, at: usize) -> Option<(String, usize, usize)> {
     let mut search = at;
     loop {
         let (open, close) = enclosing_brace(src, search)?;
-        let lead = &src[open.saturating_sub(80)..open];
+        let mut start = open.saturating_sub(80);
+        while !src.is_char_boundary(start) {
+            start += 1;
+        }
+        let lead = &src[start..open];
         if let Some(c) = head.captures(lead) {
             return Some((c.get(1)?.as_str().to_string(), open, close));
         }
@@ -1607,6 +1611,19 @@ mod table_tests {
         assert_eq!((sent, tables_children() - before), (0, 0), "a stopped ask reads no table and starts no child");
         assert!(sent_by_a_shipped_table(&trace, &call, "Place07"), "the stopped ask's nothing was not kept as the reading");
         assert_eq!(tables_children() - before, 1);
+    }
+
+    /// Regression (Nov 27 vs staging): `enclosing_module` slicing 80 bytes before `{` must never panic when a
+    /// multi-byte UTF-8 character straddles `open - 80`.
+    #[test]
+    fn enclosing_module_handles_multibyte_utf8_at_the_lookback_boundary() {
+        // Place a 3-byte UTF-8 character across byte offset `open - 80` ("*/{42(e,t,r)" is 12 bytes + 67 'a' = 79 bytes after '中').
+        let pad = "a".repeat(67);
+        let src = format!("/*{}中{}*/{{42(e,t,r){{var x=1;}}}}", "b".repeat(10), pad);
+        let open = src.find("{var x=1;").unwrap();
+        assert!(!src.is_char_boundary(open.saturating_sub(80)), "test must land mid-UTF-8 char at open - 80");
+        let found = enclosing_module(&src, open + 5);
+        assert_eq!(found.map(|(id, _, _)| id), Some("42".to_string()));
     }
 }
 

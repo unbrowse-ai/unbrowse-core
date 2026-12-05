@@ -1272,9 +1272,20 @@ const elementOf = (el) => {
     firstElementChild: () => elements()[0] || null, lastElementChild: () => elements().slice(-1)[0] || null, childElementCount: () => elements().length,
     parentElement: () => (el.parent >= 0 ? elementOf(tags[el.parent]) : null), parentNode: () => (el.parent >= 0 ? elementOf(tags[el.parent]) : fake),
     previousElementSibling: prevEl, previousSibling: prevEl, nextElementSibling: nextEl, nextSibling: nextEl,
-    className: () => el.attrs.class || '', classList: () => { const c = String(el.attrs.class || '').split(/\s+/).filter(Boolean); return Object.assign(c, { contains: (x) => c.includes(x) }); },
+    classList: () => {
+      const read = () => String(el.attrs.class || '').split(/\s+/).filter(Boolean);
+      const write = (arr) => { el.attrs.class = arr.join(' '); };
+      const c = read();
+      return Object.assign(c, {
+        contains: (x) => read().includes(String(x)),
+        add: (...xs) => { const cur = read(); for (const x of xs) { const s = String(x); if (s && !cur.includes(s)) cur.push(s); } write(cur); },
+        remove: (...xs) => { const drop = new Set(xs.map(String)); write(read().filter((x) => !drop.has(x))); },
+        toggle: (x, force) => { const s = String(x); const cur = read(); const has = cur.includes(s); const want = force === undefined ? !has : !!force; if (want && !has) cur.push(s); else if (!want && has) cur.splice(cur.indexOf(s), 1); write(cur); return want; },
+      });
+    },
   };
   for (const [k, f] of Object.entries(tree)) Object.defineProperty(merged, k, { configurable: true, enumerable: false, get: f });
+  Object.defineProperty(merged, 'className', { configurable: true, enumerable: false, get: () => el.attrs.class || '', set: (v) => { el.attrs.class = v == null ? '' : String(v); } });
   merged.querySelector = (sel) => { const t = below().find((x) => matches(x, sel)); return t ? elementOf(t) : null; };
   merged.querySelectorAll = (sel) => below().filter((x) => matches(x, sel)).map(elementOf);
   merged.getElementsByTagName = (t) => merged.querySelectorAll(t);
@@ -3335,22 +3346,36 @@ pub fn run_program_on_page_warm(program: &str, ctx: &serde_json::Value, fingerpr
 fn warm_value(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer], scripts: &[(String, String)]) -> Result<(String, bool), String> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (program, page_url, html, scripts, fingerprint.to_string(), serde_json::to_string(&storage.local).unwrap_or_default(), serde_json::to_string(&storage.session).unwrap_or_default()).hash(&mut h);
+    (
+        program,
+        page_url,
+        html,
+        scripts,
+        serde_json::to_string(answers).unwrap_or_default(),
+        fingerprint.to_string(),
+        serde_json::to_string(&storage.local).unwrap_or_default(),
+        serde_json::to_string(&storage.session).unwrap_or_default(),
+    )
+        .hash(&mut h);
     let key = h.finish();
-    {
+    let existing = {
         let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
         held.retain(|(_, w)| w.used.elapsed() < WARM_IDLE);
-        if let Some(i) = held.iter().position(|(k, _)| *k == key) {
-            let (_, mut warm) = held.remove(i);
-            if let Some(v) = warm.call(ctx).filter(|v| !v.is_empty()) {
-                if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                    eprintln!("   [sign] the page kept booted answered its function's call {}", warm.calls);
-                }
-                held.push((key, warm));
-                return Ok((v, false));
+        held.iter().position(|(k, _)| *k == key).map(|i| held.remove(i).1)
+    };
+    if let Some(mut warm) = existing {
+        if let Some(v) = warm.call(ctx).filter(|v| !v.is_empty()) {
+            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                eprintln!("   [sign] the page kept booted answered its function's call {}", warm.calls);
             }
-            // A page that stopped answering, or answered nothing: dropped (killed), and booted afresh below.
+            let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+            while held.len() >= WARM_HELD {
+                held.remove(0);
+            }
+            held.push((key, warm));
+            return Ok((v, false));
         }
+        // A page that stopped answering, or answered nothing: dropped (killed), and booted afresh below.
     }
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         // What the page kept booted is keyed on, part by part: a page booted again names the part that moved.
@@ -5912,6 +5937,44 @@ mod tests {
             assert!(!p.starts_with(&home) && !home.starts_with(p), "{} opens the owner's home", p.display());
         }
         assert!(runtime, "the runtime itself may be started");
+    }
+
+    /// Regression (Nov 27 vs staging): parsed DOM elements in the sandbox prelude must support setting `className` in
+    /// strict mode and calling `classList.add/remove/toggle`, and warm page caching must include recorded `answers` in
+    /// its cache key.
+    #[test]
+    fn parsed_elements_support_writable_classname_and_classlist_mutations_in_strict_mode() {
+        let html = r#"<!doctype html><html><head></head><body><div id="app" class="init"></div></body></html>"#;
+        let program = r#"function sign(ctx) {
+            'use strict';
+            const el = document.getElementById('app');
+            el.className = 'booted';
+            el.classList.add('ready');
+            el.classList.toggle('active');
+            el.classList.remove('booted');
+            return el.className + '|' + el.classList.contains('ready') + '|' + el.classList.contains('booted');
+        }"#;
+        if runtime().is_some() {
+            let out = run_program_on_page(
+                program,
+                &serde_json::json!({ "path": "/test" }),
+                &serde_json::Value::Null,
+                &Storage::default(),
+                "https://spa.example/",
+                html,
+                &[],
+                &[],
+            )
+            .expect("strict-mode className and classList mutations must not throw");
+            assert_eq!(out, "ready active|true|false");
+
+            let a1 = vec![crate::signing::Answer { url: "https://spa.example/cfg".into(), status: 200, mime: "application/json".into(), body: r#"{"v":"one"}"#.into() }];
+            let a2 = vec![crate::signing::Answer { url: "https://spa.example/cfg".into(), status: 200, mime: "application/json".into(), body: r#"{"v":"two"}"#.into() }];
+            let prog_cfg = r#"async function sign(ctx) { const r = await fetch('https://spa.example/cfg'); const j = await r.json(); return j.v; }"#;
+            let v1 = run_program_on_page_warm(prog_cfg, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default(), "https://spa.example/warm-cfg", html, &a1, &[]).expect("v1");
+            let v2 = run_program_on_page_warm(prog_cfg, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default(), "https://spa.example/warm-cfg", html, &a2, &[]).expect("v2");
+            assert_eq!((v1.as_str(), v2.as_str()), ("one", "two"), "warm page cache must distinguish different recorded answers");
+        }
     }
 }
 

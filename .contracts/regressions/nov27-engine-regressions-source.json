@@ -1,0 +1,29 @@
+{
+  "claim": "All 17 Nov 27 to staging core engine regression unit tests pass in isolation",
+  "test": [
+    ".contracts/regressions/nov27_engine_regressions_source.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/fields.rs",
+    "unbrowse-node/crates/learn/src/goal.rs",
+    "unbrowse-node/crates/learn/src/slice.rs",
+    "unbrowse-node/crates/learn/src/replay.rs",
+    "unbrowse-node/crates/learn/src/client.rs",
+    "unbrowse-node/crates/learn/src/graph.rs",
+    "unbrowse-node/crates/learn/src/sandbox.rs",
+    "unbrowse-node/crates/learn/src/answer.rs",
+    "unbrowse-node/crates/learn/src/page.rs",
+    "unbrowse-node/app/src/run.rs",
+    "unbrowse-node/app/src/learn.rs"
+  ],
+  "role": "source",
+  "against": "cd743971",
+  "verifier_inputs": [
+    ".contracts/regressions/nov27_engine_regressions_source.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-05T10:42:46.508276+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

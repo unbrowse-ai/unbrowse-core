@@ -4099,14 +4099,14 @@ fn about_another_section(e: &Exchange, asked: &std::collections::BTreeSet<String
             | "locale" | "lang" | "language" | "currency" | "page" | "limit" | "offset" | "cursor"
         )
     }
-    fn names(v: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
+    fn names(v: &serde_json::Value, depth: usize, in_section: bool, out: &mut Vec<String>) {
         match v {
-            serde_json::Value::String(s) if s.chars().count() <= 80 && !s.contains(char::is_whitespace) => out.extend(path_words(s)),
-            serde_json::Value::Array(a) if depth < 6 => a.iter().take(16).for_each(|x| names(x, depth + 1, out)),
+            serde_json::Value::String(s) if in_section && s.chars().count() <= 80 && !s.contains(char::is_whitespace) => out.extend(path_words(s)),
+            serde_json::Value::Array(a) if depth < 6 => a.iter().take(16).for_each(|x| names(x, depth + 1, in_section, out)),
             serde_json::Value::Object(o) if depth < 6 => {
                 for (k, x) in o {
                     if !is_sort_or_input_key(k) {
-                        names(x, depth + 1, out);
+                        names(x, depth + 1, in_section || is_section_param(k), out);
                     }
                 }
             }
@@ -4120,7 +4120,7 @@ fn about_another_section(e: &Exchange, asked: &std::collections::BTreeSet<String
         }
     }
     if let Some(sent) = e.request_body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok()) {
-        names(&sent, 0, &mut words);
+        names(&sent, 0, false, &mut words);
     }
     let words: std::collections::BTreeSet<String> = words.iter().map(|w| unbrowse_learn::page::singular(&w.to_lowercase())).collect();
     words.iter().any(|w| others.contains(w)) && !words.iter().any(|w| asked.contains(w))
@@ -4849,17 +4849,21 @@ fn page_detoured_with(trace: &Trace, url: &str, visited: Option<&[String]>) -> O
         }
     }
     // Client-side SPA redirects (`history.pushState` / router navigation) never emit a second main-document HTTP
-    // response, so scan `visited` for a same-site detour or sign-in address, ignoring trailing subframes/workers
-    // (including same-host challenge frames or service workers).
+    // response and are strictly same-origin, so inspect only the final same-origin non-asset address in `visited`.
+    // That still catches SPA redirects to `/login` while ignoring completed SSO bounces that returned to the asked
+    // page and cross-origin silent-auth iframes/widgets.
+    let page_origin = last.map(|m| m.url.origin()).unwrap_or_else(|| asked.origin());
+    let is_asset = |path: &str| {
+        let lower = path.to_ascii_lowercase();
+        [".js", ".mjs", ".css", ".json", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2", ".map"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+    };
     if let Some(landed) = visited.and_then(|addrs| {
         addrs.iter().rev().find_map(|raw| {
-            url::Url::parse(raw).ok().filter(|u| {
-                matches!(u.scheme(), "http" | "https")
-                    && asked.host_str().zip(u.host_str()).is_some_and(|(a, b)| unbrowse_learn::identity::same_site(a, b))
-                    && (unbrowse_learn::answer::detour(&asked, u)
-                        || last.is_some_and(|m| unbrowse_learn::answer::detour(&m.url, u))
-                        || unbrowse_learn::answer::sign_in_detour(&asked, u))
-            })
+            url::Url::parse(raw)
+                .ok()
+                .filter(|u| matches!(u.scheme(), "http" | "https") && u.origin() == page_origin && !is_asset(u.path()))
         })
     }) {
         if unbrowse_learn::answer::detour(&asked, &landed) || last.is_some_and(|m| unbrowse_learn::answer::detour(&m.url, &landed)) {
@@ -14715,6 +14719,90 @@ mod own_ask_tests {
         tried.tried_page = true;
         let (started, said) = holding(Ask::Try, || page_try_starts(&tried, now, "a test"));
         assert!(!started && said.is_empty(), "a try that was not due is not counted as held");
+    }
+
+    /// Regression (Nov 27 vs staging): `about_another_section` must not disqualify a product search API whose JSON
+    /// filter payload carries `{"condition":"new"}` when the page links to `/news`, nor scan non-section JSON keys.
+    #[test]
+    fn about_another_section_ignores_ordinary_filter_values_and_news_links() {
+        let make_ex = |method: &str, url: &str, body: &str, doc: bool| Exchange {
+            method: method.into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), if doc { "text/html" } else { "application/json" }.into())],
+            response_body: Some(body.into()),
+            response_mime: if doc { "text/html" } else { "application/json" }.into(),
+            resource_type: Some(if doc { "Document" } else { "Fetch" }.into()),
+            main_frame: Some(doc),
+        };
+        let page = make_ex(
+            "GET",
+            "https://shop.example/products",
+            r#"<html><body><nav><a href="/products">Products</a><a href="/news">News</a><a href="/deals">Deals</a></nav></body></html>"#,
+            true,
+        );
+        let mut api = make_ex(
+            "POST",
+            "https://shop.example/api/search",
+            r#"{"products":[{"title":"Camera","price":"$500"}]}"#,
+            false,
+        );
+        api.request_body = Some(r#"{"condition":"new","tag":"deals"}"#.into());
+        let trace = Trace { exchanges: vec![page, api.clone()], inputs: Vec::new() };
+        let (asked, others) = goal_sections(&trace, "shop.example", "list products with prices", &[]);
+        assert!(asked.contains("product"), "{asked:?}");
+        assert!(!others.contains("new"), "/news must not singularize to 'new': {others:?}");
+        assert!(
+            !about_another_section(&api, &asked, &others),
+            "ordinary non-section JSON keys (condition, tag) must not disqualify the products search API"
+        );
+    }
+
+    /// Regression (Nov 27 vs staging): `page_detoured_with` must allow a signed-in SSO bounce that returned to the
+    /// asked page (`[asked, /login?next=asked, asked]`) and a public page that loaded a cross-origin silent-auth
+    /// iframe (`https://auth.site.example/oauth/authorize`).
+    #[test]
+    fn page_detoured_with_allows_completed_sso_bounce_and_cross_origin_auth_iframe() {
+        let make_doc = |url: &str, body: &str| Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "text/html".into())],
+            response_body: Some(body.into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let dash = "https://app.example/dashboard";
+        let dash_doc = make_doc(dash, "<html><body><main><h1>Dashboard</h1></main></body></html>");
+        let dash_trace = Trace { exchanges: vec![dash_doc], inputs: Vec::new() };
+        let sso_bounce = vec![
+            dash.to_string(),
+            "https://app.example/login?next=%2Fdashboard".to_string(),
+            dash.to_string(),
+        ];
+        assert_eq!(
+            page_detoured_with(&dash_trace, dash, Some(&sso_bounce)),
+            None,
+            "a completed SSO bounce that landed back on the asked page must not be rejected as a sign-in detour"
+        );
+
+        let catalog = "https://www.app.example/products";
+        let catalog_doc = make_doc(catalog, "<html><body><main><h1>Products</h1></main></body></html>");
+        let catalog_trace = Trace { exchanges: vec![catalog_doc], inputs: Vec::new() };
+        let silent_iframe = vec![
+            catalog.to_string(),
+            "https://auth.app.example/oauth/authorize".to_string(),
+        ];
+        assert_eq!(
+            page_detoured_with(&catalog_trace, catalog, Some(&silent_iframe)),
+            None,
+            "a cross-origin silent-auth iframe must not be misread as a main-frame SPA sign-in detour"
+        );
     }
 }
 

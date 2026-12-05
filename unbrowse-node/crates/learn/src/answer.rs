@@ -808,9 +808,9 @@ pub fn is_sign_in_wall(got: &Exchange) -> bool {
     };
     let doc = scraper::Html::parse_document(body);
     let forms = form_sign_in_info(&doc);
-    let has_sign_in_form = forms.iter().any(|(is_login, _, _)| *is_login);
+    let has_sign_in_form = forms.iter().any(|(is_login, visible, chrome)| *is_login && *visible && !*chrome);
     let password_sel = scraper::Selector::parse("input[type=password i]").expect("static selector");
-    let has_password = doc.select(&password_sel).any(|input| !creates_a_password(input));
+    let has_password = doc.select(&password_sel).any(|input| !creates_a_password(input) && !is_hidden_or_chrome(input));
     if has_sign_in_heading(&doc) && (has_sign_in_form || has_password || has_sign_in_cta(&doc)) {
         return true;
     }
@@ -826,7 +826,9 @@ pub fn is_sign_in_wall(got: &Exchange) -> bool {
 
 fn has_sign_in_heading(doc: &scraper::Html) -> bool {
     let sel = scraper::Selector::parse("title, h1").expect("static selector");
-    doc.select(&sel).any(|el| is_sign_in_phrase(&el.text().collect::<String>()))
+    doc.select(&sel).any(|el| {
+        (el.value().name() == "title" || !is_hidden_or_chrome(el)) && is_sign_in_phrase(&el.text().collect::<String>())
+    })
 }
 
 fn is_sign_in_phrase(raw: &str) -> bool {
@@ -877,10 +879,21 @@ fn element_is_hidden(el: scraper::ElementRef<'_>) -> bool {
         })
 }
 
+fn is_chrome_element(el: scraper::ElementRef<'_>) -> bool {
+    matches!(el.value().name(), "header" | "nav" | "footer" | "aside")
+        || el.value().attr("role").is_some_and(|r| {
+            matches!(r.to_ascii_lowercase().as_str(), "banner" | "navigation" | "contentinfo" | "complementary")
+        })
+}
+
+fn is_hidden_or_chrome(el: scraper::ElementRef<'_>) -> bool {
+    std::iter::once(el)
+        .chain(el.ancestors().filter_map(scraper::ElementRef::wrap))
+        .any(|anc| element_is_hidden(anc) || is_chrome_element(anc))
+}
+
 fn in_page_chrome(form: scraper::ElementRef<'_>) -> bool {
-    form.ancestors()
-        .filter_map(scraper::ElementRef::wrap)
-        .any(|el| matches!(el.value().name(), "header" | "nav" | "footer" | "aside"))
+    form.ancestors().filter_map(scraper::ElementRef::wrap).any(is_chrome_element)
 }
 
 fn form_has_visible_control(form: scraper::ElementRef<'_>) -> bool {
@@ -917,15 +930,17 @@ fn form_sign_in_info(doc: &scraper::Html) -> Vec<(bool, bool, bool)> {
 fn has_sign_in_cta(doc: &scraper::Html) -> bool {
     let link_sel = scraper::Selector::parse("a[href]").expect("static selector");
     if doc.select(&link_sel).any(|a| {
-        a.value().attr("href").is_some_and(is_login_path) && {
-            let text = a.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-            text.contains("sign in") || text.contains("log in")
-        }
+        !is_hidden_or_chrome(a)
+            && a.value().attr("href").is_some_and(is_login_path)
+            && {
+                let text = a.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+                text.contains("sign in") || text.contains("log in")
+            }
     }) {
         return true;
     }
     let email_sel = scraper::Selector::parse("form input[type=email i], form input[autocomplete~=username i]").expect("static selector");
-    doc.select(&email_sel).next().is_some()
+    doc.select(&email_sel).any(|el| !is_hidden_or_chrome(el))
 }
 
 fn password_input_matches(got: &Exchange, check: impl FnMut(scraper::ElementRef<'_>) -> bool) -> bool {
@@ -963,15 +978,6 @@ pub fn list_cut_too_far(goal: &str, cuts: &[(&str, &str, usize, usize)], data: &
     if crate::goal::wants_one(goal) || cuts.is_empty() {
         return None;
     }
-    let kept_a_list = cuts.iter().any(|(_, unit, kept, _)| *unit == "items" && *kept >= 2);
-    if let Some((at, _, kept, total)) = (!kept_a_list)
-        .then(|| cuts.iter().find(|(_, unit, kept, total)| *unit == "items" && *total >= 2 && *kept <= 1))
-        .flatten()
-    {
-        return Some(format!(
-            "the reply cut {at} from {total} items down to {kept}: call again with narrower fields so more records fit"
-        ));
-    }
     fn has_list(v: &Value, depth: usize) -> bool {
         if depth > 6 {
             return false;
@@ -981,6 +987,15 @@ pub fn list_cut_too_far(goal: &str, cuts: &[(&str, &str, usize, usize)], data: &
             Value::Object(m) => m.values().any(|x| has_list(x, depth + 1)),
             _ => false,
         }
+    }
+    let kept_a_list = cuts.iter().any(|(_, unit, kept, _)| *unit == "items" && *kept >= 2) || has_list(data, 0);
+    if let Some((at, _, kept, total)) = (!kept_a_list)
+        .then(|| cuts.iter().find(|(_, unit, kept, total)| *unit == "items" && *total >= 2 && *kept <= 1))
+        .flatten()
+    {
+        return Some(format!(
+            "the reply cut {at} from {total} items down to {kept}: call again with narrower fields so more records fit"
+        ));
     }
     let raw_markup = data
         .as_str()
@@ -1592,5 +1607,48 @@ mod tests {
         assert!(p(serde_json::json!({ "url": "https://a.example/", "items": [] })).is_none(), "something structured");
         assert!(p(serde_json::json!({ "flag": "sm" })).is_none() && p(serde_json::json!({})).is_none() && p(serde_json::json!([1])).is_none(), "no address");
         assert!(p(serde_json::json!({ "a": 1, "b": 2, "c": 3, "d": 4, "url": "https://a.example/" })).is_none(), "too many members");
+    }
+
+    /// Regression (Nov 27 vs staging): `list_cut_too_far` must not reject a truncated reply when `data` already holds
+    /// an uncut multi-item list of objects, even if a secondary list was cut to <= 1 item.
+    #[test]
+    fn list_cut_too_far_allows_truncated_reply_when_main_list_in_data_is_uncut() {
+        let data = serde_json::json!({
+            "filters": [{ "name": "In stock" }],
+            "results": [
+                { "title": "Widget A", "price": "$10" },
+                { "title": "Widget B", "price": "$20" },
+                { "title": "Widget C", "price": "$30" }
+            ]
+        });
+        let cuts = [("/filters", "items", 1, 8)];
+        assert_eq!(
+            list_cut_too_far("list products with prices", &cuts, &data),
+            None,
+            "an uncut multi-item main list in data must satisfy list_cut_too_far"
+        );
+    }
+
+    /// Regression (Nov 27 vs staging): a public page carrying a hidden sign-in modal (`<div hidden><h1>Sign in</h1>...`)
+    /// alongside a navigation bar sign-in link (`<nav><a href="/login">Sign in</a></nav>`) must not be classified as a
+    /// sign-in wall.
+    #[test]
+    fn hidden_login_modal_with_navbar_sign_in_link_is_not_a_sign_in_wall() {
+        let html = r#"<!doctype html><html><head><title>Quarterly Report | Portal</title></head><body>
+            <nav><a href="/login">Sign in</a></nav>
+            <main><article><h1>Quarterly Report</h1><p>Revenue rose 14% year over year across all public regions.</p></article></main>
+            <div hidden class="login-modal"><h1>Sign in</h1><form action="/login" method="post"><input type="email" name="email"/><input type="password" name="pw"/><button>Sign in</button></form></div>
+        </body></html>"#;
+        let mut page = ex("GET", "https://portal.example/reports/q4", 200, html);
+        page.response_mime = "text/html".into();
+        assert!(!is_sign_in_wall(&page), "hidden sign-in modal + navbar link must not make a public page a sign-in wall");
+
+        let aria_nav = r#"<!doctype html><html><head><title>Sign in or Read | Portal</title></head><body>
+            <div role="navigation"><a href="/login">Sign in</a></div>
+            <main><article><h1>Public Guide</h1><p>Full guide text readable without signing in.</p></article></main>
+        </body></html>"#;
+        let mut aria_page = ex("GET", "https://portal.example/guide", 200, aria_nav);
+        aria_page.response_mime = "text/html".into();
+        assert!(!is_sign_in_wall(&aria_page), "ARIA navigation chrome sign-in link alone must not trip is_sign_in_wall");
     }
 }

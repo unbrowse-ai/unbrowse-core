@@ -1820,18 +1820,16 @@ fn read_reply_markup(route: &store::Route, data: serde_json::Value, asked_for: &
     let (true, Ok(base)) = (asked_for.is_empty(), url::Url::parse(&route.root)) else { return (data, Vec::new()) };
     use unbrowse_learn::goal;
     if !wanted.is_empty() {
-        let holding = if goal::wants_one(&route.what) {
+        let asks_links = wanted.iter().any(|field| field.shape == goal::Shape::Link);
+        let holding = if !asks_links || goal::wants_one(&route.what) {
             goal::holding_for_goal(&data, wanted, &[], &route.what)
         } else {
             goal::list_holding_for_goal(&data, wanted, &[], &route.what)
         };
-        let asks_links = wanted.iter().any(|field| field.shape == goal::Shape::Link);
         let answered = if asks_links {
             holding.has_shapes() && holding.has_record_fields(&route.what, wanted)
-        } else if goal::wants_one(&route.what) {
-            !holding.covered.is_empty() && holding.has_shapes()
         } else {
-            !holding.covered.is_empty() && holding.has_shapes() && holding.records >= 3
+            !holding.covered.is_empty() && holding.has_shapes()
         };
         if answered {
             return (data, Vec::new());
@@ -3703,5 +3701,90 @@ mod tests {
         let reply = as_a_reply(&markup_route, &HashMap::new(), &[], raw_markup.into(), 12, false);
         assert!(!reply["truncated"].is_null(), "expected oversized raw markup to be truncated: {reply}");
         assert_eq!(reply["ok"].as_bool(), Some(false), "cut raw markup for a list goal must not be ok:true: {reply}");
+    }
+
+    /// Regression (Nov 27 vs staging): replaying a non-link goal with a point-in-time modifier (`get current repository
+    /// stars`) or a plural non-link goal over structured JSON carrying an embedded HTML README must keep the structured
+    /// `stargazerCount` field instead of replacing `route.fields` with extracted README links.
+    #[test]
+    fn replay_for_a_non_link_goal_with_point_modifier_keeps_structured_fields_over_embedded_markup() {
+        store::scratch_home("run-github-current-stars");
+        let readme_links: String = (0..24)
+            .map(|i| format!(r#"<p><a href="https://docs.example/section-{i}">Section {i} documentation guide with extra detail to cross markup threshold</a></p>"#))
+            .collect();
+        let readme_html = format!("<article><h1>Tokio</h1>{readme_links}</article>");
+        let body = serde_json::json!({
+            "payload": {
+                "codeViewRepoRoute": {
+                    "overview": {
+                        "sidebarAboutData": {
+                            "repoName": "tokio",
+                            "description": "Async runtime for Rust",
+                            "stargazerCount": 28400,
+                            "star": { "viewerHasStarred": false, "canStar": false }
+                        },
+                        "overviewFiles": [
+                            { "displayName": "README.md", "richText": readme_html }
+                        ]
+                    }
+                }
+            }
+        });
+        let port = test_site(vec![("/tokio-rs/tokio", 200, "application/json", body.to_string())]);
+        for (id, goal_text) in [("repo-current-stars", "get current repository stars"), ("repo-plural-stars", "get latest repository stars")] {
+            let mut route: store::Route = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "site": "127.0.0.1",
+                "what": goal_text,
+                "method": "GET",
+                "path": "/{path[0]}/{path[1]}",
+                "root": format!("http://127.0.0.1:{port}/rust-lang/rust"),
+                "inputs": [
+                    { "name": "part0", "secret": false, "default": "rust-lang" },
+                    { "name": "part1", "secret": false, "default": "rust" }
+                ],
+                "steps": 1,
+                "browser_assisted": false,
+                "walk_without_fragment": true,
+                "read_by": crate::store::ReadBy::current(),
+                "write": false,
+                "provisional": false,
+                "learned_at": 1,
+                "fields": [
+                    "payload.codeViewRepoRoute.overview.sidebarAboutData.stargazerCount",
+                    "payload.codeViewRepoRoute.overview.sidebarAboutData.repoName"
+                ],
+                "graph": {
+                    "provisional": false,
+                    "steps": [{
+                        "exchange": 0,
+                        "method": "GET",
+                        "status": 200,
+                        "url": format!("http://127.0.0.1:{port}/{{path[0]}}/{{path[1]}}"),
+                        "needs_browser": false,
+                        "fields": [
+                            { "loc": { "in": "path", "key": 0 }, "class": "input", "name": "part0", "secret": false, "default": "rust-lang" },
+                            { "loc": { "in": "path", "key": 1 }, "class": "input", "name": "part1", "secret": false, "default": "rust" }
+                        ]
+                    }]
+                }
+            }))
+            .unwrap();
+            route.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+            store::save_route(&route).unwrap();
+            let replayed = call(
+                id,
+                &HashMap::from([("part0".into(), "tokio-rs".into()), ("part1".into(), "tokio".into())]),
+                "You",
+            )
+            .unwrap();
+            assert!(replayed.ok, "replay for {goal_text:?} must succeed: {:?}", replayed.error);
+            let data = replayed.data.expect("replay data");
+            assert_eq!(
+                data["payload"]["codeViewRepoRoute"]["overview"]["sidebarAboutData"]["stargazerCount"],
+                28400,
+                "replayed reply for {goal_text:?} must keep stargazerCount instead of README links: {data}"
+            );
+        }
     }
 }
