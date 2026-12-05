@@ -436,8 +436,9 @@ pub struct Route {
     /// like any other route, as its recipe with placeholders: the owner's session never leaves the node (spec §72.1).
     #[serde(default)]
     pub yours: bool,
-    /// Learned while the owner hadn't signed in (R1.35): it stays on this node and is never listed (R2.8). `None` for a
-    /// record from before this mark, read by when it was learned against the sign-in (`Route::local`).
+    /// Legacy marker from before backfill (`decide.delist-on-failure-and-backfill-listing`): records whether the route
+    /// was learned while off the network. `Route::local_since` keeps routes local only while off the network so
+    /// eligible routes backfill once the owner turns the peer network and sharing on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<bool>,
     /// For a route whose target is a frame sent over a socket rather than a request: how to open the socket and
@@ -1261,8 +1262,9 @@ pub fn update_route(id: &str, change: impl FnOnce(&mut Route)) -> Result<Option<
 /// stats, and whose it is).
 pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
     let _held = routes_held();
-    // Learned while the node was off the network, it stays on the node for good (R2.8), whether or not it had joined
-    // before the owner turned it off; learned again after, it still does.
+    // Record whether the node was off the network when this route was learned; `Route::local_since` keeps routes local
+    // while off the network and lets eligible routes backfill once network and sharing turn on
+    // (`decide.delist-on-failure-and-backfill-listing`).
     let since = crate::link::on_network_now();
     route.local = Some(route.local.unwrap_or(false) || since.is_none());
     if let Some(old) = load_route(&route.id) {

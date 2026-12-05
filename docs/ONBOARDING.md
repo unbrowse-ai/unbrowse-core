@@ -11,7 +11,9 @@ an ordinary Arc wallet (§1). It joins the network with that wallet; nobody sign
 2. **Local, if the owner keeps it off.** With the peer network off (`unbrowse-node network off`, or "Keep my node off
    the network" in the window), and until the terms are acknowledged, the node learns and calls its owner's routes and shares nothing
    (`health::LOCAL`). Its chain work goes on: it still claims what its agents paid, and keeps its route stakes
-   ([NETWORK.md §10](NETWORK.md#10-opting-out)). Routes learned while it was off stay on it for good (`Route::local`).
+   ([NETWORK.md §10](NETWORK.md#10-opting-out)). Routes learned while it is off stay local while off the network, and
+   backfill for automatic sharing once the owner turns the peer network and sharing on (still honoring per-route
+   opt-out and excluded hosts; `decide.delist-on-failure-and-backfill-listing`).
 3. **Linking a wallet, optional** (§2). An owner who wants earnings to cash out to a wallet of theirs, or one deposit
    to pay for several nodes, links it with email or Google, or with their own wallet. Joining never needs it.
 4. **The listing's first buy, on by default.** When a listing of yours is credited, the node opens its route stake

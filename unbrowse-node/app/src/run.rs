@@ -1553,7 +1553,7 @@ fn record_call(rec: CallRecord<'_>) {
         }
         now.stats.calls += 1;
         if ok {
-            recovered_auto_delisted = now.auto_delisted_failure;
+            recovered_auto_delisted = now.auto_delisted_failure || now.stats.consecutive_failures > 0;
             now.stats.passed_at(store::now());
             now.provisional &= !now.stats.sighted();
         } else if counts_as_failure {

@@ -59,7 +59,7 @@ pub enum Waiting {
     /// Listed under the owner's wallet's identity, and waiting for the wallet to sign it (`listings_to_sign`): this node
     /// doesn't hold the wallet's key, and no other key signs for it (R1.12, issue #184).
     Unsigned,
-    /// It stays on this node: learned before the owner signed in, or no one has signed in yet (R2.8).
+    /// It stays local while the node is off the network; once network and sharing turn on it backfills automatically (`decide.delist-on-failure-and-backfill-listing`).
     Local { signed_in: bool },
     /// It will be listed once the owner has seen which routes the node shares (`share_status`).
     Preview,
@@ -158,7 +158,10 @@ pub fn plan(routes: &[Route], s: &Settings, since: Option<u64>) -> (Vec<String>,
         let w = w.or_else(|| recipe::of_route(r).err().map(|reason| Waiting::NotShareable { reason }));
         let w = w.or_else(|| (r.stats.passed == 0).then_some(Waiting::NotRunYet));
         // A route the owner shared by hand needn't earn it; in `all` mode none must.
-        let must_earn = s.share_routes == ShareMode::Used && r.share != Some(true);
+        // A route already live before failure auto-delist (`auto_delisted_failure`, including one manually listed
+        // below `RUNS_EARNED`) restores on its very next passing call without re-earning threshold or preview hold
+        // (`decide.delist-on-failure-and-backfill-listing`).
+        let must_earn = s.share_routes == ShareMode::Used && r.share != Some(true) && !r.auto_delisted_failure;
         let w = w.or_else(|| {
             (must_earn && !earned(r)).then_some(Waiting::BelowThreshold {
                 days: r.stats.pass_days,
@@ -167,9 +170,9 @@ pub fn plan(routes: &[Route], s: &Settings, since: Option<u64>) -> (Vec<String>,
                 runs_needed: RUNS_EARNED,
             })
         });
-        // A route the owner explicitly shared (`share == Some(true)`) needs no global preview hold; unrelated default
-        // routes still wait on the batch preview (`Waiting::Preview`).
-        let w = w.or_else(|| (r.share != Some(true) && !preview_done(s, store::now())).then_some(Waiting::Preview));
+        // A route the owner explicitly shared (`share == Some(true)`) or recovering from failure auto-delist needs no
+        // global preview hold; unrelated default routes still wait on the batch preview (`Waiting::Preview`).
+        let w = w.or_else(|| (r.share != Some(true) && !r.auto_delisted_failure && !preview_done(s, store::now())).then_some(Waiting::Preview));
         match w {
             Some(w) => {
                 standing.insert(r.id.clone(), w);
@@ -185,8 +188,9 @@ pub fn plan(routes: &[Route], s: &Settings, since: Option<u64>) -> (Vec<String>,
 }
 
 /// Today's count once a listing counted before its write failed with `error`. A failure that may have landed stays
-/// counted, so the cap holds however a write ended. One the node stopped itself before sending anything (gas, listing
-/// budget, or a route that failed mid-pass) spent nothing on chain and is uncounted.
+/// counted, so the cap holds however a write ended (including a mid-publish route failure detected after `publish`
+/// may already have sent on chain). One the node stopped itself before sending anything (gas, listing budget, or a
+/// failing route refused before publish) spent nothing on chain and is uncounted.
 fn counted_after_failure(listed: u32, error: &str) -> u32 {
     if chain::stopped_for_gas(error)
         || crate::listing_budget::stopped_for_budget(error)
@@ -240,9 +244,15 @@ struct State {
     blocked: Option<Blocked>,
     said: bool,
     failed: std::collections::BTreeMap<String, (u64, String)>,
+    budget_day: Option<u64>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { blocked: None, said: false, failed: std::collections::BTreeMap::new() });
+static STATE: Mutex<State> = Mutex::new(State {
+    blocked: None,
+    said: false,
+    failed: std::collections::BTreeMap::new(),
+    budget_day: None,
+});
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.locked()
@@ -292,8 +302,13 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
     let (ready, standing) = plan(&routes, &s, signed_in_since());
     tell_preview(&s, &standing);
     let now = store::now();
+    let utc_day = now / 86_400;
     let ready: Vec<String> = {
-        let st = state();
+        let mut st = state();
+        if st.budget_day.is_some_and(|d| d != utc_day) {
+            st.failed.retain(|_, (_, err)| !crate::listing_budget::stopped_for_budget(err));
+        }
+        st.budget_day = Some(utc_day);
         ready.into_iter().filter(|id| st.failed.get(id).is_none_or(|(at, _)| now >= at + RETRY_AFTER)).collect()
     };
     if ready.is_empty() {
@@ -369,12 +384,15 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
             }
             Err(e) => {
                 let gas = chain::stopped_for_gas(&e);
-                let budget = crate::listing_budget::stopped_for_budget(&e);
-                let route_failed = e.starts_with(crate::LIST_REFUSED_FAILING_PREFIX);
+                let route_failed = e.starts_with(crate::LIST_REFUSED_FAILING_PREFIX)
+                    || e.starts_with(crate::LIST_REFUSED_MID_PUBLISH_PREFIX);
                 eprintln!("sharing: listing {id}: {e}");
                 let listed_after = counted_after_failure(day.listed, &e);
                 if !route_failed {
-                    state().failed.insert(id, (if gas || budget { 0 } else { now }, e));
+                    // Gas stops break out of the pass immediately (`0` retries once funds arrive); budget-blocked
+                    // relists get a normal `RETRY_AFTER` backoff so lower-ranked free-list routes are never starved,
+                    // while `retry_now()` and UTC day rollover clear them immediately.
+                    state().failed.insert(id, (if gas { 0 } else { now }, e));
                 }
                 if listed_after != day.listed {
                     day.listed = listed_after;
@@ -405,12 +423,12 @@ fn said(b: &Blocked) -> String {
     }
 }
 
-/// Wakes the loop's waits when something they wait on may have changed (the start funds arrived).
+/// Wakes the loop's waits when something they wait on may have changed (start funds, budget, or settings).
 pub fn retry_now() {
     let mut st = state();
     st.blocked = None;
     st.said = false;
-    st.failed.retain(|_, (at, _)| *at != 0);
+    st.failed.retain(|_, (at, err)| *at != 0 && !crate::listing_budget::stopped_for_budget(err));
 }
 
 /// Clears retry backoff and wakes the background listing + coin-launch pass immediately
@@ -1138,6 +1156,29 @@ mod tests {
         let (ready, standing) = plan(&[manual], &s, SIGNED_IN);
         assert!(ready.is_empty());
         assert_eq!(standing["manual"], Waiting::OptedOut, "manual delist still stands");
+
+        // A manually listed route below `RUNS_EARNED` (`share = None`, `passed = 2 < 5` in `Used` mode, even with
+        // global preview still unapproved) that auto-delists on failure restores immediately on its very next passing
+        // call (`passed = 3`), without stalling behind `BelowThreshold` or `Preview` — while `ShareMode::Off` still
+        // holds it off.
+        let used_unpreviewed = Settings { share_routes: ShareMode::Used, share_previewed: false, ..Settings::default() };
+        let mut manual_listed = route("manual-below", "shop.example", 2, 1);
+        manual_listed.listing = Some(Listing { entry_id: "0x5".into(), tx: "0x6".into(), listed_at: 1, live: false });
+        manual_listed.auto_delisted_failure = true;
+        manual_listed.stats.consecutive_failures = 1;
+        manual_listed.stats.last_error = Some("HTTP 404".into());
+        let (ready, standing) = plan(std::slice::from_ref(&manual_listed), &used_unpreviewed, SIGNED_IN);
+        assert!(ready.is_empty());
+        assert_eq!(standing["manual-below"], Waiting::Failed { error: "HTTP 404".into() });
+        manual_listed.stats.passed_at(100_000);
+        assert_eq!(manual_listed.stats.passed, 3, "still below RUNS_EARNED");
+        assert_eq!(manual_listed.stats.consecutive_failures, 0);
+        let (ready, standing) = plan(std::slice::from_ref(&manual_listed), &used_unpreviewed, SIGNED_IN);
+        assert_eq!(ready, ["manual-below"], "recovered manually-listed route queues immediately on its next pass");
+        assert_eq!(standing["manual-below"], Waiting::Queued);
+        let (ready_off, standing_off) = plan(&[manual_listed], &mode(ShareMode::Off), SIGNED_IN);
+        assert!(ready_off.is_empty());
+        assert_eq!(standing_off["manual-below"], Waiting::Off, "ShareMode::Off still holds auto-relist off");
     }
 
     #[test]
@@ -1316,12 +1357,38 @@ mod tests {
         store::save_route(&failing_unlisted).unwrap();
         let list_err = crate::list_route(&node, "fail-unlisted".into()).await.unwrap_err();
         assert!(list_err.starts_with(crate::LIST_REFUSED_FAILING_PREFIX), "unexpected error: {list_err}");
-        assert_eq!(counted_after_failure(3, &list_err), 2, "mid-pass failing-route refusal uncounts day cap");
+        assert_eq!(counted_after_failure(3, &list_err), 2, "pre-publish failing-route refusal uncounts day cap");
         assert_eq!(
-            counted_after_failure(3, "today's daily route-listing budget ($0.00 of $0.00 USDC) is spent; the route stays listed for free without upfront spend"),
-            2,
-            "budget stop uncounts day cap"
+            counted_after_failure(3, &format!("{} (HTTP 500); it will list once a call passes", crate::LIST_REFUSED_MID_PUBLISH_PREFIX)),
+            3,
+            "mid-publish failure after publish ran stays counted against day cap"
         );
+        let budget_err = "today's daily route-listing budget ($0.00 of $0.00 USDC) is spent; the route stays listed for free without upfront spend";
+        assert_eq!(counted_after_failure(3, budget_err), 2, "budget stop uncounts day cap");
+
+        // Budget-blocked relists get `now` backoff so lower-ranked free-list routes are not starved, while
+        // `retry_now()` clears them immediately when budget or settings change.
+        let now = store::now();
+        state().failed.insert("high-relist".into(), (now, budget_err.into()));
+        let eligible: Vec<String> = ["high-relist", "free-new"]
+            .into_iter()
+            .filter(|id| state().failed.get(*id).is_none_or(|(at, _)| now >= at + RETRY_AFTER))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(eligible, ["free-new"], "budget-blocked relist backs off so free-list routes are not starved");
+        retry_now();
+        assert!(!state().failed.contains_key("high-relist"), "retry_now clears budget-blocked relists immediately");
+
+        // Late on-chain auto-delist reconciliation (`auto_delisted_failure = true` persisted before `delistEntry`):
+        // if a passing call clears `consecutive_failures` and `mend_listings` later marks `live = false`, the route
+        // queues to recover rather than turning permanently `OptedOut`.
+        let mut late_mended = route("late-delist", "shop.example", 6, 3);
+        late_mended.listing = Some(Listing { entry_id: "0x9".into(), tx: "0x10".into(), listed_at: 1, live: false });
+        late_mended.auto_delisted_failure = true;
+        late_mended.stats.consecutive_failures = 0;
+        let (ready_late, standing_late) = plan(&[late_mended], &mode(ShareMode::Used), SIGNED_IN);
+        assert_eq!(ready_late, ["late-delist"], "late auto-delist remains recoverable, never permanently OptedOut");
+        assert_eq!(standing_late["late-delist"], Waiting::Queued);
 
         // Stale withdrawal guards: once a passing call clears `consecutive_failures`, neither a stale `withdraw_failed`
         // snapshot (`require_failing = true`), nor a delayed `spawn_delist_failed` (`passed > expected_passed`), nor
@@ -1749,6 +1816,64 @@ mod tests {
         assert!(crate::chain::entry_by_hash(&node.chain, entry_id_of("pre-net")).await.unwrap().unwrap().1.live, "re-listed on-chain");
         assert_eq!(standing_of("manual"), Waiting::OptedOut);
         assert!(matches!(standing_of("direct"), Waiting::Failed { .. }));
+
+        // Manually listed route `direct` (`passed = 1 < RUNS_EARNED` in `Used` mode, `share = None`) restores on its
+        // very next passing call (`passed = 2`), and a delayed `delistEntry` confirmation race restores inline.
+        Box::pin(verify_below_threshold_and_delayed_delist_recovery(&node)).await;
         *STATE.locked() = State::default();
+    }
+
+    async fn verify_below_threshold_and_delayed_delist_recovery(node: &std::sync::Arc<Node>) {
+        let standing_of = |id: &str| view().routes.into_iter().find(|r| r.id == id).unwrap().standing;
+        let entry_id_of = |id: &str| {
+            store::load_route(id)
+                .unwrap()
+                .listing
+                .unwrap()
+                .entry_id
+                .parse::<alloy::primitives::FixedBytes<32>>()
+                .unwrap()
+        };
+        store::update_route("direct", |r| r.stats.passed_at(store::now())).unwrap();
+        assert_eq!(store::load_route("direct").unwrap().stats.passed, 2);
+        assert_eq!(standing_of("direct"), Waiting::Queued, "below-threshold manually listed route queues immediately on recovery");
+        assert_eq!(tick(node).await, ["direct"], "direct auto-relists on its very next pass");
+        assert!(store::load_route("direct").unwrap().listing.as_ref().unwrap().live, "direct live locally");
+        assert!(!store::load_route("direct").unwrap().auto_delisted_failure);
+        assert!(crate::chain::entry_by_hash(&node.chain, entry_id_of("direct")).await.unwrap().unwrap().1.live, "direct live on-chain");
+
+        // Delayed on-chain withdrawal confirmation race: hold `delistEntry` in Anvil's mempool while a passing call
+        // clears `consecutive_failures`, then resume mining. `delist_route_for` must restore the route live locally
+        // and on-chain immediately once the stale withdrawal confirms, without waiting for the 60s periodic poll.
+        store::update_route("direct", |r| {
+            r.stats.consecutive_failures = 1;
+            r.stats.last_error = Some("HTTP 500".into());
+        })
+        .unwrap();
+        crate::rpc::devnet_cheat("evm_setAutomine", serde_json::json!([false])).await.unwrap();
+        let node_for_delist = node.clone();
+        let delist_task = tokio::spawn(async move { crate::delist_route_for(&node_for_delist, "direct".into(), false).await });
+        let pool_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let pool = crate::rpc::devnet_cheat("txpool_content", serde_json::json!([])).await.unwrap();
+            let has_pending = pool.get("pending").and_then(|p| p.as_object()).is_some_and(|m| !m.is_empty());
+            if has_pending {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < pool_deadline, "timed out waiting for pending delistEntry tx in mempool");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        // Passing call lands before `delistEntry` is mined.
+        store::update_route("direct", |r| r.stats.passed_at(store::now())).unwrap();
+        assert_eq!(store::load_route("direct").unwrap().stats.consecutive_failures, 0);
+        crate::rpc::devnet_cheat("evm_setAutomine", serde_json::json!([true])).await.unwrap();
+        let _ = crate::rpc::devnet_cheat("evm_mine", serde_json::json!([])).await;
+        let finished = delist_task.await.unwrap().expect("delayed delist task finishes cleanly");
+        assert!(finished.listing.as_ref().unwrap().live, "in-flight recovery restores listing locally immediately");
+        assert!(!finished.auto_delisted_failure, "auto_delisted_failure cleared after inline relist");
+        let direct_final = store::load_route("direct").unwrap();
+        assert!(direct_final.listing.as_ref().unwrap().live, "persisted live locally");
+        assert_eq!(standing_of("direct"), Waiting::Listed, "standing stays Listed without 60s poll gap");
+        assert!(crate::chain::entry_by_hash(&node.chain, entry_id_of("direct")).await.unwrap().unwrap().1.live, "restored live on-chain immediately");
     }
 }

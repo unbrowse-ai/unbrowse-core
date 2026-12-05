@@ -66,6 +66,7 @@ class DelistOnFailureAndBackfill(unittest.TestCase):
             "witness_offline_backfill_impossible",
             "witness_funding_coin_backfill_impossible",
             "witness_failure_recovery_relist_impossible",
+            "witness_manual_below_threshold_recovery_impossible",
         ):
             w = subprocess.run(
                 [quint, "run", str(spec), "--verbosity=0", f"--invariant={witness}", "--max-samples=2000", "--max-steps=35"],
@@ -84,8 +85,10 @@ class DelistOnFailureAndBackfill(unittest.TestCase):
 
         self.assertIn("withdraw_failed(node).await", autolist_rs, "autolist::tick must call withdraw_failed(node).await")
         self.assertIn("pub static WAKE:", autolist_rs, "autolist must expose WAKE Notify for immediate backfill")
+        self.assertIn("!r.auto_delisted_failure", autolist_rs, "autolist::plan must waive Used threshold/preview on failure recovery")
         self.assertIn("delist_failed", call_rs, "api/call.rs must trigger autolist::delist_failed on own live route failure")
         self.assertIn("delist_failed", main_rs, "main.rs::call_route must trigger autolist::delist_failed on own live route failure")
+        self.assertIn("can_restore_in_flight", main_rs, "main.rs::delist_route_for must restore in-flight recovered routes immediately")
         self.assertIn("autolist::WAKE.notified()", main_rs, "claim_loop must select on autolist::WAKE.notified()")
         self.assertIn("FUNDED.notified()", main_rs, "claim_loop must wake on FUNDED.notified()")
         self.assertIn("consecutive_failures == 0", share_rs, "share::listed_today must stop serving failing routes immediately")

@@ -16,7 +16,7 @@ module route_listing_lifecycle {
   type RouteId = str
 
   pure val ROUTES: Set[RouteId] = Set("r1", "r2", "r3")
-  pure val RUNS_EARNED: int = 2
+  pure val RUNS_EARNED: int = 3
 
   var network_on: bool
   var share_mode: str           // "Off" | "Used" | "All"
@@ -44,6 +44,7 @@ module route_listing_lifecycle {
   var saw_offline_backfill: bool
   var saw_funding_coin_backfill: bool
   var saw_failure_recovery_relist: bool
+  var saw_manual_below_threshold_recovery: bool
 
   pure def eligible_for_autolist(
     r: RouteId,
@@ -63,9 +64,9 @@ module route_listing_lifecycle {
     val meets_mode =
       ov == "ForceOn" or
       mode == "All" or
-      (mode == "Used" and pass_map.get(r) >= RUNS_EARNED)
+      (mode == "Used" and (pass_map.get(r) >= RUNS_EARNED or r.in(auto_delisted)))
     net_on and
-    (ov == "ForceOn" or previewed) and
+    (ov == "ForceOn" or r.in(auto_delisted) or previewed) and
     r.in(learned_set) and
     not(r.in(live_set)) and
     fail_map.get(r) == 0 and
@@ -97,6 +98,7 @@ module route_listing_lifecycle {
     saw_offline_backfill' = false,
     saw_funding_coin_backfill' = false,
     saw_failure_recovery_relist' = false,
+    saw_manual_below_threshold_recovery' = false,
   }
 
   // Learn a route (whether the node is currently offline or online).
@@ -125,6 +127,7 @@ module route_listing_lifecycle {
     saw_offline_backfill' = saw_offline_backfill,
     saw_funding_coin_backfill' = saw_funding_coin_backfill,
     saw_failure_recovery_relist' = saw_failure_recovery_relist,
+    saw_manual_below_threshold_recovery' = saw_manual_below_threshold_recovery,
   }
 
   // Owner accepts terms / turns peer network on: skips 24h preview stall and wakes backfill immediately.
@@ -153,6 +156,7 @@ module route_listing_lifecycle {
     saw_offline_backfill' = saw_offline_backfill,
     saw_funding_coin_backfill' = saw_funding_coin_backfill,
     saw_failure_recovery_relist' = saw_failure_recovery_relist,
+    saw_manual_below_threshold_recovery' = saw_manual_below_threshold_recovery,
   }
 
   // Owner updates sharing mode in settings. Moving from Off to Used/All approves preview and wakes backfill.
@@ -181,6 +185,7 @@ module route_listing_lifecycle {
     saw_offline_backfill' = saw_offline_backfill,
     saw_funding_coin_backfill' = saw_funding_coin_backfill,
     saw_failure_recovery_relist' = saw_failure_recovery_relist,
+    saw_manual_below_threshold_recovery' = saw_manual_below_threshold_recovery,
   }
 
   // Wallet receives funds (faucet / deposit / top_up): wakes background coin-launch + listing backfill.
@@ -208,6 +213,7 @@ module route_listing_lifecycle {
     saw_offline_backfill' = saw_offline_backfill,
     saw_funding_coin_backfill' = saw_funding_coin_backfill,
     saw_failure_recovery_relist' = saw_failure_recovery_relist,
+    saw_manual_below_threshold_recovery' = saw_manual_below_threshold_recovery,
   }
 
   // Successful real call on a learned route: increments passes, resets consecutive_failures to 0.
@@ -235,6 +241,7 @@ module route_listing_lifecycle {
     saw_offline_backfill' = saw_offline_backfill,
     saw_funding_coin_backfill' = saw_funding_coin_backfill,
     saw_failure_recovery_relist' = saw_failure_recovery_relist,
+    saw_manual_below_threshold_recovery' = saw_manual_below_threshold_recovery,
   }
 
   // Failing real call (`!ok && !possible_commit`) with immediate auto-delist when live.
@@ -265,6 +272,7 @@ module route_listing_lifecycle {
       saw_offline_backfill' = saw_offline_backfill,
       saw_funding_coin_backfill' = saw_funding_coin_backfill,
       saw_failure_recovery_relist' = saw_failure_recovery_relist,
+    saw_manual_below_threshold_recovery' = saw_manual_below_threshold_recovery,
     }
   }
 
@@ -294,6 +302,7 @@ module route_listing_lifecycle {
     saw_offline_backfill' = saw_offline_backfill,
     saw_funding_coin_backfill' = saw_funding_coin_backfill,
     saw_failure_recovery_relist' = saw_failure_recovery_relist,
+    saw_manual_below_threshold_recovery' = saw_manual_below_threshold_recovery,
   }
 
   // Unconfirmed write timeout (`!ok && possible_commit`): never increments failures and never delists.
@@ -321,6 +330,7 @@ module route_listing_lifecycle {
     saw_offline_backfill' = saw_offline_backfill,
     saw_funding_coin_backfill' = saw_funding_coin_backfill,
     saw_failure_recovery_relist' = saw_failure_recovery_relist,
+    saw_manual_below_threshold_recovery' = saw_manual_below_threshold_recovery,
   }
 
   // Owner manually delists a route: permanently opts it out until explicitly shared again.
@@ -348,6 +358,7 @@ module route_listing_lifecycle {
     saw_offline_backfill' = saw_offline_backfill,
     saw_funding_coin_backfill' = saw_funding_coin_backfill,
     saw_failure_recovery_relist' = saw_failure_recovery_relist,
+    saw_manual_below_threshold_recovery' = saw_manual_below_threshold_recovery,
   }
 
   // Owner explicitly shares or opts out a route (`share_route(id, on)`).
@@ -376,6 +387,7 @@ module route_listing_lifecycle {
     saw_offline_backfill' = saw_offline_backfill,
     saw_funding_coin_backfill' = saw_funding_coin_backfill,
     saw_failure_recovery_relist' = saw_failure_recovery_relist,
+    saw_manual_below_threshold_recovery' = saw_manual_below_threshold_recovery,
   }
 
   // `autolist::withdraw_failed` safety-net pass in `autolist::tick`.
@@ -404,6 +416,38 @@ module route_listing_lifecycle {
     saw_offline_backfill' = saw_offline_backfill,
     saw_funding_coin_backfill' = saw_funding_coin_backfill,
     saw_failure_recovery_relist' = saw_failure_recovery_relist,
+    saw_manual_below_threshold_recovery' = saw_manual_below_threshold_recovery,
+  }
+
+  // Owner manually lists a passing route (`list_route`), even below `RUNS_EARNED`, without setting `share_override`.
+  action manual_list_route(r: RouteId): bool = all {
+    network_on,
+    r.in(learned),
+    not(r.in(live)),
+    consecutive_failures.get(r) == 0,
+    live' = live.union(Set(r)),
+    ever_listed' = ever_listed.union(Set(r)),
+    auto_delisted_failure' = auto_delisted_failure.exclude(Set(r)),
+    coin_launched' = if (wallet_funded) coin_launched.union(Set(r)) else coin_launched,
+    network_on' = network_on,
+    share_mode' = share_mode,
+    share_previewed' = share_previewed,
+    wallet_funded' = wallet_funded,
+    wake_pending' = wake_pending,
+    learned' = learned,
+    learned_offline' = learned_offline,
+    passes' = passes,
+    consecutive_failures' = consecutive_failures,
+    share_override' = share_override,
+    prev_coin_launched' = coin_launched,
+    last_listed_while_off' = not(network_on),
+    last_listed_had_failures' = consecutive_failures.get(r) > 0,
+    last_listed_was_opted_out' = false,
+    last_possible_commit_delisted' = false,
+    saw_offline_backfill' = saw_offline_backfill,
+    saw_funding_coin_backfill' = saw_funding_coin_backfill,
+    saw_failure_recovery_relist' = saw_failure_recovery_relist,
+    saw_manual_below_threshold_recovery' = saw_manual_below_threshold_recovery,
   }
 
   // `autolist::tick` lists an eligible route (including backfilled pre-network routes and recovered routes).
@@ -436,6 +480,10 @@ module route_listing_lifecycle {
     saw_offline_backfill' = (saw_offline_backfill or r.in(learned_offline)),
     saw_funding_coin_backfill' = saw_funding_coin_backfill,
     saw_failure_recovery_relist' = (saw_failure_recovery_relist or r.in(auto_delisted_failure)),
+    saw_manual_below_threshold_recovery' = (
+      saw_manual_below_threshold_recovery or
+      (r.in(auto_delisted_failure) and share_mode == "Used" and share_override.get(r) == "Auto" and passes.get(r) < RUNS_EARNED)
+    ),
   }
 
   // `chain::coins::launch_listed` backfills coin launch + stake on an already-live uncoined route after funding.
@@ -466,6 +514,7 @@ module route_listing_lifecycle {
     saw_offline_backfill' = saw_offline_backfill,
     saw_funding_coin_backfill' = true,
     saw_failure_recovery_relist' = saw_failure_recovery_relist,
+    saw_manual_below_threshold_recovery' = saw_manual_below_threshold_recovery,
   }
 
   action step = {
@@ -481,6 +530,7 @@ module route_listing_lifecycle {
       call_fail_deferred_delist(r),
       call_possible_commit(r),
       manual_delist(r),
+      manual_list_route(r),
       manual_share_route(r, true),
       manual_share_route(r, false),
       autolist_tick_withdraw_failed(r),
@@ -534,4 +584,5 @@ module route_listing_lifecycle {
   val witness_offline_backfill_impossible = not(saw_offline_backfill)
   val witness_funding_coin_backfill_impossible = not(saw_funding_coin_backfill)
   val witness_failure_recovery_relist_impossible = not(saw_failure_recovery_relist)
+  val witness_manual_below_threshold_recovery_impossible = not(saw_manual_below_threshold_recovery)
 }

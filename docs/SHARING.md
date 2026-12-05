@@ -339,14 +339,23 @@ A release can change the default for fresh installs with `UNBROWSE_SHARE_DEFAULT
 A route is listed only when all of these hold (`autolist::plan`, `blocked`):
 
 - the node is on the peer network (`decide.delist-on-failure-and-backfill-listing`): routes learned while off the
-  network stay local only while off it and backfill automatically once the owner turns network and sharing on (no
-  24-hour preview stall on explicit enable). Where sharing was already on before an explicit enable, the owner approves
-  once (`share_approve`) or a day passes after `share_preview_told`; reading `share_status` is neither;
+  network stay local only while off it and backfill automatically once the owner turns the peer network and sharing on.
+  Explicitly turning the peer network on (`accept_terms` with network on, `network on`, or `save_settings` flipping
+  `peer_network` from `false` to `true` while sharing isn't `off`) or turning sharing on (`share used|all` or
+  `save_settings` moving `share_routes` from `off` to `used`/`all`) approves the preview immediately
+  (`share_previewed = true`) with no 24-hour stall — including when `share_routes` was already `used` or `all` before
+  joining the network. Only a node already on the network with sharing already on and `share_previewed == false` (no
+  explicit enable yet) waits for `share_approve` or a day (`PREVIEW_GRACE_SECS`) after `share_preview_told`; reading
+  `share_status` is neither. Explicitly sharing one route (`share_route(id, true)`) bypasses preview for that route
+  alone without flipping global `share_previewed`;
 - it has run successfully through this node and its last real call did not fail (`consecutive_failures == 0`): a live
   listed route that fails a real call (`!ok && !possible_commit`) stops serving immediately, delists automatically
   on-chain, and stays off until a passing call clears the failure streak (while its launched route coin remains
-  tradable under `coin.no-expiry`);
-- in `used` mode it has earned it, unless the owner shared it by hand;
+  tradable under `coin.no-expiry`). If a passing call arrives while `delistEntry` is still confirming on chain, the
+  node restores the listing immediately once confirmation lands;
+- in `used` mode it has earned it, unless the owner shared it by hand (`share == Some(true)`) or it is recovering from
+  a failure auto-delist (`auto_delisted_failure`: a previously live route — including one listed via `list_route` below
+  threshold — restores on its next passing call without re-earning `RUNS_EARNED` or waiting on preview);
 - the mode isn't `off`, its own `share` isn't `false`, no host it reaches is excluded, and it isn't one the owner
   manually delisted before (a manually delisted route comes back only when they share it again);
 - it can be shared at all: not another contributor's body, and `of_route` takes its body (a route from the owner's own
