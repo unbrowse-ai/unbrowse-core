@@ -1,10 +1,12 @@
-"""CI runs on Lewis's two machines, by system, and only the checks a pull request needs (Lewis, 30 Nov 2026).
+"""CI runs only on runners that exist, and only the checks a pull request needs (Lewis, 30 Nov 2026).
 
-Pull-request CI runs on Gitea (CLAUDE.md, "unbrowse-core: pull requests are on Gitea"). Its Linux jobs go to the Steam
-Machine's runner slots and its macOS jobs to Lewis's Mac: a job naming any other label waits for a runner that never
-comes, and holds its run open (Builds on Windows, 29 Nov 2026, run 40332). The contracts' forge tests, the route-coin
-Quint spec and the papers' byte-copy check left pull-request CI on 30 Nov 2026: they were about 106 of the run's 184
-runner-minutes (run 40713) and are run by hand when the contracts, the spec or the papers change.
+Pull-request CI runs on GitHub Actions (global CLAUDE.md, "unbrowse-core: pull requests are on GitHub", 30 Nov 2026).
+Its jobs go to the repository's Boat VMs. A job naming a label no runner serves waits for a runner that never comes and
+holds its run open (Builds on Windows, 29 Nov 2026, run 40332), so every job must name a label from the lists below.
+From 28 to 30 Nov 2026 the same workflow ran on the Gitea on the Steam Machine. That bridge was switched off on 2 Dec
+2026. The contracts' forge tests, the route-coin Quint spec and the papers' byte-copy check left pull-request CI on
+30 Nov 2026: they were about 106 of the run's 184 runner-minutes (run 40713) and are run by hand when the contracts,
+the spec or the papers change.
 """
 import pathlib
 import re
