@@ -105,8 +105,9 @@ pub fn wants_one(goal: &str) -> bool {
     let lead = ["the", "a", "an", "me", "please", "get", "read", "give", "fetch", "retrieve", "check", "look", "for"];
     let list_modifiers = [
         "top", "best", "latest", "recent", "breaking", "trending", "popular", "featured", "new", "hot", "upcoming",
+        "today", "daily", "live",
     ];
-    let point_modifiers = ["current", "main", "today", "daily", "live", "published"];
+    let point_modifiers = ["current", "main", "published"];
     let preps = ["of", "in", "for", "from", "on", "at", "about", "with", "without", "by", "to", "and", "or", "plus"];
     let plural = |w: &str| {
         w.chars().count() >= 4
@@ -1474,11 +1475,13 @@ mod tests {
     #[test]
     fn point_in_time_modifiers_before_a_singular_entity_keep_wants_one_true() {
         assert!(wants_one("get current repository stars"));
-        assert!(wants_one("get live repository stars"));
+        assert!(wants_one("get live bitcoin price"));
         assert!(wants_one("get current weather conditions in Singapore"));
         assert!(wants_one("get published crate downloads"));
         assert!(!wants_one("get current prices"));
         assert!(!wants_one("get live scores"));
+        assert!(!wants_one("get live football scores"));
+        assert!(!wants_one("get daily weather forecasts"));
         assert!(!wants_one("get current top headlines"));
         assert!(!wants_one("get top news headlines"));
         assert!(!wants_one("get latest tech stories in Asia"));

@@ -870,9 +870,20 @@ fn is_login_path(raw: &str) -> bool {
 }
 
 fn element_is_hidden(el: scraper::ElementRef<'_>) -> bool {
+    let class_hidden = el.value().attr("class").is_some_and(|c| {
+        let tokens: Vec<String> = c.split_whitespace().map(|w| w.to_ascii_lowercase()).collect();
+        let explicit_hidden = tokens
+            .iter()
+            .any(|w| matches!(w.as_str(), "hidden" | "d-none" | "is-hidden" | "sr-only" | "visually-hidden" | "hide"));
+        let explicit_shown = tokens
+            .iter()
+            .any(|w| matches!(w.as_str(), "show" | "open" | "is-open" | "active" | "is-active" | "visible" | "in"));
+        let hidden_modal = !explicit_shown && tokens.iter().any(|w| w.contains("modal"));
+        explicit_hidden || hidden_modal
+    });
     el.value().attr("hidden").is_some()
         || el.value().attr("aria-hidden").is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        || el.value().attr("class").is_some_and(|c| c.split_whitespace().any(|w| w.eq_ignore_ascii_case("hidden") || w.to_ascii_lowercase().contains("modal")))
+        || class_hidden
         || el.value().attr("style").is_some_and(|s| {
             let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
             compact.contains("display:none") || compact.contains("visibility:hidden")
@@ -1005,7 +1016,7 @@ pub fn list_cut_too_far(goal: &str, cuts: &[(&str, &str, usize, usize)], data: &
                 if !cut_paths.contains(&ptr) && a.iter().filter(|x| x.is_object()).count() >= 2 {
                     if !wanted.is_empty() {
                         let held = crate::goal::list_holding_for_goal(&Value::Array(a.clone()), wanted, &[], goal);
-                        if !held.covered.is_empty() && held.has_shapes() {
+                        if held.covered.len() >= wanted.len() && held.has_shapes() {
                             return true;
                         }
                     } else {
@@ -1684,6 +1695,15 @@ mod tests {
             list_cut_too_far("list products with prices", &[("/results", "items", 1, 20)], &cut_main_with_unrelated_filters).is_some(),
             "unrelated uncut filter objects must not rescue a cut main product list"
         );
+
+        let cut_products_with_shipping = serde_json::json!({
+            "shipping": [{ "price": "$5" }, { "price": "$10" }],
+            "products": [{ "name": "Widget A", "price": "$20" }]
+        });
+        assert!(
+            list_cut_too_far("list products with names and prices", &[("/products", "items", 1, 20)], &cut_products_with_shipping).is_some(),
+            "uncut priced rows missing requested names must not rescue a truncated product list"
+        );
     }
 
     /// Regression (Nov 27 vs staging): a public page carrying a hidden sign-in modal (`<div hidden><h1>Sign in</h1>...`)
@@ -1707,5 +1727,18 @@ mod tests {
         let mut aria_page = ex("GET", "https://portal.example/guide", 200, aria_nav);
         aria_page.response_mime = "text/html".into();
         assert!(!is_sign_in_wall(&aria_page), "ARIA navigation chrome sign-in link alone must not trip is_sign_in_wall");
+
+        let visible_modal_html = r#"<!doctype html><html><head><title>Sign in</title></head><body>
+            <div class="modal show">
+                <form action="/login" method="post">
+                    <input type="email" name="email"/>
+                    <input type="password" autocomplete="current-password" name="pw"/>
+                    <button type="submit">Sign in</button>
+                </form>
+            </div>
+        </body></html>"#;
+        let mut visible_modal = ex("GET", "https://portal.example/account", 200, visible_modal_html);
+        visible_modal.response_mime = "text/html".into();
+        assert!(is_sign_in_wall(&visible_modal), "a visibly shown sign-in modal (<div class=\"modal show\">) must still be recognized as a sign-in wall");
     }
 }

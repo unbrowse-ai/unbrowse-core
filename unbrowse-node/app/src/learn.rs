@@ -4849,9 +4849,10 @@ fn page_detoured_with(trace: &Trace, url: &str, visited: Option<&[String]>) -> O
         }
     }
     // Client-side SPA redirects (`history.pushState` / router navigation) never emit a second main-document HTTP
-    // response and are strictly same-origin, so inspect only the final same-origin non-asset address in `visited`.
-    // That still catches SPA redirects to `/login` while ignoring completed SSO bounces that returned to the asked
-    // page and cross-origin silent-auth iframes/widgets.
+    // response and are strictly same-origin. Walk `visited` from newest to oldest over same-origin non-asset non-subframe
+    // URLs: stop as soon as we see a return to `asked` or `last` (ignoring completed SSO bounces that returned to the
+    // asked page), and flag any detour/sign-in URL encountered before that return (so a trailing same-origin iframe
+    // `pushState` like `/help/topic` never hides a real main-frame SPA redirect to `/login`).
     let page_origin = last.map(|m| m.url.origin()).unwrap_or_else(|| asked.origin());
     let is_asset = |path: &str| {
         let lower = path.to_ascii_lowercase();
@@ -4860,6 +4861,9 @@ fn page_detoured_with(trace: &Trace, url: &str, visited: Option<&[String]>) -> O
             .any(|ext| lower.ends_with(ext))
     };
     let norm = |u: &url::Url| (u.origin().ascii_serialization(), u.path().to_string(), u.query().unwrap_or_default().to_string());
+    let same_page = |a: &url::Url, b: &url::Url| {
+        a.origin() == b.origin() && a.path().trim_end_matches('/') == b.path().trim_end_matches('/')
+    };
     let main_keys: std::collections::HashSet<_> = trace
         .exchanges
         .iter()
@@ -4873,18 +4877,25 @@ fn page_detoured_with(trace: &Trace, url: &str, visited: Option<&[String]>) -> O
         .map(|e| norm(&e.url))
         .filter(|k| !main_keys.contains(k))
         .collect();
-    if let Some(landed) = visited.and_then(|addrs| {
-        addrs.iter().rev().find_map(|raw| {
-            url::Url::parse(raw)
-                .ok()
-                .filter(|u| matches!(u.scheme(), "http" | "https") && u.origin() == page_origin && !is_asset(u.path()) && !subframe_keys.contains(&norm(u)))
-        })
-    }) {
-        if unbrowse_learn::answer::detour(&asked, &landed) || last.is_some_and(|m| unbrowse_learn::answer::detour(&m.url, &landed)) {
-            return Some(format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall), so no route was kept", landed.path()));
-        }
-        if unbrowse_learn::answer::sign_in_detour(&asked, &landed) {
-            return Some(format!("the site sent the page to {} instead, which is a sign-in page: the page is for someone signed in. Sign in first, then ask again", landed.path()));
+    if let Some(addrs) = visited {
+        for raw in addrs.iter().rev() {
+            let Ok(u) = url::Url::parse(raw) else { continue };
+            if !matches!(u.scheme(), "http" | "https")
+                || u.origin() != page_origin
+                || is_asset(u.path())
+                || subframe_keys.contains(&norm(&u))
+            {
+                continue;
+            }
+            if unbrowse_learn::answer::detour(&asked, &u) || last.is_some_and(|m| unbrowse_learn::answer::detour(&m.url, &u)) {
+                return Some(format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall), so no route was kept", u.path()));
+            }
+            if unbrowse_learn::answer::sign_in_detour(&asked, &u) {
+                return Some(format!("the site sent the page to {} instead, which is a sign-in page: the page is for someone signed in. Sign in first, then ask again", u.path()));
+            }
+            if same_page(&u, &asked) || last.is_some_and(|m| same_page(&u, &m.url)) {
+                break;
+            }
         }
     }
     None
@@ -14842,6 +14853,16 @@ mod own_ask_tests {
         assert!(
             page_detoured_with(&spa_with_iframe_trace, dash, Some(&spa_with_trailing_iframe)).is_some(),
             "a trailing same-origin iframe must not hide a main-frame SPA redirect to /login"
+        );
+
+        let spa_with_iframe_pushstate = vec![
+            dash.to_string(),
+            "https://app.example/login".to_string(),
+            "https://app.example/help/topic".to_string(),
+        ];
+        assert!(
+            page_detoured_with(&spa_with_iframe_trace, dash, Some(&spa_with_iframe_pushstate)).is_some(),
+            "a same-origin iframe pushState (with no HTTP exchange) must not hide a main-frame SPA redirect to /login"
         );
     }
 }

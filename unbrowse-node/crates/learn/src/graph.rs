@@ -1811,22 +1811,43 @@ fn step_host_of<'a>(exchange: usize, parsed: &'a Option<url::Url>, trace: &'a Tr
         .or_else(|| trace.exchanges.get(exchange).and_then(|e| e.url.host_str()))
 }
 
+fn path_matches_template(actual: &str, template: &str) -> bool {
+    let a: Vec<&str> = actual.trim_matches('/').split('/').collect();
+    let t: Vec<&str> = template.trim_matches('/').split('/').collect();
+    a.len() == t.len()
+        && a.iter().zip(t.iter()).all(|(av, tv)| {
+            *av == *tv
+                || (tv.contains('{') && tv.contains('}'))
+                || (tv.contains("%7B") && tv.contains("%7D"))
+                || (tv.contains("%7b") && tv.contains("%7d"))
+        })
+}
+
 fn step_exchange_in<'a>(step: &Step, parsed: &Option<url::Url>, trace: &'a Trace) -> Option<&'a Exchange> {
-    let matches_step = |e: &Exchange| {
+    let matches_exact = |e: &Exchange| {
         e.method.eq_ignore_ascii_case(&step.method)
             && parsed.as_ref().is_none_or(|u| e.url.host_str() == u.host_str() && e.url.path() == u.path())
     };
-    if let Some(ex) = trace.exchanges.get(step.exchange).filter(|e| matches_step(e)) {
+    let matches_template = |e: &Exchange| {
+        e.method.eq_ignore_ascii_case(&step.method)
+            && parsed
+                .as_ref()
+                .is_none_or(|u| e.url.host_str() == u.host_str() && path_matches_template(e.url.path(), u.path()))
+    };
+    let matches_host = |e: &Exchange| {
+        e.method.eq_ignore_ascii_case(&step.method)
+            && parsed.as_ref().is_none_or(|u| e.url.host_str() == u.host_str())
+    };
+    if let Some(ex) = trace.exchanges.get(step.exchange).filter(|e| matches_exact(e) || matches_template(e)) {
         return Some(ex);
     }
     trace
         .exchanges
         .iter()
-        .find(|e| matches_step(e))
-        .or_else(|| {
-            let host = parsed.as_ref().and_then(|u| u.host_str())?;
-            trace.exchanges.iter().find(|e| e.method.eq_ignore_ascii_case(&step.method) && e.url.host_str() == Some(host))
-        })
+        .find(|e| matches_exact(e))
+        .or_else(|| trace.exchanges.iter().find(|e| matches_template(e)))
+        .or_else(|| trace.exchanges.get(step.exchange).filter(|e| matches_host(e)))
+        .or_else(|| trace.exchanges.iter().find(|e| matches_host(e)))
         .or_else(|| trace.exchanges.get(step.exchange))
 }
 
@@ -4262,5 +4283,32 @@ mod held_tests {
         let demoted_shifted = keep_per_call_values_for_a_producer(&mut g_shifted, &raw_with_dropped_doc);
         assert_eq!(demoted_shifted, vec!["x-req-sig".to_string()]);
         assert!(matches!(&g_shifted.steps[0].fields[0].class, Class::Unconfirmed { value } if value == "sig-api-1"));
+
+        // Case E: templated step URL (`/api/items/{path[2]}`) must match `/api/items/42` (NOT earlier `/api/config`
+        // on the same host) when recalling its per-call header value, even when `step.exchange` index has shifted.
+        let templated_trace = Trace {
+            exchanges: vec![
+                call("https://api.example.com/api/config", vec![("x-req-sig", "sig-config")]),
+                call("https://api.example.com/api/items/42", vec![("x-req-sig", "sig-item-42")]),
+            ],
+            inputs: vec![],
+        };
+        for shifted_idx in [1usize, 0usize] {
+            let mut g_tpl: Graph = serde_json::from_value(serde_json::json!({
+                "provisional": false,
+                "steps": [{
+                    "exchange": shifted_idx,
+                    "method": "GET",
+                    "url": "https://api.example.com/api/items/{path[2]}",
+                    "status": 200,
+                    "needs_browser": false,
+                    "fields": [{ "loc": { "in": "header", "key": "x-req-sig" }, "class": "constant", "value": "sig-item-42" }]
+                }]
+            }))
+            .unwrap();
+            let demoted_tpl = keep_per_call_values_for_a_producer(&mut g_tpl, &templated_trace);
+            assert_eq!(demoted_tpl, vec!["x-req-sig".to_string()]);
+            assert!(matches!(&g_tpl.steps[0].fields[0].class, Class::Unconfirmed { value } if value == "sig-item-42"));
+        }
     }
 }

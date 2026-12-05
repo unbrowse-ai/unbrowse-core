@@ -3343,6 +3343,53 @@ pub fn run_program_on_page_warm(program: &str, ctx: &serde_json::Value, fingerpr
     warm_value(program, ctx, fingerprint, storage, page_url, html, answers, scripts).map(|(v, _)| v)
 }
 
+fn warm_slot_idle(slot: &WarmSlot) -> bool {
+    std::sync::Arc::strong_count(slot) == 1 && slot.try_lock().is_ok()
+}
+
+fn trim_warm_slots(held: &mut Vec<(u64, WarmSlot)>, max_len: usize) {
+    held.retain(|(_, s)| {
+        if std::sync::Arc::strong_count(s) > 1 {
+            return true;
+        }
+        match s.try_lock() {
+            Ok(guard) => guard.as_ref().is_some_and(|w| w.used.elapsed() < WARM_IDLE),
+            Err(_) => true,
+        }
+    });
+    while held.len() > max_len {
+        // Never evict a slot owned by an active or queued caller: removing its Arc would allow a concurrent caller
+        // for the same key to boot a duplicate runtime and lose page state. Overflow trims once idle.
+        let Some(evict) = held.iter().position(|(_, s)| warm_slot_idle(s)) else {
+            break;
+        };
+        held.remove(evict);
+    }
+}
+
+fn warm_slot_for(held: &mut Vec<(u64, WarmSlot)>, key: u64) -> WarmSlot {
+    trim_warm_slots(held, usize::MAX);
+    if let Some(i) = held.iter().position(|(k, _)| *k == key) {
+        let entry = held.remove(i);
+        let slot = entry.1.clone();
+        held.push(entry);
+        return slot;
+    }
+    trim_warm_slots(held, WARM_HELD.saturating_sub(1));
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    held.push((key, slot.clone()));
+    slot
+}
+
+struct TrimWarmOnDrop;
+
+impl Drop for TrimWarmOnDrop {
+    fn drop(&mut self) {
+        let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        trim_warm_slots(&mut held, WARM_HELD);
+    }
+}
+
 /// [`run_program_on_page_warm`], and whether this call booted the page.
 #[allow(clippy::too_many_arguments)]
 fn warm_value(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer], scripts: &[(String, String)]) -> Result<(String, bool), String> {
@@ -3360,29 +3407,12 @@ fn warm_value(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::
     )
         .hash(&mut h);
     let key = h.finish();
+    // Declared BEFORE `slot` and `guard` so Rust drops `guard` (unlock), then `slot` (`strong_count -> 1`),
+    // and finally `_trim` (trims any idle overflow beyond `WARM_HELD`).
+    let _trim = TrimWarmOnDrop;
     let slot = {
         let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|(_, s)| match s.try_lock() {
-            Ok(guard) => guard.as_ref().is_some_and(|w| w.used.elapsed() < WARM_IDLE),
-            Err(_) => true,
-        });
-        if let Some(i) = held.iter().position(|(k, _)| *k == key) {
-            let entry = held.remove(i);
-            let slot = entry.1.clone();
-            held.push(entry);
-            slot
-        } else {
-            while held.len() >= WARM_HELD {
-                let evict = held
-                    .iter()
-                    .position(|(_, s)| s.try_lock().is_ok())
-                    .unwrap_or(0);
-                held.remove(evict);
-            }
-            let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-            held.push((key, slot.clone()));
-            slot
-        }
+        warm_slot_for(&mut held, key)
     };
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(warm) = guard.as_mut() {
@@ -6015,6 +6045,29 @@ mod tests {
             vals.sort();
             assert_eq!(vals, vec!["2".to_string(), "3".to_string()], "stateful warm counter must advance sequentially without resetting");
         }
+
+        // Eviction must never drop an actively locked slot when all `WARM_HELD` slots are busy: a concurrent caller
+        // for an already-busy key must still resolve to the exact same `Arc` slot.
+        let mut busy_cache: Vec<(u64, WarmSlot)> = Vec::new();
+        let mut slots = Vec::new();
+        for k in 0..(WARM_HELD as u64) {
+            let s = warm_slot_for(&mut busy_cache, k);
+            slots.push(s);
+        }
+        let mut locks = Vec::new();
+        for s in &slots {
+            locks.push(s.lock().unwrap());
+        }
+        let fifth = warm_slot_for(&mut busy_cache, 99);
+        assert_eq!(busy_cache.len(), WARM_HELD + 1, "busy slots must not be evicted");
+        let same_zero = warm_slot_for(&mut busy_cache, 0);
+        assert!(std::sync::Arc::ptr_eq(&slots[0], &same_zero), "busy slot 0 must stay reachable so no duplicate runtime boots");
+        drop(fifth);
+        trim_warm_slots(&mut busy_cache, WARM_HELD);
+        assert_eq!(busy_cache.len(), WARM_HELD, "idle overflow slot trims back to WARM_HELD once released");
+        drop(locks);
+        drop(same_zero);
+        drop(slots);
     }
 }
 
