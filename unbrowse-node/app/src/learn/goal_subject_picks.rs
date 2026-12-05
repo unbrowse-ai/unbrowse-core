@@ -147,3 +147,121 @@ fn a_call_naming_another_of_the_sites_sections_is_read_as_about_that_other_thing
     let full_search = trace.exchanges.iter().find(|e| e.request_body.as_deref().is_some_and(|b| b.contains("\"FullSearch\""))).expect("the results' own search call");
     assert!(!about_another_section(full_search, &asked, &others), "the results' own search call is about hotels");
 }
+
+/// 5 Dec 2026 benchmark rerun (T06, UNB-384): a pre-JS search shell carrying one homepage link and a preload script
+/// manifest must not be picked when a query-parameterised script feed in the same walk carries the actual search
+/// results with titles and URLs.
+#[test]
+fn a_search_page_that_only_renders_an_empty_shell_picks_its_script_data_feed() {
+    let _offline = unbrowse_learn::http::offline();
+    store::scratch_home("ddg-script-feed-pick");
+    let url = "https://search.example/?q=singapore+hawker+centre";
+    let goal = "search results for singapore hawker centre with titles and links";
+    let shell_html = r#"<!DOCTYPE html><html><head><title>singapore hawker centre at Search</title>
+<script>window.__preloadData__={"ads":{"legacy":["/dist/wpl.auto-ads.js","/dist/wpl.map.js"]}};</script>
+</head><body><a href="/">Search</a><div id="z"></div></body></html>"#;
+    let feed_js = r#"window.execDeep = function() {App.pageLayout.load('d',[{"a":"Guide to Singapore hawker centres.","t":"Best Hawker Centres in Singapore","u":"https://guide.example/hawker-centres/"},{"a":"Maxwell Food Centre stalls.","t":"Maxwell Food Centre Singapore","u":"https://guide.example/maxwell/"},{"a":"Tiong Bahru Market hawker food.","t":"Tiong Bahru Market Guide","u":"https://guide.example/tiong-bahru/"},{"a":"Old Airport Road hawker stalls.","t":"Old Airport Road Food Centre","u":"https://guide.example/old-airport-road/"},{"a":"Chinatown Complex hawker centre.","t":"Chinatown Complex Market","u":"https://guide.example/chinatown-complex/"}]);};"#;
+    let trace = Trace {
+        exchanges: vec![
+            Exchange {
+                method: "GET".into(),
+                url: url::Url::parse(url).unwrap(),
+                request_headers: vec![],
+                request_body: None,
+                status: 200,
+                response_headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                response_body: Some(shell_html.into()),
+                response_mime: "text/html".into(),
+                resource_type: Some("Document".into()),
+                main_frame: Some(true),
+            },
+            Exchange {
+                method: "GET".into(),
+                url: url::Url::parse("https://links.search.example/d.js?q=singapore+hawker+centre&vqd=4-987654321").unwrap(),
+                request_headers: vec![],
+                request_body: None,
+                status: 200,
+                response_headers: vec![("content-type".into(), "application/x-javascript; charset=utf-8".into())],
+                response_body: Some(feed_js.into()),
+                response_mime: "application/x-javascript".into(),
+                resource_type: Some("Script".into()),
+                main_frame: Some(false),
+            },
+        ],
+        inputs: vec![],
+    };
+    let p = super::corpus::picked_route(url, goal, trace, &[], None, None).expect("the script data feed must be picked");
+    let e = &p.trace.exchanges[p.index];
+    assert_eq!(e.url.path(), "/d.js", "must pick the results script feed, never the empty shell: {}", e.url);
+}
+
+/// 5 Dec 2026 benchmark rerun (T11, UNB-386): a server-rendered stays search page whose embedded `<script
+/// type="application/json">` carries listings with names, prices, and record IDs (while detail anchors are constructed
+/// client-side) must be picked rather than refused as needing clicks or typing.
+#[test]
+fn a_server_rendered_stays_page_with_embedded_names_prices_and_ids_is_kept_when_links_are_client_built() {
+    let _offline = unbrowse_learn::http::offline();
+    store::scratch_home("ssr-stays-embedded-state");
+    let url = "https://www.stays.example/s/Osaka/homes";
+    let landed_url = "https://www.stays.example.sg/s/Osaka/homes";
+    let goal = "search stays in Osaka with listing names, prices and links";
+    let listings: Vec<serde_json::Value> = (1..=6)
+        .map(|i| {
+            serde_json::json!({
+                "__typename": "StaySearchResult",
+                "title": format!("Flat in Chuo-ku Osaka #{i}"),
+                "propertyId": format!("10000000{i}"),
+                "demandStayListing": { "id": format!("RGVtYW5kU3RheUxpc3Rpbmc6MTAwMDAwMDAw{i}") },
+                "structuredDisplayPrice": {
+                    "primaryLine": {
+                        "accessibilityLabel": format!("${}\u{00a0}SGD for 2 nights", 120 + i * 15),
+                        "orderedComponents": [{ "discountedPrice": format!("${}\u{00a0}SGD", 120 + i * 15) }]
+                    }
+                },
+                "contextualPictures": [{ "picture": format!("https://cdn.stays.example/img/{i}.jpg") }]
+            })
+        })
+        .collect();
+    let state = serde_json::json!({
+        "niobeClientData": [[
+            "StaysSearch:Osaka",
+            { "data": { "presentation": { "staysSearch": { "results": { "searchResults": listings } } } } }
+        ]]
+    });
+    let html = format!(
+        r#"<!DOCTYPE html><html><head><title>Stays: Holiday Rentals &amp; Homes</title></head><body><div id="site-content">Homes Experiences Services Start your search Location Anywhere Check in Anytime Guests Add guests</div><script id="data-deferred-state-0" type="application/json">{state}</script></body></html>"#
+    );
+    let trace = Trace {
+        exchanges: vec![
+            Exchange {
+                method: "GET".into(),
+                url: url::Url::parse(url).unwrap(),
+                request_headers: vec![],
+                request_body: None,
+                status: 302,
+                response_headers: vec![("location".into(), landed_url.into())],
+                response_body: Some(String::new()),
+                response_mime: "text/html".into(),
+                resource_type: Some("Document".into()),
+                main_frame: Some(true),
+            },
+            Exchange {
+                method: "GET".into(),
+                url: url::Url::parse(landed_url).unwrap(),
+                request_headers: vec![],
+                request_body: None,
+                status: 200,
+                response_headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                response_body: Some(html),
+                response_mime: "text/html".into(),
+                resource_type: Some("Document".into()),
+                main_frame: Some(true),
+            },
+        ],
+        inputs: vec![],
+    };
+    let p = super::corpus::picked_route(url, goal, trace, &[], None, None)
+        .expect("server-rendered embedded stays with names, prices, and IDs must be picked, not refused");
+    let e = &p.trace.exchanges[p.index];
+    assert_eq!(e.url.as_str(), landed_url, "must pick the SSR stays document: {}", e.url);
+}

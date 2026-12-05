@@ -102,14 +102,17 @@ pub fn wants_one(goal: &str) -> bool {
     // (`showfarefirst` at `/flights/showfarefirst`) was taken for the thing it names and the streamed answer rejected
     // for never saying it. The head word is the first that isn't an article or a verb of asking; the endings that look
     // plural and are not (`status`, `analysis`, `gas`, `chaos`) and a number's pieces are left out.
-    let lead = ["the", "a", "an", "me", "please", "get", "read", "give", "fetch", "retrieve", "check", "look", "for"];
+    let lead = [
+        "the", "a", "an", "me", "please", "get", "read", "give", "fetch", "retrieve", "check", "look", "for",
+        "top", "best", "latest", "recent", "new", "popular", "trending", "hot", "current", "upcoming", "featured",
+    ];
     let plural = |w: &str| {
         w.chars().count() >= 4
             && w.ends_with('s')
             && !["ss", "us", "is", "as", "os"].iter().any(|e| w.ends_with(e))
             && w.chars().any(|c| c.is_alphabetic())
     };
-    let head = words.iter().find(|w| !lead.contains(&w.as_str()));
+    let head = words.iter().find(|w| !lead.contains(&w.as_str()) && !w.chars().all(|c| c.is_ascii_digit()));
     !words.iter().any(|w| lists.contains(&w.as_str()) && !(w == "show" && shows_one_release)) && !head.is_some_and(|w| plural(w))
 }
 
@@ -161,12 +164,33 @@ pub struct Holding {
     pub records: usize,
     /// The same records supplied a plain field and the shaped fields.
     linked_records: bool,
+    /// Most records carry an identifier key (`id`, `slug`, `code`), allowing client-constructed detail links.
+    pub identifies_records: bool,
 }
 
 impl Holding {
     /// Every field with a shape of its own is there: a goal that asks for prices is not answered without prices.
     pub fn has_shapes(&self) -> bool {
         self.shaped == self.shaped_asked
+    }
+
+    /// Whether a list of structured records satisfies a goal whose only missing shaped field is `Shape::Link`:
+    /// server-rendered pages often embed full listing records (names, prices, IDs) in JSON state while constructing
+    /// detail anchors client-side from each record's ID (5 Dec 2026 benchmark rerun, T11, UNB-386). Never relaxes
+    /// goals that ask only for links, single-item goals, or goals that explicitly ask for each record's link.
+    pub fn answers_without_client_links(&self, goal: &str, fields: &[Field]) -> bool {
+        !wants_one(goal)
+            && !linked_records_required(goal, fields)
+            && self.records >= 3
+            && self.identifies_records
+            && self.shaped_asked >= 2
+            && self.shaped + 1 == self.shaped_asked
+            && fields.iter().any(|f| f.shape == Shape::Link && !self.covered.contains(&f.word))
+    }
+
+    /// Every shaped field the goal asks for, or identified multi-record items missing only client-built links.
+    pub fn has_shapes_for(&self, goal: &str, fields: &[Field]) -> bool {
+        self.has_shapes() || self.answers_without_client_links(goal, fields)
     }
 
     pub fn has_record_fields(&self, goal: &str, fields: &[Field]) -> bool {
@@ -208,16 +232,16 @@ fn plural(n: usize, what: &str) -> String {
 /// What a JSON answer holds of `fields`: the best of its lists of records (an array of objects, an object of
 /// objects keyed by id, or the answer itself as one record). `asked` is what the caller asked for (the search).
 pub fn holding(answer: &Value, fields: &[Field], asked: &[String]) -> Holding {
-    holding_ranked(answer, fields, asked, false, true)
+    holding_ranked(answer, fields, asked, None, false, true)
 }
 
 pub fn holding_for_goal(answer: &Value, fields: &[Field], asked: &[String], goal: &str) -> Holding {
-    holding_ranked(answer, fields, asked, linked_records_required(goal, fields), true)
+    holding_ranked(answer, fields, asked, Some(goal), linked_records_required(goal, fields), true)
 }
 
 /// What a record list holds, including a one-item list. Wrapper fields cannot stand for the list.
 pub fn list_holding_for_goal(answer: &Value, fields: &[Field], asked: &[String], goal: &str) -> Holding {
-    holding_ranked(answer, fields, asked, linked_records_required(goal, fields), false)
+    holding_ranked(answer, fields, asked, Some(goal), linked_records_required(goal, fields), false)
 }
 
 /// Embedded records can carry prices and names while the same document renders their links in its markup.
@@ -301,11 +325,15 @@ fn record_labels(record: &Value, depth: usize, labels: &mut Vec<String>) {
     }
 }
 
-fn holding_ranked(answer: &Value, fields: &[Field], asked: &[String], prefer_records: bool, allow_whole_record: bool) -> Holding {
+fn holding_ranked(answer: &Value, fields: &[Field], asked: &[String], goal: Option<&str>, prefer_records: bool, allow_whole_record: bool) -> Holding {
     let asked = asked_words(asked);
     let mut sets: Vec<Vec<&Value>> = Vec::new();
     lists(answer, 0, prefer_records || !allow_whole_record, &mut sets);
-    let ranked = |h: &Holding| (prefer_records && h.has_shapes() && h.has_linked_records(), rank(h));
+    let ranked = |h: &Holding| (
+        prefer_records && h.has_shapes() && h.has_linked_records(),
+        goal.is_some_and(|g| h.has_shapes_for(g, fields)),
+        rank(h),
+    );
     let mut best = sets.iter().map(|records| held(records, fields, &asked, RECORD_DEPTH)).max_by_key(ranked);
     // The answer as one record is read near its top only: a field is the answer's when it sits a few keys in, and a
     // config of thousands of settings names every word somewhere deep inside it.
@@ -362,7 +390,14 @@ pub fn page_holding(page: &Value, fields: &[Field], asked: &[String]) -> Holding
 /// shown [`FEWEST`] times before a page holds it; one thing's date or price is shown once. An article's page shows its
 /// one date in its dateline, never five times (4 Dec 2026 fresh-install benchmark, T24).
 pub fn page_holding_for(page: &Value, fields: &[Field], asked: &[String], one: bool) -> Holding {
-    let from_state = page.get("state").filter(|s| !s.is_null()).map(|s| holding(s, fields, asked));
+    // For a list goal, a page's inline script state counts only when it actually holds a list of records: a single
+    // bootstrap config object (preload scripts, feature flags) is not a list of search results (5 Dec 2026 benchmark
+    // rerun, T06, UNB-384).
+    let from_state = page
+        .get("state")
+        .filter(|s| !s.is_null())
+        .map(|s| if one { holding(s, fields, asked) } else { holding_ranked(s, fields, asked, None, false, false) })
+        .filter(|h| one || h.records >= 2);
     let text = page.get("text").and_then(|t| t.as_str()).unwrap_or_default();
     // Read for a look as written: a price's currency code is in capitals (`SGD 331`), and lowered it is a word.
     let written: Vec<&str> = text.lines().collect();
@@ -490,6 +525,7 @@ fn held_reads(reads: &[Read], fields: &[Field], asked: &[String]) -> Holding {
         fields.iter().any(|f| f.shape == Shape::Plain && r.carries(f, includes_images))
             && fields.iter().filter(|f| f.shape != Shape::Plain).all(|f| r.carries(f, includes_images))
     }).count());
+    h.identifies_records = reads.len() >= 3 && half(reads.iter().filter(|r| r.identifier).count());
     h
 }
 
@@ -506,6 +542,7 @@ struct Read {
     image_link: bool,
     date: bool,
     release_version: bool,
+    identifier: bool,
     /// Whether lists of records inside it are read too: a record's own parts are, an answer read as one record's
     /// lists are not.
     lists: bool,
@@ -533,6 +570,8 @@ impl Read {
                     let image = image || words.iter().any(|w| image_word(w));
                     if !x.is_boolean() && !x.is_null() {
                         self.release_version |= x.as_str().is_some_and(|value| release_field(&words, value));
+                        self.identifier |= words.iter().any(|w| matches!(w.as_str(), "id" | "slug" | "code"))
+                            && (x.is_number() || x.as_str().is_some_and(|s| !s.trim().is_empty()));
                         self.keys.push((words, amount(x)));
                     }
                     self.walk(x, depth + 1, most, image);
@@ -790,10 +829,15 @@ pub fn money(s: &str) -> bool {
     false
 }
 
-/// Whether a string is an address: absolute, or a path on the site.
+/// Whether a string is an address: absolute, or a path on the site (excluding static script/style/font assets).
 pub fn link(s: &str) -> bool {
     let s = s.trim();
     if s.contains(char::is_whitespace) {
+        return false;
+    }
+    let path = s.split(['?', '#']).next().unwrap_or(s);
+    let asset_ext = path.rsplit('/').next().and_then(|seg| seg.rsplit_once('.')).map(|(_, ext)| ext.to_ascii_lowercase());
+    if asset_ext.as_deref().is_some_and(|e| matches!(e, "js" | "mjs" | "cjs" | "css" | "map" | "woff" | "woff2" | "ttf" | "eot" | "otf" | "wasm" | "ico")) {
         return false;
     }
     if let Some(relative) = s.strip_prefix("//") {
@@ -1328,5 +1372,48 @@ mod tests {
             "links": []
         });
         assert!(!page_holding(&no_ver, &goal, &["react".to_string()]).has_shapes());
+    }
+
+    /// 5 Dec 2026 benchmark rerun (T06, UNB-384): a pre-JS search shell carrying only one homepage link and a
+    /// bootstrap preload manifest of static `.js` asset paths must never satisfy a list goal asking for titles and links.
+    #[test]
+    fn a_pre_js_search_shell_with_only_asset_scripts_and_one_link_never_answers_a_list_goal() {
+        let html = r#"<!DOCTYPE html><html><head><title>singapore hawker centre at Search</title>
+<script>window.__preloadData__={"ads":{"legacy":["/dist/wpl.auto-ads.js","/dist/wpl.map.js"],"css":["/dist/s.css"]},"cfg":{"region":"sg"}};</script>
+</head><body><a href="/">Search</a><div id="z"></div></body></html>"#;
+        let base = url::Url::parse("https://search.example/?q=singapore+hawker+centre").unwrap();
+        let page = crate::page::read(html, &base);
+        let goal = fields("search results for singapore hawker centre with titles and links");
+        let h = page_holding(&page, &goal, &["singapore hawker centre".to_string()]);
+        assert!(!link("/dist/wpl.auto-ads.js"), "a script bundle path is not a content link");
+        assert!(!h.has_shapes(), "a 1-link pre-JS shell with only asset paths in its bootstrap must not satisfy a links list goal: {h:?}");
+    }
+
+    /// 5 Dec 2026 benchmark rerun (T11, UNB-386): when a search state holds both a small list that echoes the city
+    /// query (e.g. price-filter chips without record IDs) and the actual stays list whose titles use local ward names
+    /// (so fewer than half repeat the city word), `holding_for_goal` must still pick the identified stays list that
+    /// satisfies `has_shapes_for`.
+    #[test]
+    fn identified_records_with_prices_beat_echoing_non_record_lists_when_links_are_client_built() {
+        let state = json!({
+            "filters": [
+                {"label": "Osaka under $50", "value": "$50 SGD"},
+                {"label": "Osaka under $100", "value": "$100 SGD"},
+                {"label": "Osaka under $200", "value": "$200 SGD"}
+            ],
+            "stays": [
+                {"id": "stay-1", "title": "Rental unit in Naniwa Ward", "price": "$48 SGD"},
+                {"id": "stay-2", "title": "Flat in Osaka", "price": "$59 SGD"},
+                {"id": "stay-3", "title": "Serviced apartment in Nishinari Ward", "price": "$40 SGD"},
+                {"id": "stay-4", "title": "Studio in Chuo Ward", "price": "$62 SGD"},
+                {"id": "stay-5", "title": "Guest room in Kita Ward", "price": "$55 SGD"}
+            ]
+        });
+        let goal_text = "search stays in Osaka with listing names, prices and links";
+        let f = fields(goal_text);
+        let h = holding_for_goal(&state, &f, &["Osaka".to_string(), "homes".to_string()], goal_text);
+        assert!(h.identifies_records, "must pick the identified stays list over the echoing filter chips: {h:?}");
+        assert!(h.has_shapes_for(goal_text, &f), "must satisfy has_shapes_for even when <50% of stays repeat 'Osaka': {h:?}");
+        assert_eq!(h.records, 5);
     }
 }

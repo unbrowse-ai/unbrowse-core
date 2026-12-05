@@ -921,6 +921,45 @@ fn creates_a_password(input: scraper::ElementRef<'_>) -> bool {
     })
 }
 
+/// Whether a truncated reply cut a list goal down to unusable fragments: a list cut from at least two items to one or
+/// none (with no other cut list keeping at least two items), or raw markup text cut with no multi-item list in the
+/// reply. Such a reply must not answer `ok: true` (5 Dec 2026 benchmark rerun, T15, UNB-385).
+pub fn list_cut_too_far(goal: &str, cuts: &[(&str, &str, usize, usize)], data: &Value) -> Option<String> {
+    if crate::goal::wants_one(goal) || cuts.is_empty() {
+        return None;
+    }
+    let kept_a_list = cuts.iter().any(|(_, unit, kept, _)| *unit == "items" && *kept >= 2);
+    if let Some((at, _, kept, total)) = (!kept_a_list)
+        .then(|| cuts.iter().find(|(_, unit, kept, total)| *unit == "items" && *total >= 2 && *kept <= 1))
+        .flatten()
+    {
+        return Some(format!(
+            "the reply cut {at} from {total} items down to {kept}: call again with narrower fields so more records fit"
+        ));
+    }
+    fn has_list(v: &Value, depth: usize) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        match v {
+            Value::Array(a) => a.iter().filter(|x| x.is_object()).count() >= 2 || a.iter().take(4).any(|x| has_list(x, depth + 1)),
+            Value::Object(m) => m.values().any(|x| has_list(x, depth + 1)),
+            _ => false,
+        }
+    }
+    let raw_markup = data
+        .as_str()
+        .or_else(|| data.get("text").and_then(Value::as_str))
+        .is_some_and(|s| {
+            let t = s.trim_start();
+            t.starts_with('<') && t.contains('>')
+        });
+    if cuts.iter().any(|(_, unit, _, _)| *unit == "chars") && raw_markup && !has_list(data, 0) {
+        return Some("the reply cut raw markup text before a list of records could fit".to_string());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     /// A page read as the answer that links nowhere and holds no records lists nothing; one that links to a result,
