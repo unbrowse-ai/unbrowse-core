@@ -230,6 +230,19 @@ class TheReleaseReadsTheCommitsOwnChecks(unittest.TestCase):
             got_missing = sha(fake_gh(d, [f]), "--branch", "staging", "--require-workflow", "CI", "--require-workflow", "NeverRan", "--ignore-workflow", "Gate 1k")
             self.assertEqual(got_missing.returncode, 1)
             self.assertIn("NeverRan: did not run", got_missing.stderr)
+            # A skipped (or neutral) run must NOT satisfy a required workflow, while an optional skipped workflow still passes.
+            runs_skipped = copy.deepcopy(runs)
+            runs_skipped["workflow_runs"][1]["conclusion"] = "skipped"
+            runs_skipped["workflow_runs"].append(
+                {"id": 5, "name": "Optional", "event": "push", "head_branch": "staging", "status": "completed", "conclusion": "skipped", "run_attempt": 1, "created_at": "2026-12-05T01:00:00Z", "html_url": "https://example/5"}
+            )
+            fs = d / "runs_skipped.json"
+            fs.write_text(json.dumps(runs_skipped))
+            got_req_skip = sha(fake_gh(d, [fs]), "--branch", "staging", "--require-workflow", "CI", "--require-workflow", "Coverage", "--ignore-workflow", "Gate 1k")
+            self.assertEqual(got_req_skip.returncode, 1)
+            self.assertIn("Coverage: skipped (required)", got_req_skip.stderr)
+            got_opt_skip = sha(fake_gh(d, [fs]), "--branch", "staging", "--require-workflow", "CI", "--ignore-workflow", "Gate 1k")
+            self.assertEqual(got_opt_skip.returncode, 0, got_opt_skip.stdout + got_opt_skip.stderr)
 
     def test_release_yml_only_requires_workflows_that_actually_run_on_push_and_promotion_gate_handles_dispatch(self):
         rel = yaml.safe_load((WORKFLOWS / "release.yml").read_text())
@@ -246,6 +259,15 @@ class TheReleaseReadsTheCommitsOwnChecks(unittest.TestCase):
             self.assertIn(name, push_workflows, f"release.yml requires '{name}' on push, but no push workflow has that name (found: {sorted(push_workflows)})")
         pg = (WORKFLOWS / "promotion-gate.yml").read_text()
         self.assertNotIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n", pg, "promotion-gate.yml workflow_dispatch needs || github.sha fallback")
+        self.assertIn("HEAD_BRANCH: ${{ github.head_ref || github.ref_name }}", pg, "promotion-gate.yml must scope checks_green to the dispatched/PR branch")
+        self.assertIn('--branch "$HEAD_BRANCH"', pg, "promotion-gate.yml must pass --branch to checks_green.py")
+        cov = yaml.safe_load((WORKFLOWS / "coverage.yml").read_text())
+        ratchet_co = cov["jobs"]["ratchet"]["steps"][0]
+        base_sh = (SCRIPTS / "coverage-base.sh").read_text()
+        m = re.search(r"rev-list\s+--first-parent\s+-n\s+(\d+)", base_sh)
+        self.assertIsNotNone(m, "coverage-base.sh must bound rev-list")
+        self.assertGreater(int(ratchet_co["with"]["fetch-depth"]), int(m.group(1)),
+                           "ratchet fetch-depth must exceed coverage-base.sh rev-list count by >=1 for HEAD^1")
 
 
 class TheRevertIsOpenedNotMerged(unittest.TestCase):

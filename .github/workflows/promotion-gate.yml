@@ -44,7 +44,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$HEAD_SHA" --event push --wait 10800
+          HEAD_BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$HEAD_SHA" --branch "$HEAD_BRANCH" --event push --wait 10800
       # The tree of the release branch, which is what the squash-merge into main ships and the tag releases.
       - env:
           GH_TOKEN: ${{ github.token }}

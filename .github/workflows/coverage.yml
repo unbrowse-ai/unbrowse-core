@@ -836,7 +836,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 100
+          fetch-depth: 101
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
       # Skipped on hosted runners.
       - name: Tools the local runner may lack

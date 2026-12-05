@@ -30,7 +30,8 @@ import time
 
 GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 RUNNING = {"QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED", "EXPECTED"}
-SAID = {"red": "failed", "cancelled": "cancelled", "running": "still running", "missing": "did not run"}
+SAID = {"red": "failed", "cancelled": "cancelled", "running": "still running", "missing": "did not run",
+        "skipped": "skipped (required)"}
 
 
 def reading(status: str | None, conclusion: str | None) -> str:
@@ -88,10 +89,12 @@ def from_runs(runs: list[dict], skip_runs: set[str], ignore_workflows: set[str] 
         name = r.get("name") or ""
         if name in ignore:
             continue
-        if branch and r.get("head_branch") and r.get("head_branch") != branch:
+        if branch and r.get("head_branch") != branch:
             continue
+        conclusion = (r.get("conclusion") or "").upper()
         items.append({"workflow": name, "name": name, "url": r.get("html_url") or "",
-                      "state": reading(r.get("status"), r.get("conclusion")),
+                      "state": reading(r.get("status"), conclusion),
+                      "conclusion": conclusion,
                       "when": f"{r.get('created_at') or ''}#{int(r.get('run_attempt') or 1):04d}"})
     return latest(items)
 
@@ -177,6 +180,7 @@ def sha_main(a: argparse.Namespace) -> int:
     skip = set(a.skip_run or [])
     ignore = set(a.ignore_workflow or [])
     required = list(dict.fromkeys(a.require_workflow or []))
+    required_set = set(required)
     while True:
         items = from_runs(gh_runs(a.repo, a.sha, a.event, a.branch), skip, ignore, a.branch)
         running = [i for i in items if i["state"] == "running"]
@@ -187,7 +191,14 @@ def sha_main(a: argparse.Namespace) -> int:
         waiting = [i["name"] for i in running] + [f"{w} (not started)" for w in missing]
         print(f"waiting on {len(waiting)} run(s): {', '.join(waiting)}", flush=True)
         time.sleep(a.interval)
-    bad = not_green(items) + [{"workflow": w, "name": w, "url": "", "state": "missing"} for w in missing]
+    skipped_required = [
+        {**i, "state": "skipped"}
+        for i in items
+        if i["name"] in required_set and i["state"] == "green" and i.get("conclusion") != "SUCCESS"
+    ]
+    bad = not_green(items) + skipped_required + [
+        {"workflow": w, "name": w, "url": "", "state": "missing"} for w in missing
+    ]
     ok = bool(items) and not bad
     head = f"### Checks on {a.sha[:12]}" + (f" ({a.event} runs)" if a.event else "")
     lines = [head, ""]
