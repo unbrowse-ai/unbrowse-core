@@ -1632,6 +1632,9 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
             let _ = chain::coins::launch_listed(&node.chain, keys).await;
         }
     }
+    if listing::pending_for_funds() || chain::coins::waiting_for_funds() {
+        autolist::WAKE.notify_one();
+    }
     match listed {
         Some(p) => {
             peers::provide(node, &route.site).await;
@@ -4638,11 +4641,43 @@ async fn claim_loop(n: &Arc<Node>) {
             &serde_json::json!({ "seconds": started.elapsed().as_secs() })
         );
         let settings_before = backfill_settings_key(&store::load_settings());
+        let funds_before = if autolist::blocked_on_gas() || chain::coins::waiting_for_funds() || listing::pending_for_funds() {
+            match n.key() {
+                Ok(keys) => chain::wallet_token_balances(&n.chain, keys).await,
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
             _ = autolist::WAKE.notified() => {}
             _ = FUNDED.notified() => {}
             _ = wait_backfill_settings_change(settings_before) => {}
+            _ = wait_external_funding(n, funds_before) => {}
+        }
+    }
+}
+
+/// Watches the node's own wallet token/gas balances every 1s ONLY while listings or route-coin launches are explicitly
+/// waiting on funds (`blocked_on_gas`, `coins::waiting_for_funds`, `listing::pending_for_funds`), waking `claim_loop`
+/// promptly when an external transfer arrives (no RPC calls when idle).
+async fn wait_external_funding(n: &Node, before: Option<(alloy::primitives::U256, alloy::primitives::U256, alloy::primitives::U256)>) {
+    let Some(prev) = before else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        let Ok(keys) = n.key() else { return };
+        if let Some(now) = chain::wallet_token_balances(&n.chain, keys).await {
+            if now.0 > prev.0 || now.1 > prev.1 || now.2 > prev.2 {
+                autolist::retry_now();
+                FUNDED.notify_waiters();
+                return;
+            }
         }
     }
 }

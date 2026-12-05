@@ -86,6 +86,18 @@ pub fn effective_fee(on_chain: f64) -> f64 {
     if on_chain > 0.0 { on_chain } else { DEFAULT_FEE_USDC }
 }
 
+/// Current wallet `(usdc, unb, native_wei)` balances used to detect external wallet transfers without waiting for the
+/// 60-second background poll (`decide.delist-on-failure-and-backfill-listing`).
+pub async fn wallet_token_balances(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Option<(U256, U256, U256)> {
+    let d = chain.deployed().ok()?;
+    let me = owner_signer(keys).ok()?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let usdc = USDC::new(d.usdc, &p).balanceOf(me).call().await.ok()?;
+    let unb = UNB::new(d.unb, &p).balanceOf(me).call().await.ok()?;
+    let native = p.get_balance(me).await.ok()?;
+    Some((usdc, unb, native))
+}
+
 pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<WalletView, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();

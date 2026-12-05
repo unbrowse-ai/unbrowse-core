@@ -86,9 +86,11 @@ class DelistOnFailureAndBackfill(unittest.TestCase):
         self.assertIn("withdraw_failed(node).await", autolist_rs, "autolist::tick must call withdraw_failed(node).await")
         self.assertIn("pub static WAKE:", autolist_rs, "autolist must expose WAKE Notify for immediate backfill")
         self.assertIn("!r.auto_delisted_failure", autolist_rs, "autolist::plan must waive Used threshold/preview on failure recovery")
+        self.assertIn("this_pass_entries", autolist_rs, "autolist::tick must exempt auto_delisted_failure recoveries from list_per_day")
         self.assertIn("delist_failed", call_rs, "api/call.rs must trigger autolist::delist_failed on own live route failure")
         self.assertIn("delist_failed", main_rs, "main.rs::call_route must trigger autolist::delist_failed on own live route failure")
         self.assertIn("can_restore_in_flight", main_rs, "main.rs::delist_route_for must restore in-flight recovered routes immediately")
+        self.assertIn("wait_external_funding", main_rs, "claim_loop must wake on external wallet transfers while waiting for funds")
         self.assertIn("autolist::WAKE.notified()", main_rs, "claim_loop must select on autolist::WAKE.notified()")
         self.assertIn("FUNDED.notified()", main_rs, "claim_loop must wake on FUNDED.notified()")
         self.assertIn("consecutive_failures == 0", share_rs, "share::listed_today must stop serving failing routes immediately")
@@ -116,7 +118,6 @@ class DelistOnFailureAndBackfill(unittest.TestCase):
                 "unbrowse-node",
                 "--",
                 *tests,
-                "--nocapture",
             ],
             cwd=ROOT,
             env=env,

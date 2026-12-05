@@ -365,13 +365,16 @@ A route is listed only when all of these hold (`autolist::plan`, `blocked`):
   skips upfront `Listings.show` / `coin.dev-buy` spend and still lists for free so it earns USDC directly (on a chain
   requiring a one-time ERC-8004 registration, a wallet without an identity yet waits until it has one;
   [ONBOARDING.md §3](ONBOARDING.md#3-paying-your-own-way)). Turning network/sharing on or funding the wallet
-  (`faucet`, `deposit`, `top_up`) wakes the background pass immediately (`autolist::WAKE` / `FUNDED`) to backfill
-  queued listings and launch + stake coins on already-live uncoined listings (`chain::coins::launch_listed`).
+  (`faucet`, `deposit`, `top_up`, or an external wallet transfer while listings/coins are waiting on funds) wakes the
+  background pass promptly (`autolist::WAKE` / `FUNDED` / `wait_external_funding`) to backfill queued listings and
+  launch + stake coins on already-live uncoined listings (`chain::coins::launch_listed`).
 
-Each minute's pass lists at most 2 (`PER_TICK`) and no more than the day's cap leaves; the day's count is kept in
-`~/.unbrowse/autolist.json`, so a restart never resets it, and a listing is counted before its write. A listing that
-failed for any reason but gas is tried again an hour later (`RETRY_AFTER`); out of gas, the rest wait for funds. The
-first run with sharing on says so once, on the log and in the window (`autolist::notice`).
+Each minute's pass lists at most 2 (`PER_TICK`) and, for new listings, no more than the day's cap (`list_per_day`)
+leaves — restoring an already-listed route recovering from failure auto-delist (`auto_delisted_failure`) does not
+consume the daily new-listing cap. The day's count is kept in `~/.unbrowse/autolist.json`, so a restart never resets
+it, and a new listing is counted before its write. A listing that failed for any reason but gas is tried again an hour
+later (`RETRY_AFTER`); out of gas, the rest wait for funds. The first run with sharing on says so once, on the log and
+in the window (`autolist::notice`).
 
 **Opting out:**
 

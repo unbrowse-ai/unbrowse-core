@@ -1227,10 +1227,19 @@ static LAUNCH_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::de
 /// feed and on Money (`first_buys`). A wallet with no UNB, or a share too small for the curve to sell anything for,
 /// launches nothing, and the route stays listed. Never twice: an entry with a coin is passed by, a launch or stake
 /// that may still land is not sent again, and one the node lost sight of is taken up once it lands.
+static PENDING_LAUNCH_FOR_FUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether at least one live own listing is waiting on wallet funds/UNB to launch or stake its route coin
+/// (`decide.delist-on-failure-and-backfill-listing`).
+pub fn waiting_for_funds() -> bool {
+    PENDING_LAUNCH_FOR_FUNDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec<String>, String> {
     let _launch = LAUNCH_LOCK.lock().await;
     // Retry any rooted listings whose initial `Listings.show` failed transiently before scanning credited entries.
     crate::listing::show_pending_on_chain(chain, keys).await;
+    let mut pending_funds = false;
     let d = chain.deployed()?;
     let Ok(c) = coins_of(&d) else { return Ok(Vec::new()) };
     let p = ProviderBuilder::new().connect_http(url());
@@ -1279,6 +1288,8 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
     let settings = store::load_settings();
     let bps = settings.coin_dev_buy_bps;
     if bps == 0 {
+        let unstaked = first_buys().iter().any(|b| b.launch_tx.as_deref().is_some_and(|t| !t.is_empty()) && b.stake_tx.is_none());
+        PENDING_LAUNCH_FOR_FUNDS.store(unstaked, std::sync::atomic::Ordering::Relaxed);
         return Ok(sent);
     }
     let listing_budget = settings.listing_budget();
@@ -1304,7 +1315,12 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
         }
         let prepared = match prepare_dev_buy_unb(chain, keys, bps, listing_budget, &format!("dev-buy-{entry:#x}"), &_swap).await {
             Ok(Some(p)) => p,
-            Ok(None) => continue,
+            Ok(None) => {
+                if crate::listing_budget::upfront_listing_allowed_by_settings() {
+                    pending_funds = true;
+                }
+                continue;
+            }
             Err(e) if crate::listing_budget::stopped_for_budget(&e) => continue,
             Err(e) => return Err(e),
         };
@@ -1369,14 +1385,23 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
                     kept.remove(i);
                     keep_first_buys(&kept)?;
                 }
-                // Too little UNB for the curve to sell anything for: launched nothing, said nothing.
-                if e != SELLS_NOTHING {
+                // Too little UNB for the curve to sell anything for (or wallet out of gas): wait for funds.
+                if e == SELLS_NOTHING {
+                    pending_funds = true;
+                } else {
+                    if super::stopped_for_gas(&e) {
+                        pending_funds = true;
+                    }
                     eprintln!("coins: launching entry {entry:#x}'s coin with the listing's first buy: {e}");
                 }
             }
         }
     }
     sent.extend(stake_first_buys(chain, keys).await);
+    if first_buys().iter().any(|b| b.launch_tx.as_deref().is_some_and(|t| !t.is_empty()) && b.stake_tx.is_none()) {
+        pending_funds = true;
+    }
+    PENDING_LAUNCH_FOR_FUNDS.store(pending_funds, std::sync::atomic::Ordering::Relaxed);
     Ok(sent)
 }
 

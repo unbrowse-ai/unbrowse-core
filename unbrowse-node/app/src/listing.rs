@@ -1285,6 +1285,24 @@ fn active_leaf_allowed(route_id: &str) -> bool {
 /// Skips cleanly with zero gas spent when the wallet has `$0` (no upfront funds for `coin.dev-buy`) or when an opt-in
 /// daily listing budget (`listing_budget_usdc_per_day`) is exhausted (`decide.listing-budget-opt-in`): the rooted
 /// listing still spreads and earns USDC directly via the payer's `Listings.showAndClaim` (R2.18).
+static PENDING_FOR_FUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether at least one live signed listing is waiting for wallet funds/gas before it can be rooted or shown on chain
+/// (`decide.delist-on-failure-and-backfill-listing`).
+pub fn pending_for_funds() -> bool {
+    PENDING_FOR_FUNDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `book` still holds a live latest signed listing waiting for its Merkle root to be posted.
+fn has_unrooted_signed(book: &Book) -> bool {
+    book.listings.iter().any(|k| {
+        k.root.is_none()
+            && k.signed()
+            && book.latest(&k.listing.route_id).is_some_and(|l| l.leaf == k.leaf)
+            && is_locally_live(&k.listing.route_id, k.listing.entry())
+    })
+}
+
 async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &Book, active: Option<FixedBytes<32>>) -> bool {
     let pending: Vec<(FixedBytes<32>, Proven)> = book
         .listings
@@ -1298,9 +1316,19 @@ async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
         .filter_map(|k| book.proven(k).map(|p| (k.leaf, p)))
         .collect();
     if pending.is_empty() {
+        if !has_unrooted_signed(book) {
+            PENDING_FOR_FUNDS.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         return false;
     }
     if !crate::listing_budget::wallet_can_fund_upfront_listing(chain, keys).await {
+        // Arm the external-funding watch only when settings & daily budget allow upfront spend (so we genuinely wait
+        // on wallet funds/gas, rather than polling RPC when `coin_dev_buy_bps == 0` or the daily budget is spent).
+        if crate::listing_budget::upfront_listing_allowed_by_settings() {
+            PENDING_FOR_FUNDS.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else if !has_unrooted_signed(book) {
+            PENDING_FOR_FUNDS.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         return false;
     }
     let proven: Vec<Proven> = pending.iter().map(|(_, p)| p.clone()).collect();
@@ -1311,10 +1339,17 @@ async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
                     s.insert(leaf);
                 }
             }
+            if !has_unrooted_signed(book) {
+                PENDING_FOR_FUNDS.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
             !tx.is_empty()
         }
         Ok(None) => false,
-        Err(e) if chain::stopped_for_gas(&e) || crate::listing_budget::stopped_for_budget(&e) => false,
+        Err(e) if chain::stopped_for_gas(&e) => {
+            PENDING_FOR_FUNDS.store(true, std::sync::atomic::Ordering::Relaxed);
+            false
+        }
+        Err(e) if crate::listing_budget::stopped_for_budget(&e) => false,
         Err(e) => {
             eprintln!("listings: showing rooted listings: {e}");
             false
@@ -1400,9 +1435,11 @@ async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
         Ok(posted) => posted,
         // `$0` wallet (no gas) or daily listing budget exhausted: keep the signed listing queued without failing so
         // it roots automatically once a reserve poster, tiny gas, or tomorrow's listing budget is available.
-        Err(e) if chain::stopped_for_gas(&e) || crate::listing_budget::stopped_for_budget(&e) => {
+        Err(e) if chain::stopped_for_gas(&e) => {
+            PENDING_FOR_FUNDS.store(true, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
+        Err(e) if crate::listing_budget::stopped_for_budget(&e) => return Ok(()),
         Err(e) => return Err(e),
     };
     for k in book.listings.iter_mut().filter(|k| k.root.is_none() && leaves.contains(&k.leaf)) {
