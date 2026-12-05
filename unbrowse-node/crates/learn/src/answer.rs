@@ -988,14 +988,62 @@ pub fn list_cut_too_far(goal: &str, cuts: &[(&str, &str, usize, usize)], data: &
             _ => false,
         }
     }
-    let kept_a_list = cuts.iter().any(|(_, unit, kept, _)| *unit == "items" && *kept >= 2) || has_list(data, 0);
-    if let Some((at, _, kept, total)) = (!kept_a_list)
-        .then(|| cuts.iter().find(|(_, unit, kept, total)| *unit == "items" && *total >= 2 && *kept <= 1))
-        .flatten()
-    {
-        return Some(format!(
-            "the reply cut {at} from {total} items down to {kept}: call again with narrower fields so more records fit"
-        ));
+    fn uncut_list_satisfies_goal(
+        v: &Value,
+        ptr: &str,
+        depth: usize,
+        goal: &str,
+        wanted: &[crate::goal::Field],
+        cut_paths: &[&str],
+        min_keys: usize,
+    ) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        match v {
+            Value::Array(a) => {
+                if !cut_paths.contains(&ptr) && a.iter().filter(|x| x.is_object()).count() >= 2 {
+                    if !wanted.is_empty() {
+                        let held = crate::goal::list_holding_for_goal(&Value::Array(a.clone()), wanted, &[], goal);
+                        if !held.covered.is_empty() && held.has_shapes() {
+                            return true;
+                        }
+                    } else {
+                        let max_obj_keys = a.iter().filter_map(|x| x.as_object().map(|o| o.len())).max().unwrap_or(0);
+                        if max_obj_keys >= min_keys.max(2) {
+                            return true;
+                        }
+                    }
+                }
+                a.iter().take(4).enumerate().any(|(i, x)| {
+                    let child = format!("{ptr}/{i}");
+                    uncut_list_satisfies_goal(x, &child, depth + 1, goal, wanted, cut_paths, min_keys)
+                })
+            }
+            Value::Object(m) => m.iter().any(|(k, x)| {
+                let escaped = k.replace('~', "~0").replace('/', "~1");
+                let child = format!("{ptr}/{escaped}");
+                uncut_list_satisfies_goal(x, &child, depth + 1, goal, wanted, cut_paths, min_keys)
+            }),
+            _ => false,
+        }
+    }
+    let cut_kept_a_list = cuts.iter().any(|(_, unit, kept, _)| *unit == "items" && *kept >= 2);
+    if !cut_kept_a_list {
+        if let Some((at, _, kept, total)) = cuts.iter().find(|(_, unit, kept, total)| *unit == "items" && *total >= 2 && *kept <= 1) {
+            let wanted = crate::goal::fields(goal);
+            let cut_paths: Vec<&str> = cuts.iter().filter(|(_, unit, _, _)| *unit == "items").map(|(p, _, _, _)| *p).collect();
+            let cut_item_keys = data
+                .pointer(at)
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().filter_map(|x| x.as_object().map(|o| o.len())).max())
+                .unwrap_or(0);
+            if !uncut_list_satisfies_goal(data, "", 0, goal, &wanted, &cut_paths, cut_item_keys) {
+                return Some(format!(
+                    "the reply cut {at} from {total} items down to {kept}: call again with narrower fields so more records fit"
+                ));
+            }
+        }
     }
     let raw_markup = data
         .as_str()
@@ -1626,6 +1674,15 @@ mod tests {
             list_cut_too_far("list products with prices", &cuts, &data),
             None,
             "an uncut multi-item main list in data must satisfy list_cut_too_far"
+        );
+
+        let cut_main_with_unrelated_filters = serde_json::json!({
+            "filters": [{ "name": "In stock" }, { "name": "On sale" }],
+            "results": [{ "title": "Widget A", "price": "$10" }]
+        });
+        assert!(
+            list_cut_too_far("list products with prices", &[("/results", "items", 1, 20)], &cut_main_with_unrelated_filters).is_some(),
+            "unrelated uncut filter objects must not rescue a cut main product list"
         );
     }
 

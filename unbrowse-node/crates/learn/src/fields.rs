@@ -1051,16 +1051,17 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
             }
         })
     };
-    let nearest_of = |candidates: Vec<&&Field>, list: &str, prefer_non_zero: bool| -> Option<Near> {
+    let nearest_of = |candidates: Vec<&&Field>, list: &str, prefer_non_zero: bool, allow_constant_direct: bool| -> Option<Near> {
         let min_steps = |it: Vec<&&Field>| it.into_iter().map(|f| steps_down(&f.path[list.len()..])).min();
         // Prefer a record's own varying field first (a part's photo time varies from part to part). For money fields,
         // when every direct field is zero (an all-zero placeholder like `averagePricePerNight: 0`), prefer a varying
         // price in a part (`blocks[].finalPrice.amount`). When nothing varies, stay at the shallowest depth (tie-breaking
         // same-depth non-zero over zero) so a real zero `price: 0` is never replaced by a deeper `original.price: 180`.
+        // Link-shaped fields never let a constant shared shallow link displace each record's own varying deeper link.
         let direct_own = |f: &&&Field| records_of(&f.path) == list && steps_down(&f.path[list.len()..]) == 1 && (!prefer_non_zero || !is_zero(f));
         let own_varying: Vec<&&Field> = candidates.iter().copied().filter(|f| f.varies && records_of(&f.path) == list).collect();
         if let Some(n) = min_steps(own_varying) {
-            if n == 1 || !candidates.iter().any(direct_own) {
+            if n == 1 || !allow_constant_direct || !candidates.iter().any(direct_own) {
                 return Some(Near::OwnVarying(n));
             }
             return Some(if prefer_non_zero { Near::AnyNonZero(1) } else { Near::Any(1) });
@@ -1081,7 +1082,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
         Some(Near::Any(min))
     };
     let nearest = |shape: Shape, list: &str| {
-        nearest_of(usable.iter().filter(|f| looks_like(f, shape) && f.path.starts_with(list)).collect(), list, shape == Shape::Money)
+        nearest_of(usable.iter().filter(|f| looks_like(f, shape) && f.path.starts_with(list)).collect(), list, shape == Shape::Money, shape != Shape::Link)
     };
     let by_word = |f: &Field, word: &str| requested_text(f, word).unwrap_or_else(|| names(&f.path, word));
     // A word for what a thing costs is measured by the amounts it names: a code beside them (`priceGroup: "00"`) sits
@@ -1091,6 +1092,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     };
     let nearest_named = |w: &goal::Field, list: &str| -> (Option<Near>, Option<Near>, bool) {
         let money = w.shape == Shape::Money;
+        let allow_constant_direct = w.shape != Shape::Link;
         let mut cands: Vec<&&Field> = usable.iter().filter(|f| f.path.starts_with(list) && by_word(f, &w.word) && (!money || an_amount(f))).collect();
         let non_bool_only = cands.iter().any(|f| f.kind != "true/false");
         if non_bool_only {
@@ -1104,11 +1106,11 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
                 .copied()
                 .filter(|f| exact_names(&f.path, &w.word) && (records_of(&f.path) == list || !has_own))
                 .collect();
-            (!exact_cands.is_empty()).then(|| nearest_of(exact_cands, list, money)).flatten()
+            (!exact_cands.is_empty()).then(|| nearest_of(exact_cands, list, money, allow_constant_direct)).flatten()
         } else {
             None
         };
-        (nearest_of(cands, list, money), exact_near, non_bool_only)
+        (nearest_of(cands, list, money, allow_constant_direct), exact_near, non_bool_only)
     };
     let nearest_ok = |f: &Field, found: Option<Near>, list: &str| match found {
         Some(Near::OwnVarying(n)) => f.varies && records_of(&f.path) == list && steps_down(&f.path[list.len()..]) <= n,
@@ -3068,5 +3070,19 @@ mod tests {
         let chosen = defaults_on(&all, "find flights with dates and prices", &[], "https://air.example/search");
         assert!(chosen.contains(&"flights[].date".to_string()), "depth-1 constant date must not be dropped for meta.updatedDate: {chosen:?}");
         assert!(chosen.contains(&"flights[].total".to_string()), "depth-1 constant non-zero money total must not be dropped for breakdown.tax: {chosen:?}");
+
+        let products = json!({
+            "products": [
+                { "name": "Lamp A", "href": "https://shop.example/", "detail": { "href": "https://shop.example/p/1" } },
+                { "name": "Lamp B", "href": "https://shop.example/", "detail": { "href": "https://shop.example/p/2" } },
+                { "name": "Lamp C", "href": "https://shop.example/", "detail": { "href": "https://shop.example/p/3" } }
+            ]
+        });
+        let p_all = paths(&products);
+        let p_chosen = defaults_on(&p_all, "list products with links", &[], "https://shop.example/search");
+        assert!(
+            p_chosen.contains(&"products[].detail.href".to_string()),
+            "a shared shallow storefront href must not displace each record's own varying detail.href: {p_chosen:?}"
+        );
     }
 }

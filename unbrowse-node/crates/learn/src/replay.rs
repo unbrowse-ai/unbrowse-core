@@ -441,6 +441,15 @@ pub(crate) fn refuses_what_was_sent(status: u16) -> bool {
     (400..500).contains(&status) && !matches!(status, 401 | 403 | 429)
 }
 
+/// Whether `ex` is the site's anti-bot door rather than an ordinary API response (a CDN header like `cf-ray` on an
+/// ordinary `422` JSON validation error is not a door; only a known door status, a refusal status, or a challenge page
+/// with a vendor mark is).
+fn answered_by_a_door(graph: &Graph, req_url: &url::Url, ex: &Exchange) -> Option<crate::graph::Door> {
+    let known = graph.door.as_ref().filter(|d| d.statuses.contains(&ex.status)).cloned();
+    let walled = crate::trace::REFUSED.contains(&ex.status) || crate::page::a_door(ex.status, ex.response_body.as_deref().unwrap_or_default(), req_url);
+    known.or_else(|| crate::graph::Door::answered(ex).filter(|_| walled))
+}
+
 /// What a request says, for a question about the values in it: its address and its body, percent-decoded and
 /// lowercased. One reader for the question "does this request carry this value?", whether it is the request the route
 /// built, a step sent as the route builds it, or the call the page's own code made.
@@ -1196,7 +1205,7 @@ fn run_steps(
                 // read is sent once more (recompute, else recall, else the browser). A write is never sent twice.
                 // Before that, the values are made again on the site's page as it stands now: what the page's code made
                 // from the page the route carries may be stale where the page has changed since (`route.value-dag`).
-                let ex = if recomputed_at == Some(n) && refuses_what_was_sent(ex.status) && ex.status != step.status && crate::graph::Door::answered(&ex).is_none() && !crate::ledger::writes(step) {
+                let ex = if recomputed_at == Some(n) && refuses_what_was_sent(ex.status) && ex.status != step.status && answered_by_a_door(graph, &req.url, &ex).is_none() && !crate::ledger::writes(step) {
                     match fetch.remade_on_a_fresh_page(&req).filter(|made| !made.is_empty()) {
                         Some(made) => {
                             let mut again = req.clone();
@@ -1215,7 +1224,7 @@ fn run_steps(
                 } else {
                     ex
                 };
-                let ex = if recomputed_at == Some(n) && refuses_what_was_sent(ex.status) && ex.status != step.status && crate::graph::Door::answered(&ex).is_none() && !crate::ledger::writes(step) {
+                let ex = if recomputed_at == Some(n) && refuses_what_was_sent(ex.status) && ex.status != step.status && answered_by_a_door(graph, &req.url, &ex).is_none() && !crate::ledger::writes(step) {
                     let mut again = req.clone();
                     let mut swapped: Vec<String> = Vec::new();
                     for p in &step.page_producers {
@@ -1245,7 +1254,7 @@ fn run_steps(
                         let held = &body.steps[n - 1];
                         let mut ex = ex;
                         let mut from: HashMap<unbrowse_route::Place, usize> = HashMap::new();
-                        while refuses_what_was_sent(ex.status) && ex.status != step.status && crate::graph::Door::answered(&ex).is_none() {
+                        while refuses_what_was_sent(ex.status) && ex.status != step.status && answered_by_a_door(graph, &req.url, &ex).is_none() {
                             let mut recalled_refused: Option<unbrowse_route::Place> = None;
                             let mut moved = false;
                             for (at, used) in &body_ways {
@@ -1304,12 +1313,7 @@ fn run_steps(
             // The site's door, told apart from drift: the route knows one, or this answer shows one. A refusal with
             // no vendor's mark is the site's own (its scripts, its rule), and stays a plain failure for the values to
             // diagnose.
-            let known = graph.door.as_ref().filter(|d| d.statuses.contains(&ex.status)).cloned();
-            // A vendor marks every answer it serves, a page not found among them: its cookie on a 404 says who served
-            // the 404, not that a wall stood. Only a refusal, or a page that is the vendor's check, is its door.
-            let walled = crate::trace::REFUSED.contains(&ex.status) || crate::page::a_door(ex.status, ex.response_body.as_deref().unwrap_or_default(), &req.url);
-            let met = known.or_else(|| crate::graph::Door::answered(&ex).filter(|_| walled));
-            if let Some(door) = met {
+            if let Some(door) = answered_by_a_door(graph, &req.url, &ex) {
                 let wall = crate::refusal::read(&crate::refusal::Answer { status: ex.status, body: ex.response_body.as_deref().unwrap_or_default(), url: &ex.url, asked: Some(&req.url) });
                 return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door, wall });
             }
@@ -4852,6 +4856,56 @@ mod fill_tests {
                 "recalled step returning {status} must stay Failed (not NeedsBrowser): {res:?}"
             );
         }
+
+        // An ordinary 422 JSON error carrying a CDN header (`cf-ray`) is NOT a browser challenge door: replay must
+        // still retry with a fresh-page recompute / recalled value rather than suppressing recovery.
+        struct Cdn422 {
+            seen: std::cell::RefCell<Vec<Option<String>>>,
+        }
+        impl Fetch for Cdn422 {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> { self.fetch(req) }
+            fn sign_request(&mut self, req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                Some(crate::sandbox::Signed {
+                    method: req.method.clone(),
+                    url: req.url.to_string(),
+                    headers: vec![("x-request-sig".into(), "stale-sig".into())],
+                    body: None,
+                    modules: vec![],
+                    values: vec![],
+                    by: crate::rung::Rung::Function,
+                })
+            }
+            fn remade_on_a_fresh_page(&mut self, _req: &Request) -> Option<Vec<(String, String)>> {
+                Some(vec![("x-request-sig".into(), "remade-sig".into())])
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let sig = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-request-sig")).map(|(_, v)| v.clone());
+                self.seen.borrow_mut().push(sig.clone());
+                let ok = sig.as_deref() == Some("remade-sig");
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: req.headers.clone(),
+                    request_body: None,
+                    status: if ok { 200 } else { 422 },
+                    response_headers: vec![
+                        ("content-type".into(), "application/json".into()),
+                        ("cf-ray".into(), "8a1b2c3d4e5f6789-SIN".into()),
+                    ],
+                    response_body: Some(if ok { r#"{"items":[{"id":1}]}"# } else { r#"{"error":"stale signature"}"# }.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()),
+                    main_frame: None,
+                })
+            }
+        }
+        let mut cdn = Cdn422 { seen: std::cell::RefCell::new(Vec::new()) };
+        let res = replay(&g, &HashMap::new(), &mut cdn).expect("ordinary 422 behind cf-ray must still recover via fresh-page recompute");
+        assert_eq!(res.target.status, 200);
+        assert_eq!(
+            cdn.seen.borrow().as_slice(),
+            &[Some("stale-sig".into()), Some("remade-sig".into())]
+        );
     }
 }
 

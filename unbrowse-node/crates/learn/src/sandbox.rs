@@ -3329,8 +3329,10 @@ impl Warm {
     }
 }
 
-/// The pages kept booted, by what they were booted from.
-static WARM_PAGES: std::sync::Mutex<Vec<(u64, Warm)>> = std::sync::Mutex::new(Vec::new());
+/// The pages kept booted, by what they were booted from. Each key holds its own lock so calls on different pages run
+/// concurrently while concurrent calls to the same warm page serialize and share its runtime state.
+type WarmSlot = std::sync::Arc<std::sync::Mutex<Option<Warm>>>;
+static WARM_PAGES: std::sync::Mutex<Vec<(u64, WarmSlot)>> = std::sync::Mutex::new(Vec::new());
 
 /// A program's value for one call's fields (`ctx`) on the page-shaped runtime, as [`run_program_on_page`] makes it,
 /// from a page booted once and kept: the first call boots the page and keeps it; each later call with the same
@@ -3358,24 +3360,42 @@ fn warm_value(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::
     )
         .hash(&mut h);
     let key = h.finish();
-    let existing = {
+    let slot = {
         let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|(_, w)| w.used.elapsed() < WARM_IDLE);
-        held.iter().position(|(k, _)| *k == key).map(|i| held.remove(i).1)
-    };
-    if let Some(mut warm) = existing {
-        if let Some(v) = warm.call(ctx).filter(|v| !v.is_empty()) {
-            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                eprintln!("   [sign] the page kept booted answered its function's call {}", warm.calls);
-            }
-            let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|(_, s)| match s.try_lock() {
+            Ok(guard) => guard.as_ref().is_some_and(|w| w.used.elapsed() < WARM_IDLE),
+            Err(_) => true,
+        });
+        if let Some(i) = held.iter().position(|(k, _)| *k == key) {
+            let entry = held.remove(i);
+            let slot = entry.1.clone();
+            held.push(entry);
+            slot
+        } else {
             while held.len() >= WARM_HELD {
-                held.remove(0);
+                let evict = held
+                    .iter()
+                    .position(|(_, s)| s.try_lock().is_ok())
+                    .unwrap_or(0);
+                held.remove(evict);
             }
-            held.push((key, warm));
-            return Ok((v, false));
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            held.push((key, slot.clone()));
+            slot
         }
-        // A page that stopped answering, or answered nothing: dropped (killed), and booted afresh below.
+    };
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(warm) = guard.as_mut() {
+        if warm.used.elapsed() < WARM_IDLE {
+            if let Some(v) = warm.call(ctx).filter(|v| !v.is_empty()) {
+                if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                    eprintln!("   [sign] the page kept booted answered its function's call {}", warm.calls);
+                }
+                return Ok((v, false));
+            }
+        }
+        // A page that expired, stopped answering, or answered nothing: dropped (killed), and booted afresh below.
+        *guard = None;
     }
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         // What the page kept booted is keyed on, part by part: a page booted again names the part that moved.
@@ -3416,11 +3436,7 @@ fn warm_value(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::
     if value.is_empty() {
         return Err("the program answered no value".to_string());
     }
-    let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    while held.len() >= WARM_HELD {
-        held.remove(0);
-    }
-    held.push((key, warm));
+    *guard = Some(warm);
     Ok((value, true))
 }
 
@@ -5974,6 +5990,30 @@ mod tests {
             let v1 = run_program_on_page_warm(prog_cfg, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default(), "https://spa.example/warm-cfg", html, &a1, &[]).expect("v1");
             let v2 = run_program_on_page_warm(prog_cfg, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default(), "https://spa.example/warm-cfg", html, &a2, &[]).expect("v2");
             assert_eq!((v1.as_str(), v2.as_str()), ("one", "two"), "warm page cache must distinguish different recorded answers");
+
+            // Concurrent calls for the same warm-page key must serialize on one warm runtime instead of booting a
+            // duplicate runtime and resetting stateful counters.
+            let prog_seq = r#"async function sign(ctx) {
+                window.__seq = (window.__seq || 0) + 1;
+                await new Promise(r => setTimeout(r, 80));
+                return String(window.__seq);
+            }"#;
+            let url_seq = "https://spa.example/warm-concurrent-seq";
+            let (first_val, first_boot) = warm_value(prog_seq, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default(), url_seq, html, &[], &[]).expect("prime");
+            assert_eq!(first_val, "1");
+            assert!(first_boot);
+            let h1 = std::thread::spawn(move || {
+                warm_value(prog_seq, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default(), url_seq, html, &[], &[])
+            });
+            let h2 = std::thread::spawn(move || {
+                warm_value(prog_seq, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default(), url_seq, html, &[], &[])
+            });
+            let (r1, b1) = h1.join().unwrap().expect("t1");
+            let (r2, b2) = h2.join().unwrap().expect("t2");
+            assert!(!b1 && !b2, "concurrent same-key calls must reuse the already-warm runtime: b1={b1} b2={b2}");
+            let mut vals = vec![r1, r2];
+            vals.sort();
+            assert_eq!(vals, vec!["2".to_string(), "3".to_string()], "stateful warm counter must advance sequentially without resetting");
         }
     }
 }

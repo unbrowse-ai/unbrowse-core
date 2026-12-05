@@ -4859,11 +4859,25 @@ fn page_detoured_with(trace: &Trace, url: &str, visited: Option<&[String]>) -> O
             .iter()
             .any(|ext| lower.ends_with(ext))
     };
+    let norm = |u: &url::Url| (u.origin().ascii_serialization(), u.path().to_string(), u.query().unwrap_or_default().to_string());
+    let main_keys: std::collections::HashSet<_> = trace
+        .exchanges
+        .iter()
+        .filter(|e| e.main_frame == Some(true))
+        .map(|e| norm(&e.url))
+        .collect();
+    let subframe_keys: std::collections::HashSet<_> = trace
+        .exchanges
+        .iter()
+        .filter(|e| e.main_frame == Some(false))
+        .map(|e| norm(&e.url))
+        .filter(|k| !main_keys.contains(k))
+        .collect();
     if let Some(landed) = visited.and_then(|addrs| {
         addrs.iter().rev().find_map(|raw| {
             url::Url::parse(raw)
                 .ok()
-                .filter(|u| matches!(u.scheme(), "http" | "https") && u.origin() == page_origin && !is_asset(u.path()))
+                .filter(|u| matches!(u.scheme(), "http" | "https") && u.origin() == page_origin && !is_asset(u.path()) && !subframe_keys.contains(&norm(u)))
         })
     }) {
         if unbrowse_learn::answer::detour(&asked, &landed) || last.is_some_and(|m| unbrowse_learn::answer::detour(&m.url, &landed)) {
@@ -14802,6 +14816,32 @@ mod own_ask_tests {
             page_detoured_with(&catalog_trace, catalog, Some(&silent_iframe)),
             None,
             "a cross-origin silent-auth iframe must not be misread as a main-frame SPA sign-in detour"
+        );
+
+        let embed_iframe = Exchange {
+            method: "GET".into(),
+            url: url::Url::parse("https://app.example/help/embed").unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "text/html".into())],
+            response_body: Some("<html><body>Help widget</body></html>".into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(false),
+        };
+        let spa_with_iframe_trace = Trace {
+            exchanges: vec![make_doc(dash, "<html><body><main><h1>Dashboard</h1></main></body></html>"), embed_iframe],
+            inputs: Vec::new(),
+        };
+        let spa_with_trailing_iframe = vec![
+            dash.to_string(),
+            "https://app.example/login?next=%2Fdashboard".to_string(),
+            "https://app.example/help/embed".to_string(),
+        ];
+        assert!(
+            page_detoured_with(&spa_with_iframe_trace, dash, Some(&spa_with_trailing_iframe)).is_some(),
+            "a trailing same-origin iframe must not hide a main-frame SPA redirect to /login"
         );
     }
 }
