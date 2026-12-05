@@ -3451,3 +3451,31 @@ test "wallet shows UNB balance alongside USDC only when UNB is held" {
     try std.testing.expect(t.containsText("12.5"));
     try std.testing.expect(t.containsText("$6.25"));
 }
+
+test "simple mode sharing toggle reflects peer_network opt-out and re-enables peer_network on turn-on" {
+    const settings_screen = @import("screens/settings.zig");
+    try std.testing.expect(!settings_screen.simpleShareOn("used", false));
+    try std.testing.expect(settings_screen.simpleShareOn("used", true));
+    try std.testing.expect(!settings_screen.simpleShareOn("off", true));
+
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":\"2026-11-01\",\"peer_network\":false,\"advanced\":false}");
+    a.finish_due = false;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Make money sharing your APIs"));
+    try std.testing.expect(t.containsText("Sharing is off, so your connections stay on this computer."));
+    try std.testing.expect(!t.hasText("Join the peer network"));
+
+    settings_screen.setSimpleShare(a, true, false);
+    try std.testing.expect(std.mem.containsAtLeast(u8, a.store.lastLog(), 1, "\"peer_network\":true"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, a.store.lastLog(), 1, "\"share_routes\":\"used\""));
+}

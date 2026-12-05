@@ -219,12 +219,23 @@ pub const Store = struct {
 
     /// Changes one setting. Changes made while one is on its way go together after it.
     pub fn patchSettings(s: *Store, key: []const u8, value: std.json.Value) void {
+        s.queueSetting(key, value);
+        s.sendPatches();
+    }
+
+    /// Changes two settings in one save.
+    pub fn patchSettingsPair(s: *Store, k1: []const u8, v1: std.json.Value, k2: []const u8, v2: std.json.Value) void {
+        s.queueSetting(k1, v1);
+        s.queueSetting(k2, v2);
+        s.sendPatches();
+    }
+
+    fn queueSetting(s: *Store, key: []const u8, value: std.json.Value) void {
         if (s.pending_arena == null) s.pending_arena = .init(s.gpa);
         const a = s.pending_arena.?.allocator();
         const text = std.json.Stringify.valueAlloc(a, value, .{}) catch return;
         const copy = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{ .allocate = .alloc_always }) catch return;
         s.pending.put(a, a.dupe(u8, key) catch return, copy) catch return;
-        s.sendPatches();
     }
 
     fn sendPatches(s: *Store) void {
