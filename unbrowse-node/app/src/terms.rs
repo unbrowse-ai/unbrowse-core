@@ -109,7 +109,7 @@ pub fn cli(args: &[String]) -> i32 {
             if !keep_off && s.share_routes != store::ShareMode::Off {
                 s.share_previewed = true;
             }
-            match store::save_settings(&s) {
+            match crate::accept_terms_cli(keep_off, &s) {
                 Ok(()) => {
                     println!("accepted terms {TERMS_VERSION}: {}", joining(&s));
                     0

@@ -638,6 +638,7 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
     }
     let wake_backfill = turning_on_sharing
         || turning_on_network
+        || (!kept.share_previewed && settings.share_previewed && settings.share_routes != store::ShareMode::Off)
         || settings.coin_dev_buy_bps > kept.coin_dev_buy_bps
         || settings.listing_budget_usdc_per_day != kept.listing_budget_usdc_per_day
         || settings.list_per_day != kept.list_per_day
@@ -1511,6 +1512,14 @@ async fn advance_day(node: St<'_>) -> Result<(), String> {
 /// The protocol sets no price (R3.30); auto pricing moves it from here.
 const STARTING_FEE: f64 = chain::DEFAULT_FEE_USDC;
 
+/// Prefix of the error returned when `list_route` refuses a route whose last real call failed.
+pub(crate) const LIST_REFUSED_FAILING_PREFIX: &str = "this route failed on its last call";
+
+fn refused_failing_route(route: &store::Route) -> String {
+    let why = route.stats.last_error.as_deref().unwrap_or("unknown error");
+    format!("{LIST_REFUSED_FAILING_PREFIX} ({why}); it will list once a call passes")
+}
+
 /// Lists the route at the node's fee. The price belongs to the node: one that has none yet starts at the suggested fee.
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let _publishing = listing::begin_publish(&id);
@@ -1525,6 +1534,9 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     };
     if route.fetched.is_some() {
         return Err("this route's body is another contributor's listing: it runs here, and only they list it".into());
+    }
+    if route.stats.consecutive_failures > 0 {
+        return Err(refused_failing_route(&route));
     }
     // A site that opted out for Unbrowse in its robots rules (R4.32) has none of its routes listed.
     if let Some(why) = optout::refuses_async(&route).await {
@@ -1571,42 +1583,39 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
             return Ok(current);
         }
     }
+    // Re-check failure streak after async policy/publish work: a call that failed mid-publish must never be marked live
+    // or relisted on-chain (`decide.delist-on-failure-and-backfill-listing`).
+    if let Some(current) = store::load_route(&id).filter(|r| r.stats.consecutive_failures > 0) {
+        return Err(refused_failing_route(&current));
+    }
     if let Some(prev_entry) = prev_listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()).filter(|p| *p != entry) {
         chain::settle_pending_show(&node.chain, prev_entry).await?;
     }
-    let mut route = store::update_route(&id, |r| {
-        r.auto_delisted_failure = false;
-        if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&entry_hex)) {
-            r.listing = Some(store::Listing { entry_id: entry_hex, tx: String::new(), listed_at: store::now(), live: true });
-        }
-    })?
-    .ok_or("the route was deleted while it was listed; delist the entry")?;
-    autolist::clear_failure_withdrawal_told(&id);
+    // Complete any on-chain `relistEntry` check and budgeted write BEFORE updating the local listing marker or clearing
+    // `auto_delisted_failure`, so a budget/gas/RPC failure or wallet-only step leaves the prior delist state intact.
     let me = chain::owner_address(node.key()?)?;
     let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
     let on_chain = chain::entry_by_hash(&node.chain, entry).await?.map(|(by, e)| (by, e.live));
     let tx = match listing::entry_step(on_chain, true, me, wallet) {
         listing::EntryStep::Nothing => String::new(),
         listing::EntryStep::Node => listing_budget::within_listing_gas_budget(chain::relist_entry(&node.chain, node.key()?, entry, &route.what)).await?,
-        listing::EntryStep::Wallet(by) => {
-            let _ = store::update_route(&id, |r| r.listing = prev_listing);
-            return Err(wallet_sends(node, by, entry, true)?);
-        }
-        listing::EntryStep::Theirs => {
-            let _ = store::update_route(&id, |r| r.listing = prev_listing);
-            return Err("this body's entry on the chain is another contributor's, so it stays theirs to list".into());
-        }
+        listing::EntryStep::Wallet(by) => return Err(wallet_sends(node, by, entry, true)?),
+        listing::EntryStep::Theirs => return Err("this body's entry on the chain is another contributor's, so it stays theirs to list".into()),
     };
     let relisted = !tx.is_empty();
-    if relisted {
-        route = store::update_route(&id, |r| {
+    let route = store::update_route(&id, |r| {
+        r.auto_delisted_failure = false;
+        if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&entry_hex)) {
+            r.listing = Some(store::Listing { entry_id: entry_hex, tx: tx.clone(), listed_at: store::now(), live: true });
+        } else if !tx.is_empty() {
             if let Some(l) = r.listing.as_mut() {
                 l.live = true;
-                l.tx = tx;
+                l.tx = tx.clone();
             }
-        })?
-        .ok_or("the route was deleted while it was listed; delist the entry")?;
-    }
+        }
+    })?
+    .ok_or("the route was deleted while it was listed; delist the entry")?;
+    autolist::clear_failure_withdrawal_told(&id);
     drop(_book);
     if relisted && store::load_settings().coin_dev_buy_bps > 0 {
         if let Ok(keys) = node.key() {
@@ -1748,8 +1757,13 @@ fn apply_delist_mark(r: &mut store::Route, opt_out: bool, tx: String) {
 /// `auto_delisted_failure = true` so the route becomes eligible again once repaired and passing.
 pub(crate) async fn delist_route_for(node: St<'_>, id: String, opt_out: bool) -> Result<store::Route, String> {
     let _book = listing::lock_book().await;
-    bump_delist_seq(&id);
     let route = store::load_route(&id).ok_or("no such route")?;
+    // For automatic failure withdrawals (`!opt_out`), re-verify under `_book` that the route is still live and still
+    // failing so a concurrent passing call that cleared `consecutive_failures` is never overwritten by a stale delist.
+    if !opt_out && (!route.listing.as_ref().is_some_and(|l| l.live) || route.stats.consecutive_failures == 0) {
+        return Ok(route);
+    }
+    bump_delist_seq(&id);
     // A body a claim or `Listings.show` has credited to this wallet is delisted on the chain. Check the current marker
     // and every earlier entry listed under this route ID so a superseded body can never remain live or pending on chain,
     // while skipping any entry (current or historical) still served by another live local route.
@@ -3194,7 +3208,8 @@ fn network_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    match store::save_settings(&s) {
+    drop(_held);
+    match save_settings_cli(&s) {
         Ok(()) => {
             println!("{said}");
             0
@@ -3314,15 +3329,18 @@ fn share_cli(args: &[String]) -> i32 {
         [] | ["status"] => share_show(),
         [mode] if build_config::share_mode(Some(mode)).is_some() => {
             let mode = build_config::share_mode(Some(mode)).expect("checked");
-            let _held = store::settings_held();
-            let mut s = store::load_settings();
-            s.share_routes = mode;
-            // Choosing a mode is the notice's point made: it needn't be shown again, and enabling sharing approves preview.
-            s.share_notice_seen = true;
-            if mode != store::ShareMode::Off {
-                s.share_previewed = true;
-            }
-            store::save_settings(&s).map(|_| {
+            let s = {
+                let _held = store::settings_held();
+                let mut s = store::load_settings();
+                s.share_routes = mode;
+                // Choosing a mode is the notice's point made: it needn't be shown again, and enabling sharing approves preview.
+                s.share_notice_seen = true;
+                if mode != store::ShareMode::Off {
+                    s.share_previewed = true;
+                }
+                s
+            };
+            save_settings_cli(&s).map(|_| {
                 let cap_note = s.list_per_day().map(|n| format!(", at most {n} a day")).unwrap_or_default();
                 match mode {
                     store::ShareMode::Used => println!(
@@ -3336,17 +3354,23 @@ fn share_cli(args: &[String]) -> i32 {
         }
         ["route", id, on @ ("on" | "off")] => share_route_cli(id, *on == "on"),
         ["per-day", "none" | "unlimited"] => {
-            let _held = store::settings_held();
-            let mut s = store::load_settings();
-            s.list_per_day = None;
-            store::save_settings(&s).map(|_| println!("from now the node has no daily listing limit"))
+            let s = {
+                let _held = store::settings_held();
+                let mut s = store::load_settings();
+                s.list_per_day = None;
+                s
+            };
+            save_settings_cli(&s).map(|_| println!("from now the node has no daily listing limit"))
         }
         ["per-day", n] => match n.trim().parse::<u32>() {
             Ok(n) => {
-                let _held = store::settings_held();
-                let mut s = store::load_settings();
-                s.list_per_day = Some(n);
-                store::save_settings(&s).map(|_| println!("from now the node lists at most {n} route{} a day by itself", if n == 1 { "" } else { "s" }))
+                let s = {
+                    let _held = store::settings_held();
+                    let mut s = store::load_settings();
+                    s.list_per_day = Some(n);
+                    s
+                };
+                save_settings_cli(&s).map(|_| println!("from now the node lists at most {n} route{} a day by itself", if n == 1 { "" } else { "s" }))
             }
             Err(_) => Err("the most routes listed a day is a whole number, zero or more".into()),
         },
@@ -3361,17 +3385,23 @@ fn share_cli(args: &[String]) -> i32 {
             Ok(())
         }
         ["budget", "none" | "unlimited"] => {
-            let _held = store::settings_held();
-            let mut s = store::load_settings();
-            s.listing_budget_usdc_per_day = None;
-            store::save_settings(&s).map(|_| println!("from now the node has no daily USDC route-listing budget (unlimited)"))
+            let s = {
+                let _held = store::settings_held();
+                let mut s = store::load_settings();
+                s.listing_budget_usdc_per_day = None;
+                s
+            };
+            save_settings_cli(&s).map(|_| println!("from now the node has no daily USDC route-listing budget (unlimited)"))
         }
         ["budget", usdc] => match usdc.trim().trim_start_matches('$').parse::<f64>().ok().and_then(|v| store::check_listing_budget(Some(v)).ok()).flatten() {
             Some(b) => {
-                let _held = store::settings_held();
-                let mut s = store::load_settings();
-                s.listing_budget_usdc_per_day = Some(b);
-                store::save_settings(&s).map(|_| {
+                let s = {
+                    let _held = store::settings_held();
+                    let mut s = store::load_settings();
+                    s.listing_budget_usdc_per_day = Some(b);
+                    s
+                };
+                save_settings_cli(&s).map(|_| {
                     if b == 0.0 {
                         println!("$0/day: from now routes list for free without dev-buy or upfront spend");
                     } else {
@@ -4071,6 +4101,29 @@ fn enrol_span(asked: u64) -> (u64, u64) {
 /// One owner command on the running node, as the window sends it.
 fn owner_call(cmd: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
     owner_call_within(cmd, body, std::time::Duration::from_secs(60))
+}
+
+/// Persists a settings change from a shell command: asks the running node's `save_settings` owner command first so
+/// `autolist::wake()` runs immediately in the daemon, falling back to writing `settings.json` directly only when no
+/// node is running (`Unanswered::NoNode`).
+fn save_settings_cli(s: &store::Settings) -> Result<(), String> {
+    let body = serde_json::json!({ "settings": s });
+    match owner_ask("save_settings", body, std::time::Duration::from_secs(60)) {
+        Ok(_) => Ok(()),
+        Err(Unanswered::NoNode(_)) => store::save_settings(s),
+        Err(Unanswered::Node(e)) => Err(e),
+    }
+}
+
+/// Accepts terms from `unbrowse-node terms accept`: routes through the running node's `accept_terms` owner command so
+/// the daemon wakes backfill immediately, falling back to saving `fallback` directly only when no node is running.
+pub(crate) fn accept_terms_cli(keep_off: bool, fallback: &store::Settings) -> Result<(), String> {
+    let body = serde_json::json!({ "keep_off": keep_off });
+    match owner_ask("accept_terms", body, std::time::Duration::from_secs(60)) {
+        Ok(_) => Ok(()),
+        Err(Unanswered::NoNode(_)) => store::save_settings(fallback),
+        Err(Unanswered::Node(e)) => Err(e),
+    }
 }
 
 /// The same, waiting up to `wait` for the answer.
@@ -5578,7 +5631,16 @@ mod tests {
         save_settings(with_excl).unwrap();
         assert_woke("save_settings excluded host removed");
 
-        // CLI `network on` and `share used|all` also approve preview immediately.
+        // Approving preview in-place while already in `Used` mode wakes backfill immediately.
+        let mut preview_pending = used.clone();
+        preview_pending.share_previewed = false;
+        store::save_settings(&preview_pending).unwrap();
+        drain_wake();
+        preview_pending.share_previewed = true;
+        save_settings(preview_pending).unwrap();
+        assert_woke("save_settings share_previewed false -> true");
+
+        // CLI `network on` and `share used|all` approve preview even when no daemon is running (`Unanswered::NoNode`).
         let args = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let mut cli_s = store::load_settings();
         cli_s.peer_network = false;
@@ -5593,6 +5655,69 @@ mod tests {
         store::save_settings(&cli_share).unwrap();
         assert_eq!(share_cli(&args(&["used"])), 0);
         assert!(store::load_settings().share_previewed, "share_cli used approves preview");
+
+        // When a node IS running, `share_cli`, `network_cli`, and `terms::cli` route through its owner HTTP endpoint
+        // so the running daemon wakes backfill immediately (and daemon refusals never fall back to writing disk).
+        let h_srv = _home.clone();
+        let port = crate::testchain::free_port();
+        let srv_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .on_thread_start(move || {
+                store::use_home(&h_srv);
+                owner_dialog::answer_in_test(Some(false));
+            })
+            .build()
+            .unwrap();
+        let mut live_s = store::load_settings();
+        live_s.api_port = port;
+        live_s.share_routes = store::ShareMode::Used;
+        live_s.share_previewed = false;
+        live_s.peer_network = true;
+        store::save_settings(&live_s).unwrap();
+        let token = api::owner_token().unwrap();
+        let node = crate::testchain::node("cli-wake-live");
+        let server = srv_rt.spawn(api::serve(node, port, token));
+        // Wait briefly for the loopback listener to accept connections.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(std::time::Instant::now() < deadline, "test owner API did not start on port {port}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // `share used` on a node with preview pending hits `/owner/save_settings` and wakes `autolist::WAKE`.
+        drain_wake();
+        assert_eq!(share_cli(&args(&["used"])), 0);
+        assert!(store::load_settings().share_previewed);
+        assert_woke("share_cli used via running node");
+
+        // `network on` via running node wakes `autolist::WAKE`.
+        let mut net_off = store::load_settings();
+        net_off.peer_network = false;
+        net_off.share_previewed = false;
+        store::save_settings(&net_off).unwrap();
+        drain_wake();
+        assert_eq!(network_cli(&args(&["on"])), 0);
+        assert!(store::load_settings().peer_network && store::load_settings().share_previewed);
+        assert_woke("network_cli on via running node");
+
+        // `terms accept` via running node wakes `autolist::WAKE`.
+        let mut due = store::load_settings();
+        due.terms_accepted = None;
+        due.peer_network = true;
+        due.share_previewed = false;
+        store::save_settings(&due).unwrap();
+        drain_wake();
+        assert_eq!(terms::cli(&args(&["accept"])), 0);
+        assert!(store::load_settings().share_previewed);
+        assert_woke("terms::cli accept via running node");
+
+        // When the running daemon refuses a loosened setting (`Unanswered::Node`), CLI returns error and never writes disk.
+        assert_ne!(share_cli(&args(&["all"])), 0, "daemon refusal must fail CLI without falling back to disk");
+        assert_eq!(store::load_settings().share_routes, store::ShareMode::Used, "refused share all was not written");
+
+        server.abort();
+        srv_rt.shutdown_timeout(std::time::Duration::from_secs(1));
     }
 
     /// The owner's folder takes over the Keychain's root key, so a dev build keeps the owner's identity; a scratch

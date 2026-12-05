@@ -65,7 +65,7 @@ module route_listing_lifecycle {
       mode == "All" or
       (mode == "Used" and pass_map.get(r) >= RUNS_EARNED)
     net_on and
-    previewed and
+    (ov == "ForceOn" or previewed) and
     r.in(learned_set) and
     not(r.in(live_set)) and
     fail_map.get(r) == 0 and
@@ -351,10 +351,11 @@ module route_listing_lifecycle {
   }
 
   // Owner explicitly shares or opts out a route (`share_route(id, on)`).
+  // Scoped strictly to `r`: never flips global `share_previewed` for unrelated routes.
   action manual_share_route(r: RouteId, on: bool): bool = all {
     r.in(learned),
     share_override' = share_override.set(r, if (on) "ForceOn" else "OptOut"),
-    share_previewed' = if (on) true else share_previewed,
+    share_previewed' = share_previewed,
     auto_delisted_failure' = if (not(on)) auto_delisted_failure.exclude(Set(r)) else auto_delisted_failure,
     wake_pending' = if (on and network_on) true else wake_pending,
     network_on' = network_on,

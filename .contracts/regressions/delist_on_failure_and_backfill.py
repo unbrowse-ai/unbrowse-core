@@ -95,6 +95,8 @@ class DelistOnFailureAndBackfill(unittest.TestCase):
             "failed_live_route_auto_delists_and_blocks_relist_until_recovered",
             "pre_network_routes_backfill_when_network_turns_on_without_preview_stall",
             "funding_and_enable_wake_background_backfill_loop",
+            "delist_failed_withdraw_failed_and_share_route_handle_edge_cases",
+            "is_locally_live_skips_deleted_and_delisted_routes",
             "save_settings_accept_terms_and_cli_enable_approve_preview_and_wake_backfill",
         )
         env = os.environ.copy()
