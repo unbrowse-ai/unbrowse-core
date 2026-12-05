@@ -15,7 +15,7 @@ dir=$2
 mkdir -p "$dir"
 found=0
 
-for c in $(git rev-list --first-parent -n 30 "$commit"); do
+for c in $(git rev-list --first-parent -n 100 "$commit"); do
   tree=$(git rev-parse "$c^{tree}")
   if [ -n "${CI_ARTIFACTS_URL:-}" ] && \
      python3 -I .github/scripts/ci_artifact.py get --scope summary --name "coverage-summary-$tree" --path "$dir/$c" >/dev/null 2>&1 && \

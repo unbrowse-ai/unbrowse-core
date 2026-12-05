@@ -30,7 +30,7 @@ import time
 
 GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 RUNNING = {"QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED", "EXPECTED"}
-SAID = {"red": "failed", "cancelled": "cancelled", "running": "still running"}
+SAID = {"red": "failed", "cancelled": "cancelled", "running": "still running", "missing": "did not run"}
 
 
 def reading(status: str | None, conclusion: str | None) -> str:
@@ -76,13 +76,21 @@ def from_rollup(rollup: list[dict], ignore_workflows: set[str]) -> list[dict]:
     return latest(items)
 
 
-def from_runs(runs: list[dict], skip_runs: set[str]) -> list[dict]:
-    """Workflow runs (`actions/runs?head_sha=`), each workflow's latest, the caller's own run left out."""
+def from_runs(runs: list[dict], skip_runs: set[str], ignore_workflows: set[str] | None = None,
+              branch: str | None = None) -> list[dict]:
+    """Workflow runs (`actions/runs?head_sha=`), each workflow's latest, skipping the caller's run, ignored workflows,
+    and (when `branch` is given) runs from other branches."""
+    ignore = ignore_workflows or set()
     items = []
     for r in runs or []:
         if str(r.get("id")) in skip_runs:
             continue
-        items.append({"workflow": r.get("name") or "", "name": r.get("name") or "", "url": r.get("html_url") or "",
+        name = r.get("name") or ""
+        if name in ignore:
+            continue
+        if branch and r.get("head_branch") and r.get("head_branch") != branch:
+            continue
+        items.append({"workflow": name, "name": name, "url": r.get("html_url") or "",
                       "state": reading(r.get("status"), r.get("conclusion")),
                       "when": f"{r.get('created_at') or ''}#{int(r.get('run_attempt') or 1):04d}"})
     return latest(items)
@@ -145,13 +153,15 @@ def red_merge(pr: dict, message: str, ignore_workflows: set[str]) -> dict:
             "body": "\n".join(lines) + "\n"}
 
 
-def gh_runs(repo: str, sha: str, event: str | None) -> list[dict]:
+def gh_runs(repo: str, sha: str, event: str | None, branch: str | None = None) -> list[dict]:
     argv = ["gh", "api", "-X", "GET", f"repos/{repo}/actions/runs", "-f", f"head_sha={sha}", "-f", "per_page=100",
             "--paginate", "--jq", ".workflow_runs[]"]
     if event:
         # Its own -f pair. Spliced in at a fixed index it once landed between `-f` and `head_sha=…`, and every release
         # failed to ask (Release 45442586420).
         argv[5:5] = ["-f", f"event={event}"]
+    if branch:
+        argv[5:5] = ["-f", f"branch={branch}"]
     out = subprocess.run(argv, capture_output=True, text=True, check=True).stdout
     return [json.loads(line) for line in out.splitlines() if line.strip()]
 
@@ -165,14 +175,19 @@ def write(path: str | None, text: str) -> None:
 def sha_main(a: argparse.Namespace) -> int:
     deadline = time.time() + a.wait
     skip = set(a.skip_run or [])
+    ignore = set(a.ignore_workflow or [])
+    required = list(dict.fromkeys(a.require_workflow or []))
     while True:
-        items = from_runs(gh_runs(a.repo, a.sha, a.event), skip)
+        items = from_runs(gh_runs(a.repo, a.sha, a.event, a.branch), skip, ignore, a.branch)
         running = [i for i in items if i["state"] == "running"]
-        if not running or time.time() >= deadline:
+        seen = {i["name"] for i in items}
+        missing = [w for w in required if w not in seen]
+        if (not running and not missing) or time.time() >= deadline:
             break
-        print(f"waiting on {len(running)} run(s): {', '.join(i['name'] for i in running)}", flush=True)
+        waiting = [i["name"] for i in running] + [f"{w} (not started)" for w in missing]
+        print(f"waiting on {len(waiting)} run(s): {', '.join(waiting)}", flush=True)
         time.sleep(a.interval)
-    bad = not_green(items)
+    bad = not_green(items) + [{"workflow": w, "name": w, "url": "", "state": "missing"} for w in missing]
     ok = bool(items) and not bad
     head = f"### Checks on {a.sha[:12]}" + (f" ({a.event} runs)" if a.event else "")
     lines = [head, ""]
@@ -210,7 +225,10 @@ def main(argv: list[str]) -> int:
     s.add_argument("--repo", required=True)
     s.add_argument("--sha", required=True)
     s.add_argument("--event", default="push")
+    s.add_argument("--branch")
     s.add_argument("--skip-run", action="append")
+    s.add_argument("--require-workflow", action="append")
+    s.add_argument("--ignore-workflow", action="append")
     s.add_argument("--wait", type=int, default=0)
     s.add_argument("--interval", type=int, default=30)
     r = sub.add_parser("red-merge")

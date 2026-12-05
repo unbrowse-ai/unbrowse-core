@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import stat
 import subprocess
 import sys
@@ -208,6 +209,43 @@ class TheReleaseReadsTheCommitsOwnChecks(unittest.TestCase):
             got = sha(fake_gh(d, [f]), "--wait", "0")
             self.assertEqual(got.returncode, 1)
             self.assertIn("still running", got.stderr)
+
+    def test_branch_require_and_ignore_workflow_flags_gate_staging_and_rc_releases(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            runs = {
+                "workflow_runs": [
+                    {"id": 1, "name": "CI", "event": "push", "head_branch": "staging", "status": "completed", "conclusion": "success", "run_attempt": 1, "created_at": "2026-12-05T01:00:00Z", "html_url": "https://example/1"},
+                    {"id": 2, "name": "Coverage", "event": "push", "head_branch": "staging", "status": "completed", "conclusion": "success", "run_attempt": 1, "created_at": "2026-12-05T01:00:00Z", "html_url": "https://example/2"},
+                    {"id": 3, "name": "Gate 1k", "event": "push", "head_branch": "staging", "status": "in_progress", "conclusion": None, "run_attempt": 1, "created_at": "2026-12-05T01:00:00Z", "html_url": "https://example/3"},
+                    {"id": 4, "name": "CI", "event": "push", "head_branch": "other-branch", "status": "completed", "conclusion": "failure", "run_attempt": 1, "created_at": "2026-12-05T02:00:00Z", "html_url": "https://example/4"},
+                ]
+            }
+            f = d / "runs.json"
+            f.write_text(json.dumps(runs))
+            got = sha(fake_gh(d, [f]), "--branch", "staging", "--require-workflow", "CI", "--require-workflow", "Coverage", "--ignore-workflow", "Gate 1k")
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            self.assertIn("All green.", (d / "summary").read_text())
+            # Missing required workflow must refuse even if other workflows passed.
+            got_missing = sha(fake_gh(d, [f]), "--branch", "staging", "--require-workflow", "CI", "--require-workflow", "NeverRan", "--ignore-workflow", "Gate 1k")
+            self.assertEqual(got_missing.returncode, 1)
+            self.assertIn("NeverRan: did not run", got_missing.stderr)
+
+    def test_release_yml_only_requires_workflows_that_actually_run_on_push_and_promotion_gate_handles_dispatch(self):
+        rel = yaml.safe_load((WORKFLOWS / "release.yml").read_text())
+        gate = next(s for s in rel["jobs"]["version"]["steps"] if s.get("name") == "Every check on this commit is green")
+        req_names = re.findall(r'--require-workflow\s+"([^"]+)"', gate["run"])
+        self.assertTrue(req_names, "release.yml must require workflows")
+        push_workflows = {}
+        for wf_path in WORKFLOWS.glob("*.yml"):
+            doc = yaml.safe_load(wf_path.read_text())
+            on_block = doc.get(True) or doc.get("on") or {}
+            if isinstance(on_block, dict) and "push" in on_block:
+                push_workflows[doc.get("name")] = wf_path.name
+        for name in req_names:
+            self.assertIn(name, push_workflows, f"release.yml requires '{name}' on push, but no push workflow has that name (found: {sorted(push_workflows)})")
+        pg = (WORKFLOWS / "promotion-gate.yml").read_text()
+        self.assertNotIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n", pg, "promotion-gate.yml workflow_dispatch needs || github.sha fallback")
 
 
 class TheRevertIsOpenedNotMerged(unittest.TestCase):
