@@ -84,8 +84,8 @@ pub fn paths(answer: &Value) -> Vec<Field> {
         f.short = any_short_at(answer, &steps(&f.path));
     }
     // The walk reads a list's first record for its fields; whether a field's value changes from record to record is read
-    // from the records themselves.
-    for f in out.iter_mut().filter(|f| f.most > 1 && f.kind != "empty" && f.kind != "object") {
+    // from the records themselves (including single-element sub-lists nested inside a list of several records).
+    for f in out.iter_mut().filter(|f| (f.most > 1 || !records_of(&f.path).is_empty()) && f.kind != "empty" && f.kind != "object") {
         let mut first = None;
         f.varies = differs_at(answer, &steps(&f.path), &mut first);
     }
@@ -103,6 +103,8 @@ fn differs_at<'v>(v: &'v Value, steps: &[Step], first: &mut Option<&'v Value>) -
                 false
             }
         },
+        // A field named with its arguments left out (`search()`) is every key of that name, as `Tree::keep` reads it.
+        Some((Step::Key(k), rest)) if k.ends_with("()") => v.as_object().is_some_and(|m| m.iter().any(|(held, x)| field_key(held) == *k && differs_at(x, rest, first))),
         Some((Step::Key(k), rest)) => v.get(k).is_some_and(|x| differs_at(x, rest, first)),
         Some((Step::Each, rest)) => match v {
             Value::Array(items) => items.iter().take(RECORDS_READ).any(|x| differs_at(x, rest, first)),
@@ -116,6 +118,7 @@ fn differs_at<'v>(v: &'v Value, steps: &[Step], first: &mut Option<&'v Value>) -
 fn any_short_at(v: &Value, steps: &[Step]) -> bool {
     match steps.split_first() {
         None => v.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= LONG_TEXT),
+        Some((Step::Key(k), rest)) if k.ends_with("()") => v.as_object().is_some_and(|m| m.iter().any(|(held, x)| field_key(held) == *k && any_short_at(x, rest))),
         Some((Step::Key(k), rest)) => v.get(k).is_some_and(|x| any_short_at(x, rest)),
         Some((Step::Each, rest)) => match v {
             Value::Array(items) => items.iter().take(RECORDS_READ).any(|x| any_short_at(x, rest)),
@@ -512,9 +515,9 @@ fn keys(path: &str) -> Vec<&str> {
 /// 11: a link of any length is a link, `-ies` words are their `-y` keys, highs and lows are a key's max and min, a word
 /// for a cost is measured by amounts, a name deep in a record is a part's, and a value the same in every record is the
 /// list's (2026-12-04, UNB-373).
-/// 12: a goal's `stars` matches `stargazer` keys such as `stargazerCount` (UNB-377), `headlines` matches `title` keys,
-/// and site navigation/menu/footer/breadcrumb lists are skipped when content lists exist and the goal does not ask for
-/// them (2026-12-05, UNB-378).
+/// 12: `stars` matches `stargazer` keys (UNB-377), `headlines` matches `title` keys and site navigation/menu/footer/breadcrumb
+/// lists are skipped when content lists exist (UNB-378), variation and short-name checks traverse parameterised cache keys
+/// (`search()`), and a constant/all-zero field never beats a varying or non-zero field for the asked thing (2026-12-05, UNB-382).
 pub const DEFAULTS_RULE: u32 = 12;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
@@ -947,10 +950,43 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     // Of the fields that could be it, those whose values differ from record to record: one the same in every record (the
     // time a forecast was issued, beside each day's own date) is the list's, and nearest of all it took the record's
     // place. The nearest, and whether it is one that varies.
-    let nearest_of = |candidates: Vec<&&Field>, list: &str| -> Option<(usize, bool)> {
-        // Only the record's own fields count for that: a part's (each photo's time) varies from part to part.
-        let varying = candidates.iter().any(|f| f.varies && records_of(&f.path) == list);
-        candidates.into_iter().filter(|f| !varying || (f.varies && records_of(&f.path) == list)).map(|f| steps_down(&f.path[list.len()..])).min().map(|n| (n, varying))
+    #[derive(Clone, Copy)]
+    enum Near {
+        OwnVarying(usize),
+        OwnNonZero(usize),
+        PartVarying(usize),
+        Any(usize),
+    }
+    let is_zero = |f: &Field| {
+        f.example.as_deref().is_some_and(|e| {
+            if f.kind == "number" {
+                e.replace(',', "").parse::<f64>().is_ok_and(|n| n == 0.0)
+            } else if f.kind == "money" {
+                e.chars().any(|c| c.is_ascii_digit()) && e.chars().filter(|c| c.is_ascii_digit()).all(|c| c == '0')
+            } else {
+                false
+            }
+        })
+    };
+    let nearest_of = |candidates: Vec<&&Field>, list: &str| -> Option<Near> {
+        let min_steps = |it: Vec<&&Field>| it.into_iter().map(|f| steps_down(&f.path[list.len()..])).min();
+        // Prefer a record's own varying field first (a part's photo time varies from part to part). Next, a record's
+        // own non-zero value (a real date shared across records still beats a photo's time). Only when no direct
+        // field on the record is varying or non-zero (e.g. an all-zero placeholder) does a varying field in a part
+        // (such as `blocks[].finalPrice.amount`) beat it.
+        let own_varying: Vec<&&Field> = candidates.iter().copied().filter(|f| f.varies && records_of(&f.path) == list).collect();
+        if let Some(n) = min_steps(own_varying) {
+            return Some(Near::OwnVarying(n));
+        }
+        let own_non_zero: Vec<&&Field> = candidates.iter().copied().filter(|f| !is_zero(f) && records_of(&f.path) == list).collect();
+        if let Some(n) = min_steps(own_non_zero) {
+            return Some(Near::OwnNonZero(n));
+        }
+        let part_varying: Vec<&&Field> = candidates.iter().copied().filter(|f| f.varies).collect();
+        if let Some(n) = min_steps(part_varying) {
+            return Some(Near::PartVarying(n));
+        }
+        min_steps(candidates).map(Near::Any)
     };
     let nearest = |shape: Shape, list: &str| nearest_of(usable.iter().filter(|f| looks_like(f, shape) && f.path.starts_with(list)).collect(), list);
     let by_word = |f: &Field, word: &str| requested_text(f, word).unwrap_or_else(|| names(&f.path, word));
@@ -963,8 +999,11 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
         let money = w.shape == Shape::Money;
         nearest_of(usable.iter().filter(|f| f.path.starts_with(list) && by_word(f, &w.word) && (!money || an_amount(f))).collect(), list)
     };
-    let nearest_ok = |f: &Field, found: Option<(usize, bool)>, list: &str| match found {
-        Some((n, varying)) => (!varying || (f.varies && records_of(&f.path) == list)) && steps_down(&f.path[list.len()..]) <= n,
+    let nearest_ok = |f: &Field, found: Option<Near>, list: &str| match found {
+        Some(Near::OwnVarying(n)) => f.varies && records_of(&f.path) == list && steps_down(&f.path[list.len()..]) <= n,
+        Some(Near::OwnNonZero(n)) => !is_zero(f) && records_of(&f.path) == list && steps_down(&f.path[list.len()..]) <= n,
+        Some(Near::PartVarying(n)) => f.varies && steps_down(&f.path[list.len()..]) <= n,
+        Some(Near::Any(n)) => steps_down(&f.path[list.len()..]) <= n,
         None => true,
     };
     for f in &usable {
@@ -984,7 +1023,10 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
         let by_look = wanted.iter().any(|w| {
             looks_like(f, w.shape)
                 && match main_list.filter(|l| f.path.starts_with(*l)) {
-                    Some(list) => nearest_ok(f, nearest(w.shape, list), list),
+                    Some(list) => {
+                        nearest_ok(f, nearest(w.shape, list), list)
+                            && !(is_zero(f) && matches!(nearest_named(w, list), Some(Near::OwnVarying(_) | Near::OwnNonZero(_) | Near::PartVarying(_))))
+                    }
                     None => true,
                 }
         });
@@ -1021,8 +1063,12 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
         let has_price = |p: &str| p.starts_with(list) && usable.iter().any(|f| f.path == p && priced(f));
         if !keep.is_empty() && !keep.iter().any(|p| has_price(p)) {
             // The record's own price, or its parts' when the record keeps it in one (a flight's fare under its
-            // policies): the one fewest keys down from the record.
-            if let Some(f) = usable.iter().filter(|f| f.path.starts_with(list) && priced(f)).min_by_key(|f| keys(&f.path[list.len()..]).len()) {
+            // policies): a varying, non-zero price before a constant or zero placeholder, then fewest keys down.
+            if let Some(f) = usable
+                .iter()
+                .filter(|f| f.path.starts_with(list) && priced(f))
+                .min_by_key(|f| (!f.varies, is_zero(f), records_of(&f.path) != list, keys(&f.path[list.len()..]).len()))
+            {
                 keep.push(&f.path);
             }
         }
@@ -2412,5 +2458,126 @@ mod tests {
         });
         let rest_d = defaults_on(&paths(&restaurant), "list dish names and prices", &[], "https://bistro.example/");
         assert!(rest_d.iter().any(|p| p == "menu[].name") && rest_d.iter().any(|p| p == "menu[].price"), "menu-only payload must keep menu[]: {rest_d:?}");
+    }
+
+    /// 5 Dec 2026 benchmark rerun (UNB-382): hotel search under a parameterised cache key (`search({"input":...})`)
+    /// kept an all-zero `averagePricePerNight.amountUnformatted` and dropped real varying prices
+    /// (`displayPrice.amountPerStay` and `blocks[].finalPrice.amount`). A field whose value is the same zero/empty
+    /// for every item must not beat one with real varying values for the asked thing.
+    #[test]
+    fn an_all_zero_price_under_a_parameterised_key_never_beats_real_varying_prices() {
+        let hotel = |n: u32, name: &str, price: f64| {
+            json!({
+                "__typename": "SearchResultProperty",
+                "displayName": { "__typename": "FormattedText", "text": name },
+                "location": { "displayLocation": format!("Paris {n}e"), "popularFreeDistrictName": format!("District {n}") },
+                "basicPropertyData": {
+                    "pageName": format!("hotel-paris-{n}"),
+                    "location": { "city": "Paris" },
+                    "photos": {
+                        "main": {
+                            "highResUrl": { "relativeUrl": format!("/img/hi/{n}.jpg") },
+                            "lowResUrl": { "relativeUrl": format!("/img/lo/{n}.jpg") }
+                        }
+                    }
+                },
+                "blocks": [{
+                    "blockId": { "roomId": format!("room-{n}") },
+                    "finalPrice": { "__typename": "Price", "amount": price, "currency": "SGD" }
+                }],
+                "priceDisplayInfoIrene": {
+                    "__typename": "PriceDisplayInfoIrene",
+                    "useRoundedAmount": true,
+                    "chargesInfo": { "__typename": "ChargesInfo", "translation": "Includes taxes and charges" },
+                    "averagePricePerNight": {
+                        "__typename": "Price",
+                        "amount": "",
+                        "amountRounded": "",
+                        "amountUnformatted": 0,
+                        "currency": "SGD"
+                    },
+                    "displayPrice": {
+                        "__typename": "PriceDisplayAggregatedIrene",
+                        "amountPerStay": {
+                            "__typename": "Price",
+                            "amount": format!("S${price:.0}"),
+                            "amountRounded": format!("S${price:.0}"),
+                            "amountUnformatted": price,
+                            "currency": "SGD"
+                        }
+                    }
+                }
+            })
+        };
+        let cache_key = r#"search({"input":{"location":{"searchString":"Paris"},"nbAdults":2}})"#;
+        let results = vec![
+            hotel(1, "Hotel Istria by Magna Arbor", 245.5),
+            hotel(2, "Royal Saint Michel", 312.0),
+            hotel(3, "Hotel Muguet", 189.0),
+            hotel(4, "Hotel Le Walt", 410.0),
+            hotel(5, "Hotel Verneuil", 275.0),
+        ];
+        let answer = json!({
+            "title": "Paris Stays",
+            "state": {
+                "ROOT_QUERY": {
+                    "searchQueries": {
+                        (cache_key): {
+                            "__typename": "SearchResults",
+                            "results": results
+                        }
+                    }
+                }
+            },
+            "text": "Paris hotels ".repeat(300)
+        });
+        let goal = "search hotels in Paris for 2 adults with names, prices and links";
+        let all = paths(&answer);
+        let avg = all.iter().find(|f| f.path.ends_with(".averagePricePerNight.amountUnformatted")).expect("averagePricePerNight path");
+        let stay = all.iter().find(|f| f.path.ends_with(".displayPrice.amountPerStay.amountUnformatted")).expect("amountPerStay path");
+        assert!(!avg.varies, "all-zero averagePricePerNight must not vary");
+        assert!(stay.varies, "real varying amountPerStay under search() must have varies=true");
+
+        let chosen = defaults_on(&all, goal, &["Paris".into()], "https://stays.example/searchresults.html?ss=Paris");
+        assert!(!chosen.iter().any(|p| p.ends_with(".averagePricePerNight.amountUnformatted")), "all-zero price must not win defaults: {chosen:?}");
+        assert!(
+            chosen.iter().any(|p| p.contains(".displayPrice.amountPerStay.") || p.ends_with(".blocks[].finalPrice.amount")),
+            "real varying price must be kept: {chosen:?}"
+        );
+        assert!(chosen.iter().any(|p| p.ends_with(".displayName.text")), "hotel displayName.text must be kept: {chosen:?}");
+        let (kept, _) = shown_for(&answer, &chosen, &[], goal);
+        let kept_text = kept.to_string();
+        assert!(kept_text.contains("245") && kept_text.contains("312") && kept_text.contains("Hotel Istria"), "projected answer must carry real prices and names: {kept_text}");
+
+        // General class: when no direct record price varies (only an all-zero direct price exists),
+        // a varying price inside a single-element sub-list (`blocks[].finalPrice.amount`) must still beat the all-zero field.
+        let mut sub_only = answer.clone();
+        for item in sub_only["state"]["ROOT_QUERY"]["searchQueries"][cache_key]["results"].as_array_mut().unwrap() {
+            item["priceDisplayInfoIrene"].as_object_mut().unwrap().remove("displayPrice");
+        }
+        let sub_all = paths(&sub_only);
+        let sub_chosen = defaults_on(&sub_all, goal, &["Paris".into()], "https://stays.example/searchresults.html?ss=Paris");
+        assert!(!sub_chosen.iter().any(|p| p.ends_with(".averagePricePerNight.amountUnformatted")), "all-zero direct price must not beat varying blocks[].finalPrice.amount: {sub_chosen:?}");
+        assert!(sub_chosen.iter().any(|p| p.ends_with(".blocks[].finalPrice.amount")), "varying sub-list price must be kept: {sub_chosen:?}");
+
+        // `any_short_at` must also traverse parameterised `()` keys so a record name long in row 0 and short in row 1 keeps `short = true`.
+        let mut long_first = answer.clone();
+        long_first["state"]["ROOT_QUERY"]["searchQueries"][cache_key]["results"][0]["displayName"]["text"] = json!("Very Long Hotel Name ".repeat(12));
+        let long_all = paths(&long_first);
+        let name_field = long_all.iter().find(|f| f.path.ends_with(".displayName.text")).expect("displayName.text");
+        assert!(name_field.short, "short name in subsequent records under search() must set short=true");
+
+        // Uniform non-zero vs zero placeholder (single item or identical prices, numeric or formatted money), and all-zero fallback.
+        let one_item = json!({
+            "items": [{ "name": "Room A", "averagePrice": 0, "priceText": "$0.00", "price": { "total": 180 } }]
+        });
+        let one_chosen = defaults_on(&paths(&one_item), "search rooms with names and prices", &[], "https://stays.example/");
+        assert!(one_chosen.iter().any(|p| p == "items[].price.total"), "non-zero price must beat zero placeholder: {one_chosen:?}");
+        assert!(!one_chosen.iter().any(|p| p == "items[].priceText"), "formatted zero money must not beat real price: {one_chosen:?}");
+        let free_items = json!({
+            "items": [{ "name": "Free A", "price": 0 }, { "name": "Free B", "price": 0 }]
+        });
+        let free_chosen = defaults_on(&paths(&free_items), "search free apps with names and prices", &[], "https://apps.example/");
+        assert!(free_chosen.iter().any(|p| p == "items[].price"), "all-zero fallback still keeps price when no non-zero exists: {free_chosen:?}");
     }
 }

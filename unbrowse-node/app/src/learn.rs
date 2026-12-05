@@ -4477,9 +4477,22 @@ fn page_asks_for_person(e: &Exchange) -> bool {
     })
 }
 
+fn goal_asks_to_sign_in(goal: &str) -> bool {
+    let words: Vec<String> = goal
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    words.iter().any(|w| matches!(w.as_str(), "login" | "signin" | "authenticate"))
+        || words.windows(2).any(|pair| matches!((pair[0].as_str(), pair[1].as_str()), ("log" | "sign", "in")))
+}
+
 fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &str, trace: &Trace) -> Option<String> {
     if page_asks_for_person(e) {
         return Some("the page asks for a person: it is the site's check, not the page that was asked for".into());
+    }
+    if e.is_main_document() && !goal_asks_to_sign_in(goal) && unbrowse_learn::answer::is_sign_in_wall(e) {
+        return Some("the page is a sign-in wall, not the answer asked for".into());
     }
     // A page that links nowhere and says nothing of what was asked is a check or a wall: read back, it fails the call
     // (`page::a_check_not_the_page`), so it is never kept as the route that answers. A page as served that says none of
@@ -11916,6 +11929,68 @@ mod tests {
         assert!(why.is_some_and(|w| w.contains("asks for a password") && w.contains("Sign in first")));
         let page = walked("GET", "https://club.example/about", "<html><body><p>About the club</p></body></html>", true);
         assert_eq!(page_detoured(&Trace { exchanges: vec![page], inputs: Vec::new() }, url), None);
+    }
+
+    /// 5 Dec 2026 benchmark rerun (UNB-382): a public jobs search redirected to `/` ("Log In or Sign Up" OAuth
+    /// wall with no password input, plus geolocated footer links mentioning the location) was kept as a route and
+    /// answered `ok: true`. A sign-in wall must never be kept as a route for a non-sign-in goal.
+    #[test]
+    fn a_search_redirected_to_an_oauth_sign_in_wall_is_never_kept_as_a_route() {
+        let _home = store::scratch_home("oauth-sign-in-wall");
+        let url = "https://jobs.example/jobs/search/?keywords=data%20scientist&location=Singapore";
+        let goal = "search public data scientist job postings in Singapore with titles and companies";
+        let wall_html = format!(
+            "<!doctype html><html><head><title>JobsNet: Log In or Sign Up</title></head><body>\
+             <nav><a href=\"https://jobs.example/login?fromSignIn=true\">Sign in</a></nav>\
+             <main><h1>Welcome to your professional community</h1>\
+             <form class=\"google-auth\" action=\"https://jobs.example/uas/login-submit\" method=\"post\">\
+             <input type=\"hidden\" name=\"loginCsrfParam\" value=\"tok\"></form>\
+             <a href=\"https://jobs.example/login\">Sign in with email</a>\
+             <section><h2>Suggested searches</h2>\
+             <a href=\"https://jobs.example/jobs/engineering-jobs-singapore\">Engineering jobs in Singapore</a>\
+             <a href=\"https://jobs.example/jobs/finance-jobs-singapore\">Finance jobs in Singapore</a>\
+             <a href=\"https://jobs.example/jobs/marketing-jobs-singapore\">Marketing jobs in Singapore</a>\
+             <a href=\"https://jobs.example/jobs/sales-jobs-singapore\">Sales jobs in Singapore</a>\
+             <a href=\"https://jobs.example/jobs/support-jobs-singapore\">Support jobs in Singapore</a>\
+             <p>{}</p></section></main></body></html>",
+            "Connect with colleagues and discover opportunities. ".repeat(30)
+        );
+        let wall = walked("GET", "https://jobs.example/", &wall_html, true);
+        let trace = Trace { exchanges: vec![wall.clone()], inputs: Vec::new() };
+        let unreached = page_unreached(&trace, url);
+        assert!(
+            matches!(unreached, Some(Unlearned::SignIn(_, "answer.sent_to_sign_in"))),
+            "redirect to OAuth sign-in wall at / must be rejected as SignIn, got: {unreached:?}"
+        );
+        let walks = Walks::default();
+        let id = walk_id(url);
+        keep_walk(&mut walks.0.locked(), id.clone(), Walk {
+            url: url.into(),
+            trace: Arc::new(trace),
+            probes: Vec::new(),
+            recording: None,
+            at: std::time::Instant::now(),
+            addresses: Some(vec![url.into(), "https://jobs.example/".into()]),
+        });
+        let res = pick_and_keep(&walks, url, goal, "You", &id, &|_| {}, None, true);
+        assert!(
+            matches!(res, Err(Unlearned::SignIn(..))),
+            "OAuth sign-in wall must never be kept as a route, got: {:?}",
+            res.map(|(r, _)| r.path)
+        );
+
+        // Same-URL sign-in wall (no redirect) for a non-sign-in goal must also be rejected by `fails_goal`,
+        // while a sign-in goal asking for that page is allowed.
+        let same_url = "https://jobs.example/";
+        let same_trace = Trace { exchanges: vec![wall.clone()], inputs: Vec::new() };
+        assert!(
+            fails_goal(&wall, goal, same_url, &[], same_url, &same_trace).is_some(),
+            "same-URL sign-in wall must fail a non-sign-in goal"
+        );
+        assert!(
+            fails_goal(&wall, "sign in to JobsNet", same_url, &[], same_url, &same_trace).is_none(),
+            "a sign-in goal on the sign-in page itself must not be rejected as a sign-in wall"
+        );
     }
 
     /// A signed-out SPA that serves an HTML shell and client-side redirects (`history.pushState`) to `/login` or
