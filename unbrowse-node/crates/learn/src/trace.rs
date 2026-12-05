@@ -246,9 +246,6 @@ impl Exchange {
         if let Some(padded) = self.padded_json() {
             return serde_json::from_str(padded).ok();
         }
-        if let Some(feed) = self.script_data_json() {
-            return Some(feed);
-        }
         guarded_json(body)
             .or_else(|| event_stream_json(body))
             .or_else(|| encoded_json(body))
@@ -290,9 +287,6 @@ impl Exchange {
             if let Ok(v) = serde_json::from_str(padded) {
                 return vec![v];
             }
-        }
-        if let Some(feed) = self.script_data_json() {
-            return vec![feed];
         }
         if let Some(v) = event_stream_json(body) {
             return vec![v];
@@ -342,102 +336,6 @@ impl Exchange {
         // What's inside must be JSON whole: a script that calls the same name and goes on is code.
         (inner.trim_start().starts_with(['{', '[']) && serde_json::from_str::<serde::de::IgnoredAny>(inner).is_ok()).then_some(inner)
     }
-
-    /// Strict-JSON data payloads delivered inside a query-parameterised script feed — e.g.
-    /// `loader.load('d', [{...}, {...}])` — when the callback name is fixed in the site's script rather than passed
-    /// in the query string (`padded_json`). Kept only when the extracted JSON payloads carry at least one list of
-    /// record objects and account for at least a quarter of the response bytes, so ordinary static JS bundles stay
-    /// assets (5 Dec 2026 benchmark rerun, T06, UNB-384).
-    pub(crate) fn script_data_json(&self) -> Option<serde_json::Value> {
-        self.url.query()?;
-        let body = self.response_body.as_deref()?;
-        let trimmed = body.trim_start();
-        if trimmed.len() < 64 || trimmed.starts_with(['{', '[', '<']) {
-            return None;
-        }
-        let is_script = self.resource_type.as_deref() == Some("Script")
-            || self.response_mime.to_ascii_lowercase().contains("javascript")
-            || self.response_mime.to_ascii_lowercase().contains("ecmascript");
-        if !is_script {
-            return None;
-        }
-        let mut out = serde_json::Map::new();
-        let mut json_bytes = 0usize;
-        let mut has_records = false;
-        let mut pos = 0usize;
-        let bytes = body.as_bytes();
-        while pos < bytes.len() {
-            let Some(rel) = body[pos..].find('(') else { break };
-            let open = pos + rel;
-            // Must look like a function call (`ident(`), not an expression grouping after a keyword/operator.
-            let before = body[..open].trim_end();
-            let caller_ok = before.as_bytes().last().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$');
-            if !caller_ok {
-                pos = open + 1;
-                continue;
-            }
-            let after_open = body[open + 1..].trim_start();
-            let after_open_offset = body.len() - after_open.len();
-            // Optional leading string tag argument: `load('d', [...])` or `load("news", {...})`.
-            let (tag, arg_offset) = if let Some(q) = after_open.as_bytes().first().copied().filter(|&b| b == b'\'' || b == b'"') {
-                if let Some(end_q) = after_open[1..].find(q as char).filter(|&n| n > 0 && n <= 64) {
-                    let candidate_tag = &after_open[1..1 + end_q];
-                    let rest = after_open[2 + end_q..].trim_start();
-                    if let Some(after_comma) = rest.strip_prefix(',') {
-                        let next = after_comma.trim_start();
-                        let next_off = body.len() - next.len();
-                        (Some(candidate_tag.to_string()), next_off)
-                    } else {
-                        (None, after_open_offset)
-                    }
-                } else {
-                    (None, after_open_offset)
-                }
-            } else {
-                (None, after_open_offset)
-            };
-            let slice = &body[arg_offset..];
-            if slice.starts_with(['[', '{']) {
-                let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
-                if let Some(Ok(v)) = stream.next() {
-                    let consumed = stream.byte_offset();
-                    if consumed >= 64 && contains_record_list(&v, 0) {
-                        json_bytes += consumed;
-                        has_records = true;
-                        let key = tag.unwrap_or_else(|| format!("items_{}", out.len()));
-                        let replace = out.get(&key).is_none_or(|prev| prev.to_string().len() < consumed);
-                        if replace {
-                            out.insert(key, v);
-                        }
-                    }
-                    pos = arg_offset + consumed.max(1);
-                    continue;
-                }
-            }
-            pos = open + 1;
-        }
-        if !has_records || json_bytes * 4 < body.len() {
-            return None;
-        }
-        Some(serde_json::Value::Object(out))
-    }
-}
-
-fn contains_record_list(v: &serde_json::Value, depth: usize) -> bool {
-    if depth > 6 {
-        return false;
-    }
-    match v {
-        serde_json::Value::Array(items) => {
-            items.iter().filter(|x| x.as_object().is_some_and(|o| o.len() >= 2)).count() >= 2
-                || items.iter().take(4).any(|x| contains_record_list(x, depth + 1))
-        }
-        serde_json::Value::Object(map) => map.values().any(|x| contains_record_list(x, depth + 1)),
-        _ => false,
-    }
-}
-
-impl Exchange {
 
     /// Whether the body answers with nothing but what the request sent: every value in it was in the request's own
     /// body (an event the page reports, played back to it). The server made none of them, so none of them is a
@@ -527,7 +425,7 @@ impl Exchange {
     /// Asset bodies carry incidental text, so they are not value origins; a `Document`
     /// (the page itself) and API responses (`XHR`/`Fetch`) are not assets.
     pub fn is_asset(&self) -> bool {
-        if self.padded_json().is_some() || self.script_data_json().is_some() {
+        if self.padded_json().is_some() {
             return false;
         }
         if let Some(rt) = &self.resource_type {
@@ -553,7 +451,7 @@ impl Exchange {
 
     /// Whether this exchange is code or style the page loaded: a script or a stylesheet.
     pub fn is_static_code(&self) -> bool {
-        if self.padded_json().is_some() || self.script_data_json().is_some() {
+        if self.padded_json().is_some() {
             return false;
         }
         if let Some(rt) = &self.resource_type {
@@ -2168,52 +2066,5 @@ mod tests {
         assert!(kept.contains(state), "the page's state, past the cut");
         assert!(!kept.contains("painted"), "markup past the cut stays in the walk");
         assert!(kept.len() < 512 * 1024 + 192 * 1024, "{}", kept.len());
-    }
-
-    /// 5 Dec 2026 benchmark rerun (T06, UNB-384): a query-parameterised Script response that hands a strict JSON list
-    /// of records to a loader call (`App.pageLayout.load('d', [{...}])`) is a data feed, not a static JS bundle; an
-    /// ordinary static script bundle without a query or with mostly code remains an asset.
-    #[test]
-    fn a_query_script_feed_carrying_json_records_is_read_as_data_not_an_asset() {
-        let feed_body = r#"window.execDeep = function() {App.deep.adUnitIndex = '10';if (App.pageLayout) App.pageLayout.load('d',[{"a":"Plan your hawker food journey in Singapore.","t":"Best Hawker Centres in Singapore","u":"https://example.org/hawker-centres/"},{"a":"Maxwell Food Centre guide.","t":"Maxwell Food Centre Singapore","u":"https://example.org/maxwell/"},{"a":"Tiong Bahru Market stalls.","t":"Tiong Bahru Market Guide","u":"https://example.org/tiong-bahru/"}]);App.deep.emit("load:completed");};"#;
-        let feed = Exchange {
-            method: "GET".into(),
-            url: "https://links.search.example/d.js?q=singapore+hawker+centre&vqd=4-123456".parse().unwrap(),
-            request_headers: vec![],
-            request_body: None,
-            status: 200,
-            response_headers: vec![("content-type".into(), "application/x-javascript; charset=utf-8".into())],
-            response_body: Some(feed_body.into()),
-            response_mime: "application/x-javascript".into(),
-            resource_type: Some("Script".into()),
-            main_frame: Some(false),
-        };
-        assert!(!feed.is_asset(), "a query script feed carrying JSON records is data, not a static asset");
-        assert!(!feed.is_static_code(), "a query script feed carrying JSON records is not static code");
-        let parsed = feed.own_json().expect("script feed JSON should be extracted by own_json");
-        let rows = parsed["d"].as_array().expect("tagged loader array 'd' should be preserved");
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0]["t"], "Best Hawker Centres in Singapore");
-        assert_eq!(rows[0]["u"], "https://example.org/hawker-centres/");
-
-        // Negative check: a static webpack bundle with mostly JS code and a tiny incidental array stays an asset.
-        let bundle_body = format!(
-            "function init(){{var x=1;{}foo.register('cfg',[{{\"k\":\"a\",\"v\":1}},{{\"k\":\"b\",\"v\":2}},{{\"k\":\"c\",\"v\":3}}]);}}",
-            "var a=Math.random();".repeat(200)
-        );
-        let bundle = Exchange {
-            method: "GET".into(),
-            url: "https://search.example/dist/app.1234abcd.js?v=1".parse().unwrap(),
-            request_headers: vec![],
-            request_body: None,
-            status: 200,
-            response_headers: vec![("content-type".into(), "application/javascript".into())],
-            response_body: Some(bundle_body),
-            response_mime: "application/javascript".into(),
-            resource_type: Some("Script".into()),
-            main_frame: Some(false),
-        };
-        assert!(bundle.is_asset(), "a static JS bundle that is mostly code must stay an asset");
-        assert!(bundle.own_json().is_none(), "a static JS bundle must not parse as own_json");
     }
 }

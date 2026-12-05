@@ -929,7 +929,6 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             shown = Some(s);
             let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
             truncated = cut.map(|cut| Truncated::of(&route.id, cut, more.clone()));
-            let told = told.or_else(|| cut_error(&route.what, truncated.as_ref(), &v));
             (told.is_none(), Some(v), told.clone(), told)
         }
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
@@ -1807,13 +1806,7 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
     let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
     let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
     let truncated = cut.map(|cut| Truncated::of(&route.id, cut, None));
-    let error = cut_error(&route.what, truncated.as_ref(), &v);
-    serde_json::json!({ "ok": error.is_none(), "ms": ms, "data": v, "error": error, "paid_usdc": null, "paid_unb": null, "possible_commit": false, "retry": null, "truncated": truncated, "fields": shown, "browser": browser })
-}
-
-fn cut_error(goal: &str, truncated: Option<&Truncated>, data: &serde_json::Value) -> Option<String> {
-    let cuts: Vec<_> = truncated?.cuts.iter().map(|c| (c.at.as_str(), c.unit, c.kept, c.total)).collect();
-    unbrowse_learn::answer::list_cut_too_far(goal, &cuts, data)
+    serde_json::json!({ "ok": true, "ms": ms, "data": v, "error": null, "paid_usdc": null, "paid_unb": null, "possible_commit": false, "retry": null, "truncated": truncated, "fields": shown, "browser": browser })
 }
 
 fn read_reply_markup(route: &store::Route, data: serde_json::Value, asked_for: &[String], wanted: &[unbrowse_learn::goal::Field]) -> (serde_json::Value, Vec<String>) {
@@ -3665,41 +3658,5 @@ mod tests {
             11108,
             "replayed reply must keep stargazerCount instead of README links: {data}"
         );
-    }
-
-    /// 5 Dec 2026 benchmark rerun (T15, UNB-385): when a list reply is cut down to a single item (or cuts raw markup
-    /// text), `as_a_reply` must never report `ok: true`.
-    #[test]
-    fn a_list_reply_cut_down_to_one_item_is_never_ok() {
-        let mut route: store::Route = serde_json::from_value(serde_json::json!({
-            "id": "list-cut-one", "site": "forum.example", "what": "top posts this week with titles and scores",
-            "method": "GET", "path": "/feed", "root": "https://forum.example/r/city/top/",
-            "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
-            "graph": { "provisional": false, "steps": [] }
-        })).unwrap();
-        route.fields = vec!["items[].title".into(), "items[].body".into()];
-        route.judged.fields = true;
-        let big = "x".repeat(REPLY_BUDGET);
-        let data = serde_json::json!({
-            "items": [
-                { "title": "Post 1", "body": big },
-                { "title": "Post 2", "body": big },
-                { "title": "Post 3", "body": big }
-            ]
-        });
-        let reply = as_a_reply(&route, &HashMap::new(), &[], data.into(), 12, false);
-        assert!(!reply["truncated"].is_null(), "expected the oversized list to be truncated: {reply}");
-        assert_eq!(reply["ok"].as_bool(), Some(false), "a list cut down to <=1 item must not be ok:true: {reply}");
-        assert!(reply["error"].as_str().is_some(), "should explain why the cut failed: {reply}");
-
-        let mut markup_route = route.clone();
-        markup_route.fields.clear();
-        markup_route.judged.fields = false;
-        let raw_markup = serde_json::json!({
-            "text": format!("<widget-loader>{}</widget-loader>", "<div>post</div>".repeat(3000))
-        });
-        let reply = as_a_reply(&markup_route, &HashMap::new(), &[], raw_markup.into(), 12, false);
-        assert!(!reply["truncated"].is_null(), "expected oversized raw markup to be truncated: {reply}");
-        assert_eq!(reply["ok"].as_bool(), Some(false), "cut raw markup for a list goal must not be ok:true: {reply}");
     }
 }

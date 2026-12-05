@@ -417,18 +417,11 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
         // no window never reaches here.
         if let Err(unbrowse_learn::MintError::Browser(said)) = &jar {
             if !crate::browsers::headless_only() {
-                if let Some((state, endpoint)) = handoff_info(said) {
-                    eprintln!("   [mint] the door is open in a window ({state}): waiting for clearance before resuming");
-                    match wait_for_handoff(state, &endpoint, HANDOFF_WAIT) {
-                        HandoffOutcome::Reconnect => {
-                            mint.cdp_endpoint = Some(endpoint);
-                            jar = mint.mint(&parsed);
-                        }
-                        HandoffOutcome::Closed => {
-                            jar = mint.mint(&parsed);
-                        }
-                        HandoffOutcome::Stopped => {}
-                    }
+                if let Some(endpoint) = handoff_endpoint(said) {
+                    eprintln!("   [mint] the door is open in a window: pass it; the walk resumes in that browser");
+                    std::thread::sleep(HANDOFF_WAIT);
+                    mint.cdp_endpoint = Some(endpoint);
+                    jar = mint.mint(&parsed);
                 }
             }
         }
@@ -1424,102 +1417,13 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
 /// resumes in that same browser once they have passed it. A test bank with no person waits it out and records the
 /// site's answer, as it should.
 const HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
-/// Brief settle before retrying in the same headed browser when no interactive challenge can be solved by a person
-/// (a bare refusal, or a window running on an invisible display).
-const HANDOFF_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
-/// How often a waiting handoff checks for caller cancellation or browser closure.
-const HANDOFF_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HandoffProbe {
-    Waiting,
-    #[cfg_attr(not(test), allow(dead_code))]
-    Ready,
-    Closed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HandoffOutcome {
-    Reconnect,
-    Closed,
-    Stopped,
-}
-
-fn has_display() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        std::env::var("DISPLAY").ok().is_some_and(|v| !v.is_empty())
-            || std::env::var("WAYLAND_DISPLAY").ok().is_some_and(|v| !v.is_empty())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        true
-    }
-}
-
-fn probe_handoff(endpoint: &str) -> HandoffProbe {
-    let Ok(url) = url::Url::parse(endpoint) else { return HandoffProbe::Closed };
-    let Some(port) = url.port() else { return HandoffProbe::Closed };
-    let addr: std::net::SocketAddr = match url.host() {
-        Some(url::Host::Ipv4(ip)) => (ip, port).into(),
-        Some(url::Host::Ipv6(ip)) => (ip, port).into(),
-        _ => (std::net::Ipv4Addr::LOCALHOST, port).into(),
-    };
-    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)).is_ok() {
-        HandoffProbe::Waiting
-    } else {
-        HandoffProbe::Closed
-    }
-}
-
-fn wait_for_handoff(state: &str, endpoint: &str, max_wait: std::time::Duration) -> HandoffOutcome {
-    wait_for_handoff_with(
-        state,
-        has_display(),
-        max_wait,
-        HANDOFF_SETTLE,
-        HANDOFF_POLL,
-        unbrowse_learn::mint::asked_to_stop,
-        || probe_handoff(endpoint),
-    )
-}
-
-fn wait_for_handoff_with(
-    state: &str,
-    visible_display: bool,
-    max_wait: std::time::Duration,
-    settle: std::time::Duration,
-    poll_every: std::time::Duration,
-    mut stopped: impl FnMut() -> bool,
-    mut probe: impl FnMut() -> HandoffProbe,
-) -> HandoffOutcome {
-    // A bare refusal has no interactive check for a person to pass, and an invisible display cannot be seen by one:
-    // allow only a short settle before retrying in the same browser rather than sleeping 90s (5 Dec 2026 benchmark
-    // rerun, T12, UNB-387).
-    let interactive = state == "challenge" && visible_display;
-    let budget = if interactive { max_wait } else { settle.min(max_wait) };
-    let start = std::time::Instant::now();
-    loop {
-        if stopped() {
-            return HandoffOutcome::Stopped;
-        }
-        if interactive {
-            match probe() {
-                HandoffProbe::Ready => return HandoffOutcome::Reconnect,
-                HandoffProbe::Closed => return HandoffOutcome::Closed,
-                HandoffProbe::Waiting => {}
-            }
-        }
-        let elapsed = start.elapsed();
-        if elapsed >= budget {
-            return HandoffOutcome::Reconnect;
-        }
-        std::thread::sleep(poll_every.min(budget.saturating_sub(elapsed)));
-    }
-}
-
-/// The state and DevTools address a headed walk left open for its owner, read strictly as the engine writes it.
-fn handoff_info(said: &str) -> Option<(&str, String)> {
+/// The DevTools address a headed walk left open for its owner, from the engine's refusal, read as the engine writes
+/// it and nothing looser: `mint unresolved (<state>); browser left open for verification; reconnect at <address>`,
+/// the state one of its own words and the address the whole rest. Only a DevTools socket of a browser on this machine
+/// (a loopback `ws://` address with a port, at `/devtools/browser/…`) is the browser the walk launched: any other
+/// address, or any other shape of the words, is not reconnected to, and the walk ends as the site answered.
+fn handoff_endpoint(said: &str) -> Option<String> {
     let rest = said.strip_prefix("mint unresolved (")?;
     let (state, rest) = rest.split_once(')')?;
     if state.is_empty() || !state.bytes().all(|b| b.is_ascii_lowercase()) {
@@ -1533,17 +1437,7 @@ fn handoff_info(said: &str) -> Option<(&str, String)> {
         url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
     };
     let devtools = url.path().strip_prefix("/devtools/browser/").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-    (url.scheme() == "ws" && loopback && url.port().is_some() && devtools && url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none()).then(|| (state, url.to_string()))
-}
-
-/// The DevTools address a headed walk left open for its owner, from the engine's refusal, read as the engine writes
-/// it and nothing looser: `mint unresolved (<state>); browser left open for verification; reconnect at <address>`,
-/// the state one of its own words and the address the whole rest. Only a DevTools socket of a browser on this machine
-/// (a loopback `ws://` address with a port, at `/devtools/browser/…`) is the browser the walk launched: any other
-/// address, or any other shape of the words, is not reconnected to, and the walk ends as the site answered.
-#[cfg_attr(not(test), allow(dead_code))]
-fn handoff_endpoint(said: &str) -> Option<String> {
-    handoff_info(said).map(|(_, endpoint)| endpoint)
+    (url.scheme() == "ws" && loopback && url.port().is_some() && devtools && url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none()).then(|| url.to_string())
 }
 
 /// Every cookie a later step derived from an earlier response, but that the walk's own later call already sent, is the
@@ -3400,11 +3294,6 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
                         ));
                         goal::holding_with_rendered_links(rows, anchors, &fields, &values, &route.what)
                             .map(|result| result.holding.covered.len())
-                            .or_else(|| {
-                                (holding.answers_without_client_links(&route.what, &fields)
-                                    && holding.has_record_fields(&route.what, &fields))
-                                .then_some(holding.covered.len())
-                            })
                     })
                 });
             route.heard.document_records = route.heard.records_at.is_some();
@@ -4041,53 +3930,6 @@ fn names_the_goal(e: &Exchange, goal: &str) -> bool {
     subject.iter().any(|w| said.iter().any(|p| p.starts_with(w.as_str())))
 }
 
-/// The site's sections the goal names, and the site's other sections (`page::sections`, read off the walked page's own
-/// document): both empty when the goal names none of them. Words that ask rather than name (`search`, `list`) are no
-/// section here, so a site's `/search` never marks its own search call as being about something else.
-fn goal_sections(trace: &Trace, site: &str, goal: &str) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
-    use unbrowse_learn::page;
-    let document = trace.exchanges.iter().find(|e| {
-        e.is_main_document() && e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site)) && e.response_body.as_deref().is_some_and(page::is_html)
-    });
-    let Some(document) = document else { return Default::default() };
-    let sections = page::sections(document.response_body.as_deref().unwrap_or_default(), &document.url);
-    let asked: std::collections::BTreeSet<String> = subject_words(goal).iter().map(|w| page::singular(w)).filter(|w| sections.contains(w)).collect();
-    if asked.is_empty() {
-        return Default::default();
-    }
-    // The page's own address names the page asked for (`/searchresults.html`): a call that names it is about the page.
-    let own: std::collections::BTreeSet<String> = path_words(document.url.path()).iter().map(|w| page::singular(&w.to_lowercase())).collect();
-    let named = sections.iter().cloned().collect::<Vec<_>>().join(" ");
-    let others = subject_words(&named).iter().map(|w| page::singular(w)).filter(|w| sections.contains(w) && !asked.contains(w) && !own.contains(w)).collect();
-    (asked, others)
-}
-
-/// Whether a call is about another of the site's sections than the goal's: its own words (its path, its query's
-/// values, the names its request sends: `IN_FEED_ATTRACTION_BANNER`) name one of `others` and none of `asked`. The
-/// page's own document is the page asked for, never about something else.
-fn about_another_section(e: &Exchange, asked: &std::collections::BTreeSet<String>, others: &std::collections::BTreeSet<String>) -> bool {
-    if asked.is_empty() || others.is_empty() || e.is_main_document() {
-        return false;
-    }
-    fn names(v: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
-        match v {
-            serde_json::Value::String(s) if s.chars().count() <= 80 && !s.contains(char::is_whitespace) => out.extend(path_words(s)),
-            serde_json::Value::Array(a) if depth < 6 => a.iter().take(16).for_each(|x| names(x, depth + 1, out)),
-            serde_json::Value::Object(o) if depth < 6 => o.values().for_each(|x| names(x, depth + 1, out)),
-            _ => {}
-        }
-    }
-    let mut words = path_words(e.url.path());
-    for (_, value) in e.url.query_pairs() {
-        words.extend(path_words(&value));
-    }
-    if let Some(sent) = e.request_body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok()) {
-        names(&sent, 0, &mut words);
-    }
-    let words: std::collections::BTreeSet<String> = words.iter().map(|w| unbrowse_learn::page::singular(&w.to_lowercase())).collect();
-    words.iter().any(|w| others.contains(w)) && !words.iter().any(|w| asked.contains(w))
-}
-
 /// The walked page's address, host and path, as a beacon would send it back: `www.sistic.com.sg/search-results`.
 fn page_address(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
@@ -4588,22 +4430,9 @@ fn page_asks_for_person(e: &Exchange) -> bool {
     })
 }
 
-fn goal_asks_to_sign_in(goal: &str) -> bool {
-    let words: Vec<String> = goal
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_ascii_lowercase())
-        .collect();
-    words.iter().any(|w| matches!(w.as_str(), "login" | "signin" | "authenticate"))
-        || words.windows(2).any(|pair| matches!((pair[0].as_str(), pair[1].as_str()), ("log" | "sign", "in")))
-}
-
 fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &str, trace: &Trace) -> Option<String> {
     if page_asks_for_person(e) {
         return Some("the page asks for a person: it is the site's check, not the page that was asked for".into());
-    }
-    if e.is_main_document() && !goal_asks_to_sign_in(goal) && unbrowse_learn::answer::is_sign_in_wall(e) {
-        return Some("the page is a sign-in wall, not the answer asked for".into());
     }
     // A page that links nowhere and says nothing of what was asked is a check or a wall: read back, it fails the call
     // (`page::a_check_not_the_page`), so it is never kept as the route that answers. A page as served that says none of
@@ -4665,7 +4494,7 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
     if list && !e.is_main_document() && elsewhere && h.covered.is_empty() && h.records <= 1 {
         return Some("it is another site's call, and its answer lists nothing and holds none of what was asked for: it was told about the page, and answers nothing".into());
     }
-    if !h.has_shapes_for(goal, &fields) {
+    if !h.has_shapes() {
         let shaped: Vec<&str> = fields.iter().filter(|f| f.shape != goal::Shape::Plain).map(|f| f.word.as_str()).collect();
         return Some(format!("its answer holds no {}", shaped.join(" or ")));
     }
@@ -4916,7 +4745,7 @@ fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String], goal: &str
     if unbrowse_learn::page::is_markup(content_type, body) && serde_json::from_str::<serde_json::Value>(body).is_err() {
         let values: Vec<&str> = asked.iter().map(String::as_str).collect();
         return match unbrowse_learn::page::answer_asked(body, &e.url, &values) {
-            (page, true) => goal::page_holding_for(&page, fields, asked, wants_one(goal)),
+            (page, true) => goal::page_holding(&page, fields, asked),
             (state, false) => {
                 let held = goal::holding_for_goal(&state, fields, asked, goal);
                 if (!held.has_shapes() || !held.has_record_fields(goal, fields)) && fields.iter().any(|f| f.shape == goal::Shape::Link) {
@@ -4962,7 +4791,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let (Some(c), false) = (view.candidates.iter().find(|c| c.index == i), noise) else { continue };
         let e = &trace.exchanges[i];
         let h = holding_of(e, &fields, query_values, goal);
-        let shapes = h.has_shapes_for(goal, &fields);
+        let shapes = h.has_shapes();
         let covered = !h.covered.is_empty();
         let answers = shapes && (covered || answers_goal(e, c, goal, query_values));
         let fails = fails_goal(e, goal, &view.url, query_values, &landed(trace), trace);
@@ -4984,11 +4813,6 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         {
             held.push((h, score, i, reasons));
         }
-    }
-    // Any candidate carrying every requested shape (including literal links) strictly beats one whose links are
-    // constructed client-side from record IDs (UNB-386).
-    if held.iter().any(|(h, ..)| h.has_shapes()) {
-        held.retain(|(h, ..)| h.has_shapes());
     }
     // A search's suggestions echo the term back in strings while the call that answers — or the page that renders it —
     // holds records. When the walk holds either, the words are a hint, never the answer: an autocomplete endpoint was
@@ -5034,22 +4858,6 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     if held.iter().any(|(_, _, i, _)| on_site(*i)) {
         held.retain(|(_, _, i, _)| on_site(*i) || names_value(*i));
     }
-    // A site that sells several things names each in its own links (`/flights`, `/hotels`, `/attractions`), and a page
-    // for one of them loads strips of the others beside its answer: a hotels price strip on a flights page, a "Things to
-    // do" banner on a hotels search. Where the goal names one of the site's sections, a call whose own address or request
-    // names another and never the goal's is about that other thing, and no answer (4 Dec 2026
-    // fresh-install benchmark, T21 kept hotel prices for flights, T22 theme-park tickets for hotels).
-    let (asked_sections, other_sections) = goal_sections(trace, &view.site, goal);
-    let elsewhere = |i: usize| about_another_section(&trace.exchanges[i], &asked_sections, &other_sections);
-    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-        for (_, _, i, _) in held.iter().filter(|(_, _, i, _)| elsewhere(*i)) {
-            let e = &trace.exchanges[*i];
-            eprintln!("   [held] {} {}{}: about another of the site's sections than the goal's ({})", e.method, e.url.host_str().unwrap_or_default(), e.url.path(), asked_sections.iter().cloned().collect::<Vec<_>>().join(", "));
-        }
-    }
-    // Even when nothing else is held: hotel prices kept for a flights ask answered `ok` with no flight in it, and an
-    // honest "needs clicks or typing" beats that.
-    held.retain(|(_, _, i, _)| !elsewhere(*i));
     let bytes_of = |i: usize| view.candidates.iter().find(|c| c.index == i).map(|c| c.bytes).unwrap_or(0);
     let shape_of = |i: usize| view.candidates.iter().find(|c| c.index == i).map(|c| c.shape.as_str()).unwrap_or("");
     // A page whose own markup says the value is the answer's home; a few-hundred-byte answer beside it says nothing of
@@ -8268,8 +8076,6 @@ mod trial;
 
 #[cfg(test)]
 mod corpus;
-#[cfg(test)]
-mod goal_subject_picks;
 
 mod sitegraph;
 mod links;
@@ -8307,42 +8113,6 @@ mod tests {
         ] {
             assert_eq!(handoff_endpoint(refused), None, "{refused}");
         }
-    }
-
-    /// 5 Dec 2026 benchmark rerun (T12, UNB-387): a walk waiting on an open verification window must poll the browser
-    /// for clearance (and stop promptly on ready, close, or stop) rather than blindly sleeping `HANDOFF_WAIT` (90 s).
-    #[test]
-    fn a_handoff_window_is_polled_for_clearance_instead_of_blind_sleeping() {
-        let src = include_str!("learn.rs").split("\nmod tests {").next().unwrap_or_default();
-        assert!(
-            !src.contains("thread::sleep(HANDOFF_WAIT)"),
-            "learn.rs must poll the open verification window instead of blindly sleeping HANDOFF_WAIT (90s)"
-        );
-        let max_wait = Duration::from_secs(10);
-        let settle = Duration::from_millis(15);
-        let poll = Duration::from_millis(5);
-        // A bare refusal settles briefly instead of waiting 90s even on a visible display.
-        let t0 = std::time::Instant::now();
-        let out = wait_for_handoff_with("refused", true, max_wait, settle, poll, || false, || HandoffProbe::Waiting);
-        assert_eq!(out, HandoffOutcome::Reconnect);
-        assert!(t0.elapsed() < Duration::from_secs(1), "refused handoff waited {:?}", t0.elapsed());
-        // An invisible display (Xvfb) cannot be clicked by a human: settle briefly instead of waiting 90s.
-        let t1 = std::time::Instant::now();
-        let out = wait_for_handoff_with("challenge", false, max_wait, settle, poll, || false, || HandoffProbe::Waiting);
-        assert_eq!(out, HandoffOutcome::Reconnect);
-        assert!(t1.elapsed() < Duration::from_secs(1), "displayless challenge waited {:?}", t1.elapsed());
-        // An interactive challenge on a visible display exits immediately on Ready, Closed, or Stopped.
-        let mut polls = 0usize;
-        let out = wait_for_handoff_with("challenge", true, max_wait, settle, poll, || false, || {
-            polls += 1;
-            if polls >= 2 { HandoffProbe::Ready } else { HandoffProbe::Waiting }
-        });
-        assert_eq!(out, HandoffOutcome::Reconnect);
-        assert_eq!(polls, 2);
-        let out = wait_for_handoff_with("challenge", true, max_wait, settle, poll, || false, || HandoffProbe::Closed);
-        assert_eq!(out, HandoffOutcome::Closed);
-        let out = wait_for_handoff_with("challenge", true, max_wait, settle, poll, || true, || HandoffProbe::Waiting);
-        assert_eq!(out, HandoffOutcome::Stopped);
     }
 
 
@@ -12081,68 +11851,6 @@ mod tests {
         assert!(why.is_some_and(|w| w.contains("asks for a password") && w.contains("Sign in first")));
         let page = walked("GET", "https://club.example/about", "<html><body><p>About the club</p></body></html>", true);
         assert_eq!(page_detoured(&Trace { exchanges: vec![page], inputs: Vec::new() }, url), None);
-    }
-
-    /// 5 Dec 2026 benchmark rerun (UNB-382): a public jobs search redirected to `/` ("Log In or Sign Up" OAuth
-    /// wall with no password input, plus geolocated footer links mentioning the location) was kept as a route and
-    /// answered `ok: true`. A sign-in wall must never be kept as a route for a non-sign-in goal.
-    #[test]
-    fn a_search_redirected_to_an_oauth_sign_in_wall_is_never_kept_as_a_route() {
-        let _home = store::scratch_home("oauth-sign-in-wall");
-        let url = "https://jobs.example/jobs/search/?keywords=data%20scientist&location=Singapore";
-        let goal = "search public data scientist job postings in Singapore with titles and companies";
-        let wall_html = format!(
-            "<!doctype html><html><head><title>JobsNet: Log In or Sign Up</title></head><body>\
-             <nav><a href=\"https://jobs.example/login?fromSignIn=true\">Sign in</a></nav>\
-             <main><h1>Welcome to your professional community</h1>\
-             <form class=\"google-auth\" action=\"https://jobs.example/uas/login-submit\" method=\"post\">\
-             <input type=\"hidden\" name=\"loginCsrfParam\" value=\"tok\"></form>\
-             <a href=\"https://jobs.example/login\">Sign in with email</a>\
-             <section><h2>Suggested searches</h2>\
-             <a href=\"https://jobs.example/jobs/engineering-jobs-singapore\">Engineering jobs in Singapore</a>\
-             <a href=\"https://jobs.example/jobs/finance-jobs-singapore\">Finance jobs in Singapore</a>\
-             <a href=\"https://jobs.example/jobs/marketing-jobs-singapore\">Marketing jobs in Singapore</a>\
-             <a href=\"https://jobs.example/jobs/sales-jobs-singapore\">Sales jobs in Singapore</a>\
-             <a href=\"https://jobs.example/jobs/support-jobs-singapore\">Support jobs in Singapore</a>\
-             <p>{}</p></section></main></body></html>",
-            "Connect with colleagues and discover opportunities. ".repeat(30)
-        );
-        let wall = walked("GET", "https://jobs.example/", &wall_html, true);
-        let trace = Trace { exchanges: vec![wall.clone()], inputs: Vec::new() };
-        let unreached = page_unreached(&trace, url);
-        assert!(
-            matches!(unreached, Some(Unlearned::SignIn(_, "answer.sent_to_sign_in"))),
-            "redirect to OAuth sign-in wall at / must be rejected as SignIn, got: {unreached:?}"
-        );
-        let walks = Walks::default();
-        let id = walk_id(url);
-        keep_walk(&mut walks.0.locked(), id.clone(), Walk {
-            url: url.into(),
-            trace: Arc::new(trace),
-            probes: Vec::new(),
-            recording: None,
-            at: std::time::Instant::now(),
-            addresses: Some(vec![url.into(), "https://jobs.example/".into()]),
-        });
-        let res = pick_and_keep(&walks, url, goal, "You", &id, &|_| {}, None, true);
-        assert!(
-            matches!(res, Err(Unlearned::SignIn(..))),
-            "OAuth sign-in wall must never be kept as a route, got: {:?}",
-            res.map(|(r, _)| r.path)
-        );
-
-        // Same-URL sign-in wall (no redirect) for a non-sign-in goal must also be rejected by `fails_goal`,
-        // while a sign-in goal asking for that page is allowed.
-        let same_url = "https://jobs.example/";
-        let same_trace = Trace { exchanges: vec![wall.clone()], inputs: Vec::new() };
-        assert!(
-            fails_goal(&wall, goal, same_url, &[], same_url, &same_trace).is_some(),
-            "same-URL sign-in wall must fail a non-sign-in goal"
-        );
-        assert!(
-            fails_goal(&wall, "sign in to JobsNet", same_url, &[], same_url, &same_trace).is_none(),
-            "a sign-in goal on the sign-in page itself must not be rejected as a sign-in wall"
-        );
     }
 
     /// A signed-out SPA that serves an HTML shell and client-side redirects (`history.pushState`) to `/login` or
