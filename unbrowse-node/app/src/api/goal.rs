@@ -258,7 +258,16 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let answered = match whole {
                 Some(answer) => {
                     crate::run::served_by_the_browser(&standing, true, began.elapsed().as_millis() as u64, None);
-                    Ok(crate::run::as_a_reply(&standing, &given, &body.fields, answer.clone(), began.elapsed().as_millis() as u64, true))
+                    let (reply, learned_fields) = crate::run::as_a_reply_with_learned(&standing, &given, &body.fields, answer.clone(), began.elapsed().as_millis() as u64, true);
+                    if let Some(f) = learned_fields {
+                        let _ = store::update_route(&standing.id, |now| {
+                            if !now.judged.fields && (now.fields.is_empty() || now.fields == standing.fields) {
+                                now.fields = f.clone();
+                                now.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+                            }
+                        });
+                    }
+                    Ok(reply)
                 }
                 None => do_call_fields(node, a, standing.id.clone(), given.clone(), body.fields.clone()).await,
             };
@@ -2095,22 +2104,36 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
 /// The reply a learn's first answer makes when the walk answered (`learn::walks_answer`, `whole` as the site sent it):
 /// shaped as a call's (`run::as_a_reply`), with `records` counted on the whole answer where the route's records were
 /// seen (`run::records_where_seen`), as a call's reply carries it, so `unanswered` reads it alike.
+#[cfg(test)]
 pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &crate::run::WholeAnswer, ms: u64) -> Value {
-    let mut r = crate::run::as_a_reply(route, inputs, fields, whole.clone(), ms, true);
+    walk_served_with_learned(route, inputs, fields, whole, ms).0
+}
+
+fn walk_served_with_learned(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &crate::run::WholeAnswer, ms: u64) -> (Value, Option<Vec<String>>) {
+    let (mut r, learned_fields) = crate::run::as_a_reply_with_learned(route, inputs, fields, whole.clone(), ms, true);
     if let Some(records) = crate::run::records_where_seen(route, &whole.data) {
         r["records"] = json!(records);
     }
-    r
+    (r, learned_fields)
 }
 
 /// A learn's first reply from the walk's own answer (`whole`, as the site sent it), when it answers the ask as a call's
-/// answer would (`unanswered`): the reply (`walk_served`), and the route's first answer written whole as a call's
+/// answer would (`unanswered`): the reply (`walk_served`), the default fields it chose persisted to the route so
+/// subsequent replays keep the same answer fields cold chose, and the route's first answer written whole as a call's
 /// sighting is (`sighted::called`, as `run.rs` writes one): the answer a later value's own call is held against (calls
 /// first, `confirm::by_its_call`). None, and nothing written, where it doesn't answer.
 pub(super) fn take_the_walks_answer(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &crate::run::WholeAnswer, ask: &Asked, ms: u64) -> Option<Value> {
-    let r = walk_served(route, inputs, fields, whole, ms);
+    let (r, learned_fields) = walk_served_with_learned(route, inputs, fields, whole, ms);
     if unanswered_from(&r, route, ask, Some(whole)).is_some() {
         return None;
+    }
+    if let Some(f) = learned_fields {
+        let _ = store::update_route(&route.id, |now| {
+            if !now.judged.fields && (now.fields.is_empty() || now.fields == route.fields) {
+                now.fields = f.clone();
+                now.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+            }
+        });
     }
     learn::sighted::called(route, &HashMap::new(), Some(&whole.data), true, 0, 0);
     Some(r)

@@ -5258,6 +5258,174 @@ fn a_document_walk_and_its_replay_keep_the_links_to_their_structured_records() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// 4 Dec 2026 fresh-install benchmark / 5 Dec 2026 post-C+F+G rerun (T11, UNB-392):
+/// cold learn returns stay names (`mapSearchResults[].title` / `nameLocalized`), and warm replay must keep the same
+/// answer fields cold chose instead of stripping listing names to `fields.more`.
+#[test]
+fn a_stay_search_replay_keeps_the_listing_names_cold_chose() {
+    let stay = |id: usize, title: &str, name: &str, price: &str, total: &str, with_details: bool| {
+        let mut sdp = json!({
+            "primaryLine": {
+                "price": total,
+                "accessibilityLabel": format!("{total} for 5 nights"),
+                "orderedComponents": [{ "originalPrice": "$520 SGD" }, { "discountedPrice": total }]
+            }
+        });
+        if with_details {
+            sdp["explanationData"] = json!({
+                "priceDetails": [{
+                    "items": [
+                        { "priceString": price, "description": format!("5 nights x {price}") },
+                        { "priceString": "-$30 SGD", "description": "Long stay discount" }
+                    ]
+                }]
+            });
+        }
+        json!({
+            "title": title,
+            "nameLocalized": { "localizedStringWithTranslationPreference": name },
+            "avgRatingA11yLabel": format!("4.8{id} out of 5 average rating"),
+            "demandStayListing": { "id": format!("listing-{id}"), "nameLocale": "en-SG" },
+            "contextualPictures": [{ "picture": format!("https://img.stays.example/{id}.jpg") }],
+            "structuredDisplayPrice": sdp,
+            "padding": "extra metadata to exceed WHOLE_UNDER projection threshold ".repeat(8)
+        })
+    };
+    let make_payload = |first_title: &str, with_map_details: bool| {
+        let stays = vec![
+            stay(1, first_title, "Hotel THE ONE Shin-imamiya", "$104 SGD", "$484 SGD", with_map_details),
+            stay(2, "Serviced apartment in Nishinari Ward", "WONZ HOTEL Double Room", "$82 SGD", "$390 SGD", with_map_details),
+            stay(3, "Studio in Chuo Ward", "Namba 1 Station Apartment", "$95 SGD", "$445 SGD", with_map_details),
+            stay(4, "Guest room in Kita Ward", "Umeda Sky Loft", "$110 SGD", "$520 SGD", with_map_details),
+        ];
+        json!({
+            "niobeClientData": [[
+                "StaysSearch:1",
+                {
+                    "data": {
+                        "presentation": {
+                            "staysSearch": {
+                                "results": {
+                                    "filters": {
+                                        "filterState": [
+                                            { "key": "query", "value": { "stringValue": "Osaka", "__typename": "StringFilterValue" } },
+                                            { "key": "placeId", "value": { "stringValue": "ChIJ4eIGNFXmAGAR5y9q5G7BW8U", "__typename": "StringFilterValue" } },
+                                            { "key": "searchMode", "value": { "stringValue": "regular_search", "__typename": "StringFilterValue" } },
+                                            { "key": "tab", "value": { "stringValue": "homes", "__typename": "StringFilterValue" } }
+                                        ]
+                                    },
+                                    "searchResults": stays,
+                                    "staysSearchAnnouncements": [
+                                        { "media": { "lottie": { "iconUrl": "https://assets.stays.example/a.json" } } },
+                                        { "media": { "lottie": { "iconUrl": "https://assets.stays.example/b.json" } } }
+                                    ],
+                                    "sectionConfiguration": {
+                                        "pageTitleSections": {
+                                            "sections": [
+                                                { "sectionData": { "educationMessage": { "animatedIcon": { "iconUrl": "https://assets.stays.example/c.json" } } } },
+                                                { "sectionData": { "educationMessage": { "animatedIcon": { "iconUrl": "https://assets.stays.example/d.json" } } } }
+                                            ]
+                                        },
+                                        "interleavedSections": {
+                                            "sections": [
+                                                { "sectionData": { "content": { "text": { "title": "$70 - $1,200" } } } },
+                                                { "sectionData": { "content": { "text": { "title": "$90 - $1,500" } } } }
+                                            ]
+                                        }
+                                    }
+                                },
+                                "mapResults": {
+                                    "mapSearchResults": stays
+                                }
+                            }
+                        }
+                    }
+                }
+            ]]
+        })
+    };
+    let cold_body = make_payload("Flat in Osaka", false).to_string();
+    let replay_body: &'static str = Box::leak(make_payload("Rental unit in Naniwa Ward", true).to_string().into_boxed_str());
+    let goal_text = "search stays in Osaka with listing names, prices and links";
+    let (home, rt, node, agent, port) = node_and_site("stay-replay-fields", vec![(200, replay_body)]);
+    let url = format!("http://127.0.0.1:{port}/s/Osaka/homes");
+    let step_url = format!("http://127.0.0.1:{port}/s/{{path[1]}}/{{path[2]}}");
+    let graph = serde_json::from_value(json!({ "provisional": false, "steps": [{
+        "exchange": 0, "method": "GET", "status": 200, "url": step_url, "needs_browser": false,
+        "fields": [
+            { "loc": { "in": "path", "key": 1 }, "class": "input", "name": "s", "secret": false, "default": "Osaka" },
+            { "loc": { "in": "path", "key": 2 }, "class": "input", "name": "part2", "secret": false, "default": "homes" }
+        ]
+    }] })).unwrap();
+    let route = store::Route::from_graph("stays-replay".into(), goal_text.into(), url.clone(), graph).unwrap();
+    store::save_route(&route).unwrap();
+    let trace = unbrowse_learn::Trace {
+        inputs: Vec::new(),
+        exchanges: vec![unbrowse_learn::Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(cold_body),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: Some(true),
+        }],
+    };
+    let given: HashMap<String, String> = [("s".into(), "Osaka".into()), ("part2".into(), "homes".into())].into_iter().collect();
+    let walked = crate::learn::confirm::walks_answer(&route, &trace, &given).unwrap();
+    let ask = Asked { url: &url, goal: goal_text, subject: &[], reworded: false, sibling: false, given: &given };
+    let cold = goal::take_the_walks_answer(&route, &given, &[], &walked, &ask, 42).expect("cold walk answers with stays");
+    assert_eq!(cold["browser"], true);
+    let cold_returned: Vec<String> = cold["fields"]["returned"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    assert!(
+        cold_returned.iter().any(|p| p.ends_with("searchResults[].title") || p.ends_with("mapSearchResults[].title")),
+        "cold must keep stay titles: {cold_returned:?}"
+    );
+    assert!(cold["data"].to_string().contains("Hotel THE ONE Shin-imamiya"), "cold must include stay names: {cold}");
+
+    // Warm replay must keep the same answer fields cold chose — never stripping stay titles to fields.more.
+    let saved_after_cold = store::load_route(&route.id).expect("route saved");
+    assert_eq!(
+        saved_after_cold.fields, cold_returned,
+        "cold take_the_walks_answer must persist its chosen fields to route.fields"
+    );
+    let next = DoBody {
+        goal: goal_text.into(),
+        url,
+        inputs: given,
+        session: String::new(),
+        browser: "never".into(),
+        fields: Vec::new(),
+        many: true,
+        budget_usdc: None,
+    };
+    let warm = rt.block_on(do_goal(&node, &agent, next)).expect("warm replay answers");
+    assert_eq!(warm["how"], "called");
+    assert_eq!(warm["result"]["browser"], false);
+    assert_eq!(warm["result"]["ok"], true);
+    let warm_returned: Vec<String> = warm["result"]["fields"]["returned"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    assert_eq!(warm_returned, cold_returned, "warm replay must keep the same fields cold chose");
+    let warm_text = warm["result"]["data"].to_string();
+    assert!(
+        warm_text.contains("Rental unit in Naniwa Ward") && warm_text.contains("Hotel THE ONE Shin-imamiya"),
+        "warm replay must keep listing names, got: {warm}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn an_ask_for_each_record_uses_the_list_over_fields_in_the_response_wrapper() {
     let goal = "search results for lamps: each product's name, price and link";
