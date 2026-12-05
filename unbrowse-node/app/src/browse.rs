@@ -298,9 +298,9 @@ fn browser_went(closed: bool, running: bool) -> bool {
     closed || !running
 }
 
-/// `site`'s browser has gone, by a close or by itself: what the node noted of it goes the same way each time.
-fn browser_gone(site: &str) {
-    closed(&sockets(), site);
+/// Clears in-memory tab/window/approval/script tracking for `site`'s closed browser without touching its persisted
+/// profile file or `WINDOWED` flag (used by both `browser_gone` and `relaunch_in_a_window`).
+fn clear_browser_state(site: &str) {
     OPENED.locked().retain(|s| s != site);
     TABS.locked().retain(|h| h.site != site);
     GOALS.locked().retain(|(s, ..)| s != site);
@@ -308,6 +308,12 @@ fn browser_gone(site: &str) {
     forget_approvals(site, None);
     scripts_closed(site, None);
     unbrowse_learn::proxy::release(&site_of(site));
+}
+
+/// `site`'s browser has gone, by a close or by itself: what the node noted of it goes the same way each time.
+fn browser_gone(site: &str) {
+    closed(&sockets(), site);
+    clear_browser_state(site);
 }
 
 /// Looks over every site's tabs for ones gone idle, with no command needed to ask: a page handed to an agent that never
@@ -1972,9 +1978,37 @@ fn frame_site_for(r: &crate::vault::Ref, page: &str) -> String {
     }
 }
 
-#[cfg(test)]
 fn frame_site(r: &crate::vault::Ref) -> String {
     frame_site_for(r, "")
+}
+
+/// Sites the browser's frame-origin check may accept for a validated `page` and vault ref `r`: the validated page's own
+/// site first, plus the ref's own site when `page` is an approved official twin (so an embedded login iframe on the
+/// login's own site, e.g. `www.amazon.com.sg` inside `www.amazon.sg`, still fills while any other origin fails closed).
+fn frame_sites_for(r: &crate::vault::Ref, page: &str) -> Vec<String> {
+    let page_site = frame_site_for(r, page);
+    let ref_site = frame_site(r);
+    if page_site != ref_site {
+        vec![page_site, ref_site]
+    } else {
+        vec![ref_site]
+    }
+}
+
+fn is_frame_site_mismatch(err: &str) -> bool {
+    err.contains("the field is in a document from ") && err.contains("nothing was filled")
+}
+
+fn try_frame_sites<T>(sites: &[String], mut attempt: impl FnMut(&str) -> Result<T, String>) -> Result<T, String> {
+    let mut last_err = String::new();
+    for (i, on) in sites.iter().enumerate() {
+        match attempt(on) {
+            Ok(v) => return Ok(v),
+            Err(err) if i + 1 < sites.len() && is_frame_site_mismatch(&err) => last_err = err,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
 }
 
 /// Fills a login from the vault into `target`, for `who`. The node types the password itself, and only into a field
@@ -2016,16 +2050,17 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     }
     let keep = crate::vault_keep(Ok(keys))?;
     let password = crate::vault::secret_for(&keep, keys, &r)?;
-    // The page's address is on the login's site, and the browser checks the field's own frame too: a frame from
-    // another site inside a page of the right one gets nothing.
-    let on = frame_site_for(&r, &page);
+    // The page's address is on the login's site (or an approved official twin), and the browser checks the field's own
+    // frame too: a frame from another site inside a page of the right one gets nothing, while a twin page embedding a
+    // frame on the login's own site still fills.
+    let frame_sites = frame_sites_for(&r, &page);
     // A password goes only into a password field, a code only into a field made for one: the browser checks the
     // field it writes into, so a comment box on the right site never takes the login and posts it.
     let field = if r.code { "code" } else { "password" };
     // Held before it is typed, whatever the browser answers: a browser that types it and then fails (one too old to
     // check the field, a reply that times out) leaves the page holding it, and the hold must already be there.
     let held = document_of(&site, &tab).unwrap_or_else(|| place_of(&page));
-    let mut cmd = serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password.as_str(), "as": r.name(), "site": on, "field": field, "tab": tab });
+    let mut cmd = serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password.as_str(), "as": r.name(), "site": frame_sites[0], "field": field, "tab": tab });
     // A login kept in the vault goes in whole and is sent at once: its account name beside the password, its
     // one-time code where the form asks for one on the same page, then the form's own submit. What the page still
     // holds of it afterwards the browser clears, so a sign-in that didn't go through leaves no password in a page
@@ -2046,7 +2081,13 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
         cmd["codeAs"] = serde_json::json!(code_name);
         hold_secret(&site, code, &code_name, &held, &page);
     }
-    let sent = held_then_typed(&site, &tab, &password, &r.name(), &held, &page, || send(&site, cmd).and_then(|said| checked_field(&said)));
+    let sent = held_then_typed(&site, &tab, &password, &r.name(), &held, &page, || {
+        try_frame_sites(&frame_sites, |on| {
+            let mut try_cmd = cmd.clone();
+            try_cmd["site"] = serde_json::json!(on);
+            send(&site, try_cmd).and_then(|said| checked_field(&said))
+        })
+    });
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
@@ -2908,12 +2949,14 @@ pub fn open_in_a_window(site: &str) {
 }
 
 /// Launches `site`'s browser again with a window, for the step that found a door refusing a client with none: the
-/// running browser is closed without forgetting the site's recorded host profile, so the next command starts one that
-/// shows itself in the same profile.
+/// running browser is closed and its stale tab/session tracking cleared without forgetting the site's recorded host
+/// profile or `WINDOWED` flag (so a background `sweep_idle` before the next `open` cannot treat the intentional
+/// shutdown as a crash and wipe them).
 pub fn relaunch_in_a_window(site: &str) {
     if running(site) {
         let _ = run(site, None, &["close"]);
     }
+    clear_browser_state(site);
     READ_FOR_NO_WINDOW.locked().retain(|(s, _)| s != site);
     open_in_a_window(site);
 }
@@ -5804,8 +5847,9 @@ mod tests {
         assert_eq!(frame_site(&g), "github.com");
     }
 
-    /// Regression (Nov 27 vs staging, B1): `relaunch_in_a_window` must preserve the site's recorded host profile
-    /// (`profile_file`, e.g. `www.<site>`) rather than deleting it via `closed` and opening a blank bare-site profile.
+    /// Regression (Nov 27 vs staging, B1 + review fix): `relaunch_in_a_window` must preserve the site's recorded host
+    /// profile (`profile_file`, e.g. `www.<site>`) and clear `OPENED`/`TABS` so a subsequent `sweep_idle` cannot treat
+    /// the intentional shutdown as a crash and clear `WINDOWED` or the profile before the next `open`.
     #[test]
     fn relaunch_in_a_window_preserves_recorded_host_profile() {
         let _home = store::scratch_home("relaunch-keeps-profile");
@@ -5813,30 +5857,70 @@ mod tests {
         let socks = sockets();
         let prof = store::profiles_dir().join("www.relaunch-profile.example");
         runs_in(&socks, site, &prof);
+        OPENED.locked().push(site.to_string());
+        TABS.locked().push(Held { site: site.to_string(), session: "s1".into(), tab: "t1".into(), at: std::time::Instant::now() });
         assert_eq!(profile_of(&socks, &store::profiles_dir(), site), prof.to_string_lossy());
         relaunch_in_a_window(site);
         assert!(windowed(site), "relaunch_in_a_window must mark site windowed");
+        assert!(!OPENED.locked().iter().any(|s| s == site), "relaunch_in_a_window must clear OPENED");
+        assert!(!TABS.locked().iter().any(|h| h.site == site), "relaunch_in_a_window must clear TABS");
+        // An idle sweep running between the relaunch close and the agent's next open must keep both flags intact.
+        {
+            let _sweep = SWEEPING.write().unwrap_or_else(|e| e.into_inner());
+            sweep_idle();
+        }
+        assert!(windowed(site), "sweep_idle must not cancel a pending windowed relaunch");
         assert_eq!(
             profile_of(&socks, &store::profiles_dir(), site),
             prof.to_string_lossy(),
-            "relaunch_in_a_window must preserve the recorded www.<site> profile file"
+            "relaunch_in_a_window must preserve the recorded www.<site> profile file across sweep_idle"
         );
         closed(&socks, site);
     }
 
-    /// Regression (Nov 27 vs staging, B2): an official twin-site vault login (`vault:amazon.com.sg:me`) approved by
-    /// `Ref::fits_page` for `https://www.amazon.sg/ap/signin` must pass `amazon.sg` (the validated page's site) to the
-    /// browser's frame check, not `amazon.com.sg`, while failing closed for any page `fits_page` rejects.
+    /// Regression (Nov 27 vs staging, B2 + review fix): an official twin-site vault login (`vault:amazon.com.sg:me`)
+    /// approved by `Ref::fits_page` for `https://www.amazon.sg/ap/signin` must allow fields on BOTH the validated twin
+    /// (`amazon.sg`) and an embedded frame on the login's own site (`amazon.com.sg`), while failing closed on any other
+    /// origin or unvalidated page.
     #[test]
     fn official_twin_site_login_holds_frame_check_to_the_validated_pages_site() {
         let r = crate::vault::Ref::parse("vault:amazon.com.sg:me").unwrap();
         let page = "https://www.amazon.sg/ap/signin";
         assert!(r.fits_page(page), "amazon.com.sg login is approved for official twin amazon.sg");
-        assert_eq!(frame_site_for(&r, page), "amazon.sg", "frame check must use the validated page's site");
-        assert_eq!(frame_site_for(&r, "https://evil.example/ap/signin"), "amazon.com.sg", "unvalidated page must fail closed to ref site");
+        assert_eq!(frame_site_for(&r, page), "amazon.sg", "frame check tries validated page's site first");
+        assert_eq!(frame_sites_for(&r, page), vec!["amazon.sg", "amazon.com.sg"]);
+        assert_eq!(frame_sites_for(&r, "https://evil.example/ap/signin"), vec!["amazon.com.sg"], "unvalidated page must fail closed to ref site");
+
+        // Twin page with an embedded frame on the login's own site (`amazon.com.sg`) falls back after frame mismatch.
+        let mut tried = Vec::new();
+        let ok = try_frame_sites(&frame_sites_for(&r, page), |on| {
+            tried.push(on.to_string());
+            if on == "amazon.com.sg" {
+                Ok("filled")
+            } else {
+                Err(format!("the field is in a document from https://www.amazon.com.sg, not on {on}: nothing was filled"))
+            }
+        });
+        assert_eq!(ok.unwrap(), "filled");
+        assert_eq!(tried, vec!["amazon.sg", "amazon.com.sg"]);
+
+        // An untrusted third-party iframe inside the twin page is still rejected on both candidates.
+        let denied = try_frame_sites(&frame_sites_for(&r, page), |on| {
+            Err::<&str, _>(format!("the field is in a document from https://evil.example, not on {on}: nothing was filled"))
+        });
+        assert!(denied.is_err());
+
+        // Non-origin errors (e.g. wrong field type) must not retry.
+        let mut attempts = 0;
+        let wrong_field = try_frame_sites(&frame_sites_for(&r, page), |_| {
+            attempts += 1;
+            Err::<&str, _>("not a password field: nothing was filled".into())
+        });
+        assert!(wrong_field.is_err() && attempts == 1);
 
         let g = crate::vault::Ref::parse("vault:google.com:me").unwrap();
         assert_eq!(frame_site_for(&g, "https://www.youtube.com/signin"), "youtube.com");
+        assert_eq!(frame_sites_for(&g, "https://www.youtube.com/signin"), vec!["youtube.com", "google.com"]);
 
         let p = crate::vault::Ref::parse("vault:example.org:2083:admin").unwrap();
         assert_eq!(frame_site_for(&p, "https://panel.example.org:2083/login"), "https://example.org:2083");

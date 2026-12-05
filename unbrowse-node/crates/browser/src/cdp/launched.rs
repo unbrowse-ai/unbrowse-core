@@ -145,33 +145,30 @@ fn command_line_names_profile(cmdline: &str, profile: &str, case_insensitive: bo
         (cmdline.into(), needle.into())
     };
     let bytes = hay.as_bytes();
-    let mut quote_at = vec![None; bytes.len() + 1];
-    let mut active: Option<u8> = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        quote_at[i] = active;
-        if matches!(b, b'"' | b'\'') {
-            if active == Some(b) {
-                if i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t' | b'\r' | b'\n') {
-                    active = None;
-                }
-            } else if active.is_none() && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'=')) {
-                active = Some(b);
-            }
-        }
-    }
-    quote_at[bytes.len()] = active;
     let mut start = 0;
     while let Some(rel) = hay[start..].find(pat.as_ref()) {
         let at = start + rel;
         let end = at + pat.len();
         let after_sep = if matches!(bytes.get(end).copied(), Some(b'\\' | b'/')) { end + 1 } else { end };
         let before = if at >= 4 && &bytes[at - 4..at] == br"\\?\" { at - 4 } else { at };
-        let matched = match quote_at[before] {
-            Some(q) => {
-                let before_ok = before > 0 && (bytes[before - 1] == q || bytes[before - 1] == b'=');
-                let after_ok = bytes.get(after_sep).copied() == Some(q);
-                before_ok && after_ok
+        // Determine whether this argument itself is quoted locally (either `--flag="path"` or `"--flag=path"` or
+        // `"path"`), without a global quote scan that unrelated literal quotes in earlier Unix `ps` arguments
+        // (e.g. `/Users/O'Brien/Chrome` or `/opt/Chromium 'Beta'/chrome`) could desync.
+        let local_quote = if before > 0 && matches!(bytes[before - 1], b'"' | b'\'') {
+            let q = bytes[before - 1];
+            let preceded_by_boundary = before == 1 || matches!(bytes[before - 2], b' ' | b'\t' | b'=');
+            preceded_by_boundary.then_some(q)
+        } else if before > 0 && bytes[before - 1] == b'=' {
+            let mut tok = before - 1;
+            while tok > 0 && !matches!(bytes[tok - 1], b' ' | b'\t' | b'\r' | b'\n') {
+                tok -= 1;
             }
+            matches!(bytes[tok], b'"' | b'\'').then_some(bytes[tok])
+        } else {
+            None
+        };
+        let matched = match local_quote {
+            Some(q) => bytes.get(after_sep).copied() == Some(q),
             None => {
                 let before_ok = before == 0 || matches!(bytes[before - 1], b' ' | b'\t' | b'=');
                 let after_ok = matches!(bytes.get(after_sep).copied(), None | Some(b' ' | b'\t' | b'\r' | b'\n'));
@@ -468,6 +465,22 @@ mod every_system_tests {
                 false
             ),
             "apostrophe in Unix ps command line must not open an unmatched quote"
+        );
+        assert!(
+            command_line_names_profile(
+                "/opt/Chromium 'Beta'/chrome --user-data-dir=/tmp/profile --headless",
+                "/tmp/profile",
+                false
+            ),
+            "quoted directory segment in executable path must not hide the real profile"
+        );
+        assert!(
+            !command_line_names_profile(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" "--user-data-dir=C:\My Profiles\try-1 backup""#,
+                r"C:\My Profiles\try-1",
+                true
+            ),
+            "quoted whole flag with sibling suffix must still be rejected"
         );
         assert!(
             command_line_names_profile(
