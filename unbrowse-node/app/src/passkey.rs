@@ -1397,7 +1397,7 @@ impl Watcher<'_> {
             if let Some(n) = &node {
                 let events = n.events.clone();
                 let away = crate::hands::away_there() && crate::owner_dialog::remote_answers(n.key().ok().map(|k| k as &dyn KeyStore)).on;
-                if let Err(e) = crate::hands::reach_owner_with(move || events.watchers() + usize::from(away), crate::hands::open_window_watching, crate::hands::WINDOW_WAIT).await {
+                if let Err(e) = crate::hands::reach_owner(move || events.watchers() + usize::from(away), crate::hands::open_window, crate::hands::WINDOW_WAIT).await {
                     note(&dir, "Node", &site, "Couldn't ask you to approve a sign-in with a kept passkey", Some(e.clone()));
                     let _ = tx.send((page, id, refuse(e)));
                     return;

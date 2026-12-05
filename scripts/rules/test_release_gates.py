@@ -119,8 +119,7 @@ class EveryMergeIsMeasuredAgain(unittest.TestCase):
     ships and refuses without them."""
 
     def test_coverage_and_the_task_slice_run_on_every_push_to_staging(self):
-        # promotion-gate.yml's harness moved into ci.yml:scripts; both coverage.yml and ci.yml run on every push to staging.
-        for name in ("coverage.yml", "ci.yml"):
+        for name in ("coverage.yml", "promotion-gate.yml"):
             branches, narrowed = push_branches(workflow(name))
             self.assertIn("staging", branches, f"{name} runs on a push to staging")
             self.assertFalse(narrowed, f"{name}'s push to staging is not narrowed by paths: a merge touching any file is measured")

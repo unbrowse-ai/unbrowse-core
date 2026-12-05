@@ -1347,7 +1347,6 @@ def main(argv=None):
     ag = sub.add_parser("again", help="write the tasks to run once more: a verdict that measured nothing or changed")
     ag.add_argument("--out", required=True)
     ag.add_argument("--floor", help="the floor's verdicts (promoted-1k.json); none: only what measured nothing")
-    ag.add_argument("--slice")
     ag.add_argument("--write", required=True)
     for p in (left, pr):
         p.add_argument("--again", help="a file of task ids (`again --write`): run exactly those, whatever is finished")
