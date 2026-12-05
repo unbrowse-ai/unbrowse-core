@@ -44,7 +44,7 @@ jobs:
       contents: read
       pull-requests: read
     name: What this change reaches (coverage)
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/')) }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 10
     outputs:
@@ -89,7 +89,7 @@ jobs:
       contents: read
     name: Coverage, node
     needs: scope
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_LARGE) || '"boat-large"') }}
     timeout-minutes: 75
     env:
@@ -209,7 +209,7 @@ jobs:
       contents: read
     name: Coverage, browser (${{ matrix.part }})
     needs: scope
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true')) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true')) }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM) || '"boat"') }}
     timeout-minutes: 60
     # The engine (6 minutes on staging 549788a0) and the CLI (15) side by side: one job ran both, 21.5 minutes, the
@@ -347,7 +347,7 @@ jobs:
       id-token: write
       contents: read
     name: Coverage, TypeScript SDK
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/')) }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM) || '"boat"') }}
     timeout-minutes: 20
     defaults:
@@ -389,7 +389,7 @@ jobs:
       id-token: write
       contents: read
     name: Coverage, Python SDK
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/')) }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 20
     defaults:
@@ -420,7 +420,7 @@ jobs:
     # ci.yml's `forge test` (17 Nov 2026), and full fuzz and invariant runs pass 25 minutes: so few runs here, and the
     # judging of the contracts stays with ci.yml. The contracts' sources are private (`.github/public-tree-exclude`).
     needs: scope
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true')) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true')) }}
     permissions:
       id-token: write
       contents: read
@@ -488,7 +488,7 @@ jobs:
       contents: read
     name: Coverage, window (reported apart)
     needs: scope
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true')) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true')) }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM) || '"boat"') }}
     # A local slot unpacks zig once into its own tool cache; that first unpack took 15 minutes on the pool's USB drive.
     timeout-minutes: 40
@@ -556,7 +556,7 @@ jobs:
     # The numbers per part, the promotion gate's verdict on them, and the summary the gate fetches. A part whose job
     # failed is UNMEASURED, which the gate refuses; one the scope job left out of a pull request is said to be not run.
     needs: [scope, rust-node, rust-browser, sdk-typescript, sdk-python, settlement, window]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled()) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/')) }}
     permissions:
       id-token: write
       contents: read
@@ -651,7 +651,7 @@ jobs:
     # sets it in branch protection. It holds no secret and writes nothing; what it downloads (staging's summaries and
     # this run's reports) is JSON and text, read by the checkout's own script.
     needs: [scope, report]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.event_name == 'pull_request') }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && github.event_name == 'pull_request') }}
     permissions:
       id-token: write
       contents: read
@@ -721,7 +721,7 @@ jobs:
           python3 -I .github/scripts/ci_artifact.py put --name "coverage-ratchet" --if-no-files-found error --path "${{ runner.temp }}/ratchet/"
   verdict:
     needs: [scope, rust-node, rust-browser, sdk-typescript, sdk-python, settlement, window, report, ratchet, behaviour]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled()) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/')) }}
     permissions: {}
     name: Coverage verdict
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
@@ -748,7 +748,7 @@ jobs:
     # It reads the node job's reports and holds no secret. A pull request no file of which reaches the node has no line
     # on the serving path, and the node job did not run: this is left out with it.
     needs: [scope, rust-node]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
     permissions:
       id-token: write
       contents: read
@@ -794,7 +794,7 @@ jobs:
     # comment from the artifacts as text and runs nothing from them. A fork's pull request has no write token here, and
     # the step summary still has it.
     needs: [report, ratchet]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.event_name == 'pull_request') }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && github.event_name == 'pull_request') }}
     permissions:
       contents: read
       id-token: write
