@@ -296,52 +296,40 @@ fn decode_hex_field(path: &Path, field: &str, value: &str) -> Result<Zeroizing<V
         .map_err(|e| KeystoreError::Unavailable(format!("{}: invalid {field} hex: {e}", path.display())))
 }
 
-struct StoreLock(PathBuf);
+struct StoreLock(#[allow(dead_code)] std::fs::File);
 
-impl Drop for StoreLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-/// Cross-process lockfile serializing first-run initialization, migration, and updates to `keystore.age` and
-/// `.keystore.id` across concurrent processes sharing the same home directory.
+/// Cross-process OS advisory file lock serializing first-run initialization, migration, and updates to `keystore.age`
+/// and `.keystore.id` across concurrent processes sharing the same home directory. Because the lock file is never
+/// unlinked and the kernel releases the lock automatically on process exit or crash, stale lockfiles cannot race.
 fn acquire_store_lock(store_path: &Path) -> Result<StoreLock, KeystoreError> {
     let lock_path = store_path.with_extension("lock");
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| KeystoreError::Unavailable(format!("{}: {e}", lock_path.display())))?;
     }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts
+        .open(&lock_path)
+        .map_err(|e| KeystoreError::Unavailable(format!("{}: {e}", lock_path.display())))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let stale_after = std::time::Duration::from_secs(30);
     loop {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&lock_path) {
-            Ok(mut f) => {
-                let _ = writeln!(f, "{}", std::process::id());
-                return Ok(StoreLock(lock_path));
+        match f.try_lock() {
+            Ok(()) => return Ok(StoreLock(f)),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Ok(meta) = std::fs::metadata(&lock_path) {
-                    if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > stale_after) {
-                        let _ = std::fs::remove_file(&lock_path);
-                        continue;
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err(KeystoreError::Unavailable(format!(
-                        "{}: timed out waiting for keystore lock {}",
-                        store_path.display(),
-                        lock_path.display()
-                    )));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(KeystoreError::Unavailable(format!(
+                    "{}: timed out waiting for keystore lock {}",
+                    store_path.display(),
+                    lock_path.display()
+                )));
             }
             Err(e) => {
                 return Err(KeystoreError::Unavailable(format!("{}: {e}", lock_path.display())));
@@ -465,7 +453,18 @@ fn load_or_create_sealed_identity(
         std::fs::create_dir_all(parent)
             .map_err(|e| KeystoreError::Unavailable(format!("{}: {e}", seal_path.display())))?;
     }
-    // Atomically create `.keystore.id` without overwriting an existing sealed identity written by another caller.
+    // Write the full sealed envelope to a private sibling temp file and publish atomically via `hard_link` so an
+    // interrupted write can never leave an empty or partial `.keystore.id` at `seal_path` and never overwrites an
+    // existing sealed identity created by another caller.
+    let mut rand_suffix = [0u8; 8];
+    getrandom::fill(&mut rand_suffix).map_err(|e| KeystoreError::Unavailable(format!("random source failed: {e}")))?;
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp",
+        seal_path.file_name().and_then(|n| n.to_str()).unwrap_or("keystore.id"),
+        std::process::id(),
+        hex::encode(rand_suffix)
+    );
+    let tmp_path = seal_path.with_file_name(tmp_name);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -473,19 +472,39 @@ fn load_or_create_sealed_identity(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    match opts.open(seal_path) {
-        Ok(mut f) => {
-            f.write_all(&bytes)
-                .and_then(|()| f.sync_all())
-                .map_err(|e| KeystoreError::Unavailable(format!("{}: {e}", seal_path.display())))?;
+    if let Err(e) = opts.open(&tmp_path).and_then(|mut f| {
+        f.write_all(&bytes)?;
+        f.sync_all()
+    }) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(KeystoreError::Unavailable(format!("{}: {e}", seal_path.display())));
+    }
+    match std::fs::hard_link(&tmp_path, seal_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
             Ok(identity)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp_path);
             load_sealed_identity(seal_path, machine_id_override)?.ok_or_else(|| {
                 KeystoreError::Unavailable(format!("{}: sealed identity vanished after creation", seal_path.display()))
             })
         }
-        Err(e) => Err(KeystoreError::Unavailable(format!("{}: {e}", seal_path.display()))),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) => {
+            if let Some(existing) = load_sealed_identity(seal_path, machine_id_override)? {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Ok(existing);
+            }
+            if let Err(re) = std::fs::rename(&tmp_path, seal_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(KeystoreError::Unavailable(format!("{}: {re}", seal_path.display())));
+            }
+            Ok(identity)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(KeystoreError::Unavailable(format!("{}: {e}", seal_path.display())))
+        }
     }
 }
 
@@ -939,6 +958,14 @@ mod tests {
             None,
         );
         assert_eq!(load_or_create(&check).unwrap().address, addrs[0]);
+        // No leftover temp seal files remain on disk, and a pre-existing unlocked `.lock` file never blocks or races.
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "temp seal files must be cleaned up: {leftover_tmps:?}");
+        let _reacquire = acquire_store_lock(&dir.join(KEYSTORE_FILE)).expect("reacquiring persistent flock succeeds");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -111,10 +111,17 @@ fn subcommand_help(args: &[String]) -> Option<&'static str> {
     if matches!(first, "--help" | "-h" | "help") {
         return Some(UNB_USAGE);
     }
-    // Only treat `-h`/`--help` as a subcommand help request when it is the sole flag immediately following
-    // the subcommand (e.g. `unb do --help`, `unbrowse inspect -h`), never when it appears inside goal text
-    // or trailing arguments (e.g. `unb do "find" "--help" "docs" --url ...`).
-    if !(args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h")) {
+    // For free-text subcommands (`do`, `search`, `browse`, `report`, `walk`, `challenge`), only treat `-h`/`--help` as
+    // subcommand help when it is the sole flag immediately after the subcommand so words like `unb do "find" "--help"
+    // "docs"` reach the command. For structured subcommands (`call`, `inspect`, `connect`, etc.), any `-h`/`--help`
+    // anywhere shows usage instead of executing a route or action.
+    let free_text = matches!(first, "do" | "search" | "browse" | "report" | "walk" | "challenge");
+    let wants_help = if free_text {
+        args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h")
+    } else {
+        args[1..].iter().any(|a| matches!(a.as_str(), "--help" | "-h"))
+    };
+    if !wants_help {
         return None;
     }
     Some(match first {
@@ -127,7 +134,7 @@ fn subcommand_help(args: &[String]) -> Option<&'static str> {
         "logins" => "usage: unb logins",
         "whoami" => "usage: unb whoami",
         "status" => "usage: unbrowse status",
-        "connect" => "usage: unbrowse connect [index|first] [--claude|--cursor|--codex|--windsurf|--cline|--all] [--dry-run]",
+        "connect" => migrate::USAGE,
         "grant" => "usage: unb grant <index>",
         "mcp" => "usage: unb mcp [--agent <index|first>] [--peer <peer-id> --addr <multiaddr>]",
         "judge" => "usage: unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>]",
@@ -149,6 +156,27 @@ fn resolve_token(env_token: Option<String>, home: &std::path::Path) -> Option<St
         .or_else(|| granted_token(home, None).ok())
 }
 
+/// Resolves the local node URL: `UNBROWSE_NODE` when set and non-empty, else `http://127.0.0.1:<port>` where `<port>`
+/// matches `store::api_port()` (`UNBROWSE_PORT`, else `settings.json`'s `api_port`, else `7788`).
+fn resolve_node_base(env_node: Option<String>, env_port: Option<String>, home: &std::path::Path) -> String {
+    if let Some(node) = env_node.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return node;
+    }
+    let port = env_port
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .or_else(|| {
+            std::fs::read_to_string(home.join("settings.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v["api_port"].as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p > 0)
+        })
+        .unwrap_or(7788);
+    format!("http://127.0.0.1:{port}")
+}
+
 fn main() -> ExitCode {
     let program = std::env::args().next().unwrap_or_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -156,7 +184,11 @@ fn main() -> ExitCode {
         println!("{}", version_text(&program));
         return ExitCode::SUCCESS;
     }
-    let base = std::env::var("UNBROWSE_NODE").unwrap_or_else(|_| "http://127.0.0.1:7788".into());
+    let base = resolve_node_base(
+        std::env::var("UNBROWSE_NODE").ok(),
+        std::env::var("UNBROWSE_PORT").ok(),
+        &unbrowse_files::private::home(),
+    );
     if let Some(code) = own(&args) {
         return code;
     }
@@ -2307,14 +2339,27 @@ mod tests {
             assert!(subcommand_help(&a(&[cmd, "--help"])).is_some_and(|u| u.contains("usage:")), "{cmd}");
         }
         // Regression (Nov 27 vs staging, C2 & C3): `--help`/`-h` inside goal text or trailing arguments must NOT
-        // be hijacked by `subcommand_help`; `OWN_WORDS` must include status/inspect/observe/walk; `--wait=`/`--ask=`
-        // must parse as flags rather than leaking into `inputs`.
+        // be hijacked by `subcommand_help`; structured commands like `call <id> --help` still show usage instead of
+        // executing; `connect --help` uses canonical `migrate::USAGE`; `resolve_node_base` honours `UNBROWSE_PORT` and
+        // `settings.json`'s `api_port`; `OWN_WORDS` includes status/inspect/observe/walk; `--wait=`/`--ask=` parse cleanly.
         assert_eq!(subcommand_help(&a(&["do", "find", "--help", "docs", "--url", "https://example.com"])), None);
         assert_eq!(subcommand_help(&a(&["report", "bug", "saw -h flag", "--expected", "a", "--got", "b"])), None);
+        assert!(subcommand_help(&a(&["call", "r_123", "--help"])).is_some_and(|u| u.starts_with("usage: unb call ")));
+        assert!(subcommand_help(&a(&["call", "r_123", "-h"])).is_some_and(|u| u.starts_with("usage: unb call ")));
+        assert_eq!(subcommand_help(&a(&["connect", "--help"])), Some(migrate::USAGE));
         for w in ["status", "inspect", "observe", "walk"] {
             assert!(OWN_WORDS.contains(&w), "OWN_WORDS must include {w}");
             assert!(own_named("unbrowse", &a(&[w, "--help"])).is_none(), "unbrowse {w} --help stays in unb");
         }
+        let port_dir = std::env::temp_dir().join(format!("unb-port-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&port_dir);
+        std::fs::create_dir_all(&port_dir).unwrap();
+        assert_eq!(resolve_node_base(None, None, &port_dir), "http://127.0.0.1:7788");
+        std::fs::write(port_dir.join("settings.json"), r#"{"api_port":7799}"#).unwrap();
+        assert_eq!(resolve_node_base(None, None, &port_dir), "http://127.0.0.1:7799");
+        assert_eq!(resolve_node_base(None, Some("7811".into()), &port_dir), "http://127.0.0.1:7811");
+        assert_eq!(resolve_node_base(Some("http://127.0.0.1:9000".into()), Some("7811".into()), &port_dir), "http://127.0.0.1:9000");
+        let _ = std::fs::remove_dir_all(&port_dir);
         let eq = do_parts(&a(&["find", "price", "--wait=30", "--ask=ask_9"])).expect("do_parts --wait= --ask=");
         assert_eq!(eq.wait_ms, 30_000);
         assert_eq!(eq.ask_id.as_deref(), Some("ask_9"));

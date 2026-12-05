@@ -13,6 +13,9 @@ cargo test --locked --manifest-path "$ROOT/unbrowse-node/Cargo.toml" -p unbrowse
 cargo test --locked --manifest-path "$ROOT/unbrowse-node/Cargo.toml" -p unbrowse-node-app --bin unbrowse-node -- --exact \
   tests::running_release_node_using_age_keystore_blocks_shell_key_replacement
 
+cargo test --locked --manifest-path "$ROOT/unbrowse-node/Cargo.toml" -p unbrowse-node-app --test cli_node -- --exact \
+  connect_dry_run_changes_nothing_and_a_wrong_word_gets_the_usage
+
 (cd "$ROOT/unbrowse-sdk/python" && python3 -m unittest tests.test_cli_main.Cli.test_help_all_prints_usage_and_returns_0)
 (cd "$ROOT/unbrowse-sdk/typescript" && npm run build && node --test test/cli-run.test.mjs test/cli-skill.test.mjs test/npm-install.test.mjs)
 python3 "$ROOT/.contracts/regressions/simple-mode-core.py"

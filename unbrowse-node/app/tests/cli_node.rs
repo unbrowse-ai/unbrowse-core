@@ -874,6 +874,9 @@ fn connect_dry_run_changes_nothing_and_a_wrong_word_gets_the_usage() {
     assert!(r.out.starts_with("Unbrowse is connecting this machine's agents to your own node.\n"), "{}", r.out);
     assert!(r.out.contains("Dry run: nothing was changed."), "{}", r.out);
     let r = unb(&home, free_port(), None, &["connect", "--help"], "");
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(r.out.starts_with("usage: unbrowse connect [--client <id>[,<id>…] | --client all] [agent index] [--dry-run] [--yes]"), "{}", r.out);
+    let r = unb(&home, free_port(), None, &["connect", "--bogus"], "");
     assert_eq!(r.code, Some(2));
     assert!(r.err.starts_with("usage: unbrowse connect [--client <id>[,<id>…] | --client all] [agent index] [--dry-run] [--yes]"), "{}", r.err);
     let _ = std::fs::remove_dir_all(&home);

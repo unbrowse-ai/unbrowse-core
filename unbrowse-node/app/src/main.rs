@@ -1148,11 +1148,40 @@ fn check_no_node_holds_the_key(dev: bool, in_file: bool, listening: bool) -> Res
     Ok(())
 }
 
+/// Whether an Unbrowse node is actually answering `/v1/health` on `127.0.0.1:<port>` (an unrelated service listening
+/// on the configured API port must not block `wallet restore` / `wallet import` of a stopped node).
+fn unbrowse_running_here(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+    let req = format!("GET /v1/health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    let _ = stream.take(16 * 1024).read_to_end(&mut buf);
+    let raw = String::from_utf8_lossy(&buf);
+    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let status_ok = head.lines().next().is_some_and(|l| l.starts_with("HTTP/1.") && l.contains(" 200"));
+    if !status_ok {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|v| v["alive"].as_bool() == Some(true) && v.get("ready").is_some())
+}
+
 /// A shell replaces the node's key only while no node runs here: a running node holds the key it read from the system's
 /// keystore (`HELD`) or release age-encrypted keystore (`HELD_AGE`) from the first read of the run (`vault.unlock-once`),
 /// and would go on signing and sealing with the one replaced. Only a dev plaintext key file is reread each time.
 fn no_node_holds_the_key() -> Result<(), String> {
-    check_no_node_holds_the_key(DEV, root_in_file(), listening_here(store::api_port()))
+    check_no_node_holds_the_key(DEV, root_in_file(), unbrowse_running_here(store::api_port()))
 }
 
 /// `wallet restore`, from a shell: the key the words make, in the node's key's place, on the owner's yes.
@@ -5546,6 +5575,29 @@ mod tests {
         assert!(check_no_node_holds_the_key(true, true, true).is_ok(), "dev plaintext file is reread on each use");
         assert!(check_no_node_holds_the_key(false, true, false).is_ok(), "stopped release node allows restore/import");
         assert!(check_no_node_holds_the_key(false, false, false).is_ok(), "stopped OS keystore node allows restore/import");
+
+        // An unrelated HTTP listener on the API port must not register as a running Unbrowse node,
+        // while an Unbrowse `/v1/health` responder must.
+        use std::io::{Read, Write};
+        let serve_once = |resp: &'static str| -> (u16, std::thread::JoinHandle<()>) {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let h = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = l.accept() {
+                    let mut req = [0u8; 512];
+                    let _ = s.read(&mut req);
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            (port, h)
+        };
+        let (other_port, other_h) = serve_once("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nhello from nginx");
+        assert!(!unbrowse_running_here(other_port), "unrelated listener must not block wallet recovery");
+        other_h.join().unwrap();
+
+        let (node_port, node_h) = serve_once("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"alive\":true,\"ready\":true}");
+        assert!(unbrowse_running_here(node_port), "real Unbrowse /v1/health must register as running");
+        node_h.join().unwrap();
     }
 
     /// In a folder of the node's own a root key's file already there is the key, asked for or not, on every system: a
