@@ -299,11 +299,14 @@ fn browser_went(closed: bool, running: bool) -> bool {
 }
 
 /// Clears in-memory tab/window/approval/script tracking for `site`'s closed browser without touching its persisted
-/// profile file or `WINDOWED` flag (used by both `browser_gone` and `relaunch_in_a_window`).
-fn clear_browser_state(site: &str) {
+/// profile file or `WINDOWED` flag (used by both `browser_gone` and `relaunch_in_a_window`). When `clear_goals` is
+/// false (automatic windowed retry), the active session's browsing goal stays attached to the retried open.
+fn clear_browser_state(site: &str, clear_goals: bool) {
     OPENED.locked().retain(|s| s != site);
     TABS.locked().retain(|h| h.site != site);
-    GOALS.locked().retain(|(s, ..)| s != site);
+    if clear_goals {
+        GOALS.locked().retain(|(s, ..)| s != site);
+    }
     LAST.locked().retain(|(_, s)| s != site);
     forget_approvals(site, None);
     scripts_closed(site, None);
@@ -313,7 +316,7 @@ fn clear_browser_state(site: &str) {
 /// `site`'s browser has gone, by a close or by itself: what the node noted of it goes the same way each time.
 fn browser_gone(site: &str) {
     closed(&sockets(), site);
-    clear_browser_state(site);
+    clear_browser_state(site, true);
 }
 
 /// Looks over every site's tabs for ones gone idle, with no command needed to ask: a page handed to an agent that never
@@ -2948,17 +2951,29 @@ pub fn open_in_a_window(site: &str) {
     }
 }
 
+/// Applies the post-close state update for [`relaunch_in_a_window`]. Only clears live tab/script tracking when the
+/// browser actually went (`went == true`, per [`browser_went`]) so a failed or cancelled close never drops script
+/// protections on surviving tabs; always preserves `GOALS`, `profile_file`, and `WINDOWED` for the retried open.
+fn finish_windowed_relaunch(site: &str, went: bool) {
+    if went {
+        clear_browser_state(site, false);
+        READ_FOR_NO_WINDOW.locked().retain(|(s, _)| s != site);
+    }
+    open_in_a_window(site);
+}
+
 /// Launches `site`'s browser again with a window, for the step that found a door refusing a client with none: the
 /// running browser is closed and its stale tab/session tracking cleared without forgetting the site's recorded host
-/// profile or `WINDOWED` flag (so a background `sweep_idle` before the next `open` cannot treat the intentional
-/// shutdown as a crash and wipe them).
+/// profile, browsing goal, or `WINDOWED` flag (so a background `sweep_idle` before the next `open` cannot treat the
+/// intentional shutdown as a crash and wipe them, and a failed close leaves surviving tabs' script marks intact).
 pub fn relaunch_in_a_window(site: &str) {
-    if running(site) {
-        let _ = run(site, None, &["close"]);
-    }
-    clear_browser_state(site);
-    READ_FOR_NO_WINDOW.locked().retain(|(s, _)| s != site);
-    open_in_a_window(site);
+    let went = if running(site) {
+        let said = run(site, None, &["close"]);
+        browser_went(said.as_ref().is_ok_and(|o| o.status.success()), running(site))
+    } else {
+        true
+    };
+    finish_windowed_relaunch(site, went);
 }
 
 /// Pages a door shows, answered 200, to a browser it refuses for running with no window, as (host, end of the path).
@@ -5847,9 +5862,9 @@ mod tests {
         assert_eq!(frame_site(&g), "github.com");
     }
 
-    /// Regression (Nov 27 vs staging, B1 + review fix): `relaunch_in_a_window` must preserve the site's recorded host
-    /// profile (`profile_file`, e.g. `www.<site>`) and clear `OPENED`/`TABS` so a subsequent `sweep_idle` cannot treat
-    /// the intentional shutdown as a crash and clear `WINDOWED` or the profile before the next `open`.
+    /// Regression (Nov 27 vs staging, B1 + review fixes): `relaunch_in_a_window` must preserve the site's recorded host
+    /// profile (`profile_file`, e.g. `www.<site>`) and active `GOALS`, clear `OPENED`/`TABS`/`SCRIPTED` only when the
+    /// browser actually went (`browser_went`), and survive a background `sweep_idle` without losing `WINDOWED`/profile.
     #[test]
     fn relaunch_in_a_window_preserves_recorded_host_profile() {
         let _home = store::scratch_home("relaunch-keeps-profile");
@@ -5859,11 +5874,29 @@ mod tests {
         runs_in(&socks, site, &prof);
         OPENED.locked().push(site.to_string());
         TABS.locked().push(Held { site: site.to_string(), session: "s1".into(), tab: "t1".into(), at: std::time::Instant::now() });
+        GOALS.locked().push((site.to_string(), "s1".into(), "read account balance".into()));
+        let _ = mark_scripted(site, "t1");
         assert_eq!(profile_of(&socks, &store::profiles_dir(), site), prof.to_string_lossy());
+
+        // When close fails and the browser is still running (`went == false`), surviving tabs must keep SCRIPTED,
+        // OPENED, TABS, and GOALS intact so no vault fill can bypass `no_secret_after_a_script`.
+        finish_windowed_relaunch(site, false);
+        assert!(SCRIPTED.locked().iter().any(|(s, t)| s == site && t == "t1"), "failed close must keep SCRIPTED marks");
+        assert!(OPENED.locked().iter().any(|s| s == site), "failed close must keep OPENED");
+        assert!(TABS.locked().iter().any(|h| h.site == site), "failed close must keep TABS");
+        assert_eq!(goal_of(site, "s1").as_deref(), Some("read account balance"));
+
+        // Once the browser actually closes, tab/script/opened state clears, while GOALS, WINDOWED, and profile stay.
         relaunch_in_a_window(site);
         assert!(windowed(site), "relaunch_in_a_window must mark site windowed");
         assert!(!OPENED.locked().iter().any(|s| s == site), "relaunch_in_a_window must clear OPENED");
         assert!(!TABS.locked().iter().any(|h| h.site == site), "relaunch_in_a_window must clear TABS");
+        assert!(!SCRIPTED.locked().iter().any(|(s, _)| s == site), "closed browser clears SCRIPTED");
+        assert_eq!(
+            goal_of(site, "s1").as_deref(),
+            Some("read account balance"),
+            "automatic windowed retry must preserve the original open's goal"
+        );
         // An idle sweep running between the relaunch close and the agent's next open must keep both flags intact.
         {
             let _sweep = SWEEPING.write().unwrap_or_else(|e| e.into_inner());
@@ -5875,6 +5908,8 @@ mod tests {
             prof.to_string_lossy(),
             "relaunch_in_a_window must preserve the recorded www.<site> profile file across sweep_idle"
         );
+        assert_eq!(goal_of(site, "s1").as_deref(), Some("read account balance"));
+        clear_browser_state(site, true);
         closed(&socks, site);
     }
 
