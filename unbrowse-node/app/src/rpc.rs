@@ -383,9 +383,16 @@ pub async fn settle_proven<P: Provider>(p: &P, spend: Spend, tx: alloy::primitiv
     }
 }
 
+type SubBudgetHook = Box<dyn FnMut(alloy::primitives::U256) -> Result<(), String> + Send>;
+
+struct SubBudget {
+    left: alloy::primitives::U256,
+    on_take: Option<SubBudgetHook>,
+}
+
 tokio::task_local! {
     /// What the writes of the task running within `within_budget` may still cost, in the chain's native units.
-    static SUB_BUDGET: std::sync::Arc<std::sync::Mutex<alloy::primitives::U256>>;
+    static SUB_BUDGET: std::sync::Arc<std::sync::Mutex<SubBudget>>;
 }
 
 /// Runs `work` with every write it signs held to `budget` in all, by each write's signed most (its gas limit at the
@@ -393,9 +400,22 @@ tokio::task_local! {
 /// (`take_sub_budget`): a write that doesn't fit what is left isn't signed. What `work` gave, and what of the budget its
 /// writes took.
 pub async fn within_budget<F: std::future::Future>(budget: alloy::primitives::U256, work: F) -> (F::Output, alloy::primitives::U256) {
-    let left = std::sync::Arc::new(std::sync::Mutex::new(budget));
-    let out = SUB_BUDGET.scope(left.clone(), work).await;
-    let rest = *left.lock().unwrap_or_else(|e| e.into_inner());
+    let state = std::sync::Arc::new(std::sync::Mutex::new(SubBudget { left: budget, on_take: None }));
+    let out = SUB_BUDGET.scope(state.clone(), work).await;
+    let rest = state.lock().unwrap_or_else(|e| e.into_inner()).left;
+    (out, budget.saturating_sub(rest))
+}
+
+/// Like `within_budget`, and runs `on_take(most)` before deducting and signing each write so ledger-backed callers
+/// (`listing_budget`) can atomically reserve each transaction's exact signed maximum cost on disk before broadcast.
+pub async fn within_budget_checked<F, H>(budget: alloy::primitives::U256, on_take: H, work: F) -> (F::Output, alloy::primitives::U256)
+where
+    F: std::future::Future,
+    H: FnMut(alloy::primitives::U256) -> Result<(), String> + Send + 'static,
+{
+    let state = std::sync::Arc::new(std::sync::Mutex::new(SubBudget { left: budget, on_take: Some(Box::new(on_take)) }));
+    let out = SUB_BUDGET.scope(state.clone(), work).await;
+    let rest = state.lock().unwrap_or_else(|e| e.into_inner()).left;
     (out, budget.saturating_sub(rest))
 }
 
@@ -403,12 +423,15 @@ pub async fn within_budget<F: std::future::Future>(budget: alloy::primitives::U2
 /// error when it doesn't fit, and the write isn't signed.
 pub fn take_sub_budget(most: alloy::primitives::U256) -> Result<(), String> {
     SUB_BUDGET
-        .try_with(|left| {
-            let mut left = left.lock().unwrap_or_else(|e| e.into_inner());
-            if most > *left {
-                return Err(format!("this write could cost up to {}, more than the {} left of the budget it is held to", crate::chain::gas_f(most), crate::chain::gas_f(*left)));
+        .try_with(|state| {
+            let mut sub = state.lock().unwrap_or_else(|e| e.into_inner());
+            if most > sub.left {
+                return Err(format!("this write could cost up to {}, more than the {} left of the budget it is held to", crate::chain::gas_f(most), crate::chain::gas_f(sub.left)));
             }
-            *left -= most;
+            if let Some(hook) = sub.on_take.as_mut() {
+                hook(most)?;
+            }
+            sub.left -= most;
             Ok(())
         })
         .unwrap_or(Ok(()))
@@ -2032,6 +2055,27 @@ pub(crate) mod tests {
         assert_eq!((out, spent), ("done", u(100)));
         let (_, none) = within_budget(u(5), async {}).await;
         assert_eq!(none, u(0), "a task that wrote nothing spent nothing");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_hook = seen.clone();
+        let (hook_res, hook_spent) = within_budget_checked(
+            u(100),
+            move |most| {
+                if most > u(50) {
+                    return Err("ledger refused".into());
+                }
+                seen_hook.lock().unwrap().push(most);
+                Ok(())
+            },
+            async {
+                assert!(take_sub_budget(u(60)).unwrap_err().contains("ledger refused"));
+                assert!(take_sub_budget(u(40)).is_ok());
+                "ok"
+            },
+        )
+        .await;
+        assert_eq!((hook_res, hook_spent), ("ok", u(40)));
+        assert_eq!(*seen.lock().unwrap(), vec![u(40)]);
     }
 
     /// A write's receipt is waited for only as long as asked: one the RPC has is given, one it hasn't ends in an error
