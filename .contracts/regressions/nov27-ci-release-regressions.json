@@ -8,7 +8,8 @@
     ".github/scripts/coverage-base.sh",
     ".github/workflows/release.yml",
     ".github/workflows/promotion-gate.yml",
-    ".github/workflows/coverage.yml"
+    ".github/workflows/coverage.yml",
+    ".github/qa/test_passed_on_pr.py"
   ],
   "role": "source",
   "against": "15edb823",
