@@ -131,6 +131,20 @@ pub fn reap_left_by_the_dead(dir: &Path) -> usize {
     reaped
 }
 
+/// Whether a process command line names `profile`, ignoring Windows `\\?\` verbatim prefixes and, on Windows,
+/// ASCII letter case.
+fn command_line_names_profile(cmdline: &str, profile: &str, case_insensitive: bool) -> bool {
+    let needle = profile.strip_prefix(r"\\?\").unwrap_or(profile);
+    if needle.is_empty() {
+        return false;
+    }
+    if case_insensitive {
+        cmdline.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
+    } else {
+        cmdline.contains(needle)
+    }
+}
+
 /// Whether the process at `pid` is still the browser launched in `profile`: its command line names it.
 fn names_profile(pid: u32, profile: &str) -> bool {
     #[cfg(unix)]
@@ -138,17 +152,33 @@ fn names_profile(pid: u32, profile: &str) -> bool {
         std::process::Command::new("ps")
             .args(["-o", "command=", "-p", &pid.to_string()])
             .output()
-            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(profile))
+            .is_ok_and(|out| command_line_names_profile(&String::from_utf8_lossy(&out.stdout), profile, false))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine");
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|out| {
+                out.status.success()
+                    && command_line_names_profile(&String::from_utf8_lossy(&out.stdout), profile, true)
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (pid, profile);
         false
     }
 }
 
-/// Kills the process group `pid` leads, and `pid` itself should it have left it.
-fn kill_group(pid: u32) {
+/// Kills the process group or process tree `pid` leads, and `pid` itself should it have left it.
+pub(super) fn kill_group(pid: u32) {
     #[cfg(unix)]
     if let Ok(pid) = i32::try_from(pid) {
         if pid > 1 {
@@ -158,7 +188,31 @@ fn kill_group(pid: u32) {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if pid > 0 {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if crate::process::alive(pid) {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+            // SAFETY: handle opened for termination only and closed before returning.
+            unsafe {
+                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if handle != 0 {
+                    let _ = TerminateProcess(handle, 1);
+                    CloseHandle(handle);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pid;
 }
 
@@ -302,5 +356,51 @@ mod every_system_tests {
         let _ = owner.wait();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(kept, "the record of a launcher still running was removed");
+    }
+
+    /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-379): profile command-line matching handles both
+    /// Unix paths and Windows case-insensitive / `\\?\` verbatim paths.
+    #[test]
+    fn profile_command_line_matches_unix_and_windows_paths() {
+        assert!(command_line_names_profile(
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir=c:\users\steve\.unbrowse\profiles\try-1"#,
+            r"\\?\C:\Users\Steve\.unbrowse\profiles\try-1",
+            true
+        ));
+        assert!(!command_line_names_profile(
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir=C:\Users\Steve\other"#,
+            r"C:\Users\Steve\.unbrowse\profiles\try-1",
+            true
+        ));
+        assert!(command_line_names_profile("chrome --user-data-dir=/tmp/profile-1", "/tmp/profile-1", false));
+        assert!(!command_line_names_profile("chrome --user-data-dir=/tmp/Profile-1", "/tmp/profile-1", false));
+    }
+
+    /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-379): closing launched browsers on Windows must
+    /// terminate the process tree rather than being a no-op.
+    #[cfg(windows)]
+    #[test]
+    fn windows_closing_all_terminates_launched_process_tree() {
+        let dir = std::env::temp_dir().join(format!("launched-win-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        opened(pid, &dir);
+        assert_eq!(close_these(|p| p == pid), 1);
+        let _ = child.wait();
+        for _ in 0..40 {
+            if !crate::process::alive(pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!crate::process::alive(pid), "Windows close_these must terminate the launched process tree");
     }
 }
