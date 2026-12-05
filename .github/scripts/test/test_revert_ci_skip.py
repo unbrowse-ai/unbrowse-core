@@ -52,42 +52,141 @@ def _triggers(doc: dict) -> set[str]:
     return set(on.keys())
 
 
+def _tokenize(expr: str) -> list[tuple[str, object]]:
+    tokens: list[tuple[str, object]] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch.isspace():
+            i += 1
+        elif expr.startswith("&&", i):
+            tokens.append(("AND", "&&"))
+            i += 2
+        elif expr.startswith("||", i):
+            tokens.append(("OR", "||"))
+            i += 2
+        elif expr.startswith("==", i):
+            tokens.append(("EQ", "=="))
+            i += 2
+        elif expr.startswith("!=", i):
+            tokens.append(("NE", "!="))
+            i += 2
+        elif ch == "!":
+            tokens.append(("NOT", "!"))
+            i += 1
+        elif ch == "(":
+            tokens.append(("LP", "("))
+            i += 1
+        elif ch == ")":
+            tokens.append(("RP", ")"))
+            i += 1
+        elif ch == "'":
+            end = expr.find("'", i + 1)
+            if end < 0:
+                raise AssertionError(f"unterminated string in `if`: {expr!r}")
+            tokens.append(("VAL", expr[i + 1 : end]))
+            i = end + 1
+        elif expr[i : i + 4] == "true" and (i + 4 == n or not (expr[i + 4].isalnum() or expr[i + 4] == "_")):
+            tokens.append(("VAL", True))
+            i += 4
+        elif expr[i : i + 5] == "false" and (i + 5 == n or not (expr[i + 5].isalnum() or expr[i + 5] == "_")):
+            tokens.append(("VAL", False))
+            i += 5
+        else:
+            raise AssertionError(f"unhandled token at {i} in `if`: {expr[i:]!r} (expr={expr!r})")
+    return tokens
+
+
+def _parse_expr(tokens: list[tuple[str, object]]) -> object:
+    pos = 0
+
+    def peek() -> tuple[str, object] | None:
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take(kind: str) -> tuple[str, object]:
+        nonlocal pos
+        tok = peek()
+        if tok is None or tok[0] != kind:
+            raise AssertionError(f"expected {kind}, got {tok!r} in {tokens!r}")
+        pos += 1
+        return tok
+
+    def parse_or() -> object:
+        val = parse_and()
+        while (tok := peek()) is not None and tok[0] == "OR":
+            pos_prev = take("OR")
+            _ = pos_prev
+            rhs = parse_and()
+            val = bool(val) or bool(rhs)
+        return val
+
+    def parse_and() -> object:
+        val = parse_cmp()
+        while (tok := peek()) is not None and tok[0] == "AND":
+            take("AND")
+            rhs = parse_cmp()
+            val = bool(val) and bool(rhs)
+        return val
+
+    def parse_cmp() -> object:
+        val = parse_unary()
+        while (tok := peek()) is not None and tok[0] in ("EQ", "NE"):
+            op = take(tok[0])[0]
+            rhs = parse_unary()
+            val = (val == rhs) if op == "EQ" else (val != rhs)
+        return val
+
+    def parse_unary() -> object:
+        if (tok := peek()) is not None and tok[0] == "NOT":
+            take("NOT")
+            return not bool(parse_unary())
+        if (tok := peek()) is not None and tok[0] == "LP":
+            take("LP")
+            val = parse_or()
+            take("RP")
+            return val
+        return take("VAL")[1]
+
+    result = parse_or()
+    if pos != len(tokens):
+        raise AssertionError(f"trailing tokens at {pos}: {tokens[pos:]!r}")
+    return result
+
+
+def _gh_literal(val: object) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return "'" + str(val).replace("'", "") + "'"
+
+
 def eval_if(expr: object, ctx: dict[str, object]) -> bool:
-    """Evaluate a GitHub Actions job `if:` expression under `ctx`, with `needs.*` at its most permissive (True)."""
+    """Evaluate a GitHub Actions job `if:` expression under `ctx`, with `needs.*` at its most permissive (true)."""
     if expr is None:
         return True
     s = " ".join(str(expr).split())
     if s.startswith("${{") and s.endswith("}}"):
         s = s[3:-2].strip()
 
-    s = re.sub(r"\b(?:always|success|failure)\(\)", "True", s)
-    s = re.sub(r"\bcancelled\(\)", "False", s)
+    s = re.sub(r"\b(?:always|success|failure)\(\)", "true", s)
+    s = re.sub(r"\bcancelled\(\)", "false", s)
 
     def _starts_with(match: re.Match[str]) -> str:
         key, prefix = match.group(1), match.group(2)
         if key not in ctx:
             raise AssertionError(f"unknown context key in startsWith: {key!r} (expr={expr!r})")
-        return repr(str(ctx[key]).startswith(prefix))
+        return "true" if str(ctx[key]).startswith(prefix) else "false"
 
     s = re.sub(r"\bstartsWith\(\s*([A-Za-z0-9_.]+)\s*,\s*'([^']*)'\s*\)", _starts_with, s)
 
     for key in sorted(ctx, key=len, reverse=True):
-        s = re.sub(rf"(?<![A-Za-z0-9_.]){re.escape(key)}(?![A-Za-z0-9_.])", repr(ctx[key]), s)
+        s = re.sub(rf"(?<![A-Za-z0-9_.]){re.escape(key)}(?![A-Za-z0-9_.])", _gh_literal(ctx[key]), s)
 
-    # Any remaining needs.* checks default to True (most permissive), so only a real guard can return False.
-    s = re.sub(r"\bneeds\.[\w.-]+\s*(?:==|!=)\s*'[^']*'", "True", s)
-    s = re.sub(r"\bneeds\.[\w.-]+", "True", s)
+    # Any remaining needs.* checks default to true (most permissive), so only a real guard can return False.
+    s = re.sub(r"\bneeds\.[\w.-]+\s*(?:==|!=)\s*'[^']*'", "true", s)
+    s = re.sub(r"\bneeds\.[\w.-]+", "true", s)
 
-    s = s.replace("&&", " and ").replace("||", " or ").replace("!=", " __ne__ ")
-    s = re.sub(r"!(?!=)", " not ", s).replace(" __ne__ ", " != ")
-    s = re.sub(r"\bfalse\b", "False", s)
-    s = re.sub(r"\btrue\b", "True", s)
-
-    stripped = re.sub(r"'[^']*'", "", s)
-    leftover = re.sub(r"\b(?:and|or|not|True|False)\b", "", stripped)
-    if re.search(r"[A-Za-z_]", leftover):
-        raise AssertionError(f"unhandled token in `if`: {s!r} (from {expr!r})")
-    return bool(eval(s, {"__builtins__": {}}))  # noqa: S307: validated literals/booleans/operators only
+    return bool(_parse_expr(_tokenize(s)))
 
 
 def _pr_ctx(head_ref: str, *, same_repo: bool = True, draft: bool = False, base_ref: str = "staging",
