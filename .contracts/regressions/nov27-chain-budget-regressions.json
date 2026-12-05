@@ -1,0 +1,21 @@
+{
+  "claim": "All Batch 4 listing budget and TWAP auto-swap regression tests (M3-M4) pass",
+  "test": [
+    ".contracts/regressions/nov27_chain_budget_regressions.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/listing_budget.rs",
+    "unbrowse-node/app/src/chain/coins.rs"
+  ],
+  "role": "source",
+  "against": "b31b60d9",
+  "verifier_inputs": [
+    ".contracts/regressions/nov27_chain_budget_regressions.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-05T13:20:57.074598+00:00",
+    "by": "control",
+    "control": "python3 -c 'p=\"unbrowse-node/app/src/listing_budget.rs\"; s=open(p).read(); old=\"micros_to_gas_wei(rem.saturating_sub(principal_micros))\"; new=\"micros_to_gas_wei(50_000)\"; assert old in s; open(p,\"w\").write(s.replace(old,new,1))'",
+    "exit": 101
+  }
+}

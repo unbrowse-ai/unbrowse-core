@@ -195,6 +195,29 @@ pub fn spent_today_usdc() -> f64 {
     spent_today().map(|s| micros_to_usdc(s.spent_micros)).unwrap_or(0.0)
 }
 
+/// Atomically reserves up to `max_micros` (clamped to remaining budget when `budget` is `Some`) on `day` in `path`
+/// under `store::hold_money_file`, returning the reserved micro-USDC. Refuses with `budget_reached_error` when an
+/// opt-in budget has 0 remaining, preventing concurrent listing gas writes from racing past the daily cap.
+pub fn reserve_up_to_in(path: &Path, day: u64, max_micros: u64, budget: Option<f64>) -> Result<u64, String> {
+    let _file = store::hold_money_file(path, store::MONEY_LOCK_WAIT)?;
+    let mut kept = store::read_json_strict::<ListingSpend>(path, &unbrowse_files::LISTING_SPEND)?.on(day);
+    let take = match budget {
+        Some(b) => {
+            let rem = remaining_micros(Some(b), kept.spent_micros).unwrap_or(0);
+            if rem == 0 {
+                return Err(budget_reached_error(b, kept.spent_micros));
+            }
+            max_micros.max(1).min(rem)
+        }
+        None => 0,
+    };
+    if take > 0 {
+        kept.spent_micros = kept.spent_micros.saturating_add(take);
+        store::write_json(path, &unbrowse_files::LISTING_SPEND, &kept)?;
+    }
+    Ok(take)
+}
+
 /// Atomically reserves `amount_micros` on `day` in `path`, enforcing `budget` when `Some`.
 /// Holds `store::hold_money_file` across read + check + write so concurrent processes cannot race past the cap.
 pub fn reserve_in(path: &Path, day: u64, amount_micros: u64, budget: Option<f64>) -> Result<ListingSpend, String> {
@@ -231,16 +254,6 @@ pub fn settle_in(path: &Path, day: u64, reserved_micros: u64, actual_micros: u64
     store::write_json(path, &unbrowse_files::LISTING_SPEND, &kept)
 }
 
-/// Records real gas spent on a listing write in today's ledger (best-effort when uncapped, atomic under `hold_money_file`).
-pub fn record_gas_spend(day: u64, gas_wei: U256) {
-    let micros = gas_wei_to_micros(gas_wei);
-    if micros == 0 {
-        return;
-    }
-    let Ok(_one) = LEDGER.lock() else { return };
-    let _ = reserve_in(&spend_path(), day, micros, None);
-}
-
 /// Fail-closed reservation handle for a listing's upfront dev-buy + gas spend.
 /// Dropping without calling `release()` or `commit_actual()` leaves the reservation on disk so a crash or unsettled
 /// write never undercounts against the owner's daily listing budget.
@@ -259,6 +272,19 @@ impl ListingHold {
         Ok(Self { path, day, reserved_micros: amount_micros })
     }
 
+    /// Atomically reserves up to `max_micros` (clamped to remaining opt-in budget) for a live-chain listing gas write.
+    pub fn reserve_up_to(max_micros: u64, budget: Option<f64>) -> Result<Self, String> {
+        let _one = LEDGER.lock().map_err(|e| e.to_string())?;
+        let path = spend_path();
+        let day = today_day();
+        let reserved = reserve_up_to_in(&path, day, max_micros, budget)?;
+        Ok(Self { path, day, reserved_micros: reserved })
+    }
+
+    pub fn reserved_micros(&self) -> u64 {
+        self.reserved_micros
+    }
+
     /// Reconciles the reservation to the actual total USDC micro-units spent (principal + gas; 0 releases it).
     pub fn commit_actual(self, actual_micros: u64) {
         if let Ok(_one) = LEDGER.lock() {
@@ -270,23 +296,50 @@ impl ListingHold {
     pub fn keep_reserved(self) {}
 }
 
-/// Estimates conservative live-chain gas headroom in micro-USDC for a dev-buy sequence (`Listings.show` / swap /
-/// `launch` / `stake`). Returns `0` on the devnet where gas is not real USDC.
+/// Estimates conservative live-chain gas headroom in micro-USDC for a dev-buy sequence (`approve(USDC)` +
+/// `swapUsdcForUnb` + `approve(UNB)` + `launch` = 4 writes). Returns `0` on the devnet where gas is not real USDC.
 pub async fn estimate_dev_buy_gas_micros() -> u64 {
     if chain::live().is_none() {
         return 0;
     }
     let p = alloy::providers::ProviderBuilder::new().connect_http(chain::url());
     let Ok(price) = chain::gas_price(&p).await else {
-        // Fail conservatively with $0.05 headroom if gas price cannot be read.
+        // Fail conservatively with $0.10 headroom if gas price cannot be read.
+        return 100_000;
+    };
+    let est_wei = U256::from(price).saturating_mul(U256::from(chain::WRITE_GAS)).saturating_mul(U256::from(4u64));
+    gas_wei_to_micros(est_wei)
+}
+
+/// Estimates conservative live-chain gas headroom in micro-USDC for a single listing write (`postRoot`, `show`,
+/// `relistEntry`, `stake_first_buys`). Returns `0` on the devnet.
+async fn estimate_write_gas_micros() -> u64 {
+    if chain::live().is_none() {
+        return 0;
+    }
+    let p = alloy::providers::ProviderBuilder::new().connect_http(chain::url());
+    let Ok(price) = chain::gas_price(&p).await else {
         return 50_000;
     };
     let est_wei = U256::from(price).saturating_mul(U256::from(chain::WRITE_GAS)).saturating_mul(U256::from(2u64));
     gas_wei_to_micros(est_wei)
 }
 
-/// Runs a listing gas write (`postRoot`, `Listings.show`, `relistEntry`) within the opt-in daily listing budget
-/// (`rpc::within_budget`), recording the gas spent on a live network into `<chain>/listing-spend.json`.
+/// Maximum gas wei allowed across a dev-buy sequence (`swap_usdc_for_unb` + `launch_units`) under an opt-in daily
+/// listing budget: uses the full remaining daily budget above the dev-buy principal rather than clamping to a tight
+/// spot-price estimate (which previously aborted `launch_units` after `swap_usdc_for_unb` succeeded, stranding
+/// swapped UNB even with a large daily budget). Returns `U256::MAX` on devnet or when no daily budget is set.
+pub fn dev_buy_total_gas_cap_wei(live: bool, budget: Option<f64>, spent_before_micros: u64, principal_micros: u64) -> U256 {
+    if !live || budget.is_none() {
+        return U256::MAX;
+    }
+    let rem = remaining_micros(budget, spent_before_micros).unwrap_or(0);
+    micros_to_gas_wei(rem.saturating_sub(principal_micros))
+}
+
+/// Runs a listing gas write (`postRoot`, `Listings.show`, `relistEntry`, `stake_first_buys`) within the opt-in daily
+/// listing budget (`rpc::within_budget`), atomically reserving gas headroom under `ListingHold` before broadcasting
+/// and reconciling to exact gas spent afterwards so concurrent callers cannot race past the daily cap.
 pub async fn within_listing_gas_budget<T, F>(work: F) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, String>>,
@@ -295,27 +348,33 @@ where
         return work.await;
     }
     let budget = store::load_settings().listing_budget();
-    let spent = spent_today()?;
-    let cap_wei = match budget {
-        None => U256::MAX,
-        Some(b) => {
-            let rem = remaining_micros(Some(b), spent.spent_micros).unwrap_or(0);
-            if rem == 0 {
-                return Err(budget_reached_error(b, spent.spent_micros));
-            }
-            micros_to_gas_wei(rem)
-        }
+    let est = estimate_write_gas_micros().await;
+    let hold = ListingHold::reserve_up_to(est, budget)?;
+    let cap_wei = if budget.is_some() {
+        micros_to_gas_wei(hold.reserved_micros())
+    } else {
+        U256::MAX
     };
     let (res, gas_spent) = rpc::within_budget(cap_wei, work).await;
-    if !gas_spent.is_zero() {
-        record_gas_spend(spent.day, gas_spent);
-    }
+    let gas_micros = gas_wei_to_micros(gas_spent);
     match res {
-        Ok(v) => Ok(v),
-        Err(e) if budget.is_some() && e.contains("left of the budget it is held to") => {
-            Err(budget_reached_error(budget.unwrap_or(0.0), spent.spent_micros.saturating_add(gas_wei_to_micros(gas_spent))))
+        Ok(v) => {
+            hold.commit_actual(gas_micros);
+            Ok(v)
         }
-        Err(e) => Err(e),
+        Err(e) if rpc::unsettled(&e) => {
+            hold.keep_reserved();
+            Err(e)
+        }
+        Err(e) if budget.is_some() && e.contains("left of the budget it is held to") => {
+            hold.commit_actual(gas_micros);
+            let spent_now = spent_today().map(|s| s.spent_micros).unwrap_or(gas_micros);
+            Err(budget_reached_error(budget.unwrap_or(0.0), spent_now))
+        }
+        Err(e) => {
+            hold.commit_actual(gas_micros);
+            Err(e)
+        }
     }
 }
 
@@ -463,5 +522,50 @@ mod tests {
         assert_eq!(gas_wei_to_micros(U256::ZERO), 0);
         assert_eq!(gas_wei_to_micros(U256::from(1u64)), 1, "1 wei rounds up to 1 micro-USDC");
         assert_eq!(gas_wei_to_micros(micros_to_gas_wei(25_000)), 25_000);
+    }
+
+    /// Regression (Nov 27 vs staging, M3): `dev_buy_total_gas_cap_wei` must allow the remaining daily budget above
+    /// principal (not clamp to a 2-write spot estimate that strands swapped UNB), and concurrent `reserve_up_to_in`
+    /// reservations must never race past the daily listing cap.
+    #[test]
+    fn dev_buy_gas_cap_uses_remaining_budget_and_concurrent_gas_reservations_never_overshoot() {
+        // $100 daily budget with $5 principal leaves $95 of gas headroom rather than a tiny $0.05 spot clamp.
+        let cap_100 = dev_buy_total_gas_cap_wei(true, Some(100.0), 0, 5_000_000);
+        assert_eq!(gas_wei_to_micros(cap_100), 95_000_000);
+        // Tight $1.00 budget with $0.50 spent and $0.46 principal strictly caps gas at $0.04.
+        let cap_tight = dev_buy_total_gas_cap_wei(true, Some(1.0), 500_000, 460_000);
+        assert_eq!(gas_wei_to_micros(cap_tight), 40_000);
+        // Devnet or uncapped budget imposes no artificial gas cap.
+        assert_eq!(dev_buy_total_gas_cap_wei(false, Some(1.0), 0, 0), U256::MAX);
+        assert_eq!(dev_buy_total_gas_cap_wei(true, None, 0, 0), U256::MAX);
+
+        // Concurrent listing gas reservations against a $0.05 daily cap cannot sum past 50_000 micros.
+        let home = store::scratch_home("listing-budget-race");
+        let path = home.join("arc-mainnet/listing-spend.json");
+        let day = 20_451;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let p = path.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                reserve_up_to_in(&p, day, 30_000, Some(0.05))
+            }));
+        }
+        let mut reserved_sum = 0u64;
+        let mut refused = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(n) => reserved_sum += n,
+                Err(e) => {
+                    assert!(stopped_for_budget(&e), "unexpected error: {e}");
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!(reserved_sum, 50_000, "exact cap reserved across concurrent callers");
+        assert_eq!(refused, 4, "4 of 6 callers refused once $0.05 cap was reserved");
+        assert_eq!(spent_today_in(&path, day).unwrap().spent_micros, 50_000);
     }
 }

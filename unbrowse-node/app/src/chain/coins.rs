@@ -968,7 +968,11 @@ async fn swap_usdc_for_unb(
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
     let pool = UnbPool::new(d.pool, &p);
-    let quoted = pool.steadyQuoteUnbOut(usdc_in).call().await.unwrap_or(U256::ZERO);
+    let mut quoted = pool.steadyQuoteUnbOut(usdc_in).call().await.unwrap_or(U256::ZERO);
+    if quoted.is_zero() {
+        let _ = super::sample_pool_if_held(chain, keys).await;
+        quoted = pool.steadyQuoteUnbOut(usdc_in).call().await.unwrap_or(U256::ZERO);
+    }
     if quoted.is_zero() {
         return Ok(false);
     }
@@ -1035,6 +1039,15 @@ struct PreparedDevBuy {
     hold: crate::listing_budget::ListingHold,
 }
 
+/// Whether a zero `steadyQuoteUnbOut` during an active auto-stake / dev-buy write should trigger a one-shot
+/// `sample_pool_if_held` to clear TWAP drift: only when the wallet holds spendable USDC above the gas reserve
+/// (never on a $0/idle wallet) and any opt-in daily listing budget still has room.
+fn should_sample_pool_for_auto_stake(inputs: &AutoStakeInputs, budget: Option<f64>, spent_micros: u64) -> bool {
+    inputs.unb_per_usdc.is_zero()
+        && !inputs.wallet_usdc.saturating_sub(inputs.gas_reserve_usdc).is_zero()
+        && crate::listing_budget::allows_upfront_spend(budget, spent_micros, 1)
+}
+
 /// Plans, reserves against `listing-spend.json`, and swaps missing USDC -> UNB for a listing's `coin.dev-buy`,
 /// respecting `Settings::listing_budget_usdc_per_day` (`None` = unlimited by default). Returns `Ok(None)` cleanly
 /// when the wallet has `$0` / below dust floor or today's opt-in daily listing budget is spent.
@@ -1047,19 +1060,21 @@ async fn prepare_dev_buy_unb(
     swap: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<Option<PreparedDevBuy>, String> {
     let d = chain.deployed()?;
-    let spent = crate::listing_budget::spent_today()?;
-    let inputs = auto_stake_inputs(chain, keys, bps).await?;
+    let mut spent = crate::listing_budget::spent_today()?;
+    let mut inputs = auto_stake_inputs(chain, keys, bps).await?;
+    if should_sample_pool_for_auto_stake(&inputs, budget, spent.spent_micros) {
+        let _ = crate::listing_budget::within_listing_gas_budget(super::sample_pool_if_held(chain, keys)).await;
+        spent = crate::listing_budget::spent_today()?;
+        inputs = auto_stake_inputs(chain, keys, bps).await?;
+    }
     let gas_headroom = crate::listing_budget::estimate_dev_buy_gas_micros().await;
     let (plan, est_charge_micros) = crate::listing_budget::plan_dev_buy(inputs, budget, spent.spent_micros, gas_headroom);
     if plan.spend_unb.is_zero() {
         return Ok(None);
     }
+    let est_principal_micros = crate::listing_budget::unb_to_usdc_micros_ceil(plan.spend_unb, inputs.unb_per_usdc).unwrap_or(0);
     let hold = crate::listing_budget::ListingHold::reserve(est_charge_micros, budget)?;
-    let total_gas_cap = if live().is_some() && budget.is_some() {
-        crate::listing_budget::micros_to_gas_wei(gas_headroom)
-    } else {
-        U256::MAX
-    };
+    let total_gas_cap = crate::listing_budget::dev_buy_total_gas_cap_wei(live().is_some(), budget, spent.spent_micros, est_principal_micros);
     let mut swapped_micros = 0u64;
     let mut swap_gas_wei = U256::ZERO;
     if !plan.swap_usdc.is_zero() {
@@ -1126,7 +1141,11 @@ async fn prepare_auto_stake_unb(
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let me = owner_signer(keys)?.address();
-    let inputs = auto_stake_inputs(chain, keys, bps).await?;
+    let mut inputs = auto_stake_inputs(chain, keys, bps).await?;
+    if should_sample_pool_for_auto_stake(&inputs, None, 0) {
+        let _ = super::sample_pool_if_held(chain, keys).await;
+        inputs = auto_stake_inputs(chain, keys, bps).await?;
+    }
     let one_usdc = inputs.one_usdc;
     let unb_per_usdc = inputs.unb_per_usdc;
     let (plan, mut cap_hold) = match agent_cap {
@@ -1393,7 +1412,9 @@ async fn stake_first_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec<St
             if units.is_zero() {
                 return Ok("none".to_string());
             }
-            stake_units(chain, keys, entry, units, b.delay).await.map(|done| done.tx)
+            crate::listing_budget::within_listing_gas_budget(stake_units(chain, keys, entry, units, b.delay))
+                .await
+                .map(|done| done.tx)
         }
         .await;
         match staked {
@@ -1409,6 +1430,7 @@ async fn stake_first_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec<St
                     sent.push(tx);
                 }
             }
+            Err(e) if crate::listing_budget::stopped_for_budget(&e) => {}
             Err(e) => eprintln!("coins: staking the first buy of entry {entry:#x}: {e}"),
         }
     }
@@ -3025,5 +3047,33 @@ mod tests {
         assert_eq!(v["what"], "Search Hacker News stories");
         assert_eq!(v["route_id"], "r-hn");
         crate::apischema::check(&crate::apischema::r("Holding"), &v, &crate::apischema::types()).unwrap();
+    }
+
+    /// Regression (Nov 27 vs staging, M4): when `steadyQuoteUnbOut` is 0 due to TWAP drift, an active auto-stake /
+    /// dev-buy with spendable USDC and available budget samples the pool once rather than silently stalling, while an
+    /// idle/$0 wallet or a $0/exhausted listing budget never spends gas sampling.
+    #[test]
+    fn twap_drift_samples_only_for_funded_active_auto_stakes_within_budget() {
+        let funded_drifted = AutoStakeInputs {
+            held_unb: U256::ZERO,
+            wallet_usdc: U256::from(5_000_000u64),
+            gas_reserve_usdc: U256::from(250_000u64),
+            unb_per_usdc: U256::ZERO,
+            one_usdc: U256::from(1_000_000u64),
+            min_swap_usdc: U256::from(50_000u64),
+            bps: 100,
+        };
+        assert!(should_sample_pool_for_auto_stake(&funded_drifted, None, 0), "funded uncapped auto-stake samples drifted TWAP");
+        assert!(should_sample_pool_for_auto_stake(&funded_drifted, Some(5.0), 0), "funded budgeted dev-buy samples drifted TWAP");
+        assert!(!should_sample_pool_for_auto_stake(&funded_drifted, Some(0.0), 0), "$0 listing budget never spends gas sampling");
+        assert!(!should_sample_pool_for_auto_stake(&funded_drifted, Some(1.0), 1_000_000), "exhausted budget never samples");
+
+        let mut already_quoted = funded_drifted;
+        already_quoted.unb_per_usdc = U256::from(1_000u64);
+        assert!(!should_sample_pool_for_auto_stake(&already_quoted, None, 0), "non-zero steady quote needs no sample");
+
+        let mut zero_wallet = funded_drifted;
+        zero_wallet.wallet_usdc = U256::from(200_000u64); // below gas reserve
+        assert!(!should_sample_pool_for_auto_stake(&zero_wallet, None, 0), "idle/gas-only wallet never samples");
     }
 }
