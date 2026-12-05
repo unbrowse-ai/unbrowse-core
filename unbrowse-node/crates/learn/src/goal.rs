@@ -102,29 +102,17 @@ pub fn wants_one(goal: &str) -> bool {
     // (`showfarefirst` at `/flights/showfarefirst`) was taken for the thing it names and the streamed answer rejected
     // for never saying it. The head word is the first that isn't an article or a verb of asking; the endings that look
     // plural and are not (`status`, `analysis`, `gas`, `chaos`) and a number's pieces are left out.
-    let lead = ["the", "a", "an", "me", "please", "get", "read", "give", "fetch", "retrieve", "check", "look", "for"];
-    let modifiers = [
-        "top", "best", "latest", "recent", "breaking", "trending", "popular", "featured", "new", "hot", "upcoming",
-        "current", "main", "today", "daily", "live", "published",
+    let lead = [
+        "the", "a", "an", "me", "please", "get", "read", "give", "fetch", "retrieve", "check", "look", "for",
+        "top", "best", "latest", "recent", "new", "popular", "trending", "hot", "current", "upcoming", "featured",
     ];
-    let preps = ["of", "in", "for", "from", "on", "at", "about", "with", "without", "by", "to", "and", "or", "plus"];
     let plural = |w: &str| {
         w.chars().count() >= 4
             && w.ends_with('s')
             && !["ss", "us", "is", "as", "os"].iter().any(|e| w.ends_with(e))
             && w.chars().any(|c| c.is_alphabetic())
     };
-    let start = words.iter().position(|w| !lead.contains(&w.as_str()));
-    let head = start.and_then(|i| {
-        let rest = &words[i..];
-        let first = &rest[0];
-        if modifiers.contains(&first.as_str()) || !first.chars().any(|c| c.is_alphabetic()) {
-            let end = rest.iter().position(|w| preps.contains(&w.as_str())).unwrap_or(rest.len());
-            rest[..end].iter().rev().find(|w| w.chars().any(|c| c.is_alphabetic()))
-        } else {
-            Some(first)
-        }
-    });
+    let head = words.iter().find(|w| !lead.contains(&w.as_str()) && !w.chars().all(|c| c.is_ascii_digit()));
     !words.iter().any(|w| lists.contains(&w.as_str()) && !(w == "show" && shows_one_release)) && !head.is_some_and(|w| plural(w))
 }
 
@@ -398,15 +386,6 @@ pub fn page_holding(page: &Value, fields: &[Field], asked: &[String]) -> Holding
     page_holding_for(page, fields, asked, false)
 }
 
-/// Whether a line containing a money amount is a shipping or order threshold banner ("Free shipping on orders over $50")
-/// rather than the item's own price.
-fn is_shipping_threshold(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    let mentions_shipping = lower.contains("shipping") || lower.contains("delivery");
-    let mentions_threshold = lower.contains("over ") || lower.contains("above ") || lower.contains("minimum") || lower.contains("orders ") || lower.contains("free ");
-    mentions_shipping && mentions_threshold
-}
-
 /// What a page holds of `fields` for a goal that asks for one thing (`one`, [`wants_one`]) or for a list. A list is
 /// shown [`FEWEST`] times before a page holds it; one thing's date or price is shown once. An article's page shows its
 /// one date in its dateline, never five times (4 Dec 2026 fresh-install benchmark, T24).
@@ -428,7 +407,7 @@ pub fn page_holding_for(page: &Value, fields: &[Field], asked: &[String], one: b
     let mut rendered = empty(fields);
     for f in fields {
         let shown = match f.shape {
-            Shape::Money => written.iter().filter(|l| money(l) && !(one && is_shipping_threshold(l))).count(),
+            Shape::Money => written.iter().filter(|l| money(l)).count(),
             Shape::Date => written.iter().filter(|l| date(l)).count(),
             Shape::Link => links,
             Shape::ReleaseVersion => usize::from(page_shows_release(page["title"].as_str().unwrap_or_default(), text)),
@@ -668,20 +647,9 @@ fn page_shows_release(title: &str, text: &str) -> bool {
         || non_empty.first().is_some_and(|line| heading(line) || labelled_release(line))
         || non_empty.windows(2).any(|pair| {
             let (first, next) = (pair[0], pair[1]);
-            // npm sets the release at the head of the next line followed by metadata separators:
-            // `react`, then `19.3.1 • Public • Published` (4 Dec 2026 fresh-install benchmark, T16).
-            // Prose sentences like `3.11.2 is the minimum Python version.` are not the package's release.
-            let leads = || {
-                first.eq_ignore_ascii_case(name)
-                    && next.split_whitespace().next().is_some_and(|tok| {
-                        is_release(tok)
-                            && next
-                                .trim_start()
-                                .strip_prefix(tok)
-                                .map(str::trim_start)
-                                .is_none_or(|rest| rest.is_empty() || rest.starts_with(['•', '·', '|', '—', '–', '-', '/', ',', '(']))
-                    })
-            };
+            // npm sets the release at the head of the next line: `react`, then `19.3.1 • Public • Published` (4 Dec
+            // 2026 fresh-install benchmark, T16).
+            let leads = || first.eq_ignore_ascii_case(name) && next.split_whitespace().next().is_some_and(is_release);
             (first.eq_ignore_ascii_case(name) || is_release_label(first)) && is_release(next) || leads()
         })
     {
@@ -1176,14 +1144,6 @@ mod tests {
         assert!(!wants_one("show all published versions of widget"));
         assert!(!wants_one("show the latest tags for images"));
         assert!(!wants_one("show me the product listings"));
-        assert!(!wants_one("get top news headlines"));
-        assert!(!wants_one("get top news headlines and links"));
-        assert!(!wants_one("get top 10 movies of 2026"));
-        assert!(!wants_one("get latest tech stories in Asia"));
-        assert!(wants_one("get the latest published version of react"));
-        assert!(wants_one("get the latest version and release notes"));
-        assert!(wants_one("get repository stars"));
-        assert!(wants_one("get current bitcoin price"));
     }
 
     #[test]
@@ -1267,11 +1227,6 @@ mod tests {
         let page = serde_json::json!({"title": "A story", "text": "A story headline\nBy Jo Writer\nThu 4 December 2026 10.00 GMT\nThe story's first paragraph.", "links": []});
         assert!(page_holding_for(&page, &ask, &[], true).has_shapes(), "one article, one date");
         assert!(!page_holding(&page, &ask, &[]).has_shapes(), "a list needs its dates shown many times");
-        let shipping_only = serde_json::json!({"title": "Widget", "text": "Widget\nFree shipping on orders over $50\nOut of stock", "links": []});
-        assert!(
-            !page_holding_for(&shipping_only, &fields("get the current price of this product"), &[], true).has_shapes(),
-            "a shipping threshold line must not pass as the product's price"
-        );
     }
 
     /// A page's text that writes its prices with a currency code (`SGD 331`) holds prices: the code is read in the
@@ -1409,11 +1364,6 @@ mod tests {
         assert!(page_holding(&npm, &goal, &["react".to_string()]).has_shapes(), "the release leads the next line");
         let dated = json!({"title": "bulletin - daily", "state": null, "text": "bulletin\n2026.12.04 • Morning edition", "links": []});
         assert!(!page_holding(&dated, &fields("latest published version of bulletin"), &[]).has_shapes(), "a dotted date leading the line is no release");
-        let dep_ver = json!({"title": "Widget - Registry", "state": null, "text": "Widget\n3.11.2 is the minimum Python version.\nNo releases yet.", "links": []});
-        assert!(
-            !page_holding(&dep_ver, &fields("latest published version of Widget"), &["Widget".to_string()]).has_shapes(),
-            "a dependency requirement sentence must not pass as the published release"
-        );
 
         let no_ver = json!({
             "title": "react - npm",

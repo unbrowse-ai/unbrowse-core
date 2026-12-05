@@ -1339,17 +1339,9 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     match try_launch_chrome_on(chrome_path, options, first) {
         Err(e) => match fallback_after(first, &e, windows) {
             Some(next) => {
+                PIPE_SILENT.store(true, std::sync::atomic::Ordering::Relaxed);
                 let _ = writeln!(std::io::stderr(), "[chrome] {e}; trying its debugger on a port instead");
-                try_launch_chrome_on(chrome_path, options, next)
-                    .inspect(|_| {
-                        // Only remember the fallback after the port launch succeeds, and only for a silent-pipe
-                        // timeout (10 s each); a closed pipe fails immediately and should retry the authenticated
-                        // pipe relay on later launches rather than permanently downgrading them.
-                        if e.starts_with(PIPE_TIMEOUT) {
-                            PIPE_SILENT.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    })
-                    .map_err(|port| format!("{e}; on a port: {port}"))
+                try_launch_chrome_on(chrome_path, options, next).map_err(|port| format!("{e}; on a port: {port}"))
             }
             None => Err(e),
         },

@@ -41,7 +41,7 @@
 "type": "Fetch",
 "request_mime": null,
 "request_body": null,
-"response_body": "{\"tokens\": [{\"name\": \"consent_id\", \"token\": \"REDACTED_CONSENT_TOKEN\", \"expiresIn\": 63072000}], \"lastSync\": 1796402273}"
+"response_body": "{\"tokens\": [{\"name\": \"consent_id\", \"token\": \"eyJraWQiOiI1NzQ0MTIxYy04Yzc5LTQxOWEtODZmNi1jZjAzNjFkYmVkMDQiLCJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL3d3dy5za3lzY2FubmVyLm5ldC9zdHRjL2NvbnNlbnQvandrcy9wcm9kLyIsImh0dHBzOi8vc2t5c2Nhbm5lci5uZXQvY29uc2VudF9pZCI6IjllYTRmMDkwLTk5NTQtNDhkZS04YWQ2LTlhMzhmZGNhMTEzOSIsImh0dHBzOi8vc2t5c2Nhbm5lci5uZXQvanRpIjoiYzIyOTU4NTktNGU5Zi00N2ExLTk4NTEtYjAwNzIwNDgzYjYyIiwiaWF0IjoxNzk2NDAyMjczLCJleHAiOjE\", \"expiresIn\": 63072000}], \"lastSync\": 1796402273}"
 },
 {
 "method": "GET",
@@ -80,7 +80,7 @@
 "mime": "application/json",
 "type": "Fetch",
 "request_mime": "application/json",
-"request_body": "{\"swb_consent\": \"REDACTED_SWB_CONSENT\"}",
+"request_body": "{\"swb_consent\": \"eyJlbnZpcm9ubWVudENvZGUiOiJwcm9kdWN0aW9uIiwiaGFzVW5yZWNvcmRlZE9wdEluQ29uc2VudCI6ZmFsc2UsImlkZW50aXRpZXMiOnsiY29uc2VudF9pZCI6IjllYTRmMDkwLTk5NTQtNDhkZS04YWQ2LTlhMzhmZGNhMTEzOSIsInN3Yl93ZWJfcHJvZHVjdGlvbiI6IjI5NDIxZjg4LTY5MWMtNGUzYy05MGVjLWY2NTdjMDM3OTRmMiJ9LCJpbnRlcmFjdGl2ZSI6ZmFsc2UsImp1cmlzZGljdGlvbkNvZGUiOiJzaW5nYXBvcmUiLCJwcm9wZXJ0eUNvZGUiOiJ3ZWJfcHJvZHVjdGlvbiIsInB1cnBvc2VzIjp7fSwic2V0Q29uc2Vu\"}",
 "response_body": "{\"tokens\": [{\"name\": \"tracking_id\", \"token\": null, \"expiresIn\": 0}, {\"name\": \"ads_id\", \"token\": null, \"expiresIn\": 0}], \"lastSync\": 1796402277}"
 },
 {
@@ -90,7 +90,7 @@
 "mime": "application/json",
 "type": "Fetch",
 "request_mime": "application/json",
-"request_body": "{\"swb_consent\": \"REDACTED_SWB_CONSENT\"}",
+"request_body": "{\"swb_consent\": \"eyJjb2xsZWN0ZWRBdCI6MTc5NjQwMjI3NywiY29udGV4dCI6eyJjb25maWd1cmF0aW9uSWQiOiJjMnQ1YzJOaGJtNWxjbDlsZFM5M1pXSmZjSEp2WkhWamRHbHZiaTl3Y205a2RXTjBhVzl1TDNOcGJtZGhjRzl5WlM5bGJpMUhRaTh4TnprMk1qSTJOalV6Iiwic291cmNlIjoibGVnYWxCYXNpc0RlZmF1bHQifSwiZW52aXJvbm1lbnRDb2RlIjoicHJvZHVjdGlvbiIsImlkZW50aXRpZXMiOnsiY29uc2VudF9pZCI6IjllYTRmMDkwLTk5NTQtNDhkZS04YWQ2LTlhMzhmZGNhMTEzOSIsInN3Yl93ZWJfcHJvZHVjdGlvbiI6IjI5NDIx\"}",
 "response_body": "{\"tokens\": [{\"name\": \"tracking_id\", \"token\": null, \"expiresIn\": 0}, {\"name\": \"ads_id\", \"token\": null, \"expiresIn\": 0}], \"lastSync\": 1796402278}"
 }
 ]
