@@ -1742,13 +1742,18 @@ fn held_across(trace: &Trace, name: &str, value: &str) -> bool {
     (sent == 1 || calls_of.values().any(|&n| n > 1)) && calls_of.contains_key(value)
 }
 
-/// The walk's sendings of the header `name`: how many there were, and on how many calls each value went out. A sending
-/// is a call (method, URL, request body) and the value it carried, so the same call seen twice with the same value (a
-/// service worker's relay of the page's own request) is one. The one reader for "was this value kept, or made anew"
-/// ([`held_across`], [`made_per_call`]).
-fn sendings(trace: &Trace, name: &str) -> (usize, HashMap<String, usize>) {
+/// The walk's sendings of the header `name` (optionally scoped to `host`): how many there were, and on how many calls
+/// each value went out. A sending is a call (method, URL, request body) and the value it carried, so the same call seen
+/// twice with the same value (a service worker's relay of the page's own request) is one. The one reader for "was this
+/// value kept, or made anew" ([`held_across`], [`made_per_call`], [`made_per_call_on`]).
+fn sendings_on(trace: &Trace, host: Option<&str>, name: &str) -> (usize, HashMap<String, usize>) {
     let mut seen: std::collections::HashSet<(&str, &str, Option<&str>, String)> = std::collections::HashSet::new();
     for e in &trace.exchanges {
+        if let Some(h) = host {
+            if !e.url.host_str().is_some_and(|eh| eh.eq_ignore_ascii_case(h)) {
+                continue;
+            }
+        }
         for s in slots(e) {
             if matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name)) {
                 seen.insert((e.method.as_str(), e.url.as_str(), e.request_body.as_deref(), s.value));
@@ -1762,18 +1767,32 @@ fn sendings(trace: &Trace, name: &str) -> (usize, HashMap<String, usize>) {
     (seen.len(), calls_of)
 }
 
-/// Whether the walk shows the page writing the header `name` anew on each call: sent on two calls at least, and no
-/// value went out on two different calls. Such a value is computed per call; a route that keeps one and sends it again
-/// sends a value the page would never have sent, and the site may refuse it.
+fn sendings(trace: &Trace, name: &str) -> (usize, HashMap<String, usize>) {
+    sendings_on(trace, None, name)
+}
+
+/// Headers that carry session/auth credentials and must never be demoted into plaintext `Class::Unconfirmed` on disk.
+fn is_credential_header(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "authorization" | "proxy-authorization" | "cookie")
+}
+
+/// Whether the walk shows the page writing the header `name` anew on each call (optionally scoped to `host`): sent on
+/// two calls at least, and no value went out on two different calls. Such a value is computed per call; a route that
+/// keeps one and sends it again sends a value the page would never have sent, and the site may refuse it.
 ///
-/// A request's content type is never one: it says how that request's body is written (the classifier keeps each
-/// request's own), so two calls that send two kinds of body show two values without either being made per call.
-pub fn made_per_call(trace: &Trace, name: &str) -> bool {
-    if name.eq_ignore_ascii_case("content-type") {
+/// A request's content type, browser-written framing headers (`BrowsersOwn`), and session credential headers
+/// (`authorization`, `proxy-authorization`, `cookie`) are never per-call signatures.
+pub fn made_per_call_on(trace: &Trace, host: Option<&str>, name: &str) -> bool {
+    let browsers = crate::slots::BrowsersOwn::of(trace);
+    if name.eq_ignore_ascii_case("content-type") || is_credential_header(name) || browsers.wrote(name, "") {
         return false;
     }
-    let (sent, calls_of) = sendings(trace, name);
+    let (sent, calls_of) = sendings_on(trace, host, name);
     sent >= 2 && calls_of.values().all(|&n| n == 1)
+}
+
+pub fn made_per_call(trace: &Trace, name: &str) -> bool {
+    made_per_call_on(trace, None, name)
 }
 
 /// The values a route sends that nothing on it makes again from inputs (`route.value-dag`): a value only the page's
@@ -1783,6 +1802,53 @@ pub fn made_per_call(trace: &Trace, name: &str) -> bool {
 pub fn opaque_leaves(graph: &Graph, trace: &Trace) -> Vec<(usize, String, &'static str)> {
     // One reader of where a value comes from: the way the route's body makes it (`body::sources`).
     crate::body::opaque_leaves(graph, trace)
+}
+
+fn step_host_of<'a>(exchange: usize, parsed: &'a Option<url::Url>, trace: &'a Trace) -> Option<&'a str> {
+    parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .or_else(|| trace.exchanges.get(exchange).and_then(|e| e.url.host_str()))
+}
+
+fn path_matches_template(actual: &str, template: &str) -> bool {
+    let a: Vec<&str> = actual.trim_matches('/').split('/').collect();
+    let t: Vec<&str> = template.trim_matches('/').split('/').collect();
+    a.len() == t.len()
+        && a.iter().zip(t.iter()).all(|(av, tv)| {
+            *av == *tv
+                || (tv.contains('{') && tv.contains('}'))
+                || (tv.contains("%7B") && tv.contains("%7D"))
+                || (tv.contains("%7b") && tv.contains("%7d"))
+        })
+}
+
+fn step_exchange_in<'a>(step: &Step, parsed: &Option<url::Url>, trace: &'a Trace) -> Option<&'a Exchange> {
+    let matches_exact = |e: &Exchange| {
+        e.method.eq_ignore_ascii_case(&step.method)
+            && parsed.as_ref().is_none_or(|u| e.url.host_str() == u.host_str() && e.url.path() == u.path())
+    };
+    let matches_template = |e: &Exchange| {
+        e.method.eq_ignore_ascii_case(&step.method)
+            && parsed
+                .as_ref()
+                .is_none_or(|u| e.url.host_str() == u.host_str() && path_matches_template(e.url.path(), u.path()))
+    };
+    let matches_host = |e: &Exchange| {
+        e.method.eq_ignore_ascii_case(&step.method)
+            && parsed.as_ref().is_none_or(|u| e.url.host_str() == u.host_str())
+    };
+    if let Some(ex) = trace.exchanges.get(step.exchange).filter(|e| matches_exact(e) || matches_template(e)) {
+        return Some(ex);
+    }
+    trace
+        .exchanges
+        .iter()
+        .find(|e| matches_exact(e))
+        .or_else(|| trace.exchanges.iter().find(|e| matches_template(e)))
+        .or_else(|| trace.exchanges.get(step.exchange).filter(|e| matches_host(e)))
+        .or_else(|| trace.exchanges.iter().find(|e| matches_host(e)))
+        .or_else(|| trace.exchanges.get(step.exchange))
 }
 
 /// The headers a route keeps as one value although the walk shows the page writing them anew on every call: a field of
@@ -1797,6 +1863,8 @@ pub fn kept_though_made_per_call(graph: &Graph, trace: &Trace) -> Vec<(usize, St
         if step.needs_browser {
             continue;
         }
+        let parsed = url::Url::parse(&step.url).ok();
+        let step_host = step_host_of(step.exchange, &parsed, trace);
         for f in &step.fields {
             let Loc::Header(name) = &f.loc else { continue };
             let class = match f.class {
@@ -1804,7 +1872,7 @@ pub fn kept_though_made_per_call(graph: &Graph, trace: &Trace) -> Vec<(usize, St
                 Class::Minted { .. } => "the session's",
                 _ => continue,
             };
-            if made_per_call(trace, name) {
+            if made_per_call_on(trace, step_host, name) {
                 out.push((i, name.to_ascii_lowercase(), class));
             }
         }
@@ -1820,10 +1888,14 @@ pub fn keep_per_call_values_for_a_producer(graph: &mut Graph, trace: &Trace) -> 
     let mut put_back: Vec<String> = Vec::new();
     for step in &mut graph.steps {
         // The value put back is the one this step's own request carried, never another call's of the same name.
-        let own = trace.exchanges.get(step.exchange).map(slots).unwrap_or_default();
+        // Prefer `step.url` over `trace.exchanges[step.exchange]` because callers like `route_of_by` pass the raw
+        // walk while `step.exchange` indexes the filtered trace built by `graph::build`.
+        let parsed = url::Url::parse(&step.url).ok();
+        let step_host = step_host_of(step.exchange, &parsed, trace);
+        let own = step_exchange_in(step, &parsed, trace).map(slots).unwrap_or_default();
         for f in &mut step.fields {
             let Loc::Header(name) = &f.loc else { continue };
-            if !matches!(f.class, Class::Minted { .. } | Class::Constant { .. }) || !made_per_call(trace, name) {
+            if !matches!(f.class, Class::Minted { .. } | Class::Constant { .. }) || !made_per_call_on(trace, step_host, name) {
                 continue;
             }
             let walked = own.iter().find(|s| matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name))).map(|s| s.value.clone());
@@ -4091,5 +4163,152 @@ mod held_tests {
         assert_eq!(pairs.get(&1), None, "the search was never made there");
         let again = Trace { exchanges: vec![search("election"), ticker()], inputs: vec![] };
         assert_eq!(align(&first, &again).get(&1), Some(&0), "the same search for another word");
+    }
+
+    /// Regression (Nov 27 vs staging): `keep_per_call_values_for_a_producer` must scope sendings to the step's own host
+    /// and must never demote `authorization` from `Class::Minted` into plaintext `Class::Unconfirmed` on disk.
+    #[test]
+    fn authorization_and_cross_host_headers_are_never_demoted_to_plaintext_unconfirmed() {
+        let call = |url: &str, headers: Vec<(&str, &str)>| crate::trace::Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: headers.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(r#"{"ok":true}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        // Case A: two different hosts each send `x-client-key` once with their own value.
+        let cross_host = Trace {
+            exchanges: vec![
+                call("https://api.shop.example/items", vec![("x-client-key", "shop-token-aaaaaaaa")]),
+                call("https://metrics.other.example/ping", vec![("x-client-key", "other-token-bbbbbbbb")]),
+            ],
+            inputs: vec![],
+        };
+        let mut g_cross: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 0,
+                "method": "GET",
+                "url": "https://api.shop.example/items",
+                "status": 200,
+                "needs_browser": false,
+                "fields": [{ "loc": { "in": "header", "key": "x-client-key" }, "class": "minted", "name": "x-client-key" }]
+            }]
+        }))
+        .unwrap();
+        let demoted_cross = keep_per_call_values_for_a_producer(&mut g_cross, &cross_host);
+        assert!(demoted_cross.is_empty(), "different hosts must not make x-client-key look per-call: {demoted_cross:?}");
+        assert!(matches!(g_cross.steps[0].fields[0].class, Class::Minted { .. }));
+
+        // Case B: two different Bearer authorization tokens on the same host (e.g. token rotation mid-walk) must never
+        // be demoted into plaintext Class::Unconfirmed.
+        let rotated = Trace {
+            exchanges: vec![
+                call("https://api.shop.example/me", vec![("authorization", "Bearer secret-jwt-one-111111")]),
+                call("https://api.shop.example/orders", vec![("authorization", "Bearer secret-jwt-two-222222")]),
+            ],
+            inputs: vec![],
+        };
+        let mut g_auth: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 1,
+                "method": "GET",
+                "url": "https://api.shop.example/orders",
+                "status": 200,
+                "needs_browser": false,
+                "fields": [{ "loc": { "in": "header", "key": "authorization" }, "class": "minted", "name": "authorization" }]
+            }]
+        }))
+        .unwrap();
+        let demoted_auth = keep_per_call_values_for_a_producer(&mut g_auth, &rotated);
+        assert!(demoted_auth.is_empty(), "authorization must never be demoted to plaintext Unconfirmed: {demoted_auth:?}");
+        assert!(matches!(g_auth.steps[0].fields[0].class, Class::Minted { .. }));
+
+        // Case C: browser-written framing headers (`accept`, `priority`, `sec-fetch-mode`, `sec-fetch-dest`) that
+        // differ between a document navigation and an XHR on the same host must stay Constant, never Unconfirmed.
+        let mut doc = call("https://www.shop.example/item/1", vec![("accept", "text/html"), ("priority", "u=0, i"), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")]);
+        doc.resource_type = Some("Document".into());
+        let xhr = call("https://www.shop.example/api/item/1", vec![("accept", "*/*"), ("priority", "u=1, i"), ("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")]);
+        let same_host_framing = Trace { exchanges: vec![doc, xhr], inputs: vec![] };
+        let mut g_framing: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 0,
+                "method": "GET",
+                "url": "https://www.shop.example/item/1",
+                "status": 200,
+                "needs_browser": false,
+                "fields": [
+                    { "loc": { "in": "header", "key": "accept" }, "class": "constant", "value": "text/html" },
+                    { "loc": { "in": "header", "key": "priority" }, "class": "constant", "value": "u=0, i" },
+                    { "loc": { "in": "header", "key": "sec-fetch-mode" }, "class": "constant", "value": "navigate" },
+                    { "loc": { "in": "header", "key": "sec-fetch-dest" }, "class": "constant", "value": "document" }
+                ]
+            }]
+        }))
+        .unwrap();
+        let demoted_framing = keep_per_call_values_for_a_producer(&mut g_framing, &same_host_framing);
+        assert!(demoted_framing.is_empty(), "browser-written framing headers must never become Unconfirmed: {demoted_framing:?}");
+        assert!(g_framing.steps[0].fields.iter().all(|f| matches!(f.class, Class::Constant { .. })));
+
+        // Case D: when the caller passes the raw walk while `step.exchange` indexes a filtered trace (e.g. index 0 in
+        // the filtered trace points at `www.example.com` in the raw walk), host lookup must use `step.url` so per-call
+        // headers on `api.example.com` are still detected and demoted with the API exchange's value.
+        let raw_with_dropped_doc = Trace {
+            exchanges: vec![
+                call("https://www.example.com/search", vec![("accept", "text/html")]),
+                call("https://api.example.com/v1/items?p=1", vec![("x-req-sig", "sig-api-1")]),
+                call("https://api.example.com/v1/items?p=2", vec![("x-req-sig", "sig-api-2")]),
+            ],
+            inputs: vec![],
+        };
+        let mut g_shifted: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 0,
+                "method": "GET",
+                "url": "https://api.example.com/v1/items?p=1",
+                "status": 200,
+                "needs_browser": false,
+                "fields": [{ "loc": { "in": "header", "key": "x-req-sig" }, "class": "constant", "value": "sig-api-1" }]
+            }]
+        }))
+        .unwrap();
+        let demoted_shifted = keep_per_call_values_for_a_producer(&mut g_shifted, &raw_with_dropped_doc);
+        assert_eq!(demoted_shifted, vec!["x-req-sig".to_string()]);
+        assert!(matches!(&g_shifted.steps[0].fields[0].class, Class::Unconfirmed { value } if value == "sig-api-1"));
+
+        // Case E: templated step URL (`/api/items/{path[2]}`) must match `/api/items/42` (NOT earlier `/api/config`
+        // on the same host) when recalling its per-call header value, even when `step.exchange` index has shifted.
+        let templated_trace = Trace {
+            exchanges: vec![
+                call("https://api.example.com/api/config", vec![("x-req-sig", "sig-config")]),
+                call("https://api.example.com/api/items/42", vec![("x-req-sig", "sig-item-42")]),
+            ],
+            inputs: vec![],
+        };
+        for shifted_idx in [1usize, 0usize] {
+            let mut g_tpl: Graph = serde_json::from_value(serde_json::json!({
+                "provisional": false,
+                "steps": [{
+                    "exchange": shifted_idx,
+                    "method": "GET",
+                    "url": "https://api.example.com/api/items/{path[2]}",
+                    "status": 200,
+                    "needs_browser": false,
+                    "fields": [{ "loc": { "in": "header", "key": "x-req-sig" }, "class": "constant", "value": "sig-item-42" }]
+                }]
+            }))
+            .unwrap();
+            let demoted_tpl = keep_per_call_values_for_a_producer(&mut g_tpl, &templated_trace);
+            assert_eq!(demoted_tpl, vec!["x-req-sig".to_string()]);
+            assert!(matches!(&g_tpl.steps[0].fields[0].class, Class::Unconfirmed { value } if value == "sig-item-42"));
+        }
     }
 }

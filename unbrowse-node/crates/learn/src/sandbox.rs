@@ -1272,9 +1272,20 @@ const elementOf = (el) => {
     firstElementChild: () => elements()[0] || null, lastElementChild: () => elements().slice(-1)[0] || null, childElementCount: () => elements().length,
     parentElement: () => (el.parent >= 0 ? elementOf(tags[el.parent]) : null), parentNode: () => (el.parent >= 0 ? elementOf(tags[el.parent]) : fake),
     previousElementSibling: prevEl, previousSibling: prevEl, nextElementSibling: nextEl, nextSibling: nextEl,
-    className: () => el.attrs.class || '', classList: () => { const c = String(el.attrs.class || '').split(/\s+/).filter(Boolean); return Object.assign(c, { contains: (x) => c.includes(x) }); },
+    classList: () => {
+      const read = () => String(el.attrs.class || '').split(/\s+/).filter(Boolean);
+      const write = (arr) => { el.attrs.class = arr.join(' '); };
+      const c = read();
+      return Object.assign(c, {
+        contains: (x) => read().includes(String(x)),
+        add: (...xs) => { const cur = read(); for (const x of xs) { const s = String(x); if (s && !cur.includes(s)) cur.push(s); } write(cur); },
+        remove: (...xs) => { const drop = new Set(xs.map(String)); write(read().filter((x) => !drop.has(x))); },
+        toggle: (x, force) => { const s = String(x); const cur = read(); const has = cur.includes(s); const want = force === undefined ? !has : !!force; if (want && !has) cur.push(s); else if (!want && has) cur.splice(cur.indexOf(s), 1); write(cur); return want; },
+      });
+    },
   };
   for (const [k, f] of Object.entries(tree)) Object.defineProperty(merged, k, { configurable: true, enumerable: false, get: f });
+  Object.defineProperty(merged, 'className', { configurable: true, enumerable: false, get: () => el.attrs.class || '', set: (v) => { el.attrs.class = v == null ? '' : String(v); } });
   merged.querySelector = (sel) => { const t = below().find((x) => matches(x, sel)); return t ? elementOf(t) : null; };
   merged.querySelectorAll = (sel) => below().filter((x) => matches(x, sel)).map(elementOf);
   merged.getElementsByTagName = (t) => merged.querySelectorAll(t);
@@ -3318,8 +3329,10 @@ impl Warm {
     }
 }
 
-/// The pages kept booted, by what they were booted from.
-static WARM_PAGES: std::sync::Mutex<Vec<(u64, Warm)>> = std::sync::Mutex::new(Vec::new());
+/// The pages kept booted, by what they were booted from. Each key holds its own lock so calls on different pages run
+/// concurrently while concurrent calls to the same warm page serialize and share its runtime state.
+type WarmSlot = std::sync::Arc<std::sync::Mutex<Option<Warm>>>;
+static WARM_PAGES: std::sync::Mutex<Vec<(u64, WarmSlot)>> = std::sync::Mutex::new(Vec::new());
 
 /// A program's value for one call's fields (`ctx`) on the page-shaped runtime, as [`run_program_on_page`] makes it,
 /// from a page booted once and kept: the first call boots the page and keeps it; each later call with the same
@@ -3330,27 +3343,89 @@ pub fn run_program_on_page_warm(program: &str, ctx: &serde_json::Value, fingerpr
     warm_value(program, ctx, fingerprint, storage, page_url, html, answers, scripts).map(|(v, _)| v)
 }
 
+fn warm_slot_idle(slot: &WarmSlot) -> bool {
+    std::sync::Arc::strong_count(slot) == 1 && slot.try_lock().is_ok()
+}
+
+fn trim_warm_slots(held: &mut Vec<(u64, WarmSlot)>, max_len: usize) {
+    held.retain(|(_, s)| {
+        if std::sync::Arc::strong_count(s) > 1 {
+            return true;
+        }
+        match s.try_lock() {
+            Ok(guard) => guard.as_ref().is_some_and(|w| w.used.elapsed() < WARM_IDLE),
+            Err(_) => true,
+        }
+    });
+    while held.len() > max_len {
+        // Never evict a slot owned by an active or queued caller: removing its Arc would allow a concurrent caller
+        // for the same key to boot a duplicate runtime and lose page state. Overflow trims once idle.
+        let Some(evict) = held.iter().position(|(_, s)| warm_slot_idle(s)) else {
+            break;
+        };
+        held.remove(evict);
+    }
+}
+
+fn warm_slot_for(held: &mut Vec<(u64, WarmSlot)>, key: u64) -> WarmSlot {
+    trim_warm_slots(held, usize::MAX);
+    if let Some(i) = held.iter().position(|(k, _)| *k == key) {
+        let entry = held.remove(i);
+        let slot = entry.1.clone();
+        held.push(entry);
+        return slot;
+    }
+    trim_warm_slots(held, WARM_HELD.saturating_sub(1));
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    held.push((key, slot.clone()));
+    slot
+}
+
+struct TrimWarmOnDrop;
+
+impl Drop for TrimWarmOnDrop {
+    fn drop(&mut self) {
+        let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        trim_warm_slots(&mut held, WARM_HELD);
+    }
+}
+
 /// [`run_program_on_page_warm`], and whether this call booted the page.
 #[allow(clippy::too_many_arguments)]
 fn warm_value(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer], scripts: &[(String, String)]) -> Result<(String, bool), String> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (program, page_url, html, scripts, fingerprint.to_string(), serde_json::to_string(&storage.local).unwrap_or_default(), serde_json::to_string(&storage.session).unwrap_or_default()).hash(&mut h);
+    (
+        program,
+        page_url,
+        html,
+        scripts,
+        serde_json::to_string(answers).unwrap_or_default(),
+        fingerprint.to_string(),
+        serde_json::to_string(&storage.local).unwrap_or_default(),
+        serde_json::to_string(&storage.session).unwrap_or_default(),
+    )
+        .hash(&mut h);
     let key = h.finish();
-    {
+    // Declared BEFORE `slot` and `guard` so Rust drops `guard` (unlock), then `slot` (`strong_count -> 1`),
+    // and finally `_trim` (trims any idle overflow beyond `WARM_HELD`).
+    let _trim = TrimWarmOnDrop;
+    let slot = {
         let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|(_, w)| w.used.elapsed() < WARM_IDLE);
-        if let Some(i) = held.iter().position(|(k, _)| *k == key) {
-            let (_, mut warm) = held.remove(i);
+        warm_slot_for(&mut held, key)
+    };
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(warm) = guard.as_mut() {
+        if warm.used.elapsed() < WARM_IDLE {
             if let Some(v) = warm.call(ctx).filter(|v| !v.is_empty()) {
                 if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
                     eprintln!("   [sign] the page kept booted answered its function's call {}", warm.calls);
                 }
-                held.push((key, warm));
                 return Ok((v, false));
             }
-            // A page that stopped answering, or answered nothing: dropped (killed), and booted afresh below.
         }
+        // A page that expired, stopped answering, or answered nothing: dropped (killed), and booted afresh below.
+        *guard = None;
     }
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         // What the page kept booted is keyed on, part by part: a page booted again names the part that moved.
@@ -3391,11 +3466,7 @@ fn warm_value(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::
     if value.is_empty() {
         return Err("the program answered no value".to_string());
     }
-    let mut held = WARM_PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    while held.len() >= WARM_HELD {
-        held.remove(0);
-    }
-    held.push((key, warm));
+    *guard = Some(warm);
     Ok((value, true))
 }
 
@@ -5912,6 +5983,91 @@ mod tests {
             assert!(!p.starts_with(&home) && !home.starts_with(p), "{} opens the owner's home", p.display());
         }
         assert!(runtime, "the runtime itself may be started");
+    }
+
+    /// Regression (Nov 27 vs staging): parsed DOM elements in the sandbox prelude must support setting `className` in
+    /// strict mode and calling `classList.add/remove/toggle`, and warm page caching must include recorded `answers` in
+    /// its cache key.
+    #[test]
+    fn parsed_elements_support_writable_classname_and_classlist_mutations_in_strict_mode() {
+        let html = r#"<!doctype html><html><head></head><body><div id="app" class="init"></div></body></html>"#;
+        let program = r#"function sign(ctx) {
+            'use strict';
+            const el = document.getElementById('app');
+            el.className = 'booted';
+            el.classList.add('ready');
+            el.classList.toggle('active');
+            el.classList.remove('booted');
+            return el.className + '|' + el.classList.contains('ready') + '|' + el.classList.contains('booted');
+        }"#;
+        if runtime().is_some() {
+            let out = run_program_on_page(
+                program,
+                &serde_json::json!({ "path": "/test" }),
+                &serde_json::Value::Null,
+                &Storage::default(),
+                "https://spa.example/",
+                html,
+                &[],
+                &[],
+            )
+            .expect("strict-mode className and classList mutations must not throw");
+            assert_eq!(out, "ready active|true|false");
+
+            let a1 = vec![crate::signing::Answer { url: "https://spa.example/cfg".into(), status: 200, mime: "application/json".into(), body: r#"{"v":"one"}"#.into() }];
+            let a2 = vec![crate::signing::Answer { url: "https://spa.example/cfg".into(), status: 200, mime: "application/json".into(), body: r#"{"v":"two"}"#.into() }];
+            let prog_cfg = r#"async function sign(ctx) { const r = await fetch('https://spa.example/cfg'); const j = await r.json(); return j.v; }"#;
+            let v1 = run_program_on_page_warm(prog_cfg, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default(), "https://spa.example/warm-cfg", html, &a1, &[]).expect("v1");
+            let v2 = run_program_on_page_warm(prog_cfg, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default(), "https://spa.example/warm-cfg", html, &a2, &[]).expect("v2");
+            assert_eq!((v1.as_str(), v2.as_str()), ("one", "two"), "warm page cache must distinguish different recorded answers");
+
+            // Concurrent calls for the same warm-page key must serialize on one warm runtime instead of booting a
+            // duplicate runtime and resetting stateful counters.
+            let prog_seq = r#"async function sign(ctx) {
+                window.__seq = (window.__seq || 0) + 1;
+                await new Promise(r => setTimeout(r, 80));
+                return String(window.__seq);
+            }"#;
+            let url_seq = "https://spa.example/warm-concurrent-seq";
+            let (first_val, first_boot) = warm_value(prog_seq, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default(), url_seq, html, &[], &[]).expect("prime");
+            assert_eq!(first_val, "1");
+            assert!(first_boot);
+            let h1 = std::thread::spawn(move || {
+                warm_value(prog_seq, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default(), url_seq, html, &[], &[])
+            });
+            let h2 = std::thread::spawn(move || {
+                warm_value(prog_seq, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default(), url_seq, html, &[], &[])
+            });
+            let (r1, b1) = h1.join().unwrap().expect("t1");
+            let (r2, b2) = h2.join().unwrap().expect("t2");
+            assert!(!b1 && !b2, "concurrent same-key calls must reuse the already-warm runtime: b1={b1} b2={b2}");
+            let mut vals = vec![r1, r2];
+            vals.sort();
+            assert_eq!(vals, vec!["2".to_string(), "3".to_string()], "stateful warm counter must advance sequentially without resetting");
+        }
+
+        // Eviction must never drop an actively locked slot when all `WARM_HELD` slots are busy: a concurrent caller
+        // for an already-busy key must still resolve to the exact same `Arc` slot.
+        let mut busy_cache: Vec<(u64, WarmSlot)> = Vec::new();
+        let mut slots = Vec::new();
+        for k in 0..(WARM_HELD as u64) {
+            let s = warm_slot_for(&mut busy_cache, k);
+            slots.push(s);
+        }
+        let mut locks = Vec::new();
+        for s in &slots {
+            locks.push(s.lock().unwrap());
+        }
+        let fifth = warm_slot_for(&mut busy_cache, 99);
+        assert_eq!(busy_cache.len(), WARM_HELD + 1, "busy slots must not be evicted");
+        let same_zero = warm_slot_for(&mut busy_cache, 0);
+        assert!(std::sync::Arc::ptr_eq(&slots[0], &same_zero), "busy slot 0 must stay reachable so no duplicate runtime boots");
+        drop(fifth);
+        trim_warm_slots(&mut busy_cache, WARM_HELD);
+        assert_eq!(busy_cache.len(), WARM_HELD, "idle overflow slot trims back to WARM_HELD once released");
+        drop(locks);
+        drop(same_zero);
+        drop(slots);
     }
 }
 

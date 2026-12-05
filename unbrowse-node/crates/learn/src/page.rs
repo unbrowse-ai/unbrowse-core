@@ -179,8 +179,13 @@ pub fn sections(body: &str, base: &url::Url) -> std::collections::BTreeSet<Strin
 
 /// A word without its plural `s` (`hotels`, `attractions`), as [`sections`] and its readers compare words.
 pub fn singular(word: &str) -> String {
+    if matches!(word, "news" | "lens" | "status" | "series" | "species")
+        || ["ss", "us", "is", "as", "os"].iter().any(|e| word.ends_with(e))
+    {
+        return word.to_string();
+    }
     match word.strip_suffix('s') {
-        Some(stem) if !word.ends_with("ss") && stem.chars().count() >= 3 => stem.to_string(),
+        Some(stem) if stem.chars().count() >= 3 => stem.to_string(),
         _ => word.to_string(),
     }
 }
@@ -1420,4 +1425,14 @@ mod tests {
         assert_eq!(items[2]["score"], "414");
     }
 
+    /// Regression (Nov 27 vs staging): `singular` must preserve uncountable and singular-ending-in-`s` words such as
+    /// `news`, `lens`, and `status` so `/news` links never become section `"new"`.
+    #[test]
+    fn singular_preserves_uncountable_and_irregular_s_words() {
+        assert_eq!(singular("news"), "news");
+        assert_eq!(singular("lens"), "lens");
+        assert_eq!(singular("status"), "status");
+        assert_eq!(singular("hotels"), "hotel");
+        assert_eq!(singular("flights"), "flight");
+    }
 }

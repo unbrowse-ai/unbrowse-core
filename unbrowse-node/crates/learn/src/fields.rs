@@ -519,7 +519,12 @@ fn keys(path: &str) -> Vec<&str> {
 /// exist and the goal does not ask for them, `headlines` matches `title` keys, variation and short-name checks traverse
 /// parameterised cache keys (`search()`), and a constant/all-zero money field never beats a varying or non-zero field
 /// for the asked thing (2026-12-05, UNB-377, UNB-378, UNB-382).
-pub const DEFAULTS_RULE: u32 = 12;
+/// 13: single-entity defaults interleave shallowest matches across all wanted words so one noisy word cannot starve
+/// others or the entity's name, explicitly requested `long text` leaf fields survive when no short field matches (and
+/// `shown_for_read` agrees with `defaults_on` on `long text` and chrome menus), `submenu`/`nav` lists carrying prices
+/// or unique goal fields survive chrome filtering, and a deeper varying field never drops a direct depth-1 non-zero
+/// field (2026-12-05).
+pub const DEFAULTS_RULE: u32 = 13;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
 /// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the
@@ -534,9 +539,11 @@ pub fn misses_the_records(chosen: &[String], all: &[Field]) -> bool {
 /// defaults are chosen again.
 pub fn misses_the_goal(chosen: &[String], all: &[Field], goal_text: &str) -> bool {
     let wanted = goal::fields(goal_text);
+    let chrome = chrome_menus_of(all, goal_text, &wanted);
+    let in_chrome = |p: &str| chrome.iter().any(|m| p.starts_with(m.as_str()));
     let chose = |p: &str| chosen.iter().any(|k| p == k || p.starts_with(&format!("{k}.")) || p.starts_with(&format!("{k}[]")) || p.starts_with(&format!("{k}{{}}")));
     let held = |pick: &dyn Fn(&Field) -> bool| wanted.iter().any(|w| all.iter().any(|f| pick(f) && holds(f, w)));
-    !chosen.is_empty() && !chosen.iter().any(|c| c == ALL) && held(&|_| true) && !held(&|f| chose(&f.path))
+    !chosen.is_empty() && !chosen.iter().any(|c| c == ALL) && held(&|f| !in_chrome(&f.path)) && !held(&|f| chose(&f.path))
 }
 
 /// Whether the records fields chosen as a route's defaults lead with (the list of their first field) are missing from an
@@ -708,14 +715,16 @@ fn menus_of(fields: &[Field], page: &url::Url) -> Vec<String> {
     out
 }
 
-/// Strict site-chrome list names (navigation bars, submenus, footers, breadcrumbs) that sit beside a page's real
-/// content lists in embedded framework state (`__NEXT_DATA__`, etc.).
-const NAV_CHROME_WORDS: [&str; 6] = ["navigation", "nav", "navbar", "submenu", "footer", "breadcrumb"];
+/// Strict site-chrome list names (navigation bars, footers, breadcrumbs) that sit beside a page's real content lists
+/// in embedded framework state (`__NEXT_DATA__`, etc.). Ambiguous words (`menu`, `submenu`, `nav`) pass through
+/// `menu_looks_like_content` so priced food sub-menus and financial `navHistory` lists are preserved.
+const NAV_CHROME_WORDS: [&str; 4] = ["navigation", "navbar", "footer", "breadcrumb"];
 const CHROME_LIST_WORDS: [&str; 7] = ["navigation", "nav", "navbar", "menu", "submenu", "footer", "breadcrumb"];
 
 /// Lists of site chrome (navigation trees, menus, footers, breadcrumbs) in `fields`, skipped unless `goal_text` asks
-/// for them or no other list of records exists in the answer. A list whose only chrome word is `menu` is kept when it
-/// carries priced items (such as a restaurant or service menu) or uniquely holds a field the goal asks for.
+/// for them or no other list of records exists in the answer. A list whose chrome word is `menu`, `submenu`, or `nav`
+/// is kept when it carries priced items (such as a restaurant menu or fund NAV history) or uniquely holds a field the
+/// goal asks for.
 fn chrome_menus_of(fields: &[Field], goal_text: &str, wanted: &[goal::Field]) -> Vec<String> {
     let goal_wants_chrome = goal_text
         .split(|c: char| !c.is_alphanumeric())
@@ -732,7 +741,7 @@ fn chrome_menus_of(fields: &[Field], goal_text: &str, wanted: &[goal::Field]) ->
                 .any(|k| name_words(k).iter().any(|w| words.contains(&singular(w).as_ref())))
     };
     let is_strict_nav = |list: &str| has_word(list, &NAV_CHROME_WORDS);
-    let is_menu_only = |list: &str| !is_strict_nav(list) && has_word(list, &["menu"]);
+    let is_menu_only = |list: &str| !is_strict_nav(list) && has_word(list, &["menu", "submenu", "nav"]);
     let is_non_chrome = |list: &str| !list.is_empty() && !has_word(list, &CHROME_LIST_WORDS);
     let has_content_list = fields.iter().any(|f| {
         let list = records_of(&f.path);
@@ -916,47 +925,67 @@ fn things_own(usable: &[&Field], wanted: &[goal::Field], asked: &[String], page:
     records.dedup();
     let own = |r: &str| -> Vec<&Field> { usable.iter().copied().filter(|f| outside(f) && (r.is_empty() || under(&f.path, r)) && f.path != r).collect() };
     let rest = |f: &Field, r: &str| -> String { if r.is_empty() { f.path.clone() } else { f.path[r.len() + 1..].to_string() } };
-    let named_for = |r: &str| -> Vec<&Field> {
+    let named_for = |r: &str| -> (usize, Vec<&Field>) {
         let fields = own(r);
-        let mut out: Vec<&Field> = Vec::new();
+        let mut buckets: Vec<Vec<&Field>> = Vec::new();
         for w in wanted {
             let mut by_word: Vec<&Field> = fields
                 .iter()
                 .copied()
                 .filter(|f| f.kind != "long text" && keys(&rest(f, r)).iter().any(|k| name_words(k).iter().any(|x| same_word(x, &w.word))))
                 .collect();
+            if by_word.is_empty() {
+                by_word = fields.iter().copied().filter(|f| asked_long_text(f, w)).collect();
+            }
             if by_word.iter().any(|f| f.kind != "true/false") {
                 by_word.retain(|f| f.kind != "true/false");
             }
             if by_word.iter().any(|f| keys(&rest(f, r)).iter().any(|k| name_words(k).iter().any(|x| exact_word(x, &w.word)))) {
                 by_word.retain(|f| keys(&rest(f, r)).iter().any(|k| name_words(k).iter().any(|x| exact_word(x, &w.word))));
             }
-            for f in by_word {
-                if !out.iter().any(|g| g.path == f.path) {
-                    out.push(f);
+            by_word.sort_by_key(|f| (keys(&rest(f, r)).len(), !leaf_names(&f.path, &w.word)));
+            let mut by_look: Vec<&Field> = fields.iter().copied().filter(|f| f.kind != "long text" && looks_like(f, w.shape)).collect();
+            by_look.sort_by_key(|f| keys(&rest(f, r)).len());
+            for f in by_look {
+                if !by_word.iter().any(|g| g.path == f.path) {
+                    by_word.push(f);
                 }
             }
-            for f in fields.iter().copied().filter(|f| f.kind != "long text" && looks_like(f, w.shape)) {
-                if !out.iter().any(|g| g.path == f.path) {
-                    out.push(f);
+            if !by_word.is_empty() {
+                buckets.push(by_word);
+            }
+        }
+        let covered = buckets.len();
+        let mut out: Vec<&Field> = Vec::new();
+        let max_len = buckets.iter().map(Vec::len).max().unwrap_or(0);
+        for i in 0..max_len {
+            for b in &buckets {
+                if let Some(&f) = b.get(i) {
+                    if !out.iter().any(|g| g.path == f.path) {
+                        out.push(f);
+                    }
                 }
             }
         }
-        out
+        (covered, out)
     };
-    let Some((record, fields)) = records
+    let Some((record, _, fields)) = records
         .into_iter()
-        .map(|r| (r, named_for(r)))
-        .filter(|(_, held)| !held.is_empty())
-        .max_by_key(|(r, held)| (held.len(), keys(r).len()))
+        .map(|r| {
+            let (covered, held) = named_for(r);
+            (r, covered, held)
+        })
+        .filter(|(_, _, held)| !held.is_empty())
+        .max_by_key(|(r, covered, held)| (*covered, held.len(), keys(r).len()))
     else {
         return Vec::new();
     };
-    let mut out: Vec<String> = fields.iter().map(|f| f.path.clone()).collect();
     let mut names: Vec<&Field> = own(record).into_iter().filter(|f| can_name(f) && name_words(leaf(&f.path)).last().is_some_and(|w| NAMES.contains(&w.as_str()))).collect();
     names.sort_by_key(|f| keys(&rest(f, record)).len());
     let names = top_names(names.into_iter());
-    out.extend(names.into_iter().map(|f| f.path.clone()).filter(|p| !fields.iter().any(|f| &f.path == p)));
+    let extra: Vec<String> = names.into_iter().map(|f| f.path.clone()).filter(|p| !fields.iter().take(MOST_DEFAULTS).any(|f| &f.path == p)).collect();
+    let mut out: Vec<String> = fields.iter().take(MOST_DEFAULTS.saturating_sub(extra.len())).map(|f| f.path.clone()).collect();
+    out.extend(extra);
     out.truncate(MOST_DEFAULTS);
     out
 }
@@ -1022,15 +1051,20 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
             }
         })
     };
-    let nearest_of = |candidates: Vec<&&Field>, list: &str, prefer_non_zero: bool| -> Option<Near> {
+    let nearest_of = |candidates: Vec<&&Field>, list: &str, prefer_non_zero: bool, allow_constant_direct: bool| -> Option<Near> {
         let min_steps = |it: Vec<&&Field>| it.into_iter().map(|f| steps_down(&f.path[list.len()..])).min();
         // Prefer a record's own varying field first (a part's photo time varies from part to part). For money fields,
         // when every direct field is zero (an all-zero placeholder like `averagePricePerNight: 0`), prefer a varying
         // price in a part (`blocks[].finalPrice.amount`). When nothing varies, stay at the shallowest depth (tie-breaking
         // same-depth non-zero over zero) so a real zero `price: 0` is never replaced by a deeper `original.price: 180`.
+        // Link-shaped fields never let a constant shared shallow link displace each record's own varying deeper link.
+        let direct_own = |f: &&&Field| records_of(&f.path) == list && steps_down(&f.path[list.len()..]) == 1 && (!prefer_non_zero || !is_zero(f));
         let own_varying: Vec<&&Field> = candidates.iter().copied().filter(|f| f.varies && records_of(&f.path) == list).collect();
         if let Some(n) = min_steps(own_varying) {
-            return Some(Near::OwnVarying(n));
+            if n == 1 || !allow_constant_direct || !candidates.iter().any(direct_own) {
+                return Some(Near::OwnVarying(n));
+            }
+            return Some(if prefer_non_zero { Near::AnyNonZero(1) } else { Near::Any(1) });
         }
         if prefer_non_zero {
             let own: Vec<&&Field> = candidates.iter().copied().filter(|f| records_of(&f.path) == list).collect();
@@ -1048,7 +1082,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
         Some(Near::Any(min))
     };
     let nearest = |shape: Shape, list: &str| {
-        nearest_of(usable.iter().filter(|f| looks_like(f, shape) && f.path.starts_with(list)).collect(), list, shape == Shape::Money)
+        nearest_of(usable.iter().filter(|f| looks_like(f, shape) && f.path.starts_with(list)).collect(), list, shape == Shape::Money, shape != Shape::Link)
     };
     let by_word = |f: &Field, word: &str| requested_text(f, word).unwrap_or_else(|| names(&f.path, word));
     // A word for what a thing costs is measured by the amounts it names: a code beside them (`priceGroup: "00"`) sits
@@ -1058,6 +1092,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     };
     let nearest_named = |w: &goal::Field, list: &str| -> (Option<Near>, Option<Near>, bool) {
         let money = w.shape == Shape::Money;
+        let allow_constant_direct = w.shape != Shape::Link;
         let mut cands: Vec<&&Field> = usable.iter().filter(|f| f.path.starts_with(list) && by_word(f, &w.word) && (!money || an_amount(f))).collect();
         let non_bool_only = cands.iter().any(|f| f.kind != "true/false");
         if non_bool_only {
@@ -1071,11 +1106,11 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
                 .copied()
                 .filter(|f| exact_names(&f.path, &w.word) && (records_of(&f.path) == list || !has_own))
                 .collect();
-            (!exact_cands.is_empty()).then(|| nearest_of(exact_cands, list, money)).flatten()
+            (!exact_cands.is_empty()).then(|| nearest_of(exact_cands, list, money, allow_constant_direct)).flatten()
         } else {
             None
         };
-        (nearest_of(cands, list, money), exact_near, non_bool_only)
+        (nearest_of(cands, list, money, allow_constant_direct), exact_near, non_bool_only)
     };
     let nearest_ok = |f: &Field, found: Option<Near>, list: &str| match found {
         Some(Near::OwnVarying(n)) => f.varies && records_of(&f.path) == list && steps_down(&f.path[list.len()..]) <= n,
@@ -1100,7 +1135,12 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
                     && !(main_list.is_some() && records_of(&g.path).is_empty())
                     && by_word(g, &w.word)
             });
-            (w, in_list, non_bool_beside, non_bool_other)
+            let short_named = usable.iter().any(|g| {
+                g.kind != "long text"
+                    && main_list.is_none_or(|list| g.path.starts_with(list))
+                    && by_word(g, &w.word)
+            });
+            (w, in_list, non_bool_beside, non_bool_other, short_named)
         })
         .collect();
     for f in &usable {
@@ -1109,7 +1149,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
         // is no field of a search's.
         let beside = main_list.is_some() && records_of(&f.path).is_empty();
         let in_main = main_list.filter(|l| f.path.starts_with(*l));
-        let by_name = wanted_cache.iter().any(|&(w, in_list, non_bool_beside, non_bool_other)| {
+        let by_name = wanted_cache.iter().any(|&(w, in_list, non_bool_beside, non_bool_other, _)| {
             let named = if beside { requested_text(f, &w.word).unwrap_or_else(|| name_words(leaf(&f.path)).iter().any(|k| same_word(k, &w.word))) } else { by_word(f, &w.word) };
             // A word the goal asks for is the record's own field too: the nearest the word names, not each part's.
             let own = named
@@ -1125,7 +1165,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
                 };
             own || (w.now && figure && traded(&f.path))
         });
-        let by_look = wanted_cache.iter().any(|&(w, in_list, _, _)| {
+        let by_look = wanted_cache.iter().any(|&(w, in_list, _, _, _)| {
             looks_like(f, w.shape)
                 && match (in_main, in_list) {
                     (Some(list), Some(((named_near, _, _), shape_near))) => {
@@ -1137,7 +1177,10 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
                     _ => true,
                 }
         });
-        if (by_name || by_look) && (f.kind != "long text" || wanted.iter().any(|w| requested_text(f, &w.word) == Some(true))) {
+        let long_ok = wanted_cache.iter().any(|&(w, _, _, _, short_named)| {
+            requested_text(f, &w.word) == Some(true) || (!short_named && leaf_names(&f.path, &w.word))
+        });
+        if (by_name || by_look) && (f.kind != "long text" || long_ok) {
             keep.push(&f.path);
         }
     }
@@ -1522,10 +1565,27 @@ const ADD_GOAL_WITH_COPIES: &str = "data holds the fields in returned, and not a
 /// The most paths `goal_left_out` names for one word of the goal.
 const LEFT_OUT_PER_WORD: usize = 3;
 
+/// Whether `f`'s own leaf key names `word`.
+fn leaf_names(path: &str, word: &str) -> bool {
+    name_words(leaf(path)).iter().any(|w| same_word(w, word))
+}
+
+/// Whether a `long text` field is directly requested by `w` (either via `requested_text` or by its own leaf key).
+fn asked_long_text(f: &Field, w: &goal::Field) -> bool {
+    requested_text(f, &w.word) == Some(true) || (f.kind == "long text" && leaf_names(&f.path, &w.word))
+}
+
 /// Whether `f` holds what the goal's field `w` asks for: a key of its path names it, or its value has the look asked for
-/// (a price, a link, a date).
+/// (a price, a link, a date). `long text` fields count only when directly asked for (`asked_long_text`), matching
+/// `defaults_on`.
 fn holds(f: &Field, w: &goal::Field) -> bool {
-    f.kind != "empty" && f.kind != "object" && (names(&f.path, &w.word) || looks_like(f, w.shape) || requested_text(f, &w.word) == Some(true))
+    if f.kind == "empty" || f.kind == "object" {
+        return false;
+    }
+    if f.kind == "long text" {
+        return asked_long_text(f, w);
+    }
+    names(&f.path, &w.word) || looks_like(f, w.shape) || requested_text(f, &w.word) == Some(true)
 }
 
 /// The records of `answer`'s lists that name one of `subject` (at the start of a word, any case), when some do and
@@ -1631,6 +1691,8 @@ pub fn shown_for_read(answer: &Value, all: Vec<Field>, defaults: &[String], aske
     let left_out: Vec<String> = copied.iter().map(|c| c.part.clone()).filter(|p| !covered(p)).collect();
     let in_a_copy = |p: &str| left_out.iter().any(|c| under(p, c));
     // Which of the goal's fields data holds, read before the rest of the answer's fields are listed.
+    let chrome = chrome_menus_of(&all, goal_text, &wanted);
+    let in_chrome = |p: &str| chrome.iter().any(|m| p.starts_with(m.as_str()));
     let in_data: Vec<bool> = wanted.iter().map(|w| all.iter().any(|f| covered(&f.path) && holds(f, w))).collect();
     let mut more: Vec<Field> = all.into_iter().filter(|f| !covered(&f.path) && f.kind != "empty" && !in_a_copy(&f.path)).collect();
     // The lists of records first: the ones that came back, then the richest, each record's name before its other
@@ -1658,7 +1720,7 @@ pub fn shown_for_read(answer: &Value, all: Vec<Field>, defaults: &[String], aske
             held_kept += 1;
             continue;
         }
-        let mut holding: Vec<&Field> = more.iter().filter(|f| holds(f, w)).collect();
+        let mut holding: Vec<&Field> = more.iter().filter(|f| !in_chrome(&f.path) && holds(f, w)).collect();
         if holding.is_empty() {
             continue;
         }
@@ -2837,6 +2899,190 @@ mod tests {
         assert!(
             chosen.iter().any(|p| p.contains("structuredDisplayPrice")),
             "multi-record stays list must keep listing prices: {chosen:?}"
+        );
+    }
+
+    /// Regression (Nov 27 vs staging): in a single-entity page (`things_own`), iterating all matches for word 0 before
+    /// word 1 let dozens of deep i18n/translation keys matching the first goal word fill `MOST_DEFAULTS` and truncate
+    /// away the entity's actual rating and vote count fields.
+    #[test]
+    fn a_single_entity_goal_does_not_let_one_noisy_word_starve_other_requested_fields() {
+        let mut resources = serde_json::Map::new();
+        for i in 0..30 {
+            resources.insert(format!("common_brand_label_{i:02}"), json!(format!("Brand help text {i}")));
+        }
+        let payload = json!({
+            "props": {
+                "pageProps": {
+                    "tconst": "tt0111161",
+                    "aboveTheFoldData": {
+                        "id": "tt0111161",
+                        "titleText": { "text": "The Shawshank Redemption" },
+                        "ratingsSummary": {
+                            "aggregateRating": 9.3,
+                            "voteCount": 3271106
+                        }
+                    },
+                    "translationContext": {
+                        "i18n": {
+                            "translations": {
+                                "resources": resources
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let all = paths(&payload);
+        let chosen = defaults_on(
+            &all,
+            "get brand user rating for a title",
+            &["tt0111161".to_string()],
+            "https://www.titles.example/title/tt0111161/",
+        );
+        assert!(
+            chosen.iter().any(|p| p.ends_with("ratingsSummary.aggregateRating")),
+            "noisy first word must not starve ratingsSummary.aggregateRating: {chosen:?}"
+        );
+        assert!(
+            chosen.iter().any(|p| p.ends_with("ratingsSummary.voteCount")),
+            "noisy first word must not starve ratingsSummary.voteCount: {chosen:?}"
+        );
+        assert!(
+            chosen.iter().any(|p| p.ends_with("titleText.text")),
+            "entity title must survive MOST_DEFAULTS truncation: {chosen:?}"
+        );
+    }
+
+    /// Regression (Nov 27 vs staging): when a goal explicitly asks for a field whose values are `long text` (such as job
+    /// descriptions), or when chrome menus hold a link shape while content records do not, `defaults_on` and
+    /// `shown_for_read` must agree so valid replies never fail `answers_none_of_the_goal()`.
+    #[test]
+    fn a_requested_long_text_field_and_skipped_chrome_never_fail_answers_none_of_the_goal() {
+        let long_desc = "Build reliable distributed services in Rust and Go, own production latency budgets, design schemas, mentor teammates, and partner across product engineering teams to ship customer features.";
+        assert!(long_desc.chars().count() > 160);
+        let jobs = json!({
+            "results": (0..12).map(|i| json!({
+                "uuid": format!("job-{i}"),
+                "title": format!("Software Engineer {i}"),
+                "postedCompany": { "name": format!("Acme Corp {i}"), "description": format!("Company profile {i}: {long_desc}") },
+                "description": format!("Role {i}: {long_desc}"),
+                "minimumYearsExperience": 3 + i
+            })).collect::<Vec<_>>()
+        });
+        let goal_text = "list software engineer jobs with descriptions";
+        let all = paths(&jobs);
+        let chosen = defaults_on(&all, goal_text, &["software engineer".to_string()], "https://jobs.example/search?q=software+engineer");
+        let (_, shown) = shown_for_read(&jobs, all, &chosen, &[], goal_text);
+        assert!(
+            chosen.iter().any(|p| p == "results[].description"),
+            "explicitly asked long text field should be kept in defaults: {chosen:?}"
+        );
+        assert!(
+            !shown.answers_none_of_the_goal(),
+            "defaults_on output must never fail answers_none_of_the_goal(): returned={:?} left_out={:?}",
+            shown.returned,
+            shown.goal_left_out
+        );
+
+        // Chrome navigation links skipped by `chrome_menus_of` must not make `shown_for_read` fail a valid content reply.
+        let page = json!({
+            "navigation": {
+                "mainNavigation": (0..10).map(|i| json!({
+                    "title": format!("Nav {i}"),
+                    "url": format!("https://news.example/section-{i}"),
+                    "summary": format!("Browse section {i} coverage and updates across the site")
+                })).collect::<Vec<_>>()
+            },
+            "articles": (0..10).map(|i| json!({
+                "id": format!("a-{i}"),
+                "body": format!("Article {i} report covering local transport upgrades and municipal planning updates.")
+            })).collect::<Vec<_>>()
+        });
+        let link_goal = "get top articles with links";
+        let all_page = paths(&page);
+        let page_chosen = defaults_on(&all_page, link_goal, &[], "https://news.example/");
+        let (_, page_shown) = shown_for_read(&page, all_page, &page_chosen, &[], link_goal);
+        assert!(
+            !page_shown.answers_none_of_the_goal(),
+            "stripped chrome nav links must not trigger answers_none_of_the_goal(): returned={:?} left_out={:?}",
+            page_shown.returned,
+            page_shown.goal_left_out
+        );
+    }
+
+    /// Regression (Nov 27 vs staging): `subMenus[]` carrying priced food items and financial `navHistory[]` carrying
+    /// Net Asset Values must be treated as content rather than unconditionally stripped as site chrome.
+    #[test]
+    fn priced_submenus_and_financial_nav_history_survive_chrome_menu_filtering() {
+        let bistro = json!({
+            "hours": [
+                { "day": "Mon", "open": "11:00", "close": "22:00" },
+                { "day": "Tue", "open": "11:00", "close": "22:00" },
+                { "day": "Wed", "open": "11:00", "close": "22:00" }
+            ],
+            "subMenus": [
+                { "name": "Ramen", "price": "$14.50", "spicy": false },
+                { "name": "Gyoza", "price": "$7.00", "spicy": false },
+                { "name": "Matcha", "price": "$5.50", "spicy": false }
+            ]
+        });
+        let bistro_all = paths(&bistro);
+        let bistro_d = defaults_on(&bistro_all, "list dishes with names and prices", &[], "https://bistro.example/");
+        assert!(
+            bistro_d.iter().any(|p| p.starts_with("subMenus[].")),
+            "priced subMenus[] must survive chrome filtering: {bistro_d:?}"
+        );
+
+        let fund = json!({
+            "benchmarks": [
+                { "name": "Index A", "region": "APAC", "code": "A" },
+                { "name": "Index B", "region": "EMEA", "code": "B" },
+                { "name": "Index C", "region": "AMER", "code": "C" }
+            ],
+            "navHistory": [
+                { "date": "2026-12-01", "price": "$12.40", "yield": "3.1%" },
+                { "date": "2026-12-02", "price": "$12.45", "yield": "3.1%" },
+                { "date": "2026-12-03", "price": "$12.52", "yield": "3.2%" }
+            ]
+        });
+        let fund_all = paths(&fund);
+        let fund_d = defaults_on(&fund_all, "list fund dates and prices", &[], "https://funds.example/etf/abc");
+        assert!(
+            fund_d.iter().any(|p| p.starts_with("navHistory[].")),
+            "financial navHistory[] with prices and dates must survive chrome filtering: {fund_d:?}"
+        );
+    }
+
+    /// Regression (Nov 27 vs staging): a deeper varying metadata timestamp or fee must never cause `nearest_of` to drop
+    /// a direct depth-1 non-zero date or price that happens to be the same across every returned record.
+    #[test]
+    fn a_deeper_varying_timestamp_never_drops_a_shallow_constant_date_or_price() {
+        let flights = json!({
+            "flights": [
+                { "carrier": "Air One", "date": "2026-12-10", "total": "$240", "meta": { "updatedDate": "2026-12-01" }, "breakdown": { "tax": "$10" } },
+                { "carrier": "Air Two", "date": "2026-12-10", "total": "$240", "meta": { "updatedDate": "2026-12-02" }, "breakdown": { "tax": "$11" } },
+                { "carrier": "Air Three", "date": "2026-12-10", "total": "$240", "meta": { "updatedDate": "2026-12-03" }, "breakdown": { "tax": "$12" } },
+                { "carrier": "Air Four", "date": "2026-12-10", "total": "$240", "meta": { "updatedDate": "2026-12-04" }, "breakdown": { "tax": "$13" } }
+            ]
+        });
+        let all = paths(&flights);
+        let chosen = defaults_on(&all, "find flights with dates and prices", &[], "https://air.example/search");
+        assert!(chosen.contains(&"flights[].date".to_string()), "depth-1 constant date must not be dropped for meta.updatedDate: {chosen:?}");
+        assert!(chosen.contains(&"flights[].total".to_string()), "depth-1 constant non-zero money total must not be dropped for breakdown.tax: {chosen:?}");
+
+        let products = json!({
+            "products": [
+                { "name": "Lamp A", "href": "https://shop.example/", "detail": { "href": "https://shop.example/p/1" } },
+                { "name": "Lamp B", "href": "https://shop.example/", "detail": { "href": "https://shop.example/p/2" } },
+                { "name": "Lamp C", "href": "https://shop.example/", "detail": { "href": "https://shop.example/p/3" } }
+            ]
+        });
+        let p_all = paths(&products);
+        let p_chosen = defaults_on(&p_all, "list products with links", &[], "https://shop.example/search");
+        assert!(
+            p_chosen.contains(&"products[].detail.href".to_string()),
+            "a shared shallow storefront href must not displace each record's own varying detail.href: {p_chosen:?}"
         );
     }
 }
